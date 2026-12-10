@@ -336,9 +336,11 @@ tasks:
     absolute: [ade20k]
     performance: {output_grader: parity_mask}
   image_to_semantic_segmentation: *segment
-  prompted_segmentation:
+  prompted_segmentation: &point_segmentation
+    operation: segment_prompted
     absolute: [sam_point]
     performance: {output_grader: parity_mask, output_grader_params: {min_mask_iou: 0.7}}
+  image_points_to_masks: *point_segmentation
   text_prompted_segmentation:
     absolute: [sam3_text]
     performance: {output_grader: parity_numeric}

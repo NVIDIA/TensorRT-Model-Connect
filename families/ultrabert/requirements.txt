@@ -1,0 +1,2 @@
+# Pinned dependencies for the local upstream encoder reference.
+transformers==5.16.1

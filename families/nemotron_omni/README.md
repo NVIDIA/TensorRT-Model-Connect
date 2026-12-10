@@ -22,8 +22,27 @@ when available; otherwise the installed SDK's Python tools are used. The C++
 SDK and plugin must match the executing TensorRT/CUDA installation. A Python
 wheel alone does not replace the native SDK.
 
-Edge-enabled Model Connect builds default to the 0.12.0 SDK. Choose the matching
-0.12 builder environment on the family command:
+Edge-enabled Model Connect builds default to the 0.12.0 SDK during migration.
+Before running the family command, follow the [Edge SDK build and install
+instructions](../../cmake/edge_llm/README.md) in a **fresh build directory**.
+Configure with `-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.12.1`,
+build, and install to a separate prefix. For a standalone build, point
+`CMAKE_PREFIX_PATH` at that installation and use its runner. Check that its
+`share/trtmc/edge-llm.json` reports version `0.12.1`: installing a new
+Python builder does not update an existing native SDK receipt.
+
+Use a Model Connect frontend that matches the runner. If `python3` imports a
+Model Connect wheel containing `bin/trtmc`, the wheel's SDK takes precedence
+over `CMAKE_PREFIX_PATH`. A 0.12.0 wheel will **not** use a standalone 0.12.1
+SDK: use a matching Model Connect wheel, or run the standalone installation
+with `python3` importing the matching checkout rather than a packaged runner.
+For example, set `PYTHONPATH="$MC_CHECKOUT/core/builder:$MC_CHECKOUT"` for
+that checkout and invoke `"$MC_PREFIX/bin/trtmc"` from the standalone prefix.
+The `--edge-builder-python` option selects only the upstream Edge Python tools;
+it does not change Model Connect's SDK selection. After building, use
+`trtmc inspect omni.bundle` and look for `edge_llm.json` to confirm offload.
+
+Select the matching Edge Python interpreter on the family command:
 
 ```sh
 trtmc nemotron_omni build /path/to/Nemotron-Omni -o omni.bundle \
@@ -31,13 +50,13 @@ trtmc nemotron_omni build /path/to/Nemotron-Omni -o omni.bundle \
   --max-sequence-length 4096 --edge-builder-python /path/to/edge-venv/bin/python
 ```
 
-The selected interpreter must contain the 0.12.0 builder, its Transformers
+The selected interpreter must contain the same Edge patch release as the SDK, its Transformers
 5.17.0 dependency, and the TensorRT version used by the installed C++ SDK.
 The interpreter may use the released wheel or a source installation. It is
 not necessary to replace Model Connect's own Transformers environment.
 For an audio or image/audio Edge build, install the official `builder` and
 `onnx` extras in that interpreter (for example,
-`python -m pip install 'tensorrt-edgellm[builder,onnx]==0.12.0'`).
+`python -m pip install 'tensorrt-edgellm[builder,onnx]==0.12.1'` for the 0.12.1 SDK).
 The matched native SDK must also provide `audio_build`. This flow does not
 quantize weights or require a new prepared checkpoint.
 
@@ -58,11 +77,27 @@ checkpoint (about 24 GB for the exercised bundle), in addition to the bundle
 itself. The adapter checks available space before extraction; avoid a small
 RAM-backed `/tmp`.
 
+On SM120 with TensorRT 11.5.0.63 and CUDA 13.5, a fresh 0.12.1
+`image_audio_text_to_text` bundle matched the independent vLLM tokens for all
+four tested inputs: text, image, audio, and image/audio. The bundle used Edge
+for inference; this result does not qualify native or video execution.
+
+A separate fresh NVFP4 build on GB200 (SM100, CUDA 13.4, TensorRT
+11.4.0.106) used the direct Edge route for `vision_language_generation`.
+Text and image both matched the reference tokens. A second process loaded
+the same engine and reproduced both greedy outputs. This does not establish
+bitwise equality of internal tensors or qualify a Jetson Thor target.
+
+On SM120 with TensorRT 11.5.0.63 and CUDA 13.5, a separate pure native
+`audio_video_text_to_text` build passed all six reference cases. Text, image,
+audio, timestamped video, and aligned audio/video matched the reference tokens;
+image/audio had normalized edit distance 0.0137 (limit 0.15).
+
 ## Modalities and execution
 
 - Native: text, image, audio, real timestamped video, image/audio and audio/video
   inputs through the corresponding public Model Connect task interfaces.
-- Edge 0.11.0 offloads text and image only. With the 0.12.0 SDK,
+- Edge 0.11.0 offloads text and image only. With the 0.12.0 or 0.12.1 SDK,
   text and image use the direct builder. For `audio_text_to_text` or
   `image_audio_text_to_text`, an ONNX-enabled SDK and matching Edge exporter
   add an acoustic engine: only audio goes through the official ONNX export

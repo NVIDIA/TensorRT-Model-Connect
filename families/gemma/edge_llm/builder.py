@@ -22,6 +22,10 @@ from tensorrt_model_connect.build import (
 )
 
 EDGE_REVISION = "95515c2f87fba8982db5a519f9022277667b3cc9"
+RELEASE_REVISIONS = {
+    "0.12.0": "513dcd18291e587c80928911a480761352f3c2d8",
+    "0.12.1": "23aa9e4da4a549f15cf0357e0ab1b1d26071132e",
+}
 
 
 def local_target() -> dict:
@@ -54,9 +58,9 @@ def _package_prefixes(*, report_conflict: bool = False) -> list[Path]:
 
 
 def _is_opt_in_package(package: dict) -> bool:
-    return (isinstance(package, dict) and package.get("version") == "0.12.0"
+    return (isinstance(package, dict) and package.get("version") in RELEASE_REVISIONS
             and package.get("schema_version") == 2 and "release_revision" in package
-            and package["release_revision"] in (None, "513dcd18291e587c80928911a480761352f3c2d8"))
+            and package["release_revision"] in (None, RELEASE_REVISIONS[package["version"]]))
 
 
 def uses_opt_in_release() -> bool:
@@ -92,7 +96,7 @@ def installed_package(target: dict, *, vision: bool = False, audio: bool = False
         version = package.get("version")
         if version == "0.11.0":
             valid = package.get("schema_version") == 1 and package.get("revision") == EDGE_REVISION
-        elif version == "0.12.0":
+        elif version in RELEASE_REVISIONS:
             valid = _is_opt_in_package(package)
         else:
             valid = False
@@ -280,6 +284,49 @@ def validate_pair(request, execution) -> tuple[dict, Path, int]:
     return raw, draft, limit
 
 
+def _mtp_token_ids(checkpoint: Path) -> dict[str, int]:
+    """Read the vocabulary and added-token overrides used by the 0.12.1 paired exporter."""
+    tokenizer = json.loads((checkpoint / "tokenizer.json").read_text(encoding="utf-8"))
+    ids = tokenizer["model"]["vocab"]
+    ids.update({token["content"]: token["id"] for token in tokenizer.get("added_tokens", [])})
+    return ids
+
+
+def _mtp_assistant_input(draft: Path, staging: Path) -> Path:
+    """Edge 0.12.1 copies tokenizer assets twice, preserving their modes on the first copy."""
+    assets = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "special_tokens_map.json")
+    readonly = {name for name in assets if (draft / name).is_file()
+                and not ((draft / name).stat().st_mode & 0o200)}
+    if not readonly:
+        return draft
+    view = staging / "mtp_assistant_input"
+    view.mkdir()
+    for source in draft.iterdir():
+        if source.name.startswith("."):
+            continue
+        destination = view / source.name
+        if source.name in readonly:
+            shutil.copyfile(source, destination)
+            destination.chmod(0o600)
+        else:
+            destination.symlink_to(source.resolve())
+    return view
+
+
+def _physical_kv_capacity(limit: int, *graphs: Path) -> int:
+    """A bounded KV pool in the exported graph must be smaller than the physical cache."""
+    physical = limit
+    for graph in graphs:
+        config = json.loads((graph / "config.json").read_text(encoding="utf-8"))
+        for layer in config.get("kv_layer_configs", []):
+            window = (layer or {}).get("kv_cache_capacity", 0)
+            if type(window) is not int or window < 0:
+                raise ValueError("Invalid Gemma4 exported KV cache capacity")
+            if window:
+                physical = max(physical, window + 1)
+    return physical
+
+
 def prepare(request, raw, draft: Path, limit: int, target: dict, staging: Path, log_path: Path, variant: str):
     """Forward exact checkpoints to the original exporter and native builder."""
     package = installed_package(target)
@@ -294,16 +341,18 @@ def prepare(request, raw, draft: Path, limit: int, target: dict, staging: Path, 
                             top_k=getattr(getattr(request, "execution", None), "draft_top_k", None) or 1)
     if package.get("onnx") is not True:
         raise ValueError("Gemma4 paired execution requires an ONNX-enabled Edge SDK")
-    if variant == "jetspec" and package["version"] != "0.12.0":
-        raise ValueError("Gemma JetSpec offload requires Edge-LLM 0.12.0")
+    if variant == "jetspec" and package["version"] not in RELEASE_REVISIONS:
+        raise ValueError("Gemma JetSpec offload requires Edge-LLM 0.12")
     source = Path(request.model_dir).resolve()
     additions = {"EDGELLM_PLUGIN_PATH": package["plugin"]}
-    if package["version"] == "0.12.0":
+    if package["version"] in RELEASE_REVISIONS:
         from .standalone import _nvfp4_moe_target, checkpoint_quantization
 
         quantization = checkpoint_quantization(raw, source, target, package["version"])
         if quantization and variant == "jetspec":
             additions["EDGELLM_NVFP4_MOE_TARGET"] = _nvfp4_moe_target(target["sm"], package["version"])
+    if package["version"] == "0.12.1" and variant == "mtp" and _mtp_token_ids(source) != _mtp_token_ids(draft):
+        raise ValueError("Gemma4 MTP Edge export requires identical target and assistant token-ID maps")
     engine, onnx = staging / "edge_llm/engine", staging / "onnx"
     checkpoint = staging / "edge_llm/checkpoint"
     checkpoint.mkdir(parents=True)
@@ -315,10 +364,11 @@ def prepare(request, raw, draft: Path, limit: int, target: dict, staging: Path, 
         prepend_paths={"LD_LIBRARY_PATH": str(Path(package["plugin"]).parent)},
     )
     prefix = exporter_command(package, target, getattr(request, "edge_builder_python", None))
-    weights = ["--externalize-weights", "all"] if package["version"] == "0.12.0" else []
+    weights = ["--externalize-weights", "all"] if package["version"] in RELEASE_REVISIONS else []
     exporter = prefix + [str(source), str(onnx), "--dtype", "float16", *weights]
     if variant == "mtp":
-        commands = [exporter + ["--mtp", "--mtp-draft-dir", str(draft.resolve()),
+        assistant = _mtp_assistant_input(draft, staging) if package["version"] == "0.12.1" else draft
+        commands = [exporter + ["--mtp", "--mtp-draft-dir", str(assistant.resolve()),
                                 "--skip-visual", "--skip-audio"]]
         draft_subdir, verify_size, draft_size, spec_type = "mtp_draft", 4, 4, "gemma4_mtp"
     elif variant == "jetspec":
@@ -347,21 +397,27 @@ def prepare(request, raw, draft: Path, limit: int, target: dict, staging: Path, 
              "--skip-visual", "--skip-audio"],
         ]
         draft_subdir, verify_size, draft_size, spec_type = "eagle_draft/llm", 60, 60, "eagle3"
-    for subdirectory, flag in (("llm", "--specBase"), (draft_subdir, "--specDraft")):
-        commands.append([package["onnx_builder"], "--onnxDir", str(onnx / subdirectory),
-                         "--engineDir", str(engine), flag, "--maxInputLen", str(min(limit, 512)),
-                         "--maxKVCacheCapacity", str(limit), "--maxBatchSize", "1",
-                         "--maxVerifyTreeSize", str(verify_size), "--maxDraftTreeSize", str(draft_size)])
     with log_path.open("a", encoding="utf-8") as log:
-        for command in commands:
+        def run(command):
             log.write(json.dumps(command) + "\n")
             log.flush()
             subprocess.run(command, check=True, stdout=log, stderr=subprocess.STDOUT,
                            cwd=staging, env=env)
+
+        for command in commands:
+            run(command)
+        # The two engines share a cache profile. Keep the smaller public request limit in the bundle.
+        physical = (_physical_kv_capacity(limit, onnx / "llm", onnx / draft_subdir)
+                    if package["version"] == "0.12.1" else limit)
+        for subdirectory, flag in (("llm", "--specBase"), (draft_subdir, "--specDraft")):
+            run([package["onnx_builder"], "--onnxDir", str(onnx / subdirectory),
+                 "--engineDir", str(engine), flag, "--maxInputLen", str(min(limit, 512)),
+                 "--maxKVCacheCapacity", str(physical), "--maxBatchSize", "1",
+                 "--maxVerifyTreeSize", str(verify_size), "--maxDraftTreeSize", str(draft_size)])
     required = ("spec_base.engine", "spec_draft.engine", "base_config.json", "draft_config.json",
                 "embedding.safetensors", "tokenizer.json", "tokenizer_config.json",
                 "chat_template.jinja")
-    if package["version"] == "0.12.0":
+    if package["version"] in RELEASE_REVISIONS:
         from .ple import package_source
 
         package_source(engine / "base_config.json", source, checkpoint,

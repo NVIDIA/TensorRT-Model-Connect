@@ -1,0 +1,17 @@
+{
+  "name": "vela3-fast-backbone",
+  "hf_id": "vllm-sr/vela3-fast",
+  "hf_revision": "fa60e3aa41132c60bf05a84cabfdced39cb6d4f7",
+  "family": "ultrabert",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 192,
+  "bundle": "vela3-fast-backbone.bundle",
+  "testcases": [
+    {
+      "name": "vela3-fast-backbone",
+      "premerge": true
+    }
+  ]
+}

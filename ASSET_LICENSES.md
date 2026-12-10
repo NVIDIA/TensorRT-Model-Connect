@@ -49,6 +49,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/chinese_clip/tests/data/test_img.jpeg`
 - `families/idefics3/tests/data/test_img.jpeg`
 - `families/vilt/tests/data/test_img.jpeg`
+- `families/dab_detr/tests/data/vehicle.jpeg`
 - `families/deit/tests/data/test_img.jpeg`
 - `families/detr/tests/data/test_img.jpeg`
 - `families/depth_pro/tests/data/test_img.jpeg`
@@ -60,6 +61,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/dinov3/tests/data/test_img.jpeg`
 - `families/dpt/tests/data/test_img.jpeg`
 - `families/gemma3n/tests/data/test_img.jpeg`
+- `families/glpn/tests/data/vehicle.jpg`
 - `families/internvl/tests/data/test_img.jpeg`
 - `families/lance/tests/data/test_img.jpeg`
 - `families/llava_onevision/tests/data/test_img.jpeg`
@@ -95,6 +97,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/timm_resnet/tests/data/test_img.jpeg`
 - `families/timm_vgg/tests/data/test_img.jpeg`
 - `families/timm_vit/tests/data/test_img.jpeg`
+- `families/video_llava/tests/data/test_img.jpeg`
 - `families/videomae/tests/data/test_img.jpeg` (the E2E cuts a 16-frame
   camera pan of 224x224 crops from it)
 - `families/x_clip/tests/data/test_img.jpeg`
@@ -118,11 +121,14 @@ Byte-identical copies of that PNG are stored at:
 - `families/bridgetower/tests/data/test_img.png`
 - `families/convnextv2/tests/data/test_img.png`
 - `families/edgetam/tests/data/test_img.png`
+- `families/edgetam_video/tests/data/test_img.png`
 - `families/eomt/tests/data/test_img.png`
 - `families/ijepa/tests/data/test_img.png`
 - `families/mask2former/tests/data/test_img.png`
 - `families/maskformer/tests/data/test_img.png`
 - `families/minicpmv4_7/tests/data/test_img.png`
+- `families/mobilenet_v1/tests/data/test_img.png`
+- `families/neomme/tests/data/test_img.png`
 - `families/shieldgemma2/tests/data/test_img.png`
 - `families/tipsv2/tests/data/test_img.png`
 
@@ -146,6 +152,9 @@ distributed under the Apache License 2.0 with the rest of the project:
   `families/vitpose/tests/data/person.png`, used to test clothing detection.
 - `families/deepseek_ocr/tests/data/orc_test_img.jpeg` — screenshot of
   project source text created for OCR regression testing
+- `families/deepseek_vl/tests/data/blue-square.png` — synthetic blue shape drawn with Pillow
+- `families/deepseek_vl/tests/data/park-sign.png` — synthetic sign drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/glm_ocr/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the page the GLM-OCR E2E
   cases read
@@ -229,6 +238,8 @@ distributed under the Apache License 2.0 with the rest of the project:
   CC0 1.0 as documented by [scikit-image](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.chelsea).
   Byte-identical to [the scikit-image v0.25.2 fixture](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/chelsea.png).
 
+- `families/focalnet/tests/data/chelsea.png` — byte-identical copy of the BiT-50 Chelsea fixture above.
+
 ## Project overview media
 
 The following project overview images and animation were supplied by the
@@ -284,6 +295,7 @@ stored at:
 - `families/granite_speech5/tests/data/maintainer-recording-16k-mono.wav`
 - `families/nemotron3_diarization/tests/data/maintainer-recording-16k-mono.wav`
 - `families/voxtral/tests/data/probe_02_clean_16k_mono_no_resample.wav`
+- `families/xcodec/tests/data/speech_16k_mono.wav`
 
 The PersonaPlex fixture contains the same maintainer-owned spoken recording,
 converted to mono 24 kHz float32 for official-reference regression tests:
@@ -320,6 +332,7 @@ The following files are byte-identical PCM WAV conversions of utterance
 distributes as FLAC in SLR12 under the Creative Commons Attribution 4.0
 International license:
 
+- `families/data2vec_audio/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/glmasr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/granite_speech5/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/higgs_audio_v2_tokenizer/tests/data/librispeech-test-clean-6930-75918-0003.wav`
@@ -330,6 +343,7 @@ International license:
 - `families/qwen2_audio/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/qwen3_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/sew_d/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/voxtral/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/wav2vec2_bert/tests/data/librispeech-test-clean-6930-75918-0003.wav`
@@ -548,6 +562,12 @@ entry 1UBQ (wwPDB archive data, CC0 1.0):
 `families/wav2vec2_conformer/tests/data/speech.flac` is a lossless conversion of
 the Apache-2.0 Speech fixture cited in [Nemotron VoiceChat report audio](#nemotron-voicechat-report-audio).
 
+## SwiftFormer XS classification photograph
+
+- `families/swiftformer/tests/data/beagle.png` is a lossless RGB PNG encoding of
+  [Beagle-dog.jpg by Karen Arnold](https://commons.wikimedia.org/wiki/File:Beagle-dog.jpg),
+  released under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+
 ## TimeSformer video classification frames
 
 These eight frames were sampled at 4 fps from the 8-second point of
@@ -583,3 +603,6 @@ Stereo*, CVPR 2007.
 
 - `families/efficientloftr/tests/data/aloe-left.jpg` is a copy of `aloeL.jpg`.
 - `families/efficientloftr/tests/data/aloe-right.jpg` is a copy of `aloeR.jpg`.
+## SuperGlue image fixture
+
+The family owns the E2E fixture at `families/superglue/tests/data/astronaut.png`. It is NASA's photograph of astronaut Eileen Collins, distributed in the public domain with [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/astronaut.png). See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.astronaut).

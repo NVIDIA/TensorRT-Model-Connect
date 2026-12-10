@@ -97,7 +97,8 @@ and do not imply that CI executes the paired cases.
 
 ### Qwen3.6 / Qwen3.8 Edge-LLM execution
 
-Use `trtmc qwen3_8 build MODEL -o model.bundle`. Edge-enabled builds use the 0.12.0 SDK by default. Its family-owned
+Use `trtmc qwen3_8 build MODEL -o model.bundle`. Edge-enabled builds use the 0.12.0 SDK by default;
+to select 0.12.1 during migration, configure with `-DTRTMC_EDGELLM_RELEASE=0.12.1`. The family-owned
 routes include original and prepared dense 27B checkpoints. Use the
 [family CLI](../extend/family-cli.md) to select a companion explicitly:
 `--execution-variant dspark|dflash|dflash_tree|domino|domino_tree` and
@@ -256,21 +257,25 @@ family's options. `trtmc qwen3_5 build --help` works offline without
 a checkpoint or GPU imports. This uses the existing
 [family CLI protocol](../extend/family-cli.md), not an extension to the shared parser.
 
-Edge-enabled builds default to 0.12.0. To pin that SDK, configure
-`-DTRTMC_EDGELLM_RELEASE=0.12.0`, build with `--precision fp16`, and, if
-needed, supply `--edge-builder-python /absolute/path/to/python` to select
-a matching wheel or source installation. This does not replace the native SDK.
-The 2B, 4B and 9B ordinary FP16 text profiles, including their Base
+During migration, Edge-enabled builds default to 0.12.0. To select 0.12.1,
+configure a fresh build with `-DTRTMC_EDGELLM_RELEASE=0.12.1`, then build and
+install the SDK and matching Model Connect runner. Use `--precision fp16` and
+`--edge-builder-python /absolute/path/to/python` to select matching wheel- or
+source-installed Edge tools. The interpreter does not replace the native SDK;
+inspect the resulting bundle for `edge_llm.json` to distinguish offload from
+native fallback.
+
+With **0.12.0**, the 2B, 4B and 9B ordinary FP16 text profiles, including their Base
 checkpoints, passed the short reference and the greedy/sampled release checks.
 The 4B embedded MTP profile passed the short, long greedy and input-limit
 checks. The original 4B, 9B and 27B DFlash pairs passed the measured short
 and long greedy checks with both linear and top-k-four tree decoding. Some other
 ordinary text profiles remain runnable but miss sampled quality; see the
 family recipe below for the per-checkpoint results and tested scope.
-The prepared 4B NVFP4 target and its matching NVFP4 DFlash draft use the
-0.12 ONNX exporter (install the Edge Python `onnx` extra and configure
-`-DTRTMC_EDGELLM_ONNX=ON`). The native fallback preserves paired decoding
-without ONNX.
+The prepared 4B NVFP4 target and its matching NVFP4 DFlash draft use
+the direct builder on **0.12.1**. Only **0.12.0** needs the ONNX exporter
+(install the Edge Python `onnx` extra and configure
+`-DTRTMC_EDGELLM_ONNX=ON`). Native fallback preserves paired decoding without ONNX.
 For the 27B TP2 image case, the recipe also identifies a tested A100 pair
 where both Edge runners failed in prefill and MC selects native TensorRT.
 Use `--task images_text_to_text` for ordered images; the legacy single-image
@@ -325,9 +330,9 @@ DFlash companions, greedy DDTree, or the documented embedded NVFP4 MTP recipe.
 Visual bundles map the existing image and video Task interfaces directly to
 Edge preprocessing and runtime APIs. Shared model selection remains unchanged.
 
-To explicitly select the default Edge SDK, 0.12.0, configure
-`-DTRTMC_EDGELLM_RELEASE=0.12.0` on the target and install matching Python
-tools from PyPI or source. With 0.12.0, a documented JetSpec pair uses
+To use 0.12.1 during migration, configure `-DTRTMC_ENABLE_EDGELLM=ON` and
+`-DTRTMC_EDGELLM_RELEASE=0.12.1` on the target and install matching Python
+tools from PyPI or source. The current default remains 0.12.0. A documented JetSpec pair uses
 `--execution-variant jetspec --companion draft=PATH`; a DFlash draft is not
 interchangeable with a JetSpec draft.
 

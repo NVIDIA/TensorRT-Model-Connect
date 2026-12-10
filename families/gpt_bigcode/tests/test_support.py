@@ -16,7 +16,7 @@ def test_gpt_bigcode_resolves_one_text_continuation_owner():
     assert family == "gpt_bigcode"
     assert support.tasks == ("text_continuation",)
     assert support.default_task == "text_continuation"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_other_architectures_are_not_claimed():

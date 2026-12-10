@@ -76,6 +76,7 @@ const TASKS = {
   title_body_to_embedding: ['Title and body embedding', 'Natural Language Processing', 'feature-extraction', 'embed'],
   masked_text_to_token_scores: ['Masked text token scores', 'Natural Language Processing', 'fill-mask', 'encode'],
   text_pair_to_pretraining_relation_scores: ['Text-pair pretraining relation scores', 'Natural Language Processing', null, 'encode'],
+  text_region_features_to_pretraining_scores: ['Text and region pretraining scores', 'Multimodal', null, null],
   text_entity_pair_to_relation_scores: ['Entity-pair relation scores', 'Natural Language Processing', null, null],
   text_to_replaced_token_scores: ['Replaced-token scores', 'Natural Language Processing', null, 'encode'],
   text_prediction_positions_to_token_scores: ['Selected-position token scores', 'Natural Language Processing', null, 'encode'],

@@ -158,6 +158,12 @@ dimensions and coordinate meaning. Independent class probabilities may overlap;
 Core does not normalize them or reduce them to one label per cell. The C table
 is declared in `trtmc/features.h`.
 
+`TextRegionFeaturesToPretrainingScores` in `trtmc/features.hpp` accepts one
+tokenized text sequence and a matrix of caller-supplied visual region features.
+It returns raw vocabulary logits in text-then-region order and explicit labeled
+relation logits. The C table and borrowed-input lifetimes are documented in
+`trtmc/features.h`.
+
 Family Runtime returns `IModel::task_bindings()` records built with
 `bind<SharedTaskInterface>(*this, fields)`. Core Runtime retains the correctly
 adjusted interface address and immutable metadata snapshot, rather than testing

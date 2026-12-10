@@ -19,8 +19,10 @@ from ..openpi import POLICIES
 from tensorrt_model_connect.build import cmake_prefixes, detect_local_platform
 
 
-_RELEASE = "0.12.0"
-_REVISION = "513dcd18291e587c80928911a480761352f3c2d8"
+_REVISIONS = {
+    "0.12.0": "513dcd18291e587c80928911a480761352f3c2d8",
+    "0.12.1": "23aa9e4da4a549f15cf0357e0ab1b1d26071132e",
+}
 _LOG = logging.getLogger(__name__)
 
 
@@ -59,10 +61,11 @@ def _sdk_prefix() -> Path | None:
 
 
 def _tools(prefix, receipt, target, requested):
+    release = receipt["version"]
     if (
         receipt.get("schema_version") != 2
         or "release_revision" not in receipt
-        or receipt["release_revision"] not in (None, _REVISION)
+        or receipt["release_revision"] not in (None, _REVISIONS[release])
         or receipt.get("arch") != target["arch"]
         or target["sm"] not in receipt.get("architectures", ())
         or ".".join(str(receipt.get("cuda_version", "")).split(".")[:2]) != target["cuda_version"]
@@ -96,9 +99,9 @@ def _tools(prefix, receipt, target, requested):
         check=True,
         timeout=60,
     )
-    if json.loads(probe.stdout) != [_RELEASE, target["tensorrt_version"], "5.17.0"]:
+    if json.loads(probe.stdout) != [release, target["tensorrt_version"], "5.17.0"]:
         raise ValueError(
-            "Select an Edge 0.12.0 builder matching the local SDK with --edge-builder-python"
+            f"Select an Edge {release} builder matching the local SDK with --edge-builder-python"
         )
     return python, plugin
 
@@ -122,11 +125,12 @@ def try_build(request, writer, source: Path) -> bool:
         engine = staging / "engine"
         try:
             capability = json.loads((prefix / "share/trtmc/lerobot_pi05/edge-0.12.json").read_text())
-            if capability != {"edge_release": _RELEASE, "policies": sorted(POLICIES)}:
-                raise ValueError("Invalid installed Pi0.5 Edge runtime capability")
             receipt = json.loads(receipt_path.read_text())
-            if receipt.get("version") != _RELEASE:
-                raise ValueError(f"Pi0.5 requires the Edge {_RELEASE} SDK, got {receipt.get('version')}")
+            release = receipt.get("version")
+            if release not in _REVISIONS:
+                raise ValueError(f"Unsupported Pi0.5 Edge SDK version: {release}")
+            if capability != {"edge_release": release, "policies": sorted(POLICIES)}:
+                raise ValueError("Invalid installed Pi0.5 Edge runtime capability")
             target = detect_local_platform()
             python, plugin = _tools(prefix, receipt, target, getattr(request, "edge_builder_python", None))
             cmd = [str(python), "-I", "-c", "from tensorrt_edgellm.builder.cli import main; main()",
@@ -163,7 +167,7 @@ def try_build(request, writer, source: Path) -> bool:
         for asset in _ASSETS:
             with (engine / asset).open("rb") as src, writer.open_section("edge_llm/engine/" + asset) as dst:
                 shutil.copyfileobj(src, dst, length=1024 * 1024)
-        writer.add_json("edge_llm.json", {"version": 1, "edge_release": _RELEASE, "target": target,
+        writer.add_json("edge_llm.json", {"version": 1, "edge_release": release, "target": target,
                                         "edge_revision": receipt["release_revision"], "policy": name,
                                         "precision": "fp16", "artifacts": list(_ASSETS)})
         log_path.unlink()

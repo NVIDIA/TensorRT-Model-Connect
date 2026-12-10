@@ -16,15 +16,16 @@ trtmc nemotron_h build /models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 \
 ```
 
 To enable the Edge SDK, configure with `-DTRTMC_ENABLE_EDGELLM=ON`.
-This selects 0.12.0 by default. If the matching builder is in a separate
+During migration this selects 0.12.0 by default; add
+`-DTRTMC_EDGELLM_RELEASE=0.12.1` for 0.12.1. If the matching builder is in a separate
 wheel or source environment, add `--edge-builder-python /absolute/path/to/python`
 to the family build command. This selects the Python tools, not a different
 C++ runtime. Model Connect keeps its existing Transformers pin. An installed MC wheel
 used this setup to build Nano 4B BF16 on A30. Its packaged C++ runtime ran the
 bundle without the source checkpoint or a separate Edge SDK.
 
-For the RedHatAI Lightning 30B FP8 checkpoint, Edge 0.12.0 uses its
-checkpoint-direct builder and lowers the routed experts to FP16. This is a
+For the RedHatAI Lightning 30B FP8 checkpoint, Edge 0.12.0 and 0.12.1 use the
+checkpoint-direct builder and lower the routed experts to FP16. This is a
 mixed-precision engine, not an all-FP8 engine. The native fallback uses the
 checkpoint’s original scales to construct its TensorRT Q/DQ graph.
 
@@ -32,6 +33,43 @@ The listed Lightning companion modes are `dflash`, `dspark`, and
 `dspark_tree`. DFlash and DSpark tree require greedy generation; DSpark
 chain preserves supported sampling controls. Edge-backed paired execution builds
 both engines using the ONNX flow and never substitutes a base-only bundle.
+
+For **0.12.1 ordinary decoding**, Nano 4B BF16 and FP8 and Nano 9B v2
+unquantized, FP8 and NVFP4 passed short-answer, greedy and sampled generation
+through both the Edge and native Model Connect backends at capacity 256.
+The matching Edge executable also passed both long-answer checks on each
+of those five bundles. These five profiles used TensorRT 11.4.0.106:
+Edge ran on SM120, and native ran on SM120 except for the unquantized
+Nano 9B v2, which ran on SM86. On TensorRT 11.5.0.63 with CUDA 13.5,
+a fresh Nano 4B BF16 build on SM120 passed the same checks on both
+backends. The other four profiles were not requalified on that stack.
+These results do not cover other checkpoints or speculative decoding.
+
+On GB200, RedHatAI Lightning 30B FP8 also passed all three checks through
+Model Connect with Edge 0.12.1. Standalone Edge passed the greedy and
+sampled checks on the same engine. The existing native compiler failure
+on this profile is separate from the Edge result.
+
+For **0.12.1 Lightning 30B NVFP4** on GB300, ordinary decoding through
+Model Connect passed the short and greedy checks but missed the sampled
+accuracy gate. Standalone Edge passed the sampled check on the same engine.
+With the DFlash companion, the short and greedy checks passed. With DSpark
+chain, Model Connect passed the short, greedy and sampled checks; standalone
+Edge missed the sampled gate. DSpark tree passed the short and greedy
+checks. All three paired modes recorded draft verification.
+The ordinary sampled miss remains runnable and is not a qualified result.
+
+Nano 30B NVFP4 on 0.12.1 passed the short-answer check on GB300 but missed
+both long-answer gates through Model Connect and standalone Edge. It remains
+runnable; neither route is qualified for those checks.
+
+On GB300 with CUDA 13.4 and TensorRT 11.4.0.106, ordinary Super 120B
+NVFP4 at batch one, TP1 and capacity 256 failed in TensorRT tactic
+selection through both Model Connect and the standalone 0.12.1
+checkpoint-direct builder. Neither produced an engine. Model Connect
+rejects this automatic build on that compiler stack rather than retrying
+the known native serialization crash. This does not qualify the 0.12.1
+ONNX route, other capacities, or other compiler stacks.
 
 For **0.12.0 ordinary decoding**, both MC routes passed the short, greedy and
 sampled checks for Nano 4B BF16 (A30), Nano 4B FP8 and Nano 9B v2 FP8/NVFP4

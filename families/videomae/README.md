@@ -2,10 +2,17 @@
 
 This family builds the transformers VideoMAE pre-training model
 (`VideoMAEForPreTraining`, `MCG-NJU/videomae-base` in the manifest) as one
-float32 TensorRT engine for the `masked_video_text_to_video` Task: it
-reconstructs the masked tubes of a clip from the visible ones. Batch is 1.
-Precision is fp32, the checkpoint's own; other precisions and quantization are
-refused.
+TensorRT engine for the `masked_video_text_to_video` Task: it reconstructs the
+masked tubes of a clip from the visible ones. Batch is 1.
+
+The default precision is fp16: the encoder and decoder layers, the
+encoder-to-decoder projection and the pixel head run in fp16, while the tubelet
+embedding, the position tables, the mask token, the layer-norm statistics and
+the engine I/O stay float32. `--precision fp32` builds the checkpoint's own
+float32 engine (TF32 off). B200 / B300, TensorRT 11.4, one 16-frame clip with
+the pre-training mask: the fp16 engine takes 0.92 / 0.91 ms against 3.70 / 3.53
+ms for fp32 (4.0x / 3.9x) and its plan is 193 MiB against 369 MiB; on 75 held-out
+UCF101 clips its reconstruction loss is the fp32 engine's (0.6138).
 
 The engine runs the model as the reference does: the tubelet embedding of the
 whole clip, the encoder on the visible tubes only, then the decoder on the
@@ -48,6 +55,28 @@ The shared CLI has no command for this Task. Use the C or C++ SDK
 (`trtmc::MaskedVideoTextToVideo`); `tests/sdk_consumer.c` and
 `tests/sdk_consumer.cpp` are complete examples.
 
+## Quantization
+
+`--quantization fp8` quantizes the original checkpoint at build time; FP8
+weights are never stored. The query, key, value, attention output,
+intermediate and output projections of the 12 encoder and 4 decoder layers (96
+projections) get per-tensor FP8 weights (amax / 448, floor 2^-24) and static
+activation scales from `fp8_activation_scales.json`, calibrated with ModelOpt
+`FP8_DEFAULT_CFG` (max) on 128 masked clips of the `train` split of
+`sayakpaul/ucf101-subset` (`calibrate_fp8_scales.py`). The tubelet embedding,
+the position tables, the norms, the attention products, the encoder-to-decoder
+projection, the mask token and the pixel head are not quantized.
+
+| Build (TensorRT 11.4, one clip) | B200 | B300 | Plan |
+|---|---|---|---|
+| fp16 (default) | 0.916 ms | 0.910 ms | 193 MiB |
+| fp16 + FP8 | 0.877 ms (1.04x) | 0.817 ms (1.11x) | 108 MiB |
+
+On the 75 held-out clips of the subset's `test` split (16 frames every 4th
+frame, the pre-training tube mask) the reconstruction loss is 0.6201 against
+0.6138 for the fp32 and fp16 engines (+1.0 %), and no output is non-finite (also
+for flat, saturated and noise clips and for one visible or one masked tube).
+
 ## Not supported
 
 - `VideoMAEForVideoClassification` and `VideoMAEModel` checkpoints: they have no
@@ -56,8 +85,8 @@ The shared CLI has no command for this Task. Use the C or C++ SDK
 - Checkpoints whose targets are not normalized per tube (`norm_pix_loss` false),
   or with another activation, without the q and v biases, or with other than
   three channels.
-- Other clip lengths or frame sizes than the checkpoint's, batches, and
-  precisions other than fp32.
+- Other clip lengths or frame sizes than the checkpoint's, batches,
+  precisions other than fp16 and fp32, and quantization other than fp8.
 
 ## Checkpoint license and sources
 

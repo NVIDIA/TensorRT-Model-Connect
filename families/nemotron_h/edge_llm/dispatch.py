@@ -71,12 +71,12 @@ def _adapter_for(raw: dict, target: dict, precision: str):
     key = (target["os"], target["arch"], target["sm"], precision)
     # The documented compressed FP8 MoE lowering is new in the 0.12 direct builder.
     if ((raw.get("quantization_config") or {}).get("quant_method") == "compressed-tensors"
-            and edge_llm.selected_release() != "0.12.0"):
+            and edge_llm.selected_release() not in edge_llm.MODERN_RELEASES):
         return None
     if key in EDGE_DISPATCH:
         return EDGE_DISPATCH[key]
     if (target["os"] == "linux" and target["arch"] in {"aarch64", "x86_64"}
-            and edge_llm.selected_release() == "0.12.0"):
+            and edge_llm.selected_release() in edge_llm.MODERN_RELEASES):
         # Admission is not qualification. prepare checks the exact installed SM,
         # CUDA and TRT; an unsupported operator retries the unchanged native request.
         return edge_llm.prepare
@@ -198,12 +198,22 @@ def _check_native_route(request, raw: dict, target: dict | None, variant: str) -
         )
 
 
-def _no_ordinary_build_route(request, raw: dict, target: dict, precision: str) -> bool:
-    """This one ordinary profile also failed both official Edge 0.12 builders."""
+def _ordinary_build_failure(request, raw: dict, target: dict, precision: str) -> str | None:
+    """Report only the known failures of automatic routes on this compiler stack."""
+    if not (_compiler_profile(raw, precision, "ordinary") == ("Super 120B NVFP4", 103)
+            and edge_llm.sequence_length(request, raw) == 256 and _measured_native_stack(target, 103)):
+        return None
+    release = edge_llm.selected_release()
+    if release == "0.12.0":
+        failed = "both Edge builds failed in tactic selection"
+    elif release == "0.12.1":
+        failed = "the Edge checkpoint-direct build failed in tactic selection"
+    else:
+        return None
     return (
-        _compiler_profile(raw, precision, "ordinary") == ("Super 120B NVFP4", 103)
-        and edge_llm.sequence_length(request, raw) == 256 and _measured_native_stack(target, 103)
-        and edge_llm.selected_release() == "0.12.0"
+        "Nemotron Super 120B NVFP4 at capacity 256 has no usable automatic build route "
+        f"with Edge {release} on ARM64 SM103, CUDA 13.4 and TensorRT 11.4.0.106: "
+        f"{failed} and native serialization crashed."
     )
 
 
@@ -238,7 +248,7 @@ def build(request, writer, native) -> None:
             target = edge_llm.local_target()
             precision = source_quantization(request, raw)
             adapter = _adapter_for(raw, target, precision)
-            unavailable = adapter is not None and _no_ordinary_build_route(request, raw, target, precision)
+            unavailable = _ordinary_build_failure(request, raw, target, precision) if adapter else None
             if adapter is not None and not unavailable:
                 files, marker = adapter(request, raw, target, Path(directory), log_path)
         except Exception as error:
@@ -253,11 +263,7 @@ def build(request, writer, native) -> None:
         else:
             if unavailable:
                 log_path.unlink()
-                raise ValueError(
-                    "Nemotron Super 120B NVFP4 at capacity 256 has no usable automatic build route "
-                    "with Edge 0.12.0 on ARM64 SM103, CUDA 13.4 and TensorRT 11.4.0.106: "
-                    "both Edge builds failed in tactic selection and native serialization crashed."
-                )
+                raise ValueError(unavailable)
             if adapter is not None:
                 edge_llm.publish(request, writer, files, marker)
                 log_path.unlink()

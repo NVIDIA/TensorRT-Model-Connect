@@ -338,7 +338,15 @@ def _compare_detections(actual: dict, expected: list[dict]) -> tuple[list[dict],
     return native, worst_iou, worst_score, matching_labels
 
 
-def _record_outputs(tmp_path, image_path, actual, expected, worst_iou, worst_score, matching_labels):
+def _bounds(case: dict) -> tuple[float, float]:
+    """IoU floor and score tolerance of a case: its own ``min_iou`` and ``max_score_error``
+    when the manifest states them, else the fp32 defaults."""
+    return (float(case.get("min_iou", _MIN_IOU)),
+            float(case.get("max_score_error", _MAX_SCORE_ERROR)))
+
+
+def _record_outputs(tmp_path, image_path, actual, expected, worst_iou, worst_score, matching_labels,
+                    bounds=(_MIN_IOU, _MAX_SCORE_ERROR)):
     from PIL import Image, ImageDraw
 
     views = []
@@ -361,8 +369,8 @@ def _record_outputs(tmp_path, image_path, actual, expected, worst_iou, worst_sco
     scope = "independent_reference"
     checks = [
         ("detection_count", "Detection count", len(actual), "==", len(expected)),
-        ("min_iou", "Minimum matched box IoU", worst_iou, ">=", _MIN_IOU),
-        ("max_score_delta", "Maximum matched score error", worst_score, "<=", _MAX_SCORE_ERROR),
+        ("min_iou", "Minimum matched box IoU", worst_iou, ">=", bounds[0]),
+        ("max_score_delta", "Maximum matched score error", worst_score, "<=", bounds[1]),
         ("labels", "Exact matched labels", matching_labels, "==", len(expected)),
     ]
     import operator
@@ -401,8 +409,10 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("native", actual)
     record_evidence("reference", expected)
     detections, iou, error, matching_labels = _compare_detections(actual, expected)
+    min_iou, max_error = _bounds(case)
     if evidence_enabled():
-        _record_outputs(tmp_path, image, detections, expected, iou, error, matching_labels)
-    assert iou >= _MIN_IOU, f"minimum matched IoU {iou} < {_MIN_IOU}"
-    assert error <= _MAX_SCORE_ERROR, f"maximum matched score error {error} > {_MAX_SCORE_ERROR}"
+        _record_outputs(tmp_path, image, detections, expected, iou, error, matching_labels,
+                        (min_iou, max_error))
+    assert iou >= min_iou, f"minimum matched IoU {iou} < {min_iou}"
+    assert error <= max_error, f"maximum matched score error {error} > {max_error}"
     assert matching_labels == len(expected), "matched detection labels differ"

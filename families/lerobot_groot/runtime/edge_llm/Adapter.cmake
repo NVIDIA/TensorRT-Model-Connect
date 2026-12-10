@@ -23,7 +23,8 @@ function(_groot_install_capability enabled)
   install(CODE "${_script}" COMPONENT sdk EXCLUDE_FROM_ALL)
 endfunction()
 
-if(NOT TRTMC_EDGELLM_RELEASE STREQUAL "0.12.0" OR NOT TARGET TensorRTEdgeLLM::Core)
+set(_groot_edge_releases "0.12.0" "0.12.1")
+if(NOT TRTMC_EDGELLM_RELEASE IN_LIST _groot_edge_releases OR NOT TARGET TensorRTEdgeLLM::Core)
   _groot_install_capability(0)
   return()
 endif()
@@ -35,7 +36,8 @@ get_filename_component(_groot_libdir "${TensorRTEdgeLLM_DIR}/../.." ABSOLUTE)
 set(_groot_lib "${_groot_libdir}/libgr00tExperimental.a")
 # A partial policy installation must leave the native family usable. Check the runtime
 # API and the policy-specific headers it includes from the same SDK.
-foreach(_groot_file IN ITEMS "${_groot_lib}" "${_groot_include}/runtime/gr00tRuntime.h"
+foreach(_groot_file IN ITEMS "${_groot_lib}"
+    "${_groot_prefix}/include/tensorrt_edgellm/common/trtInterop.h" "${_groot_include}/runtime/gr00tRuntime.h"
     "${_groot_include}/action/gr00tPolicy.h" "${_groot_include}/action/gr00tPolicyRunner.h"
     "${_groot_include}/multimodal/gr00tVisualRunner.h")
   if(NOT EXISTS "${_groot_file}" OR IS_DIRECTORY "${_groot_file}")
@@ -50,8 +52,11 @@ target_sources(trtmc_model_lerobot_groot PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/device_link.cu"
 )
 target_compile_definitions(trtmc_model_lerobot_groot PRIVATE TRTMC_GROOT_EDGE_012=1)
+if(TRTMC_EDGELLM_RELEASE STREQUAL "0.12.1")
+  target_compile_definitions(trtmc_model_lerobot_groot PRIVATE TRTMC_GROOT_EDGE_PATCH_1=1)
+endif()
 target_include_directories(trtmc_model_lerobot_groot SYSTEM PRIVATE
-  "${_groot_include}" "${_groot_prefix}/include/tensorrt_edgellm")
+  "${_groot_prefix}/include" "${_groot_include}" "${_groot_prefix}/include/tensorrt_edgellm")
 target_link_libraries(trtmc_model_lerobot_groot PRIVATE "${_groot_lib}" TensorRTEdgeLLM::Core)
 # The archive includes relocatable device code; the device link must match the SDK architecture
 # (including architecture-specific suffixes), not just the numeric compute capability.
@@ -66,5 +71,5 @@ add_custom_command(TARGET trtmc_model_lerobot_groot POST_BUILD
   VERBATIM
 )
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/edge-0.12.json"
-  "{\"edge_release\":\"0.12.0\",\"policy\":\"libero_sim\"}\n")
+  "{\"edge_release\":\"${TRTMC_EDGELLM_RELEASE}\",\"policy\":\"libero_sim\"}\n")
 _groot_install_capability(1)

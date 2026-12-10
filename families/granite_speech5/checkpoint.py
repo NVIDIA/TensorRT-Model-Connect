@@ -146,6 +146,10 @@ class Checkpoint:
             if stored != shape:
                 raise NotImplementedError(f"granite_speech5 tensor {name} has shape {stored}, not {shape}")
 
+    def names(self) -> set[str]:
+        """Every tensor name the checkpoint holds."""
+        return set(self._map)
+
     def tensor(self, name: str) -> np.ndarray:
         """A floating tensor as float32 (exact for BF16 and FP16 values); refused unless every value is finite."""
         if name.endswith(_COUNTER):

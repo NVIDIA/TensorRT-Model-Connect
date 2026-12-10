@@ -35,9 +35,10 @@ and pads frames and uses its own quantile statistics, not LeRobot's processor
 statistics. In particular, a 50-step LeRobot LIBERO bundle is not a fallback
 for the 10-step openpi LIBERO policy.
 
-When the installed family runtime includes the **matching Pi0.5 Edge 0.12.0
-add-on**, `--edge-builder-python /absolute/path/to/python` can select the
-isolated Edge builder interpreter. The base Edge SDK alone does not provide
+When the installed family runtime includes the **Pi0.5 Edge add-on for the
+same release as the Python builder**, use
+`--edge-builder-python /absolute/path/to/python` to select the isolated Edge
+builder interpreter. The base Edge SDK alone does not provide
 that add-on. Without it the family builds the same FP16 openpi policy with
 native TensorRT. The bundle itself requires no checkpoint or Python for inference.
 For offline native builds, stage the matching `assets/norm_stats.json` and

@@ -10,5 +10,5 @@ describe = family_support(
     architectures=("GPTBigCodeForCausalLM",),
     tasks=("text_continuation",),
     default_task="text_continuation",
-    default_precision="fp32",
+    default_precision="fp16",
 )

@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# NeoMME reference model, processor, and BPE tokenizer (introduced after transformers 5.2.0).
+transformers==5.22.2
+tokenizers==0.23.3
+huggingface-hub==1.33.0
+safetensors>=0.8
+numpy>=1.24,<2.5
+Pillow==13.0.0

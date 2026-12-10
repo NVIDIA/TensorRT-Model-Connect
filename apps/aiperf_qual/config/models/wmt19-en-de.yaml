@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/fsmt/reference/adapter.py
+  requirements: families/fsmt/requirements.txt
+  mode: eager
+absolute: [wmt19_en_de]
+benchmarks:
+  wmt19_en_de:
+    suite: newstest2019-en-de
+    suite_definition: newstest2019-en-de
+    metric: chrf
+    gate: {margin: 1.0}
+performance:
+  suite: {from_benchmark: newstest2019-en-de}

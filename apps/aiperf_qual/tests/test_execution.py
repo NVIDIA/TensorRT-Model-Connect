@@ -15,10 +15,11 @@ def same_work(mine, theirs):
                             {"work": [theirs] if theirs is not None else []}) is None
 
 
-def raw(index, ms, tokens=32, **extra):
+def raw(index, ms, tokens=32, *, reference_device=None, **extra):
     return {"metadata": {"session_num": index, "benchmark_phase": "profiling"}, "status": 200,
             "payload": {"request": {"prompt": str(index)}}, "responses": [{"text": json.dumps({
-                "trtmc_timing": {"model_call_ms": ms}, "trtmc_observation": {"output_tokens": tokens}})}], **extra}
+                "trtmc_timing": {"model_call_ms": ms, "reference_device": reference_device},
+                "trtmc_observation": {"output_tokens": tokens}})}], **extra}
 
 
 def identity(side, **extra):
@@ -34,6 +35,21 @@ def collect(session, side, rows, units=None, **extra):
 def new_session(tmp_path):
     return execution.Session(tmp_path, {"warmup": 1}, lambda: 0,
                              lambda obs: judge.work_signature("generate", obs), same_work)
+
+
+def test_cpu_reference_keeps_raw_timing_without_a_gpu_speedup(tmp_path):
+    evidence = new_session(tmp_path)
+    collect(evidence, "candidate", [raw(0, 10)])
+    collect(evidence, "reference", [raw(0, 20, reference_device="cpu")])
+
+    result, = evidence.natural_performance()
+    assert not result["comparable"] and "native CPU reference" in " ".join(result["reasons"])
+    assert result["candidate"]["p50_ms"] == 10 and result["reference"]["p50_ms"] == 20
+    assert not {"speedup", "natural_task_speedup", "total_time_speedup"} & result.keys()
+
+    timed = judge.judge_performance({"p50_ms": 10}, {"p50_ms": 20, "reference_devices": ["cpu"]},
+                                    margin_percent=5, max_ci_percent=5, outputs_match=True, output_reason="match")
+    assert timed["light"] == "white" and "speedup" not in timed
 
 
 @pytest.mark.parametrize("busy", [None, 20, 100])

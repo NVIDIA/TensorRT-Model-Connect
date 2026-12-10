@@ -19,7 +19,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-from .reference import greedy_gaps, load_reference, reference_ids
+from families.longt5.reference.model import greedy_gaps, load_reference, reference_ids
 from .tokenizer_parity import check_tokenizer
 
 

@@ -93,9 +93,11 @@ def _bias(ckpt: Checkpoint, name: str, present: bool):
 def _feed_forward(g: Graph, ckpt: Checkpoint, cfg: GraniteSpeech5Config, normed: trt.ITensor,
                   base: str) -> trt.ITensor:
     bias = cfg.encoder.feed_forward_bias
-    inner = g.linear(normed, ckpt.tensor(base + ".linear1.weight"), _bias(ckpt, base + ".linear1.bias", bias))
+    inner = g.linear(normed, ckpt.tensor(base + ".linear1.weight"), _bias(ckpt, base + ".linear1.bias", bias),
+                     name=base + ".linear1")
     activated = g.cast(g.silu32(inner), g.work)
-    return g.linear(activated, ckpt.tensor(base + ".linear2.weight"), _bias(ckpt, base + ".linear2.bias", bias))
+    return g.linear(activated, ckpt.tensor(base + ".linear2.weight"), _bias(ckpt, base + ".linear2.bias", bias),
+                    name=base + ".linear2")
 
 
 def attend(g: Graph, query: trt.ITensor, key: trt.ITensor, value: trt.ITensor, table: trt.ITensor,
@@ -125,7 +127,7 @@ def _attention(g: Graph, ckpt: Checkpoint, cfg: GraniteSpeech5Config, normed: tr
     padded_rows = g.mul(blocks, g.i64([context]))
 
     def split(name: str) -> trt.ITensor:
-        projected = g.wide(g.linear(normed, ckpt.tensor(f"{base}.{name}.weight")))
+        projected = g.wide(g.linear(normed, ckpt.tensor(f"{base}.{name}.weight"), name=f"{base}.{name}"))
         rows = g.rows(projected, padded_rows, mode=trt.SampleMode.FILL)
         return g.transpose(g.reshape(rows, (-1, context, heads, width)), (0, 2, 1, 3))
 
@@ -137,7 +139,8 @@ def _attention(g: Graph, ckpt: Checkpoint, cfg: GraniteSpeech5Config, normed: tr
                       g.reshape(valid, (-1, 1, 1, context)))
     rows = g.reshape(g.transpose(attended, (0, 2, 1, 3)), (-1, e.attention_width))
     rows = g.rows(rows, frames)
-    return g.linear(g.cast(rows, g.work), ckpt.tensor(base + ".o_proj.weight"), ckpt.tensor(base + ".o_proj.bias"))
+    return g.linear(g.cast(rows, g.work), ckpt.tensor(base + ".o_proj.weight"), ckpt.tensor(base + ".o_proj.bias"),
+                    name=base + ".o_proj")
 
 
 def _convolution(g: Graph, ckpt: Checkpoint, cfg: GraniteSpeech5Config, normed: trt.ITensor, base: str,
@@ -146,7 +149,7 @@ def _convolution(g: Graph, ckpt: Checkpoint, cfg: GraniteSpeech5Config, normed: 
     e = cfg.encoder
     channels, size = e.conv_channels, e.conv_kernel_size
     up = g.wide(g.linear(normed, ckpt.tensor(base + ".pointwise_lin1.weight"),
-                         ckpt.tensor(base + ".pointwise_lin1.bias")))
+                         ckpt.tensor(base + ".pointwise_lin1.bias"), name=base + ".pointwise_lin1"))
     frames = g.dim(up, 0)
     half = g.concat([frames, g.i64([channels])], 0)
     gated = g.mul(g.slice(up, (0, 0), half), g.sigmoid32(g.slice(up, (0, channels), half)))
@@ -171,7 +174,7 @@ def _convolution(g: Graph, ckpt: Checkpoint, cfg: GraniteSpeech5Config, normed: 
                           g.constant(shift, trt.float32, (1, channels, 1, 1)))
     rows = g.transpose(g.reshape(g.silu32(normed_planes), (channels, -1)), (1, 0))
     return g.linear(g.cast(rows, g.work), ckpt.tensor(base + ".pointwise_lin2.weight"),
-                    ckpt.tensor(base + ".pointwise_lin2.bias"))
+                    ckpt.tensor(base + ".pointwise_lin2.bias"), name=base + ".pointwise_lin2")
 
 
 def _block(g: Graph, ckpt: Checkpoint, cfg: GraniteSpeech5Config, x: trt.ITensor, base: str,
