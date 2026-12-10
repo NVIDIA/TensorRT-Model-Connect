@@ -35,6 +35,9 @@ BpeTokenizer tokenizer() {
     const auto eos = nlohmann::json{
         {"id", 156892},        {"content", "<eos>"}, {"special", true}, {"single_word", false},
         {"normalized", false}, {"lstrip", false},    {"rstrip", false}};
+    auto mask = eos;
+    mask["content"] = "<mask>";
+    mask["id"] = 156895;
     return BpeTokenizer(
         {{"model",
           {{"type", "BPE"},
@@ -43,7 +46,7 @@ BpeTokenizer tokenizer() {
            {"vocab", vocab},
            {"merges", nlohmann::json::array()}}},
          {"normalizer", {{"type", "NFC"}}},
-         {"added_tokens", nlohmann::json::array({eos})},
+         {"added_tokens", nlohmann::json::array({eos, mask})},
          {"pre_tokenizer", {{"pretokenizers", nlohmann::json::array({split, bytes})}}}});
 }
 class Engine final : public ITrtModule {
@@ -135,6 +138,9 @@ void exercise() {
         }
         throw std::runtime_error("invalid request accepted");
     };
+    const int32_t masked[] = {120, 156895};
+    reject({Span<const int32_t>{masked}}, quality);
+    reject({std::string_view{"x<mask>"}}, quality);
     const int32_t invalid[] = {157184};
     reject({Span<const int32_t>{invalid}}, quality);
     for (const internal::ConfigEntry bad :
