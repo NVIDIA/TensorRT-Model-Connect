@@ -10,6 +10,9 @@
 #include <stdexcept>
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    const auto task = context.reader.info().task;
+    if (task != "vision_language_generation" && task != trtmc::internal::IImagesTextToText::kTask)
+        throw std::invalid_argument("granite4_vision requires an image-conditioned text bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("granite4_vision does not support --kv-cache-size");
     auto section = [&](const char* name) {
@@ -25,12 +28,15 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         json.at("eos_token_id") != 100257)
         throw std::invalid_argument("granite4_vision unsupported runtime schema");
     trtmc::granite4_vision::Config config;
-    config.capacity = json.at("capacity");
-    config.hidden_size = json.at("hidden_size");
-    config.vocab_size = json.at("vocab_size");
-    config.image_token_id = json.at("image_token_id");
-    config.eos_token_id = json.at("eos_token_id");
-    config.feature_layers = json.at("feature_layers").get<std::vector<int>>();
+    config.primary_task = task;
+    const auto& hidden = json.at("hidden_size");
+    if (!hidden.is_number_integer() || hidden <= 0 || hidden > INT32_MAX ||
+        json.at("capacity") != config.capacity || json.at("vocab_size") != config.vocab_size)
+        throw std::invalid_argument("granite4_vision unsupported text profile");
+    config.hidden_size = hidden.get<int>();
+    config.feature_layers = {9, 6, 3, 0, 12, 15, 18, 21};
+    if (json.at("feature_layers") != config.feature_layers)
+        throw std::invalid_argument("granite4_vision unsupported feature layers");
     config.mean = json.at("image_mean").get<std::vector<float>>();
     config.standard_deviation = json.at("image_std").get<std::vector<float>>();
     if (config.mean != std::vector<float>{.5F, .5F, .5F} ||
