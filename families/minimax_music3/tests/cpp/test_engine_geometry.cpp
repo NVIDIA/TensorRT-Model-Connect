@@ -9,6 +9,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <random>
 #include <unordered_map>
 
 namespace {
@@ -67,7 +68,8 @@ class Words final : public ITokenizer {
   public:
     mutable int calls = 0;
     std::vector<int32_t> ids{1, 2, 3};
-    std::vector<int32_t> encode(const std::string&) const override {
+    std::size_t max_input_bytes_per_token() const noexcept override { return 64; }
+    std::vector<int32_t> encode(const std::string&, std::size_t) const override {
         ++calls;
         return ids;
     }
@@ -83,11 +85,16 @@ class Stage final : public ITrtModule {
     Fault fault = Fault::shape;
     int calls = 0;
     float conditioned_depth = 0.F;
+    std::vector<float> diffusion_noise;
     void add(std::string name, bool input, Shape shape, DType type = DType::kFloat32) {
         bindings[name] = {name, std::move(shape), type, input};
     }
     TensorMap forward(const TensorMap& inputs) override {
         ++calls;
+        if (inputs.count("timestep")) {
+            const auto* latents = static_cast<const float*>(inputs.at("latents").data);
+            diffusion_noise.push_back(latents[0]);
+        }
         if (auto it = inputs.find("hidden_states"); it != inputs.end()) {
             const auto* values = static_cast<const float*>(it->second.data);
             conditioned_depth = values[2];
@@ -297,6 +304,19 @@ void run() {
                 f.depth->calls == 0 && f.encoder->calls == 0 && f.dit->calls == 0 &&
                 f.vocoder->calls == 0,
             "oversized combined lyrics and caption reached the tokenizer or an engine");
+    const std::string too_wide(8192, 'x');
+    const auto rejects_before_encode = [&](auto&& invoke) {
+        try {
+            invoke();
+        } catch (const internal::ConfigError&) {
+            return f.words->calls == 0 && f.lm->calls == 0;
+        }
+        return false;
+    };
+    require(rejects_before_encode([&] { (void)p->run({too_wide}, {}); }) &&
+                rejects_before_encode([&] { (void)p->generate_audio(too_wide, {}); }) &&
+                rejects_before_encode([&] { (void)p->generate_audio(large, {}); }),
+            "both entry points must reject oversized prompts before BPE");
     const auto call = [&] { return p->run({"[verse] x"}, {}); };
     f.words->ids.assign(1024, 1);
     bool too_many_tokens = false;
@@ -309,11 +329,24 @@ void run() {
                 f.dit->calls == 0 && f.vocoder->calls == 0,
             "prompt exceeding the real decoder cache reached inference");
     f.words->ids = {1, 2, 3};
+    // Text following a leading structure tag is removed by the trained formatter.
+    require(!p->run({"[verse] " + too_wide}, {}).samples.empty(),
+            "source bounds must use the retained prompt when estimating tokens");
     const auto result = call();
     require(result.samples == std::vector<float>{.25F, -.25F, .25F, -.25F} && result.channels == 2,
             "five-stage provider must produce exact interleaved samples");
     require(f.encoder->conditioned_depth == static_cast<float>(f.depth->calls - 1),
             "condition encoder must observe the last depth state before frame embedding");
+    for (const std::int64_t seed : {-2, -1, 0}) {
+        const internal::ConfigEntry option[] = {{"seed", seed}};
+        f.dit->diffusion_noise.clear();
+        require(!p->run({"[verse] x"}, option).samples.empty(), "seeded call failed");
+        std::mt19937_64 expected_rng(static_cast<std::uint64_t>(seed));
+        std::normal_distribution<float> normal(0.F, 1.F);
+        require(!f.dit->diffusion_noise.empty() &&
+                    f.dit->diffusion_noise.front() == normal(expected_rng),
+                "the first diffusion window must use the original signed seed modulo 2^64");
+    }
     for (auto [stage, name] :
          std::vector<std::pair<Stage*, std::string>>{{f.lm, "logits"},
                                                      {f.lm, "hidden_state"},
