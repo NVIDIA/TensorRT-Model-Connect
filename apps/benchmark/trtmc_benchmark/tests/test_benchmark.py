@@ -820,6 +820,50 @@ def test_external_token_and_media_payloads_use_real_task_adapters(task, asset_ke
     assert all(direct[k] == value for k, value in records[-1]["request"].items())
 
 
+@pytest.mark.parametrize("task,original,canonical", [
+    ("images_text_to_text", "test_image", "image_path"),
+    ("audio_text_to_text", "test_input_audio", "audio_path"),
+])
+def test_external_canonical_media_replaces_legacy_template_asset(task, original, canonical, tmp_path, capsys):
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    available = tmp_path / "present"
+    available.touch()
+    missing = tmp_path / "absent"
+    data = tmp_path / "records.json"
+    args = ["run", "--model", "external", "--manifest-root", str(root), "--bundle", str(bundle),
+            "--data", str(data), "--no-build", "--dry-run"]
+
+    def stage(template, external):
+        manifest.write_text(json.dumps({
+            "name": "external", "family": "example", "task": task, "bundle": "model.bundle",
+            "precision": "fp32", "testcases": [{"name": "media", "prompt": "Describe.", original: str(template)}],
+        }))
+        data.write_text(json.dumps([{"request": {canonical: str(external)}}]))
+
+    stage(missing, available)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)[0]["request"][canonical] == str(available)
+    stage(available, missing)
+    with pytest.raises(SystemExit):
+        main(args)
+    message = capsys.readouterr().err
+    assert "requires an audio input" in message or f"asset does not exist: {missing}" in message
+
+
+@pytest.mark.parametrize("bad", [None, 4, "12", [True], [1.25]])
+def test_masked_token_records_require_integer_arrays(bad, tmp_path):
+    request = {"token_ids": [1, 2], "attention_mask": [1, 1], "segment_ids": [0, 0],
+               "prediction_positions": [0], "blocked_attention": [0, 1]}
+    for field in request:
+        with pytest.raises(BenchmarkError, match=field):
+            resolve_task_case("text_prediction_positions_to_token_scores",
+                              {"name": "malformed", "inputs": {**request, field: bad}}, tmp_path)
+
+
 def test_tracking_and_pose_rates_count_actual_output_units() -> None:
     masks = reduce_metrics("track_masks", [{"runtime_e2e_wall_ms": 100.0, "tracked_frames": 5, "mask_elements": 30}])
     assert masks["frames_per_s"] == 50.0 and masks["mask_elements_per_s"] == 300.0

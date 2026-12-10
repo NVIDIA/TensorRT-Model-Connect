@@ -334,6 +334,16 @@ def resolve_case(
         if not isinstance(nested, Mapping):
             raise BenchmarkError("testcase inputs must be an object")
         selected["inputs"] = dict(nested)
+        # Explicit media replaces the manifest asset, even when the old manifest
+        # uses a different spelling for the same input.
+        media = {
+            "images_text_to_text": ("image_path", "test_image", "image"),
+            "audio_text_to_text": ("audio_path", "test_input_audio", "audio", "speech_source_relative_path"),
+        }.get(task, ())
+        if media and media[0] in external_request:
+            for spelling in media:
+                selected.pop(spelling, None)
+                selected["inputs"].pop(spelling, None)
         for key, value in external_request.items():
             if key == "config" or (key in testcase and key not in nested):
                 selected[key] = value
