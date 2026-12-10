@@ -6,6 +6,7 @@
 
 #include <array>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 namespace {
 using namespace trtmc;
@@ -136,6 +137,8 @@ void exercise() {
     };
     const int32_t invalid[] = {157184};
     reject({Span<const int32_t>{invalid}}, quality);
+    const internal::ConfigEntry too_large{"threshold", std::numeric_limits<double>::max()};
+    reject({std::string_view{"x"}}, {&too_large, 1});
     const internal::ConfigEntry mode{"generation_mode", std::string_view{"ar"}};
     reject({std::string_view{"x"}}, {&mode, 1});
     const internal::ConfigEntry chat{"use_chat_template", true};

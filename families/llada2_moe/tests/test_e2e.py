@@ -181,14 +181,22 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "llada2_moe"
     assert (runtime / "libtrtmc_model_llada2_moe.so").is_file()
-    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    helper_build = [
-        "cmake", "--build", str(native_build), "--target",
-        "llada2_moe_tokenizer", "llada2_moe_e2e",
-    ]
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    targets = ["llada2_moe_tokenizer", "llada2_moe_e2e", "test_llada2_moe_sdk"]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit)
+    elif (runtime / "trtmc").is_file():
+        binary = runtime / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
     with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
+        if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+            command = ["cmake", "--build", str(native_build), "--target", *targets]
+            record_evidence("commands", {"argv": command})
+            subprocess.run(command, check=True, timeout=1800)
+        for executable in (binary, *(native_build / target for target in targets)):
+            assert executable.is_file() and os.access(executable, os.X_OK), executable
     with evidence_stage("reference_math"):
         check_small_math(root)
     with evidence_stage("tokenizer"):
@@ -257,7 +265,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                                 str(fixture), language], check=True, timeout=600)
     with evidence_stage("cli"):
         command = [
-            os.environ["TRTMC_BINARY"],
+            str(binary),
             "run",
             str(bundle),
             "--runtime-root",
