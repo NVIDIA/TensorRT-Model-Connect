@@ -595,6 +595,7 @@ the Apache-2.0 Speech fixture cited in [Nemotron VoiceChat report audio](#nemotr
 - `families/swiftformer/tests/data/beagle.png` is a lossless RGB PNG encoding of
   [Beagle-dog.jpg by Karen Arnold](https://commons.wikimedia.org/wiki/File:Beagle-dog.jpg),
   released under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+- `families/videomt/tests/data/beagle.png` is a byte-identical copy.
 
 ## TimeSformer video classification frames
 
