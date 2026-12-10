@@ -14,6 +14,7 @@
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -31,14 +32,15 @@ std::string quote(const std::string& value) {
         output += c == '\'' ? "'\\''" : std::string(1, c);
     return output + "'";
 }
-void bundle(const std::filesystem::path& path, const std::string& task, const std::string& family) {
+void bundle(const std::filesystem::path& path, const std::string& task, const std::string& family,
+            const Json& sections = Json::object()) {
     const auto header = Json{
         {"format", 1},
         {"family", family},
         {"task", task},
         {"backend", "fake"},
         {"sections",
-         Json::object()}}.dump();
+         sections}}.dump();
     std::ofstream output(path, std::ios::binary);
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.write("BUNDLE\x01\x00", 8);
@@ -54,6 +56,72 @@ void image(const std::filesystem::path& path, int width, unsigned char red, int 
         output.put(static_cast<char>(red));
         output.put(0);
         output.put(0);
+    }
+}
+
+void decision_serving(const std::string& worker, const std::filesystem::path& runtime) {
+    const auto folder = runtime / "decision_serve";
+    std::filesystem::create_directories(folder);
+    const auto model = folder / "model.bundle", startup = folder / "startup.json";
+    const auto requests = folder / "requests.jsonl", replies = folder / "replies.jsonl";
+    const auto pixel = folder / "red.ppm";
+    image(pixel, 1, 92);
+    const Json record{{"document", R"({"state":"ok"})"}};
+    Json visual = record;
+    visual["image_paths"] = {pixel.string()};
+    const char* text_task = "decision_record_to_scored_answers";
+    const char* visual_task = "visual_decision_record_to_scored_answers";
+    for (const std::string capabilities : {"visual-only", "record-only", "both", "both-explicit"}) {
+        const bool has_record = capabilities != "visual-only",
+                   has_visual = capabilities != "record-only";
+        const bool fixed_visual = capabilities == "both-explicit";
+        const auto sections =
+            has_record ? Json::object() : Json{{"visual_only", {{"offset", 0}, {"length", 0}}}};
+        bundle(model, has_visual ? visual_task : text_task, "decision_fixture", sections);
+        Json initial{{"schema_version", 2},
+                     {"bundle", model.string()},
+                     {"runtime_root", runtime.string()},
+                     {"operation", "decide"},
+                     {"request", Json::object()}};
+        if (fixed_visual)
+            initial["selected_task"] = visual_task;
+        std::ofstream(startup) << initial;
+        {
+            std::ofstream file(requests);
+            for (const auto* id : {"visual", "record", "visual-again"}) {
+                file << Json{{"id", id},
+                             {"request", std::string_view(id) == "record" ? record : visual}}
+                     << '\n';
+            }
+        }
+        const auto command = quote(worker) + " --serve " + quote(startup.string()) + " < " +
+                             quote(requests.string()) + " > " + quote(replies.string());
+        const int status = std::system(command.c_str());
+        std::ifstream file(replies);
+        Json reply;
+        file >> reply;
+        check(status == 0 && reply.value("event", "") == "ready",
+              "empty startup accepts this bundle's decision capabilities");
+        if (status != 0)
+            continue;
+        check(reply.at("selected_task") == (has_record && !fixed_visual ? text_task : visual_task),
+              "ready reports a bound decision Task");
+        for (const auto* id : {"visual", "record", "visual-again"}) {
+            file >> reply;
+            const bool image_request = std::string_view(id) != "record";
+            const bool supported = image_request ? has_visual : has_record && !fixed_visual;
+            check(reply.at("id") == id && reply.at("ok") == supported,
+                  "each live request checks its own modality");
+            if (supported) {
+                const auto& out = reply.at("observation");
+                check(out.at("response") == Json{{"state", "ok"}} &&
+                          out.at("questions") == (image_request ? 3 : 2),
+                      "correct decision output after startup or an unsupported request");
+                if (image_request)
+                    check(out.at("scores").back().at("logits") == Json::array({92}),
+                          "first real image reaches visual execution");
+            }
+        }
     }
 }
 
@@ -249,6 +317,7 @@ int main(int argc, char** argv) {
     }
     try {
         const std::filesystem::path runtime(argv[2]);
+        decision_serving(argv[1], runtime);
         image_artifacts(argv[1], runtime);
         const auto model = runtime / "benchmark_remaining.bundle";
         const auto input = runtime / "benchmark_remaining_request.json";
