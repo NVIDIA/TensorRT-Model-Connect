@@ -1,0 +1,218 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Build and run the public speech Task against the pinned upstream waveform."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.variant_coverage import covers_variant
+
+from .selection import selectors
+
+MANIFEST = json.loads((Path(__file__).parent / "manifests/clvp-fp32.json").read_text())
+CASE = MANIFEST["testcases"][0]
+
+
+def pytest_generate_tests(metafunc):
+    if "case_name" not in metafunc.fixturenames:
+        return
+    model_filters, case_filters = selectors(metafunc.config)
+    name = CASE["name"]
+    model_selected = bool({"clvp", MANIFEST["name"], name} & model_filters)
+    if model_selected and case_filters and name not in case_filters:
+        raise pytest.UsageError(f"CLVP has no selected testcase: {sorted(case_filters)}")
+    if not model_filters and not case_filters:
+        selected = [
+            pytest.param(name, marks=pytest.mark.skip(reason="select the GPU E2E explicitly"))
+        ]
+    elif (not model_filters or model_selected) and (not case_filters or name in case_filters):
+        selected = [name]
+    else:
+        selected = []
+    metafunc.parametrize("case_name", selected)
+
+
+@covers_variant(precision="fp32")
+@pytest.mark.gpu
+def test_e2e(case_name, tmp_path):
+    from huggingface_hub import snapshot_download
+    from scipy.io import wavfile
+    from tensorrt_model_connect import BuildRequest, build
+    from transformers import ClvpTokenizer
+
+    assert case_name == CASE["name"]
+    binary = Path(os.environ["TRTMC_BINARY"]).resolve()
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    model = Path(
+        snapshot_download(
+            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
+    )
+    (dependency,) = MANIFEST["hf_dependencies"]
+    aux_root = (
+        Path(
+            snapshot_download(
+                dependency["repo_id"], revision=dependency["revision"], local_files_only=True
+            )
+        )
+        / ".models"
+    )
+    text, seed = CASE["inputs"]["text"], CASE["inputs"]["seed"]
+    record_evidence("inputs", {"text": text, "seed": seed, "language": "en"})
+    tokenizer = ClvpTokenizer.from_pretrained(model, local_files_only=True)
+    tokenizer_inputs = [
+        text,
+        "Don't stop?!",
+        "I said 'go'...",
+        "We've  been there.",
+        "Mr. Smith",
+        "Dr. Who",
+        "Mr.St. John",
+        "St.Mr.",
+        " Hello",
+        "hello ",
+        'He said "go"',
+    ]
+    probe = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_clvp_tokenizer"
+    native_tokens = subprocess.run(
+        [str(probe), str(model / "tokenizer.json"), *tokenizer_inputs],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    native_ids = [json.loads(line) for line in native_tokens.stdout.splitlines()]
+    reference_ids = [
+        tokenizer(prompt, add_special_tokens=False)["input_ids"] for prompt in tokenizer_inputs
+    ]
+    token_checks = [
+        {
+            "name": f"token_ids_{index}",
+            "label": f"Tokenizer probe {index + 1}",
+            "scope": "independent_reference",
+            "actual": int(native == reference),
+            "operator": "==",
+            "expected": 1,
+            "passed": native == reference,
+        }
+        for index, (native, reference) in enumerate(zip(native_ids, reference_ids, strict=True))
+    ]
+    record_evidence(
+        "tokenizer_comparison",
+        {"prompts": tokenizer_inputs, "native_ids": native_ids, "reference_ids": reference_ids},
+    )
+    assert native_ids == reference_ids
+    reference_wav = tmp_path / "reference.wav"
+    with evidence_stage("reference"):
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "families.clvp.tests.reference",
+                str(model),
+                text,
+                str(seed),
+                str(reference_wav),
+                str(aux_root),
+            ],
+            check=True,
+        )
+    with evidence_stage("build"):
+        bundle = tmp_path / MANIFEST["bundle"]
+        build(
+            BuildRequest(
+                model_dir=model,
+                output_path=bundle,
+                family=MANIFEST["family"],
+                task=MANIFEST["task"],
+                precision=MANIFEST["precision"],
+                max_sequence_length=MANIFEST["max_sequence_length"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            )
+        )
+    with evidence_stage("native"):
+        native_wav = tmp_path / "native.wav"
+        subprocess.run(
+            [
+                str(binary),
+                "generate-audio",
+                str(bundle),
+                "--runtime-root",
+                str(runtime),
+                "--prompt",
+                text,
+                "--language",
+                "en",
+                "--set",
+                f"seed={seed}",
+                "--output",
+                str(native_wav),
+            ],
+            check=True,
+        )
+    native_rate, native = wavfile.read(native_wav)
+    reference_rate, reference = wavfile.read(reference_wav)
+    assert native_rate == reference_rate == 24000
+    assert native.ndim == reference.ndim == 1 and native.shape == reference.shape
+    assert native.dtype == reference.dtype == np.float32
+    assert np.isfinite(native).all() and np.isfinite(reference).all()
+    assert np.max(np.abs(native)) > 0.01 and np.max(np.abs(reference)) > 0.01
+    native64 = native.astype(np.float64)
+    reference64 = reference.astype(np.float64)
+    rmse = float(np.sqrt(np.mean(np.square(native64 - reference64))))
+    correlation = float(np.corrcoef(native64, reference64)[0, 1])
+    shifted = np.roll(reference64, reference_rate // 4)
+    shifted_correlation = float(np.corrcoef(reference64, shifted)[0, 1])
+    shifted_rmse = float(np.sqrt(np.mean(np.square(reference64 - shifted))))
+    record_evidence(
+        "waveform_control",
+        {
+            "sample_count": native.size,
+            "shift_samples": reference_rate // 4,
+            "correlation": shifted_correlation,
+            "rmse": shifted_rmse,
+        },
+    )
+    assert shifted_rmse > 0.01 or shifted_correlation < 0.98
+    record_evidence("native", {"audio": native_wav})
+    record_evidence("reference", {"audio": reference_wav})
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Waveform against the pinned TorToiSe and Transformers reference",
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": native_wav,
+            "reference": reference_wav,
+            "checks": [
+                *token_checks,
+                {
+                    "name": "rmse",
+                    "label": "Waveform RMSE",
+                    "scope": "independent_reference",
+                    "actual": rmse,
+                    "operator": "<=",
+                    "expected": 0.01,
+                    "passed": rmse <= 0.01,
+                },
+                {
+                    "name": "correlation",
+                    "label": "Pearson correlation",
+                    "scope": "independent_reference",
+                    "actual": correlation,
+                    "operator": ">=",
+                    "expected": 0.98,
+                    "passed": correlation >= 0.98,
+                },
+            ],
+        },
+    )
+    assert rmse <= 0.01
+    assert correlation >= 0.98

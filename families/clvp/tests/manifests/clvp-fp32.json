@@ -1,0 +1,24 @@
+{
+  "name": "clvp-fp32",
+  "hf_id": "susnato/clvp_dev",
+  "hf_revision": "5dee0e6a8386f5abe33e6df17da708f02e659eaf",
+  "hf_dependencies": [
+    {
+      "repo_id": "jbetker/tortoise-tts-v2",
+      "revision": "b20a372926b4d6132bcec0a7087f5dd14c8d9e10"
+    }
+  ],
+  "bundle": "clvp-fp32.bundle",
+  "family": "clvp",
+  "task": "text_to_speech",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 160,
+  "testcases": [
+    {
+      "name": "clvp-fp32",
+      "premerge": true,
+      "inputs": {"text": "The sun is shining today.", "seed": 42}
+    }
+  ]
+}
