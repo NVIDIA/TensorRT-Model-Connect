@@ -791,11 +791,77 @@ const trtmc_text_prediction_positions_to_token_scores_api_v1
         result_view<VocabularyScoresStorage, trtmc_vocabulary_scores_view_v1>};
 static_assert(offsetof(trtmc_text_prediction_positions_to_token_scores_api_v1, header) == 0);
 
+template <class T>
+bool aligned_retrieval_pointer(const T* data) {
+    return reinterpret_cast<std::uintptr_t>(data) % alignof(T) == 0;
+}
+template <class T>
+Span<const T> checked_retrieval_array(const T* data, std::uint64_t count) {
+    const auto span = checked_span(data, count);
+    require(span.empty() || aligned_retrieval_pointer(data), "misaligned retrieval config array");
+    return span;
+}
+void check_retrieval_config(const trtmc_config_view_v1* config) {
+    if (!config)
+        return;
+    require(aligned_retrieval_pointer(config), "misaligned retrieval config header");
+    for (const auto& entry : checked_retrieval_array(config->entries, config->count)) {
+        const auto& value = entry.value;
+        switch (value.kind) {
+        case TRTMC_CONFIG_I64_LIST:
+            (void)checked_retrieval_array(value.as.i64_list.data, value.as.i64_list.size);
+            break;
+        case TRTMC_CONFIG_F64_LIST:
+            (void)checked_retrieval_array(value.as.f64_list.data, value.as.f64_list.size);
+            break;
+        case TRTMC_CONFIG_STRING_LIST:
+            (void)checked_retrieval_array(value.as.string_list.data, value.as.string_list.size);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+trtmc_status TRTMC_CALL run_retrieval(trtmc_model* model,
+                                      const trtmc_image_to_retrieval_vectors_request_v1* input,
+                                      const trtmc_config_view_v1* config, trtmc_result** out,
+                                      trtmc_error** error) noexcept {
+    if (out && aligned_retrieval_pointer(out))
+        *out = nullptr;
+    if (!aligned_retrieval_pointer(error))
+        return TRTMC_INVALID_ARGUMENT;
+    return guarded(error, [&] {
+        require(input && aligned_retrieval_pointer(input) && out && aligned_retrieval_pointer(out),
+                "retrieval request and result output must be aligned");
+        require(model && aligned_retrieval_pointer(model),
+                "aligned retrieval model handle is required");
+        check_retrieval_config(config);
+        const auto request = convert(*input);
+        const ConvertedConfig options(config);
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        using Interface = internal::IImageToRetrievalVectors;
+        auto& family = require_interface<Interface>(model, Interface::kTask);
+        validate_task_config(model_owner(model), internal::contract_key<Interface>(),
+                             options.view());
+        *out = make_result<RetrievalVectorsStorage>(family.run(request, options.view()));
+    });
+}
+trtmc_status TRTMC_CALL retrieval_view(const trtmc_result* result, trtmc_f32_matrix_view_v1* out,
+                                       trtmc_error** error) noexcept {
+    if (out && aligned_retrieval_pointer(out))
+        *out = {};
+    if (!aligned_retrieval_pointer(error))
+        return TRTMC_INVALID_ARGUMENT;
+    return guarded(error, [&] {
+        require(out && aligned_retrieval_pointer(out), "retrieval matrix output must be aligned");
+        require(result && aligned_retrieval_pointer(result),
+                "aligned retrieval result handle is required");
+        *out = require_result<RetrievalVectorsStorage>(result).view;
+    });
+}
 const trtmc_image_to_retrieval_vectors_api_v1 image_to_retrieval_vectors_api = {
-    {1, 0, sizeof(trtmc_image_to_retrieval_vectors_api_v1)},
-    run<internal::IImageToRetrievalVectors, trtmc_image_to_retrieval_vectors_request_v1,
-        RetrievalVectorsStorage>,
-    result_view<RetrievalVectorsStorage, trtmc_f32_matrix_view_v1>};
+    {1, 0, sizeof(trtmc_image_to_retrieval_vectors_api_v1)}, run_retrieval, retrieval_view};
 static_assert(offsetof(trtmc_image_to_retrieval_vectors_api_v1, header) == 0);
 
 const trtmc_image_to_token_features_api_v1 image_to_token_features_api = {

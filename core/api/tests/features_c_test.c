@@ -79,6 +79,53 @@ static void retrieval_vector_contract(const trtmc_core_api_v1* core, const char*
     uint8_t pixels[] = {1, 2, 3};
     trtmc_image_to_retrieval_vectors_request_v1 input = {
         {pixels, sizeof(pixels), 1, 1, 3, TRTMC_IMAGE_UINT8}};
+    _Alignas(max_align_t) unsigned char raw[sizeof(trtmc_config_entry_v1) + sizeof(input) + 1] = {
+        0};
+    memcpy(raw + 1, &input, sizeof(input));
+    check(table->run(model, (const void*)(raw + 1), NULL, &result, &error) ==
+                  TRTMC_INVALID_ARGUMENT &&
+              !result,
+          "reject misaligned retrieval request header");
+    consume_error(core, &error);
+    check(table->run(model, &input, NULL, &result, (void*)(raw + 1)) == TRTMC_INVALID_ARGUMENT &&
+              !result,
+          "reject misaligned error output");
+    trtmc_config_view_v1 cfg = {0};
+    memcpy(raw + 1, &cfg, sizeof(cfg));
+    check(table->run(model, &input, (const void*)(raw + 1), &result, &error) ==
+                  TRTMC_INVALID_ARGUMENT &&
+              !result,
+          "reject misaligned retrieval config header");
+    consume_error(core, &error);
+    trtmc_config_entry_v1 entry = {0};
+    entry.name = str("list");
+    cfg.entries = (const void*)(raw + 1);
+    cfg.count = 1;
+    memcpy(raw + 1, &entry, sizeof(entry));
+    check(table->run(model, &input, &cfg, &result, &error) == TRTMC_INVALID_ARGUMENT && !result,
+          "reject misaligned retrieval config entry");
+    consume_error(core, &error);
+    cfg.entries = &entry;
+    entry.value.kind = TRTMC_CONFIG_I64_LIST;
+    entry.value.as.i64_list = (trtmc_i64_view){(const void*)(raw + 1), 1};
+    check(table->run(model, &input, &cfg, &result, &error) == TRTMC_INVALID_ARGUMENT && !result,
+          "reject misaligned retrieval integer list");
+    consume_error(core, &error);
+    entry.value.kind = TRTMC_CONFIG_F64_LIST;
+    entry.value.as.f64_list.data = (const void*)(raw + 1);
+    entry.value.as.f64_list.size = 1;
+    check(table->run(model, &input, &cfg, &result, &error) == TRTMC_INVALID_ARGUMENT && !result,
+          "reject misaligned retrieval real list");
+    consume_error(core, &error);
+    entry.value.kind = TRTMC_CONFIG_STRING_LIST;
+    entry.value.as.string_list.data = (const void*)(raw + 1);
+    entry.value.as.string_list.size = 1;
+    check(table->run(model, &input, &cfg, &result, &error) == TRTMC_INVALID_ARGUMENT && !result,
+          "reject misaligned retrieval string list");
+    consume_error(core, &error);
+    check(table->run(model, &input, NULL, (void*)(raw + 1), &error) == TRTMC_INVALID_ARGUMENT,
+          "reject misaligned retrieval result pointer");
+    consume_error(core, &error);
     input.image.byte_size = 2;
     check(table->run(model, &input, NULL, &result, &error) == TRTMC_INVALID_ARGUMENT && !result,
           "reject truncated retrieval image");
@@ -118,6 +165,9 @@ static void retrieval_vector_contract(const trtmc_core_api_v1* core, const char*
     core->model_release(model);
     model = NULL;
     trtmc_f32_matrix_view_v1 view = {0};
+    check(table->result_view(result, (void*)(raw + 1), &error) == TRTMC_INVALID_ARGUMENT,
+          "reject misaligned retrieval matrix view");
+    consume_error(core, &error);
     const float expected[] = {1, 2, 3, 4, 5, 6};
     check(table->result_view(result, &view, &error) == TRTMC_OK && view.rows == 3 &&
               view.columns == 2 && view.count == 6 && view.data &&
