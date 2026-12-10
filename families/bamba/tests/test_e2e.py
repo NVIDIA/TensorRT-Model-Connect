@@ -117,14 +117,17 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             token["input_index"] == 0 and token["byte_offsets"] is None
             for token in actual["tokens"]
         )
-    for arguments in (
-        ["--token-ids", "[]"],
-        ["--token-ids", "[-1]"],
-        ["--token-ids", json.dumps([reference.config.vocab_size])],
-        ["--token-ids", json.dumps([2] * 65)],
-        ["--text", "no tokenizer assets"],
+    token_count_error = "bamba token count is outside the built sequence profile"
+    token_id_error = "bamba token ID is outside the checkpoint vocabulary"
+    for arguments, diagnostic in (
+        (["--token-ids", "[]"], token_count_error),
+        (["--token-ids", "[-1]"], token_id_error),
+        (["--token-ids", json.dumps([reference.config.vocab_size])], token_id_error),
+        (["--token-ids", json.dumps([2] * 65)], token_count_error),
+        (["--text", "no tokenizer assets"], "bamba checkpoint has no tokenizer; provide token IDs"),
     ):
         rejected = subprocess.run(
             invocation(arguments), capture_output=True, text=True, timeout=CLI_TIMEOUT_SECONDS
         )
         assert rejected.returncode != 0
+        assert diagnostic in rejected.stderr
