@@ -1,5 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# InternVL accepts the original OCRBench request, including its thinking control.
+absolute: [ocrbench]
+
 reference:
   requirements: families/internvl/requirements.txt  # the family's dependencies, layered on the serving interpreter

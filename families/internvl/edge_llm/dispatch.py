@@ -44,7 +44,7 @@ def mapped_request(request) -> bool:
     """Preserve native-only controls before reading any checkpoint metadata."""
     return (
         request.backend == "trt"
-        and request.task == "vision_language_generation"
+        and request.task in {"images_text_to_text", "text_continuation", "vision_language_generation"}
         and request.precision.lower() == "fp16"
         and request.quantization in {None, "none", "int4_awq", "fp8"}
         and request.max_batch_size

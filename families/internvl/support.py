@@ -8,6 +8,6 @@ from tensorrt_model_connect.model_support import family_support
 
 describe = family_support(
     model_types=("internvl", "internvl3", "internvl_chat"),
-    tasks=("vision_language_generation",),
-    default_task="vision_language_generation",
+    tasks=("images_text_to_text", "text_continuation", "vision_language_generation"),
+    default_task="images_text_to_text",
 )

@@ -4,7 +4,7 @@
   "hf_revision": "cb57a075cb75a2e6d1b668b128d48bb00ae321d2",
   "bundle": "internvl3-2b-tp2-vl.bundle",
   "family": "internvl",
-  "task": "vision_language_generation",
+  "task": "images_text_to_text",
   "testcases": [
     {
       "name": "internvl3-2b-tp2",
