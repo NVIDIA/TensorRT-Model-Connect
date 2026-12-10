@@ -132,10 +132,10 @@ def test_fp16_engine_tracks_fp32() -> None:
 
 @pytest.mark.parametrize(
     ("field", "value", "match"),
-    [("precision", "bf16", "fp16 or fp32"), ("quantization", "fp8", "fp16 or fp32")],
+    [("precision", "bf16", "fp16 or fp32"), ("quantization", "nvfp4", "fp8 or none")],
 )
 def test_build_rejects_unsupported_requests(tmp_path, field, value, match) -> None:
-    """Only unquantized fp16 / fp32 builds are accepted."""
+    """Only fp16 / fp32 and fp8 / none are accepted."""
     from tensorrt_model_connect import BuildRequest
 
     fields = {"precision": "fp16", "quantization": None, field: value}

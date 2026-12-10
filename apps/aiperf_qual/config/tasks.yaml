@@ -336,9 +336,11 @@ tasks:
     absolute: [ade20k]
     performance: {output_grader: parity_mask}
   image_to_semantic_segmentation: *segment
-  prompted_segmentation:
+  prompted_segmentation: &point_segmentation
+    operation: segment_prompted
     absolute: [sam_point]
     performance: {output_grader: parity_mask, output_grader_params: {min_mask_iou: 0.7}}
+  image_points_to_masks: *point_segmentation
   text_prompted_segmentation:
     absolute: [sam3_text]
     performance: {output_grader: parity_numeric}
@@ -406,7 +408,7 @@ tasks:
     performance: &media_policy {output_grader: parity_image, output_grader_params: {min_psnr: 0, min_ssim: -1},
                      measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
   text_to_image: *generate_image  # image_generation under its Task SDK name
-  image_edit:  # edit inputs are model-specific: the catalog testcase
+  image_edit: &image_edit  # edit inputs are model-specific: the catalog testcase
     reference: {precision: bf16}
     # Edits of ten Imagenette images with the same initial noise on both sides (latent replay),
     # measured like image generation's replay parity (informational).
@@ -423,6 +425,7 @@ tasks:
                      dino_model: facebook/dino-vits16, dino_revision: abe3b354cb6a9b6f146096b14a4a9d7eecbcb4bd,
                      gate: {margin: 1.0}}]
     performance: *media_policy
+  images_text_to_image_edit: *image_edit  # image_edit under its Task SDK name
   world_model_generation:  # world-model inputs are model-specific: the catalog testcase
     reference: {precision: bf16}
     # 10 COCO images with the catalog's prompt, action, and camera, the same seed on both sides: video

@@ -1,0 +1,29 @@
+{
+  "name": "peptideclm-23m-all-fp16",
+  "hf_id": "aaronfeller/PeptideCLM-23M-all",
+  "hf_revision": "a0847d8231d236645a2c4f629590118716c6fdda",
+  "external_files": [
+    {
+      "path": "tokenizer/new_vocab.txt",
+      "url": "https://raw.githubusercontent.com/AaronFeller/PeptideCLM/91f82e9715eabd185e59d80cabb47e2fb650d90f/tokenizer/new_vocab.txt"
+    },
+    {
+      "path": "tokenizer/new_splits.txt",
+      "url": "https://raw.githubusercontent.com/AaronFeller/PeptideCLM/91f82e9715eabd185e59d80cabb47e2fb650d90f/tokenizer/new_splits.txt"
+    }
+  ],
+  "bundle": "peptideclm-23m-all-fp16.bundle",
+  "family": "roformer",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp16",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "peptideclm-23m-all-fp16-two-masks",
+      "premerge": true,
+      "prompt": "N[C@@H](C)C(=O)[MASK][C@@H](C(C)C)[MASK]NCC(=O)O",
+      "expected_top_tokens": ["N", "C(=O)"]
+    }
+  ]
+}

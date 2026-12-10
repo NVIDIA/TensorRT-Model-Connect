@@ -32,7 +32,13 @@ int main() {
         for (const bool chat : {false, true}) {
             config.use_chat_template = chat;
             config.enable_thinking = chat;
+#ifdef TRTMC_QWEN35_MOE_EDGE_0121
+            config.repetition_penalty = 1.5F;
+#endif
             auto raw = edge::make_request("raw", config, false);
+#ifdef TRTMC_QWEN35_MOE_EDGE_0121
+            check(raw.requests.front().repetitionPenalty == config.repetition_penalty);
+#endif
             check(raw.applyChatTemplate == chat && raw.enableThinking == chat);
             check(raw.requests.front().messages.size() == 1);
             check(raw.requests.front().messages[0].contents[0].content == "raw");

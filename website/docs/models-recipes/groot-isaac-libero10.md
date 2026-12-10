@@ -15,11 +15,11 @@ trtmc lerobot_groot build nvidia/GR00T-N1.7-LIBERO \
 This command builds the native FP16 policy even with a complete Edge SDK
 installed. To opt in to the experimental Edge route, add
 `--edge-builder-python /absolute/path/to/python`. The Edge route requires **both** a Model Connect runtime
-built with the matching Edge 0.12.0 GR00T C++ archive and headers **and** the
-matching Edge Python builder. The base 0.12.0 SDK omits that archive and those
+built with the GR00T C++ archive and headers for Edge 0.12.0 or 0.12.1 **and** the
+same release of the Edge Python builder. The base SDK omits that archive and those
 headers; installing the Python wheel alone does not enable offload. For a
 [Model Connect source build](../getting-started/source-build.md), configure
-`-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.12.0 -DTRTMC_EDGELLM_POLICY_SDK=ON`.
+`-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.12.1 -DTRTMC_EDGELLM_POLICY_SDK=ON`.
 This provisions the pinned policy components or checks that the external SDK
 you selected already contains them.
 If Edge preparation fails, the builder warns and retries the same FP16 policy
@@ -33,6 +33,17 @@ instruction. The result is 16 actions with seven values each.
 native FP16 policy passed the independent Isaac FP32 action comparison on A30 and
 GB300. Mean absolute error was 0.001810 on A30 and 0.000857 on GB300 (limit 0.0026);
 both also passed the maximum-error and cosine limits. Earlier native builds missed
-this gate. Edge completed inference but missed the maximum error limit (0.2722 vs
-0.03); the released runner returned the same actions on the same engines. Neither
-route has been qualified here for closed-loop task success or other embodiments.
+this gate. Edge 0.12.0 completed inference but missed the maximum error limit (0.2722 vs
+0.03); the released runner returned the same actions on the same engines.
+
+With Edge 0.12.1 on A100, the native policy passed the same observation and the opt-in Edge
+policy built and ran but missed all three action accuracy limits:
+
+| Route | Mean absolute error (≤ 0.0026) | Maximum error (≤ 0.03) | Cosine (≥ 0.999) |
+| --- | ---: | ---: | ---: |
+| Native TensorRT | 0.001214 | 0.010820 | 0.999975 |
+| Edge 0.12.1 | 0.041501 | 0.271054 | 0.978575 |
+
+The official 0.12.1 runner returned the same 112 action values as Model Connect on the
+same engines and inputs. This rules out a difference in playback for this observation.
+Neither route has been qualified here for closed-loop task success or other embodiments.

@@ -273,6 +273,33 @@ struct ClassificationResult {
     float top_score{0.0F};
 };
 
+struct KeypointDetectionRequest {
+    // Interleaved RGB floats in [0,1], retained by the caller during detection.
+    Span<const float> pixels;
+    std::int32_t height{0};
+    std::int32_t width{0};
+    // Optional regions as [left, top, width, height] in source-image pixels.
+    std::vector<std::array<float, 4>> regions;
+};
+
+struct Keypoint2D {
+    float x{0};
+    float y{0};
+    float score{0};
+    std::int32_t label{0};
+};
+
+struct KeypointInstance {
+    std::vector<Keypoint2D> keypoints;
+    std::array<float, 4> box{}; // [left, top, right, bottom] in source pixels
+};
+
+struct KeypointDetectionResult {
+    std::vector<KeypointInstance> instances;
+    std::int32_t height{0};
+    std::int32_t width{0};
+};
+
 struct DetectionBox {
     // Corner form in input-image pixels, not the letterboxed network input: a
     // family undoes its own padding and scaling before returning.
@@ -695,6 +722,14 @@ class IVisionLanguageGeneration : public virtual ITask {
     }
 };
 
+class IVideoLanguageGeneration : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "video_language_generation";
+    const char* task() const noexcept override { return kTask; }
+    virtual TextResult generate_video(const std::string& prompt, Span<const VideoFrameView> frames,
+                                      const TextGenerationConfig& config = {}) = 0;
+};
+
 class IImageGeneration : public virtual ITask {
   public:
     static constexpr const char* kTask = "image_generation";
@@ -964,6 +999,13 @@ class IVideoClassification : public virtual ITask {
     virtual ClassificationResult classify(const VideoClassificationRequest& request) = 0;
 };
 
+class IKeypointDetection : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "keypoint_detection";
+    const char* task() const noexcept override { return kTask; }
+    virtual KeypointDetectionResult detect_keypoints(const KeypointDetectionRequest& request) = 0;
+};
+
 class IObjectDetection : public virtual ITask {
   public:
     static constexpr const char* kTask = "object_detection";
@@ -1031,6 +1073,31 @@ struct ForecastRequest {
 struct ForecastResult {
     std::vector<float> values;
     std::vector<std::int64_t> shape;
+};
+
+// Borrowed row-major time features, with one row per past or future time step.
+struct ForecastFeatureMatrix {
+    Span<const float> values;
+    std::int32_t rows{0};
+    std::int32_t columns{0};
+};
+
+struct ConditionalForecastRequest {
+    Span<const float> past_values;
+    // Empty means every supplied past value is observed.
+    Span<const float> observed_mask;
+    ForecastFeatureMatrix past_time_features;
+    ForecastFeatureMatrix future_time_features;
+    Span<const std::int32_t> static_categorical_features;
+    Span<const float> static_real_features;
+};
+
+class IConditionalTimeSeriesForecast : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "conditional_time_series_forecast";
+
+    const char* task() const noexcept override { return kTask; }
+    virtual ForecastResult forecast(const ConditionalForecastRequest& request) = 0;
 };
 
 class ITimeSeriesForecast : public virtual ITask {

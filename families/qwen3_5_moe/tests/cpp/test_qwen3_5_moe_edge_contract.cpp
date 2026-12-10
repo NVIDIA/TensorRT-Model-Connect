@@ -51,7 +51,11 @@ int main() {
         [](auto& c) { c.min_p = 0.1F; },
         [](auto& c) { c.seed = 42; },
         [](auto& c) { c.eos_token_id = 9; },
+#ifndef TRTMC_QWEN35_MOE_EDGE_0121
         [](auto& c) { c.repetition_penalty = 1.1F; },
+#endif
+        [](auto& c) { c.repetition_penalty = 0; },
+        [](auto& c) { c.repetition_penalty = std::numeric_limits<float>::quiet_NaN(); },
         [](auto& c) { c.lora_adapter_id = "adapter"; },
         [](auto& c) { c.stop_on_boxed_answer = true; },
         [](auto& c) { c.text_generation_mode = "diffusion"; },

@@ -567,6 +567,12 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_audio_features_cli PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME audio_features_cli COMMAND test_audio_features_cli ${CMAKE_BINARY_DIR}/audio-features-cli-test)
 
+  add_executable(test_keypoint_cli apps/cli/tests/test_keypoint_cli.cpp)
+  target_include_directories(test_keypoint_cli PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+  target_link_libraries(test_keypoint_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_keypoint_cli PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME keypoint_cli COMMAND test_keypoint_cli ${CMAKE_BINARY_DIR}/keypoint-cli-test)
+
 
   if(TRTMC_BUILD_SERVER)
     add_executable(test_server_worker apps/server/tests/test_native_worker.cpp)
@@ -764,6 +770,19 @@ if(TRTMC_BUILD_TESTS)
     BUILD_RPATH "\$ORIGIN/../.."
   )
 
+  add_library(trtmc_conditional_forecast_fixture SHARED apps/cli/tests/conditional_forecast_family.cpp)
+  target_include_directories(trtmc_conditional_forecast_fixture PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_link_libraries(trtmc_conditional_forecast_fixture PRIVATE trtmc_core)
+  set_target_properties(trtmc_conditional_forecast_fixture PROPERTIES
+    OUTPUT_NAME trtmc_model_conditional_forecast_fixture
+    LIBRARY_OUTPUT_DIRECTORY "${_trtmc_api_test_runtime_root}"
+    BUILD_RPATH "\$ORIGIN/../..")
+  add_executable(test_conditional_forecast_cli apps/cli/tests/test_conditional_forecast_cli.cpp)
+  target_link_libraries(test_conditional_forecast_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_conditional_forecast_cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_dependencies(test_conditional_forecast_cli trtmc_api_test_backend trtmc_conditional_forecast_fixture)
+  add_test(NAME conditional_forecast_cli COMMAND test_conditional_forecast_cli "${_trtmc_api_test_runtime_root}")
+
   add_executable(test_c_api core/api/tests/test_c_api.c)
   target_link_libraries(test_c_api PRIVATE trtmc_c)
   target_compile_options(test_c_api PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -913,6 +932,19 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME sdk_detection_structure_cli_e2e COMMAND test_sdk_detection_structure_cli
     "${_trtmc_api_test_runtime_root}")
   set_tests_properties(sdk_detection_structure_cli_e2e PROPERTIES LABELS "cpu;e2e")
+
+  add_library(trtmc_test_video_language_family SHARED apps/cli/tests/video_language_family.cpp)
+  target_include_directories(trtmc_test_video_language_family PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_link_libraries(trtmc_test_video_language_family PRIVATE trtmc_core nlohmann_json::nlohmann_json)
+  set_target_properties(trtmc_test_video_language_family PROPERTIES
+    OUTPUT_NAME trtmc_model_video_language_fixture
+    LIBRARY_OUTPUT_DIRECTORY "${_trtmc_api_test_runtime_root}")
+  add_executable(test_video_language_cli apps/cli/tests/test_video_language_cli.cpp)
+  target_link_libraries(test_video_language_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_video_language_cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_dependencies(test_video_language_cli trtmc_api_test_backend trtmc_test_video_language_family)
+  add_test(NAME video_language_cli COMMAND test_video_language_cli "${_trtmc_api_test_runtime_root}")
+  set_tests_properties(video_language_cli PROPERTIES LABELS "cpu;e2e")
 
   add_executable(test_sdk_language_cli apps/cli/tests/test_sdk_language_cli.cpp)
   target_link_libraries(test_sdk_language_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)

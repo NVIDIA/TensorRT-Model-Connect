@@ -5,11 +5,12 @@ engine composition and runtime orchestration. TensorRT Edge-LLM owns model graph
 lowering and execution. Provision the [optional native SDK](../../../cmake/edge_llm/README.md)
 from the official release selected at configure time. When Edge is enabled,
 the default is 0.12.0 (revision `513dcd18291e587c80928911a480761352f3c2d8`).
-To use the older SDK, select `-DTRTMC_EDGELLM_RELEASE=0.11.0`. Build on the machine
+Select `-DTRTMC_EDGELLM_RELEASE=0.12.1` for the 0.12.1 SDK, or
+`-DTRTMC_EDGELLM_RELEASE=0.11.0` for the older SDK. Build on the machine
 that will run the model. Do not mix an SDK from one release with another
 release's builder or runtime.
 
-For 0.12.0, pass `--edge-builder-python /absolute/path/to/python` when the
+For 0.12.0 and 0.12.1, pass `--edge-builder-python /absolute/path/to/python` when the
 builder is installed in a separate environment. A PyPI installation and a
 source installation are discovered the same way: the interpreter must import
 the selected Edge modules, Transformers 5.17.0 and the matching TensorRT
@@ -411,3 +412,11 @@ verification uses nine positions and preserves sampling; tree verification uses
 16 positions with draft fanout four and rejects non-greedy requests. The bundle
 includes the required DSpark heads and metadata. Both capacity-256 paired profiles have their own real build, inference and
 quality results above; standalone results are not used as paired qualification.
+
+### Edge 0.12.1
+
+The family uses the matching SDK at build and runtime. The 0.12.1 runtime
+binds its single-rank deployment to the device that owns the caller's CUDA
+stream; 0.12.0 bundles and plugins are not interchangeable with 0.12.1.
+See the [family recipe](../../../website/docs/models-recipes/nemotron-h-edge-llm.md)
+for release-specific results. A native fallback is not an Edge qualification.

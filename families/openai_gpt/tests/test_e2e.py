@@ -12,6 +12,10 @@ Oracles (one per case):
 * ``sampling_support``: seeded sampling repeats for the same seed, and every sampled
   token is one that transformers' sampling allows at its step: its temperature,
   top-k and top-p processors applied to the float32 logits of the same prefix.
+* ``near_greedy`` (fp16 and quantized bundles, whose rounding can flip a near tie):
+  every greedily generated token is within ``logit_margin`` of the float32
+  transformers model's largest logit, given the same prefix (the prompt and the
+  bundle's own earlier tokens).
 
 Inputs: ``text`` goes through the native tokenizer, and the reference tokenizer's IDs of
 the same text, sent as token IDs, must continue identically; ``token_ids`` repeats the
@@ -38,7 +42,7 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 _TEST_DIR = Path(__file__).resolve().parent
 _FAMILY = _TEST_DIR.parent.name
 _TASK = "text_continuation"
-_ORACLES = ("token_exact", "sampling_support")
+_ORACLES = ("token_exact", "sampling_support", "near_greedy")
 _INPUTS = ("text", "token_ids")
 _SAMPLING = ("temperature", "top_k", "top_p", "seed")
 
@@ -48,7 +52,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY and manifest["task"] == _TASK, path
-        assert manifest["precision"] == "fp32", path
+        assert manifest["precision"] in ("fp16", "fp32"), path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert manifest["tensor_parallel_size"] == 1, path
         assert manifest["bundle"] == f"{manifest['name']}.bundle", path
@@ -60,6 +64,9 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
             assert source in case and {"prompt", "filler"} - {source} - set(case), case["name"]
             sampling = case["oracle"] == "sampling_support"
             assert all((name in case) == sampling for name in _SAMPLING), case["name"]
+            assert ("logit_margin" in case) == (case["oracle"] == "near_greedy"), case["name"]
+            # Exact greedy and sampling-support oracles hold for the float32 bundle only.
+            assert manifest["precision"] == "fp32" or case["oracle"] == "near_greedy", case["name"]
             assert case["name"] not in cases, case["name"]
             cases[case["name"]] = (manifest, case)
     assert cases, f"{_FAMILY} has no E2E cases"
@@ -302,15 +309,26 @@ def _sampling_support(model, prompt_ids: list[int], native_ids: list[int], case:
             TopPLogitsWarper(float(case["top_p"])),
         ]
     )
-    sequence = torch.tensor([prompt_ids + native_ids], device="cuda")
+    # The last generated token is never fed back, so a full-cache case still fits.
+    sequence = torch.tensor([prompt_ids + native_ids[:-1]], device="cuda")
     with torch.inference_mode():
-        logits = model(sequence).logits[0, len(prompt_ids) - 1 : -1].float()
+        logits = model(sequence).logits[0, len(prompt_ids) - 1 :].float()
     allowed = []
     for step, token in enumerate(native_ids):
         prefix = sequence[:, : len(prompt_ids) + step]
         scores = processors(prefix, logits[step : step + 1].clone())
         allowed.append(bool(torch.isfinite(scores[0, token]).item()))
     return allowed
+
+
+def _greedy_gaps(model, prompt_ids: list[int], native_ids: list[int], torch) -> list[float]:
+    """Per generated token: the float32 reference's largest logit minus that token's logit."""
+    # The last generated token is never fed back, so a full-cache case still fits.
+    sequence = torch.tensor([prompt_ids + native_ids[:-1]], device="cuda")
+    with torch.inference_mode():
+        logits = model(sequence).logits[0, len(prompt_ids) - 1 :].float()
+    chosen = logits.gather(1, torch.tensor(native_ids, device="cuda")[:, None])[:, 0]
+    return (logits.max(dim=1).values - chosen).tolist()
 
 
 def _artifact(path: Path, value: dict) -> Path:
@@ -418,6 +436,25 @@ def test_e2e(case_name: str, request, tmp_path: Path, _bundles, _reference_model
         reference_file = _artifact(
             tmp_path / "reference.json", {"token_ids": reference_ids, "text": reference_text}
         )
+    elif case["oracle"] == "near_greedy":
+        with evidence_stage("reference"):
+            gaps = _greedy_gaps(model, prompt_ids, native_ids, torch)
+        record_evidence("reference", {"logit_gaps": gaps})
+        print(f"{case_name}: largest greedy logit gap {max(gaps):.4g} (bound {case['logit_margin']})")
+        checks = [
+            _check("token_count", "Generated tokens", len(native_ids), case["max_new_tokens"], "contract"),
+            {
+                "name": "greedy_logit_gap",
+                "label": "Largest gap between the reference's top logit and the generated token's",
+                "scope": "independent_reference",
+                "actual": max(gaps),
+                "operator": "<=",
+                "expected": case["logit_margin"],
+                "passed": max(gaps) <= case["logit_margin"],
+            },
+            _check("text_match", "Text equal to the reference decoding (1 = equal)", int(native["text"] == tokenizer.decode(native_ids, skip_special_tokens=True)), 1),
+        ]
+        reference_file = _artifact(tmp_path / "reference.json", {"logit_gaps": gaps})
     else:
         with evidence_stage("reference"):
             allowed = _sampling_support(model, prompt_ids, native_ids, case, torch)

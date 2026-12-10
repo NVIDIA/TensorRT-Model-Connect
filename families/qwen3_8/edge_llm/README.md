@@ -4,7 +4,8 @@ This family owns checkpoint admission, build options, command mapping, bundle
 assets, runtime orchestration, and validation. Shared code contains no Edge
 selection. Edge-enabled builds use the **0.12.0** SDK by default. To build against
 **0.11.0** instead, set `TRTMC_EDGELLM_RELEASE=0.11.0` in a separate build
-directory. An installed runtime links one release, not both.
+directory. During the migration, set `TRTMC_EDGELLM_RELEASE=0.12.1` to select the patch SDK.
+An installed runtime links exactly one release.
 
 A compatible installed Python wheel is preferred. Discovery checks the actual
 builder or ONNX exporter needed by the request, rather than accepting a version
@@ -31,6 +32,27 @@ Use `--execution-variant dflash_tree` for the 0.12 greedy DFlash2
 selector tree (top 4, verify 32). Unlike the chain, the native tree scores
 each depth's candidates conditioned on their actual predecessor. DFlash2
 chain results do not validate this separate profile.
+
+The results below were measured with **0.12.0** unless a different release is
+explicitly named. A matching CLI mapping is not a 0.12.1 quality result.
+
+On **0.12.1**, the ordinary mixed `RadixArk/Qwen3.8-27B-NVFP4` target
+(FP16, TP1, context 4096) built and ran through both backends on SM103. On
+the same Edge engine, MC and the standalone Edge runner produced identical
+text for all four requests. That agreement does not establish accuracy:
+
+| Request | Edge text NED vs. independent FP32 | Native TRT text NED vs. independent FP32 |
+|---|---:|---:|
+| Capital question with chat template | 0.000 | 0.000 |
+| Raw text continuation | 0.219 | 0.219 |
+| Single image | 0.496 | 0.138 |
+| Two ordered images | 0.709 | 0.345 |
+
+The gate is NED ≤ 0.15. Only chat passed on both backends; the single-image
+case also passed on native. The other requests remain runnable but unqualified.
+These results are for ordinary decoding, not for speculative modes. For signed
+INT4 with implicit zero points, the 0.12.1 stock base exporter still fails
+before producing an ONNX graph; the existing native fallback remains in place.
 
 For the original Qwen3.6-27B Domino chain, both Edge and native matched the
 FP32 chat and raw reference tokens. On the raw request the released Edge

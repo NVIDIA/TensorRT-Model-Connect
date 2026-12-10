@@ -3,7 +3,7 @@
 
 """Build a VideoMAE masked-video bundle.
 
-One float32 engine runs ``VideoMAEForPreTraining`` for one clip:
+One engine runs ``VideoMAEForPreTraining`` for one clip:
 
 - ``pixel_values`` ``[1, frames, 3, size, size]``: the clip after the
   checkpoint's rescale and normalization;
@@ -18,6 +18,13 @@ The tubelet embedding is applied to the whole clip, the encoder sees only the
 visible tubes, and the decoder sees the visible tubes followed by one mask
 token per masked tube, as in the reference. Turning predictions back into
 pixels is the runtime's job (``runtime/clip.cpp``).
+
+Precision: fp16 (the default) runs the encoder and decoder layers, the
+encoder-to-decoder projection and the pixel head in float16; the tubelet
+embedding, the position tables, the mask token and the layer-norm statistics
+stay float32, and the engine I/O is float32. fp32 runs every layer in float32
+with TF32 off. ``--quantization fp8`` routes the transformer projections
+through FP8 Q/DQ (see quantization.py).
 """
 
 from __future__ import annotations
@@ -28,12 +35,15 @@ import numpy as np
 import tensorrt as trt
 
 from . import config as config_module, graph as g
+from .quantization import make_quant_context
 
 _TASK = "masked_video_text_to_video"
 # The masking ratio of the checkpoint's pre-training (90 % of the tubes, the
 # same spatial pattern in every tubelet); it only sets the shapes the engine
 # is tuned for, every split of the tubes runs.
 _TUNED_MASK_RATIO = 0.9
+_WORK_TYPES = {"fp32": trt.float32, "fp16": trt.float16}
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
 
 
 def _open_checkpoint(model_dir: Path, cfg: dict) -> dict:
@@ -128,7 +138,7 @@ def _require_weights(weights: dict, cfg: dict) -> None:
                             tuple(value.shape)) for key, value in weights.items()}, cfg)
 
 
-def _builder(verbose: bool):
+def _builder(verbose: bool, quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -137,6 +147,13 @@ def _builder(verbose: bool):
     # TF32 would round every float32 matrix product and convolution input to a
     # 10-bit mantissa; the family is a float32 build of a float32 checkpoint.
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        # Keep layer names so the plan inspector shows which kernels run.
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+        if quant_ctx.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(config, "all_build_routes", ""):
+            # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+            # The route is set only when this TensorRT build lists the knob.
+            config.build_route = f"-{_DUAL_GEMM_KNOB}=off"
     return builder, network, config
 
 
@@ -147,9 +164,13 @@ def _tuned_visible(cfg: dict) -> int:
     return min(max(visible, 1), cfg["tubes"] - 1)
 
 
-def build_engine(weights: dict, cfg: dict, *, verbose: bool = False) -> bytes:
-    """Serialize the float32 engine of one VideoMAE pre-training checkpoint."""
-    builder, network, config = _builder(verbose)
+def build_engine(weights: dict, cfg: dict, *, verbose: bool = False, precision: str = "fp32",
+                 quant_ctx=None) -> bytes:
+    """Serialize the engine of one VideoMAE pre-training checkpoint at ``precision``."""
+    if precision not in _WORK_TYPES:
+        raise NotImplementedError(f"videomae builds fp16 or fp32, not {precision}")
+    work = _WORK_TYPES[precision]
+    builder, network, config = _builder(verbose, quant_ctx)
     frames, size = cfg["num_frames"], cfg["image_size"]
     encoder, decoder = cfg["encoder"], cfg["decoder"]
     eps = cfg["layer_norm_eps"]
@@ -176,10 +197,10 @@ def build_engine(weights: dict, cfg: dict, *, verbose: bool = False) -> bytes:
                  g.constant(network, g.sinusoid_table(cfg["tubes"], encoder["width"])[None]))
 
     # The encoder runs on the visible tubes only.
-    rows = network.add_gather(rows, visible, 1).get_output(0)
+    rows = g.cast(network, network.add_gather(rows, visible, 1).get_output(0), work)
     for index in range(encoder["layers"]):
         rows = g.transformer_layer(network, rows, weights, f"videomae.encoder.layer.{index}.",
-                                   encoder["heads"], eps)
+                                   encoder["heads"], eps, quant_ctx)
     if cfg["final_layernorm"]:
         rows = g.layer_norm(network, rows, weights["videomae.layernorm.weight"],
                             weights["videomae.layernorm.bias"], eps)
@@ -188,20 +209,23 @@ def build_engine(weights: dict, cfg: dict, *, verbose: bool = False) -> bytes:
     # Decoder input: the visible tubes, then a mask token per masked tube, each
     # with the decoder position of its tube.
     positions = g.constant(network, g.sinusoid_table(cfg["tubes"], decoder["width"])[None])
-    shown = g.add(network, rows, network.add_gather(positions, visible, 1).get_output(0))
-    hidden = g.add(network, g.constant(network, weights["mask_token"]),
-                   network.add_gather(positions, masked, 1).get_output(0))
+    shown = g.add(network, rows, g.cast(network,
+                                        network.add_gather(positions, visible, 1).get_output(0),
+                                        work))
+    hidden = g.cast(network, g.add(network, g.constant(network, weights["mask_token"]),
+                                   network.add_gather(positions, masked, 1).get_output(0)), work)
     sequence = network.add_concatenation([shown, hidden])
     sequence.axis = 1
     rows = sequence.get_output(0)
     for index in range(decoder["layers"]):
         rows = g.transformer_layer(network, rows, weights, f"decoder.decoder_layers.{index}.",
-                                   decoder["heads"], eps)
+                                   decoder["heads"], eps, quant_ctx)
     rows = g.last_rows(network, rows, visible, masked, decoder["width"])
     # nn.LayerNorm's default epsilon: the decoder norm does not take layer_norm_eps.
     rows = g.layer_norm(network, rows, weights["decoder.norm.weight"],
                         weights["decoder.norm.bias"], 1e-5)
     logits = g.linear(network, rows, weights["decoder.head.weight"], weights["decoder.head.bias"])
+    logits = g.cast(network, logits, trt.float32)
     logits.name = "logits"
     network.mark_output(logits)
 
@@ -222,11 +246,13 @@ def build(request, writer) -> None:
         raise ValueError(f"videomae supports only task={_TASK}")
     if request.backend != "trt":
         raise ValueError("videomae supports only backend=trt")
-    if str(request.precision).lower() != "fp32":
+    precision = str(request.precision).lower()
+    if precision not in _WORK_TYPES:
         raise NotImplementedError(
-            f"videomae builds the checkpoint's float32 only; {request.precision} is not qualified")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError(f"videomae does not support quantization {request.quantization!r}")
+            f"videomae builds fp16 or fp32; {request.precision} is not qualified")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"videomae supports quantization fp8 or none; got {request.quantization!r}")
     if request.fp32_layers:
         raise NotImplementedError("videomae does not support mixed-precision layers")
     for name, value in (("max_batch_size", request.max_batch_size),
@@ -264,9 +290,13 @@ def build(request, writer) -> None:
             raise NotImplementedError(
                 f"videomae {name} is fixed at the checkpoint's {expected}; got {value}")
     weights = _open_checkpoint(model_dir, cfg)
+    # fp8: the transformer projections are quantized from the original checkpoint while the
+    # graph is built, with the stored activation scales. FP8 weights are never stored.
+    quant_ctx = make_quant_context(weights, cfg, "fp8") if request.quantization == "fp8" else None
 
     writer.set_header(family="videomae", task=request.task, backend=request.backend)
-    writer.add_bytes("engine.plan", build_engine(weights, cfg, verbose=bool(request.verbose)))
+    writer.add_bytes("engine.plan", build_engine(weights, cfg, verbose=bool(request.verbose),
+                                                 precision=precision, quant_ctx=quant_ctx))
     writer.add_json(
         "runtime.json",
         {

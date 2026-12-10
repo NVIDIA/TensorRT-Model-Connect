@@ -5,6 +5,24 @@ nor builds it. Enable it once while installing Model Connect; ordinary model
 builds only use the installed package and never fetch or install dependencies.
 Cross compilation is rejected. Configure and build on the inference GPU host.
 
+## Opt-in SDK: 0.12.1
+
+Use a fresh build directory with `TRTMC_ENABLE_EDGELLM=ON` and
+`TRTMC_EDGELLM_RELEASE=0.12.1` to select an exact installed native CMake
+package or provision the [official v0.12.1 source](https://github.com/NVIDIA/TensorRT-Edge-LLM/releases/tag/v0.12.1).
+Use a matching builder environment; a 0.12.0 wheel is not a 0.12.1 builder.
+The SDK option alone does not enable a family or qualify a checkpoint.
+An unported family rejects a 0.12.1 SDK receipt even with the matching Python
+builder. Wait for the family adapter to accept 0.12.1 before rebuilding its
+engines through Model Connect. For NVFP4 MoE, rebuild rather than reusing
+engines built with 0.12.0.
+
+The optional weightless/refit workflow requires an Edge SDK built from source
+with upstream `ENABLE_EXPERIMENTAL_WEIGHTLESS=ON`. Install that SDK and select
+its prefix with `CMAKE_PREFIX_PATH`. Model Connect reads the capability from
+the exported CMake target and records it in its 0.12.1 SDK receipt. Neither
+the ordinary source build nor a prebuilt Edge wheel enables it by default.
+
 ## Default SDK for Edge-enabled builds: 0.12.0
 
 In a fresh build directory, enabling Edge selects **0.12.0** unless a release is explicitly requested.

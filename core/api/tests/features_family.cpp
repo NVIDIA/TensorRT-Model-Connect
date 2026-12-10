@@ -24,6 +24,7 @@ class FeaturesFixture final : public IModel,
                               public ITitleBodyToEmbedding,
                               public IMaskedTextToTokenScores,
                               public ITextPairToPretrainingRelationScores,
+                              public ITextRegionFeaturesToPretrainingScores,
                               public ITextToReplacedTokenScores,
                               public ITextPredictionPositionsToTokenScores,
                               public IImageToTokenFeatures,
@@ -71,6 +72,8 @@ class FeaturesFixture final : public IModel,
             bind<IMaskedTextToTokenScores>(*this, fields_for(IMaskedTextToTokenScores::kTask)),
             bind<ITextPairToPretrainingRelationScores>(
                 *this, fields_for(ITextPairToPretrainingRelationScores::kTask)),
+            bind<ITextRegionFeaturesToPretrainingScores>(
+                *this, fields_for(ITextRegionFeaturesToPretrainingScores::kTask)),
             bind<ITextToReplacedTokenScores>(*this, fields_for(ITextToReplacedTokenScores::kTask)),
             bind<ITextPredictionPositionsToTokenScores>(
                 *this, fields_for(ITextPredictionPositionsToTokenScores::kTask)),
@@ -221,6 +224,31 @@ class FeaturesFixture final : public IModel,
         if (request.first.empty() || request.second.empty())
             throw std::invalid_argument("fixture requires pair");
         return {{0.25F, 0.75F}, {"next", "not_next"}, ScoreKind::Probability, "fixture.relation"};
+    }
+    RegionPretrainingScoresResult run(const TextRegionFeaturesToPretrainingScoresRequest& request,
+                                      ConfigView) override {
+        if (request.token_ids.size() != 2 || request.region_features.rows != 1 ||
+            request.region_features.columns != 2 || request.text_attention_mask.size() != 2 ||
+            request.region_attention_mask.size() != 1 || request.text_segment_ids.size() != 2 ||
+            request.region_segment_ids.size() != 1 ||
+            (!request.alignment.empty() &&
+             (request.alignment_columns != 2 || request.alignment.size() != 2)))
+            throw std::invalid_argument("unexpected pretraining fixture dimensions");
+        const auto features = request.region_features.values;
+        const auto text_state =
+            10 * request.text_attention_mask[0] + request.text_attention_mask[1];
+        const auto segments = request.text_segment_ids[1] + request.region_segment_ids[0];
+        return {{{static_cast<float>(request.token_ids[1]), static_cast<float>(text_state),
+                  features[0], features[1],
+                  request.alignment.empty() ? 0.0F : static_cast<float>(request.alignment[0]),
+                  request.alignment.empty() ? 0.0F : static_cast<float>(request.alignment[1])},
+                 3,
+                 2},
+                {{static_cast<float>(-segments + request.region_attention_mask[0]),
+                  features[0] + features[1] + 1},
+                 {"related", "unrelated"},
+                 ScoreKind::Logit,
+                 "fixture.multimodal_relation"}};
     }
     ReplacedTokenScoresResult run(const TextToReplacedTokenScoresRequest&,
                                   ConfigView config) override {

@@ -289,9 +289,20 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     image = Image.open(_asset(case["test_image"])).convert("RGB")
     image_path = tmp_path / "native-input.png"
     image.save(image_path)
+    # A reduced-precision case states its own bounds in the manifest: an absolute
+    # probability tolerance and a floor on the IoU of the p > 0.5 masks. The defaults are
+    # the fp32 bounds.
+    atol = float(case.get("probability_atol", 5e-4))
+    rtol = float(case.get("probability_rtol", 1e-4))
+    min_iou = float(case.get("min_mask_iou", 0.0))
     record_evidence(
         "thresholds",
-        {"probability_atol": 5e-4, "probability_rtol": 1e-4, "prompt_separation_min": 0.001},
+        {
+            "probability_atol": atol,
+            "probability_rtol": rtol,
+            "min_mask_iou": min_iou,
+            "prompt_separation_min": 0.001,
+        },
     )
     masks = []
     for sample, prompt in enumerate(case["prompts"]):
@@ -340,9 +351,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             record_evidence("views", views)
         with evidence_stage("comparison"):
             assert np.isfinite(values).all() and values.min() >= 0 and values.max() <= 1
+        union = np.count_nonzero((values > 0.5) | (expected > 0.5))
+        iou = np.count_nonzero((values > 0.5) & (expected > 0.5)) / union if union else 1.0
+        record_evidence("metrics", {"sample": sample, "mask_iou": iou})
         with evidence_stage("comparison"):
-            np.testing.assert_allclose(values, expected, atol=5e-4, rtol=1e-4)
-        mismatch = int(np.count_nonzero(~np.isclose(values, expected, atol=5e-4, rtol=1e-4)))
+            np.testing.assert_allclose(values, expected, atol=atol, rtol=rtol)
+            assert iou >= min_iou, f"mask IoU {iou:.4f} below {min_iou} for {prompt!r}"
+        mismatch = int(np.count_nonzero(~np.isclose(values, expected, atol=atol, rtol=rtol)))
         _record_comparison(
             tmp_path,
             f"mask-{sample}",
@@ -359,6 +374,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             ],
         )
         masks.append(values)
-        print(f"CLIPSeg {prompt!r} probability maxabs={np.max(np.abs(values - expected)):.6g}")
+        print(
+            f"CLIPSeg {prompt!r} probability maxabs={np.max(np.abs(values - expected)):.6g} "
+            f"mask IoU={iou:.4f}"
+        )
     with evidence_stage("comparison"):
         assert np.mean(np.abs(masks[0] - masks[1])) > 0.001

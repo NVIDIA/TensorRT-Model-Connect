@@ -1,0 +1,16 @@
+{
+  "name": "hiera-tiny-224",
+  "hf_id": "facebook/hiera-tiny-224-hf",
+  "hf_revision": "0c4c06ac3760513079095ee4f400c3445fb1577a",
+  "family": "hiera",
+  "task": "image_to_pooled_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "hiera-tiny.bundle",
+  "testcases": [
+    {
+      "name": "hiera-tiny-224",
+      "premerge": true
+    }
+  ]
+}

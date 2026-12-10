@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: coco-semantic-parity-20
+version: 1
+source:
+  kind: hf_dataset
+  dataset: detection-datasets/coco
+  revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+  split: val
+  data_files: {val: data/val-*.parquet}
+  image_column: image
+  lossless_images: true
+selection: {method: seeded, count: 20}
+fields: {image: image_path}

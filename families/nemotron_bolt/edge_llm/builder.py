@@ -10,9 +10,21 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
-RELEASE = "0.12.0"
-REVISION = "513dcd18291e587c80928911a480761352f3c2d8"
+REVISIONS = {
+    "0.12.0": "513dcd18291e587c80928911a480761352f3c2d8",
+    "0.12.1": "23aa9e4da4a549f15cf0357e0ab1b1d26071132e",
+}
+
+
+class Package(NamedTuple):
+    """Installed builder and native SDK that will consume its engines."""
+
+    python: Path
+    plugin: Path
+    release: str
+    revision: str | None
 
 
 def sdk(target, explicit_python):
@@ -40,11 +52,13 @@ def sdk(target, explicit_python):
             and isinstance(cuda_version, str)
         ):
             raise ValueError("Bolt Edge SDK receipt has invalid architectures or CUDA version")
+        release = info.get("version")
         if not (
-            info.get("version") == RELEASE
+            isinstance(release, str)
+            and release in REVISIONS
             and info.get("schema_version") == 2
             and "release_revision" in info
-            and info["release_revision"] in (None, REVISION)
+            and info["release_revision"] in (None, REVISIONS[release])
             and info.get("arch") == target["arch"]
             and target["sm"] in architectures
             and info.get("tensorrt_version") == target["tensorrt_version"]
@@ -70,11 +84,11 @@ def sdk(target, explicit_python):
                 str(python),
                 "-I",
                 "-c",
-                "import ctypes,json,sys,tensorrt,tensorrt_edgellm,transformers; "
-                "from tensorrt_edgellm.builder.cli import main; "
+                "import ctypes,json,sys,tensorrt,tensorrt_edgellm; "
+                "from importlib.metadata import version; "
                 "ctypes.CDLL(sys.argv[1],mode=ctypes.RTLD_GLOBAL); "
                 "names={c.name for c in tensorrt.get_plugin_registry().all_creators}; "
-                "print(json.dumps([tensorrt_edgellm.__version__,tensorrt.__version__,transformers.__version__,"
+                "print(json.dumps([tensorrt_edgellm.__version__,tensorrt.__version__,version('transformers'),"
                 "{'W2A16MoePlugin','W2A16GemmPlugin','Q8_0LinearPlugin'} <= names]))",
                 str(plugin),
             ],
@@ -83,18 +97,17 @@ def sdk(target, explicit_python):
             text=True,
             timeout=45,
         )
-        if json.loads(result.stdout) != [RELEASE, target["tensorrt_version"], "5.17.0", True]:
+        if json.loads(result.stdout) != [release, target["tensorrt_version"], "5.17.0", True]:
             raise ValueError(
                 "Bolt builder must match the native SDK and use isolated Transformers 5.17"
             )
-        return python, plugin, info["release_revision"]
+        return Package(python, plugin, release, info["release_revision"])
     raise FileNotFoundError("No installed Edge 0.12 SDK receipt")
 
 
 def run_build(target, draft, staging, package, input_limit, capacity, vision, log):
-    python, plugin, _ = package
     cmd = [
-        str(python),
+        str(package.python),
         "-I",
         "-m",
         "tensorrt_edgellm.builder.cli",
@@ -103,7 +116,7 @@ def run_build(target, draft, staging, package, input_limit, capacity, vision, lo
         "--engine-dir",
         str(staging),
         "--plugin-path",
-        str(plugin),
+        str(package.plugin),
         "--max-batch-size",
         "1",
     ]
@@ -117,7 +130,14 @@ def run_build(target, draft, staging, package, input_limit, capacity, vision, lo
     ]
     if draft is not None:
         llm += ["--draft-model-dir", str(draft), "--spec-type", "dflash"]
-    for call in [llm, cmd + ["--components", "visual"]] if vision else [llm]:
+    calls = [llm]
+    if vision:
+        # The visual profile counts tokens before video pruning. Preserve Edge's
+        # default for short prompts but let larger bundles process longer clips.
+        calls.append(
+            cmd + ["--components", "visual", "--max-image-tokens", str(max(1024, input_limit))]
+        )
+    for call in calls:
         log.write(json.dumps(call) + "\n")
         log.flush()
         subprocess.run(call, stdout=log, stderr=subprocess.STDOUT, check=True)
@@ -154,7 +174,7 @@ def checkpoint_files(root):
 
 
 def prepare_assets(
-    request, engines, target_dir, draft_dir, hardware, revision, input_limit, capacity
+    request, engines, target_dir, draft_dir, hardware, package, input_limit, capacity
 ):
     """Verify the complete engine layout before handing any of it to the bundle writer."""
     spec = draft_dir is not None
@@ -216,8 +236,8 @@ def prepare_assets(
         artifacts[key] = value
     marker = dict(
         version=1,
-        edge_release=RELEASE,
-        edge_revision=revision,
+        edge_release=package.release,
+        edge_revision=package.revision,
         task=request.task,
         execution_variant="lilicorr" if spec else "autoregressive",
         weight_format="prepared_bolt_iq2_q8_nvfp4",

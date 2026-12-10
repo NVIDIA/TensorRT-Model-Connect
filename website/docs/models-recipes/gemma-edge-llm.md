@@ -3,7 +3,8 @@ title: Gemma4 with Edge-LLM
 ---
 
 Gemma uses the Edge-LLM SDK selected when Model Connect is built. Enabling Edge
-selects 0.12.0 by default. Standalone
+selects 0.12.0 by default during migration. To test 0.12.1, configure with
+`-DTRTMC_EDGELLM_RELEASE=0.12.1`. Standalone
 builds can include the checkpoint's image or audio towers. Speculative builds
 are text-only and require the matching local draft checkpoint.
 
@@ -24,7 +25,8 @@ media mapping stay inside Gemma; earlier generations retain native behavior.
 Build Model Connect on the execution platform with
 `TRTMC_ENABLE_EDGELLM=ON`, `TRTMC_EDGELLM_ONNX=ON` and
 `TRTMC_EDGELLM_ALL_KERNELS=ON`. Install the matching Python tools from
-the 0.12.0 source release or the `tensorrt-edgellm[onnx]==0.12.0` wheel in a
+the same source tag or matching PyPI wheel (for example,
+`tensorrt-edgellm[onnx]==0.12.1` for the patch SDK) in a
 separate environment. Pass its interpreter to Gemma; its TensorRT version must
 match the native SDK. For example, to build the prepared 26B JetSpec pair:
 
@@ -37,8 +39,8 @@ trtmc gemma build /path/to/Gemma-4-26B-A4B-NVFP4 --precision fp16 \
 
 Here `--precision fp16` selects compute precision; it does not unpack the
 checkpoint into an unquantized model. This pair uses calibrated NVFP4 experts,
-an FP8 target cache, and an FP16 draft cache. On the tested greedy text prompt, Edge on SM120 and
-native TensorRT on SM103 both matched the prepared-target FP32 tokens. The
+an FP8 target cache, and an FP16 draft cache. In 0.12.0 testing on a greedy text prompt, Edge on SM120 and native TensorRT
+on SM103 both matched the prepared-target FP32 tokens. The
 native draft proposed 127 nodes; one token was accepted in one verification
 round. On a 32 GiB SM120 GPU the native engine built, but its execution
 context did not fit. This is a placement limit, not a model-wide restriction.
@@ -58,12 +60,30 @@ after building a text bundle:
 trtmc run gemma-jetspec.bundle --prompt "What is the capital of France?" --top-k 1
 ```
 
+### What was checked on 0.12.1
+
+For the official 12B Unified NVFP4 recipe, both the Edge and native TensorRT
+bundles built and ran. Text and audio passed on both. The image description
+missed the 0.15 normalized edit-distance limit on Edge (0.4606) and native
+(0.5394). Both remain runnable. With the FP8 recipe, text and audio passed on
+both backends. The Edge image missed (0.2155); the native image missed (0.3686). Each reference
+uses the corresponding prepared weights and activation scales.
+
+The [family results table](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/gemma/edge_llm/README.md#edge-0121-mtp-and-measured-media-accuracy)
+reports the image score per checkpoint and backend, including the NVFP4/FP8-KV
+26B and 31B runs. It also identifies the E2B MTP tokenizer mismatch, the
+fused-expert configurations that fall back before export, and the speculative
+pairs verified on both backends. An Edge warning followed by a successful
+native build is not an Edge result.
+
 ### Native fallback
 
 When Edge is unavailable or its builder fails, the family-owned native fallback
 constructs TensorRT graphs directly in Python and executes them through the
-Gemma C++ runtime, without ONNX. It preserves the requested checkpoint format
-and companion rather than silently substituting ordinary decoding.
+Gemma C++ runtime, without ONNX. A speculative request retains its companion rather than substituting ordinary
+decoding. For a prepared checkpoint, verify the recorded weight and cache
+precision before comparing backends; a successful fallback alone does not
+establish that the same precision ran.
 Native FP8 attention keeps calibrated projection storage and uses explicit
 FP32 score, mask and softmax math, without a GPU-specific dispatch rule.
 
@@ -72,7 +92,7 @@ the reference. See the [0.12 standalone results for QAT, Bolt and prepared
 NVFP4](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/gemma/edge_llm/README.md#standalone-validation-on-012-qat-bolt-and-prepared-nvfp4)
 for the tested devices, inputs and outcomes.
 
-The [original FP16 31B standalone](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/gemma/edge_llm/README.md#original-31b-standalone-on-012)
+In 0.12.0 testing, the [original FP16 31B standalone](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/gemma/edge_llm/README.md#original-31b-standalone-on-012)
 matched FP32 on the Edge text request. Its image description missed the 0.15
 limit (NED 0.198), with identical output from the released Edge CLI. Native TRT
 matched FP32 tokens on both requests on SM100.

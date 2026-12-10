@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#ifdef TRTMC_LFM2_EDGE_012
+#include "families/lfm2/runtime/edge_llm/adapter.h"
+#endif
 #include "families/lfm2/runtime/conv_state.h"
 #include "families/lfm2/runtime/hybrid_state.h"
 #include "families/lfm2/runtime/plugin_helpers.h"
@@ -168,6 +171,13 @@ DecoderModules load_decoder(const FamilyContext& context, const RuntimeConfig& c
 } // namespace
 
 ITask* create(const FamilyContext& context) {
+    if (context.reader.find_section("edge_llm.json")) {
+#ifdef TRTMC_LFM2_EDGE_012
+        return edge_llm::create(context.reader);
+#else
+        throw std::runtime_error("This LFM2 bundle requires a runtime built with Edge-LLM 0.12.1");
+#endif
+    }
     const RuntimeConfig config = parse_runtime_config(context.reader);
     auto modules = load_decoder(context, config);
     auto& decoder = modules.decode;
@@ -192,7 +202,8 @@ ITask* create(const FamilyContext& context) {
 
     return new Lfm2TextGenerationPipeline(
         std::move(decoder), std::move(state), std::move(generation), stream,
-        create_tokenizer(context.reader), std::string{}, std::move(modules.prefill));
+        create_tokenizer(context.reader, /*add_special_tokens=*/true), std::string{},
+        std::move(modules.prefill));
 }
 
 } // namespace trtmc::lfm2

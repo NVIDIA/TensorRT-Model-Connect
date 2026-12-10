@@ -22,6 +22,7 @@ from tensorrt_model_connect.build import cmake_prefixes, detect_local_platform
 _RELEASES = {
     "0.11.0": (1, "revision", "95515c2f87fba8982db5a519f9022277667b3cc9", "experimental.builder.cli"),
     "0.12.0": (2, "release_revision", "513dcd18291e587c80928911a480761352f3c2d8", "tensorrt_edgellm.builder.cli"),
+    "0.12.1": (2, "release_revision", "23aa9e4da4a549f15cf0357e0ab1b1d26071132e", "tensorrt_edgellm.builder.cli"),
 }
 
 
@@ -94,7 +95,7 @@ def installed_package(target: dict) -> dict:
         if release is None or package.get("schema_version") != release[0]:
             raise ValueError(f"Unsupported Edge package release or schema: {manifest}")
         revision_key, pinned = release[1:3]
-        allowed = (pinned, None) if package["version"] == "0.12.0" else (pinned,)
+        allowed = (pinned, None) if package["version"] in {"0.12.0", "0.12.1"} else (pinned,)
         if revision_key not in package or package[revision_key] not in allowed:
             raise ValueError(f"Unsupported Edge package source revision: {manifest}")
         if package.get("arch") != target["arch"]:
@@ -133,8 +134,14 @@ def builder_python(package: dict, target: dict, requested: Path | None = None) -
     version = package["version"]
     module = _RELEASES[version][3]
     interpreter = sys.executable if requested is None else str(requested)
-    pin_check = ("import transformers; assert transformers.__version__ == '5.17.0'; "
-                 if version == "0.12.0" else "")
+    # A cold exporter imports the entire model stack. Verify the installed
+    # entry point and pins here; let the actual command load it once.
+    entry_check = (
+        "from importlib.metadata import version; from importlib.util import find_spec; "
+        "assert version('transformers') == '5.17.0'; "
+        f"assert find_spec('{module}') is not None; "
+        if version in {"0.12.0", "0.12.1"} else f"from {module} import main; "
+    )
     try:
         if not Path(interpreter).is_absolute() or not Path(interpreter).is_file():
             raise ValueError("Edge builder Python must be an existing absolute interpreter path")
@@ -144,7 +151,7 @@ def builder_python(package: dict, target: dict, requested: Path | None = None) -
                 "-I",
                 "-c",
                 "import json, tensorrt, tensorrt_edgellm; "
-                f"{pin_check}from {module} import main; "
+                f"{entry_check}"
                 "print(json.dumps([tensorrt_edgellm.__version__, tensorrt.__version__]))",
             ],
             check=True,
@@ -220,10 +227,10 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path, *,
     draft_dir = validate_execution(request, raw)
     execution = getattr(request, 'execution', None)
     package = installed_package(target)
-    current = package["version"] == "0.12.0"
+    current = package["version"] in {"0.12.0", "0.12.1"}
     jetspec = execution is not None and execution.variant == "jetspec"
     if jetspec and not current:
-        raise ValueError("Qwen3.5-MoE JetSpec offload requires Edge 0.12.0")
+        raise ValueError("Qwen3.5-MoE JetSpec offload requires Edge 0.12.0 or 0.12.1")
     policy = source_policy(request, raw)
     weight_format = policy["weights"]
     source_root = Path(request.model_dir)
@@ -341,7 +348,7 @@ def _collect(request, target, package, staging, checkpoint, policy, checkpoint_l
     """Validate generated artifacts before publishing either complete-network producer."""
     execution = getattr(request, "execution", None)
     jetspec = execution is not None and execution.variant == "jetspec"
-    current = package["version"] == "0.12.0"
+    current = package["version"] in {"0.12.0", "0.12.1"}
     weight_format = policy["weights"]
     engine = staging / "edge_llm/engine"
     required = [

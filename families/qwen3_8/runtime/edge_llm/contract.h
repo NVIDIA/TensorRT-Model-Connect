@@ -17,7 +17,11 @@
 
 namespace trtmc::qwen3_8::edge_llm {
 
-#ifdef TRTMC_QWEN38_EDGE_012
+#if defined(TRTMC_QWEN38_EDGE_0121)
+inline constexpr const char* kRelease = "0.12.1";
+inline constexpr const char* kRevision = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+#elif defined(TRTMC_QWEN38_EDGE_012)
+inline constexpr const char* kRelease = "0.12.0";
 inline constexpr const char* kRevision = "513dcd18291e587c80928911a480761352f3c2d8";
 #else
 inline constexpr const char* kRevision = "95515c2f87fba8982db5a519f9022277667b3cc9";
@@ -45,10 +49,15 @@ inline bool safe_artifact_path(const std::string& name) {
 /// Reject invalid sampling settings and controls with no equivalent Edge request API.
 inline void validate_generation(const TextGenerationConfig& c) {
     if (!std::isfinite(c.temperature) || c.temperature < 0 || !std::isfinite(c.top_p) ||
-        c.top_p <= 0 || c.top_p > 1 || c.top_k < 0)
+        c.top_p <= 0 || c.top_p > 1 || c.top_k < 0 || !std::isfinite(c.repetition_penalty) ||
+        c.repetition_penalty <= 0)
         throw std::invalid_argument("Invalid Qwen3.8 Edge sampling parameters");
-    if (c.min_p != 0 || c.seed != -1 || c.eos_token_id != -1 || c.repetition_penalty != 1 ||
-        !c.lora_adapter_id.empty() || !c.system_prompt.empty() || c.stop_on_boxed_answer ||
+#ifndef TRTMC_QWEN38_EDGE_0121
+    if (c.repetition_penalty != 1)
+        throw std::invalid_argument("Qwen3.8 Edge repetition penalty requires 0.12.1");
+#endif
+    if (c.min_p != 0 || c.seed != -1 || c.eos_token_id != -1 || !c.lora_adapter_id.empty() ||
+        !c.system_prompt.empty() || c.stop_on_boxed_answer ||
         (c.text_generation_mode != "auto" && c.text_generation_mode != "autoregressive") ||
         c.source_language_token_id != -1 || c.forced_bos_token_id != -1 || c.guidance_scale != -1 ||
         c.cfg_scale != -1 || c.num_steps != -1 || c.sde_gamma != -1 || !c.initial_latents.empty() ||

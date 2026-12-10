@@ -267,6 +267,18 @@ Diffusers for the generic `timm/` classifier and image-generation references. `d
 that the serving interpreter cannot import (missing, or failing on a missing or mismatched dependency), and
 `run-all` does not start until all of them import.
 
+Rerun `setup.sh` when qualification requirements change. The AIPerf environment
+includes `rouge-score` for the LongT5 summarization workload.
+
+The WMT19 translation suite reads the processed files in the SacreBLEU cache.
+Set `SACREBLEU` to a persistent cache path and populate it while network access
+is available. Reuse that path when running qualification offline.
+
+```bash
+export SACREBLEU=/path/to/sacrebleu-cache
+/path/to/aiperf-venv/bin/python -m sacrebleu -t wmt19 -l en-de --echo src ref >/dev/null
+```
+
 ## Commands
 
 ```bash

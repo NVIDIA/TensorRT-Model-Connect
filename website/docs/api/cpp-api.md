@@ -158,6 +158,12 @@ dimensions and coordinate meaning. Independent class probabilities may overlap;
 Core does not normalize them or reduce them to one label per cell. The C table
 is declared in `trtmc/features.h`.
 
+`TextRegionFeaturesToPretrainingScores` in `trtmc/features.hpp` accepts one
+tokenized text sequence and a matrix of caller-supplied visual region features.
+It returns raw vocabulary logits in text-then-region order and explicit labeled
+relation logits. The C table and borrowed-input lifetimes are documented in
+`trtmc/features.h`.
+
 Family Runtime returns `IModel::task_bindings()` records built with
 `bind<SharedTaskInterface>(*this, fields)`. Core Runtime retains the correctly
 adjusted interface address and immutable metadata snapshot, rather than testing
@@ -301,3 +307,30 @@ The image span contains interleaved RGB floats in [0,1]. The result contains
 `num_vectors` rows of `dim` floats in row-major `data`. This preserves token-level
 representations for late-interaction retrieval. Family code owns input formatting,
 normalization, limits, and model execution.
+
+### Forecasting with time and static features
+
+`IConditionalTimeSeriesForecast::forecast(const ConditionalForecastRequest&)`
+returns a `ForecastResult`. Its request borrows past values, an optional observed
+mask, past and future `ForecastFeatureMatrix` values, static int32 category IDs
+and static float features. Each feature matrix contains a row-major float span
+and explicit row and column counts. An empty observed mask means every past
+value is observed. The family validates feature meanings, shapes and category
+ranges. Borrowed spans remain valid until the synchronous call returns.
+
+### Keypoint detection bundles
+
+The release-coupled `IKeypointDetection` Task accepts `KeypointDetectionRequest`
+with an interleaved RGB float span, source dimensions and optional pixel-space
+regions. The caller retains image storage throughout `detect_keypoints()`.
+`KeypointDetectionResult` contains instances with source-space coordinates,
+scores, labels and corner-form regions. The family owns region defaults,
+preprocessing, point semantics and confidence calibration.
+
+### Video-language generation Task
+
+`IVideoLanguageGeneration::generate_video(prompt, frames, config)` takes an
+ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
+`TextResult`. Each frame carries RGB byte or float storage, an element count,
+height, width, and format. Frame limits, preprocessing, prompting, and model
+execution belong to the family.

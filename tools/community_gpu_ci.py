@@ -28,6 +28,8 @@ from tools.ci.process import CiError
 
 FAMILY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 SHARED_SMOKE_FAMILIES = ("bert", "gpt2", "qwen", "timm_vit", "whisper")
+_HUB_TOKEN_ENV = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+_STAGED_FAMILIES_ENV = "TRTMC_GPU_STAGED_FAMILIES"
 
 
 @dataclass(frozen=True)
@@ -221,6 +223,7 @@ def _checkpoint_environment(
     result.update(staged_environment)
     result.pop("HF_TOKEN", None)
     result.pop("HUGGING_FACE_HUB_TOKEN", None)
+    result.pop("HF_TOKEN_PATH", None)
     return result
 
 
@@ -340,19 +343,56 @@ def _runtime_root(build: Path, plan: FamilyPlan, repository: Path | None = None)
     return runtime
 
 
-def run(repository: Path, env: dict[str, str]) -> None:
-    """Build native contracts, stage checkpoints, and execute selected E2E cases."""
-    repository = repository.resolve()
-    selected = selected_families(
+def _selection_from_env(env: dict[str, str]) -> tuple[str, ...]:
+    return selected_families(
         env.get("TRTMC_GPU_SCOPE", ""),
         env.get("TRTMC_GPU_FAMILIES", ""),
         env.get("TRTMC_GPU_DIRECT_FAMILIES", ""),
         env.get("TRTMC_GPU_ADDED_FAMILIES", ""),
     )
+
+
+def _stage_and_reexec(repository: Path, env: dict[str, str]) -> None:
+    """Replace the credentialed process before building or executing family code."""
+    staged = []
+    checkpoint_env, cache_dir = _resolve_checkpoint_cache(env)
+    for family in _selection_from_env(env):
+        try:
+            plan = family_plan(repository, family)
+            _stage_checkpoints((plan,), cache_dir)
+            staged.append(family)
+        except (CiError, OSError, ValueError, RuntimeError) as error:
+            print(
+                f"Community GPU checkpoint staging failed for {family}: {type(error).__name__}",
+                file=sys.stderr,
+            )
+    runtime_env = {
+        key: value
+        for key, value in checkpoint_env.items()
+        if key not in (*_HUB_TOKEN_ENV, "HF_TOKEN_PATH")
+    }
+    runtime_env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    runtime_env[_STAGED_FAMILIES_ENV] = json.dumps(staged)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(sys.executable, [sys.executable, "-m", "tools.community_gpu_ci"], runtime_env)
+
+
+def run(repository: Path, env: dict[str, str]) -> None:
+    """Build native contracts, stage checkpoints, and execute selected E2E cases."""
+    repository = repository.resolve()
+    selected = _selection_from_env(env)
+    staged = (
+        _family_list(env[_STAGED_FAMILIES_ENV], _STAGED_FAMILIES_ENV)
+        if _STAGED_FAMILIES_ENV in env
+        else None
+    )
     failures: list[tuple[str, str]] = []
     plans: list[FamilyPlan] = []
     for family in selected:
         try:
+            if staged is not None and family not in staged:
+                raise CiError("checkpoint staging did not complete")
             plans.append(family_plan(repository, family))
         except (CiError, OSError, ValueError) as error:
             failures.append((family, str(error)))
@@ -432,7 +472,8 @@ def run(repository: Path, env: dict[str, str]) -> None:
                 limit=env.get("CPP_BUILD_TIMEOUT", "30m"),
             )
             runtime_root = _runtime_root(build, plan, repository)
-            _stage_checkpoints((plan,), cache_dir)
+            if staged is None:
+                _stage_checkpoints((plan,), cache_dir)
             external_env = _stage_external_files(plan, build.parent / "trtmc-community-external")
             runtime_env = {
                 **_checkpoint_environment(plan.family, checkpoint_env, external_env),
@@ -467,7 +508,11 @@ def run(repository: Path, env: dict[str, str]) -> None:
 def main() -> int:
     """Run the environment-driven Community GPU entrypoint."""
     try:
-        run(Path.cwd(), dict(os.environ))
+        env = dict(os.environ)
+        if any(env.get(key) for key in _HUB_TOKEN_ENV):
+            _stage_and_reexec(Path.cwd(), env)
+        else:
+            run(Path.cwd(), env)
     except (CiError, OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

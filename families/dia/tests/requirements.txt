@@ -1,0 +1,4 @@
+transformers==5.19.0
+torch>=2.12
+pytest>=8
+soundfile>=0.13

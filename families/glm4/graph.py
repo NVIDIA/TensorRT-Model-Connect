@@ -187,16 +187,24 @@ def _attention_masks(
 def _attention_scores(
     net: _Network, query: trt.ITensor, keys: trt.ITensor, head_dim: int
 ) -> trt.ITensor:
-    """Scale the widened query before accumulation to preserve the FP32 range."""
-    scaled = net.mul(
-        net.cast(query, trt.float32), net.scalar(1.0 / math.sqrt(head_dim), len(query.shape))
+    """Use exact binary query prescaling to preserve the FP32 accumulation range."""
+    score_scale = 1.0 / math.sqrt(head_dim)
+    query_scale = 2.0 ** math.floor(math.log2(score_scale))
+    scale = net.constant(
+        np.full(
+            (1,) * (len(query.shape) - 1) + (head_dim,),
+            query_scale,
+            dtype=np.float32,
+        )
     )
-    return net.network.add_matrix_multiply(
+    scaled = net.mul(net.cast(query, trt.float32), scale)
+    scores = net.network.add_matrix_multiply(
         scaled,
         trt.MatrixOperation.NONE,
         net.cast(keys, trt.float32),
         trt.MatrixOperation.TRANSPOSE,
     ).get_output(0)
+    return net.mul(scores, net.scalar(score_scale / query_scale, len(scores.shape)))
 
 
 def _attention(
