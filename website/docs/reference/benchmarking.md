@@ -9,6 +9,14 @@ does not register model families or import family implementation code.
 
 ## Single-model benchmark
 
+Pose refinement and crop tracking accept preprocessed rendered and observed
+crop batches. By default each batch includes `query_poses_path` and must match
+the model's actual candidate matrices exactly. When the input corpus defines
+fixed tensors that are independent of the pose, set `pose_independent: true`
+on that batch and omit the pose file. Both modes check the stage, iteration,
+hypothesis count and crop storage. Each observation records the actual callback
+poses.
+
 Install TRTMC, then select an installed runtime root containing the core
 runtime, TensorRT backend, and required family DSOs:
 

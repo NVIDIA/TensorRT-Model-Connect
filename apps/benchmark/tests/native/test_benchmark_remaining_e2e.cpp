@@ -559,6 +559,27 @@ int main(int argc, char** argv) {
             {"config", {{"refinement_iterations", 2}, {"score_hypotheses", true}}}};
         select("pose_hypotheses_crops_to_refined_poses", "perception_fixture", "refine_pose",
                refine_input);
+        const auto fixed_batches = [](Json& batches) {
+            for (auto& batch : batches) {
+                batch.erase("query_poses_path");
+                batch["pose_independent"] = true;
+            }
+        };
+        const auto expected_queries = run().at("output_summary").at("crop_queries");
+        Json fixed = refine_input;
+        fixed_batches(fixed["crop_batches"]);
+        request["request"] = fixed;
+        check(run().at("output_summary").at("crop_queries") == expected_queries,
+              "fixed crops record the model's actual serial poses at each stage");
+        for (const auto& bad :
+             {Json{{"iteration", 5}}, Json{{"stage", "scoring"}}, Json{{"shape", {1, 1, 1, 6}}},
+              Json{{"shape", {2, 2, 1, 6}}}, Json{{"query_poses_path", candidate_path}},
+              Json{{"pose_independent", 1}}}) {
+            request["request"] = fixed;
+            request["request"]["crop_batches"][0].update(bad);
+            run(false);
+        }
+        request["request"] = refine_input;
         for (const bool include_assets : {false, true}) {
             request["measurement"]["asset_loading_included"] = include_assets;
             const auto value = run().at("output_summary");
@@ -609,6 +630,16 @@ int main(int argc, char** argv) {
         }
         request["request"]["updates"][0]["crop_batches"][0]["query_poses_path"] = candidate_path;
         run(false);
+        request["request"] = pose_tracking;
+        fixed_batches(request["request"]["initialization"]["crop_batches"]);
+        for (auto& update : request["request"]["updates"])
+            fixed_batches(update["crop_batches"]);
+        const auto fixed_tracking = run().at("output_summary");
+        check(
+            fixed_tracking.at("updates").at(0).at("crop_queries") ==
+                    pose_measurement.at("output_summary").at("updates").at(0).at("crop_queries") &&
+                fixed_tracking.at("updates").at(1).at("refined_poses") == poses({2.75F}),
+            "fixed tracking crops get the actual selected pose on consecutive updates");
         request["request"] = pose_tracking;
         request["request"]["updates"] = Json::array();
         run(false);

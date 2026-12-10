@@ -939,7 +939,16 @@ def _crop_batches(items: Any, root: Path) -> list[dict[str, Any]]:
             if value is _MISSING:
                 raise BenchmarkError(f"preprocessed crop batch requires {name}")
             result[name] = deepcopy(value)
-        for name in ("query_poses_path", "rendered_path", "observed_path"):
+        independent = _explicit(item, "pose_independent")
+        if independent is not _MISSING and type(independent) is not bool:
+            raise BenchmarkError("pose_independent must be a boolean")
+        if independent is True:
+            if _explicit(item, "query_poses_path") is not _MISSING:
+                raise BenchmarkError("a pose-independent crop cannot also specify query_poses_path")
+            result["pose_independent"] = True
+        else:
+            result["query_poses_path"] = _semantic_asset(item, root, "query_poses_path")
+        for name in ("rendered_path", "observed_path"):
             result[name] = _semantic_asset(item, root, name)
         prepared.append(result)
     return prepared

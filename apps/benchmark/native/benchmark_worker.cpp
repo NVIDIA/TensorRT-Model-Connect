@@ -4258,7 +4258,7 @@ Json run_track_masks(const trtmc::Model& model, const Json& request, const Timin
 struct PreparedCrop {
     trtmc::PoseCropPhase stage;
     std::uint64_t iteration;
-    std::vector<float> query_poses;
+    std::optional<std::vector<float>> query_poses;
     trtmc::PoseCrops crops;
 };
 std::vector<PreparedCrop> read_crop_batches(const Json& input) {
@@ -4281,11 +4281,17 @@ std::vector<PreparedCrop> read_crop_batches(const Json& input) {
         if (shape[3] != 6 || shape[1] > UINT32_MAX || shape[2] > UINT32_MAX)
             throw std::invalid_argument("crop shape must use positive uint32 spatial axes "
                                         "and six channels");
+        const bool independent = entry.value("pose_independent", false);
+        if (independent == entry.contains("query_poses_path"))
+            throw std::invalid_argument("crop batch requires either query_poses_path or an "
+                                        "explicit pose_independent choice");
         PreparedCrop crop{stage == "refinement" ? trtmc::PoseCropPhase::Refinement
                                                 : trtmc::PoseCropPhase::Scoring,
                           iteration.get<std::uint64_t>(),
-                          read_float32(entry.at("query_poses_path").get<std::string>()),
+                          std::nullopt,
                           {}};
+        if (!independent)
+            crop.query_poses = read_float32(entry.at("query_poses_path").get<std::string>());
         crop.crops = {read_float32(entry.at("rendered_path").get<std::string>()),
                       read_float32(entry.at("observed_path").get<std::string>()),
                       shape[0].get<std::uint64_t>(),
@@ -4323,10 +4329,11 @@ trtmc::PoseCrops consume_crop(const std::vector<PreparedCrop>& batches, std::siz
         throw std::invalid_argument("no preprocessed crop batch for provider query");
     const auto& batch = batches[cursor];
     if (query.stage != batch.stage || query.iteration != batch.iteration ||
-        query.poses.count != batch.crops.count ||
-        query.poses.values.size() != batch.query_poses.size() ||
-        !std::equal(query.poses.values.begin(), query.poses.values.end(),
-                    batch.query_poses.begin()))
+        query.poses.count != batch.crops.count || query.poses.count > SIZE_MAX / 16 ||
+        query.poses.values.size() != query.poses.count * 16 ||
+        (batch.query_poses && (query.poses.values.size() != batch.query_poses->size() ||
+                               !std::equal(query.poses.values.begin(), query.poses.values.end(),
+                                           batch.query_poses->begin()))))
         throw std::invalid_argument("preprocessed crop query does not match stage, "
                                     "iteration or actual poses");
     queries.push_back({query.stage,
