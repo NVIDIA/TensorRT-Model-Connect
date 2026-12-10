@@ -6,6 +6,7 @@
 from dataclasses import dataclass
 import json
 import math
+import struct
 from pathlib import Path
 
 
@@ -87,6 +88,21 @@ class WhiffConfig:
             hi = math.inf
         if type(lo) not in (float, int) or type(hi) not in (float, int) or not 0 <= lo < hi:
             raise ValueError("Mamba-2 invalid time step limits")
+
+        def fp32(value):
+            try:
+                return struct.unpack("<f", struct.pack("<f", value))[0]
+            except (OverflowError, struct.error):
+                raise ValueError("Mamba-2 configuration scalar exceeds FP32 range") from None
+
+        fp32_min_normal = float.fromhex("0x1p-126")
+        if fp32(epsilon) < fp32_min_normal:
+            raise ValueError("Mamba-2 normalization epsilon underflows FP32")
+        low, high = fp32(lo), fp32(hi)
+        if (lo > 0 and low < fp32_min_normal) or high < fp32_min_normal:
+            raise ValueError("Mamba-2 time step limit underflows FP32")
+        if not low < high:
+            raise ValueError("Mamba-2 time step limits overlap in FP32")
         return cls(
             width,
             heads,
@@ -167,7 +183,7 @@ def stop_ids(data, default, vocab):
     return values
 
 
-def read_json(file):
+def read_json(file, raw=None):
     def unique_object(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
@@ -177,10 +193,17 @@ def read_json(file):
     def reject_constant(value):
         raise ValueError(f"Nonfinite Mamba-2 JSON literal {value} in {file.name}")
 
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            reject_constant(value)
+        return number
+
     data = json.loads(
-        file.read_text(encoding="utf-8"),
+        file.read_text(encoding="utf-8") if raw is None else raw.decode("utf-8"),
         object_pairs_hook=unique_object,
         parse_constant=reject_constant,
+        parse_float=finite_float,
     )
     if not isinstance(data, dict):
         raise ValueError(f"Expected a JSON object in {file.name}")
@@ -244,10 +267,15 @@ def strict_json_equal(left, right):
     return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
 
 
+TOKENIZER_LIMIT = 64 << 20
+
+
 def validated_tokenizer(path, vocab, stops):
-    if not 0 < path.stat().st_size <= 64 << 20:
+    with path.open("rb") as source:
+        raw = source.read(TOKENIZER_LIMIT + 1)
+    if not 0 < len(raw) <= TOKENIZER_LIMIT:
         raise ValueError("Invalid Mamba-2 tokenizer file size")
-    data = read_json(path)
+    data = read_json(path, raw)
     normalizers = [
         {"type": "Prepend", "prepend": "▁"},
         {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
@@ -298,7 +326,10 @@ def validated_tokenizer(path, vocab, stops):
         or any(f"<0x{i:02X}>" not in model["vocab"] for i in range(256))
     ):
         raise ValueError("Mamba-2 tokenizer uses an unsupported layout")
-    return json.dumps(data, ensure_ascii=False).encode("utf-8")
+    payload = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(payload) > TOKENIZER_LIMIT:
+        raise ValueError("Serialized Mamba-2 tokenizer exceeds bundle size limit")
+    return payload
 
 
 def build(request, writer):
@@ -309,7 +340,6 @@ def build(request, writer):
     for field, actual, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
-        ("context_parallel_size", request.context_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),
         ("fp32_layers", request.fp32_layers, ()),
         ("graph_transform", request.graph_transform, None),

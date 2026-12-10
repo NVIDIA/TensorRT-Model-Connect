@@ -101,10 +101,12 @@ struct State {
     DeviceTensor second;
 };
 
-void check_cuda(cudaError_t status) {
-    if (status != cudaSuccess)
+void check_cuda(cudaError_t status, cudaStream_t stream) {
+    if (status != cudaSuccess) {
+        (void)cudaStreamSynchronize(stream);
         throw std::runtime_error(std::string("Mamba-2 state reset failed: ") +
                                  cudaGetErrorString(status));
+    }
 }
 
 class Model final : public internal::IModel, public internal::ITextContinuation {
@@ -156,7 +158,8 @@ class Model final : public internal::IModel, public internal::ITextContinuation 
         const std::lock_guard<std::mutex> lock(mutex_);
         const auto stream = decoder_->stream();
         for (auto& state : states_)
-            check_cuda(cudaMemsetAsync(state.first.data(), 0, state.first.nbytes(), stream));
+            check_cuda(cudaMemsetAsync(state.first.data(), 0, state.first.nbytes(), stream),
+                       stream);
         const auto prefill_start = Clock::now();
         bool swap = false;
         Id next = 0;

@@ -174,7 +174,8 @@ void validate_layout(const Json& root) {
         if (!model.contains(key) || !model.at(key).is_null())
             throw std::invalid_argument(std::string("Unsupported Mamba-2 BPE model field: ") + key);
     }
-    if (model.value("unk_token", "") != "<unk>")
+    if (!model.contains("unk_token") || !model.at("unk_token").is_string() ||
+        model.at("unk_token").get<std::string>() != "<unk>")
         throw std::invalid_argument("Mamba-2 tokenizer requires the <unk> symbol");
     if (!model.contains("byte_fallback") || !model.at("byte_fallback").is_boolean() ||
         !model.at("byte_fallback").get<bool>() || !model.contains("fuse_unk") ||
@@ -325,6 +326,13 @@ Tokenizer::Tokenizer(std::string_view json_text, std::int32_t model_vocab_size)
         R"({"type":"TemplateProcessing","single":[{"Sequence":{"id":"A","type_id":0}}],"pair":[{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":1}}],"special_tokens":{}})");
     if (!root.contains("post_processor") || root.at("post_processor") != post)
         throw std::invalid_argument("Unsupported Mamba-2 tokenizer post-processor");
+    const auto& processor = root.at("post_processor");
+    for (const auto* key : {"single", "pair"}) {
+        for (const auto& item : processor.at(key)) {
+            if (!item.at("Sequence").at("type_id").is_number_unsigned())
+                throw std::invalid_argument("Mamba-2 tokenizer type_id must be an integer");
+        }
+    }
 }
 
 void Tokenizer::encode_bpe_segment(std::string_view segment, std::vector<std::int32_t>& out,
@@ -459,13 +467,10 @@ void Tokenizer::encode_bpe_segment(std::string_view segment, std::vector<std::in
 std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t max_tokens) const {
     if (max_tokens == 0)
         throw std::invalid_argument("Mamba-2 token budget must be positive");
-    // Bound input size before allocating: each token can cover at most max_token_bytes_ bytes.
-    const std::size_t max_bytes =
-        max_tokens > std::numeric_limits<std::size_t>::max() / max_token_bytes_
-            ? std::numeric_limits<std::size_t>::max()
-            : max_tokens * max_token_bytes_;
-    if (text.size() > max_bytes)
-        throw std::invalid_argument("Mamba-2 prompt exceeds the token budget");
+    // Whitespace consumed by an added token does not contribute to the token budget.
+    constexpr std::size_t kMaxPromptBytes = 64ULL << 20;
+    if (text.size() > kMaxPromptBytes)
+        throw std::invalid_argument("Mamba-2 prompt exceeds the byte limit");
 
     if (!is_valid_utf8(text))
         throw std::invalid_argument("Mamba-2 text input must be valid UTF-8");

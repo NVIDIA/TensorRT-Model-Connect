@@ -206,7 +206,7 @@ def test_tokenizer_metadata_shape(model, added):
         validate_vocab_tables(model, added, 8, [])
 
 
-@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e999", "-1e999"])
 def test_json_rejects_nonstandard_extra_tokenizer_literal(value, tmp_path):
     from families.mamba2.model import read_json
 
@@ -214,3 +214,51 @@ def test_json_rejects_nonstandard_extra_tokenizer_literal(value, tmp_path):
     tokenizer_path.write_text('{"extra":' + value + "}", encoding="utf-8")
     with pytest.raises(ValueError, match="Nonfinite Mamba-2 JSON literal"):
         read_json(tokenizer_path)
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"layer_norm_epsilon": 1e-80}, "epsilon underflows FP32"),
+        ({"time_step_limit": [1e50, 2e50]}, "exceeds FP32 range"),
+        ({"time_step_limit": [0, 1e50]}, "exceeds FP32 range"),
+        ({"time_step_limit": [1.0, 1.000000001]}, "limits overlap in FP32"),
+        ({"time_step_limit": [1e-50, 1.0]}, "time step limit underflows FP32"),
+        ({"time_step_limit": [1e-40, 1.0]}, "time step limit underflows FP32"),
+        ({"time_step_limit": [0.0, 1e-40]}, "time step limit underflows FP32"),
+    ],
+)
+def test_scalar_validation_at_graph_precision(fields, message):
+    with pytest.raises(ValueError, match=message):
+        WhiffConfig.from_checkpoint(checkpoint_config() | fields, 128)
+
+
+def test_tokenizer_checks_size_of_serialized_bundle_bytes(tmp_path, monkeypatch):
+    from tokenizers import AddedToken, Tokenizer, decoders, models, normalizers, processors
+
+    from families.mamba2 import model
+
+    vocab = {"<unk>": 0, **{f"<0x{i:02X}>": i + 1 for i in range(256)}}
+    tokenizer = Tokenizer(
+        models.BPE(vocab, [], unk_token="<unk>", fuse_unk=True, byte_fallback=True)
+    )
+    tokenizer.normalizer = normalizers.Sequence(
+        [normalizers.Prepend("▁"), normalizers.Replace(" ", "▁")]
+    )
+    tokenizer.decoder = decoders.Sequence(
+        [
+            decoders.Replace("▁", " "),
+            decoders.ByteFallback(),
+            decoders.Fuse(),
+            decoders.Strip(" ", 1, 0),
+        ]
+    )
+    tokenizer.post_processor = processors.TemplateProcessing(single="$A", pair="$A $B:1")
+    tokenizer.add_special_tokens([AddedToken("<unk>", normalized=False, special=True)])
+    raw = tokenizer.to_str().encode("utf-8")
+    path = tmp_path / "tokenizer.json"
+    path.write_bytes(raw)
+    assert len(model.validated_tokenizer(path, len(vocab), [0])) > len(raw)
+    monkeypatch.setattr(model, "TOKENIZER_LIMIT", len(raw))
+    with pytest.raises(ValueError, match="exceeds bundle size limit"):
+        model.validated_tokenizer(path, len(vocab), [0])

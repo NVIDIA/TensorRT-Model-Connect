@@ -40,10 +40,34 @@ void self_test() {
         std::snprintf(token, sizeof(token), "<0x%02X>", static_cast<unsigned>(byte));
         spec["model"]["vocab"][token] = byte + 4;
     }
+    spec["added_tokens"].push_back(nlohmann::json::parse(
+        R"({"id":260,"content":"</s>","single_word":false,"lstrip":false,"rstrip":true,"normalized":false,"special":true})"));
     const trtmc::mamba2::Tokenizer tokenizer(spec.dump(), 262);
     const auto ids = tokenizer.encode("a", 8);
     if (ids != std::vector<std::int32_t>{3} || tokenizer.decode({3, 261}) != "a")
         throw std::runtime_error("Mamba-2 BPE self-test output differs");
+    for (const std::size_t spaces : {0, 4, 100}) {
+        if (tokenizer.encode("</s>" + std::string(spaces, ' '), 1) !=
+            std::vector<std::int32_t>{260})
+            throw std::runtime_error("Mamba-2 rstrip consumed the token budget");
+    }
+    spec["post_processor"]["pair"][1]["Sequence"]["type_id"] = 1.0;
+    try {
+        (void)trtmc::mamba2::Tokenizer(spec.dump(), 262);
+        throw std::runtime_error("Mamba-2 accepted a float type_id");
+    } catch (const std::invalid_argument& error) {
+        if (std::string_view(error.what()).find("type_id") == std::string_view::npos)
+            throw;
+    }
+    spec["post_processor"]["pair"][1]["Sequence"]["type_id"] = 1;
+    spec["model"]["unk_token"] = nullptr;
+    try {
+        (void)trtmc::mamba2::Tokenizer(spec.dump(), 262);
+        throw std::runtime_error("Mamba-2 accepted a null unknown token");
+    } catch (const std::invalid_argument& error) {
+        if (std::string_view(error.what()).find("unk") == std::string_view::npos)
+            throw;
+    }
 }
 
 } // namespace
