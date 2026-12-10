@@ -69,7 +69,7 @@ int check_clef_c(const char* path, const char* root,
             model = NULL;
         }
         trtmc_scored_decision_view_v1 view = {0};
-        if (!result || get_view(result, &view, &error) != TRTMC_OK || !check(data, i, &view))
+        if (!result || get_view(result, &view, &error) != TRTMC_OK || !check(data, i, id, &view))
             goto end;
         api->result_release(result);
         result = NULL;

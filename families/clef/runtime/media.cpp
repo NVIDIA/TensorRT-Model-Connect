@@ -4,6 +4,7 @@
  */
 #include "families/clef/runtime/media.h"
 
+#include "families/clef/runtime/decision_inputs.h"
 #include "trtmc/internal/config.h"
 
 #include <algorithm>
@@ -246,9 +247,10 @@ std::vector<unsigned char> resize_rgb(const unsigned char* raw, int32_t width, i
 } // namespace
 
 MediaRecord preprocess_media(const ITokenizer& tokenizer, const StructuredDecisionRequest& request,
-                             const Json& document, const Json& processor, int max_media_tokens) {
+                             const Json& document, const Json& processor, int max_media_tokens,
+                             const internal::VisualDecisionRecordRequest* typed) {
     MediaRecord result;
-    if (request.images.empty() && request.videos.empty())
+    if (!typed && request.images.empty() && request.videos.empty())
         return result;
     const auto overrides = document.value("media_kwargs", Json::object());
     if (!overrides.is_object())
@@ -261,15 +263,9 @@ MediaRecord preprocess_media(const ITokenizer& tokenizer, const StructuredDecisi
     }
     std::string text;
     int remaining_tokens = max_media_tokens;
-    auto process = [&](const ImageResult& input, bool video, int video_index) {
+    auto process = [&](const MediaFrames& input, bool video, int video_index) {
         const auto& settings = processor.at(video ? "video_processor" : "image_processor");
-        const int h = input.height, w = input.width, frames = video ? input.num_frames : 1;
-        if (h <= 0 || w <= 0 || frames <= 0 || input.channels != 3 ||
-            input.pixels.size() != static_cast<std::size_t>(h) * w * frames * 3)
-            throw std::invalid_argument(
-                "media requires contiguous RGB pixels and valid dimensions");
-        if (std::max(h, w) / static_cast<double>(std::min(h, w)) > 200)
-            throw std::invalid_argument("image aspect ratio exceeds 200");
+        const int h = input.height(), w = input.width(), frames = input.size();
         const auto positive_count = [](const Json& value) {
             if (!value.is_number())
                 throw std::invalid_argument("Clef media count must be numeric");
@@ -347,19 +343,11 @@ MediaRecord preprocess_media(const ITokenizer& tokenizer, const StructuredDecisi
                              ? 0
                              : static_cast<int>(std::nearbyint(static_cast<double>(i) *
                                                                (frames - 1) / (sample_count - 1)));
-        std::vector<std::uint8_t> pixels(input.pixels.size());
-        for (std::size_t i = 0; i < pixels.size(); ++i) {
-            const float value = input.pixels[i];
-            if (!std::isfinite(value) || value < 0 || value > 255 || std::floor(value) != value)
-                throw std::invalid_argument(
-                    "Clef media pixels must be integer RGB values from 0 through 255");
-            pixels[i] = static_cast<std::uint8_t>(value);
-        }
+        std::vector<uint8_t> frame_scratch;
         std::vector<std::vector<std::uint8_t>> resized;
         for (const int index : indices)
             resized.push_back(
-                resize_rgb(pixels.data() + static_cast<std::size_t>(index) * h * w * 3, w, h,
-                           target_w, target_h));
+                resize_rgb(input.rgb_bytes(index, frame_scratch), w, h, target_w, target_h));
         if (!video || resized.size() % 2) {
             resized.push_back(resized.back());
             indices.push_back(indices.back());
@@ -406,10 +394,22 @@ MediaRecord preprocess_media(const ITokenizer& tokenizer, const StructuredDecisi
         if (video)
             text += "<|vision_end|>";
     };
-    for (const auto& image : request.images)
-        process(image, false, 0);
-    for (std::size_t i = 0; i < request.videos.size(); ++i)
-        process(request.videos[i], true, i);
+    if (typed) {
+        for (const auto& frame : typed->images)
+            process(MediaFrames({&frame, 1}), false, 0);
+        for (std::size_t i = 0; i < typed->videos.size(); ++i) {
+            const auto& video = typed->videos[i];
+            if (!video.timestamps_seconds.empty())
+                throw std::invalid_argument(
+                    "Clef samples ordered frames using the record's video_metadata fps");
+            process(MediaFrames(video.frames), true, static_cast<int>(i));
+        }
+    } else {
+        for (const auto& image : request.images)
+            process(MediaFrames(image, false), false, 0);
+        for (std::size_t i = 0; i < request.videos.size(); ++i)
+            process(MediaFrames(request.videos[i], true), true, static_cast<int>(i));
+    }
     result.tokens = tokenizer.encode(text + "\n");
     return result;
 }

@@ -34,4 +34,4 @@ def clef_task_probe():
 
 @pytest.fixture(scope="session")
 def clef_sdk_probe():
-    return _build_probe("clef_sdk_probe")
+    return _build_probe("test_clef_sdk_c")

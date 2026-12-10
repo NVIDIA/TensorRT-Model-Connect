@@ -169,6 +169,7 @@ def test_e2e(case_name, manifest, case, request, tmp_path):
     reference_options = {}
     record_decisions(first, reference_options, logits, len(encoded.questions))
     public = request.getfixturevalue("public_results")(manifest["name"])[case["name"]]
+    assert public["selected_task"] == case.get("selected_task", manifest["task"])
     assert public["scores"] == first["scores"] and public["response"] == first["response"]
     assert first["scores"] == native["results"][1]["scores"]
     assert first["response"]["usage"] == {
