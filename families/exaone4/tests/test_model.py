@@ -18,6 +18,7 @@ def _config():
         "num_key_value_heads": 2,
         "head_dim": 8,
         "vocab_size": 83,
+        "bos_token_id": 1,
         "eos_token_id": 2,
         "max_position_embeddings": 32,
         "sliding_window": 3,
@@ -36,8 +37,29 @@ def test_engine_partition_preserves_the_complete_checkpoint():
     groups = list(engine_groups(config))
     assigned = [name for group in groups for name in group[-1]]
     assert len(assigned) == len(set(assigned))
-    assert set(assigned) == set(required_shapes(config))
-    assert [(group[2], group[3]) for group in groups if group[1] == "block"] == [(0, 4), (4, 8)]
+    shapes = required_shapes(config)
+    assert set(assigned) == set(shapes)
+    embedding, first_block, second_block, head = groups
+    assert embedding == ("embedding.plan", "embedding", 0, 0, {"model.embed_tokens.weight"})
+    assert head == ("head.plan", "head", 0, 0, {"model.norm.weight", "lm_head.weight"})
+    for group, first, last in ((first_block, 0, 4), (second_block, 4, 8)):
+        assert group[:4] == (f"block_{first}.plan", "block", first, last)
+        assert group[-1] == {
+            name
+            for name in shapes
+            if name.startswith("model.layers.") and first <= int(name.split(".")[2]) < last
+        }
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"bos_token_id": None}, {"bos_token_id": -1}, {"bos_token_id": 83}, {"bos_token_id": True},
+])
+def test_config_rejects_invalid_bos_token_id(fields):
+    config = _config()
+    del config["bos_token_id"]
+    config.update(fields)
+    with pytest.raises(ValueError, match="bos_token_id"):
+        validate_config(config)
 
 
 def test_hybrid_geometry_rejects_missing_types_and_wrong_head_norms():

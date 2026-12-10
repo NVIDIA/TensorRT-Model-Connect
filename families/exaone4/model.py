@@ -248,9 +248,10 @@ def validate_config(config):
     ):
         if type(config.get(name)) is not int or config[name] <= 0:
             raise ValueError(f"exaone4 requires positive integer {name}")
-    eos_id = config.get("eos_token_id")
-    if type(eos_id) is not int or not 0 <= eos_id < config["vocab_size"]:
-        raise ValueError("exaone4 requires a scalar eos_token_id in the vocabulary")
+    for name in ("bos_token_id", "eos_token_id"):
+        token_id = config.get(name)
+        if type(token_id) is not int or not 0 <= token_id < config["vocab_size"]:
+            raise ValueError(f"exaone4 requires a scalar {name} in the vocabulary")
     if config["num_attention_heads"] % config["num_key_value_heads"] or config["head_dim"] % 2:
         raise ValueError("exaone4 requires divisible query/KV heads and an even rotary width")
     if config.get("hidden_act") != "silu" or config.get("tie_word_embeddings", False):

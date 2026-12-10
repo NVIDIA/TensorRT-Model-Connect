@@ -27,8 +27,8 @@ changing precision or model math. Native builds require Zstandard development
 headers and its shared library, in addition to ICU.
 
 Install `requirements.txt` and `tests/requirements.txt`, build
-`trtmc`, `trtmc_model_exaone4`, `exaone4_e2e`, `exaone4_tokenizer`, and
-`exaone4_plan_storage`, and set
+`trtmc`, `trtmc_backend_trt`, `trtmc_model_exaone4`, `exaone4_e2e`,
+`exaone4_tokenizer`, and `exaone4_plan_storage`, and set
 `TRTMC_RUNTIME_ROOT` to the native build directory. Set
 `TRTMC_EXAONE4_MODEL_DIR` to the pinned local checkpoint.
 
@@ -37,6 +37,11 @@ PYTHONPATH=core/builder:apps/benchmark:. python3 -m tools.model_ci validate
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest \
   families/exaone4/tests --e2e-model exaone4 -q
 ```
+
+Run the full checkpoint case on the Internal premerge GPU lane or a local
+GB300-class GPU with room for about 128 GB of FP32 weights and the runtime
+buffers. The optional Community smoke GPU has 48 GB. The full checkpoint
+case remains selected for Internal premerge at FP32.
 
 The selected E2E checks two small engine groups against unmodified Transformers
 5.3.0 at FP32 absolute and relative tolerance `5e-5`, including all cache values,

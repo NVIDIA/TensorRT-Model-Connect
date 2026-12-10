@@ -22,6 +22,8 @@ int main(int argc, char** argv) {
         auto* task = dynamic_cast<trtmc::ITextGeneration*>(model.get());
         if (!task || std::string(task->task()) != "text_generation")
             throw std::runtime_error("EXAONE must expose the abstract text generation Task");
+        if (task->default_request_max_new_tokens() != 16)
+            throw std::runtime_error("EXAONE did not expose its default request limit");
         const trtmc::BundleReader bundle(argv[1]);
         const auto data = bundle.read_section("tokenizer.json");
         auto tokenizer = trtmc::exaone4::CreateBpeTokenizer(data.data(), data.size(), true);

@@ -20,7 +20,7 @@ struct Block {
     std::unique_ptr<ITrtModule> module;
 };
 
-class Pipeline final : public ITextGeneration {
+class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
   public:
     Pipeline(std::unique_ptr<ITrtModule> embedding, std::vector<Block> blocks,
              std::unique_ptr<ITrtModule> head, std::unique_ptr<ITokenizer> tokenizer,

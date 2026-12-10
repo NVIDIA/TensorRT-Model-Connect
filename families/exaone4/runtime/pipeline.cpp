@@ -68,11 +68,13 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         throw internal::ConfigError("exaone4 supports raw greedy generation");
     const auto limit =
         request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
+    const auto capacity = config_.max_sequence_length;
+    if (limit >= capacity)
+        throw internal::ConfigError("exaone4 request exceeds the bundle cache capacity");
     auto ids = tokenizer_->encode(prompt);
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
-    const auto capacity = config_.max_sequence_length;
-    if (limit > capacity || ids.size() > static_cast<std::size_t>(capacity - limit))
+    if (ids.size() > static_cast<std::size_t>(capacity - limit))
         throw internal::ConfigError("exaone4 request exceeds the bundle cache capacity");
     if (std::any_of(ids.begin(), ids.end(),
                     [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
