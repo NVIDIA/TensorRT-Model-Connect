@@ -32,6 +32,19 @@ struct Geometry {
     std::int64_t max_sequence, max_frames;
 };
 
+constexpr std::int64_t eos_tail_frames(std::int64_t words) {
+    return words <= 4 ? kShortEosTailFrames : 3;
+}
+
+inline std::int64_t prompt_frame_budget(Geometry geometry, std::int64_t tokens,
+                                        std::int64_t words) {
+    const auto frames = std::min({requested_frames_for_words(words), geometry.max_frames,
+                                  geometry.max_sequence - kVoiceFrames - tokens});
+    if (frames < eos_tail_frames(words))
+        throw std::invalid_argument("Pocket TTS prompt cannot fit the EOS tail in this bundle");
+    return frames;
+}
+
 inline Geometry parse_geometry(std::string_view bytes) {
     if (bytes.find('\0') != std::string_view::npos)
         throw std::runtime_error("Pocket TTS runtime geometry contains a NUL byte");

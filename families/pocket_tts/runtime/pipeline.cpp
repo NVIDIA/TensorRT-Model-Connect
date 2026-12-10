@@ -73,9 +73,8 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
     const auto prompt_length = kVoiceFrames + static_cast<std::int64_t>(tokens.size()) + 1;
     const auto requested_frames = requested_frames_for_words(prompt.words);
     const auto frame_budget =
-        std::min({requested_frames, assets_.max_frames, assets_.max_sequence - prompt_length + 1});
-    if (frame_budget < 1)
-        throw std::invalid_argument("Pocket TTS prompt exceeds this bundle's sequence budget");
+        prompt_frame_budget({assets_.max_sequence, assets_.max_frames},
+                            static_cast<std::int64_t>(tokens.size()), prompt.words);
 
     auto embeddings = assets_.voice_embedding;
     embeddings.reserve(static_cast<std::size_t>(prompt_length + frame_budget - 1) * kWidth);
@@ -92,7 +91,7 @@ internal::AudioResult Pipeline::run(const internal::TextToSpeechRequest& request
     std::mt19937 generator(static_cast<std::uint32_t>(seed));
     std::normal_distribution<float> normal(0.0F, 1.0F);
     const auto deviation = static_cast<float>(std::sqrt(temperature));
-    const auto frames_after_eos = prompt.words <= 4 ? kShortEosTailFrames : 3;
+    const auto frames_after_eos = eos_tail_frames(prompt.words);
     auto stop_frame = requested_frames;
     for (std::int64_t frame = 0; frame < frame_budget && frame < stop_frame; ++frame) {
         const auto output_tensors = backbone_->forward({
