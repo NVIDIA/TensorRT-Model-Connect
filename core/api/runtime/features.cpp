@@ -61,6 +61,16 @@ std::vector<trtmc_feature_token_v1> token_views(const std::vector<internal::Feat
     return views;
 }
 
+struct RetrievalVectorsStorage final : ResultStorage {
+    explicit RetrievalVectorsStorage(internal::FloatMatrix result)
+        : value(std::move(result)), view(matrix_result_view(value)) {
+        for (const float component : value.values)
+            result_require(std::isfinite(component), "retrieval vectors must be finite");
+    }
+    internal::FloatMatrix value;
+    trtmc_f32_matrix_view_v1 view{};
+};
+
 struct TokenFeaturesStorage final : ResultStorage {
     explicit TokenFeaturesStorage(internal::TokenFeaturesResult result)
         : value(std::move(result)), tokens(token_views(value.tokens)) {
@@ -482,6 +492,11 @@ convert(const trtmc_text_prediction_positions_to_token_scores_request_v1& input)
     return {ids, mask, segments, blocked, positions};
 }
 
+internal::ImageToRetrievalVectorsRequest
+convert(const trtmc_image_to_retrieval_vectors_request_v1& input) {
+    return {image_input(input.image)};
+}
+
 internal::ImageToTokenFeaturesRequest
 convert(const trtmc_image_to_token_features_request_v1& input) {
     return {image_input(input.image)};
@@ -767,6 +782,13 @@ const trtmc_text_prediction_positions_to_token_scores_api_v1
             trtmc_text_prediction_positions_to_token_scores_request_v1, VocabularyScoresStorage>,
         result_view<VocabularyScoresStorage, trtmc_vocabulary_scores_view_v1>};
 static_assert(offsetof(trtmc_text_prediction_positions_to_token_scores_api_v1, header) == 0);
+
+const trtmc_image_to_retrieval_vectors_api_v1 image_to_retrieval_vectors_api = {
+    {1, 0, sizeof(trtmc_image_to_retrieval_vectors_api_v1)},
+    run<internal::IImageToRetrievalVectors, trtmc_image_to_retrieval_vectors_request_v1,
+        RetrievalVectorsStorage>,
+    result_view<RetrievalVectorsStorage, trtmc_f32_matrix_view_v1>};
+static_assert(offsetof(trtmc_image_to_retrieval_vectors_api_v1, header) == 0);
 
 const trtmc_image_to_token_features_api_v1 image_to_token_features_api = {
     {1, 0, sizeof(trtmc_image_to_token_features_api_v1)},
@@ -1192,6 +1214,7 @@ const TaskBinding bindings[] = {
     {internal::ITextToReplacedTokenScores::kTask, 1, 0, &text_to_replaced_token_scores_api.header},
     {internal::ITextPredictionPositionsToTokenScores::kTask, 1, 0,
      &text_prediction_positions_to_token_scores_api.header},
+    {internal::IImageToRetrievalVectors::kTask, 1, 0, &image_to_retrieval_vectors_api.header},
     {internal::IImageToTokenFeatures::kTask, 1, 0, &image_to_token_features_api.header},
     {internal::IImageToSpatialFeatures::kTask, 1, 0, &image_to_spatial_features_api.header},
     {internal::IImageToPooledFeatures::kTask, 1, 0, &image_to_pooled_features_api.header},

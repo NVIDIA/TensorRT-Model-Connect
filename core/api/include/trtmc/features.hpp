@@ -101,6 +101,9 @@ struct TextPredictionPositionsToTokenScoresRequest {
     std::vector<uint8_t> blocked_attention;
     std::vector<uint64_t> prediction_positions;
 };
+struct ImageToRetrievalVectorsRequest {
+    ImageInput image;
+};
 struct ImageToTokenFeaturesRequest {
     ImageInput image;
 };
@@ -173,6 +176,12 @@ inline FloatMatrixView feature_matrix(trtmc_f32_matrix_view_v1 matrix) noexcept 
     return {{matrix.data, static_cast<std::size_t>(matrix.count)}, matrix.rows, matrix.columns};
 }
 } // namespace detail
+
+class RetrievalVectorsResult : public detail::FeatureResultOwner<trtmc_f32_matrix_view_v1> {
+  public:
+    using FeatureResultOwner::FeatureResultOwner;
+    FloatMatrixView vectors() const noexcept { return detail::feature_matrix(view_); }
+};
 
 class TokenFeaturesResult : public detail::FeatureResultOwner<trtmc_token_features_view_v1> {
   public:
@@ -588,6 +597,10 @@ feature_request(const TextPredictionPositionsToTokenScoresRequest& input) {
             {input.blocked_attention.data(), input.blocked_attention.size()},
             {input.prediction_positions.data(), input.prediction_positions.size()}};
 }
+inline trtmc_image_to_retrieval_vectors_request_v1
+feature_request(const ImageToRetrievalVectorsRequest& input) {
+    return {input.image.wire};
+}
 inline trtmc_image_to_token_features_request_v1
 feature_request(const ImageToTokenFeaturesRequest& input) {
     return {input.image.wire};
@@ -753,6 +766,12 @@ struct TextPredictionPositionsToTokenScoresTraits {
     using Result = VocabularyScoresResult;
     using Table = trtmc_text_prediction_positions_to_token_scores_api_v1;
 };
+struct ImageToRetrievalVectorsTraits {
+    static constexpr std::string_view kTask = TRTMC_TASK_IMAGE_TO_RETRIEVAL_VECTORS;
+    using Request = ImageToRetrievalVectorsRequest;
+    using Result = RetrievalVectorsResult;
+    using Table = trtmc_image_to_retrieval_vectors_api_v1;
+};
 struct ImageToTokenFeaturesTraits {
     static constexpr std::string_view kTask = TRTMC_TASK_IMAGE_TO_TOKEN_FEATURES;
     using Request = ImageToTokenFeaturesRequest;
@@ -838,6 +857,7 @@ using TextEntityPairToRelationScores =
 using TextToReplacedTokenScores = detail::FeatureTask<detail::TextToReplacedTokenScoresTraits>;
 using TextPredictionPositionsToTokenScores =
     detail::FeatureTask<detail::TextPredictionPositionsToTokenScoresTraits>;
+using ImageToRetrievalVectors = detail::FeatureTask<detail::ImageToRetrievalVectorsTraits>;
 using ImageToTokenFeatures = detail::FeatureTask<detail::ImageToTokenFeaturesTraits>;
 using ImageToSpatialFeatures = detail::FeatureTask<detail::ImageToSpatialFeaturesTraits>;
 using ImageToPooledFeatures = detail::FeatureTask<detail::ImageToPooledFeaturesTraits>;

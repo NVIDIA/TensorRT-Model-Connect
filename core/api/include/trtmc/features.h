@@ -259,6 +259,9 @@ typedef struct {
 } trtmc_text_prediction_positions_to_token_scores_request_v1;
 typedef struct {
     trtmc_image_input_v1 image;
+} trtmc_image_to_retrieval_vectors_request_v1;
+typedef struct {
+    trtmc_image_input_v1 image;
 } trtmc_image_to_token_features_request_v1;
 typedef struct {
     trtmc_image_input_v1 image;
@@ -439,6 +442,19 @@ typedef struct {
     trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_vocabulary_scores_view_v1*,
                                           trtmc_error**);
 } trtmc_text_prediction_positions_to_token_scores_api_v1;
+
+/* One image produces a nonempty row-major [document vector, feature] matrix. Rows retain their
+ * model-defined order and include every vector used in retrieval, including any prompt rows.
+ * Vector normalization and compatibility with a query encoder are checkpoint-defined.
+ * result_view borrows the complete finite float32 matrix until the result is released. */
+#define TRTMC_TASK_IMAGE_TO_RETRIEVAL_VECTORS "image_to_retrieval_vectors"
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_image_to_retrieval_vectors_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_f32_matrix_view_v1*,
+                                          trtmc_error**);
+} trtmc_image_to_retrieval_vectors_api_v1;
 
 #define TRTMC_TASK_IMAGE_TO_TOKEN_FEATURES "image_to_token_features"
 typedef struct {

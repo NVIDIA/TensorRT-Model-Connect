@@ -56,6 +56,65 @@ static void consume_error(const trtmc_core_api_v1* core, trtmc_error** error) {
     core->error_release(*error);
     *error = NULL;
 }
+static void retrieval_vector_contract(const trtmc_core_api_v1* core, const char* root,
+                                      const trtmc_load_options_v1* options) {
+    char path[4096];
+    trtmc_error* error = NULL;
+    trtmc_model* model = NULL;
+    trtmc_result* result = NULL;
+    const trtmc_api_header* header = NULL;
+    if (snprintf(path, sizeof(path), "%s/features_c_retrieval_vectors.bundle", root) >=
+            (int)sizeof(path) ||
+        !write_bundle(path, "all") ||
+        core->model_load(str(path), options, &model, &error) != TRTMC_OK ||
+        core->model_get_task_api(model, str(TRTMC_TASK_IMAGE_TO_RETRIEVAL_VECTORS), 1, 0, &header,
+                                 &error) != TRTMC_OK ||
+        !header || header->major != 1 || header->minor != 0 ||
+        header->byte_size < sizeof(trtmc_image_to_retrieval_vectors_api_v1)) {
+        check(0, "load retrieval-vector fixture and v1 table");
+        goto done;
+    }
+    const trtmc_image_to_retrieval_vectors_api_v1* table = (const void*)header;
+    uint8_t pixels[] = {1, 2, 3};
+    trtmc_image_to_retrieval_vectors_request_v1 input = {
+        {pixels, sizeof(pixels), 1, 1, 3, TRTMC_IMAGE_UINT8}};
+    input.image.byte_size = 2;
+    check(table->run(model, &input, NULL, &result, &error) == TRTMC_INVALID_ARGUMENT && !result,
+          "reject truncated retrieval image");
+    consume_error(core, &error);
+    _Alignas(float) unsigned char unaligned[3 * sizeof(float) + 1] = {0};
+    input.image =
+        (trtmc_image_input_v1){unaligned + 1, 3 * sizeof(float), 1, 1, 3, TRTMC_IMAGE_FLOAT32};
+    check(table->run(model, &input, NULL, &result, &error) == TRTMC_INVALID_ARGUMENT && !result,
+          "reject misaligned retrieval image");
+    consume_error(core, &error);
+    input.image = (trtmc_image_input_v1){pixels, sizeof(pixels), 1, 1, 3, TRTMC_IMAGE_UINT8};
+    for (int marker = 251; marker <= 255; ++marker) {
+        pixels[0] = (uint8_t)marker;
+        check(table->run(model, &input, NULL, &result, &error) == TRTMC_INTERNAL_ERROR && !result,
+              "malformed family retrieval matrix rejects without publishing a partial result");
+        consume_error(core, &error);
+    }
+    pixels[0] = 1;
+    if (table->run(model, &input, NULL, &result, &error) != TRTMC_OK) {
+        check(0, "real retrieval run recovers after malformed input and outputs");
+        goto done;
+    }
+    core->model_release(model);
+    model = NULL;
+    trtmc_f32_matrix_view_v1 view = {0};
+    const float expected[] = {1, 2, 3, 4, 5, 6};
+    check(table->result_view(result, &view, &error) == TRTMC_OK && view.rows == 3 &&
+              view.columns == 2 && view.count == 6 && view.data &&
+              memcmp(view.data, expected, sizeof(expected)) == 0,
+          "all retrieval rows and columns are result-owned and ordered after model release");
+done:
+    core->error_release(error);
+    core->result_release(result);
+    core->model_release(model);
+    remove(path);
+}
+
 static void video_relevance_contract(const trtmc_core_api_v1* core, const char* root,
                                      const trtmc_load_options_v1* options) {
     char path[4096];
@@ -586,6 +645,7 @@ int main(int argc, char** argv) {
     options.struct_size = sizeof(options);
     options.runtime_root = str(argv[1]);
     global_pooled_contracts(core, argv[1], &options);
+    retrieval_vector_contract(core, argv[1], &options);
     video_relevance_contract(core, argv[1], &options);
     class_identity_contracts(core, argv[1], &options);
     anonymous_class_ownership(core, argv[1], &options);
