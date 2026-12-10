@@ -5,10 +5,40 @@
 
 #include "families/gpt_oss/runtime/chat_templates.h"
 
+#include <ctime>
+#include <stdexcept>
 #include <string>
 
 namespace trtmc {
 namespace {
+
+// Single user turn from the published Harmony template, with its default system settings.
+std::string apply_harmony(const std::string& prompt) {
+    for (const auto* token :
+         {"<|start|>", "<|end|>", "<|message|>", "<|channel|>", "<|return|>", "<|call|>",
+          "<|constrain|>", "<|startoftext|>", "<|endoftext|>", "<|endofprompt|>", "<|reserved_"}) {
+        if (prompt.find(token) != std::string::npos)
+            throw std::invalid_argument("gpt_oss chat content contains a Harmony control token");
+    }
+    const auto now = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    if (localtime_s(&local, &now) != 0)
+#else
+    if (!localtime_r(&now, &local))
+#endif
+        throw std::runtime_error("gpt_oss cannot obtain the date for the Harmony template");
+    char date[11];
+    if (!std::strftime(date, sizeof(date), "%Y-%m-%d", &local))
+        throw std::runtime_error("gpt_oss cannot format the date for the Harmony template");
+    return std::string("<|start|>system<|message|>You are ChatGPT, a large language model trained "
+                       "by OpenAI.\n"
+                       "Knowledge cutoff: 2024-06\nCurrent date: ") +
+           date +
+           "\n\nReasoning: medium\n\n# Valid channels: analysis, commentary, final. "
+           "Channel must be included for every message.<|end|><|start|>user<|message|>" +
+           prompt + "<|end|><|start|>assistant";
+}
 
 std::string apply_chatml(const std::string& prompt, bool enable_thinking) {
     std::string r = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
@@ -52,6 +82,11 @@ std::string apply_nemotron_h(const std::string& prompt, bool enable_thinking) {
 } // namespace
 
 std::string gpt_oss_detect_chat_template_format(const std::string& jinja_template) {
+    if (jinja_template.find("<|start|>system<|message|>") != std::string::npos &&
+        jinja_template.find("<|start|>user<|message|>") != std::string::npos &&
+        jinja_template.find("Knowledge cutoff: 2024-06") != std::string::npos &&
+        jinja_template.find("reasoning_effort") != std::string::npos)
+        return "harmony";
     if (jinja_template.empty())
         return {};
     if (jinja_template.find("<|im_start|>") != std::string::npos)
@@ -76,6 +111,8 @@ std::string gpt_oss_apply_chat_template(const std::string& format, const std::st
                                         bool enable_thinking) {
     if (format.empty())
         return prompt;
+    if (format == "harmony")
+        return apply_harmony(prompt);
     if (format == "chatml")
         return apply_chatml(prompt, enable_thinking);
     if (format == "mistral")
