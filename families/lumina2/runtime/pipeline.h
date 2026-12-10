@@ -1,0 +1,56 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include "families/lumina2/runtime/tokenizer.h"
+#include "trtmc/internal/image.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/runtime/trt_module.h"
+
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string_view>
+
+namespace trtmc::lumina2 {
+
+struct Dimensions {
+    std::int64_t height;
+    std::int64_t width;
+    std::int64_t text_length;
+};
+
+Dimensions parse_dimensions(std::string_view json);
+using ModuleLoader = std::function<std::unique_ptr<ITrtModule>(const std::string&)>;
+
+class Pipeline final : public internal::IModel, public internal::ITextToImage {
+  public:
+    Pipeline(const ModuleLoader& load, Tokenizer tokenizer, Dimensions dimensions);
+
+    const char* task() const noexcept override { return internal::ITextToImage::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    internal::ImageResult run(const internal::TextToImageRequest& request,
+                              internal::ConfigView config) override;
+
+  private:
+    std::vector<float> encode(TokenizedPrompt& prompt);
+    std::vector<float> denoise(std::vector<float>& latent, std::vector<float>& embedding,
+                               std::int32_t caption_length, float timestep);
+    internal::ImageResult decode(std::vector<float>& latent);
+
+    Dimensions dims_;
+    std::vector<std::int64_t> latent_shape_;
+    std::vector<std::int64_t> embedding_shape_;
+    std::size_t latent_elements_;
+    Tokenizer tokenizer_;
+    std::unique_ptr<ITrtModule> encoder_;
+    std::unique_ptr<ITrtModule> denoiser_;
+    std::unique_ptr<ITrtModule> decoder_;
+    std::vector<internal::ConfigField> fields_;
+    std::mutex mutex_;
+};
+
+} // namespace trtmc::lumina2
