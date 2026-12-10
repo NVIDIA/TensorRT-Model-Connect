@@ -4,6 +4,7 @@
 """Build the pinned checkpoint and compare the public C++ Task with Diffusers."""
 
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -46,7 +47,12 @@ def pytest_generate_tests(metafunc):
     family_selected = bool(
         models.intersection({MANIFEST["name"], MANIFEST["family"], CASE["name"]})
     )
-    if family_selected and cases and CASE["name"] not in cases:
+    family_root = Path(__file__).resolve().parents[1]
+    family_only = bool(config.args) and all(
+        Path(argument.split("::", 1)[0]).resolve().is_relative_to(family_root)
+        for argument in config.args
+    )
+    if (family_selected or family_only) and cases and CASE["name"] not in cases:
         raise pytest.UsageError("no Helios testcase matches the explicit selection")
     wanted = (not models or family_selected) and (not cases or CASE["name"] in cases)
     if active and not wanted:
@@ -190,7 +196,10 @@ def test_e2e(case_name, tmp_path):
     record_evidence("native", {"video": native_path})
     record_evidence("reference", {"video": reference_path})
     psnr = video_psnr(actual, expected)
+    # A B300 TensorRT 11.5 calibration gave 34.81 dB for one healthy run.
+    # The four incorrect continuations scored 19.07–20.00 dB on the retained media.
     limit = case["minimum_psnr_db"]
+    control_limit = math.nextafter(float(limit), -math.inf)
     controls = {
         "input replay": video_psnr(history / 255.0, expected),
         "frozen last history frame": video_psnr(history[-1] / 255.0, expected),
@@ -214,10 +223,21 @@ def test_e2e(case_name, tmp_path):
                     "operator": ">=",
                     "expected": limit,
                     "passed": bool(psnr >= limit),
-                }
+                },
+                *[
+                    {
+                        "name": name.replace(" ", "_"),
+                        "label": f"Negative control: {name} PSNR (dB)",
+                        "scope": "independent_reference",
+                        "actual": value,
+                        "operator": "<=",
+                        "expected": control_limit,
+                        "passed": value <= control_limit,
+                    }
+                    for name, value in controls.items()
+                ],
             ],
         },
     )
-    record_evidence("diagnostics", {"negative_control_psnr_db": controls})
     assert psnr >= limit, f"Video PSNR {psnr:.2f} dB is below {limit} dB"
     assert max(controls.values()) < limit, f"Threshold permits a wrong continuation: {controls}"

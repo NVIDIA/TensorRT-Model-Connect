@@ -6,8 +6,10 @@
 import gc
 import json
 import math
+import struct
 import tempfile
 from dataclasses import asdict
+from html.entities import html5
 from pathlib import Path
 
 from tensorrt_model_connect.model_support import load_model_metadata
@@ -111,6 +113,55 @@ def _validate_scheduler(root):
             raise ValueError(f"Unsupported Helios scheduler setting {field!r}")
 
 
+def _matches(value, expected):
+    if type(value) is not type(expected):
+        return False
+    if isinstance(expected, list):
+        return len(value) == len(expected) and all(
+            _matches(actual, wanted) for actual, wanted in zip(value, expected, strict=True)
+        )
+    return value == expected
+
+
+def _latent_stats(vae):
+    def float32_values(name):
+        values = vae.get(name)
+        if (
+            not isinstance(values, list)
+            or len(values) != 16
+            or any(type(value) not in (int, float) for value in values)
+        ):
+            raise ValueError("Invalid Helios VAE latent normalization")
+        try:
+            rounded = [struct.unpack("=f", struct.pack("=f", value))[0] for value in values]
+        except (OverflowError, struct.error) as error:
+            raise ValueError("Helios VAE latent normalization exceeds FP32 range") from error
+        if not all(math.isfinite(value) for value in rounded):
+            raise ValueError("Invalid Helios VAE latent normalization")
+        return rounded
+
+    mean = float32_values("latents_mean")
+    std = float32_values("latents_std")
+    if any(value <= 0 for value in std):
+        raise ValueError("Helios VAE latent standard deviations must be positive in FP32")
+    return mean, std
+
+
+def _added_tokens(data):
+    entries = data.get("added_tokens") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("content"), str)
+        or not entry["content"]
+        for entry in entries
+    ):
+        raise ValueError("Invalid Helios added-token spellings")
+    names = [entry["content"] for entry in entries]
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate Helios added-token spellings")
+    return sorted(names)
+
+
 def _validated_components(root):
     from sentencepiece import SentencePieceProcessor
 
@@ -123,29 +174,25 @@ def _validated_components(root):
     text = read_config("text_encoder")
     denoiser = read_config("transformer")
     vae = read_config("vae")
-    if (
-        text.get("d_model") != 4096
-        or denoiser.get("text_dim") != 4096
-        or denoiser.get("in_channels") != 16
-        or denoiser.get("out_channels") != 16
-        or denoiser.get("patch_size") != [1, 2, 2]
-        or denoiser.get("has_multi_term_memory_patch") is not True
-        or vae.get("z_dim") != 16
-        or vae.get("dim_mult") != [1, 2, 4, 4]
-        or vae.get("temperal_downsample") != [False, True, True]
-    ):
-        raise ValueError("Helios checkpoint component geometry disagrees with its runtime profile")
-
-    mean, std = vae.get("latents_mean"), vae.get("latents_std")
-    for values in (mean, std):
-        if (
-            not isinstance(values, list)
-            or len(values) != 16
-            or any(type(value) not in (int, float) or not math.isfinite(value) for value in values)
-        ):
-            raise ValueError("Invalid Helios VAE latent normalization")
-    if any(value <= 0 for value in std):
-        raise ValueError("Helios VAE latent standard deviations must be positive")
+    geometry = (
+        (text, {"d_model": 4096}),
+        (
+            denoiser,
+            {
+                "text_dim": 4096,
+                "in_channels": 16,
+                "out_channels": 16,
+                "patch_size": [1, 2, 2],
+                "has_multi_term_memory_patch": True,
+            },
+        ),
+        (vae, {"z_dim": 16, "dim_mult": [1, 2, 4, 4], "temperal_downsample": [False, True, True]}),
+    )
+    for component, expected in geometry:
+        for field, value in expected.items():
+            if not _matches(component.get(field), value):
+                raise ValueError(f"Helios checkpoint geometry disagrees on {field!r}")
+    mean, std = _latent_stats(vae)
 
     tokenizer_dir = root / "tokenizer"
     token_bytes = (tokenizer_dir / "spiece.model").read_bytes()
@@ -160,9 +207,7 @@ def _validated_components(root):
     ):
         raise ValueError("Helios tokenizer is incompatible with its text encoder")
     tokenizer_json = json.loads((tokenizer_dir / "tokenizer.json").read_text(encoding="utf-8"))
-    added = sorted({entry["content"] for entry in tokenizer_json["added_tokens"]})
-    if not all(isinstance(value, str) and value for value in added):
-        raise ValueError("Invalid Helios added-token spellings")
+    added = _added_tokens(tokenizer_json)
     return vocab_size, mean, std, token_bytes, added
 
 
@@ -279,6 +324,7 @@ def build(request, writer):
             **asdict(profile),
             "vocab_size": vocab_size,
             "added_tokens": added,
+            "html_entities": sorted(html5),
             "latent_mean": latent_mean,
             "latent_std": latent_std,
             "schedules": {

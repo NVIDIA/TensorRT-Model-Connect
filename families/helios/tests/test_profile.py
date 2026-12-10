@@ -8,7 +8,7 @@ import pytest
 
 from tensorrt_model_connect.build import BuildRequest
 
-from families.helios.model import _validate_scheduler, build
+from families.helios.model import _added_tokens, _latent_stats, _matches, _validate_scheduler, build
 from families.helios.profile import Profile
 
 
@@ -81,3 +81,23 @@ def test_scheduler_rejects_incompatible_shape_shift_or_type(tmp_path, changed):
     config.write_text(json.dumps(settings | changed), encoding="utf-8")
     with pytest.raises(ValueError, match=next(iter(changed))):
         _validate_scheduler(tmp_path)
+
+
+@pytest.mark.parametrize(("field", "value"), [("latents_mean", 1e100), ("latents_std", 1e-70)])
+def test_latent_stats_must_remain_finite_and_positive_in_float32(field, value):
+    config = {"latents_mean": [0.0] * 16, "latents_std": [1.0] * 16}
+    config[field][0] = value
+    with pytest.raises(ValueError, match="FP32"):
+        _latent_stats(config)
+
+
+@pytest.mark.parametrize("entries", [None, ["</s>"], [{"content": []}], [{"content": "</s>"}] * 2])
+def test_invalid_added_token_tables_fail_before_build(entries):
+    with pytest.raises(ValueError, match="added-token"):
+        _added_tokens({"added_tokens": entries})
+
+
+def test_geometry_disallows_boolean_and_float_coercion():
+    assert _matches([1, 2, 2], [1, 2, 2])
+    assert not _matches([True, 2, 2], [1, 2, 2])
+    assert not _matches([1.0, 2, 2], [1, 2, 2])

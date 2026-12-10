@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "metadata.h"
 #include "prompt.h"
 #include "sampling.h"
 #include "trtmc/internal/model.h"
@@ -14,15 +15,12 @@
 #include <chrono>
 #include <limits>
 #include <mutex>
-#include <nlohmann/json.hpp>
 #include <sentencepiece_processor.h>
-#include <set>
 
 namespace trtmc::helios {
 namespace {
 
 constexpr auto kTask = internal::IVideoTextToFutureVideo::kTask;
-using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 
 std::vector<char> read_section(const BundleReader& reader, const char* name) {
@@ -53,27 +51,6 @@ std::vector<float> read_output(const TensorMap& outputs, const char* name, std::
     if (!std::all_of(data, data + count, [](float value) { return std::isfinite(value); }))
         throw std::runtime_error(std::string("Nonfinite Helios TensorRT output ") + name);
     return {data, data + count};
-}
-
-Json decode_config(const std::vector<char>& raw) {
-    std::vector<std::set<std::string>> object_keys;
-    return Json::parse(raw.begin(), raw.end(), [&](int, Json::parse_event_t event, Json& data) {
-        if (event == Json::parse_event_t::object_start)
-            object_keys.emplace_back();
-        if (event == Json::parse_event_t::key &&
-            !object_keys.back().insert(data.get<std::string>()).second)
-            throw std::runtime_error("Duplicate key in Helios bundle metadata");
-        if (event == Json::parse_event_t::object_end)
-            object_keys.pop_back();
-        return true;
-    });
-}
-
-int checked_integer(const Json& config, const char* key, int minimum, int maximum) {
-    const auto& value = config.at(key);
-    if (!value.is_number_integer() || value < minimum || value > maximum)
-        throw std::runtime_error(std::string("Invalid Helios bundle field ") + key);
-    return value.get<int>();
 }
 
 void require_tensor(const ITrtModule& module, const char* name,
@@ -115,12 +92,17 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
         if (height_ % 64 || width_ % 64 || static_cast<int64_t>(height_) * width_ > 384 * 640)
             throw std::runtime_error("Invalid Helios bundle dimensions");
         auto read_normalization = [&](const char* key, bool positive) {
-            const auto values = config.at(key).get<std::vector<float>>();
-            if (values.size() != kChannels ||
-                !std::all_of(values.begin(), values.end(), [positive](float value) {
-                    return std::isfinite(value) && (!positive || value > 0.0F);
-                }))
+            const auto& serialized = config.at(key);
+            if (!serialized.is_array() || serialized.size() != kChannels)
                 throw std::runtime_error("Invalid Helios latent normalization in bundle");
+            std::vector<float> values;
+            values.reserve(kChannels);
+            for (const auto& element : serialized) {
+                const auto value = checked_float(element);
+                if (positive && value <= 0.0F)
+                    throw std::runtime_error("Invalid Helios latent standard deviation");
+                values.push_back(value);
+            }
             return values;
         };
         latent_mean_ = read_normalization("latent_mean", false);
@@ -131,10 +113,9 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
                 throw std::runtime_error("Invalid Helios schedule length");
             float last_sigma = 1.0F;
             for (const auto& data : schedule) {
-                Step step{data.at("sigma").get<float>(), data.at("timestep").get<float>(),
+                Step step{checked_float(data.at("sigma")), checked_float(data.at("timestep")),
                           std::nullopt, read_coefficients<3>(data.at("predictor"))};
-                if (!(step.sigma > 0.0F && step.sigma < last_sigma) ||
-                    !std::isfinite(step.timestep) || step.timestep <= 0.0F ||
+                if (!(step.sigma > 0.0F && step.sigma < last_sigma) || step.timestep <= 0.0F ||
                     data.at("corrector").is_null() != schedules_[count].empty())
                     throw std::runtime_error("Invalid Helios schedule");
                 if (!data.at("corrector").is_null())
@@ -147,9 +128,12 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
         const auto vocab_size =
             checked_integer(config, "vocab_size", 1, std::numeric_limits<int>::max());
         added_tokens_ = config.at("added_tokens").get<std::vector<std::string>>();
+        html_entities_ = config.at("html_entities").get<std::vector<std::string>>();
         if (std::any_of(added_tokens_.begin(), added_tokens_.end(),
+                        [](const auto& value) { return value.empty(); }) ||
+            std::any_of(html_entities_.begin(), html_entities_.end(),
                         [](const auto& value) { return value.empty(); }))
-            throw std::runtime_error("Invalid Helios added-token spellings");
+            throw std::runtime_error("Invalid Helios prompt metadata");
         if (!tokenizer_.LoadFromSerializedProto({token_model.data(), token_model.size()}).ok() ||
             tokenizer_.pad_id() != 0 || tokenizer_.eos_id() != 1 ||
             tokenizer_.GetPieceSize() > vocab_size)
@@ -230,10 +214,8 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
     static std::array<float, N> read_coefficients(const Json& data) {
         if (!data.is_array() || data.size() != N)
             throw std::runtime_error("Invalid Helios schedule coefficient count");
-        const auto values = data.get<std::array<float, N>>();
-        if (!std::all_of(values.begin(), values.end(),
-                         [](float value) { return std::isfinite(value); }))
-            throw std::runtime_error("Nonfinite Helios schedule coefficient");
+        std::array<float, N> values{};
+        std::transform(data.begin(), data.end(), values.begin(), checked_float);
         return values;
     }
 
@@ -289,7 +271,7 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
 
     std::vector<float> encode(std::string_view prompt) {
         std::vector<int> tokens;
-        if (!tokenizer_.Encode(prepare_prompt(prompt, added_tokens_), &tokens).ok())
+        if (!tokenizer_.Encode(prepare_prompt(prompt, added_tokens_, html_entities_), &tokens).ok())
             throw std::invalid_argument("Helios could not tokenize the prompt");
         if (tokens.size() >= static_cast<std::size_t>(text_length_))
             tokens.resize(text_length_ - 1);
@@ -418,6 +400,7 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
     std::vector<std::unique_ptr<ITrtModule>> modules_;
     sentencepiece::SentencePieceProcessor tokenizer_;
     std::vector<std::string> added_tokens_;
+    std::vector<std::string> html_entities_;
     std::array<std::vector<Step>, 101> schedules_;
     std::array<internal::ConfigField, 4> fields_;
     std::mutex mutex_;

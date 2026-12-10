@@ -3,20 +3,42 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../runtime/metadata.h"
 #include "../runtime/prompt.h"
 #include "../runtime/sampling.h"
 
 #include <cstdlib>
 #include <iostream>
+#include <utility>
 
 int main() {
     using namespace trtmc::helios;
     const std::vector<std::string> added{"</s>", "<extra_id_0>"};
-    if (prepare_prompt(" A bright café.\t  A red car. ", added) != "A bright café. A red car.")
-        return EXIT_FAILURE;
-    for (const auto* invalid : {"Tom &amp; Jerry", "cafÃ©", "</s>", "<extra_id_0>"}) {
+    const std::vector<std::string> entities{"amp", "not", "eacute", "copy;"};
+    const std::pair<std::string_view, std::string_view> prompt_examples[] = {
+        {" A bright café.\t  A red car. ", "A bright café. A red car."},
+        {"a\x1c"
+         "b\x0b"
+         "c \xef\xbb\xbf“d’s”",
+         "abc \"d's\""},
+        {"R&D", "R&D"},
+        {"ＡＢＣ \x1b[31mred\x1b[0m", "ABC red"},
+        {"\x1b[2~x", "[2~x"},
+        {"Straße… ÉTÉ ! CAFÉ— Ö°", "Straße… ÉTÉ ! CAFÉ— Ö°"},
+        {"« voilà » café…»", "« voilà » café…»"},
+        {"ｶﾞ ￥ cafe\xcc\x81", "ガ ¥ café"},
+        {"ﬁne ﬅ ﬆ ŉ Ĳ Ǆ ǅ ǳ", "fine ſt st 'n IJ DŽ Dž dz"},
+    };
+    for (const auto& [input, expected] : prompt_examples) {
+        if (prepare_prompt(input, added, entities) != expected) {
+            std::cerr << "Incorrect prompt normalization for " << input << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
+    for (const auto* invalid :
+         {"Tom &amp; Jerry", "An &notice", "\xff", "＆amp;", "＜/s＞", "</s>", "<extra_id_0>"}) {
         try {
-            prepare_prompt(invalid, added);
+            prepare_prompt(invalid, added, entities);
             return EXIT_FAILURE;
         } catch (const std::invalid_argument&) {
         }
@@ -47,8 +69,35 @@ int main() {
             }
         }
     }
-    Random random(42), replay(42);
-    if (random.normal(33) != replay.normal(33) || random.uniform() != replay.uniform()) {
+    for (const auto byte_values :
+         {std::string_view{"{}\0junk", 7}, std::string_view{"{\"x\":0,\"x\":1}"}}) {
+        try {
+            decode_config({byte_values.begin(), byte_values.end()});
+            return EXIT_FAILURE;
+        } catch (const std::runtime_error&) {
+        }
+    }
+    for (const auto& invalid : {Json(true), Json(1e100)}) {
+        try {
+            checked_float(invalid);
+            return EXIT_FAILURE;
+        } catch (const std::runtime_error&) {
+        }
+    }
+    const auto normals_match = [](const auto& actual, const auto& expected) {
+        return std::equal(actual.begin(), actual.end(), expected.begin(), expected.end(),
+                          [](float a, float b) { return std::abs(a - b) < 2e-7F; });
+    };
+    // Diffusers validation replays these draws from NumPy's seeded MT19937 stream.
+    Random random(42);
+    if (!normals_match(random.normal(5),
+                       std::vector<float>{0.4040260911F, -1.341967106F, 0.1291310787F,
+                                          0.2905314267F, 0.1465086043F}) ||
+        std::abs(random.uniform() - 0.5986584863858297) > 1e-12 ||
+        std::abs(random.uniform() - 0.5968501615570858) > 1e-12 ||
+        std::abs(random.uniform() - 0.1560186386341229) > 1e-12 ||
+        !normals_match(random.normal(3),
+                       std::vector<float>{0.7078650594F, 1.0557224751F, 2.0047452450F})) {
         std::cerr << "Noise stream cannot be replayed" << std::endl;
         return EXIT_FAILURE;
     }

@@ -22,4 +22,5 @@ available, their timestamps. Configure `num_steps`, `seed`, `guidance_scale`
 and `negative_prompt` through the Task configuration fields.
 
 Pass normalized UTF-8 prose to the prompt fields. Supply decoded characters
-for HTML entities and omit tokenizer control literals.
+for HTML entities, repair legacy-encoding corruption, and omit tokenizer
+control literals.

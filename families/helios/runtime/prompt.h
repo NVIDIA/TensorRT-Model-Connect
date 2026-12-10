@@ -10,60 +10,101 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unicode/normalizer2.h>
 #include <unicode/uchar.h>
 #include <unicode/utf8.h>
 #include <vector>
 
 namespace trtmc::helios {
 
-inline bool has_entity(std::string_view text) {
-    constexpr std::string_view names[] = {"amp", "lt", "gt", "quot", "nbsp", "apos"};
+inline bool has_entity(std::string_view text, const std::vector<std::string>& names) {
     for (auto amp = text.find('&'); amp != text.npos; amp = text.find('&', amp + 1)) {
         const auto tail = text.substr(amp + 1);
         if (!tail.empty() && tail.front() == '#')
             return true;
-        for (const auto name : names)
+        for (const auto& name : names)
             if (tail.substr(0, name.size()) == name)
                 return true;
-        const auto limit = text.find_first_not_of(
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", amp + 1);
-        if (limit != text.npos && limit != amp + 1 && text[limit] == ';')
-            return true;
     }
     return false;
 }
 
-inline std::string prepare_prompt(std::string_view prompt, const std::vector<std::string>& added) {
+inline int32_t skip_terminal_sequence(std::string_view text, int32_t offset) {
+    const auto length = static_cast<int32_t>(text.size());
+    if (offset == length || text[offset] != '[')
+        return offset;
+    auto end = offset + 1;
+    while (end < length && ((text[end] >= '0' && text[end] <= '9') || text[end] == ';'))
+        ++end;
+    if (end < length &&
+        ((text[end] >= 'A' && text[end] <= 'Z') || (text[end] >= 'a' && text[end] <= 'z')))
+        return end + 1;
+    return offset;
+}
+
+inline std::string prepare_prompt(std::string_view prompt, const std::vector<std::string>& added,
+                                  const std::vector<std::string>& html_entities) {
     if (prompt.size() > static_cast<std::size_t>(std::numeric_limits<int32_t>::max()))
         throw std::invalid_argument("Helios prompt is too long");
-    if (has_entity(prompt))
-        throw std::invalid_argument("Helios prompts require decoded text instead of HTML entities");
-    for (const auto& special : added)
-        if (prompt.find(special) != prompt.npos)
-            throw std::invalid_argument("Helios prompts cannot contain tokenizer control literals");
-
     const auto len = static_cast<int32_t>(prompt.size());
     std::string result;
     bool space = false;
-    UChar32 previous = 0;
+    UErrorCode status = U_ZERO_ERROR;
+    const auto* width_normalizer = icu::Normalizer2::getNFKCInstance(status);
+    const auto* canonical_normalizer = icu::Normalizer2::getNFCInstance(status);
+    if (U_FAILURE(status))
+        throw std::runtime_error("Helios Unicode normalization is unavailable");
     for (int32_t offset = 0; offset < len;) {
         const auto begin = offset;
         UChar32 character;
         U8_NEXT(prompt.data(), offset, len, character);
         if (character < 0)
             throw std::invalid_argument("Helios prompt must be valid UTF-8");
-        if ((previous == 0x00C2 || previous == 0x00C3) && character >= 0x80 && character <= 0xBF)
-            throw std::invalid_argument("Helios prompt has a misdecoded UTF-8 sequence");
-        previous = character;
-        if (u_isUWhiteSpace(character) || (character >= 0x1C && character <= 0x1F)) {
+        if (character == 0x1B) {
+            offset = skip_terminal_sequence(prompt, offset);
+            continue;
+        }
+        if (character <= 0x08 || character == 0x0B || (character >= 0x0E && character <= 0x1F) ||
+            character == 0x7F || (character >= 0x206A && character <= 0x206F) ||
+            (character >= 0xFFF9 && character <= 0xFFFC) || character == 0xFEFF)
+            continue;
+        if (u_isUWhiteSpace(character)) {
             space = !result.empty();
         } else {
             if (space)
                 result += ' ';
             space = false;
-            result.append(prompt.substr(begin, offset - begin));
+            if (character == 0x02BC || (character >= 0x2018 && character <= 0x201B))
+                result += '\'';
+            else if (character >= 0x201C && character <= 0x201F)
+                result += '"';
+            else if (character == 0x0149)
+                result += "'n";
+            else if (character == 0xFB05)
+                result += "ſt";
+            else if ((character >= 0xFF01 && character <= 0xFFEF) ||
+                     (character >= 0xFB00 && character <= 0xFB06) ||
+                     (character >= 0x0132 && character <= 0x0133) ||
+                     (character >= 0x01C4 && character <= 0x01CC) ||
+                     (character >= 0x01F1 && character <= 0x01F3)) {
+                icu::UnicodeString normalized;
+                width_normalizer->normalize(icu::UnicodeString(character), normalized, status);
+                normalized.toUTF8String(result);
+            } else
+                result.append(prompt.substr(begin, offset - begin));
         }
     }
+    icu::UnicodeString normalized;
+    canonical_normalizer->normalize(icu::UnicodeString::fromUTF8(result), normalized, status);
+    if (U_FAILURE(status))
+        throw std::invalid_argument("Helios prompt could not be normalized");
+    result.clear();
+    normalized.toUTF8String(result);
+    if (has_entity(result, html_entities))
+        throw std::invalid_argument("Helios prompts require decoded text instead of HTML entities");
+    for (const auto& special : added)
+        if (result.find(special) != result.npos)
+            throw std::invalid_argument("Helios prompts cannot contain tokenizer control literals");
     return result;
 }
 } // namespace trtmc::helios
