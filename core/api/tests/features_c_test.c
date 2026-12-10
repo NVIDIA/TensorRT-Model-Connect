@@ -6,6 +6,7 @@
 #include "trtmc/features.h"
 #include "trtmc/trtmc.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,6 +89,20 @@ static void retrieval_vector_contract(const trtmc_core_api_v1* core, const char*
     check(table->run(model, &input, NULL, &result, &error) == TRTMC_INVALID_ARGUMENT && !result,
           "reject misaligned retrieval image");
     consume_error(core, &error);
+    float rgb[] = {0, 0.25F, 1};
+    const float invalid_pixels[] = {NAN, INFINITY, -0.25F, 1.5F};
+    input.image = (trtmc_image_input_v1){rgb, sizeof(rgb), 1, 1, 3, TRTMC_IMAGE_FLOAT32};
+    for (size_t i = 0; i < sizeof(invalid_pixels) / sizeof(invalid_pixels[0]); ++i) {
+        rgb[1] = invalid_pixels[i];
+        check(table->run(model, &input, NULL, &result, &error) == TRTMC_INVALID_ARGUMENT && !result,
+              "reject nonfinite and out-of-range normalized retrieval pixels before dispatch");
+        consume_error(core, &error);
+    }
+    rgb[1] = 0.25F;
+    check(table->run(model, &input, NULL, &result, &error) == TRTMC_OK && result,
+          "valid normalized image succeeds after rejection");
+    core->result_release(result);
+    result = NULL;
     input.image = (trtmc_image_input_v1){pixels, sizeof(pixels), 1, 1, 3, TRTMC_IMAGE_UINT8};
     for (int marker = 251; marker <= 255; ++marker) {
         pixels[0] = (uint8_t)marker;

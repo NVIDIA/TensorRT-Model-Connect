@@ -494,7 +494,15 @@ convert(const trtmc_text_prediction_positions_to_token_scores_request_v1& input)
 
 internal::ImageToRetrievalVectorsRequest
 convert(const trtmc_image_to_retrieval_vectors_request_v1& input) {
-    return {image_input(input.image)};
+    const auto image = image_input(input.image);
+    if (image.format == internal::ImageFormat::Float32) {
+        const auto* pixels = static_cast<const float*>(image.data);
+        const auto count = image.byte_size / sizeof(float);
+        for (std::size_t i = 0; i < count; ++i)
+            require(pixels[i] >= 0.0F && pixels[i] <= 1.0F,
+                    "retrieval float32 pixels must be finite and normalized to [0,1]");
+    }
+    return {image};
 }
 
 internal::ImageToTokenFeaturesRequest
