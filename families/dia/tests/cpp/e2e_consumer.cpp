@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/dia/runtime/pipeline.h"
+#include "sdk_consumer.h"
 #include "trtmc/runtime/family_loader.h"
 
 #include <filesystem>
@@ -77,6 +78,7 @@ int main(int argc, char** argv) {
         config.max_new_tokens = requests[0].at("max_new_tokens");
         if (task->generate_audio(requests[0].at("prompt"), config).samples != first)
             throw std::runtime_error("dia state leaked after rejected request");
+        check_dia_sdk(argv[1], argv[2], requests, results, argv[4]);
         std::cout << results.dump() << '\n';
         return 0;
     } catch (const std::exception& error) {
