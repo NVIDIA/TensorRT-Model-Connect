@@ -328,7 +328,9 @@ int main(int argc, char** argv) {
             request["request"] = std::move(args);
         };
         select("image_to_retrieval_vectors", "features_fixture", "retrieve_embeddings",
-               {{"image_path", left.string()}});
+               {{"image_path", left.string()}, {"batch_size", 2}});
+        (void)run(false);
+        request["request"]["batch_size"] = 1;
         for (const bool include_assets : {false, true}) {
             request["measurement"]["asset_loading_included"] = include_assets;
             const auto receipt = run();
@@ -340,7 +342,9 @@ int main(int argc, char** argv) {
                 check(row == expected, "measured retrieval matrix retains all rows");
             }
         }
-        request["request"] = {{"query", "abc"}, {"config", {{"scale", 2}}}};
+        request["request"] = {{"query", "abc"}, {"config", {{"scale", 2}}}, {"batch_size", 2}};
+        (void)run(false);
+        request["request"]["batch_size"] = 1;
         const auto query_retrieval = run();
         check(query_retrieval.at("selected_task") == "text_to_token_features" &&
                   query_retrieval.at("output_summary") ==
@@ -353,6 +357,20 @@ int main(int argc, char** argv) {
         (void)run(false);
         request["request"] = Json::object();
         (void)run(false);
+        request["operation"] = "encode";
+        request["selected_task"] = "text_to_token_features";
+        request["request"] = {{"token_ids", {7, 9}}};
+        const auto prepared = run().at("output_summary");
+        check(prepared.at("tokens").at(0).at("token_id") == 7 &&
+                  prepared.at("values") == Json::array({1, 2}),
+              "the text sibling encodes prepared token IDs");
+        request["request"] = {{"prompt", "example"}};
+        const auto raw = run().at("output_summary");
+        check(raw.at("tokens").at(0).at("token_id") == 17 &&
+                  raw.at("values") == Json::array({1, 7}),
+              "the text sibling encodes a raw prompt");
+        request.erase("selected_task");
+        request["operation"] = "retrieve_embeddings";
         bundle(model, "image_to_retrieval_vectors", "features_fixture",
                R"({"max_decoded_pixels":1})");
         request["request"] = {{"image_path", left.string()}};
