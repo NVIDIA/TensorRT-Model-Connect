@@ -883,6 +883,98 @@ def test_masked_token_records_require_integer_arrays(bad, tmp_path):
                               {"name": "malformed", "inputs": {**request, field: bad}}, tmp_path)
 
 
+@pytest.mark.parametrize("task,template,record,expected", [
+    ("image_generation", {"test_prompt": "old"}, {"prompt": "new"}, {"prompt": "new"}),
+    ("text_to_image", {"prompt": "old"}, {"test_prompt": "new"}, {"prompt": "new"}),
+    ("monocular_depth", {"test_image": "missing"}, {"image_path": "@new"}, {"image_path": "@new"}),
+    ("image_to_boxes", {"test_image": "missing"}, {"image": "@new"}, {"image_path": "@new"}),
+    ("structured_decision", {"inputs": {"document_path": "missing"}}, {"document": "{}"}, {"document": "{}"}),
+    ("structured_decision", {"inputs": {"document": "old"}}, {"document_path": "@doc"}, {"document": "{}"}),
+    ("text_to_head_scores", {"prompt_file": "missing"}, {"token_ids": [1, 2]}, {"token_ids": [1, 2]}),
+    ("text_to_head_scores", {"inputs": {"token_ids": [1, 2]}}, {"prompt": "new"}, {"prompt": "new"}),
+    ("stereo_images_to_disparity", {"inputs": {"left_image": "missing", "right_image": "@other"}},
+     {"left_image_path": "@new"}, {"left_image_path": "@new", "right_image_path": "@other"}),
+    ("image_trimap_to_alpha", {"test_image": "missing", "inputs": {"trimap": "@other"}},
+     {"image_path": "@new"}, {"image_path": "@new", "trimap_path": "@other"}),
+    ("text_to_head_scores", {"prompt": "old"}, {"prompt": "new", "token_ids": [1]}, None),
+    ("monocular_depth", {"test_image": "@other"}, {"image_path": "@new", "image": "@other"}, None),
+    ("structured_decision", {"inputs": {"document": "old"}}, {"document": "{}", "document_path": "@doc"}, None),
+    ("text_to_image", {"prompt": "old"}, {"prompt": "new", "test_prompt": "also new"}, None),
+])
+def test_external_record_selects_each_input_independently(task, template, record, expected, tmp_path, capsys):
+    files = {}
+    for name in ("new", "other", "doc"):
+        path = tmp_path / name
+        path.write_text("{}" if name == "doc" else "asset")
+        files["@" + name] = str(path)
+
+    def assets(obj):
+        if isinstance(obj, dict):
+            return {k: assets(v) for k, v in obj.items()}
+        return files.get(obj, obj) if isinstance(obj, str) else obj
+
+    manifest = tmp_path / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"name": "external", "family": "example", "task": task,
+        "precision": "fp32", "bundle": "model.bundle", "testcases": [{"name": "case", **assets(template)}]}))
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    data = tmp_path / "records.json"
+    data.write_text(json.dumps([{"request": assets(record)}]))
+    args = ["run", "--model", "external", "--manifest-root", str(tmp_path),
+            "--bundle", str(bundle), "--no-build", "--dry-run", "--data", str(data)]
+    if expected is None:
+        with pytest.raises(SystemExit):
+            main(args)
+        assert "trtmc-bench: error:" in capsys.readouterr().err
+    else:
+        assert main(args) == 0
+        case = json.loads(capsys.readouterr().out)[0]
+        request = case["request"]
+        for key, value in assets(expected).items():
+            assert request[key] == value
+        # The worker sees resolved operands and receives no leftover manifest aliases.
+        assert not (set(record) - set(expected)) & set(request)
+
+
+@pytest.mark.parametrize("record", [
+    {"prompt": "record"}, {"test_prompt": "record"},
+    {"prompt_repeat": {"text": "record", "count": 1}},
+])
+def test_external_prompt_spelling_has_the_same_precedence_over_cli_overrides(record, tmp_path, capsys):
+    manifest = tmp_path / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"name": "external", "family": "example", "task": "text_to_image",
+                                    "precision": "fp32", "bundle": "model.bundle",
+                                    "testcases": [{"name": "case", "prompt": "template"}]}))
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    data = tmp_path / "records.json"
+    data.write_text(json.dumps([{"request": record}]))
+    assert main(["run", "--model", "external", "--manifest-root", str(tmp_path), "--bundle", str(bundle),
+                 "--data", str(data), "--no-build", "--dry-run", "--set", 'request.prompt="cli"',
+                 "--sweep", "measurement.warmup=0,2"]) == 0
+    cases = json.loads(capsys.readouterr().out)
+    assert [c["request"]["prompt"] for c in cases] == ["record", "record"]
+    assert [c["measurement"]["warmup"] for c in cases] == [0, 2]
+    assert all("prompt_repeat" not in c["request"] and "test_prompt" not in c["request"] for c in cases)
+
+
+@pytest.mark.parametrize("spelling", ["image_path", "image"])
+def test_resolve_case_retains_normalized_record_asset_for_each_spelling(spelling, tmp_path):
+    manifest = tmp_path / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"name": "external", "family": "example", "task": "monocular_depth",
+                                    "precision": "fp32", "bundle": "model.bundle",
+                                    "testcases": [{"name": "case", "test_image": "missing"}]}))
+    asset = manifest.parent.parent / "actual.png"
+    asset.touch()
+    model = ManifestCatalog(tmp_path).resolve("external")
+    case = resolve_case(model, tmp_path / "model.bundle", external_request={spelling: asset.name})
+    assert case.request == {"image_path": str(asset)}
+    assert case.sources["image_path"] == "external record"
+
+
 def test_tracking_and_pose_rates_count_actual_output_units() -> None:
     masks = reduce_metrics("track_masks", [{"runtime_e2e_wall_ms": 100.0, "tracked_frames": 5, "mask_elements": 30}])
     assert masks["frames_per_s"] == 50.0 and masks["mask_elements_per_s"] == 300.0
