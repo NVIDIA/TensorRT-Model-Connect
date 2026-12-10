@@ -9,7 +9,7 @@ from pathlib import Path
 @dataclass(frozen=True)
 class BuildRequest:
     model_dir: Path
-    task: str = "structured_decision"
+    task: str = "decision_record_to_scored_answers"
     precision: str = "bf16"
     backend: str = "trt"
     max_sequence_length: int = 16384
@@ -19,8 +19,9 @@ class BuildRequest:
     quantization: str | None = None
 
     def __post_init__(self):
-        if self.task != "structured_decision" or self.precision != "bf16" or self.backend != "trt":
-            raise ValueError("Clef requires structured_decision, bf16, and the trt backend")
+        if (self.task not in {"decision_record_to_scored_answers", "visual_decision_record_to_scored_answers", "structured_decision"}
+                or self.precision != "bf16" or self.backend != "trt"):
+            raise ValueError("Clef requires scored decisions, bf16, and the trt backend")
         if (
             type(self.max_sequence_length) is not int
             or not 512 <= self.max_sequence_length <= 16384
