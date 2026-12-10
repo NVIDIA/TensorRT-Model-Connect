@@ -87,7 +87,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             },
         )
         runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-        qualifier = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_xcodec2_runtime"
+        qualifier = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_xcodec2_sdk_cpp"
         assert qualifier.is_file()
         assert (runtime / "libtrtmc_model_xcodec2.so").is_file()
 
