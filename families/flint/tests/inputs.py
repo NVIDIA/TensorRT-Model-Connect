@@ -41,17 +41,26 @@ def checkpoint_tools():
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
     build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
     override = os.environ.get("TRTMC_BINARY")
-    targets = ["flint_logits_trace", "flint_sdk_check"]
+    helpers = ("flint_logits_trace", "test_flint_sdk_c", "test_flint_sdk_cpp")
+    targets = list(helpers)
+    local = (build / "CMakeCache.txt").is_file() and os.access(build, os.W_OK)
+
+    def executable(name):
+        if local:
+            return build / name
+        return next((p for p in (runtime / name, build / name) if p.is_file() and os.access(p, os.X_OK)), build / name)
+
     if override:
         binary = Path(override).resolve()
     elif runtime != build and (runtime / "trtmc").is_file():
         binary = runtime / "trtmc"
     else:
-        binary = build / "trtmc"
-        targets.append("trtmc")
-    if (build / "CMakeCache.txt").is_file() and os.access(build, os.W_OK):
+        binary = executable("trtmc")
+        if local:
+            targets.append("trtmc")
+    if local:
         subprocess.run(["cmake", "--build", str(build), "--target", *targets], check=True)
-    paths = (binary, build / "flint_logits_trace", build / "flint_sdk_check")
+    paths = (binary, *(executable(name) for name in helpers))
     for path in paths:
         if not path.is_file() or not os.access(path, os.X_OK):
             raise FileNotFoundError(f"missing Flint checkpoint executable: {path}")

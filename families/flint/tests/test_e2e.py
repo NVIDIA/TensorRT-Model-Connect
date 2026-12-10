@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import struct
 import numpy as np
 import pytest
 
@@ -93,7 +94,7 @@ def test_flint_e2e(request, tmp_path, case_name):
             ]:
                 receipt = checkpoint / ".cache/huggingface/download" / (filename + ".metadata")
                 assert receipt.read_text().splitlines()[0] == manifest["hf_revision"]
-    runtime, binary, trace_binary, sdk_binary = checkpoint_tools()
+    runtime, binary, trace_binary, c_binary, cpp_binary = checkpoint_tools()
     assert (runtime / "libtrtmc_model_flint.so").is_file()
     family, support = resolve_family(load_model_metadata(checkpoint))
     assert family == "flint" and support.default_task == manifest["task"]
@@ -198,5 +199,11 @@ def test_flint_e2e(request, tmp_path, case_name):
             "text": tokenizer.decode(reference_ids, skip_special_tokens=True),
             "max_new_tokens": case["max_new_tokens"],
         }))
-        subprocess.run([str(sdk_binary), str(bundle), str(runtime), case["prompt"], str(fixture)], check=True)
+        text = tokenizer.decode(reference_ids, skip_special_tokens=True).encode("utf-8")
+        c_fixture = tmp_path / "continuation.bin"
+        c_fixture.write_bytes(struct.pack("=4I", len(ids), len(reference_ids), len(text), case["max_new_tokens"])
+                              + np.asarray(ids, dtype=np.int32).tobytes()
+                              + np.asarray(reference_ids, dtype=np.int32).tobytes() + text)
+        subprocess.run([str(c_binary), str(bundle), str(runtime), str(c_fixture)], check=True)
+        subprocess.run([str(cpp_binary), str(bundle), str(runtime), case["prompt"], str(fixture)], check=True)
         record_evidence("public_sdk", {"c11_token_ids": reference_ids, "cpp17_text_and_token_ids": reference_ids})
