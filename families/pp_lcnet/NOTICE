@@ -1,0 +1,8 @@
+PP-LCNet topology is based on PaddlePaddle's PP-LCNet as described by the
+Hugging Face Transformers implementation, Copyright 2026 The PaddlePaddle Team
+and The HuggingFace Inc. team, licensed under Apache-2.0.
+
+Reference: https://github.com/huggingface/transformers/tree/431e9e9df58ce80fcc7b83b112dcf42b3dcb6d5f/src/transformers/models/pp_lcnet
+The checkpoint is fetched separately from PaddlePaddle under Apache-2.0.
+The runtime-generated test documents use Pillow's bundled Aileron Regular
+font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal).

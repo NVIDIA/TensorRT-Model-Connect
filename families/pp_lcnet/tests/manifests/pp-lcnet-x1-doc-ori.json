@@ -1,0 +1,16 @@
+{
+  "name": "pp-lcnet-x1-doc-ori",
+  "hf_id": "PaddlePaddle/PP-LCNet_x1_0_doc_ori_safetensors",
+  "hf_revision": "b2716954d2e321dd4436400b37584fab641027ab",
+  "bundle": "pp-lcnet-x1-doc-ori.bundle",
+  "family": "pp_lcnet",
+  "task": "image_to_class_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {"name": "pp-lcnet-x1-doc-ori-upright", "premerge": true},
+    {"name": "pp-lcnet-x1-doc-ori-clockwise", "premerge": true},
+    {"name": "pp-lcnet-x1-doc-ori-upside-down", "premerge": true},
+    {"name": "pp-lcnet-x1-doc-ori-counterclockwise", "premerge": true}
+  ]
+}
