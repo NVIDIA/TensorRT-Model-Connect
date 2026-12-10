@@ -64,6 +64,18 @@ def test_codec_round_trip_uses_the_wav_and_book_count(task, tmp_path):
     assert "num_codebooks" not in default.request
 
 
+@pytest.mark.parametrize("task", ("audio_codec", "audio_to_codec_tokens"))
+@pytest.mark.parametrize("alias", ("audio_path", "test_input_audio", "audio", "speech_source_relative_path"))
+def test_codec_round_trip_resolves_nested_audio_aliases(task, alias, tmp_path):
+    (tmp_path / "clip.wav").touch()
+    case = {"inputs": {alias: "clip.wav", "codebooks": 2}}
+    assert resolve_task_case(task, case, tmp_path).request == {
+        "audio_path": str(tmp_path / "clip.wav"), "num_codebooks": 2,
+    }
+    with pytest.raises(BenchmarkError, match="duplicate input/control"):
+        resolve_task_case(task, {**case, "audio_path": "clip.wav"}, tmp_path)
+
+
 def test_point_cloud_requests_carry_the_points_file_and_its_shape(tmp_path):
     (tmp_path / "block.f32").write_bytes(b"\0" * 4 * 9 * 2)
     points = resolve_task_case("points_to_semantic_segmentation", {"test_points": "block.f32", "num_points": 2},
