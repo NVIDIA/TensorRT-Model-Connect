@@ -169,6 +169,7 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& input,
                          internal::ConfigView options) {
     const auto fields = speculative_fields();
     auto cfg = llama::task_config(options, true, fields);
+    cfg.max_new_tokens = continuation_budget(cfg.max_new_tokens);
     const auto width = *internal::config_get<std::int64_t>(options, fields, "draft_width");
     const auto ignore_eos = *internal::config_get<bool>(options, fields, "ignore_eos");
     if (width < 1 || width > 2 ||
@@ -177,7 +178,7 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& input,
     const auto& mode = cfg.text_generation_mode;
     if ((mode != "auto" && mode != "eagle3" && mode != "autoregressive") ||
         cfg.repetition_penalty != 1.0F || cfg.stop_on_boxed_answer ||
-        cfg.eos_token_id >= target_->contract().vocab || cfg.max_new_tokens < 0)
+        cfg.eos_token_id >= target_->contract().vocab)
         throw internal::ConfigError("unsupported Llama EAGLE3 generation control");
     std::vector<int32_t> ids;
     if (const auto* text = std::get_if<std::string_view>(&input.prefix)) {
@@ -198,6 +199,15 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& input,
                         static_cast<int>(width), llama_sampling_params_from_config(cfg, eos_));
 }
 
+void apply_greedy_stops(Acceptance& accepted, const LlamaSamplingParams& sampling) {
+    const auto stop = std::find_if(accepted.emitted.begin(), accepted.emitted.end(),
+                                   [&](int32_t id) { return llama_is_eos_token(sampling, id); });
+    if (stop != accepted.emitted.end()) {
+        accepted.emitted.erase(stop + 1, accepted.emitted.end());
+        accepted.stopped = true;
+    }
+}
+
 TextResult Pipeline::generate_ids(const std::vector<std::int32_t>& prompt, int count,
                                   bool speculative, bool ignore_eos, int draft_width,
                                   const LlamaSamplingParams& sampling) {
@@ -205,6 +215,10 @@ TextResult Pipeline::generate_ids(const std::vector<std::int32_t>& prompt, int c
     auto params = sampling;
     if (params.eos_token_id < 0 && params.eos_token_ids.empty())
         params.eos_token_ids = eos_;
+    // The greedy TensorRT policy embeds the checkpoint EOS list. When a caller
+    // selects another list, let it verify the whole chunk and honor the request
+    // on the already-returned token IDs before exposing the result.
+    const bool request_stops = !ignore_eos && params.eos_token_ids != eos_;
     const bool sampled =
         params.temperature > 0 && params.top_p > 0 &&
         (params.top_k != 1 || params.top_p < 1 || params.min_p > 0 || params.seed >= 0);
@@ -279,8 +293,11 @@ TextResult Pipeline::generate_ids(const std::vector<std::int32_t>& prompt, int c
             accepted = eagle3_->sample(root, committed, remaining, draft_width, ignore_eos,
                                        *sampler, params);
         } else {
-            eagle3_->propose_and_verify(root, committed, remaining, draft_width, ignore_eos);
+            eagle3_->propose_and_verify(root, committed, remaining, draft_width,
+                                        ignore_eos || request_stops);
             accepted = eagle3_->accept(committed);
+            if (request_stops)
+                apply_greedy_stops(accepted, params);
         }
         accepted_lengths_.push_back(accepted.length - 1);
         result.token_ids.insert(result.token_ids.end(), accepted.emitted.begin(),

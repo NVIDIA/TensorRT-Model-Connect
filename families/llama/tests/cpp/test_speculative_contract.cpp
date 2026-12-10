@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/llama/runtime/speculative/engine.h"
+#include "families/llama/runtime/speculative/pipeline.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -16,6 +17,27 @@ void expect_invalid(F&& call) {
         return;
     }
     throw std::runtime_error("invalid contract or result was accepted");
+}
+void check_continuation_controls() {
+    using namespace trtmc::llama::speculative;
+    if (continuation_budget(-1) != 128 || continuation_budget(0) != 128 ||
+        continuation_budget(7) != 7)
+        throw std::runtime_error("EAGLE3 continuation budget differs from its declaration");
+    trtmc::LlamaSamplingParams options;
+    options.eos_token_id = 6;
+    Acceptance middle{3, false, {4, 6, 7}};
+    apply_greedy_stops(middle, options);
+    if (!middle.stopped || middle.emitted != std::vector<int32_t>{4, 6})
+        throw std::runtime_error("greedy EAGLE3 did not stop inside a verified chunk");
+    options.eos_token_ids = {2, 3};
+    Acceptance no_match{3, false, {4, 6, 7}};
+    apply_greedy_stops(no_match, options);
+    if (no_match.stopped || no_match.emitted != std::vector<int32_t>{4, 6, 7})
+        throw std::runtime_error("greedy EAGLE3 stopped on a replaced checkpoint token");
+    Acceptance exhausted{1, true, {7}};
+    apply_greedy_stops(exhausted, options);
+    if (!exhausted.stopped)
+        throw std::runtime_error("EOS replacement lost the output budget");
 }
 void check_engine_storage() {
     using namespace trtmc;
@@ -85,6 +107,7 @@ int main() {
             {"phase":"prefill","query":[1,1024,1024],"logits":[1,1,1]},
             {"phase":"decode","query":[1,5,9],"logits":[1,5,9]}]})");
         check_engine_storage();
+        check_continuation_controls();
         for (const auto* field : {"layers", "hidden_size", "kv_heads", "head_dim", "vocab_size",
                                   "capacity", "max_query", "feature_width"}) {
             auto invalid = manifest;

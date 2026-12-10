@@ -15,6 +15,13 @@
 
 namespace trtmc::llama::speculative {
 
+// These controls operate on the public continuation request and the small verified
+// token span returned by the device acceptance policy.
+inline constexpr int32_t continuation_budget(int32_t requested) {
+    return requested > 0 ? requested : 128;
+}
+void apply_greedy_stops(Acceptance& accepted, const LlamaSamplingParams& sampling);
+
 class Pipeline final : public ITextGeneration,
                        public internal::IModel,
                        public internal::ITextContinuation {
@@ -28,7 +35,7 @@ class Pipeline final : public ITextGeneration,
     TextResult generate_ids(const std::vector<std::int32_t>& prompt, int count,
                             bool speculative = true, bool ignore_eos = false, int draft_width = 2,
                             const LlamaSamplingParams& sampling = {});
-    int32_t default_max_new_tokens() const override { return 128; }
+    int32_t default_max_new_tokens() const override { return continuation_budget(0); }
     const std::vector<int>& accepted_lengths() const { return accepted_lengths_; }
 
   private:
