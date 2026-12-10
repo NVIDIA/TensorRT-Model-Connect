@@ -13,9 +13,8 @@ from tempfile import TemporaryDirectory
 
 
 def rank_streams(directory: Path, count: int) -> list[str]:
-    files = sorted(directory.glob("*/rank.*/stdout"), key=lambda path: int(path.parent.name[5:]))
-    ranks = [int(path.parent.name[5:]) for path in files]
-    assert ranks == list(range(count)), f"expected stdout for all {count} ranks, found {ranks}"
+    files = [directory / f"rank-{rank}.json" for rank in range(count)]
+    assert set(directory.iterdir()) == set(files), f"expected stdout for all {count} ranks"
     return [path.read_text(encoding="utf-8") for path in files]
 
 
@@ -35,7 +34,7 @@ def run_forecasts(command: list[str], runtime: Path, ranks: int, timeout: int) -
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(runtime), env.get("LD_LIBRARY_PATH"))))
     with TemporaryDirectory(prefix="chronos-bolt-ranks-") as temp:
-        streams_path = Path(temp) / "streams"
+        streams_path = Path(temp).resolve()
         if ranks > 1:
             launcher = shutil.which("mpirun")
             assert launcher, "Chronos-Bolt multi-GPU qualification requires mpirun"
@@ -43,8 +42,8 @@ def run_forecasts(command: list[str], runtime: Path, ranks: int, timeout: int) -
             if "CUDA_VISIBLE_DEVICES" in env:
                 exports += ["-x", "CUDA_VISIBLE_DEVICES"]
             # MPI may interleave large JSON writes on its merged pipe. Each rank writes its own stream.
-            command = [launcher, "--output-filename", str(streams_path), *exports,
-                       "-np", str(ranks), sys.executable, str(Path(__file__).resolve()), *command]
+            command = [launcher, *exports, "-np", str(ranks), sys.executable,
+                       str(Path(__file__).resolve()), str(streams_path), str(ranks), *command]
         completed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout)
         record_evidence("commands", {"argv": command})
         record_evidence("native", {"stderr": completed.stderr})
@@ -55,8 +54,15 @@ def run_forecasts(command: list[str], runtime: Path, ranks: int, timeout: int) -
 
 if __name__ == "__main__":
     # Each rank opens its own engine section on a separate visible local device.
+    directory, count, *command = sys.argv[1:]
+    rank = int(os.environ["OMPI_COMM_WORLD_RANK"])
     local_rank = int(os.environ["OMPI_COMM_WORLD_LOCAL_RANK"])
+    if not 0 <= rank < int(count) or not 0 <= local_rank < int(count):
+        raise ValueError("MPI rank outside the requested world")
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     device = str(local_rank) if visible is None else visible.split(",")[local_rank].strip()
     os.environ["CUDA_VISIBLE_DEVICES"] = device
-    os.execvp(sys.argv[1], sys.argv[1:])
+    # Each child owns its output file; stderr remains visible to the launcher.
+    with (Path(directory) / f"rank-{rank}.json").open("xb") as output:
+        os.dup2(output.fileno(), sys.stdout.fileno())
+    os.execvp(command[0], command)
