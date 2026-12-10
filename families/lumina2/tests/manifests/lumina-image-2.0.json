@@ -1,0 +1,24 @@
+{
+  "name": "lumina-image-2.0",
+  "hf_id": "unsloth/Lumina-Image-2.0",
+  "hf_revision": "1a0db5cdffbdfd03db0deeba33969b2f59626938",
+  "bundle": "lumina-image-2.0.bundle",
+  "family": "lumina2",
+  "task": "text_to_image",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "image_height": 1024,
+  "image_width": 1024,
+  "testcases": [
+    {
+      "name": "lumina-image-2.0",
+      "premerge": true,
+      "prompt": "A photograph of a single bright red ceramic teapot on a blue wooden table in soft daylight.",
+      "negative_prompt": "blurry, text, watermark",
+      "num_inference_steps": 30,
+      "cfg_trunc_ratio": 0.25,
+      "guidance_scale": 4.0,
+      "seed": 410
+    }
+  ]
+}

@@ -142,6 +142,7 @@ add_library(trtmc_c SHARED
   core/api/runtime/control.cpp
   core/api/runtime/audio.cpp
   core/api/runtime/features.cpp
+  core/api/runtime/mesh.cpp
   core/api/runtime/numeric.cpp
   core/api/runtime/scores.cpp
   core/api/runtime/stream.cpp

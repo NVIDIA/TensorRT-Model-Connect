@@ -60,6 +60,8 @@ std::unique_ptr<ITokenizer> load_tokenizer(const BundleReader& reader) {
 ITask* create(const FamilyContext& context) {
     if (context.reader.info().backend != "trt")
         throw std::runtime_error("Cosmos3 requires the TensorRT backend");
+    if (context.reader.info().task != internal::ITextToVideo::kTask)
+        throw std::runtime_error("Cosmos3 does not implement task: " + context.reader.info().task);
     for (const char* name : {"denoiser.plan", "vae.plan", "vae.first_frame.plan", "tokenizer.json",
                              "tokenizer_config.json", "runtime.json"}) {
         (void)require_section(context.reader, name);

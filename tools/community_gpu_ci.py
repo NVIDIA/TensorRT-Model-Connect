@@ -215,6 +215,11 @@ def _resolve_checkpoint_snapshots(
 
     api = HfApi()
     resolved_checkpoints: dict[tuple[str, str | None], tuple[str, Path]] = {}
+    declared_config_sources = {
+        (repo_id, revision)
+        for plan in plans
+        for repo_id, revision, _source_file, _metadata_key in plan.checkpoint_config_sources
+    }
     for repo_id, requested_revision in sorted(
         {checkpoint for plan in plans for checkpoint in plan.checkpoints},
         key=lambda item: (item[0], item[1] or ""),
@@ -233,6 +238,13 @@ def _resolve_checkpoint_snapshots(
             raise CiError(
                 f"checkpoint revision changed while staging {repo_id}: "
                 f"resolved={resolved}, downloaded={snapshot.name}"
+            )
+        has_manifest_config = any(
+            (snapshot / name).is_file() for name in ("config.json", "model_index.json")
+        )
+        if not has_manifest_config and (repo_id, requested_revision) not in declared_config_sources:
+            raise CiError(
+                f"staged checkpoint has no config.json or model_index.json: {repo_id}@{resolved}"
             )
         print(f"Staged checkpoint {repo_id}@{resolved}")
         resolved_checkpoints[(repo_id, requested_revision)] = (resolved, snapshot)
@@ -290,8 +302,14 @@ def _stage_checkpoints(
                     cache_dir.parent / "trtmc-community-staged-checkpoints",
                     identity,
                 )
-            if not (path / "config.json").is_file():
+            has_config = (path / "config.json").is_file()
+            has_model_index = (path / "model_index.json").is_file()
+            if config_source is not None and not has_config:
                 raise CiError(f"staged checkpoint {repo_id}@{resolved} is missing config.json")
+            if not has_config and not has_model_index:
+                raise CiError(
+                    f"staged checkpoint {repo_id}@{resolved} has no config.json or model_index.json"
+                )
             prepared_records.append({**entry, "path": str(path)})
     return tuple(prepared_records)
 

@@ -1,0 +1,273 @@
+Kandinsky 6 Family Third-Party Notices
+
+This family implements TensorRT graph definitions and C++ runtime orchestration
+aligned with the public reference implementations of:
+
+1. Hugging Face Diffusers v0.42.1 (Apache License 2.0)
+   https://github.com/huggingface/diffusers/tree/v0.42.1
+   Licensed under the Apache License, Version 2.0. See the repository root LICENSE.
+   - src/diffusers/pipelines/kandinsky6/pipeline_kandinsky6_ti2va.py
+     (including _PROMPT_TEMPLATE and DEFAULT_NEGATIVE_PROMPT mirrored in checkpoint.py)
+     and src/diffusers/models/transformers/transformer_kandinsky6.py:
+     Copyright 2025 The Kandinsky Team and The HuggingFace Team. All rights reserved.
+   - src/diffusers/models/autoencoders/autoencoder_kl_hunyuan_video.py:
+     Copyright 2025 The Hunyuan Team and The HuggingFace Team. All rights reserved.
+   - src/diffusers/schedulers/scheduling_piflow.py (influenced by LakonLab pi-Flow, Apache License 2.0),
+     src/diffusers/models/autoencoders/autoencoder_mmaudio.py, and
+     src/diffusers/models/autoencoders/mmaudio_vocoder.py
+     (including https://github.com/junjun3518/alias-free-torch, Apache License 2.0):
+     Copyright 2026 The Kandinsky Team and The HuggingFace Team. All rights reserved.
+
+2. MMAudio (MIT License)
+   Audio autoencoder topology reflected in audio_builder.py follows
+   src/diffusers/models/autoencoders/autoencoder_mmaudio.py, adapted from
+   https://github.com/SonyResearch/MMAudio:
+
+   MIT License
+
+   Copyright (c) 2024 Sony Research Inc.
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+3. NVIDIA BigVGAN (MIT License)
+   Anti-aliased SnakeBeta vocoder topology reflected in audio_builder.py follows
+   src/diffusers/models/autoencoders/mmaudio_vocoder.py, adapted from
+   https://github.com/NVIDIA/BigVGAN:
+
+   MIT License
+
+   Copyright (c) 2024 NVIDIA CORPORATION.
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+4. Hugging Face Transformers v5.2.0, Hugging Face Tokenizers v0.22.2, OpenAI CLIP, and OpenAI GPT-2
+   https://github.com/huggingface/transformers/tree/v5.2.0
+   https://github.com/huggingface/tokenizers/tree/v0.22.2
+   https://github.com/openai/CLIP
+   https://github.com/openai/gpt-2
+   - src/transformers/models/qwen2/tokenization_qwen2.py:
+     Copyright 2024 The Qwen team, Alibaba Group and The HuggingFace Inc. team. All rights reserved.
+     Licensed under the Apache License, Version 2.0. See the repository root LICENSE.
+   - src/transformers/models/qwen2_5_vl/modeling_qwen2_5_vl.py:
+     Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
+     Licensed under the Apache License, Version 2.0. See the repository root LICENSE.
+   - src/transformers/models/clip/modeling_clip.py:
+     Copyright 2021 The OpenAI Team Authors and The HuggingFace Team. All rights reserved.
+     Licensed under the Apache License, Version 2.0. See the repository root LICENSE.
+   - src/transformers/models/clip/tokenization_clip.py (mirrored in runtime/tokenizer.cpp):
+     Copyright 2021 The Open AI Team Authors and The HuggingFace Inc. team.
+     Licensed under the Apache License, Version 2.0, and adapted from OpenAI CLIP (MIT License):
+
+   MIT License
+
+   Copyright (c) 2021 OpenAI
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+   - The 256-entry byte-to-Unicode symbol table (checkpoint.py and runtime/tokenizer.cpp) and
+     ByteLevel BPE pre-tokenization regular expression (runtime/tokenizer.cpp,
+     tokenizers/src/pre_tokenizers/byte_level.rs) match the GPT-2 tokenizer specification,
+     distributed under the Modified MIT License (https://github.com/openai/gpt-2/blob/master/LICENSE):
+
+   Modified MIT License
+
+   Software Copyright (c) 2019 OpenAI
+
+   We don't claim ownership of the content you create with GPT-2, so it is yours to do with as you please.
+   We only ask that you use GPT-2 responsibly and clearly indicate your content was created using GPT-2.
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+   associated documentation files (the "Software"), to deal in the Software without restriction,
+   including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+   and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
+   subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included
+   in all copies or substantial portions of the Software.
+   The above copyright notice and this permission notice need not be included
+   with content created by the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+   BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+   OR OTHER DEALINGS IN THE SOFTWARE.
+
+5. Pillow v13.0.0 (MIT-CMU License)
+   Separable Lanczos resampling coefficients and pass-order rules in runtime/image_io.cpp
+   reproduce Pillow's Image.Resampling.LANCZOS center-crop behavior
+   (src/libImaging/Resample.c, https://github.com/python-pillow/Pillow/tree/13.0.0):
+
+   The Python Imaging Library (PIL) is
+
+       Copyright (c) 1997-2011 by Secret Labs AB
+       Copyright (c) 1995-2011 by Fredrik Lundh and contributors
+
+   Pillow is the friendly PIL fork. It is
+
+       Copyright (c) 2010 by Jeffrey "Alex" Clark and contributors
+
+   Like PIL, Pillow is licensed under the open source MIT-CMU License:
+
+   By obtaining, using, and/or copying this software and/or its associated
+   documentation, you agree that you have read, understood, and will comply
+   with the following terms and conditions:
+
+   Permission to use, copy, modify and distribute this software and its
+   documentation for any purpose and without fee is hereby granted,
+   provided that the above copyright notice appears in all copies, and that
+   both that copyright notice and this permission notice appear in supporting
+   documentation, and that the name of Secret Labs AB or the author not be
+   used in advertising or publicity pertaining to distribution of the software
+   without specific, written prior permission.
+
+   SECRET LABS AB AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+   SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+   IN NO EVENT SHALL SECRET LABS AB OR THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+   INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+   LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
+   OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+   PERFORMANCE OF THIS SOFTWARE.
+
+6. PyTorch v2.12.0 (BSD-3-Clause License)
+   CPU MT19937 24-bit uniform draw and 16-element Box-Muller Gaussian block in
+   runtime/torch_random.cpp are adapted from PyTorch
+   (aten/src/ATen/core/TransformationHelper.h and
+   aten/src/ATen/native/cpu/DistributionTemplates.h,
+   https://github.com/pytorch/pytorch/tree/v2.12.0):
+
+   From PyTorch:
+
+   Copyright (c) 2016-     Facebook, Inc            (Adam Paszke)
+   Copyright (c) 2014-     Facebook, Inc            (Soumith Chintala)
+   Copyright (c) 2011-2014 Idiap Research Institute (Ronan Collobert)
+   Copyright (c) 2012-2014 Deepmind Technologies    (Koray Kavukcuoglu)
+   Copyright (c) 2011-2012 NEC Laboratories America (Koray Kavukcuoglu)
+   Copyright (c) 2011-2013 NYU                      (Clement Farabet)
+   Copyright (c) 2006-2010 NEC Laboratories America (Ronan Collobert, Leon Bottou, Iain Melvin, Jason Weston)
+   Copyright (c) 2006      Idiap Research Institute (Samy Bengio)
+   Copyright (c) 2001-2004 Idiap Research Institute (Ronan Collobert, Samy Bengio, Johnny Mariethoz)
+
+   From Caffe2:
+
+   Copyright (c) 2016-present, Facebook Inc. All rights reserved.
+
+   All contributions by Facebook:
+   Copyright (c) 2016 Facebook Inc.
+
+   All contributions by Google:
+   Copyright (c) 2015 Google Inc.
+   All rights reserved.
+
+   All contributions by Yangqing Jia:
+   Copyright (c) 2015 Yangqing Jia
+   All rights reserved.
+
+   All contributions by Kakao Brain:
+   Copyright 2019-2020 Kakao Brain
+
+   All contributions by Cruise LLC:
+   Copyright (c) 2022 Cruise LLC.
+   All rights reserved.
+
+   All contributions by Tri Dao:
+   Copyright (c) 2024 Tri Dao.
+   All rights reserved.
+
+   All contributions by Arm:
+   Copyright (c) 2021, 2023-2025 Arm Limited and/or its affiliates
+
+   All contributions from Caffe:
+   Copyright(c) 2013, 2014, 2015, the respective contributors
+   All rights reserved.
+
+   All other contributions:
+   Copyright(c) 2015, 2016 the respective contributors
+   All rights reserved.
+
+   Caffe2 uses a copyright model similar to Caffe: each contributor holds
+   copyright over their contributions to Caffe2. The project versioning records
+   all such contribution and copyright details. If a contributor wants to further
+   mark their specific copyright on a particular contribution, they should
+   indicate their copyright solely in the commit message of the change when it is
+   committed.
+
+   All rights reserved.
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+
+   2. Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+
+   3. Neither the names of Facebook, Deepmind Technologies, NYU, NEC Laboratories America
+      and IDIAP Research Institute nor the names of its contributors may be
+      used to endorse or promote products derived from this software without
+      specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGE.
+
+See the repository root ASSET_LICENSES.md for test media fixture licensing.

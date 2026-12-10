@@ -99,7 +99,7 @@ def _request(model_dir: Path, **changes) -> BuildRequest:
         model_dir=model_dir,
         output_path=model_dir.parent / "cosmos3.bundle",
         family="cosmos3",
-        task="image_generation",
+        task="text_to_video",
         precision="bf16",
         max_sequence_length=4096,
         image_height=720,
@@ -139,7 +139,7 @@ def test_build_emits_only_the_exact_family_bundle_contract(
 
     assert writer.header == {
         "family": "cosmos3",
-        "task": "image_generation",
+        "task": "text_to_video",
         "backend": "trt",
     }
     assert writer.sections == {
@@ -180,7 +180,8 @@ def test_build_emits_only_the_exact_family_bundle_contract(
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
-        ({"task": "text_generation"}, "task=image_generation"),
+        ({"task": "image_generation"}, "task=text_to_video"),
+        ({"task": "text_generation"}, "task=text_to_video"),
         ({"precision": "fp16"}, "precision=bf16"),
         ({"max_batch_size": 2}, "max_batch_size=1"),
         ({"tensor_parallel_size": 2}, "does not use tensor parallelism"),
