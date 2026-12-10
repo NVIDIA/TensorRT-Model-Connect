@@ -68,6 +68,7 @@ def _reference(root, local, manifest, case, latents):
         PRXTransformer2DModel,
     )
     from transformers import AutoTokenizer
+    from transformers.models.t5gemma.configuration_t5gemma import T5GemmaModuleConfig
     from transformers.models.t5gemma.modeling_t5gemma import T5GemmaEncoder
 
     # The checkpoint includes alternate files in addition to the indexed encoder.
@@ -81,8 +82,9 @@ def _reference(root, local, manifest, case, latents):
 
     dtype = torch.bfloat16
     tokenizer = AutoTokenizer.from_pretrained(root / "tokenizer", local_files_only=True)
+    config = T5GemmaModuleConfig.from_pretrained(indexed, local_files_only=True)
     encoder = T5GemmaEncoder.from_pretrained(
-        indexed, dtype=dtype, attn_implementation="eager", local_files_only=True
+        indexed, config=config, dtype=dtype, attn_implementation="eager", local_files_only=True
     )
     pipe = PRXPipeline(
         transformer=PRXTransformer2DModel.from_pretrained(
