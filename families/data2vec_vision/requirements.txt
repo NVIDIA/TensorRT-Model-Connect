@@ -1,2 +1,2 @@
 # This checkpoint publishes a weights-only PyTorch archive.
-torch>=2.6
+torch>=2.10
