@@ -603,7 +603,17 @@ class BpeTokenizer final : public ITokenizer {
         auto tokenizer = std::unique_ptr<BpeTokenizer>(new BpeTokenizer());
         tokenizer->mAddSpecialTokens = add_special_tokens;
         tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size);
+        if (!tokenizer->mIsSentencePiece && !tokenizer->mIsMetaspace &&
+            !tokenizer->mNormalizeWhitespace) {
+            for (const auto& piece : tokenizer->mVocab)
+                tokenizer->max_source_bytes_per_token_ =
+                    std::max(tokenizer->max_source_bytes_per_token_, piece.size());
+        }
         return tokenizer;
+    }
+
+    std::size_t max_input_bytes_per_token() const noexcept override {
+        return max_source_bytes_per_token_;
     }
 
     void encode_segment(const std::string& text, std::vector<int32_t>& result) const {
@@ -672,6 +682,8 @@ class BpeTokenizer final : public ITokenizer {
     BpeTokenizer() = default;
 
     enum class DecoderType { kByteLevel, kMetaspace, kSequence };
+
+    std::size_t max_source_bytes_per_token_{};
 
     std::string normalize_text(const std::string& text) const {
         if (!mNormalizeLowercase && !mNormalizeWhitespace) {

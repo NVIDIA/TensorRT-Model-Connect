@@ -122,6 +122,7 @@ TextResult LocateAnythingPipeline::generate(const std::string& prompt,
         throw std::runtime_error("LocateAnythingPipeline: no tokenizer configured");
 
     std::lock_guard<std::mutex> lock(generation_mutex_);
+    validate_text_size(prompt.size());
     return continue_tokens(tokenizer_->encode(prompt), cfg);
 }
 
@@ -471,6 +472,7 @@ TextResult LocateAnythingPipeline::generate(const std::string& prompt, const flo
         return generate(prompt, cfg);
 
     std::lock_guard<std::mutex> lock(generation_mutex_);
+    validate_text_size(prompt.size());
     const auto ids = tokenizer_->encode(locateanything_format_prompt(prompt, vl_preprocess_));
     validate_prefix(ids);
     auto decoded = convert_float_to_decoded(image_pixels, image_height, image_width);

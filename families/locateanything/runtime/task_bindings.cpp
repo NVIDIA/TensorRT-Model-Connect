@@ -81,6 +81,14 @@ std::vector<internal::TaskInstance> LocateAnythingPipeline::task_bindings() {
     return bindings;
 }
 
+void LocateAnythingPipeline::validate_text_size(std::size_t bytes) const {
+    const auto width = tokenizer_ ? tokenizer_->max_input_bytes_per_token() : 0;
+    const auto capacity = state_->max_length();
+    if (width && bytes && capacity >= 0 &&
+        (bytes - 1) / width >= static_cast<std::size_t>(capacity))
+        throw std::invalid_argument("LocateAnything text cannot fit the bundle token profile");
+}
+
 void LocateAnythingPipeline::validate_prefix(const std::vector<int32_t>& ids) const {
     const auto capacity = state_->max_length();
     if (ids.size() > INT32_MAX ||
@@ -97,6 +105,7 @@ TextResult LocateAnythingPipeline::run(const internal::TextContinuationRequest& 
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
         if (!text->empty() && !text->data())
             throw std::invalid_argument("LocateAnything prefix text is missing");
+        validate_text_size(text->size());
         return generate(std::string(*text), cfg);
     }
     const auto ids = std::get<Span<const int32_t>>(request.prefix);
@@ -134,6 +143,7 @@ TextResult LocateAnythingPipeline::run(const internal::ImagesTextToTextRequest& 
         throw std::runtime_error(
             "LocateAnything grounding requires the vision encoder and tokenizer");
     std::lock_guard<std::mutex> lock(generation_mutex_);
+    validate_text_size(text->text.size());
     auto ids =
         tokenizer_->encode(locateanything_format_prompt(std::string(text->text), vl_preprocess_));
     validate_prefix(ids);

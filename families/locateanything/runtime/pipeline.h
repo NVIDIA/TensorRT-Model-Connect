@@ -93,6 +93,7 @@ class LocateAnythingPipeline final : public ITextGeneration,
   private:
     std::mutex generation_mutex_;
     std::string primary_task_;
+    void validate_text_size(std::size_t bytes) const;
     void validate_prefix(const std::vector<int32_t>& ids) const;
     TextResult continue_tokens(const std::vector<int32_t>& ids, const TextGenerationConfig& cfg);
     TextResult ground(const std::vector<int32_t>& ids, const LocateAnythingPreprocessedImage& image,
