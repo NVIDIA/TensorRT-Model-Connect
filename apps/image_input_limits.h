@@ -4,8 +4,9 @@
  */
 #pragma once
 
-#include "trtmc/bundle.h"
+#include "trtmc/control.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -26,13 +27,17 @@ inline ImageInputLimits image_input_limits(const std::string& bundle_path) {
         return value.get<std::size_t>();
     };
     constexpr std::string_view name = "image_input_limits.json";
-    const BundleReader bundle(bundle_path);
-    const auto* section = bundle.find_section(name);
-    if (section == nullptr)
+    const auto bundle = Bundle::open(bundle_path);
+    const auto info = bundle.info();
+    const auto section =
+        std::find_if(info.sections.begin(), info.sections.end(),
+                     [&](const BundleSection& value) { return value.name == name; });
+    if (section == info.sections.end())
         return {};
     if (section->length > 256)
         throw std::invalid_argument("image input limits section exceeds 256 bytes");
-    const auto bytes = bundle.read_section(name);
+    const auto result = bundle.read_section(name);
+    const auto bytes = result.bytes();
     const auto limits = nlohmann::json::parse(bytes.begin(), bytes.end());
     return {
         positive_size(limits.at("max_decoded_pixels"), "max_decoded_pixels"),
