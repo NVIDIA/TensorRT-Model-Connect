@@ -27,7 +27,10 @@ An omitted image budget defaults to 128 tokens. For raw text, the native default
 the prefill profile length. Edge defaults to the remaining capacity after its maximum
 input length, with a minimum of one token. Explicit nonpositive budgets take the
 original 128-token fallback. Native decoding also respects the available cache rows.
-The Task configuration schema lists the sampling fields and the Edge restrictions.
+For the native checkpoint tokenizer, the family can reject text that exceeds the cache
+even at the largest possible token width. The optional Edge adapter uses the released
+SDK's 1 MiB raw tokenizer input limit and 128 KiB maximum per visual message content
+item. The Task configuration schema lists the sampling fields and the Edge restrictions.
 
 ## Quantization
 

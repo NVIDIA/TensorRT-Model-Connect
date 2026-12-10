@@ -603,8 +603,18 @@ class BpeTokenizer final : public ITokenizer {
         auto tokenizer = std::unique_ptr<BpeTokenizer>(new BpeTokenizer());
         tokenizer->mAddSpecialTokens = add_special_tokens;
         tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size);
+        if (tokenizer->preserves_source_bytes()) {
+            for (const auto& token : tokenizer->mTokenToId)
+                tokenizer->max_source_width_ =
+                    std::max(tokenizer->max_source_width_, token.first.size());
+            for (const auto& pattern : tokenizer->mAddedTokenPatterns)
+                tokenizer->max_source_width_ =
+                    std::max(tokenizer->max_source_width_, pattern.first.size());
+        }
         return tokenizer;
     }
+
+    std::size_t max_input_bytes_per_token() const noexcept override { return max_source_width_; }
 
     void encode_segment(const std::string& text, std::vector<int32_t>& result) const {
         const auto normalized = normalize_text(text);
@@ -672,6 +682,20 @@ class BpeTokenizer final : public ITokenizer {
     BpeTokenizer() = default;
 
     enum class DecoderType { kByteLevel, kMetaspace, kSequence };
+
+    bool preserves_source_bytes() const {
+        if (!mUsePreTokenizer || mPreTokenizerVariant != pretok::Variant::kQwen3 ||
+            mIsSentencePiece || mIsMetaspace || mNormalizeWhitespace || !mEndOfWordSuffix.empty())
+            return false;
+        for (const auto& symbol : byte_tables().byte_to_utf8)
+            if (!mTokenToId.count(symbol))
+                return false;
+        for (const auto& merge : mMergeRank)
+            if (!mTokenToId.count(merge.first.first + merge.first.second))
+                return false;
+        return true;
+    }
+    std::size_t max_source_width_{};
 
     std::string normalize_text(const std::string& text) const {
         if (!mNormalizeLowercase && !mNormalizeWhitespace) {

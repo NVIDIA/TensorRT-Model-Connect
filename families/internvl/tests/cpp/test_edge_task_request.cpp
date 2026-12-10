@@ -5,10 +5,30 @@
 #include "families/internvl/runtime/edge_llm/request.h"
 
 #include <iostream>
+#include <sys/mman.h>
 int main() {
     using namespace trtmc;
     using namespace trtmc::internvl;
     try {
+        for (bool image : {false, true}) {
+            const auto maximum = image ? trt_edgellm::limits::security::kMaxMessageContentSizeBytes
+                                       : trt_edgellm::limits::tokenizer::kMaxInputTextSizeBytes;
+            void* const guard =
+                mmap(nullptr, maximum + 1, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (guard == MAP_FAILED)
+                throw std::runtime_error("guarded storage unavailable");
+            bool rejected = false;
+            try {
+                edge_llm::validate_borrowed_text({static_cast<const char*>(guard), maximum + 1},
+                                                 image);
+            } catch (const internal::ConfigError&) {
+                rejected = true;
+            }
+            munmap(guard, maximum + 1);
+            if (!rejected)
+                throw std::runtime_error("oversized Edge text was accepted");
+            edge_llm::validate_borrowed_text(std::string(maximum, ' '), image);
+        }
         const auto cfg = task_config({}, 32, 100, true);
         const auto raw = edge_llm::make_request("original", cfg, false);
         const auto visual = edge_llm::make_request("question", cfg, true);

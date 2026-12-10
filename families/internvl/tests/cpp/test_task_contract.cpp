@@ -8,6 +8,8 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <nlohmann/json.hpp>
+#include <sys/mman.h>
 
 namespace {
 using namespace trtmc;
@@ -35,6 +37,7 @@ class State final : public InternvlInferenceState {
 
 class Tokenizer final : public ITokenizer {
   public:
+    std::size_t max_input_bytes_per_token() const noexcept override { return 10; }
     std::vector<std::int32_t> encode(const std::string& text) const override {
         if (text == "USER: <image><image>\ncolor? ASSISTANT:")
             return {1, 6, 6, 2};
@@ -123,6 +126,46 @@ void check(bool condition, const char* why) {
     if (!condition)
         throw std::runtime_error(why);
 }
+void check_sparse_vocabulary() {
+    const std::string data = R"({"model":{"type":"BPE","vocab":{"a":0},"merges":[]}})";
+    auto tokenizer = CreateBpeTokenizer(data.data(), data.size());
+    check(tokenizer->max_input_bytes_per_token() == 0 &&
+              tokenizer->encode(std::string(1000, 'x') + "a") == std::vector<int32_t>{0},
+          "unmapped source bytes do not impose a token-count bound");
+}
+
+void check_splitter_bound() {
+    nlohmann::json vocab = nlohmann::json::object();
+    // Cover every character in the byte encoder alphabet, including its remapped control bytes.
+    for (unsigned cp = 33; cp < 384; ++cp) {
+        std::string symbol;
+        if (cp < 128) {
+            symbol.push_back(static_cast<char>(cp));
+        } else {
+            symbol.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+            symbol.push_back(static_cast<char>(0x80 | (cp & 63)));
+        }
+        vocab[symbol] = cp;
+    }
+    auto make = [&](const char* pattern, const char* behavior, bool invert) {
+        nlohmann::json split{{"type", "Split"},
+                             {"pattern", {{"Regex", pattern}}},
+                             {"behavior", behavior},
+                             {"invert", invert}};
+        nlohmann::json document{
+            {"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", nlohmann::json::array()}}},
+            {"pre_tokenizer", {{"type", "Sequence"}, {"pretokenizers", {split}}}}};
+        const auto data = document.dump();
+        return CreateBpeTokenizer(data.data(), data.size());
+    };
+    auto qwen = make(R"([^\r\n\p{L}])", "Isolated", false);
+    check(qwen->max_input_bytes_per_token() == 2, "complete byte-preserving splitter has a bound");
+    auto clip = make(R"(startoftext|\p{L}+|\p{N})", "Removed", true);
+    check(clip->max_input_bytes_per_token() == 0 &&
+              clip->encode(std::string(1000, ' ') + "a") == std::vector<int32_t>{'a'},
+          "removed whitespace must not impose a token-count bound");
+}
+
 void exercise() {
     auto decoder = std::make_unique<Engine>(false), vision = std::make_unique<Engine>(true);
     auto* dec = decoder.get();
@@ -217,6 +260,26 @@ void exercise() {
                                              {"repetition_penalty", 0.0},
                                              {"seed", std::int64_t{INT64_MAX}}})
         reject({&bad_option, 1});
+    const auto blocked_size = static_cast<size_t>(cache->max_length()) * 10 + 1;
+    void* const guard = mmap(nullptr, blocked_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(guard != MAP_FAILED, "could not map guarded text storage");
+    const std::string_view oversized(static_cast<const char*>(guard), blocked_size);
+    bool raw_rejected = false, visual_rejected = false;
+    try {
+        (void)text.run({oversized}, {});
+    } catch (const internal::ConfigError&) {
+        raw_rejected = true;
+    }
+    parts[1] = internal::TextPartView{oversized};
+    try {
+        (void)visual.run(req, {});
+    } catch (const internal::ConfigError&) {
+        visual_rejected = true;
+    }
+    munmap(guard, blocked_size);
+    check(raw_rejected && visual_rejected && dec->calls == before && !encoder->calls,
+          "oversized text must be rejected before reading borrowed storage");
+    parts[1] = internal::TextPartView{"color?"};
     const internal::ConfigEntry one{"max_new_tokens", std::int64_t{1}};
     const auto result = visual.run(req, {&one, 1});
     check(result.token_ids == std::vector<int32_t>{6} && result.text == "6" &&
@@ -253,6 +316,8 @@ void exercise() {
 } // namespace
 int main() {
     try {
+        check_sparse_vocabulary();
+        check_splitter_bound();
         exercise();
         return 0;
     } catch (const std::exception& e) {

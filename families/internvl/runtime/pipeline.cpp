@@ -68,6 +68,13 @@ std::vector<internal::TaskInstance> InternVlPipeline::task_bindings() {
     out.push_back(internal::bind<internal::ITextContinuation>(*this, internvl::sdk_fields));
     return out;
 }
+void InternVlPipeline::validate_text_size(std::size_t bytes) const {
+    const auto width = tokenizer_ ? tokenizer_->max_input_bytes_per_token() : 0;
+    const auto capacity = state_->max_length();
+    if (width && bytes && capacity >= 0 &&
+        (bytes - 1) / width >= static_cast<std::size_t>(capacity))
+        throw internal::ConfigError("InternVL text exceeds the decoder cache profile");
+}
 void InternVlPipeline::validate_ids(const std::vector<int32_t>& ids) const {
     const int32_t cap = state_->max_length();
     if (ids.size() > INT32_MAX || (cap >= 0 && ids.size() > static_cast<size_t>(cap)))
@@ -83,6 +90,7 @@ TextResult InternVlPipeline::run(const internal::TextContinuationRequest& input,
     if (const auto* text = std::get_if<std::string_view>(&input.prefix)) {
         if (!text->empty() && !text->data())
             throw std::invalid_argument("InternVL text prefix has no storage");
+        validate_text_size(text->size());
         return generate(std::string(*text), cfg);
     }
     const auto cap = state_->max_length();
@@ -94,6 +102,7 @@ TextResult InternVlPipeline::run(const internal::TextContinuationRequest& input,
 TextResult InternVlPipeline::generate(const std::string& prompt, const TextGenerationConfig& cfg) {
     if (!tokenizer_)
         throw std::runtime_error("InternVL requires a tokenizer");
+    validate_text_size(prompt.size());
     std::lock_guard<std::mutex> lock(generation_mutex_);
     return continue_text(tokenizer_->encode(prompt), cfg);
 }
@@ -443,6 +452,7 @@ TextResult InternVlPipeline::generate(const std::string& prompt, const float* im
         return generate(prompt, cfg);
 
     std::lock_guard<std::mutex> lock(generation_mutex_);
+    validate_text_size(prompt.size());
     auto decoded = convert_float_to_decoded(image_pixels, image_height, image_width);
     auto prep = internvl_preprocess_decoded_image(decoded, vl_preprocess_);
     return answer_image(image_ids(prompt, prep.num_tiles), prep, cfg);
@@ -452,6 +462,9 @@ std::vector<int32_t> InternVlPipeline::image_ids(const std::string& prompt, int3
     if (!tokenizer_ || tiles < 1 || vl_preprocess_.num_image_pad_tokens <= 0 ||
         std::int64_t{tiles} * vl_preprocess_.num_image_pad_tokens > INT32_MAX)
         throw std::invalid_argument("InternVL invalid visual prompt geometry");
+    const auto visual_rows = std::int64_t{tiles} * vl_preprocess_.num_image_pad_tokens;
+    if (state_->max_length() >= 0 && visual_rows > state_->max_length())
+        throw internal::ConfigError("InternVL visual tokens exceed the decoder cache profile");
     const auto ids = tokenizer_->encode(internvl_format_prompt(prompt, vl_preprocess_, tiles));
     validate_ids(ids);
     if (std::count(ids.begin(), ids.end(), config_.image_token_id) !=
@@ -463,6 +476,7 @@ std::vector<int32_t> InternVlPipeline::image_ids(const std::string& prompt, int3
 TextResult InternVlPipeline::run(const internal::ImagesTextToTextRequest& request,
                                  internal::ConfigView opts) {
     const auto in = internvl::image_prompt(request);
+    validate_text_size(in.prompt.size());
     const auto cfg = internvl::task_config(opts, 128, config_.vocab_size, false);
     if (!vision_encoder_ || !tokenizer_)
         throw std::runtime_error("InternVL visual task requires its vision plan and tokenizer");

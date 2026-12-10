@@ -77,6 +77,7 @@ class InternVlPipeline final : public ITextGeneration,
     bool has_vision_encoder() const { return vision_encoder_ != nullptr; }
 
   private:
+    void validate_text_size(std::size_t bytes) const;
     void validate_ids(const std::vector<int32_t>& ids) const;
     TextResult continue_text(const std::vector<int32_t>&, const TextGenerationConfig&);
     TextResult answer_image(const std::vector<int32_t>&, const InternVlPreprocessedImage&,
