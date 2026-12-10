@@ -6,6 +6,7 @@
 import gc
 import json
 import os
+import struct
 import subprocess
 from pathlib import Path
 
@@ -123,6 +124,36 @@ def check_tokenizers(checkpoint, binary, tmp_path, reference, case_prompt):
         assert actual["glyph_mask"] == expected["attention_mask"]
 
 
+def _reference_guidance(pipe):
+    fields = {
+        "scale": "guidance_scale",
+        "projected_scale": "adaptive_projected_guidance_scale",
+        "momentum": "adaptive_projected_guidance_momentum",
+        "norm_threshold": "adaptive_projected_guidance_rescale",
+        "eta": "eta",
+        "projected_start_step": "adaptive_projected_guidance_start_step",
+    }
+    return {
+        name: {key: getattr(getattr(pipe, name), field) for key, field in fields.items()}
+        for name in ("guider", "ocr_guider")
+    }
+
+
+def _check_guidance(bundle, reference):
+    with bundle.open("rb") as stream:
+        assert stream.read(8) == b"BUNDLE\x01\x00"
+        size = struct.unpack("<Q", stream.read(8))[0]
+        header = json.loads(stream.read(size))
+        section = header["sections"]["runtime.json"]
+        stream.seek(16 + size + section["offset"])
+        runtime = json.loads(stream.read(section["length"]))
+    native = {name: runtime[name] for name in ("guider", "ocr_guider")}
+    record_evidence("guidance", {"native": native, "reference": reference})
+    agreements = sum(native[name] == reference[name] for name in native)
+    assert agreements == len(native)
+    return agreements
+
+
 def reference_image(checkpoint, case, prompt_file, latent_file, helpers, tmp_path, height, width):
     import torch
     from diffusers import HunyuanImagePipeline
@@ -133,6 +164,7 @@ def reference_image(checkpoint, case, prompt_file, latent_file, helpers, tmp_pat
         dtype={"default": precision, "text_encoder_2": torch.float32},
         local_files_only=True,
     )
+    guidance = _reference_guidance(pipe)
     pipe.to("cuda")
     pipe.set_progress_bar_config(disable=True)
     prompt = prompt_file.read_text(encoding="utf-8")
@@ -153,7 +185,7 @@ def reference_image(checkpoint, case, prompt_file, latent_file, helpers, tmp_pat
     del pipe, latents
     gc.collect()
     torch.cuda.empty_cache()
-    return actual
+    return actual, guidance
 
 
 @pytest.fixture(scope="module")
@@ -214,7 +246,7 @@ def test_e2e(case_name, checkpoint, native_helpers, bundle, tmp_path, monkeypatc
     )
 
     with evidence_stage("reference"):
-        reference = reference_image(
+        reference, guidance = reference_image(
             checkpoint,
             case,
             prompt_file,
@@ -239,6 +271,7 @@ def test_e2e(case_name, checkpoint, native_helpers, bundle, tmp_path, monkeypatc
                     tensor_parallel_size=_MANIFEST["tensor_parallel_size"],
                 )
             )
+        guidance_agreements = _check_guidance(bundle, guidance)
     with evidence_stage("native"):
         native = _native_image(
             case,
@@ -253,17 +286,24 @@ def test_e2e(case_name, checkpoint, native_helpers, bundle, tmp_path, monkeypatc
 
     actual_png = _png(native, tmp_path / "native.png")
     reference_png = _png(reference, tmp_path / "reference.png")
-    thumbnail_size = (256, 256)
-    actual_view = np.asarray(
-        Image.open(actual_png).resize(thumbnail_size, Image.Resampling.BOX), dtype=np.float64
-    )
-    reference_view = np.asarray(
-        Image.open(reference_png).resize(thumbnail_size, Image.Resampling.BOX), dtype=np.float64
-    )
-    mse = np.mean(((actual_view - reference_view) / 255) ** 2)
-    psnr = float(-10 * np.log10(max(float(mse), 1e-12)))
-    # Both same-input cases exceed 24 dB. Swapping their references drops PSNR below 8 dB.
-    minimum = 22.0
+
+    def psnr(actual, expected):
+        actual = np.asarray(actual, dtype=np.float32)
+        expected = np.asarray(expected, dtype=np.float32)
+        mse = float(np.mean(((actual - expected) / 255) ** 2, dtype=np.float64))
+        return float(-10 * np.log10(max(mse, 1e-12)))
+
+    # Two matched full-size pairs scored 30.03 and 23.93 dB; their swapped references scored at most 7.45 dB.
+    full_minimum = 22.0
+    thumbnail_minimum = 22.0
+    with Image.open(actual_png) as actual, Image.open(reference_png) as expected:
+        assert actual.size == expected.size == (width, height)
+        full_psnr = psnr(actual, expected)
+        thumbnail = (256, 256)
+        thumbnail_psnr = psnr(
+            actual.resize(thumbnail, Image.Resampling.BOX),
+            expected.resize(thumbnail, Image.Resampling.BOX),
+        )
     record_evidence("native", {"image": actual_png})
     record_evidence("reference", {"image": reference_png})
     record_evidence(
@@ -276,15 +316,36 @@ def test_e2e(case_name, checkpoint, native_helpers, bundle, tmp_path, monkeypatc
             "reference": reference_png,
             "checks": [
                 {
-                    "name": "psnr",
-                    "label": "256×256 image PSNR (dB)",
+                    "name": name,
+                    "label": label,
                     "scope": "independent_reference",
-                    "actual": psnr,
+                    "actual": value,
                     "operator": ">=",
                     "expected": minimum,
-                    "passed": psnr >= minimum,
+                    "passed": value >= minimum,
+                }
+                for name, label, value, minimum in (
+                    ("psnr", "Full-resolution image PSNR (dB)", full_psnr, full_minimum),
+                    (
+                        "thumbnail_psnr",
+                        "256×256 image PSNR (dB)",
+                        thumbnail_psnr,
+                        thumbnail_minimum,
+                    ),
+                )
+            ]
+            + [
+                {
+                    "name": "guidance_agreements",
+                    "label": "Matching native and reference guidance policies",
+                    "scope": "independent_reference",
+                    "actual": guidance_agreements,
+                    "operator": "==",
+                    "expected": len(guidance),
+                    "passed": guidance_agreements == len(guidance),
                 }
             ],
         },
     )
-    assert psnr >= minimum
+    assert full_psnr >= full_minimum
+    assert thumbnail_psnr >= thumbnail_minimum
