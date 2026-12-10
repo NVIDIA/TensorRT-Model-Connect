@@ -1,7 +1,7 @@
 # Granite
 
 This family builds IBM Granite decoders (`ibm-granite/granite-3.1-2b-base` in
-the manifests) for `text_generation`. Granite is a LLaMA-style decoder (RMSNorm,
+the manifests) for `text_continuation`. Granite is a LLaMA-style decoder (RMSNorm,
 grouped-query attention, RoPE, SwiGLU MLP) with four extra multipliers
 (embedding, attention, residual and logits scaling); they are absorbed into the
 weights at load time, so the standard decoder builder is reused. It builds a
