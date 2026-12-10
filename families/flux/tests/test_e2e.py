@@ -161,14 +161,19 @@ def _model_dir(manifest: dict) -> Path:
 def _runtime(manifest: dict) -> tuple[Path, Path, dict[str, Path]]:
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT").resolve()
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    configured = (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK)
+
     def locate(name: str) -> Path:
+        if configured:
+            return native_build / name
         for root in (runtime_root, native_build):
             path = root / name
             if path.is_file() and os.access(path, os.X_OK):
                 return path
-        return native_build / name
+        return runtime_root / name
 
     consumers = {lang: locate(f"test_flux_sdk_{lang}") for lang in ("c", "cpp")}
+    targets = [path.name for path in consumers.values()]
     if explicit := os.environ.get("TRTMC_BINARY"):
         path = Path(explicit)
         if not path.is_file() and "/" not in explicit:
@@ -177,11 +182,10 @@ def _runtime(manifest: dict) -> tuple[Path, Path, dict[str, Path]]:
         assert binary.is_file() and os.access(binary, os.X_OK), f"missing executable: {binary}"
     else:
         binary = locate("trtmc")
-    executables = [binary, *consumers.values()]
-    missing = [path.name for path in executables if not (path.is_file() and os.access(path, os.X_OK))]
-    if missing and (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
-        subprocess.run(["cmake", "--build", str(native_build), "--target", *missing], check=True, timeout=1800)
-    for path in executables:
+        targets.append("trtmc")
+    if configured:
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1800)
+    for path in (binary, *consumers.values()):
         assert path.is_file() and os.access(path, os.X_OK), f"missing executable: {path}"
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
