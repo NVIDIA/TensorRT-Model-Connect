@@ -75,6 +75,14 @@ int main(int argc, char** argv) {
                     throw;
             }
         }
+        const std::string oversized(64 * 1024 + 1, 'a');
+        try {
+            (void)task.run({oversized});
+            throw std::runtime_error("HyperCLOVAX accepted an oversized borrowed prefix");
+        } catch (const trtmc::Error& error) {
+            if (error.code() != TRTMC_INVALID_CONFIG)
+                throw;
+        }
         const auto& first = requests.at(0);
         const auto recovered =
             task.run({first.at("prompt").get<std::string>()},

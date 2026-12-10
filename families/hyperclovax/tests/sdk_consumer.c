@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
     }
     char* end;
     const long limit = strtol(argv[4], &end, 10);
-    if (end == argv[4] || *end || limit < 1 || limit > INT32_MAX)
+    if (end == argv[4] || *end || limit < INT32_MIN || limit > INT32_MAX)
         return 2;
     const trtmc_core_api_v1* core = NULL;
     if (trtmc_get_api(1, 0, &core) != TRTMC_OK || !core || core->header.major != 1 ||

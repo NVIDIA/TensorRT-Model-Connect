@@ -24,13 +24,6 @@ def main():
         "added_tokens": [{"id": i, "content": s, "special": True}
                          for i, s in [(1, "<bos>"), (2, "<eos>"), (6, "<turn>")]],
     }
-    header = {"format": 1, "family": "hyperclovax", "backend": "hyperclovax_test", "sections": {}}
-    sections = {"runtime.json": json.dumps(runtime).encode(),
-                "tokenizer.json": json.dumps(tokenizer).encode(), "decoder.plan": b"decoder"}
-    payload = bytearray()
-    for name, data in sections.items():
-        header["sections"][name] = {"offset": len(payload), "length": len(data)}
-        payload.extend(data)
     with TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "libtrtmc_model_hyperclovax.so").symlink_to(family)
@@ -49,8 +42,16 @@ def main():
                            "temperature": 0, "seed": seed}, [4, 6], "b"))
         inputs = root / "requests.json"
         inputs.write_text(json.dumps([request for request, _, _ in cases]))
-        def write_bundle(primary):
-            metadata = json.dumps({**header, "task": primary}).encode()
+        def write_bundle(primary, config=runtime, vocab=tokenizer, plan=b"decoder"):
+            header = {"format": 1, "family": "hyperclovax", "backend": "hyperclovax_test",
+                      "task": primary, "sections": {}}
+            sections = {"runtime.json": json.dumps(config).encode(), "tokenizer.json": json.dumps(vocab).encode(),
+                        "decoder.plan": plan}
+            payload = bytearray()
+            for name, data in sections.items():
+                header["sections"][name] = {"offset": len(payload), "length": len(data)}
+                payload.extend(data)
+            metadata = json.dumps(header).encode()
             bundle.write_bytes(b"BUNDLE\x01\x00" + struct.pack("<Q", len(metadata)) + metadata + payload)
 
         for primary in ("text_continuation", "text_generation"):
@@ -71,9 +72,32 @@ def main():
         assert json.loads(result.stdout) == [
             {"token_ids": [4, 6], "text": "b"}, {"token_ids": [3, 4, 6], "text": "ab"},
         ]
-        write_bundle("unrecognized_task")
-        invalid = subprocess.run([c_client, bundle, root, "a", "3"], capture_output=True, timeout=10)
-        assert invalid.returncode != 0 and b"unsupported HyperCLOVAX bundle Task" in invalid.stderr
+        sparse = {**tokenizer, "model": {**tokenizer["model"], "vocab": {"a": 3, "b": 4}},
+                  "added_tokens": [*tokenizer["added_tokens"], {"id": 7, "content": "<repeat>"},
+                                   {"id": 7, "content": "r"}]}
+        write_bundle("text_continuation", vocab=sparse)
+        alias = subprocess.run([c_client, bundle, root, "<repeat>", "1"], check=True,
+                               capture_output=True, timeout=10)
+        assert alias.stdout == b"7\nr"
+
+        def reject(message, **changes):
+            write_bundle(**{"primary": "text_continuation", **changes})
+            invalid = subprocess.run([c_client, bundle, root, "a", "3"], capture_output=True, timeout=10)
+            assert invalid.returncode != 0 and message.encode() in invalid.stderr, invalid.stderr
+
+        reject("unsupported HyperCLOVAX bundle Task", primary="unrecognized_task")
+        for value in (8.5, 2**32 + 8, -2**32 + 8):
+            reject("int32 integer", config={**runtime, "vocab_size": value})
+        reject("int32 integer", config={**runtime, "stop_token_ids": [2.5]})
+        reject("incompatible decoder tensor", config={**runtime, "kv_width": 2})
+        reject("decoder layer count", config={**runtime, "num_layers": 100000})
+        reject("incompatible decoder tensor", plan=b"fp16-cache")
+        reject("incompatible decoder tensor", plan=b"missing-logits")
+        for value in (16384, -1, 2**32 + 3, 3.5):
+            reject("tokenizer ID", vocab={**tokenizer, "added_tokens": [
+                *tokenizer["added_tokens"], {"id": value, "content": "<extra>"}]})
+        reject("tokenizer ID", vocab={**tokenizer, "post_processor": {
+            "type": "RobertaProcessing", "cls": ["<bos>", 8], "sep": ["<eos>", 2]}})
 
 
 if __name__ == "__main__":

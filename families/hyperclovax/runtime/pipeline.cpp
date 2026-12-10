@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -34,6 +35,47 @@ const internal::ConfigField fields[] = {
      "Signed 32-bit seed; greedy decoding does not sample."},
 };
 
+constexpr std::size_t kMaxTaskTextBytes = 64 * 1024;
+
+std::int64_t checked_stop(std::int64_t value, std::int32_t vocabulary_size) {
+    if (value < INT32_MIN || value >= vocabulary_size)
+        throw internal::ConfigError("hyperclovax invalid EOS override");
+    return value;
+}
+
+void check_decoder(const ITrtModule& decoder, const Config& config) {
+    const auto capacity = static_cast<std::size_t>(config.max_sequence_length);
+    const auto width = static_cast<std::size_t>(config.kv_width);
+    const auto layers = static_cast<std::size_t>(config.num_layers);
+    const auto maximum = std::vector<float>().max_size();
+    if (width > maximum / capacity || layers > maximum / (capacity * width) / 2)
+        throw std::runtime_error("hyperclovax KV geometry exceeds host storage");
+    if (layers > decoder.input_info().size() / 2 || layers > decoder.output_info().size() / 2)
+        throw std::runtime_error("hyperclovax decoder layer count disagrees with runtime.json");
+
+    auto require = [&](const std::string& name, bool input, DType dtype,
+                       const std::vector<std::int64_t>& shape) {
+        if (!(input ? decoder.has_input(name) : decoder.has_output(name)) ||
+            decoder.tensor_dtype(name) != dtype || decoder.tensor_shape(name) != shape ||
+            (input && decoder.input_is_dynamic(name)))
+            throw std::runtime_error("hyperclovax incompatible decoder tensor: " + name);
+    };
+    require("input_ids", true, DType::kInt32, {1});
+    require("position", true, DType::kInt32, {1});
+    require("logits", false, DType::kFloat32, {1, config.vocab_size});
+    const std::vector<std::int64_t> shape{config.max_sequence_length, config.kv_width};
+    for (std::int32_t layer = 0; layer < config.num_layers; ++layer) {
+        for (const char* side : {"k", "v"}) {
+            const auto suffix = std::string(side) + "_" + std::to_string(layer);
+            require("past_" + suffix, true, DType::kFloat32, shape);
+            require("present_" + suffix, false, DType::kFloat32, shape);
+        }
+    }
+    if (decoder.has_input("past_k_" + std::to_string(config.num_layers)) ||
+        decoder.has_input("past_v_" + std::to_string(config.num_layers)))
+        throw std::runtime_error("hyperclovax decoder layer count disagrees with runtime.json");
+}
+
 Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
     Tensor value;
     value.data = data;
@@ -48,8 +90,8 @@ std::vector<float> copy_output(const TensorMap& outputs, const std::string& name
     if (found == outputs.end() || found->second.dtype != DType::kFloat32 ||
         found->second.shape != shape || !found->second.data)
         throw std::runtime_error("hyperclovax invalid engine output: " + name);
-    const auto* start = static_cast<const float*>(found->second.data);
-    std::vector<float> result(start, start + found->second.numel());
+    std::vector<float> result(found->second.numel());
+    std::memcpy(result.data(), found->second.data, result.size() * sizeof(float));
     if (!std::all_of(result.begin(), result.end(),
                      [](float value) { return std::isfinite(value); }))
         throw std::runtime_error("hyperclovax nonfinite engine output: " + name);
@@ -70,6 +112,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
             config_.stop_token_ids.begin(), config_.stop_token_ids.end(),
             [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("hyperclovax invalid decoder or cache geometry");
+    check_decoder(*decoder_, config_);
 }
 
 std::vector<internal::TaskInstance> Pipeline::task_bindings() {
@@ -102,10 +145,17 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
     const auto capacity = config_.max_sequence_length;
     if (supplied < std::numeric_limits<std::int32_t>::min() || limit > capacity)
         throw internal::ConfigError("hyperclovax request exceeds the bundle cache capacity");
+    const auto stop = checked_stop(
+        internal::config_get<std::int64_t>(config, fields, "eos_token_id").value_or(-1),
+        config_.vocab_size);
     const auto max_prefix = static_cast<std::size_t>(capacity - limit);
     std::vector<std::int32_t> ids;
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
-        ids = tokenizer_->encode(std::string(*text));
+        if (text->size() > kMaxTaskTextBytes)
+            throw internal::ConfigError("hyperclovax raw Task prefix exceeds 64 KiB");
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("hyperclovax raw Task prefix has no storage");
+        ids = tokenizer_->encode(text->empty() ? std::string{} : std::string(*text));
     } else {
         const auto tokens = std::get<Span<const std::int32_t>>(request.prefix);
         if (!tokens.empty() &&
@@ -117,8 +167,6 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
         if (!tokens.empty())
             ids.assign(tokens.begin(), tokens.end());
     }
-    const auto stop =
-        internal::config_get<std::int64_t>(config, fields, "eos_token_id").value_or(-1);
     return decode(std::move(ids), static_cast<std::int32_t>(limit), stop);
 }
 
@@ -134,7 +182,8 @@ TextResult Pipeline::generate(const std::string& prompt, const TextGenerationCon
         throw std::invalid_argument("hyperclovax supports raw greedy generation");
     const auto limit =
         request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
-    return decode(tokenizer_->encode(prompt), limit, request.eos_token_id);
+    const auto stop = checked_stop(request.eos_token_id, config_.vocab_size);
+    return decode(tokenizer_->encode(prompt), limit, stop);
 }
 
 TextResult Pipeline::decode(std::vector<std::int32_t> ids, std::int32_t limit, std::int64_t stop) {
@@ -147,11 +196,7 @@ TextResult Pipeline::decode(std::vector<std::int32_t> ids, std::int32_t limit, s
     if (std::any_of(ids.begin(), ids.end(),
                     [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("hyperclovax input token ID is outside the vocabulary");
-    if (stop < INT32_MIN || stop >= config_.vocab_size)
-        throw internal::ConfigError("hyperclovax invalid EOS override");
     const auto width = config_.kv_width;
-    if (static_cast<std::size_t>(width) > std::vector<float>().max_size() / capacity)
-        throw std::runtime_error("hyperclovax KV geometry exceeds host storage");
     const auto count = static_cast<std::size_t>(capacity) * width;
     std::vector<std::vector<float>> keys(config_.num_layers, std::vector<float>(count));
     std::vector<std::vector<float>> values(config_.num_layers, std::vector<float>(count));

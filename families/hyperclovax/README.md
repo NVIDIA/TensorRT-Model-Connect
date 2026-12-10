@@ -5,7 +5,8 @@ New bundles default to `text_continuation` v1.0. The explicit
 remain usable through the original generation API and `trtmc run`. Both
 bundle headers also expose `text_continuation` to the C11 and C++17 SDKs.
 `trtmc run` accepts a raw UTF-8 prompt.
-SDK callers can also provide the prefix as token IDs. An empty sequence starts
+The public continuation Task accepts up to 64 KiB of UTF-8 per request or a
+prepared prefix of token IDs. An empty sequence starts
 with the checkpoint BOS. Each call starts with an empty KV cache and returns
 only the generated IDs and their decoded text.
 
