@@ -14,9 +14,17 @@ namespace {
 
 // Single user turn from the published Harmony template, with its default system settings.
 std::string apply_harmony(const std::string& prompt) {
-    for (const auto* token :
-         {"<|start|>", "<|end|>", "<|message|>", "<|channel|>", "<|return|>", "<|call|>",
-          "<|constrain|>", "<|startoftext|>", "<|endoftext|>", "<|endofprompt|>", "<|reserved_"}) {
+    for (const auto* token : {"<|start|>",           "<|end|>",
+                              "<|message|>",         "<|channel|>",
+                              "<|return|>",          "<|call|>",
+                              "<|constrain|>",       "<|startoftext|>",
+                              "<|endoftext|>",       "<|endofprompt|>",
+                              "<|reserved_200000|>", "<|reserved_200001|>",
+                              "<|reserved_200004|>", "<|reserved_200009|>",
+                              "<|reserved_200010|>", "<|reserved_200011|>",
+                              "<|reserved_200013|>", "<|reserved_200014|>",
+                              "<|reserved_200015|>", "<|reserved_200016|>",
+                              "<|reserved_200017|>"}) {
         if (prompt.find(token) != std::string::npos)
             throw std::invalid_argument("gpt_oss chat content contains a Harmony control token");
     }

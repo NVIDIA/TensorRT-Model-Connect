@@ -35,6 +35,9 @@ struct GptOssKvCacheNames {
 
 class GptOssKvCache : public GptOssInferenceState {
   public:
+    static void validate_plan(const ITrtModule& module, int32_t layers, int32_t capacity,
+                              int32_t kv_width, DType dtype);
+
     // Allocate cache buffers for the given configuration.
     // kv_dim = num_kv_heads * head_dim (size of one K or V row per layer).
     // cache_dtype controls the element type for K/V cache buffers (default FP32).

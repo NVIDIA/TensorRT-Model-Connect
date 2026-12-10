@@ -203,9 +203,14 @@ ITask* create(const FamilyContext& context) {
     const cudaStream_t stream = modules.decode->stream();
     const std::int32_t kv_dim =
         (config.num_key_value_heads / config.tensor_parallel_size) * config.head_dim;
+    const auto dtype = cache_dtype(config.precision);
+    GptOssKvCache::validate_plan(*modules.decode, config.num_layers, config.max_cache_length,
+                                 kv_dim, dtype);
+    if (modules.prefill)
+        GptOssKvCache::validate_plan(*modules.prefill, config.num_layers, config.max_cache_length,
+                                     kv_dim, dtype);
     auto state = std::make_unique<GptOssKvCache>(config.num_layers, config.max_cache_length, kv_dim,
-                                                 stream, cache_dtype(config.precision),
-                                                 make_kv_names(config.num_layers));
+                                                 stream, dtype, make_kv_names(config.num_layers));
     if (!state->ok())
         throw std::runtime_error("gpt_oss failed to create KV cache");
 

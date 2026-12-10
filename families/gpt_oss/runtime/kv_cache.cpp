@@ -5,6 +5,7 @@
 
 #include "families/gpt_oss/runtime/kv_cache.h"
 
+#include "families/gpt_oss/runtime/tensor_names.h"
 #include "trtmc/internal/config.h"
 #include "trtmc/runtime/trt_module.h"
 
@@ -31,6 +32,21 @@ void require_tensor_shape(const ITrtModule& module, const std::string& name,
 }
 
 } // namespace
+
+void GptOssKvCache::validate_plan(const ITrtModule& module, int32_t layers, int32_t capacity,
+                                  int32_t kv_width, DType dtype) {
+    const auto inputs = module.input_info();
+    const auto cache_inputs = std::count_if(inputs.begin(), inputs.end(), [](const TensorInfo& t) {
+        return t.name.compare(0, 8, "cache_k_") == 0 || t.name.compare(0, 8, "cache_v_") == 0;
+    });
+    if (cache_inputs != static_cast<int64_t>(layers) * 2)
+        throw std::runtime_error("gpt_oss layer count differs from the plan's cache inputs");
+    const std::vector<int64_t> shape{capacity, kv_width};
+    for (int32_t layer = 0; layer < layers; ++layer)
+        for (const auto* stem : {"cache_k", "cache_v"})
+            require_tensor_shape(module, gpt_oss_layer_tensor_name(stem, layer), shape, true,
+                                 dtype);
+}
 
 GptOssKvCache::GptOssKvCache(int32_t num_layers, int32_t max_length, int32_t kv_dim,
                              cudaStream_t stream, DType cache_dtype, GptOssKvCacheNames names)
