@@ -175,9 +175,11 @@ std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
 
 std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt, bool chat,
                                                    const std::string& system) const {
-    if (prompt.find("<|image|>") != std::string::npos ||
-        prompt.find("<|video|>") != std::string::npos)
-        throw internal::ConfigError("glm4v inserts its one-image prefix automatically");
+    for (std::string_view part : {std::string_view(prompt), std::string_view(system)}) {
+        if (part.find("<|image|>") != std::string_view::npos ||
+            part.find("<|video|>") != std::string_view::npos)
+            throw internal::ConfigError("glm4v inserts its one-image prefix automatically");
+    }
     if (!chat && !system.empty())
         throw internal::ConfigError("glm4v system prompt requires chat templating");
     std::string prepared;

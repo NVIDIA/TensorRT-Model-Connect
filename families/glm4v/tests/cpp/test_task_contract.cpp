@@ -180,6 +180,27 @@ int main() {
             check(rejected, "invalid RGB accepted");
         }
         floats.front() = 0;
+        for (const auto marker : {std::string_view("<|image|>"), std::string_view("<|video|>")}) {
+            const ImagesTextPart bad_system = TextPartView{marker};
+            const ImagesTextMessage invalid_messages[] = {{MessageRole::System, {&bad_system, 1}},
+                                                          user};
+            rejected = false;
+            try {
+                (void)api.run({invalid_messages, {}}, controls);
+            } catch (const ConfigError&) {
+                rejected = true;
+            }
+            check(rejected, "system media placeholder accepted");
+            const ConfigEntry config_system[] = {{"use_chat_template", true},
+                                                 {"system_prompt", marker}};
+            rejected = false;
+            try {
+                (void)api.run({{&user, 1}, {}}, config_system);
+            } catch (const ConfigError&) {
+                rejected = true;
+            }
+            check(rejected, "configured system media placeholder accepted");
+        }
         const ConfigEntry bad_seed[] = {{"seed", int64_t{INT32_MAX} + 1}};
         rejected = false;
         try {
