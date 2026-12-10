@@ -2,7 +2,6 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "sdk_check.h"
 
 #include <algorithm>
 #include <fstream>
@@ -13,7 +12,7 @@
 int main(int argc, char** argv) {
     try {
         if (argc != 5)
-            throw std::invalid_argument("usage: flint_sdk_check BUNDLE ROOT PROMPT ORACLE_JSON");
+            throw std::invalid_argument("usage: test_flint_sdk_cpp BUNDLE ROOT PROMPT ORACLE_JSON");
         const auto oracle = nlohmann::json::parse(std::ifstream(argv[4]));
         const auto ids = oracle.at("generated_ids").get<std::vector<int32_t>>();
         const auto prefix = oracle.at("prompt_ids").get<std::vector<int32_t>>();
@@ -33,10 +32,7 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("Flint C++ output differs from reference");
             }
         }
-        if (!flint_check_c(argv[1], argv[2], {prefix.data(), prefix.size()},
-                           {ids.data(), ids.size()}, {text.data(), text.size()}, budget))
-            throw std::runtime_error(
-                "Flint C output, recovery or result lifetime differs from reference");
+
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

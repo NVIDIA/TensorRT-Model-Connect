@@ -2,14 +2,16 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "sdk_check.h"
-
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <trtmc/trtmc.h>
 static trtmc_string_view sv(const char* s) {
     return (trtmc_string_view){s, strlen(s)};
 }
-int flint_check_c(const char* path, const char* root, trtmc_i32_view prefix,
-                  trtmc_i32_view expected, trtmc_string_view text, int64_t budget) {
+static int check_result(const char* path, const char* root, trtmc_i32_view prefix,
+                        trtmc_i32_view expected, trtmc_string_view text, int64_t budget) {
     const trtmc_core_api_v1* core = NULL;
     if (trtmc_get_api(1, 0, &core) != TRTMC_OK || !core || core->header.byte_size < sizeof(*core))
         return 0;
@@ -57,4 +59,37 @@ done:
     core->error_release(error);
     core->model_release(model);
     return ok;
+}
+
+/* The test writes native-endian counts and arrays, followed by the exact UTF-8 suffix. */
+int main(int argc, char** argv) {
+    if (argc != 4)
+        return 2;
+    FILE* file = fopen(argv[3], "rb");
+    if (!file)
+        return 2;
+    uint32_t header[4];
+    void* data = NULL;
+    int ok = 0;
+    if (fread(header, sizeof(header), 1, file) != 1 || fseek(file, 0, SEEK_END))
+        goto done;
+    const uint64_t prefix = header[0], generated = header[1], text_bytes = header[2];
+    const uint64_t bytes = (prefix + generated) * sizeof(int32_t) + text_bytes;
+    const long end = ftell(file);
+    if (end < 0 || bytes > SIZE_MAX || prefix == 0 || generated > header[3] ||
+        (uint64_t)end != sizeof(header) + bytes || fseek(file, sizeof(header), SEEK_SET))
+        goto done;
+    data = malloc((size_t)bytes);
+    if (!data || fread(data, 1, (size_t)bytes, file) != bytes)
+        goto done;
+    const int32_t* ids = data;
+    ok = check_result(
+        argv[1], argv[2], (trtmc_i32_view){ids, prefix}, (trtmc_i32_view){ids + prefix, generated},
+        (trtmc_string_view){(const char*)(ids + prefix + generated), text_bytes}, header[3]);
+done:
+    free(data);
+    fclose(file);
+    if (!ok)
+        fputs("Flint C output, recovery or result lifetime differs from reference\n", stderr);
+    return ok ? 0 : 1;
 }

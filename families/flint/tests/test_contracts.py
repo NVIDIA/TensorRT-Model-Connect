@@ -137,3 +137,29 @@ def test_new_cache_entry_error_cannot_be_diluted_by_old_positions(name):
     with pytest.raises(AssertionError):
         assert_layer_output(name, predicted, reference)
     assert_layer_output(name, reference, reference)
+
+
+def test_checkpoint_tools_prefer_staged_or_current_build(tmp_path, monkeypatch):
+    from families.flint.tests import inputs
+
+    runtime = tmp_path / "runtime"
+    build = tmp_path / "build"
+    for directory in (runtime, build):
+        directory.mkdir()
+        for name in ("trtmc", "flint_logits_trace", "test_flint_sdk_c", "test_flint_sdk_cpp"):
+            path = directory / name
+            path.touch(mode=0o755)
+    monkeypatch.chdir(build)
+    monkeypatch.setenv("TRTMC_RUNTIME_ROOT", str(runtime))
+    monkeypatch.setenv("TRTMC_NATIVE_BUILD_DIR", ".")
+    monkeypatch.delenv("TRTMC_BINARY", raising=False)
+    invocations = []
+    monkeypatch.setattr(inputs.subprocess, "run", lambda argv, **kwargs: invocations.append(argv))
+    _, cli, *clients = inputs.checkpoint_tools()
+    assert cli == runtime / "trtmc" and all(path.parent == runtime for path in clients)
+    assert not invocations
+    (build / "CMakeCache.txt").touch()
+    monkeypatch.setenv("TRTMC_BINARY", "./trtmc")
+    _, cli, *clients = inputs.checkpoint_tools()
+    assert cli == build / "trtmc" and all(path.parent == build for path in clients)
+    assert invocations == [["cmake", "--build", str(build), "--target", *(p.name for p in clients)]]
