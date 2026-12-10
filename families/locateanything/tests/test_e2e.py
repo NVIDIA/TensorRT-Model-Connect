@@ -435,13 +435,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     with evidence_stage("compare"):
         _assert_parity(actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name)))
     with evidence_stage("sdk"):
-        from PIL import Image
-
-        with Image.open(_asset(case["test_image"])) as source:
-            image = source.convert("RGB")
-            rgb = tmp_path / "input.rgb"
-            rgb.write_bytes(image.tobytes())
-        image_fixture = {"rgb": str(rgb), "height": image.height, "width": image.width,
+        image_fixture = {"image": str(_asset(case["test_image"])),
                          "prompt": _case_text(case), "max_new_tokens": int(case["max_new_tokens"]),
                          "token_ids": actual["token_ids"], "text": actual["text"]}
         fixtures = [image_fixture]

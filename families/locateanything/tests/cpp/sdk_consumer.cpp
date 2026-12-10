@@ -2,8 +2,14 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#define STBI_ONLY_JPEG
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <trtmc/trtmc.hpp>
 extern "C" int verify_locateanything_c(const char*, const char*, const trtmc_image_input_v1*,
@@ -37,25 +43,31 @@ int main(int argc, char** argv) {
             if (!model.supports<trtmc::ImagesTextToText>() ||
                 !model.supports<trtmc::TextContinuation>())
                 throw std::runtime_error("missing visual or text continuation task");
-            if (row.contains("rgb")) {
-                auto h = row.at("height").get<std::uint32_t>(),
-                     w = row.at("width").get<std::uint32_t>();
-                if (!h || !w || h > SIZE_MAX / w / 3 / sizeof(float))
-                    throw std::invalid_argument("invalid RGB fixture");
-                bytes.resize(static_cast<std::size_t>(h) * w * 3);
-                std::ifstream rgb(row.at("rgb").get<std::string>(), std::ios::binary);
-                if (!rgb.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
-                    rgb.peek() != EOF)
-                    throw std::runtime_error("invalid RGB input length");
+            if (row.contains("image")) {
+                const auto image_path = row.at("image").get<std::string>();
+                int w = 0, h = 0, channels = 0;
+                // The public clients and CLI must receive the same RGB raster from the catalog
+                // JPEG.
+                if (!stbi_info(image_path.c_str(), &w, &h, &channels) || w <= 0 || h <= 0 ||
+                    static_cast<int64_t>(w) * h > 1024 * 1024)
+                    throw std::invalid_argument("invalid checkpoint JPEG fixture");
+                const auto width = static_cast<uint32_t>(w), height = static_cast<uint32_t>(h);
+                std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> raster(
+                    stbi_load(image_path.c_str(), &w, &h, &channels, 3), stbi_image_free);
+                if (!raster || static_cast<uint32_t>(w) != width ||
+                    static_cast<uint32_t>(h) != height)
+                    throw std::runtime_error("failed to read the checkpoint JPEG fixture");
+                bytes.assign(raster.get(),
+                             raster.get() + static_cast<std::size_t>(width) * height * 3);
                 std::vector<float> floats(bytes.size());
                 std::transform(bytes.begin(), bytes.end(), floats.begin(),
                                [](auto b) { return b / 255.0F; });
-                const trtmc::ImageInput image{{floats.data(), floats.size()}, h, w};
+                const trtmc::ImageInput image{{floats.data(), floats.size()}, height, width};
                 auto task = model.task<trtmc::ImagesTextToText>();
                 check(task.run(
                     trtmc::ImagesTextToTextRequest::from_parts({image, trtmc::TextPart{prompt}}),
                     cfg));
-                input = {bytes.data(), bytes.size(), h, w, 3, TRTMC_IMAGE_UINT8};
+                input = {bytes.data(), bytes.size(), height, width, 3, TRTMC_IMAGE_UINT8};
             } else {
                 auto task = model.task<trtmc::TextContinuation>();
                 check(task.run({prompt}, cfg));
