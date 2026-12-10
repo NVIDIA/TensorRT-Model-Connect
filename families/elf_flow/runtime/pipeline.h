@@ -98,13 +98,10 @@ class ElfFlowPipeline final : public ITextGeneration,
     };
     struct DeviceSamplingWorkspace;
 
-    static const Tensor* select_output(const TensorMap& outputs, bool decoder_mode);
-    static std::vector<float> copy_tensor_data(const Tensor& tensor);
     void configure_model_dimensions();
     void configure_text_encoder();
     void validate_generate_config(const TextGenerationConfig& cfg) const;
     void add_self_cond_cfg_input(TensorMap& inputs, Tensor& tensor) const;
-    int32_t resolve_forward_row_dim(const Tensor& tensor, bool decoder_mode) const;
     ForwardOutput forward_model(const std::vector<float>& latent, float timestep,
                                 float self_cond_cfg_scale, bool decoder_mode);
     DenoiseOutput denoise_pass(const std::vector<float>& z, float timestep,
@@ -133,7 +130,6 @@ class ElfFlowPipeline final : public ITextGeneration,
     PromptEncoderInputs make_prompt_encoder_inputs(const std::vector<int32_t>& encoded,
                                                    const PromptTokenSpan& span) const;
     std::vector<float> run_prompt_encoder(const PromptEncoderInputs& inputs) const;
-    std::vector<float> normalize_prompt_latents(const Tensor& embeddings) const;
     ConditionState make_condition_state(const std::string& prompt, const TextGenerationConfig& cfg,
                                         int32_t eos_token_id);
     SamplingOptions resolve_sampling_options(const TextGenerationConfig& cfg,
