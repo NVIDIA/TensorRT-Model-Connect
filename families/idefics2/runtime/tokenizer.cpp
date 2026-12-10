@@ -19,12 +19,13 @@
 namespace trtmc::idefics2 {
 namespace {
 constexpr std::int32_t kBaseVocabulary = 32000;
+constexpr std::string_view kFakeImageMarker = "<fake_token_around_image>";
 constexpr std::int32_t kVocabulary = 32003;
 constexpr std::array<std::pair<std::string_view, std::int32_t>, 6> specials{{
     {"<unk>", 0},
     {"<s>", 1},
     {"</s>", 2},
-    {"<fake_token_around_image>", 32000},
+    {kFakeImageMarker, 32000},
     {"<image>", 32001},
     {"<end_of_utterance>", 32002},
 }};
@@ -131,6 +132,12 @@ bool identity_normalizer(std::string_view source) {
 Tokenizer::Tokenizer(std::string_view model) {
     if (model.size() > 4 * 1024 * 1024)
         invalid_model();
+    // Two adjacent fake image markers can become one special token in the
+    // processor's single collapse pass. Other preprocessing only expands text.
+    for (const auto& special : specials)
+        max_source_bytes_per_token_ = std::max(max_source_bytes_per_token_, special.first.size());
+    max_source_bytes_per_token_ =
+        std::max(max_source_bytes_per_token_, 2 * kFakeImageMarker.size());
     pieces_.reserve(kBaseVocabulary);
     normal_ids_.reserve(kBaseVocabulary);
     byte_ids_.fill(-1);
@@ -178,6 +185,8 @@ Tokenizer::Tokenizer(std::string_view model) {
         } else if (type != 1) {
             invalid_model();
         }
+        if (type == 1)
+            max_source_bytes_per_token_ = std::max(max_source_bytes_per_token_, piece.text.size());
         pieces_.push_back(std::move(piece));
         if (type == 1 && !normal_ids_.emplace(pieces_.back().text, id).second)
             invalid_model();
@@ -185,6 +194,12 @@ Tokenizer::Tokenizer(std::string_view model) {
     if (!bpe || !identity || pieces_.size() != kBaseVocabulary ||
         std::any_of(byte_ids_.begin(), byte_ids_.end(), [](auto id) { return id < 0; }))
         invalid_model();
+}
+
+void Tokenizer::validate_prompt_size(std::size_t bytes, std::uint32_t capacity) const {
+    const auto profile_limit = static_cast<std::uint64_t>(capacity) * max_source_bytes_per_token_;
+    if (bytes > profile_limit || bytes > kMaximumPromptBytes)
+        throw std::invalid_argument("idefics2 raw prompt cannot fit the bundle sequence capacity");
 }
 
 void Tokenizer::encode_ordinary(std::string_view text, std::vector<std::int32_t>& ids) const {
@@ -264,7 +279,7 @@ std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt) co
     if (prompt.find("<image>") != std::string::npos)
         throw std::invalid_argument("idefics2 inserts the single image prefix automatically");
     std::vector<std::int32_t> ids{1};
-    const std::string fake = "<fake_token_around_image>";
+    const std::string fake{kFakeImageMarker};
     std::string image = fake;
     for (int i = 0; i < 64; ++i)
         image += "<image>";
@@ -293,13 +308,15 @@ std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt) co
             ++search;
         }
     }
-    auto ordinary = [&](std::string chunk) {
-        std::size_t offset = 0;
-        while ((offset = chunk.find(' ', offset)) != std::string::npos) {
-            chunk.replace(offset, 1, "▁");
-            offset += 3;
-        }
-        encode_ordinary(chunk, ids);
+    auto ordinary = [&](std::string_view chunk) {
+        std::string escaped;
+        escaped.reserve(chunk.size());
+        for (const auto c : chunk)
+            if (c == ' ')
+                escaped += "▁";
+            else
+                escaped.push_back(c);
+        encode_ordinary(escaped, ids);
     };
     std::size_t offset = 0;
     while (offset < text.size()) {
@@ -313,10 +330,10 @@ std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt) co
             }
         }
         if (!selected) {
-            ordinary(text.substr(offset));
+            ordinary(std::string_view(text).substr(offset));
             break;
         }
-        ordinary(text.substr(offset, first - offset));
+        ordinary(std::string_view(text).substr(offset, first - offset));
         ids.push_back(selected->second);
         offset = first + selected->first.size();
     }

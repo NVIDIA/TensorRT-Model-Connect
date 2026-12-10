@@ -22,6 +22,7 @@ class Tokenizer {
     Tokenizer& operator=(Tokenizer&&) = default;
 
     std::vector<std::int32_t> encode_prompt(const std::string&) const;
+    void validate_prompt_size(std::size_t bytes, std::uint32_t capacity) const;
     std::string decode(const std::vector<std::int32_t>&) const;
 
   private:
@@ -36,5 +37,6 @@ class Tokenizer {
     std::vector<Piece> pieces_;
     std::unordered_map<std::string_view, std::int32_t> normal_ids_;
     std::array<std::int32_t, 256> byte_ids_;
+    std::size_t max_source_bytes_per_token_{1};
 };
 } // namespace trtmc::idefics2

@@ -57,6 +57,7 @@ TextResult Pipeline::generate(const std::string& prompt, const float* pixels, in
         !request.condition_latents.empty() || !request.condition_mask.empty() ||
         !request.sampling_steps.empty() || !request.sde_noises.empty())
         throw std::invalid_argument("idefics2 supports raw image-conditioned greedy generation");
+    tokenizer_.validate_prompt_size(prompt.size(), config_.capacity);
     auto ids = tokenizer_.encode_prompt(prompt);
     if (request.max_new_tokens <= 0 || request.max_new_tokens > config_.capacity ||
         ids.size() + static_cast<std::size_t>(request.max_new_tokens) >
