@@ -47,6 +47,14 @@ int check_llada2_moe_c(const char* bundle, const char* root, trtmc_string_view p
         goto done;
     api->error_release(error);
     error = NULL;
+    req.prefix.as.token_ids = prefix;
+    const trtmc_config_entry_v1 bad_limit = {sv("max_new_tokens"),
+                                             {.kind = TRTMC_CONFIG_I64, .as.i64 = 0}};
+    const trtmc_config_view_v1 invalid_config = {&bad_limit, 1};
+    if (task->run(model, &req, &invalid_config, &result, &error) != TRTMC_INVALID_CONFIG || result)
+        goto done;
+    api->error_release(error);
+    error = NULL;
     trtmc_text_result_view_v1 view = {0};
     req.prefix.kind = TRTMC_TEXT_UTF8;
     req.prefix.as.text = prompt;

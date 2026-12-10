@@ -103,6 +103,8 @@ const internal::ConfigField fields[] = {
      "Eight tokens per block. Zero selects the same default."},
     {"use_chat_template", ConfigKind::Bool, false,
      "Apply the bundled single-user chat format to a UTF-8 prefix."},
+    {"enable_thinking", ConfigKind::Bool, true,
+     "Accepted for compatibility; the published chat format keeps detailed thinking off."},
     {"system_prompt", ConfigKind::String, std::string_view{}, "Optional chat system message."},
     {"temperature", ConfigKind::F64, 1.0, "Greedy diffusion accepts 0 or 1."},
     {"top_k", ConfigKind::I64, int64_t{1}, "Greedy selection requires 1."},
@@ -169,9 +171,13 @@ TextGenerationConfig controls(internal::ConfigView options) {
     c.text_generation_mode = mode;
     c.use_chat_template = *internal::config_get<bool>(options, fields, "use_chat_template");
     const auto system = text("system_prompt");
-    utf8(system);
-    c.system_prompt = system;
-    validate_controls(c);
+    try {
+        utf8(system);
+        c.system_prompt = system;
+        validate_controls(c);
+    } catch (const std::invalid_argument& error) {
+        throw internal::ConfigError(error.what());
+    }
     return c;
 }
 } // namespace
