@@ -44,6 +44,10 @@ void check(bool condition, const std::string& name) {
 // Decoder stand-in with the fixed KV-cache contract that MagpieKvCache::bind_to checks.
 class FakeDecoder final : public trtmc::ITrtModule {
   public:
+    explicit FakeDecoder(int32_t output_rows = 1)
+        : output_rows_(output_rows),
+          present_({output_rows, kKvDim}, trtmc::DType::kFloat32, nullptr) {}
+
     trtmc::TensorMap forward(const trtmc::TensorMap&) override { return {}; }
     trtmc::DeviceTensorMap forward_device(const trtmc::DeviceTensorMap&) override { return {}; }
     void forward_device_async(const trtmc::DeviceTensorMap&) override {}
@@ -65,7 +69,7 @@ class FakeDecoder final : public trtmc::ITrtModule {
     trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
     std::vector<int64_t> tensor_shape(const std::string& name) const override {
         if (has_output(name))
-            return {1, kKvDim};
+            return {output_rows_, kKvDim};
         if (name == "cache_k_0")
             return {kMaxLength, kKvDim};
         return {};
@@ -91,7 +95,8 @@ class FakeDecoder final : public trtmc::ITrtModule {
 
   private:
     // Both read-only K/V test rows have the one-step geometry used by this mask test.
-    trtmc::DeviceTensor present_{{1, kKvDim}, trtmc::DType::kFloat32, nullptr};
+    int32_t output_rows_;
+    trtmc::DeviceTensor present_;
 };
 
 std::vector<float> host_mask(trtmc::MagpieKvCache& cache) {
@@ -122,6 +127,18 @@ int main() {
     const int32_t mask_len = kMaxLength + 1;
     FakeDecoder decoder;
     trtmc::MagpieKvCache cache(1, kMaxLength, kKvDim, nullptr);
+    // A later stored speaker can make the plan's maximum output larger than the
+    // bound cache even when the selected speaker and the requested rows fit.
+    FakeDecoder larger_source(kMaxLength + 1);
+    cache.bind_to(larger_source);
+    cache.validate_present(larger_source, 1);
+    bool rejected = false;
+    try {
+        cache.validate_present(larger_source, kMaxLength + 1);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected, "requested KV rows must fit the destination cache");
     cache.bind_to(decoder);
 
     float* d_mask = nullptr;

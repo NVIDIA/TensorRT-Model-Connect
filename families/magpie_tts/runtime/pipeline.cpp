@@ -578,7 +578,7 @@ bool MagpiePipeline::prefill_context_batched(DecoderLoopState& state, int32_t ct
         mask.shape.insert(mask.shape.begin(), 1);
         prefill_decoder_->forward_async(inputs);
         std::vector<const void*> present_k, present_v;
-        cache.validate_present(*prefill_decoder_, ctx_frames, cache.max_length());
+        cache.validate_present(*prefill_decoder_, ctx_frames);
         for (int32_t i = 0; i < cache.num_layers(); ++i) {
             present_k.push_back(
                 prefill_decoder_->device_ptr(magpie_layer_tensor_name("present_k", i)));

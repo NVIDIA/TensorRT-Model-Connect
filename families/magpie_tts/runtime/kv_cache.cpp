@@ -155,14 +155,15 @@ void MagpieKvCache::prepare_bidirectional_step(TensorMap& inputs, int32_t seq_le
     write_bidirectional_mask(inputs, seq_len);
 }
 
-void MagpieKvCache::validate_present(const ITrtModule& module, int32_t min_rows,
-                                     int32_t max_rows) const {
+void MagpieKvCache::validate_present(const ITrtModule& module, int32_t rows) const {
+    if (rows < 1 || rows > max_length_)
+        throw std::runtime_error("Magpie requested KV rows exceed the destination cache");
+
     for (const auto* keys : {&names_.present_k, &names_.present_v}) {
         for (const auto& name : *keys) {
             const auto shape = module.tensor_shape(name);
             if (!module.has_output(name) || module.tensor_dtype(name) != cache_dtype_ ||
-                shape.size() != 2 || shape[0] < min_rows || shape[0] > max_rows ||
-                shape[1] != kv_dim_)
+                shape.size() != 2 || shape[0] < rows || shape[1] != kv_dim_)
                 throw std::runtime_error("Magpie decoder KV output disagrees with its cache: " +
                                          name);
         }
@@ -183,7 +184,7 @@ void MagpieKvCache::bind_to(ITrtModule& module) {
         throw std::runtime_error("magpie_tts decoder has an invalid attention-mask rank");
 
     if (&module != bound_module_)
-        validate_present(module, 1, max_length_);
+        validate_present(module, 1);
     bound_module_ = &module;
     has_position_input_ = module.has_input(names_.position_id);
     for (int32_t i = 0; i < num_layers_; ++i) {
