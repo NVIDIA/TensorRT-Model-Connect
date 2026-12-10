@@ -26,6 +26,8 @@ benchmarks:
     gate:
       checker: families.hunyuandit.reference.validation:check_hunyuandit_parity
       keep_artifacts: true
+      expected_height: 1024
+      expected_width: 1024
       min_psnr_db: 22.0
       min_std: 5.0
     suite_definition:

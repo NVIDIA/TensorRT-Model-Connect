@@ -26,7 +26,7 @@ def test_dit_inputs_prefix_and_latent_shape():
 
 
 def test_dit_parity_validator_rgb8_ssim_and_mode(tmp_path):
-    gate = {"min_psnr_db": 45.0, "min_ssim": 0.995}
+    gate = {"expected_height": 32, "expected_width": 32, "min_psnr_db": 45.0, "min_ssim": 0.995, "min_spatial_std": 12.0}
     ref = np.linspace(0.0, 1.0, 32 * 32 * 3, dtype=np.float32).reshape(32, 32, 3)
     ref_path = tmp_path / "native.npy"
     np.save(ref_path, ref)
@@ -50,4 +50,10 @@ def test_dit_parity_validator_rgb8_ssim_and_mode(tmp_path):
     solid_ref = tmp_path / "solid_ref.npy"
     np.save(solid_ref, solid_red.astype(np.float32) / 255.0)
     assert check_dit_parity({"artifact_directory": str(cand_dir), "image_artifacts": ["red.png"]}, {"artifact": str(solid_ref)}, gate)[0] is None
+    assert check_dit_parity(
+        {"artifact_directory": str(cand_dir), "image_artifacts": ["ok.png"]},
+        native,
+        {"expected_height": 256, "expected_width": 256, "min_psnr_db": 45.0, "min_ssim": 0.995, "min_spatial_std": 12.0},
+    )[0] is None
+    assert check_dit_parity({"artifact_directory": str(cand_dir), "image_artifacts": ["ok.png", "ok.png"]}, native, gate)[0] is False
     assert check_dit_parity({"artifact_directory": str(cand_dir), "image_artifacts": ["missing.png"]}, native, gate)[0] is None

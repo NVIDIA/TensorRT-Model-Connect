@@ -15,7 +15,10 @@ benchmarks:
     gate:
       checker: families.aura_flow.reference.validation:check_auraflow_parity
       keep_artifacts: true
+      expected_height: 768
+      expected_width: 768
       min_psnr_db: 38.0
+      min_spatial_std: 5.0
     suite_definition:
       suite: auraflow-v03-768-fixed-latent
       version: 1

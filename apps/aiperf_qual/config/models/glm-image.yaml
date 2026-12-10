@@ -25,6 +25,8 @@ benchmarks:
     gate:
       checker: families.glm_image.reference.validation:check_glm_image_parity
       keep_artifacts: true
+      expected_height: 1024
+      expected_width: 1024
       min_psnr_db: 12.0
       min_ssim: 0.50
       min_layout_correlation: 0.65

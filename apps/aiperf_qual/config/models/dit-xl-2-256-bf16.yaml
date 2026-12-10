@@ -18,6 +18,8 @@ benchmarks:
     gate:
       checker: families.dit.reference.validation:check_dit_parity
       keep_artifacts: true
+      expected_height: 256
+      expected_width: 256
       min_psnr_db: 38.0
       min_ssim: 0.99
       min_spatial_std: 12.0

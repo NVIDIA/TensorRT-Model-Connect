@@ -27,7 +27,7 @@ def test_hunyuandit_inputs_prefix_and_latent_shape():
 
 
 def test_hunyuandit_parity_validator_rgb8_std_and_mode(tmp_path):
-    gate = {"min_psnr_db": 22.0, "min_std": 5.0}
+    gate = {"expected_height": 32, "expected_width": 32, "min_psnr_db": 22.0, "min_std": 5.0}
     ref = np.linspace(0.0, 1.0, 32 * 32 * 3, dtype=np.float32).reshape(32, 32, 3)
     ref_path = tmp_path / "native.npy"
     np.save(ref_path, ref)

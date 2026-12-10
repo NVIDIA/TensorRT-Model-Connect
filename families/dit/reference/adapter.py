@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import threading
 from typing import Any, Mapping
 from unittest.mock import patch
 import zipfile
@@ -23,9 +24,30 @@ from families.dit.checkpoint import (
 )
 
 LATENT_SHAPE = (1, 4, 32, 32)
+_STATE_LOCK = threading.Lock()
 
 
-def _read_verified_state_dict(src_dir: Path, rel_path: str, *, remap_vae_attn: bool = False) -> dict:
+def _canonical_key(key: str, *, remap_vae_attn: bool) -> tuple[str, bool]:
+    if remap_vae_attn and ".attentions.0." in key:
+        for old, new in (
+            (".query.", ".to_q."),
+            (".key.", ".to_k."),
+            (".value.", ".to_v."),
+            (".proj_attn.", ".to_out.0."),
+        ):
+            if old in key:
+                return key.replace(old, new), True
+    return key, False
+
+
+def _read_verified_state_dict(
+    src_dir: Path,
+    rel_path: str,
+    expected_shapes: Mapping[str, tuple[int, ...]],
+    *,
+    remap_vae_attn: bool = False,
+) -> dict:
+    """Validate canonical keys, shapes, and alias uniqueness from ZIP metadata before reading payloads."""
     import torch
 
     bin_path = src_dir / rel_path
@@ -37,10 +59,31 @@ def _read_verified_state_dict(src_dir: Path, rel_path: str, *, remap_vae_attn: b
         _validate_zip_eocd_bounds(handle, stat.st_size, bin_path.name)
         with zipfile.ZipFile(handle, mode="r") as archive:
             raw_header, storage_filenames, _ = _inspect_zip_header_only(archive, bin_path.name)
+            canonical_entries: dict[str, tuple[tuple[int, ...], object, str, int, int, bool]] = {}
+            for raw_key, (shape, dtype, sk, boff, blen) in raw_header.items():
+                key, squeeze_1x1 = _canonical_key(raw_key, remap_vae_attn=remap_vae_attn)
+                if key in canonical_entries:
+                    raise RuntimeError(f"duplicate canonical DiT weight key: {key}")
+                if key not in expected_shapes:
+                    raise RuntimeError(f"unexpected DiT weight key in {rel_path}: {raw_key}")
+                out_shape = shape[:-2] if (squeeze_1x1 and len(shape) == 4 and shape[2:] == (1, 1)) else shape
+                if tuple(out_shape) != tuple(expected_shapes[key]):
+                    raise RuntimeError(
+                        f"DiT weight shape mismatch for {key}: {tuple(out_shape)} != {tuple(expected_shapes[key])}"
+                    )
+                canonical_entries[key] = (shape, dtype, sk, boff, blen, squeeze_1x1)
+
+            missing = set(expected_shapes) - set(canonical_entries)
+            if missing:
+                raise RuntimeError(f"missing DiT weights in {rel_path}: {sorted(missing)[:5]}")
+
             grouped: dict[str, list[tuple[int, int, str, tuple[int, ...], object]]] = {}
-            for key, (shape, dtype, sk, boff, blen) in raw_header.items():
+            squeeze_keys: set[str] = set()
+            for key, (shape, dtype, sk, boff, blen, squeeze_1x1) in canonical_entries.items():
+                if squeeze_1x1:
+                    squeeze_keys.add(key)
                 if blen == 0:
-                    tensors[key] = torch.zeros(shape, dtype=dtype)
+                    tensors[key] = torch.zeros(expected_shapes[key], dtype=torch.float32)
                 else:
                     grouped.setdefault(sk, []).append((boff, blen, key, shape, dtype))
             for sk, reqs in grouped.items():
@@ -48,16 +91,8 @@ def _read_verified_state_dict(src_dir: Path, rel_path: str, *, remap_vae_attn: b
                     tensor = torch.frombuffer(bytearray(raw), dtype=dtype).reshape(shape).to(torch.float32)
                     if not torch.isfinite(tensor).all():
                         raise RuntimeError(f"non-finite DiT weight tensor: {key}")
-                    if remap_vae_attn and ".attentions.0." in key:
-                        for old, new in (
-                            (".query.", ".to_q."),
-                            (".key.", ".to_k."),
-                            (".value.", ".to_v."),
-                            (".proj_attn.", ".to_out.0."),
-                        ):
-                            key = key.replace(old, new)
-                        if tensor.ndim == 4 and tensor.shape[2:] == (1, 1):
-                            tensor = tensor.squeeze(-1).squeeze(-1)
+                    if key in squeeze_keys and tensor.ndim == 4 and tensor.shape[2:] == (1, 1):
+                        tensor = tensor.squeeze(-1).squeeze(-1)
                     tensors[key] = tensor
     return tensors
 
@@ -69,9 +104,6 @@ class Adapter:
         from huggingface_hub import constants, snapshot_download
 
         self.spec, self.host, self.torch = spec, host, torch
-        if spec.precision == "fp32":
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
         checkpoint_dir = Path(snapshot_download(
             spec.model, revision=spec.revision, local_files_only=constants.HF_HUB_OFFLINE,
         ))
@@ -82,15 +114,19 @@ class Adapter:
         s_cfg = _load_json(checkpoint_dir / "scheduler" / "scheduler_config.json")
 
         transformer = DiTTransformer2DModel.from_config(t_cfg)
+        t_expected = {k: tuple(v.shape) for k, v in transformer.state_dict().items()}
         transformer.load_state_dict(
-            _read_verified_state_dict(checkpoint_dir, "transformer/diffusion_pytorch_model.bin"),
+            _read_verified_state_dict(checkpoint_dir, "transformer/diffusion_pytorch_model.bin", t_expected),
             strict=True,
         )
         transformer.eval()
 
         vae = AutoencoderKL.from_config(v_cfg)
+        v_expected = {k: tuple(v.shape) for k, v in vae.state_dict().items()}
         vae.load_state_dict(
-            _read_verified_state_dict(checkpoint_dir, "vae/diffusion_pytorch_model.bin", remap_vae_attn=True),
+            _read_verified_state_dict(
+                checkpoint_dir, "vae/diffusion_pytorch_model.bin", v_expected, remap_vae_attn=True,
+            ),
             strict=True,
         )
         vae.eval()
@@ -128,13 +164,23 @@ class Adapter:
                     raise RuntimeError(f"unexpected DiT latent shape: {tuple(shape)}")
                 return noise_cpu.to(device=device, dtype=dtype)
 
-            with patch("diffusers.pipelines.dit.pipeline_dit.randn_tensor", fixed_randn):
-                images = self.pipe(
-                    class_labels=class_ids,
-                    guidance_scale=guidance,
-                    num_inference_steps=steps,
-                    output_type="np",
-                ).images
+            with _STATE_LOCK:
+                prev_matmul = torch.backends.cuda.matmul.allow_tf32
+                prev_cudnn = torch.backends.cudnn.allow_tf32
+                try:
+                    if self.spec.precision == "fp32":
+                        torch.backends.cuda.matmul.allow_tf32 = False
+                        torch.backends.cudnn.allow_tf32 = False
+                    with patch("diffusers.pipelines.dit.pipeline_dit.randn_tensor", fixed_randn):
+                        images = self.pipe(
+                            class_labels=class_ids,
+                            guidance_scale=guidance,
+                            num_inference_steps=steps,
+                            output_type="np",
+                        ).images
+                finally:
+                    torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+                    torch.backends.cudnn.allow_tf32 = prev_cudnn
             pixels = np.asarray(images[0], dtype=np.float32)
             if not np.isfinite(pixels).all():
                 raise RuntimeError("DiT native pipeline returned non-finite pixels")

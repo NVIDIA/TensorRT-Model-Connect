@@ -6,12 +6,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Any, Mapping
 from unittest.mock import patch
 
 import numpy as np
 
 from families.hunyuandit.tests.reference import LATENT_SHAPE, noise
+
+_RNG_PATCH_LOCK = threading.Lock()
 
 
 class Adapter:
@@ -58,19 +61,20 @@ class Adapter:
                     raise RuntimeError(f"unexpected DDPM step noise shape: {tuple(shape)}")
                 return torch.from_numpy(noise(step_rng)).to(device=device, dtype=dtype)
 
-            latents = noise_cpu.to(device=self.spec.device, dtype=self.spec.dtype)
-            with patch("diffusers.schedulers.scheduling_ddpm.randn_tensor", replay_noise):
-                images = self.pipe(
-                    prompt=prompt,
-                    negative_prompt=negative_prompt,
-                    guidance_scale=guidance,
-                    num_inference_steps=steps,
-                    latents=latents,
-                    height=height,
-                    width=width,
-                    use_resolution_binning=False,
-                    output_type="np",
-                ).images
+            with _RNG_PATCH_LOCK:
+                latents = noise_cpu.to(device=self.spec.device, dtype=self.spec.dtype)
+                with patch("diffusers.schedulers.scheduling_ddpm.randn_tensor", replay_noise):
+                    images = self.pipe(
+                        prompt=prompt,
+                        negative_prompt=negative_prompt,
+                        guidance_scale=guidance,
+                        num_inference_steps=steps,
+                        latents=latents,
+                        height=height,
+                        width=width,
+                        use_resolution_binning=False,
+                        output_type="np",
+                    ).images
             pixels = np.asarray(images[0], dtype=np.float32)
             if not np.isfinite(pixels).all():
                 raise RuntimeError("HunyuanDiT native pipeline returned non-finite pixels")

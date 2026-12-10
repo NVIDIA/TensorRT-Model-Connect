@@ -26,6 +26,8 @@ def _channel_spatial_std(image: np.ndarray) -> float:
 def _load_rgb_unit(observation: Mapping[str, Any]) -> tuple[np.ndarray | None, str | None]:
     images = observation.get("image_artifacts")
     if isinstance(images, list) and images and isinstance(images[0], str):
+        if len(images) != 1:
+            return None, f"expected 1 image artifact, got {len(images)}"
         path = Path(images[0])
         directory = observation.get("artifact_directory")
         if not path.is_absolute() and directory:
@@ -73,12 +75,15 @@ def check_glm_image_parity(
     if actual is None:
         if cand_error and (
             cand_error in ("non-finite array values", "array values outside [0, 1]")
-            or cand_error.startswith("unexpected PNG mode:")
+            or cand_error.startswith(("unexpected PNG mode:", "expected 1 image artifact"))
         ):
             return False, f"candidate {cand_error}"
         return None, f"candidate {cand_error}"
-    if actual.shape != expected.shape:
-        return False, f"shape differs: {list(actual.shape)} vs {list(expected.shape)}"
+    exp_shape = (int(gate.get("expected_height", 1024)), int(gate.get("expected_width", 1024)), 3)
+    if expected.shape != exp_shape:
+        return None, f"native shape {list(expected.shape)} != expected {list(exp_shape)}"
+    if actual.shape != exp_shape:
+        return False, f"candidate shape {list(actual.shape)} != expected {list(exp_shape)}"
     min_std = float(gate.get("min_spatial_std", 0.05))
     cand_std = _channel_spatial_std(actual)
     ref_std = _channel_spatial_std(expected)

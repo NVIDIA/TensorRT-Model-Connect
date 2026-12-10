@@ -28,7 +28,7 @@ def test_glm_image_inputs_prefix_and_latent_shape():
 
 
 def test_glm_image_parity_validator_enforces_metrics_and_rgb_mode(tmp_path):
-    gate = {"min_psnr_db": 12.0, "min_ssim": 0.50, "min_layout_correlation": 0.65, "min_spatial_std": 0.05}
+    gate = {"expected_height": 64, "expected_width": 64, "min_psnr_db": 12.0, "min_ssim": 0.50, "min_layout_correlation": 0.65, "min_spatial_std": 0.05}
     y = np.linspace(0.0, 1.0, 64, dtype=np.float32)[:, None, None]
     x = np.linspace(0.0, 1.0, 64, dtype=np.float32)[None, :, None]
     ref = np.concatenate([y * np.ones_like(x), x * np.ones_like(y), 0.5 * (x + y)], axis=-1)

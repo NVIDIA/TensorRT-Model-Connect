@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Any, Mapping
 
 import numpy as np
 
 from families.aura_flow.tests.reference import load_text_encoder
+
+_STATE_LOCK = threading.Lock()
 
 
 class Adapter:
@@ -20,9 +23,6 @@ class Adapter:
         from huggingface_hub import constants, snapshot_download
 
         self.spec, self.host, self.torch = spec, host, torch
-        if spec.precision == "fp32":
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
         model_dir = Path(snapshot_download(
             spec.model, revision=spec.revision, local_files_only=constants.HF_HUB_OFFLINE,
         ))
@@ -56,17 +56,27 @@ class Adapter:
         noise_cpu = torch.from_numpy(raw.reshape(shape))
 
         def run():
-            latents = noise_cpu.to(device=self.spec.device, dtype=self.spec.dtype)
-            images = self.pipe(
-                prompt=prompt,
-                negative_prompt=negative_prompt,
-                height=height,
-                width=width,
-                num_inference_steps=steps,
-                guidance_scale=guidance,
-                latents=latents,
-                output_type="np",
-            ).images
+            with _STATE_LOCK:
+                prev_matmul = torch.backends.cuda.matmul.allow_tf32
+                prev_cudnn = torch.backends.cudnn.allow_tf32
+                try:
+                    if self.spec.precision == "fp32":
+                        torch.backends.cuda.matmul.allow_tf32 = False
+                        torch.backends.cudnn.allow_tf32 = False
+                    latents = noise_cpu.to(device=self.spec.device, dtype=self.spec.dtype)
+                    images = self.pipe(
+                        prompt=prompt,
+                        negative_prompt=negative_prompt,
+                        height=height,
+                        width=width,
+                        num_inference_steps=steps,
+                        guidance_scale=guidance,
+                        latents=latents,
+                        output_type="np",
+                    ).images
+                finally:
+                    torch.backends.cuda.matmul.allow_tf32 = prev_matmul
+                    torch.backends.cudnn.allow_tf32 = prev_cudnn
             pixels = np.asarray(images[0], dtype=np.float32)
             if not np.isfinite(pixels).all():
                 raise RuntimeError("AuraFlow native pipeline returned non-finite pixels")
