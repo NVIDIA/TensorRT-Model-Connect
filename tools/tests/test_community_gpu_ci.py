@@ -246,6 +246,48 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
         community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
 
 
+@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json"])
+def test_shared_smoke_plans_stage_checkpoint_metadata(
+    metadata_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = Path(__file__).resolve().parents[2]
+    plans = tuple(
+        community_gpu_ci.family_plan(repository, family)
+        for family in community_gpu_ci.SHARED_SMOKE_FAMILIES
+    )
+    assert all(plan.checkpoints for plan in plans)
+    cache_dir = tmp_path / "cache"
+    snapshots = {}
+    for plan in plans:
+        for repo_id, revision in plan.checkpoints:
+            resolved = revision or "a" * 40
+            snapshot = cache_dir / repo_id.replace("/", "--") / resolved
+            snapshot.mkdir(parents=True, exist_ok=True)
+            (snapshot / metadata_name).write_text("{}\n", encoding="utf-8")
+            snapshots[repo_id, revision] = snapshot
+    downloaded = set()
+
+    class FakeApi:
+        def model_info(self, repo_id: str, revision: str | None):
+            return SimpleNamespace(sha=snapshots[repo_id, revision].name)
+
+    def download(*, repo_id: str, revision: str | None, cache_dir: Path) -> str:
+        checkpoint = (repo_id, revision)
+        assert snapshots[checkpoint].is_relative_to(cache_dir)
+        downloaded.add(checkpoint)
+        return str(snapshots[checkpoint])
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(HfApi=FakeApi, snapshot_download=download),
+    )
+    community_gpu_ci._stage_checkpoints(plans, cache_dir)
+    assert downloaded == snapshots.keys()
+
+
 @pytest.mark.parametrize("executor", [None, "python", "native"])
 def test_gpu_run_builds_native_contract_before_family_e2e(
     tmp_path: Path,
