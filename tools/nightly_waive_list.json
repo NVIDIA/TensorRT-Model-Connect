@@ -36,12 +36,6 @@
       "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3441",
       "reason": "nemotron_embed unit test test_tiny_fp8_engine_matches_bf16 fails with MyelinCheckException (formats.cpp:2942) on TensorRT 11.5.0.63 (#3247).",
       "testcase": "nemotron-3.5-embed-1b-fp8"
-    },
-    {
-      "family": "solar_open",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3442",
-      "reason": "solar_open unit test test_grouped_expert_reduction_stays_fp32 fails with Myelin MLIR nv_tileaa.mulf verification error on TensorRT 11.5.0.63 (#3247).",
-      "testcase": "solar-open-100b"
     }
   ]
 }
