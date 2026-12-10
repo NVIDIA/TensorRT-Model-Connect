@@ -279,12 +279,12 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("granite4_vision does not support dynamic_kv_cache")
     if (
-        request.task != "images_text_to_text"
+        request.task not in {"images_text_to_text", "vision_language_generation"}
         or request.precision != "fp32"
         or request.backend != "trt"
     ):
         raise ValueError(
-            "granite4_vision requires images_text_to_text, FP32 and backend=trt"
+            "granite4_vision requires an image-conditioned text Task, FP32 and backend=trt"
         )
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),

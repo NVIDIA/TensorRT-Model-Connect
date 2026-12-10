@@ -110,6 +110,8 @@ int main(int argc, char** argv) {
                     (void)task.run(req, config);
                     throw std::runtime_error("accepted invalid image or generation request");
                 } catch (const trtmc::Error& e) {
+                    if (mode == 5 && e.code() != TRTMC_INVALID_CONFIG)
+                        throw;
                     if (e.code() != TRTMC_INVALID_ARGUMENT && e.code() != TRTMC_INVALID_CONFIG)
                         throw;
                 }
