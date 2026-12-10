@@ -115,10 +115,11 @@ class BpeTokenizer final : public ITokenizer {
   public:
     static std::unique_ptr<BpeTokenizer> Create(const char* tokenizer_json_data,
                                                 std::size_t tokenizer_json_size,
-                                                bool add_special_tokens = false) {
+                                                bool add_special_tokens, int32_t vocab_limit) {
         auto tokenizer = std::unique_ptr<BpeTokenizer>(new BpeTokenizer());
         // Flint has no post-processor; this flag adds no tokens.
         (void)add_special_tokens;
+        tokenizer->mVocabLimit = vocab_limit;
         tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size);
         return tokenizer;
     }
@@ -147,6 +148,8 @@ class BpeTokenizer final : public ITokenizer {
         std::string joined = join_vocab_tokens(ids);
         return byte_decode(joined);
     }
+
+    std::size_t maximum_bytes_per_token() const noexcept override { return mMaxBytesPerToken; }
 
     int32_t id_for_token(std::string_view token) const override {
         auto it = mTokenToId.find(std::string(token));
@@ -352,6 +355,8 @@ class BpeTokenizer final : public ITokenizer {
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab_obj = j["model"]["vocab"];
         size_t vocab_size = vocab_obj.size();
+        if (vocab_size > static_cast<std::size_t>(mVocabLimit))
+            throw std::runtime_error("Flint tokenizer exceeds model vocabulary");
         mVocab.resize(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
@@ -400,7 +405,13 @@ class BpeTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
+            const auto& raw_id = tok.at("id");
+            if (!raw_id.is_number_integer() ||
+                (raw_id.is_number_unsigned() &&
+                 raw_id.get<uint64_t>() >= static_cast<uint64_t>(mVocabLimit)) ||
+                raw_id.get<int64_t>() < 0 || raw_id.get<int64_t>() >= mVocabLimit)
+                throw std::runtime_error("Flint added token exceeds model vocabulary");
+            int32_t id = raw_id.get<int32_t>();
             if (content.empty() || tok.value("single_word", false) || tok.value("lstrip", false) ||
                 tok.value("rstrip", false))
                 throw std::runtime_error("unsupported Flint added-token matching rule");
@@ -458,8 +469,29 @@ class BpeTokenizer final : public ITokenizer {
         parse_vocab(j);
         parse_merges(j);
         parse_added_tokens(j);
+        mMaxBytesPerToken = maximum_encoded_spelling();
     }
 
+    // Every byte and merge must emit a token for a raw byte limit to hold.
+    // The encoder map includes aliases even when the decoding ID has another spelling.
+    std::size_t maximum_encoded_spelling() const {
+        for (const auto& byte : byte_tables().byte_to_utf8)
+            if (!mTokenToId.count(byte))
+                return 0;
+        for (const auto& rule : mMergeRank)
+            if (!mTokenToId.count(rule.first.first + rule.first.second))
+                return 0;
+        for (const auto& token : mAddedTokenPatterns)
+            if (token.second < 0)
+                return 0;
+        std::size_t maximum = 0;
+        for (const auto& token : mTokenToId)
+            maximum = std::max(maximum, token.first.size());
+        return maximum;
+    }
+
+    int32_t mVocabLimit{};
+    std::size_t mMaxBytesPerToken{0};
     // ─── Data members ───
 
     std::vector<std::string> mVocab;
@@ -483,8 +515,8 @@ class BpeTokenizer final : public ITokenizer {
 } // namespace
 
 std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* data, std::size_t size,
-                                               bool add_special_tokens) {
-    return BpeTokenizer::Create(data, size, add_special_tokens);
+                                               bool add_special_tokens, int32_t vocab_limit) {
+    return BpeTokenizer::Create(data, size, add_special_tokens, vocab_limit);
 }
 
 } // namespace trtmc

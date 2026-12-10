@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -19,11 +20,13 @@ class ITokenizer {
     virtual std::vector<std::int32_t> encode(const std::string& text) const = 0;
     virtual std::string decode(const std::vector<std::int32_t>& ids) const = 0;
     virtual std::int32_t id_for_token(std::string_view token) const = 0;
+    virtual std::size_t maximum_bytes_per_token() const noexcept { return 0; }
     virtual std::string token_for_id(std::int32_t id) const = 0;
 };
 
-std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
-                                               std::size_t tokenizer_json_size,
-                                               bool add_special_tokens = false);
+std::unique_ptr<ITokenizer>
+CreateBpeTokenizer(const char* tokenizer_json_data, std::size_t tokenizer_json_size,
+                   bool add_special_tokens = false,
+                   std::int32_t vocab_limit = std::numeric_limits<std::int32_t>::max());
 
 } // namespace trtmc

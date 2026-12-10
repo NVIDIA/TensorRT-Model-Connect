@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "families/flint/runtime/continuation.h"
 #include "families/flint/runtime/diagnostics.h"
 #include "families/flint/runtime/sampler.h"
 #include "families/flint/runtime/tokenizer.h"
@@ -14,7 +15,9 @@
 #include <chrono>
 #include <cstring>
 #include <cuda_runtime_api.h>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <ostream>
 #include <stdexcept>
@@ -38,21 +41,19 @@ void check_cuda(cudaError_t status, const char* what) {
         throw std::runtime_error(std::string("Flint ") + what + ": " + cudaGetErrorString(status));
 }
 
-std::string clean_text(std::string text) {
-    text.erase(std::remove(text.begin(), text.end(), '\0'), text.end());
-    for (const std::string marker : {"<think>", "</think>"}) {
-        for (auto pos = text.find(marker); pos != std::string::npos; pos = text.find(marker))
-            text.erase(pos, marker.size());
-    }
-    for (const std::string role : {"begin_of_text", "end_of_text", "system", "developer", "user",
-                                   "assistant", "observation"}) {
-        const auto marker = "<|" + role + "|>";
-        const auto replacement = "&lt;|" + role + "|&gt;";
-        for (auto pos = text.find(marker); pos != std::string::npos;
-             pos = text.find(marker, pos + replacement.size()))
-            text.replace(pos, marker.size(), replacement);
-    }
-    return text;
+int32_t checked_int(const nlohmann::json& value, int32_t minimum) {
+    if (!value.is_number_integer() ||
+        (value.is_number_unsigned() && value.get<uint64_t>() > INT32_MAX))
+        throw std::runtime_error("invalid Flint runtime integer");
+    auto n = value.get<int64_t>();
+    if (n < minimum || n > INT32_MAX)
+        throw std::runtime_error("invalid Flint runtime integer");
+    return static_cast<int32_t>(n);
+}
+
+void check_cache_bytes(int64_t heads, int64_t rows, int64_t dim) {
+    if (heads > std::numeric_limits<std::ptrdiff_t>::max() / 2 / dim / rows)
+        throw std::runtime_error("Flint cache byte size exceeds addressable storage");
 }
 
 class Stream final {
@@ -149,28 +150,44 @@ struct Cache {
     bool dummy{true};
 };
 
-class Pipeline final : public ITextGeneration, public Diagnostics {
+class Pipeline final : public ITextGeneration, public internal::IModel, public Diagnostics {
   public:
-    explicit Pipeline(const FamilyContext& context) {
+    explicit Pipeline(const FamilyContext& context) : primary_(context.reader.info().task) {
         const auto raw = context.reader.read_section("runtime.json");
         config_ = nlohmann::json::parse(raw.begin(), raw.end());
-        hidden_ = config_.at("hidden_size");
-        heads_ = config_.at("num_key_value_heads");
-        dim_ = config_.at("head_dim");
-        vocab_ = config_.at("vocab_size");
-        limit_ = config_.at("max_sequence_length");
-        eos_ = config_.at("eos_token_id").get<std::vector<std::int32_t>>();
+        hidden_ = checked_int(config_.at("hidden_size"), 1);
+        heads_ = checked_int(config_.at("num_key_value_heads"), 1);
+        dim_ = checked_int(config_.at("head_dim"), 1);
+        vocab_ = checked_int(config_.at("vocab_size"), 1);
+        limit_ = checked_int(config_.at("max_sequence_length"), 1);
+        const auto layer_count = checked_int(config_.at("num_hidden_layers"), 1);
         types_ = config_.at("layer_types").get<std::vector<std::string>>();
-        if (hidden_ <= 0 || heads_ <= 0 || dim_ <= 0 || vocab_ <= 0 || limit_ <= 0 ||
-            types_.empty() || eos_.empty())
+        if (limit_ > INT32_MAX - 2 ||
+            limit_ > checked_int(config_.at("max_position_embeddings"), 1) ||
+            types_.size() != static_cast<std::size_t>(layer_count))
             throw std::runtime_error("invalid Flint runtime dimensions");
-        if (std::find(types_.begin(), types_.end(), "sliding_attention") != types_.end())
-            window_ = config_.at("sliding_window");
-        embedding_ = context.reader.read_section("embedding.bf16");
-        if (embedding_.size() != static_cast<std::size_t>(hidden_) * vocab_ * 2)
+        check_cache_bytes(heads_, static_cast<int64_t>(limit_) + 1, dim_);
+        for (const auto& type : types_) {
+            if (type == "sliding_attention")
+                window_ = checked_int(config_.at("sliding_window"), 2);
+            else if (type != "full_attention")
+                throw std::runtime_error("invalid Flint attention type");
+        }
+        const auto& stops = config_.at("eos_token_id");
+        if (!stops.is_array() || stops.empty())
+            throw std::runtime_error("invalid Flint end tokens");
+        for (const auto& value : stops) {
+            auto token = checked_int(value, 0);
+            if (token >= vocab_)
+                throw std::runtime_error("invalid Flint end token");
+            eos_.push_back(token);
+        }
+        const auto* embedding = context.reader.find_section("embedding.bf16");
+        if (!embedding || embedding->length != static_cast<std::size_t>(hidden_) * vocab_ * 2)
             throw std::runtime_error("invalid Flint embedding section");
+        embedding_ = context.reader.read_section("embedding.bf16");
         const auto tokenizer = context.reader.read_section("tokenizer.json");
-        tokenizer_ = CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), false);
+        tokenizer_ = CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), false, vocab_);
         // All engines share one stream, so a step is a single in-order chain.
         stream_ = std::make_shared<Stream>();
         ModuleCreateOptions options{};
@@ -199,13 +216,21 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
             layers_.push_back(load(plans[i]));
         head_ = load(plans.back());
         allocate_device_state();
+        continuation_ = std::make_unique<Continuation>(
+            *tokenizer_, vocab_, limit_,
+            [this](const auto& ids, const auto& config) { return generate_tokens(ids, config); });
     }
 
     ~Pipeline() override { cudaStreamSynchronize(stream_->get()); }
 
+    const char* task() const noexcept override { return primary_.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {continuation_->binding()};
+    }
     std::int32_t default_max_new_tokens() const override { return 128; }
 
     LogitTrace trace_logits(const std::string& prompt, std::int32_t steps) override {
+        const std::lock_guard<std::mutex> guard(mutex_);
         LogitTrace trace;
         trace.prompt_ids = tokenizer_->encode(prompt);
         if (steps < 1 || trace.prompt_ids.empty() ||
@@ -228,23 +253,13 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
     }
 
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg) override {
-        if (cfg.max_new_tokens < 0)
-            throw std::invalid_argument("negative Flint output budget");
-        if (!cfg.lora_adapter_id.empty() || cfg.stop_on_boxed_answer)
-            throw std::invalid_argument("unsupported Flint adapter/stop condition");
-        std::string text = prompt;
-        if (cfg.use_chat_template) {
-            text = cfg.system_prompt.empty() ? "" : "<|system|>" + clean_text(cfg.system_prompt);
-            text += "<|user|>" + clean_text(prompt) + "<|assistant|>";
-        } else if (!cfg.system_prompt.empty()) {
-            throw std::invalid_argument("Flint system_prompt requires the chat template");
-        }
-        auto ids = tokenizer_->encode(text);
-        if (ids.empty())
-            throw std::invalid_argument("Flint requires a non-empty prompt");
-        if (ids.size() + static_cast<std::size_t>(cfg.max_new_tokens) >
-            static_cast<std::size_t>(limit_))
-            throw internal::ConfigError("Flint request exceeds the built context capacity");
+        return continuation_->generate(prompt, cfg);
+    }
+
+  private:
+    TextResult generate_tokens(const std::vector<std::int32_t>& ids,
+                               const TextGenerationConfig& cfg) {
+        const std::lock_guard<std::mutex> guard(mutex_);
         reset();
         TextResult result;
         if (cfg.max_new_tokens == 0)
@@ -270,7 +285,6 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
         return result;
     }
 
-  private:
     static void require(const ITrtModule& module, const std::string& name, DType dtype,
                         bool input) {
         if ((input ? !module.has_input(name) : !module.has_output(name)) ||
@@ -283,6 +297,30 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
         module.bind_external(name, data, shape);
         if (module.device_ptr(name) != data)
             throw std::runtime_error("Flint engine did not bind tensor '" + name + "'");
+    }
+
+    void validate_layer(const ITrtModule& module, std::int64_t capacity, bool sliding) const {
+        const std::vector<int64_t> hidden{1, hidden_};
+        if (module.tensor_shape("hidden") != hidden || module.tensor_shape("hidden_out") != hidden)
+            throw std::runtime_error("invalid Flint layer hidden shape");
+        if (sliding || module.has_input("position")) {
+            require(module, "position", DType::kInt32, true);
+            if (module.tensor_shape("position") != std::vector<int64_t>{1})
+                throw std::runtime_error("invalid Flint position shape");
+        }
+        for (auto selector : {ProfileShapeSelector::kMin, ProfileShapeSelector::kMax}) {
+            const auto n = selector == ProfileShapeSelector::kMin ? int64_t{1} : capacity;
+            const std::vector<int64_t> cache{heads_, n, dim_};
+            for (const auto* name : {"past_k", "past_v"})
+                if (module.input_profile_shape(name, 0, selector) != cache)
+                    throw std::runtime_error("invalid Flint layer cache profile");
+            if (module.input_profile_shape("mask", 0, selector) !=
+                std::vector<int64_t>{1, 1, n + 1})
+                throw std::runtime_error("invalid Flint layer mask profile");
+        }
+        for (const auto* name : {"present_k", "present_v"})
+            if (module.tensor_shape(name) != std::vector<int64_t>{heads_, capacity + 1, dim_})
+                throw std::runtime_error("invalid Flint layer cache output shape");
     }
 
     // Device buffers are sized once from the engines' maximum cache length and
@@ -325,6 +363,7 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
             if (max.size() != 3 || max[0] != heads_ || max[2] != dim_ || max[1] < 1 ||
                 max[1] > limit_)
                 throw std::runtime_error("Flint engine has an invalid KV cache profile");
+            validate_layer(module, max[1], types_[i] == "sliding_attention");
             capacities_[i] = max[1];
             for (auto* pair : {&caches_[i].k, &caches_[i].v})
                 for (auto& buffer : *pair)
@@ -334,7 +373,8 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
         }
         require(*head_, "hidden", DType::kBFloat16, true);
         require(*head_, "logits", DType::kFloat32, false);
-        if (head_->tensor_shape("logits") != std::vector<int64_t>{1, vocab_})
+        if (head_->tensor_shape("hidden") != std::vector<int64_t>{1, hidden_} ||
+            head_->tensor_shape("logits") != std::vector<int64_t>{1, vocab_})
             throw std::runtime_error("Flint head engine has an invalid logits shape");
         logits_ = device_tensor({1, vocab_}, DType::kFloat32, stream);
         bind(*head_, "hidden", hiddens_[layers % 2].data());
@@ -436,6 +476,8 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
         return {host, host + vocab_};
     }
 
+    std::string primary_;
+    std::mutex mutex_;
     nlohmann::json config_;
     std::int32_t hidden_, heads_, dim_, vocab_, limit_, window_{0}, position_{0};
     std::vector<std::int32_t> eos_;
@@ -450,6 +492,7 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
     std::vector<Cache> caches_;
     std::vector<std::int64_t> capacities_;
     std::unique_ptr<PinnedBuffer> host_logits_, host_tokens_;
+    std::unique_ptr<Continuation> continuation_;
 };
 } // namespace
 

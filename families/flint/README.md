@@ -1,7 +1,7 @@
 # Flint
 
 This family builds Recursive Flint (`RecursiveSI/flint`, 39.8B parameters, about
-2.5B active per token) for `text_generation` in bf16 on one GPU. The bundle has
+2.5B active per token) for `text_continuation` in bf16 on one GPU. The bundle has
 one TensorRT engine per decoder layer and one head engine; the family runtime
 runs them one token at a time and keeps the KV cache. 49 layers: layers 0 and 1
 have a dense SwiGLU MLP, layers 2 to 48 have 256 routed experts (top 6, sigmoid
@@ -14,6 +14,20 @@ router indices. `max_sequence_length` (default 1024) sets the cache profile.
 ```bash
 trtmc build RecursiveSI/flint -o flint.bundle --max-sequence-length 1024
 ```
+
+## Stable continuation API
+
+Both C11 and C++17 can run `text_continuation` v1 on new bundles and on existing
+`text_generation` bundles. Pass UTF-8 text or a prepared sequence of vocabulary
+IDs. For a single user message, set `use_chat_template` to true and optionally
+supply `system_prompt`. Prepared IDs contain their own framing. The family’s
+native logit trace remains available for its checkpoint oracle.
+
+The native default is greedy generation with a 128-token budget. A zero budget
+returns an empty suffix for a valid nonempty prefix. The prompt and budget must
+fit the built context. `temperature`, `top_k`, `top_p`, `min_p` and `seed` select
+the sampler. A negative `eos_token_id` uses all four end tokens from the pinned
+checkpoint. The public result owns the generated IDs, decoded suffix and timing.
 
 ## Quantization
 

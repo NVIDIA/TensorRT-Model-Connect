@@ -9,7 +9,7 @@ import subprocess
 import numpy as np
 import pytest
 
-from families.flint.tests.inputs import MANIFEST, checkpoint_dir, native_binary
+from families.flint.tests.inputs import MANIFEST, checkpoint_dir, checkpoint_tools
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 CASES = {case["name"]: case for case in MANIFEST["testcases"]}
@@ -93,9 +93,7 @@ def test_flint_e2e(request, tmp_path, case_name):
             ]:
                 receipt = checkpoint / ".cache/huggingface/download" / (filename + ".metadata")
                 assert receipt.read_text().splitlines()[0] == manifest["hf_revision"]
-    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    binary = Path(os.environ["TRTMC_BINARY"])
-    assert binary.is_file()
+    runtime, binary, trace_binary, sdk_binary = checkpoint_tools()
     assert (runtime / "libtrtmc_model_flint.so").is_file()
     family, support = resolve_family(load_model_metadata(checkpoint))
     assert family == "flint" and support.default_task == manifest["task"]
@@ -120,12 +118,11 @@ def test_flint_e2e(request, tmp_path, case_name):
         [str(binary), "inspect", str(bundle)], check=True, capture_output=True, text=True
     )
     info = json.loads(inspected.stdout)
-    assert info["family"] == "flint" and info["task"] == "text_generation"
+    assert info["family"] == "flint" and info["task"] == manifest["task"]
     assert info["provenance"]["build"]["precision"] == manifest["precision"]
     assert info["provenance"]["build"]["max_sequence_length"] == manifest["max_sequence_length"]
     assert info["provenance"]["build"]["tensor_parallel_size"] == manifest["tensor_parallel_size"]
     record_evidence("bundle", {"path": str(bundle), "info": info, "prebuilt": bool(supplied)})
-    trace_binary = native_binary("flint_logits_trace")
     prefix = tmp_path / "native"
     command = [
         str(trace_binary),
@@ -194,3 +191,12 @@ def test_flint_e2e(request, tmp_path, case_name):
     print(json.dumps(evidence, indent=2), flush=True)
     with evidence_stage("compare"):
         assert_logit_metrics(metrics, thresholds)
+    with evidence_stage("public_sdk"):
+        fixture = tmp_path / "continuation.json"
+        fixture.write_text(json.dumps({
+            "prompt_ids": ids, "generated_ids": reference_ids,
+            "text": tokenizer.decode(reference_ids, skip_special_tokens=True),
+            "max_new_tokens": case["max_new_tokens"],
+        }))
+        subprocess.run([str(sdk_binary), str(bundle), str(runtime), case["prompt"], str(fixture)], check=True)
+        record_evidence("public_sdk", {"c11_token_ids": reference_ids, "cpp17_text_and_token_ids": reference_ids})
