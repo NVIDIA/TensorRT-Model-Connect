@@ -89,6 +89,28 @@ def test_single_device_flux2_semantic_plan_parts(tmp_path, monkeypatch, part_byt
         assert b"".join(parts) == plan
 
 
+@pytest.mark.parametrize(("part_bytes", "max_parts"), [(5, 5), (8, 3), (4, 2)])
+def test_part_count_limit_applies_per_plan(tmp_path, monkeypatch, part_bytes, max_parts):
+    from families.flux import model
+
+    assert model._MAX_PLAN_PARTS == 4096
+    monkeypatch.setattr(model, "_MAX_PLAN_PARTS", max_parts)
+    sections, plans = _export(tmp_path, monkeypatch, part_bytes=part_bytes)
+    # The 25-byte denoiser fits exactly in five 5-byte parts and exceeds three 8-byte parts by one byte.
+    chunked = {}
+    for name, plan in plans.items():
+        count = (len(plan) + part_bytes - 1) // part_bytes
+        if count > max_parts:
+            assert sections[name] == plan
+            assert not any(key.startswith(name + ".part.") for key in sections)
+        else:
+            assert name not in sections
+            assert b"".join(sections[f"{name}.part.{index}"] for index in range(count)) == plan
+            chunked[name] = len(plan)
+    descriptor = json.loads(sections["runtime.json"]).get("plan_chunks_v1")
+    assert descriptor == ({"part_bytes": part_bytes, "lengths": chunked} if chunked else None)
+
+
 @pytest.mark.parametrize(
     ("flux2", "task", "tp", "cp", "part_bytes"),
     [

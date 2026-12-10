@@ -1117,6 +1117,7 @@ def _clip_tokenizer_bytes(directory: Path) -> bytes:
 
 
 _PLAN_PART_BYTES = 64 * 1024 * 1024
+_MAX_PLAN_PARTS = 4096
 
 
 def _write_plan(
@@ -1124,7 +1125,7 @@ def _write_plan(
 ) -> None:
     if part_lengths is not None:
         data = memoryview(plan).cast("B")
-        if len(data) > _PLAN_PART_BYTES:
+        if _PLAN_PART_BYTES < len(data) <= _PLAN_PART_BYTES * _MAX_PLAN_PARTS:
             # The bundle writer releases one staged section after copying it to the final output.
             for index, start in enumerate(range(0, len(data), _PLAN_PART_BYTES)):
                 writer.add_bytes(f"{name}.part.{index}", data[start:start + _PLAN_PART_BYTES])
