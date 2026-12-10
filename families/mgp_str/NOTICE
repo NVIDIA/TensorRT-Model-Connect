@@ -1,0 +1,101 @@
+Third-party notices for the MGP-STR model family:
+
+1. MGP-STR checkpoint and reference implementation
+MGP-STR checkpoint and character vocabulary (`alibaba-damo/mgp-str-base`,
+revision 5d06493b6b2a8c4c023d2c030175c03be30f4202):
+https://huggingface.co/alibaba-damo/mgp-str-base
+https://github.com/AlibabaResearch/AdvancedLiterateMachinery/tree/main/OCR/MGP-STR
+The checkpoint weights and character vocabulary are not distributed as part of
+this repository. Alibaba's upstream MGP-STR repository states that its released
+code and models are for research use only; users who build or redistribute
+bundles from `alibaba-damo/mgp-str-base` are responsible for complying with the
+publisher's checkpoint terms.
+
+MgpstrForSceneTextRecognition and MgpstrProcessor reference implementation in
+Hugging Face Transformers 5.2.0:
+Copyright 2023 Alibaba Research and The HuggingFace Inc. team.
+Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0,
+also in the repository root LICENSE and embedded as APACHE_LICENSE_2_0.txt in
+generated bundles).
+
+-------------------------------------------------------------------------------
+
+2. Pillow 13.0.0 resampling adaptation
+The 8-bit bicubic and bilinear resampling in runtime/image_preprocess.cpp
+(coefficient computation, 22-bit fixed-point normalization, Pillow 13.0.0 pass
+order, and accumulation) is adapted from Pillow 13.0.0, src/libImaging/Resample.c:
+https://github.com/python-pillow/Pillow/blob/13.0.0/src/libImaging/Resample.c
+
+The Python Imaging Library (PIL) is
+
+    Copyright (c) 1997-2011 by Secret Labs AB
+    Copyright (c) 1995-2011 by Fredrik Lundh and contributors
+
+Pillow is the friendly PIL fork. It is
+
+    Copyright (c) 2010 by Jeffrey 'Alex' Clark and contributors
+
+Like PIL, Pillow is licensed under the open source MIT-CMU License:
+
+By obtaining, using, and/or copying this software and/or its associated
+documentation, you agree that you have read, understood, and will comply
+with the following terms and conditions:
+
+Permission to use, copy, modify and distribute this software and its
+documentation for any purpose and without fee is hereby granted,
+provided that the above copyright notice appears in all copies, and that
+both that copyright notice and this permission notice appear in supporting
+documentation, and that the name of Secret Labs AB or the author not be
+used in advertising or publicity pertaining to distribution of the software
+without specific, written prior permission.
+
+SECRET LABS AB AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+IN NO EVENT SHALL SECRET LABS AB OR THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
+OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+-------------------------------------------------------------------------------
+
+3. Bundled subword vocabularies in generated .bundle artifacts
+Generated bundles embed decoded subword token strings in vocabularies.json from:
+
+- google-bert/bert-base-uncased @ 86b5e0934494bd15c9632b12f734a8a67f723594
+  Copyright 2018 The Google AI Language Team Authors. Licensed under the
+  Apache License, Version 2.0 (full license text included as
+  APACHE_LICENSE_2_0.txt in generated bundles and at the repository root LICENSE).
+  https://huggingface.co/google-bert/bert-base-uncased
+- openai-community/gpt2 @ 607a30d783dfa663caf39e06633721c8d4cfcd7e
+  https://huggingface.co/openai-community/gpt2
+  https://github.com/openai/gpt-2
+  The bundled GPT-2 BPE vocabulary and the 256-entry byte-to-Unicode symbol
+  mapping in families/mgp_str/config.py and families/mgp_str/runtime/decoder.cpp
+  match the OpenAI GPT-2 tokenizer specification, distributed under the
+  Modified MIT License (https://github.com/openai/gpt-2/blob/master/LICENSE):
+
+Modified MIT License
+
+Software Copyright (c) 2019 OpenAI
+
+We don’t claim ownership of the content you create with GPT-2, so it is yours to do with as you please.
+We only ask that you use GPT-2 responsibly and clearly indicate your content was created using GPT-2.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+The above copyright notice and this permission notice need not be included
+with content created by the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.

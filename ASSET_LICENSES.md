@@ -187,6 +187,21 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/timm_xception/tests/data/stop.png` — byte-identical copy of
   `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
   class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
+- `families/mgp_str/tests/data/word_house.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_kingdom.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_small.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_tall.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_ticket.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
 - `families/minicpmv4_6/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the text-reading
   E2E cases
