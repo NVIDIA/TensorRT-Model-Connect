@@ -24,6 +24,10 @@ class FramedTokenizer final : public ITokenizer {
         : tokenizer_(std::move(tokenizer)), prefix_(std::move(prefix)), suffix_(std::move(suffix)) {
     }
 
+    std::size_t max_input_bytes_per_token() const noexcept override {
+        return tokenizer_->max_input_bytes_per_token();
+    }
+
     std::vector<std::int32_t> encode(const std::string& text) const override {
         auto ids = tokenizer_->encode(text);
         std::vector<std::int32_t> result;

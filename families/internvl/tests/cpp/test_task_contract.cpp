@@ -3,13 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/internvl/runtime/pipeline.h"
+#include "families/internvl/runtime/plugin_helpers.h"
 
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <sys/mman.h>
+#include <unistd.h>
 
 namespace {
 using namespace trtmc;
@@ -134,6 +137,47 @@ void check_sparse_vocabulary() {
           "unmapped source bytes do not impose a token-count bound");
 }
 
+void check_framed_tokenizer(const std::string& tokenizer_json, size_t expected_width) {
+    const std::string runtime =
+        R"({"tokenizer_add_special_tokens":false,"tokenizer_prefix_ids":[1],"tokenizer_suffix_ids":[2]})";
+    const nlohmann::json header{
+        {"format", 1},
+        {"family", "internvl"},
+        {"task", "images_text_to_text"},
+        {"backend", "trt"},
+        {"sections",
+         {{"runtime.json", {{"offset", 0}, {"length", runtime.size()}}},
+          {"tokenizer.json", {{"offset", runtime.size()}, {"length", tokenizer_json.size()}}}}}};
+    const auto doc = header.dump();
+    const auto close = [](FILE* file) { std::fclose(file); };
+    std::unique_ptr<FILE, decltype(close)> fixture(std::tmpfile(), close);
+    if (!fixture)
+        throw std::runtime_error("cannot allocate tokenizer bundle fixture");
+    const unsigned char magic[] = {'B', 'U', 'N', 'D', 'L', 'E', 1, 0};
+    std::array<unsigned char, 8> size{};
+    for (unsigned i = 0; i < size.size(); ++i)
+        size[i] = static_cast<unsigned char>(static_cast<uint64_t>(doc.size()) >> (8 * i));
+    for (std::string_view chunk :
+         {std::string_view(reinterpret_cast<const char*>(magic), sizeof(magic)),
+          std::string_view(reinterpret_cast<const char*>(size.data()), size.size()),
+          std::string_view(doc), std::string_view(runtime), std::string_view(tokenizer_json)})
+        if (std::fwrite(chunk.data(), 1, chunk.size(), fixture.get()) != chunk.size())
+            throw std::runtime_error("cannot write tokenizer bundle fixture");
+    if (std::fflush(fixture.get()) != 0)
+        throw std::runtime_error("cannot finish tokenizer bundle fixture");
+    const BundleReader bundle("/proc/self/fd/" + std::to_string(fileno(fixture.get())));
+    auto framed = create_tokenizer_from_bundle(bundle);
+    auto plain = CreateBpeTokenizer(tokenizer_json.data(), tokenizer_json.size());
+    check(plain->max_input_bytes_per_token() == expected_width,
+          "underlying fixture tokenizer has the expected source-byte bound");
+    check(framed->max_input_bytes_per_token() == plain->max_input_bytes_per_token(),
+          "framing preserves the source-byte bound of its tokenizer");
+    auto expected = plain->encode("a");
+    expected.insert(expected.begin(), 1);
+    expected.push_back(2);
+    check(framed->encode("a") == expected, "valid text retains its prefix and suffix IDs");
+}
+
 void check_splitter_bound() {
     nlohmann::json vocab = nlohmann::json::object();
     // Cover every character in the byte encoder alphabet, including its remapped control bytes.
@@ -147,8 +191,8 @@ void check_splitter_bound() {
         }
         vocab[symbol] = cp;
     }
-    auto make = [&](const char* pattern, const char* behavior, bool invert,
-                    nlohmann::json added_tokens = nlohmann::json::array()) {
+    auto fixture = [&](const char* pattern, const char* behavior, bool invert,
+                       nlohmann::json added_tokens = nlohmann::json::array()) {
         nlohmann::json split{{"type", "Split"},
                              {"pattern", {{"Regex", pattern}}},
                              {"behavior", behavior},
@@ -157,9 +201,15 @@ void check_splitter_bound() {
             {"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", nlohmann::json::array()}}},
             {"pre_tokenizer", {{"type", "Sequence"}, {"pretokenizers", {split}}}}};
         document["added_tokens"] = std::move(added_tokens);
-        const auto data = document.dump();
+        return document.dump();
+    };
+    auto make = [&](const char* pattern, const char* behavior, bool invert,
+                    nlohmann::json added = nlohmann::json::array()) {
+        const auto data = fixture(pattern, behavior, invert, std::move(added));
         return CreateBpeTokenizer(data.data(), data.size());
     };
+    check_framed_tokenizer(fixture(R"([^\r\n\p{L}])", "Isolated", false), 2);
+    check_framed_tokenizer(fixture(R"(startoftext|\p{L}+|\p{N})", "Removed", true), 0);
     auto qwen = make(R"([^\r\n\p{L}])", "Isolated", false);
     check(qwen->max_input_bytes_per_token() == 2, "complete byte-preserving splitter has a bound");
     const std::string long_alias(400, 'z');
