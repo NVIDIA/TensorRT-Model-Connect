@@ -96,6 +96,11 @@ class Graph:
         largest = self.network.add_reduce(relu, R.MAX, 1 << 1, True).get_output(0)
         scale = self.binary(largest, self.scalar(2**30, 2), E.DIV)
         scale = self.binary(scale, self.scalar(1, 2), E.MAX)
+        # Binary scaling commutes with BF16 rounding in the normal range.
+        exponent = self.unary(
+            self.mul(self.unary(scale, U.LOG), self.scalar(np.log2(np.e), 2)), U.CEIL
+        )
+        scale = self.binary(self.scalar(2, 2), exponent, E.POW)
         narrowed = self.binary(relu, scale, E.DIV)
         squared = self.mul(narrowed, narrowed)
         # Preserve the model's activation rounding before the FP32 dot and

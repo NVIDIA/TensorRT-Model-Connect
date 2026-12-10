@@ -28,6 +28,15 @@ import pytest
             [[1.0]],
             id="bf16-projection-rounding",
         ),
+        # Non-binary scaling changes BF16 square rounding above the guard threshold.
+        pytest.param(
+            "mlp",
+            "bfloat16",
+            [[1.0, 3.0]],
+            [[2**29, 9 * 2**27]],
+            [[130 * 2**55]],
+            id="bf16-scale-rounding",
+        ),
     ],
 )
 def test_squaring_and_projection_precision(operation, dtype, matrix, values, expected):
