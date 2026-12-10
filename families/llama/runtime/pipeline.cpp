@@ -164,7 +164,8 @@ TextResult LlamaTextGenerationPipeline::run(const internal::TextContinuationRequ
     if (auto* text = std::get_if<std::string_view>(&input.prefix)) {
         if (!text->empty() && !text->data())
             throw std::invalid_argument("Llama text prefix storage is missing");
-        const auto content = llama_user_content(*text, config_.chat_template_format, cfg.use_chat_template);
+        const auto content =
+            llama_user_content(*text, config_.chat_template_format, cfg.use_chat_template);
         tokenizer_->validate_input_size(content.size(), capacity < 0 ? INT32_MAX : capacity);
         return continue_ids(encode_prompt(*tokenizer_, config_, std::string(content), cfg), cfg);
     }
