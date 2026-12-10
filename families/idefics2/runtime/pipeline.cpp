@@ -23,7 +23,8 @@ std::vector<float> output(const TensorMap& outputs, const char* name,
                           const std::vector<std::int64_t>& shape) {
     const auto found = outputs.find(name);
     if (found == outputs.end() || !found->second.data || found->second.dtype != DType::kFloat32 ||
-        found->second.shape != shape)
+        found->second.shape != shape ||
+        reinterpret_cast<std::uintptr_t>(found->second.data) % alignof(float) != 0)
         throw std::runtime_error(std::string("idefics2 invalid engine output: ") + name);
     const auto* first = static_cast<const float*>(found->second.data);
     std::vector<float> values(first, first + found->second.numel());
@@ -33,9 +34,9 @@ std::vector<float> output(const TensorMap& outputs, const char* name,
 }
 } // namespace
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModule> text,
-                   Tokenizer tokenizer, Config config)
+                   Tokenizer tokenizer, Config config, std::string primary)
     : vision_(std::move(vision)), text_(std::move(text)), tokenizer_(std::move(tokenizer)),
-      config_(config) {
+      config_(config), primary_(std::move(primary)) {
     if (!vision_ || !vision_->ok() || !text_ || !text_->ok() || config_.capacity != 512 ||
         config_.latent_queries != 64 || config_.hidden_size <= 0 || config_.vocab_size != 32003)
         throw std::invalid_argument("idefics2 invalid engine or multimodal geometry");

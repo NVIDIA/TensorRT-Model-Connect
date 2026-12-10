@@ -8,5 +8,6 @@ def test_idefics2_owner():
     family, support = resolve_family(
         ModelMetadata(config={"model_type": "idefics2"}, model_index={})
     )
-    assert family == "idefics2" and support.default_task == "vision_language_generation"
+    assert family == "idefics2" and support.default_task == "images_text_to_text"
+    assert support.tasks == ("images_text_to_text", "vision_language_generation")
     assert describe(ModelMetadata(config={"model_type": "mistral"}, model_index={})) is None

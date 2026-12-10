@@ -3,7 +3,7 @@
   "hf_id": "HuggingFaceM4/idefics2-8b",
   "hf_revision": "2c42686c57fe21cf0348c9ce1077d094b72e7698",
   "family": "idefics2",
-  "task": "vision_language_generation",
+  "task": "images_text_to_text",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "max_sequence_length": 512,
@@ -16,6 +16,8 @@
     "premerge": true,
     "reference_precision": "fp32",
     "max_new_tokens": 8,
+    "test_image": "data/checker.png",
+    "prompt": "Describe this image in one sentence.",
     "prompts": ["Describe this image in one sentence.", "Describe this image in one sentence.",
                 "What colors are visible?", "Describe this image in one sentence."]
   }]

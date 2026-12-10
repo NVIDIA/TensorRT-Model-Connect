@@ -182,17 +182,31 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
 
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
-    check_stages()
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "idefics2_e2e", "idefics2_preprocess", "idefics2_tokenizer"]
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
+    binary = Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc")).resolve()
+    targets = ["idefics2_e2e", "idefics2_sdk", "idefics2_preprocess", "idefics2_tokenizer"]
+    if "TRTMC_BINARY" not in os.environ and not binary.is_file():
+        binary = native_build / "trtmc"
+    if binary == native_build / "trtmc":
+        targets.append("trtmc")
     with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
+        if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+            command = ["cmake", "--build", str(native_build), "--target", *targets]
+            record_evidence("commands", {"argv": command})
+            subprocess.run(command, check=True, timeout=1800)
+        for path in [binary, *(native_build / name for name in targets)]:
+            assert path.is_file() and os.access(path, os.X_OK), f"missing native executable {path}"
+    check_stages()
+    root = checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == "idefics2"
     assert (runtime / "libtrtmc_model_idefics2.so").is_file()
     processor = Idefics2Processor.from_pretrained(root, use_fast=False)
     images = fixtures()
+    assert case["prompt"] == case["prompts"][1]
+    np.testing.assert_array_equal(
+        np.asarray(Image.open(Path(__file__).parent / case["test_image"]).convert("RGB")), images[1]
+    )
     check_inputs(root, native_build, tmp_path, processor, images)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
@@ -243,11 +257,18 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
     assert actual == expected
+    with evidence_stage("sdk"):
+        command = [str(native_build / "idefics2_sdk"), str(bundle), str(runtime), str(inputs)]
+        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
+        sdk = json.loads(result.stdout.strip().splitlines()[-1])
+        assert sdk == expected
+        record_evidence("commands", {"argv": command})
+        record_evidence("sdk", sdk)
     path = tmp_path / "image.png"
     Image.fromarray(images[0]).save(path)
     with evidence_stage("cli"):
         command = [
-            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
+            str(binary),
             "run",
             str(bundle),
             "--runtime-root",
