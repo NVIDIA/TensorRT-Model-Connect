@@ -59,9 +59,13 @@ class FakeDecoder final : public trtmc::ITrtModule {
     bool has_input(const std::string& name) const override {
         return name == "attention_mask" || name == "position_id";
     }
-    bool has_output(const std::string&) const override { return false; }
+    bool has_output(const std::string& name) const override {
+        return name == "present_k_0" || name == "present_v_0";
+    }
     trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
     std::vector<int64_t> tensor_shape(const std::string& name) const override {
+        if (has_output(name))
+            return {1, kKvDim};
         if (name == "cache_k_0")
             return {kMaxLength, kKvDim};
         return {};
@@ -71,7 +75,9 @@ class FakeDecoder final : public trtmc::ITrtModule {
         return {};
     }
     int32_t optimization_profile_count() const override { return 1; }
-    void* device_ptr(const std::string&) const override { return nullptr; }
+    void* device_ptr(const std::string& name) const override {
+        return has_output(name) ? const_cast<void*>(present_.data()) : nullptr;
+    }
     void bind_external(const std::string&, void*) override {}
     void bind_external(const std::string&, void*, const std::vector<int64_t>&) override {}
     int32_t input_rank(const std::string& name) const override {
@@ -82,6 +88,10 @@ class FakeDecoder final : public trtmc::ITrtModule {
     void set_timing_label(std::string) override {}
     bool ok() const override { return true; }
     void keep_alive(std::shared_ptr<void>) override {}
+
+  private:
+    // Both read-only K/V test rows have the one-step geometry used by this mask test.
+    trtmc::DeviceTensor present_{{1, kKvDim}, trtmc::DType::kFloat32, nullptr};
 };
 
 std::vector<float> host_mask(trtmc::MagpieKvCache& cache) {
