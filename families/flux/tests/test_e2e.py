@@ -226,7 +226,7 @@ def _run_process(
             prefix = [mpirun, "--tag-output", "-np", str(ranks)]
             for name in ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "TRTMC_NCCL_RENDEZVOUS"):
                 if name in env:
-                    prefix.extend(("-x", name))
+                    prefix.extend(["-x", name])
             invocation = prefix + invocation
         return subprocess.run(invocation, check=True, capture_output=True, text=True, env=env, timeout=timeout)
 
