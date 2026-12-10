@@ -8,13 +8,15 @@ from families.laya.support import describe
 from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
 
 
-def test_released_checkpoint_has_one_decision_owner():
+def test_released_checkpoint_has_one_decision_owner(tmp_path):
     metadata = ModelMetadata(
         {"model_type": "laya"}, {}, ("rl_agent_config.json", "model.safetensors")
     )
     family, support = resolve_family(metadata)
     assert family == "laya"
-    assert support.tasks == ("structured_decision",)
+    assert support.tasks == ("decision_record_to_scored_answers", "structured_decision")
+    assert support.default_task == "decision_record_to_scored_answers"
+    assert BuildRequest(tmp_path, task="structured_decision").task == "structured_decision"
     assert support.default_precision == "bf16"
 
 

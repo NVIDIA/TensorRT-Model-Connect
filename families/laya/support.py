@@ -9,5 +9,6 @@ def describe(metadata: ModelMetadata) -> FamilySupport | None:
     if metadata.model_type == "laya" and {"rl_agent_config.json", "model.safetensors"} <= set(
         metadata.files
     ):
-        return FamilySupport(("structured_decision",), "structured_decision", "bf16")
+        task = "decision_record_to_scored_answers"
+        return FamilySupport((task, "structured_decision"), task, "bf16")
     return None

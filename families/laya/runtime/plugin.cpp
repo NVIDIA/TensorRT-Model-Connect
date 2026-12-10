@@ -5,6 +5,7 @@
 #include "families/laya/runtime/record.h"
 #include "families/laya/runtime/routing.h"
 #include "trtmc/internal/config.h"
+#include "trtmc/internal/decision.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
@@ -33,9 +34,34 @@ std::vector<float> softmax(const float* values, std::size_t count) {
     return result;
 }
 
-class Pipeline final : public IStructuredDecision {
+class DecisionModel : public IStructuredDecision,
+                      public internal::IModel,
+                      public internal::IDecisionRecordToScoredAnswers {
   public:
-    explicit Pipeline(const FamilyContext& context, const std::string& prefix = "") {
+    explicit DecisionModel(const FamilyContext& context) : primary_(context.reader.info().task) {}
+    const char* task() const noexcept override { return primary_.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::IDecisionRecordToScoredAnswers>(*this)};
+    }
+    StructuredDecisionResult run(const internal::DecisionRecordRequest& request,
+                                 internal::ConfigView config) override {
+        if (!config.empty())
+            throw internal::ConfigError("Laya does not accept per-request configuration");
+        try {
+            return decide({std::string(request.document), {}, {}, -1});
+        } catch (const Json::parse_error&) {
+            throw std::invalid_argument("Laya requires a valid JSON decision record");
+        }
+    }
+
+  private:
+    std::string primary_;
+};
+
+class Pipeline final : public DecisionModel {
+  public:
+    explicit Pipeline(const FamilyContext& context, const std::string& prefix = "")
+        : DecisionModel(context) {
         const auto metadata = context.reader.read_section(prefix + "runtime.json");
         config_ = Json::parse(metadata.begin(), metadata.end());
         if (config_.at("precision") != "bf16")
@@ -43,7 +69,8 @@ class Pipeline final : public IStructuredDecision {
         max_batch_ = config_.at("max_batch_size").get<std::size_t>();
         max_options_ = config_.at("max_options").get<std::size_t>();
         actions_ = config_.at("num_actions").get<std::size_t>();
-        if (!max_batch_ || !max_options_ || !actions_)
+        if (!max_batch_ || max_batch_ > INT32_MAX || !max_options_ || max_options_ > INT32_MAX ||
+            !actions_ || actions_ > INT32_MAX)
             throw std::invalid_argument("invalid Laya bundle geometry");
         const auto tokenizer = context.reader.read_section(prefix + "tokenizer.json");
         tokenizer_ = CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), false);
@@ -87,7 +114,9 @@ class Pipeline final : public IStructuredDecision {
                 std::copy(row.markers.begin(), row.markers.end(), markers.begin() + i * options);
                 std::fill_n(mask.begin() + i * options, row.markers.size(), 1);
                 types[i] = row.type;
-                result.input_tokens += row.tokens.size();
+                if (row.tokens.size() > static_cast<std::size_t>(INT32_MAX - result.input_tokens))
+                    throw std::invalid_argument("Laya request exceeds the input token count range");
+                result.input_tokens += static_cast<std::int32_t>(row.tokens.size());
             }
             const std::vector<std::int64_t> token_shape{static_cast<std::int64_t>(count),
                                                         static_cast<std::int64_t>(sequence)};
@@ -104,8 +133,14 @@ class Pipeline final : public IStructuredDecision {
             });
             const auto& logits = output.at("logits");
             const auto& act = output.at("act_logits");
-            if (logits.dtype != DType::kFloat32 || logits.numel() != count * options ||
-                act.dtype != DType::kFloat32 || act.numel() != count * actions_)
+            const auto valid_output = [](const Tensor& output,
+                                         const std::vector<std::int64_t>& expected) {
+                return output.dtype == DType::kFloat32 && output.shape == expected && output.data &&
+                       reinterpret_cast<std::uintptr_t>(output.data) % alignof(float) == 0;
+            };
+            if (!valid_output(logits, option_shape) ||
+                !valid_output(
+                    act, {static_cast<std::int64_t>(count), static_cast<std::int64_t>(actions_)}))
                 throw std::runtime_error("Laya engine returned incompatible decision tensors");
             const auto* values = static_cast<const float*>(logits.data);
             const auto* action_values = static_cast<const float*>(act.data);
@@ -141,10 +176,10 @@ class Pipeline final : public IStructuredDecision {
     std::mutex mutex_;
 };
 
-class Router final : public IStructuredDecision {
+class Router final : public DecisionModel {
   public:
     explicit Router(const FamilyContext& context)
-        : routing_([&]() {
+        : DecisionModel(context), routing_([&]() {
               const auto data = context.reader.read_section("router.json");
               return Json::parse(data.begin(), data.end());
           }()) {
@@ -154,6 +189,9 @@ class Router final : public IStructuredDecision {
 
     StructuredDecisionResult decide(const StructuredDecisionRequest& request) override {
         const auto record = Json::parse(request.document);
+        if (!record.is_object() || !record.contains("state") || !record.contains("questions") ||
+            !record.at("questions").is_object())
+            throw std::invalid_argument("Laya requires state and a questions object");
         const auto decision = routing_.route(record);
         auto result = models_.at(decision.at("model").get<std::string>())->decide(request);
         auto document = Json::parse(result.document);
@@ -170,6 +208,10 @@ class Router final : public IStructuredDecision {
 } // namespace trtmc::laya
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    const auto& task = context.reader.info().task;
+    if (task != trtmc::IStructuredDecision::kTask &&
+        task != trtmc::internal::IDecisionRecordToScoredAnswers::kTask)
+        throw std::invalid_argument("unsupported Laya bundle Task");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("laya does not support --kv-cache-size");
     if (context.reader.find_section("router.json"))

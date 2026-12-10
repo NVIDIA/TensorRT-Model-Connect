@@ -17,15 +17,17 @@ class BuildRequest:
     max_batch_size: int = 8
     max_options: int = 256
     precision: str = "bf16"
-    task: str = "structured_decision"
+    task: str = "decision_record_to_scored_answers"
     backend: str = "trt"
 
     def __post_init__(self):
         if self.variant not in (*VARIANTS, "router"):
             raise ValueError("unknown Laya variant")
-        if self.precision != "bf16" or self.task != "structured_decision" or self.backend != "trt":
+        if self.precision != "bf16" or self.backend != "trt" or self.task not in (
+            "decision_record_to_scored_answers", "structured_decision"
+        ):
             raise ValueError(
-                "Laya requires BF16 matrix precision, structured_decision, and TensorRT"
+                "Laya requires a decision Task, BF16 matrix precision and TensorRT"
             )
         for value in (self.max_batch_size, self.max_options):
             if type(value) is not int or value < 1:
