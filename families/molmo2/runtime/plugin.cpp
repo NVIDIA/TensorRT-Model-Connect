@@ -139,8 +139,7 @@ class Pipeline final : public ITextGeneration,
                 throw std::invalid_argument(
                     "Molmo2 requires a nonempty prompt within tokenizer coordinates");
             tokenizer_->validate_prompt_size(prompt->size(), max_length_);
-            validate_text_media(*prompt);
-            return generate(std::string(*prompt), cfg);
+            return generate_text(std::string(*prompt), cfg, true);
         }
         const auto ids = std::get<Span<const std::int32_t>>(request.prefix);
         if (ids.empty())
@@ -171,30 +170,21 @@ class Pipeline final : public ITextGeneration,
             throw std::invalid_argument("Molmo2 expects contiguous RGB and a nonempty user prompt");
         const auto count = static_cast<std::size_t>(image->height) * image->width * 3;
         tokenizer_->validate_prompt_size(text->text.size(), max_length_);
-        validate_text_media(text->text);
         if (image->format == internal::ImageFormat::Float32 &&
             image->byte_size == count * sizeof(float) &&
             aligned(static_cast<const float*>(image->data)))
-            return generate(std::string(text->text), static_cast<const float*>(image->data),
-                            image->height, image->width, cfg);
+            return generate_image(std::string(text->text), static_cast<const float*>(image->data),
+                                  image->height, image->width, cfg, true);
         if (image->format != internal::ImageFormat::UInt8 || image->byte_size != count)
             throw std::invalid_argument("Molmo2 expects contiguous RGB bytes or normalized FP32");
         return generate_image(std::string(text->text),
                               static_cast<const std::uint8_t*>(image->data), image->height,
-                              image->width, cfg);
+                              image->width, cfg, true);
     }
     std::int32_t default_max_new_tokens() const override { return 128; }
 
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        validate_generation(cfg);
-        if (prompt.empty())
-            throw std::invalid_argument("Molmo2 requires a nonempty prompt");
-        tokenizer_->validate_prompt_size(prompt.size(), max_length_);
-        auto ids = tokenizer_->encode(cfg.use_chat_template ? chat(prompt) : prompt);
-        if (ids.empty() || ids.front() != bos_)
-            ids.insert(ids.begin(), bos_);
-        return generate_ids(ids, {}, cfg);
+        return generate_text(prompt, cfg, false);
     }
 
     TextResult generate(const std::string& prompt, const float* pixels, int height, int width,
@@ -203,17 +193,35 @@ class Pipeline final : public ITextGeneration,
     }
 
   private:
+    TextResult generate_text(const std::string& prompt, const TextGenerationConfig& cfg,
+                             bool semantic) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        validate_generation(cfg);
+        if (prompt.empty())
+            throw std::invalid_argument("Molmo2 requires a nonempty prompt");
+        tokenizer_->validate_prompt_size(prompt.size(), max_length_);
+        auto ids = tokenizer_->encode(cfg.use_chat_template ? chat(prompt) : prompt);
+        if (semantic)
+            validate_text_media(ids);
+        if (ids.empty() || ids.front() != bos_)
+            ids.insert(ids.begin(), bos_);
+        return generate_ids(ids, {}, cfg);
+    }
+
     template <class Pixel>
     TextResult generate_image(const std::string& prompt, const Pixel* pixels, int height, int width,
-                              const TextGenerationConfig& cfg) {
+                              const TextGenerationConfig& cfg, bool semantic = false) {
         std::lock_guard<std::mutex> lock(mutex_);
         validate_generation(cfg);
         if (prompt.empty())
             throw std::invalid_argument("Molmo2 requires a nonempty prompt");
         const auto started = std::chrono::steady_clock::now();
         tokenizer_->validate_prompt_size(prompt.size(), max_length_);
+        const auto formatted = chat(prompt);
+        if (semantic)
+            validate_text_media(tokenizer_->encode(formatted));
         auto image = preprocess(pixels, height, width);
-        auto ids = tokenizer_->encode(image_prompt(image) + chat(prompt));
+        auto ids = tokenizer_->encode(image_prompt(image) + formatted);
         ids.insert(ids.begin(), bos_);
         validate_length(ids.size(), cfg.max_new_tokens);
         const int pooled = static_cast<int>(image.pooling.size() / 4);
@@ -234,13 +242,9 @@ class Pipeline final : public ITextGeneration,
     }
 
     static bool media_id(int id) { return is_image_token(id) || id == 151941 || id == 151945; }
-    void validate_text_media(std::string_view prompt) const {
-        for (int id = 151936; id <= 151945; ++id) {
-            const auto token = tokenizer_->token_for_id(id);
-            if (!token.empty() && prompt.find(token) != std::string::npos)
-                throw std::invalid_argument(
-                    "Molmo2 inserts its media tokens from the supplied image");
-        }
+    static void validate_text_media(const std::vector<std::int32_t>& ids) {
+        if (std::any_of(ids.begin(), ids.end(), media_id))
+            throw std::invalid_argument("Molmo2 inserts its media tokens from the supplied image");
     }
     static int integer(const nlohmann::json& config, const char* name, int minimum) {
         const auto& value = config.at(name);
