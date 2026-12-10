@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -98,6 +99,7 @@ def test_builder_rejects_unsupported_sentencepiece_model(tmp_path, variant, diag
     program = """
 from pathlib import Path
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 from families.persimmon.tokenizer import read_tokenizer
@@ -122,6 +124,7 @@ else:
 """
     result = subprocess.run(
         [sys.executable, "-c", program, variant, tmp_path / "tokenizer.model"],
+        cwd=Path(__file__).resolve().parents[3],
         timeout=30,
         capture_output=True,
         text=True,
