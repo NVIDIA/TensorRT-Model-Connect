@@ -13,6 +13,8 @@ waveform decoder. TensorRT loops express recurrent state updates and reset
 their initial states on each request. All neural math executes in TensorRT;
 the native runtime requires no Python, Torch or custom GPU kernels.
 
+New bundles select `audio_to_codec_tokens`. Its owned result carries two codebooks of 20 frames, the original PCM length and codec identity. Pass the complete packet to `codec_tokens_to_audio` to decode. Both Tasks are accessible from the public C11 and C++17 SDKs. Existing `audio_codec` bundles also expose the two Tasks when loaded with the updated runtime.
+
 Native `IAudioCodec` requests and codebook payloads preserve integer indices,
 PCM format, original audio length, and codec/profile identity. Decoding checks
 all metadata and index bounds before execution. Returned vectors own storage.
