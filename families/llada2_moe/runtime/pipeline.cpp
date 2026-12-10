@@ -189,27 +189,35 @@ std::vector<internal::TaskInstance> Pipeline::task_bindings() {
 TextResult Pipeline::run(const internal::TextContinuationRequest& request,
                          internal::ConfigView options) {
     const auto c = controls(options);
+    std::vector<int32_t> prefix;
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
-        if (!text->empty() && !text->data())
-            throw std::invalid_argument("missing llada2_moe UTF-8 prefix");
-        utf8(*text);
-        return generate(std::string(*text), c);
+        prefix = encode_prompt(*text, c);
+    } else {
+        const auto ids = std::get<Span<const int32_t>>(request.prefix);
+        if (c.use_chat_template || !c.system_prompt.empty())
+            throw internal::ConfigError("supply fully framed llada2_moe token IDs");
+        if (ids.empty() || ids.size() > 32 || !ids.data() ||
+            reinterpret_cast<std::uintptr_t>(ids.data()) % alignof(int32_t))
+            throw std::invalid_argument("llada2_moe requires 1-32 aligned prefix IDs");
+        prefix.assign(ids.begin(), ids.end());
     }
-    const auto ids = std::get<Span<const int32_t>>(request.prefix);
-    if (c.use_chat_template || !c.system_prompt.empty())
-        throw internal::ConfigError("supply fully framed llada2_moe token IDs");
-    if (ids.empty() || ids.size() > 32 || !ids.data() ||
-        reinterpret_cast<std::uintptr_t>(ids.data()) % alignof(int32_t))
-        throw std::invalid_argument("llada2_moe requires 1-32 aligned prefix IDs");
-    return continue_ids({ids.begin(), ids.end()}, c);
+    // A continuation prefix is fixed. The release decoder reserves mask IDs for editable positions.
+    if (std::find(prefix.begin(), prefix.end(), 156895) != prefix.end())
+        throw std::invalid_argument("llada2_moe continuation prefix contains a diffusion mask");
+    return continue_ids(std::move(prefix), c);
+}
+
+std::vector<int32_t> Pipeline::encode_prompt(std::string_view prompt,
+                                             const TextGenerationConfig& c) const {
+    utf8(prompt);
+    utf8(c.system_prompt);
+    const std::string text(prompt);
+    return tokenizer_.encode(c.use_chat_template ? chat(text, c.system_prompt) : text);
 }
 
 TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& c) {
     validate_controls(c);
-    utf8(prompt);
-    utf8(c.system_prompt);
-    return continue_ids(
-        tokenizer_.encode(c.use_chat_template ? chat(prompt, c.system_prompt) : prompt), c);
+    return continue_ids(encode_prompt(prompt, c), c);
 }
 
 TextResult Pipeline::continue_ids(std::vector<int32_t> ids, const TextGenerationConfig& c) {

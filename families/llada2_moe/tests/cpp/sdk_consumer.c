@@ -74,6 +74,13 @@ int check_llada2_moe_c(trtmc_model** owner, int last, trtmc_string_view prompt,
         goto done;
     api->error_release(error);
     error = NULL;
+    stage = "protected prefix status";
+    const int32_t masked[] = {120, 156895};
+    req.prefix.as.token_ids = (trtmc_i32_view){masked, 2};
+    if (task->run(model, &req, id_config, &result, &error) != TRTMC_INVALID_ARGUMENT || result)
+        goto done;
+    api->error_release(error);
+    error = NULL;
     req.prefix.as.token_ids = prefix;
     stage = "invalid config status";
     const trtmc_config_entry_v1 bad_limit = {sv("max_new_tokens"),

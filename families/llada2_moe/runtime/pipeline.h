@@ -29,6 +29,7 @@ class Pipeline final : public ITextGeneration,
         std::vector<float> confidence;
     };
     Prediction predict(std::vector<std::int32_t>&);
+    std::vector<int32_t> encode_prompt(std::string_view, const TextGenerationConfig&) const;
     TextResult continue_ids(std::vector<int32_t> ids, const TextGenerationConfig& config);
     std::mutex mutex_;
     std::string primary_;
