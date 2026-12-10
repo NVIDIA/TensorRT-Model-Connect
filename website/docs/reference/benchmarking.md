@@ -28,7 +28,8 @@ exist.
 A family manifest may list alternate primary Task IDs in `compatible_bundle_tasks`.
 Each ID must be an allowed choice in that family's build Task selector. For a
 bundle passed with `--bundle`, the benchmark can reuse one of those older
-headers when the family and recorded checkpoint ID and revision match. It
+headers when the family, checkpoint ID and revision, and recorded build
+settings match, including precision, quantization and parallel layout. It
 checks the stored primary and calls the requested public Task at runtime.
 
 Every bundle is read with `trtmc inspect` before use. If its
