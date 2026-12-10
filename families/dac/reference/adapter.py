@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Descript Audio Codec 44.1 kHz's Transformers round-trip reference for ``codec_audio``
-(``audio_codec``), matching families/dac/tests/test_e2e.py."""
+"""Transformers round-trip reference for the DAC 44.1 kHz codec_audio benchmark."""
 
 from pathlib import Path
 from typing import Any, Mapping

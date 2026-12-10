@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "sdk_consumer.h"
 #include "trtmc/runtime/family_loader.h"
 
 #include <fstream>
@@ -18,7 +19,7 @@ int main(int argc, char** argv) {
         const auto requests = nlohmann::json::parse(file);
         auto loaded = trtmc::load_task(argv[1], argv[2]);
         auto* task = dynamic_cast<trtmc::IAudioCodec*>(loaded.get());
-        if (!task || std::string(task->task()) != "audio_codec")
+        if (!task)
             throw std::runtime_error("DAC does not expose IAudioCodec");
         nlohmann::json results = nlohmann::json::array();
         std::vector<float> first;
@@ -135,6 +136,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("DAC accepted invalid codebook metadata");
             recovered();
         }
+        check_dac_sdk(argv[1], argv[2], requests, results);
         std::cout << results.dump() << '\n';
         return 0;
     } catch (const std::exception& error) {
