@@ -5,7 +5,13 @@ Task. A UTF-8 prefix can use the checkpoint chat template. A native token-ID
 prefix is already formatted and is passed to the decoder directly. Both
 requests return only the newly generated token IDs, decoded text and phase
 timings. The default token budget is 128, subject to the compiled cache size.
-The family continues to accept the explicit `text_generation` build alias.
+Previously built bundles keep their stored primary Task. Rebuild them with
+`text_continuation` to change default CLI dispatch. The family continues to
+accept the explicit `text_generation` build alias.
+
+The native Task exposes `stop_on_boxed_answer` and `stop_check_interval`
+for dataset evaluation. When enabled, the decoder checks newly generated text
+at the selected interval and stops after a complete boxed answer.
 
 For example, build a text bundle with `trtmc gemma build MODEL -o gemma.bundle`
 and use `trtmc run gemma.bundle --prompt "Hello" --max-new-tokens 8`. C11

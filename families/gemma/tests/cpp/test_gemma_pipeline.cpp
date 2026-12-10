@@ -34,12 +34,19 @@ void check(bool condition, const char* name) {
     }
 }
 
-class TestTokenizer final : public trtmc::ITokenizer {
+class TestTokenizer : public trtmc::ITokenizer {
   public:
     std::vector<std::int32_t> encode(const std::string&) const override { return {1, 1}; }
     std::string decode(const std::vector<std::int32_t>&) const override { return {}; }
     std::int32_t id_for_token(std::string_view) const override { return -1; }
     std::string token_for_id(std::int32_t) const override { return {}; }
+};
+
+class BoxedAnswerTokenizer final : public TestTokenizer {
+  public:
+    std::string decode(const std::vector<std::int32_t>& ids) const override {
+        return ids.empty() ? "" : R"(\boxed{4})";
+    }
 };
 
 struct ModuleStats {
@@ -82,6 +89,12 @@ class CountingModule : public trtmc::ITrtModule {
     std::vector<int64_t> tensor_shape(const std::string& name) const override {
         if (name == "cache_k_0" || name == "cache_v_0")
             return {704, 4};
+        if (!prefill_ && name == "attention_mask")
+            return {1, 705};
+        if (!prefill_ && name == "position_id")
+            return {1};
+        if (!prefill_ && (name == "present_k_0" || name == "present_v_0"))
+            return {1, 4};
         return {};
     }
     std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
@@ -417,7 +430,7 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
     config.prefill_max_length = 704;
 
     trtmc::GemmaTextGenerationPipeline pipeline(std::move(decoder), std::move(cache), config,
-                                                std::make_shared<TestTokenizer>(),
+                                                std::make_shared<BoxedAnswerTokenizer>(),
                                                 std::move(prefill));
 
     const auto bindings = pipeline.task_bindings();
@@ -497,6 +510,16 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
     check(prefill_stats->shapes["token_id"] == std::vector<int64_t>({700}),
           "prefill receives the complete prompt");
 
+    const auto run_boxed = [&](bool stop, std::int64_t interval) {
+        const trtmc::internal::ConfigEntry controls[]{{"max_new_tokens", std::int64_t{3}},
+                                                      {"eos_token_id", std::int64_t{3}},
+                                                      {"stop_on_boxed_answer", stop},
+                                                      {"stop_check_interval", interval}};
+        return bound.run({ids}, {controls, 4}).token_ids.size();
+    };
+    check(run_boxed(false, 1) == 3, "disabled boxed-answer stopping reaches budget");
+    check(run_boxed(true, 1) == 1, "typed continuation stops at first complete boxed answer");
+    check(run_boxed(true, 2) == 2, "typed continuation checks at requested interval");
     cudaStreamDestroy(stream);
     request.max_new_tokens = 6;
     try {
