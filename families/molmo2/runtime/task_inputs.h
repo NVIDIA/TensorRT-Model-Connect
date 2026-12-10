@@ -25,6 +25,8 @@ inline const internal::ConfigField fields[] = {
     {"min_p", internal::ConfigKind::F64, 0.0, "Greedy decoding requires min-p 0"},
     {"repetition_penalty", internal::ConfigKind::F64, 1.0,
      "Greedy decoding requires repetition penalty 1"},
+    {"generation_mode", internal::ConfigKind::String, std::string_view{"auto"},
+     "Compatibility selector (auto, raw or chat); use_chat_template controls text framing"},
     {"use_chat_template", internal::ConfigKind::Bool, false,
      "Apply the one-turn template to a text prompt; images always use the checkpoint template"},
     {"system_prompt", internal::ConfigKind::String, std::string_view{},
@@ -46,6 +48,10 @@ inline TextGenerationConfig task_config(internal::ConfigView config, int capacit
     result.eos_token_id = integer("eos_token_id");
     result.seed = integer("seed");
     result.use_chat_template = *internal::config_get<bool>(config, fields, "use_chat_template");
+    const auto mode = *internal::config_get<std::string_view>(config, fields, "generation_mode");
+    if (mode != "auto" && mode != "raw" && mode != "chat")
+        throw internal::ConfigError("Molmo2 requires a recognized generation_mode");
+    result.text_generation_mode = mode;
     const auto temperature = number("temperature");
     if (result.max_new_tokens < 1 || result.max_new_tokens >= capacity ||
         !std::isfinite(temperature) || temperature < 0 ||

@@ -12,6 +12,7 @@ chat framing. Pixels may be contiguous HWC bytes or FP32 values in [0, 1].
 For text alone, pass a raw UTF-8 prompt or already formatted input IDs.
 `use_chat_template` applies the checkpoint template to string inputs on the
 text-only Task. Supplied token IDs preserve their original order and BOS.
+The legacy `generation_mode` spellings `auto`, `raw` and `chat` remain available.
 Both Tasks return the generated suffix IDs, including a terminal EOS, and the
 decoded answer. Rebuild to write the semantic primary into the bundle header.
 Existing `vision_language_generation` bundles and that explicit build selector

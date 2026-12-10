@@ -214,6 +214,12 @@ int main(int argc, char** argv) {
                   backend.prefill->last_prefix.front() == 1 && !backend.vision->calls,
               "raw text must honor BOS and EOS without vision");
         auto raw_ids = backend.prefill->last_prefix;
+        for (const auto mode : {"auto", "raw", "chat"}) {
+            const ConfigEntry compatibility{"generation_mode", std::string_view{mode}};
+            check(text.run(raw, {&compatibility, 1}).text == "A" &&
+                      backend.prefill->last_prefix == raw_ids,
+                  "generation_mode alone must preserve the original raw prefix");
+        }
         const ConfigEntry chat{"use_chat_template", true};
         const auto rendered = text.run(raw, {&chat, 1});
         check(rendered.text == "A" && raw_ids != backend.prefill->last_prefix,
