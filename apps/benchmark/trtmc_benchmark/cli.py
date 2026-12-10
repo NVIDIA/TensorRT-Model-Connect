@@ -273,10 +273,11 @@ def _resolve_cases(
                 continue
             by_record = []
             for data_name, request in data_requests:
-                cases_for_record = swept
-                if base.request_error:
-                    supplied = resolve(external_request=request)
-                    cases_for_record = expand_sweeps(supplied.with_values(**metadata), sweeps)
+                supplied = resolve(external_request=request)
+                cases_for_record = expand_sweeps(supplied.with_values(**metadata), sweeps)
+                # Data paths were resolved relative to their file before validation.
+                # Explicit record fields take precedence over legacy adapter defaults
+                # and per-case sweeps, including controls passed straight to a worker.
                 by_record.append([
                     case.with_values(
                         name=f"{case.name}/{data_name}",
