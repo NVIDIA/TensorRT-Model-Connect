@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from trtmc_benchmark.catalog import ManifestCatalog, resolve_case
 from trtmc_benchmark.cli import main
 
 
@@ -81,3 +82,41 @@ def test_recorded_frame_accepts_native_noise_without_requiring_a_noise_file(tmp_
     with pytest.raises(SystemExit):
         resolve_records(tmp_path, capsys, "images_state_text_to_action_chunk", cases, [{"noise": [True]}])
     assert "finite float32" in capsys.readouterr().err
+
+def test_semantic_batch_alias_wins_over_cli(tmp_path, capsys):
+    cases = [{"name": "batch", "inputs": {"batch_prompts": ["template"]}}]
+    results = resolve_records(tmp_path, capsys, "batch_text_to_image", cases,
+                              [{"batch_prompts": ["first"]}, {"prompt": ["second"]}],
+                              "--set", 'request.prompt=["cli"]')
+    assert [case["request"]["prompt"] for case in results] == [["first"], ["second"]]
+    assert all(case["sources"]["prompt"].startswith("data file ") for case in results)
+
+
+def test_image_video_accepts_an_optional_record_prompt(tmp_path, capsys):
+    cases = [{"name": "video", "initial_image": True}]
+    records = [{"test_prompt": "waves"}, {"source_text": "sun"}, {"prompt": ""}, {}]
+    results = resolve_records(tmp_path, capsys, "initial_image_text_to_video", cases, records)
+    assert [case["request"]["prompt"] for case in results] == ["waves", "sun", "", ""]
+    assert all(case["sources"]["prompt"].startswith("data file ") for case in results[:3])
+
+
+def test_decision_record_retains_resolved_image_and_frame_paths(tmp_path):
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/model.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({
+        "name": "model", "family": "example", "task": "structured_decision",
+        "bundle": "model.bundle", "precision": "fp32",
+        "testcases": [{"name": "first", "inputs": {"document": "{}"}}],
+    }))
+    assets = manifest.parent.parent / "assets"
+    assets.mkdir()
+    for name in ("img.png", "frame.png"):
+        (assets / name).touch()
+    model = ManifestCatalog(root).resolve("model")
+    case = resolve_case(model, tmp_path / "model.bundle", case_name="first",
+                        external_request={"image_paths": ["assets/img.png"],
+                                          "video_frame_paths": [["assets/frame.png"]]})
+    assert case.request["image_paths"] == [str(assets / "img.png")]
+    assert case.request["video_frame_paths"] == [[str(assets / "frame.png")]]
+    assert case.sources["image_paths"] == case.sources["video_frame_paths"] == "external record"
