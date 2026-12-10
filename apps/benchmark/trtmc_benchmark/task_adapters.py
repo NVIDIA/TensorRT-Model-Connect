@@ -196,8 +196,11 @@ def supported_tasks() -> tuple[str, ...]:
     return tuple(sorted(_DEFAULTS))
 
 
-def default_operation(task: str, *, primary_task: str | None = None) -> str:
-    if primary_task == "image_to_retrieval_vectors" and task == "text_to_token_features":
+def default_operation(
+    task: str, *, primary_task: str | None = None, testcase: Mapping[str, Any] | None = None,
+) -> str:
+    if (primary_task == "image_to_retrieval_vectors" and task == "text_to_token_features"
+            and testcase is not None and _explicit(testcase, "query") is not _MISSING):
         return "retrieve_embeddings"
     try:
         return _DEFAULTS[task][0]
@@ -239,6 +242,7 @@ def resolve_task_case(
             if task == "text_to_token_features":
                 raise BenchmarkError("text retrieval requires a query")
             request = {"image_path": _semantic_asset(testcase, model_root, "image_path", "test_image", "image")}
+        _request_count(testcase, 1, request)
     else:
         request = _request(request_task, testcase, model_root)
     if _explicit(testcase, "token_ids") is not _MISSING and "token_ids" not in request:
