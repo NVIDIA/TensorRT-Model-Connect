@@ -1,0 +1,149 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exact token IDs -> bundle -> native dynamic encoder -> reference features."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import numpy as np
+import pytest
+
+from tensorrt_model_connect import BuildRequest, build
+
+FAMILY = "kolors"
+TASKS = frozenset({"text_to_token_features"})
+MANIFEST = json.loads((Path(__file__).parent / "manifests/kolors.json").read_text())
+
+
+def _selected(config, case_name):
+    models = set()
+    for value in config.getoption("--e2e-model") or []:
+        models.update(item.strip() for item in value.split(",") if item.strip())
+    selected_file = config.getoption("--e2e-models-file")
+    if selected_file:
+        models.update(
+            line.strip()
+            for line in Path(selected_file).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+    cases = set()
+    for value in config.getoption("--e2e-testcase") or []:
+        cases.update(item.strip() for item in value.split(",") if item.strip())
+    return (
+        bool(models or cases)
+        and (not models or bool(models & {FAMILY, case_name}))
+        and (not cases or case_name in cases)
+    )
+
+
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    if not _selected(pytestconfig, case_name):
+        pytest.skip("select kolors with an explicit E2E selector")
+    import torch
+    from diffusers.pipelines.kolors.text_encoder import ChatGLMConfig, ChatGLMModel
+    from safetensors import safe_open
+
+    model_dir = os.environ.get("TRTMC_KOLORS_MODEL_DIR")
+    if not model_dir:
+        from huggingface_hub import snapshot_download
+
+        model_dir = snapshot_download(
+            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
+    binary = Path(os.environ["TRTMC_BINARY"])
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    assert (runtime / "libtrtmc_model_kolors.so").is_file()
+    bundle = tmp_path / MANIFEST["bundle"]
+    build(
+        BuildRequest(
+            Path(model_dir),
+            bundle,
+            FAMILY,
+            MANIFEST["task"],
+            MANIFEST["precision"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            max_sequence_length=MANIFEST["max_sequence_length"],
+        )
+    )
+    component = Path(model_dir) / "text_encoder"
+    cfg = ChatGLMConfig.from_pretrained(component)
+
+    def invocation(arguments):
+        return [
+            str(binary),
+            "encode",
+            str(bundle),
+            "--runtime-root",
+            str(runtime),
+            "--task",
+            MANIFEST["task"],
+            *arguments,
+        ]
+
+    # Each valid CLI invocation reads the full plan. Finish those reads before
+    # loading the reference weights so the plan can stay in the filesystem cache.
+    native_results = []
+    for length in (1, 5, 13, 32, 64, 5):
+        ids = [int((index * 71 + 2) % cfg.vocab_size) for index in range(length)]
+        if length > 1:
+            ids[1] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+        completed = subprocess.run(
+            invocation(["--token-ids", json.dumps(ids)]),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        actual = json.loads(completed.stdout)
+        assert actual["shape"] == [length, 4096]
+        assert actual["axes"] == ["token", "feature"]
+        native = np.asarray(actual["values"], dtype=np.float32).reshape(length, 4096)
+        assert np.isfinite(native).all()
+        assert [token["token_id"] for token in actual["tokens"]] == ids
+        assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
+        assert all(
+            token["input_index"] == 0 and token["byte_offsets"] is None
+            for token in actual["tokens"]
+        )
+        native_results.append((ids, native))
+    count_error = "kolors token count is outside the built sequence profile"
+    vocab_error = "kolors token ID is outside the checkpoint vocabulary"
+    for arguments, message in (
+        (["--token-ids", "[]"], count_error),
+        (["--token-ids", "[-1]"], vocab_error),
+        (["--token-ids", json.dumps([cfg.vocab_size])], vocab_error),
+        (["--token-ids", json.dumps([2] * 65)], count_error),
+        (["--text", "no tokenizer assets"], "kolors checkpoint has no tokenizer; provide token IDs"),
+    ):
+        rejected = subprocess.run(invocation(arguments), capture_output=True, text=True, timeout=60)
+        assert rejected.returncode != 0
+        assert message in rejected.stderr
+
+    torch.set_num_threads(4)
+    reference = ChatGLMModel(cfg, empty_init=True)
+    index = json.loads((component / "model.safetensors.index.fp16.json").read_text())["weight_map"]
+    state = {}
+    for shard in sorted(set(index.values())):
+        with safe_open(str(component / shard), framework="pt", device="cpu") as stream:
+            for name, owner in index.items():
+                if owner == shard:
+                    state[name] = stream.get_tensor(name).float()
+    reference.load_state_dict(state, strict=True)
+    del state
+    reference.eval()
+
+    for ids, native in native_results:
+        inputs = torch.tensor([ids])
+        with torch.inference_mode():
+            hidden = reference(
+                input_ids=inputs, attention_mask=torch.ones_like(inputs), use_cache=False
+            ).last_hidden_state.numpy()
+        # Diffusers uses [sequence, batch, hidden]. The CLI returns [token, feature].
+        assert hidden.shape == (len(ids), 1, 4096)
+        expected = hidden[:, 0, :]
+        assert np.isfinite(expected).all()
+        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)

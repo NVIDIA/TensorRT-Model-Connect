@@ -192,6 +192,8 @@ test('SDK-only Tasks do not invent CLI workloads or taxonomy links', (context) =
     'recurrent_tokens_to_logits',
     'text_entity_pair_to_relation_scores',
     'text_to_audio_video',
+    'text_video_to_temporal_span',
+    'text_to_mesh',
   ]) addTaskManifest(root, task);
   const inventory = collectModelSupportInventory(root);
   for (const recipe of inventory.taskRecipes.filter((item) => item.task !== 'text_generation')) {

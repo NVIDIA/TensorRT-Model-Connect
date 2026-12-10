@@ -1,0 +1,24 @@
+{
+  "name": "latin-pp-ocrv5-mobile-rec",
+  "bundle": "latin-pp-ocrv5-mobile-rec.bundle",
+  "task": "images_text_to_text",
+  "hf_id": "PaddlePaddle/latin_PP-OCRv5_mobile_rec_safetensors",
+  "hf_revision": "47901138f5f32dad06282fa88d2c672fa816d450",
+  "family": "pp_ocrv5_mobile_rec",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "latin-pp-ocrv5-mobile-rec-cafe",
+      "premerge": true,
+      "test_image": "data/cafe.png",
+      "expected_text": "Café Noël"
+    },
+    {
+      "name": "latin-pp-ocrv5-mobile-rec-wide",
+      "premerge": true,
+      "test_image": "data/station.png",
+      "expected_text": "PLATFORM 4 - CENTRAL STATION"
+    }
+  ]
+}

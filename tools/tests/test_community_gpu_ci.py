@@ -196,7 +196,9 @@ def test_runtime_root_preserves_only_selected_family_cli(tmp_path: Path, state: 
     assert not (runtime / "libtrtmc_cli_beta.so").exists()
 
 
+@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json"])
 def test_checkpoint_staging_verifies_the_resolved_revision(
+    metadata_name: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -204,7 +206,8 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
     revision = "a" * 40
     snapshot = tmp_path / revision
     snapshot.mkdir()
-    (snapshot / "config.json").write_text("{}\n", encoding="utf-8")
+    metadata = snapshot / metadata_name
+    metadata.write_text("{}\n", encoding="utf-8")
     calls: list[tuple[str, str | None, Path]] = []
 
     class FakeApi:
@@ -234,9 +237,55 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
 
     assert calls == [("example/alpha", None, tmp_path / "cache")]
 
+    metadata.unlink()
+    with pytest.raises(CiError, match="no config.json or model_index.json"):
+        community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
+
     revision_value = "b" * 40
     with pytest.raises(CiError, match="revision changed"):
         community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
+
+
+@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json"])
+def test_shared_smoke_plans_stage_checkpoint_metadata(
+    metadata_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = Path(__file__).resolve().parents[2]
+    plans = tuple(
+        community_gpu_ci.family_plan(repository, family)
+        for family in community_gpu_ci.SHARED_SMOKE_FAMILIES
+    )
+    assert all(plan.checkpoints for plan in plans)
+    cache_dir = tmp_path / "cache"
+    snapshots = {}
+    for plan in plans:
+        for repo_id, revision in plan.checkpoints:
+            resolved = revision or "a" * 40
+            snapshot = cache_dir / repo_id.replace("/", "--") / resolved
+            snapshot.mkdir(parents=True, exist_ok=True)
+            (snapshot / metadata_name).write_text("{}\n", encoding="utf-8")
+            snapshots[repo_id, revision] = snapshot
+    downloaded = set()
+
+    class FakeApi:
+        def model_info(self, repo_id: str, revision: str | None):
+            return SimpleNamespace(sha=snapshots[repo_id, revision].name)
+
+    def download(*, repo_id: str, revision: str | None, cache_dir: Path) -> str:
+        checkpoint = (repo_id, revision)
+        assert snapshots[checkpoint].is_relative_to(cache_dir)
+        downloaded.add(checkpoint)
+        return str(snapshots[checkpoint])
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(HfApi=FakeApi, snapshot_download=download),
+    )
+    community_gpu_ci._stage_checkpoints(plans, cache_dir)
+    assert downloaded == snapshots.keys()
 
 
 @pytest.mark.parametrize("executor", [None, "python", "native"])

@@ -1,0 +1,25 @@
+{
+  "name": "openbmb-cpm-ant-10b",
+  "hf_id": "openbmb/cpm-ant-10b",
+  "hf_revision": "3b53c0f95f625de6ae676f9edf2cc65930f8b4b8",
+  "bundle": "openbmb-cpm-ant-10b.bundle",
+  "family": "cpmant",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "cpm-ant-weather",
+      "premerge": true,
+      "prompt": "今天天气不错，",
+      "max_new_tokens": 12
+    },
+    {
+      "name": "cpm-ant-poem",
+      "premerge": true,
+      "prompt": "床前明月光，疑是地上霜。\n举头望明月，",
+      "max_new_tokens": 6
+    }
+  ]
+}

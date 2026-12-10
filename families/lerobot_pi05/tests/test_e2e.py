@@ -369,6 +369,7 @@ EXPECTED_REJECTIONS = {
     "short_state": "state must have 8 values",
     "empty_text": "non-empty instruction",
     "wrong_image_size": "must be 256x256x3",
+    "noise_range": "float32 range",
 }
 
 
