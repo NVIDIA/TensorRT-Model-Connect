@@ -246,7 +246,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         from transformers import AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(root, trust_remote_code=False, local_files_only=True)
-        for i, (req, reference_output) in enumerate(zip(requests, expected, strict=True)):
+        rows = []
+        for req, reference_output in zip(requests, expected, strict=True):
             if req["use_chat_template"]:
                 messages = ([{"role": "system", "content": req["system_prompt"]}] if req["system_prompt"] else [])
                 messages.append({"role": "user", "content": req["prompt"]})
@@ -257,12 +258,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             controls = {"max_new_tokens": req["max_new_tokens"], "generation_mode": req["mode"],
                         "threshold": req["threshold"], "block_length": 8, "temperature": 0.0,
                         "use_chat_template": req["use_chat_template"], "system_prompt": req["system_prompt"]}
-            fixture = tmp_path / f"sdk-{i}.json"
-            fixture.write_text(json.dumps({"prompt": req["prompt"], "source_ids": ids, "config": controls,
-                                           "target_ids": reference_output["tokens"], "text": reference_output["text"]}))
-            for language in ("c", "cpp"):
-                subprocess.run([str(native_build / "test_llada2_moe_sdk"), str(bundle), str(runtime),
-                                str(fixture), language], check=True, timeout=600)
+            rows.append({"prompt": req["prompt"], "source_ids": ids, "config": controls,
+                         "target_ids": reference_output["tokens"], "text": reference_output["text"]})
+        fixture = tmp_path / "sdk-cases.json"
+        fixture.write_text(json.dumps(rows))
+        for language in ("c", "cpp"):
+            subprocess.run([str(native_build / "test_llada2_moe_sdk"), str(bundle), str(runtime),
+                            str(fixture), language], check=True, timeout=900)
     with evidence_stage("cli"):
         command = [
             str(binary),
