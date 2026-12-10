@@ -39,7 +39,12 @@ FluxPipeline::Settings FluxPipeline::settings(internal::ConfigView values, bool 
             throw internal::ConfigError(std::string("FLUX value outside float32 range: ") + name);
         return d < 0 ? -1.F : static_cast<float>(d);
     };
-    if (integer("height") != config_.video_height || integer("width") != config_.video_width)
+    const auto matches_dimension = [&](const char* name, std::int32_t built) {
+        const auto requested = integer(name);
+        return requested == built || (requested == 0 && primary_ == IImageGeneration::kTask);
+    };
+    if (!matches_dimension("height", config_.video_height) ||
+        !matches_dimension("width", config_.video_width))
         throw internal::ConfigError(
             "FLUX requires the output height and width stored in the bundle");
     const auto requested_steps = integer("num_steps");

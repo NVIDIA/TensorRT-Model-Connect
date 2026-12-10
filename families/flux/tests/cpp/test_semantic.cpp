@@ -156,6 +156,31 @@ void rejected(F call) {
     }
     throw std::runtime_error("invalid FLUX request or engine layout was accepted");
 }
+void test_legacy_scalar_dimensions() {
+    using namespace internal;
+    Fixture legacy(1, 0, 1, 1, 1, IImageGeneration::kTask);
+    Fixture semantic;
+    const TextToImageRequest request{"seeded", {}};
+    const auto reference = legacy.pipeline->run(request, {});
+    for (std::int64_t height : {0, 4}) {
+        for (std::int64_t width : {0, 4}) {
+            const ConfigEntry dimensions[] = {{"height", height}, {"width", width}};
+            const auto result = legacy.pipeline->run(request, dimensions);
+            require(result.height == 4 && result.width == 4 && result.pixels == reference.pixels,
+                    "legacy scalar zero dimensions must select the compiled size");
+            if (height == 0 || width == 0)
+                rejected([&] { (void)semantic.pipeline->run(request, dimensions); });
+        }
+    }
+    const auto calls = legacy.words->calls;
+    for (const auto* axis : {"height", "width"}) {
+        for (std::int64_t size : {-1, 2, 5}) {
+            const ConfigEntry invalid[] = {{axis, size}};
+            rejected([&] { (void)legacy.pipeline->run(request, invalid); });
+        }
+    }
+    require(legacy.words->calls == calls, "unsupported dimensions reached the tokenizer");
+}
 void test() {
     using namespace internal;
     Fixture f;
@@ -232,6 +257,7 @@ void test() {
 } // namespace
 int main() {
     try {
+        test_legacy_scalar_dimensions();
         test();
         return 0;
     } catch (const std::exception& e) {

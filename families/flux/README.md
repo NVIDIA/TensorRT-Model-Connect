@@ -10,7 +10,8 @@ larger batch envelope still execute single-image requests. The original
 Load a bundle with the C11 or C++17 SDK to discover the version 1.0 Tasks and
 their configuration fields. The public Tasks accept up to 10,000 denoising steps,
 including when using the bundle’s default schedule. The output width and height are fixed by the
-bundle. Set `num_steps`, `seed` or `guidance_scale` per request. A negative
+bundle. On a legacy `image_generation` bundle, zero for either dimension selects its built size.
+Set `num_steps`, `seed` or `guidance_scale` per request. A negative
 seed selects the original default of 42. The Klein base checkpoint accepts
 `negative_prompt` for true classifier-free guidance. Each public prompt and
 negative prompt can contain up to 1 MiB of UTF-8. The model’s tokenizer retains
