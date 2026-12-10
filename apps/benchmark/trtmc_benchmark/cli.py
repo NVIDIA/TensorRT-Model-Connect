@@ -273,14 +273,15 @@ def _resolve_cases(
                 continue
             by_record = []
             for data_name, request in data_requests:
-                cases_for_record = swept
-                if base.request_error:
-                    supplied = resolve(external_request=request)
-                    cases_for_record = expand_sweeps(supplied.with_values(**metadata), sweeps)
+                supplied = resolve(external_request=request)
+                cases_for_record = expand_sweeps(supplied.with_values(**metadata), sweeps)
+                # Keep normalized values for fields consumed by the Task resolver.
+                # Native-only record options still pass through to the worker.
+                effective = {key: supplied.request.get(key, value) for key, value in request.items()}
                 by_record.append([
                     case.with_values(
                         name=f"{case.name}/{data_name}",
-                        request={**case.request, **request},
+                        request={**case.request, **effective},
                         sources={**case.sources, **{key: f"data file {data_path}" for key in request}},
                     )
                     for case in cases_for_record

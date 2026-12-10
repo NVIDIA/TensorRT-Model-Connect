@@ -1028,14 +1028,15 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
         return {"prompt": text, "subject_span": subj_span, "object_span": obj_span}
     if task == "text_prediction_positions_to_token_scores":
         req: dict[str, Any] = {}
-        for key in ("token_ids", "attention_mask", "segment_ids", "prediction_positions"):
+        for key in ("token_ids", "attention_mask", "segment_ids", "prediction_positions", "blocked_attention"):
             value = _explicit(case, key)
+            if key == "blocked_attention" and value is _MISSING:
+                continue
             if value is _MISSING:
                 raise BenchmarkError(f"text_prediction_positions_to_token_scores requires {key}")
-            req[key] = list(value)
-        blocked = _explicit(case, "blocked_attention")
-        if blocked is not _MISSING:
-            req["blocked_attention"] = list(blocked)
+            if not isinstance(value, list) or any(type(item) is not int for item in value):
+                raise BenchmarkError(f"{key} must be an array of integers")
+            req[key] = value
         return req
     if task in {"video_to_token_features", "text_video_to_relevance"}:
         req = {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image")}
