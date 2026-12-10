@@ -37,6 +37,8 @@ Tokenizer::Tokenizer(const nlohmann::json& description) {
             throw std::invalid_argument("glm4v unsupported added-token policy");
         const auto id = added.at("id").get<int>();
         const auto content = added.at("content").get<std::string>();
+        if (content.empty())
+            throw std::invalid_argument("glm4v added token cannot be empty");
         added_[content] = id;
         pieces_.at(id) = content;
         added_id_.at(id) = true;

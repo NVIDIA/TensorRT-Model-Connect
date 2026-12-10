@@ -265,11 +265,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("glm4v does not support dynamic_kv_cache")
     if (
-        request.task != "vision_language_generation"
+        request.task != "images_text_to_text"
         or request.backend not in {"trt", "trt_rtx"}
         or request.precision != "fp32"
     ):
-        raise ValueError("glm4v supports FP32 vision_language_generation on TensorRT")
+        raise ValueError("glm4v supports FP32 images_text_to_text on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
