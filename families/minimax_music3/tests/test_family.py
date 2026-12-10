@@ -34,8 +34,8 @@ def test_support_claims_the_published_checkpoint() -> None:
     resolved = support.describe(ModelMetadata(config=PUBLISHED_CONFIG, model_index={}, files=()))
 
     assert resolved is not None
-    assert resolved.tasks == ("audio_generation",)
-    assert resolved.default_task == "audio_generation"
+    assert resolved.tasks == ("text_to_audio", "audio_generation")
+    assert resolved.default_task == "text_to_audio"
 
 
 def test_support_does_not_claim_other_minimax_families() -> None:

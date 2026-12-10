@@ -9,6 +9,6 @@ from tensorrt_model_connect.model_support import family_support
 describe = family_support(
     model_types=("minimax_music3", "minimaxmusic3"),
     architectures=("MiniMaxMusic3ForConditionalGeneration",),
-    tasks=("audio_generation",),
-    default_task="audio_generation",
+    tasks=("text_to_audio", "audio_generation"),
+    default_task="text_to_audio",
 )
