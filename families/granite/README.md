@@ -10,6 +10,15 @@ decode engine (`engine.plan`) with a static KV cache of `max_sequence_length`
 tokens (default 256). Precision is fp32, fp16 or bf16, batch 1, with optional
 tensor parallelism for unquantized builds.
 
+## Public Task
+
+The C11 and C++17 `text_continuation` interfaces accept UTF-8 text or an
+already-tokenized prefix and return the generated suffix and decoded text.
+Text uses the family tokenizer and optional bundled chat template. Token IDs
+are consumed directly. Earlier bundles with the `text_generation` header
+remain loadable. Both paths use the same prefill, cache, sampler and
+tensor-parallel engines.
+
 ## Quantization
 
 `quantization="fp8"` self-quantizes the original BF16 checkpoint at build time

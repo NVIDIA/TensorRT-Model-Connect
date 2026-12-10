@@ -4,7 +4,7 @@
   "hf_revision": "bcf4e33e7debde263041db41869f9cdbeaae3f01",
   "bundle": "granite-3.1-2b-tp4.bundle",
   "family": "granite",
-  "task": "text_generation",
+  "task": "text_continuation",
   "trust_remote_code": false,
   "testcases": [
     {
