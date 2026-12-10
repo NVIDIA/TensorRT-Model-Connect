@@ -138,3 +138,18 @@ def test_retrieval_preserves_document_and_query_selection(tmp_path):
     for invalid in ({}, {"query": "x", "image_path": image.name}, {"query": 3}):
         with pytest.raises(BenchmarkError):
             resolve_task_case(task, invalid, tmp_path)
+
+
+def test_explicit_query_of_retrieval_bundle_uses_retrieval_operation(tmp_path):
+    descriptor = model(tmp_path)
+    descriptor = replace(descriptor, task="image_to_retrieval_vectors", testcases=(
+        {"name": "query", "selected_task": "text_to_token_features", "query": "example"},
+    ))
+    case = resolve_case(descriptor, tmp_path / "bundle")
+    assert (case.operation, case.effective_task, case.request) == (
+        "retrieve_embeddings", "text_to_token_features", {"query": "example"})
+    manifest = json.loads(descriptor.manifest_path.read_text())
+    manifest.update(task=descriptor.task, testcases=list(descriptor.testcases))
+    descriptor.manifest_path.write_text(json.dumps(manifest))
+    entry, = ManifestCatalog(tmp_path / "families").entries()
+    assert entry.operation == case.operation

@@ -155,7 +155,7 @@ class ManifestCatalog:
                     )
                 )
                 continue
-            operation = default_operation(task)
+            operation = default_operation(task, primary_task=model.task)
             if tp > 1 or cp > 1:
                 entries.append(
                     CatalogEntry(
@@ -324,6 +324,8 @@ def resolve_case(
     a testcase that is not a request trtmc-bench can build still resolves, with ``request_error`` set."""
     testcase = _select_testcase(model, case_name)
     task = selected_task_for_case(model, case_name, selected_task=selected_task)
+    if operation is None and task != model.task:
+        operation = default_operation(task, primary_task=model.task)
     try:
         resolution = resolve_task_case(
             task,

@@ -196,7 +196,9 @@ def supported_tasks() -> tuple[str, ...]:
     return tuple(sorted(_DEFAULTS))
 
 
-def default_operation(task: str) -> str:
+def default_operation(task: str, *, primary_task: str | None = None) -> str:
+    if primary_task == "image_to_retrieval_vectors" and task == "text_to_token_features":
+        return "retrieve_embeddings"
     try:
         return _DEFAULTS[task][0]
     except KeyError as error:
