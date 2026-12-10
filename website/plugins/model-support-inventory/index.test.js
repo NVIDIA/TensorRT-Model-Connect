@@ -204,6 +204,18 @@ test('SDK-only Tasks do not invent CLI workloads or taxonomy links', (context) =
   assert.equal(translation.hfUrl, 'https://huggingface.co/tasks/translation');
 });
 
+test('lists each versioned audio codec Task with its matching CLI command', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const commands = {audio_to_codec_tokens: 'encode-audio', codec_tokens_to_audio: 'decode-audio'};
+  for (const task of Object.keys(commands)) addTaskManifest(root, task);
+  const inventory = collectModelSupportInventory(root);
+  for (const [task, command] of Object.entries(commands)) {
+    const recipe = inventory.taskRecipes.find((item) => item.task === task);
+    assert.deepEqual(recipe.families[0].cliCommands, [command]);
+  }
+});
+
 test('keeps existing detector and structure-prediction manifests supported', (context) => {
   const root = repository();
   context.after(() => fs.rmSync(root, {recursive: true, force: true}));

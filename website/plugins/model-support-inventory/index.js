@@ -110,6 +110,8 @@ const TASKS = {
 
   text_to_audio: ['Text to audio', 'Audio', null, 'generate-audio'],
   audio_codebook_tokens_to_audio: ['Audio codebook tokens to audio', 'Audio', null, null],
+  audio_to_codec_tokens: ['Audio to codec tokens', 'Audio', null, 'encode-audio'],
+  codec_tokens_to_audio: ['Codec tokens to audio', 'Audio', null, 'decode-audio'],
   text_audio_token_history_to_audio: ['Text and audio-token history to audio', 'Audio', null, null],
   batch_text_audio_token_history_to_audio: ['Batch text and audio-token history to audio', 'Audio', null, null],
   text_to_speech: ['Text to speech', 'Audio', 'text-to-speech', 'generate-audio'],
