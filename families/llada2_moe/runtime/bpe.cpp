@@ -29,8 +29,8 @@ BpeTokenizer::BpeTokenizer(const nlohmann::json& description) {
             throw std::invalid_argument("llada2_moe unsupported added-token policy");
         const auto id = added.at("id").get<int>();
         const auto content = added.at("content").get<std::string>();
-        if (id < 0 || id >= 157184)
-            throw std::invalid_argument("llada2_moe added token outside vocabulary");
+        if (id < 0 || id >= 157184 || content.empty())
+            throw std::invalid_argument("llada2_moe requires a nonempty in-vocabulary added token");
         added_[content] = id;
     }
     for (const auto& [piece, id] : vocab_)

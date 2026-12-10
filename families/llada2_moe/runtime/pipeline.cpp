@@ -149,13 +149,13 @@ TextGenerationConfig controls(internal::ConfigView options) {
         return *internal::config_get<std::string_view>(options, fields, key);
     };
     const auto threshold = number("threshold"), temperature = number("temperature");
-    if (threshold > 0 && static_cast<float>(threshold) == 0.0F)
-        throw internal::ConfigError("llada2_moe confidence threshold is too small for float32");
     if ((!std::isfinite(threshold) || (threshold != -1 && (threshold < 0 || threshold > 1))) ||
         (temperature != 0 && temperature != 1) || number("min_p") != 0 || number("top_p") != 1 ||
         number("repetition_penalty") != 1)
         throw internal::ConfigError(
             "llada2_moe requires greedy diffusion and a confidence in [0,1] or -1");
+    if (threshold > 0 && static_cast<float>(threshold) == 0.0F)
+        throw internal::ConfigError("llada2_moe confidence threshold is too small for float32");
     c.max_new_tokens = integer("max_new_tokens");
     c.top_k = integer("top_k");
     c.block_length = integer("block_length");
