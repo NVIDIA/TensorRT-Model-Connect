@@ -21,6 +21,8 @@
         "expected_batch_size": 2
       },
       "test_type": "diffusion",
+      "height": 384,
+      "width": 384,
       "num_inference_steps": 20,
       "reference_precision": "fp32"
     }
