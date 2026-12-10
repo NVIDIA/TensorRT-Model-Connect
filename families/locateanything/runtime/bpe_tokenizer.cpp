@@ -603,8 +603,7 @@ class BpeTokenizer final : public ITokenizer {
         auto tokenizer = std::unique_ptr<BpeTokenizer>(new BpeTokenizer());
         tokenizer->mAddSpecialTokens = add_special_tokens;
         tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size);
-        if (!tokenizer->mIsSentencePiece && !tokenizer->mIsMetaspace &&
-            !tokenizer->mNormalizeWhitespace) {
+        if (tokenizer->preserves_source_bytes()) {
             for (const auto& piece : tokenizer->mVocab)
                 tokenizer->max_source_bytes_per_token_ =
                     std::max(tokenizer->max_source_bytes_per_token_, piece.size());
@@ -682,6 +681,18 @@ class BpeTokenizer final : public ITokenizer {
     BpeTokenizer() = default;
 
     enum class DecoderType { kByteLevel, kMetaspace, kSequence };
+
+    bool preserves_source_bytes() const {
+        if (mIsSentencePiece || mIsMetaspace || mNormalizeWhitespace || !mEndOfWordSuffix.empty())
+            return false;
+        for (const auto& symbol : byte_tables().byte_to_utf8)
+            if (mTokenToId.find(symbol) == mTokenToId.end())
+                return false;
+        for (const auto& entry : mMergeRank)
+            if (mTokenToId.find(entry.first.first + entry.first.second) == mTokenToId.end())
+                return false;
+        return true;
+    }
 
     std::size_t max_source_bytes_per_token_{};
 
