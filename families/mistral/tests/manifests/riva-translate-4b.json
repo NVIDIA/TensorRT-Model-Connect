@@ -4,7 +4,7 @@
   "hf_revision": "1eb944ce9f2717d7be6b7b7c2310f7c58b35d10b",
   "bundle": "riva-translate-4b.bundle",
   "family": "mistral",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp16",
   "trust_remote_code": false,
   "testcases": [
