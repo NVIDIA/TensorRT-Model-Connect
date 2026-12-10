@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -18,6 +19,28 @@ inline constexpr int kFrames = 33;
 inline constexpr int kChannels = 16;
 inline constexpr int kLatentFrames = 9;
 inline constexpr double kFps = 24.0;
+
+struct Guidance {
+    explicit Guidance(double scale)
+        : enabled(scale > 1.0), coefficient(static_cast<float>(scale)) {}
+    bool enabled;
+    float coefficient;
+};
+
+inline std::vector<double> future_timestamps(std::optional<double> last) {
+    const double start = last ? *last + 1.0 / kFps : 0.0;
+    double previous = last.value_or(-1.0);
+    std::vector<double> times;
+    times.reserve(kFrames);
+    for (int frame = 0; frame < kFrames; ++frame) {
+        const double current = start + static_cast<double>(frame) / kFps;
+        if (!std::isfinite(current) || !(current > previous))
+            throw std::invalid_argument("Helios cannot advance the source clock");
+        times.push_back(current);
+        previous = current;
+    }
+    return times;
+}
 
 class Random {
   public:

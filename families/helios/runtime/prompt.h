@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -20,11 +21,26 @@ namespace trtmc::helios {
 inline bool has_entity(std::string_view text, const std::vector<std::string>& names) {
     for (auto amp = text.find('&'); amp != text.npos; amp = text.find('&', amp + 1)) {
         const auto tail = text.substr(amp + 1);
-        if (!tail.empty() && tail.front() == '#')
-            return true;
-        for (const auto& name : names)
-            if (tail.substr(0, name.size()) == name)
+        if (tail.size() >= 2 && tail.front() == '#') {
+            const auto decimal = [](char value) { return value >= '0' && value <= '9'; };
+            if (decimal(tail[1]))
                 return true;
+            if (tail.size() >= 3 && (tail[1] == 'x' || tail[1] == 'X')) {
+                const char digit = tail[2];
+                if (decimal(digit) || (digit >= 'a' && digit <= 'f') ||
+                    (digit >= 'A' && digit <= 'F'))
+                    return true;
+            }
+        }
+        auto first = names.begin();
+        for (std::size_t size = 1; size <= tail.size(); ++size) {
+            const auto prefix = tail.substr(0, size);
+            first = std::lower_bound(first, names.end(), prefix);
+            if (first == names.end() || std::string_view(*first).substr(0, size) != prefix)
+                break;
+            if (first->size() == size)
+                return true;
+        }
     }
     return false;
 }

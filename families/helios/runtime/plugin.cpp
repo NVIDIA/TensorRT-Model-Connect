@@ -58,7 +58,7 @@ void require_tensor(const ITrtModule& module, const char* name,
                     DType dtype = DType::kFloat32) {
     if (!(input ? module.has_input(name) : module.has_output(name)) ||
         module.tensor_dtype(name) != dtype ||
-        module.tensor_shape(name) != std::vector<int64_t>(shape))
+        module.tensor_shape(name) != std::vector<int64_t>(shape) || !module.device_ptr(name))
         throw std::runtime_error(std::string("Invalid Helios engine binding ") + name);
 }
 
@@ -134,6 +134,7 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
             std::any_of(html_entities_.begin(), html_entities_.end(),
                         [](const auto& value) { return value.empty(); }))
             throw std::runtime_error("Invalid Helios prompt metadata");
+        std::sort(html_entities_.begin(), html_entities_.end());
         if (!tokenizer_.LoadFromSerializedProto({token_model.data(), token_model.size()}).ok() ||
             tokenizer_.pad_id() != 0 || tokenizer_.eos_id() != 1 ||
             tokenizer_.GetPieceSize() > vocab_size)
@@ -171,15 +172,17 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
 
         const auto start = Clock::now();
         Random random(static_cast<uint32_t>(seed));
+        auto timestamps = future_timestamps(last_history_timestamp(request.history));
         auto input = pixels(request.history);
-        const auto start_time = future_start(request.history);
+        const Guidance classifier_free(guidance);
         auto positive_context = encode(request.prompt);
-        auto negative_context = guidance > 1 ? encode(negative) : std::vector<float>{};
+        auto negative_context = classifier_free.enabled ? encode(negative) : std::vector<float>{};
         auto history = encode_history(input, random);
         const auto setup_done = Clock::now();
         auto latents = predict(history, positive_context, negative_context, random,
-                               schedules_[steps], static_cast<float>(guidance));
-        auto result = decode(latents, start_time);
+                               schedules_[steps], classifier_free);
+        auto result = decode(latents);
+        result.timestamps_seconds = std::move(timestamps);
         result.setup_ms = std::chrono::duration<double, std::milli>(setup_done - start).count();
         result.inference_ms =
             std::chrono::duration<double, std::milli>(Clock::now() - setup_done).count();
@@ -188,6 +191,10 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
 
   private:
     void validate_bindings() const {
+        constexpr std::array<std::size_t, 4> input_counts{2, 1, 1, 6};
+        for (std::size_t index = 0; index < input_counts.size(); ++index)
+            if (modules_[index]->input_info().size() != input_counts[index])
+                throw std::runtime_error("Unexpected input count in Helios engine");
         const auto h = height_ / 8, w = width_ / 8;
         const auto& text = *modules_[0];
         require_tensor(text, "input_ids", {1, text_length_}, true, DType::kInt32);
@@ -223,10 +230,10 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
     std::size_t pixel_plane() const { return static_cast<std::size_t>(height_) * width_; }
     std::size_t latent_plane() const { return pixel_plane() / 64; }
 
-    static double future_start(const internal::VideoView& history) {
+    static std::optional<double> last_history_timestamp(const internal::VideoView& history) {
         const auto times = history.timestamps_seconds;
         if (times.empty())
-            return 0.0;
+            return std::nullopt;
         if (times.size() != kFrames)
             throw std::invalid_argument("Helios expects a timestamp for every input frame");
         double previous = -std::numeric_limits<double>::infinity();
@@ -235,10 +242,7 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
                 throw std::invalid_argument("Invalid Helios source timestamps");
             previous = time;
         }
-        const auto start = previous + 1.0 / kFps;
-        if (!std::isfinite(start) || start <= previous)
-            throw std::invalid_argument("Helios cannot advance the source clock");
-        return start;
+        return previous;
     }
 
     std::vector<float> pixels(const internal::VideoView& history) const {
@@ -324,7 +328,7 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
 
     std::vector<float> predict(History& history, std::vector<float>& positive,
                                std::vector<float>& negative, Random& random,
-                               const std::vector<Step>& schedule, float guidance) {
+                               const std::vector<Step>& schedule, Guidance guidance) {
         const auto h = height_ / 8, w = width_ / 8;
         const auto count = latent_plane() * kChannels * kLatentFrames;
         auto sample = random.normal(count);
@@ -344,10 +348,11 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
                     "prediction", count);
             };
             auto flow = run_denoiser(positive);
-            if (guidance > 1.0F) {
+            if (guidance.enabled) {
                 const auto unconditional = run_denoiser(negative);
                 for (std::size_t i = 0; i < count; ++i)
-                    flow[i] = std::fma(guidance, flow[i] - unconditional[i], unconditional[i]);
+                    flow[i] = std::fma(guidance.coefficient, flow[i] - unconditional[i],
+                                       unconditional[i]);
             }
             for (std::size_t i = 0; i < count; ++i) {
                 const float x0 = std::fma(-step.sigma, flow[i], sample[i]);
@@ -368,7 +373,7 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
         return sample;
     }
 
-    internal::VideoResult decode(std::vector<float>& latents, double start_time) {
+    internal::VideoResult decode(std::vector<float>& latents) {
         const auto channel_size = latent_plane() * kLatentFrames;
         for (std::size_t i = 0; i < latents.size(); ++i) {
             const auto channel = i / channel_size;
@@ -386,7 +391,6 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
         result.frames.num_frames = kFrames;
         result.frames.pixels.resize(video.size());
         for (int f = 0; f < kFrames; ++f) {
-            result.timestamps_seconds.push_back(start_time + static_cast<double>(f) / kFps);
             for (std::size_t c = 0; c < 3; ++c)
                 for (std::size_t i = 0; i < plane; ++i)
                     result.frames.pixels[(f * plane + i) * 3 + c] =

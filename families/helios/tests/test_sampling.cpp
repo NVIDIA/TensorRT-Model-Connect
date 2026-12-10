@@ -14,7 +14,19 @@
 int main() {
     using namespace trtmc::helios;
     const std::vector<std::string> added{"</s>", "<extra_id_0>"};
-    const std::vector<std::string> entities{"amp", "not", "eacute", "copy;"};
+    const std::vector<std::string> entities{"amp", "copy;", "eacute", "not"};
+    const Guidance near_one(1.0 + 0x1p-25);
+    if (!near_one.enabled || near_one.coefficient != 1.0F || Guidance(1.0).enabled ||
+        !Guidance(5.0).enabled)
+        return EXIT_FAILURE;
+    if (future_timestamps(std::nullopt).front() != 0.0 ||
+        future_timestamps(1.0).front() != 1.0 + 1.0 / kFps)
+        return EXIT_FAILURE;
+    try {
+        future_timestamps(0x1p48);
+        return EXIT_FAILURE;
+    } catch (const std::invalid_argument&) {
+    }
     const std::pair<std::string_view, std::string_view> prompt_examples[] = {
         {" A bright café.\t  A red car. ", "A bright café. A red car."},
         {"a\x1c"
@@ -22,6 +34,7 @@ int main() {
          "c \xef\xbb\xbf“d’s”",
          "abc \"d's\""},
         {"R&D", "R&D"},
+        {"Use tag &#topic or &#xplain", "Use tag &#topic or &#xplain"},
         {"ＡＢＣ \x1b[31mred\x1b[0m", "ABC red"},
         {"\x1b[2~x", "[2~x"},
         {"Straße… ÉTÉ ! CAFÉ— Ö°", "Straße… ÉTÉ ! CAFÉ— Ö°"},
@@ -35,8 +48,8 @@ int main() {
             return EXIT_FAILURE;
         }
     }
-    for (const auto* invalid :
-         {"Tom &amp; Jerry", "An &notice", "\xff", "＆amp;", "＜/s＞", "</s>", "<extra_id_0>"}) {
+    for (const auto* invalid : {"Tom &amp; Jerry", "An &notice", "&#65;", "&#x41;", "&#XAf", "\xff",
+                                "＆amp;", "＜/s＞", "</s>", "<extra_id_0>"}) {
         try {
             prepare_prompt(invalid, added, entities);
             return EXIT_FAILURE;
