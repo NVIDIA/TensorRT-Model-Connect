@@ -9,6 +9,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <nlohmann/json.hpp>
 
 namespace {
 using namespace trtmc;
@@ -132,6 +133,46 @@ void check(bool condition, const char* why) {
     if (!condition)
         throw std::runtime_error(why);
 }
+void check_sparse_vocabulary() {
+    const std::string data = R"({"model":{"type":"BPE","vocab":{"a":0},"merges":[]}})";
+    auto tokenizer = CreateBpeTokenizer(data.data(), data.size());
+    check(tokenizer->max_input_bytes_per_token() == 0 &&
+              tokenizer->encode(std::string(1000, 'x') + "a") == std::vector<int32_t>{0},
+          "unmapped source bytes do not impose a token-count bound");
+}
+
+void check_splitter_bound() {
+    nlohmann::json vocab = nlohmann::json::object();
+    // Cover every character in the byte encoder alphabet, including its remapped control bytes.
+    for (unsigned cp = 33; cp < 384; ++cp) {
+        std::string symbol;
+        if (cp < 128) {
+            symbol.push_back(static_cast<char>(cp));
+        } else {
+            symbol.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+            symbol.push_back(static_cast<char>(0x80 | (cp & 63)));
+        }
+        vocab[symbol] = cp;
+    }
+    auto make = [&](const char* pattern, const char* behavior, bool invert) {
+        nlohmann::json split{{"type", "Split"},
+                             {"pattern", {{"Regex", pattern}}},
+                             {"behavior", behavior},
+                             {"invert", invert}};
+        nlohmann::json document{
+            {"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", nlohmann::json::array()}}},
+            {"pre_tokenizer", {{"type", "Sequence"}, {"pretokenizers", {split}}}}};
+        const auto data = document.dump();
+        return CreateBpeTokenizer(data.data(), data.size());
+    };
+    auto qwen = make(R"([^\r\n\p{L}])", "Isolated", false);
+    check(qwen->max_input_bytes_per_token() == 2, "complete byte-preserving splitter has a bound");
+    auto clip = make(R"(startoftext|\p{L}+|\p{N})", "Removed", true);
+    check(clip->max_input_bytes_per_token() == 0 &&
+              clip->encode(std::string(1000, ' ') + "a") == std::vector<int32_t>{'a'},
+          "removed whitespace must not impose a token-count bound");
+}
+
 void check_present_rows() {
     Engine engine(false);
     LanceKvCacheNames names;
@@ -197,12 +238,15 @@ void exercise() {
     const auto simple = text.run({std::string_view{"prefix"}}, {});
     check(simple.token_ids == std::vector<std::int32_t>{4} && simple.text == "4" && !encoder->calls,
           "text-only path or bundled EOS");
+    const internal::ConfigEntry raw_mode{"generation_mode", std::string_view{"raw"}};
+    check(text.run({std::string_view{"prefix"}}, {&raw_mode, 1}).token_ids == simple.token_ids,
+          "explicit raw generation mode differs from the unformatted prefix");
     const int32_t raw[] = {1, 2};
     const internal::ConfigEntry override_eos[] = {{"eos_token_id", std::int64_t{3}},
                                                   {"max_new_tokens", std::int64_t{2}}};
     auto from_ids = text.run({Span<const int32_t>{raw}}, override_eos);
     check(from_ids.token_ids == std::vector<int32_t>({4, 7}) && from_ids.text == "47" &&
-              cache->resets == 2,
+              cache->resets == 3,
           "raw ids or stop list replacement");
     const std::uint8_t pixels[12] = {};
     const internal::ImageView image{pixels, sizeof(pixels), 2, 2, 3, internal::ImageFormat::UInt8};
@@ -296,6 +340,8 @@ void exercise() {
 } // namespace
 int main() {
     try {
+        check_sparse_vocabulary();
+        check_splitter_bound();
         check_present_rows();
         exercise();
         return 0;
