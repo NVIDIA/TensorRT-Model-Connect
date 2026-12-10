@@ -12,6 +12,7 @@ remain valid even if ``hf_cache: delete_unused`` later removes the Hub cache ent
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -114,44 +115,89 @@ def _stage_isaac_source() -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _snapshot_complete(
+    directory: Path,
+    required_files: tuple[str, ...],
+    *,
+    check_weights: bool = False,
+    allow_symlinks: bool = True,
+) -> bool:
+    if not directory.is_dir() or (not allow_symlinks and directory.is_symlink()):
+        return False
+
+    def _valid(path: Path) -> bool:
+        return path.is_file() and (allow_symlinks or not path.is_symlink())
+
+    if not all(_valid(directory / name) for name in required_files):
+        return False
+    if not check_weights:
+        return True
+    index_path = directory / "model.safetensors.index.json"
+    if _valid(index_path):
+        try:
+            weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map")
+        except (OSError, json.JSONDecodeError):
+            return False
+        return isinstance(weight_map, dict) and bool(weight_map) and all(
+            _valid(directory / shard) for shard in set(weight_map.values())
+        )
+    return _valid(directory / "model.safetensors")
+
+
 def _stage_checkpoints() -> None:
-    qwen_ready = QWEN_DIR.is_dir() and not QWEN_DIR.is_symlink() and all(
-        (QWEN_DIR / name).is_file() and not (QWEN_DIR / name).is_symlink() for name in QWEN_REQUIRED_FILES
-    )
-    ckpt_ready = all(
-        (CHECKPOINT_DIR / name).is_file() and not (CHECKPOINT_DIR / name).is_symlink() for name in MODEL_FILES
-    ) and all(
-        (CHECKPOINT_DIR / "tokenizer" / name).is_file() and not (CHECKPOINT_DIR / "tokenizer" / name).is_symlink()
-        for name in TOKENIZER_FILES
-    )
+    qwen_ready = _snapshot_complete(QWEN_DIR, QWEN_REQUIRED_FILES, check_weights=True, allow_symlinks=False)
+    ckpt_ready = _snapshot_complete(
+        CHECKPOINT_DIR, MODEL_FILES, check_weights=True, allow_symlinks=False,
+    ) and _snapshot_complete(CHECKPOINT_DIR / "tokenizer", TOKENIZER_FILES, allow_symlinks=False)
     if qwen_ready and ckpt_ready:
         return
 
     from huggingface_hub import snapshot_download
 
-    def _acquire_snapshot(repo_id: str, revision: str, allow_patterns: list[str] | None = None) -> tuple[Path, Path | None]:
-        """Reuse an already-cached Hub snapshot if present; otherwise download into a temporary cache
-        owned by preparation so ``hf_cache: delete_unused`` never inherits untracked repositories."""
+    def _acquire_snapshot(
+        repo_id: str,
+        revision: str,
+        *,
+        allow_patterns: list[str] | None = None,
+        subdir: str | None = None,
+        required_files: tuple[str, ...],
+        check_weights: bool = False,
+    ) -> tuple[Path, Path | None]:
+        """Reuse an already-cached Hub snapshot only when all required files and weight shards are present;
+        otherwise download into a temporary cache owned by preparation."""
         try:
-            return Path(snapshot_download(
+            cached = Path(snapshot_download(
                 repo_id, revision=revision, allow_patterns=allow_patterns, local_files_only=True,
-            )), None
+            ))
+            target = cached / subdir if subdir else cached
+            if _snapshot_complete(target, required_files, check_weights=check_weights, allow_symlinks=True):
+                return target, None
         except Exception:  # noqa: BLE001 - cache miss falls back to private temporary Hub cache
-            temp_cache = Path(tempfile.mkdtemp(prefix="isaac-hf.", dir=REF_ROOT))
-            try:
-                snap = Path(snapshot_download(
-                    repo_id, revision=revision, allow_patterns=allow_patterns, cache_dir=str(temp_cache),
-                ))
-            except Exception:
-                shutil.rmtree(temp_cache, ignore_errors=True)
-                raise
-            return snap, temp_cache
+            pass
+        REF_ROOT.mkdir(parents=True, exist_ok=True)
+        temp_cache = Path(tempfile.mkdtemp(prefix="isaac-hf.", dir=REF_ROOT))
+        try:
+            snap = Path(snapshot_download(
+                repo_id, revision=revision, allow_patterns=allow_patterns, cache_dir=str(temp_cache),
+            ))
+            target = snap / subdir if subdir else snap
+            if not _snapshot_complete(target, required_files, check_weights=check_weights, allow_symlinks=True):
+                raise RuntimeError(f"incomplete snapshot downloaded for {repo_id}@{revision}")
+        except Exception:
+            shutil.rmtree(temp_cache, ignore_errors=True)
+            raise
+        return target, temp_cache
 
     qwen_temp: Path | None = None
     model_temp: Path | None = None
     try:
         if not qwen_ready:
-            qwen_snap, qwen_temp = _acquire_snapshot(TOKENIZER_REPO, TOKENIZER_REVISION)
+            qwen_snap, qwen_temp = _acquire_snapshot(
+                TOKENIZER_REPO,
+                TOKENIZER_REVISION,
+                required_files=QWEN_REQUIRED_FILES,
+                check_weights=True,
+            )
             REF_ROOT.mkdir(parents=True, exist_ok=True)
             work_qwen = Path(tempfile.mkdtemp(prefix="qwen3-vl.", dir=REF_ROOT))
             try:
@@ -167,10 +213,14 @@ def _stage_checkpoints() -> None:
                 shutil.rmtree(work_qwen, ignore_errors=True)
 
         if not ckpt_ready:
-            model_root, model_temp = _acquire_snapshot(
-                MODEL_REPO, MODEL_REVISION, [f"libero_10/{name}" for name in MODEL_FILES],
+            model_snap, model_temp = _acquire_snapshot(
+                MODEL_REPO,
+                MODEL_REVISION,
+                allow_patterns=[f"libero_10/{name}" for name in MODEL_FILES],
+                subdir="libero_10",
+                required_files=MODEL_FILES,
+                check_weights=True,
             )
-            model_snap = model_root / "libero_10"
             CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
             (CHECKPOINT_DIR / "tokenizer").mkdir(parents=True, exist_ok=True)
             for name in MODEL_FILES:

@@ -35,6 +35,22 @@ def libero10(tasks: list[str]) -> bool:
     return bool(tasks) and all(task in LIBERO_10_TASKS for task in tasks)
 
 
+def _read_cached(obs_file: Path, expected_source: str, required_images: tuple[str, ...]) -> dict | None:
+    if not obs_file.is_file() or not all((obs_file.parent / name).is_file() for name in required_images):
+        return None
+    try:
+        parsed = json.loads(obs_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) and parsed.get("source") == expected_source else None
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(path)
+
+
 def main() -> int:
     import pyarrow.parquet as pq
     from huggingface_hub import hf_hub_download
@@ -61,27 +77,25 @@ def main() -> int:
     noise = [float(value) for value in fixed_noise().reshape(-1)]
     records = []
     cache_root = arguments.output / f"isaac-libero10-{spec['revision'][:12]}"
+    image_files = tuple(f"{name}.png" for name in CAMERAS)
     for episode, frame in list(zip(chosen, frames))[: arguments.count]:
         index = int(episode["episode_index"])
         directory = cache_root / f"ep{index:04d}_f{frame:03d}"
         expected_source = f"{spec['dataset']}@{spec['revision']} episode {index} frame {frame}"
         obs_file = directory / "observation.json"
-        cached = (
-            obs_file.is_file()
-            and json.loads(obs_file.read_text(encoding="utf-8")).get("source") == expected_source
-        )
-        if not cached:
+        observation = _read_cached(obs_file, expected_source, image_files)
+        if observation is None:
             path = info["data_path"].format(episode_chunk=index // int(info["chunks_size"]), episode_index=index)
             row = pq.read_table(hf_hub_download(filename=path, **kwargs)).slice(frame, 1).to_pylist()[0]
             directory.mkdir(parents=True, exist_ok=True)
             for column in CAMERAS:
                 Image.open(io.BytesIO(row[column]["bytes"])).convert("RGB").save(directory / f"{column}.png")
-            obs_file.write_text(json.dumps({
+            observation = {
                 "source": expected_source,
                 "state": [float(value) for value in row["state"]],
                 "task": episode["tasks"][0],
-            }), encoding="utf-8")
-        observation = json.loads(obs_file.read_text(encoding="utf-8"))
+            }
+            _write_json_atomic(obs_file, observation)
         records.append({
             "id": f"isaac-libero/episode{index}/frame{frame}",
             "cluster": f"episode{index}",

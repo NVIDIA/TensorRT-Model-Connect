@@ -65,6 +65,22 @@ def _decode_frames(video_path: Path, target_indices: set[int]) -> dict[int, np.n
     return decoded
 
 
+def _read_cached(obs_file: Path, expected_source: str, required_images: tuple[str, ...]) -> dict | None:
+    if not obs_file.is_file() or not all((obs_file.parent / name).is_file() for name in required_images):
+        return None
+    try:
+        parsed = json.loads(obs_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) and parsed.get("source") == expected_source else None
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(path)
+
+
 def main() -> int:
     import pyarrow.parquet as pq
     from huggingface_hub import hf_hub_download
@@ -101,13 +117,14 @@ def main() -> int:
                 plan.append((episode, picks[depth]))
 
     cache_root = arguments.output / f"openpi-droid-{REVISION[:12]}"
+    image_files = tuple(filename for _, _, filename in CAMERAS)
     needed_by_ep: dict[int, set[int]] = {}
     for episode, frame_idx in plan:
         index = int(episode["episode_index"])
         directory = cache_root / f"ep{index:04d}_f{frame_idx:03d}"
         obs_file = directory / "observation.json"
         expected_source = f"{DATASET}@{REVISION} episode {index} frame {frame_idx}"
-        if not (obs_file.is_file() and json.loads(obs_file.read_text(encoding="utf-8")).get("source") == expected_source):
+        if _read_cached(obs_file, expected_source, image_files) is None:
             needed_by_ep.setdefault(index, set()).add(frame_idx)
 
     for episode in episodes:
@@ -136,11 +153,11 @@ def main() -> int:
             directory.mkdir(parents=True, exist_ok=True)
             for _, _, filename in CAMERAS:
                 Image.fromarray(decoded_cams[filename][frame_idx]).save(directory / filename)
-            (directory / "observation.json").write_text(json.dumps({
+            _write_json_atomic(directory / "observation.json", {
                 "source": f"{DATASET}@{REVISION} episode {index} frame {frame_idx}",
                 "state": joint + grip,
                 "task": episode["tasks"][0],
-            }), encoding="utf-8")
+            })
 
     noise = [
         float(value)

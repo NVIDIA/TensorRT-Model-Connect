@@ -19,6 +19,7 @@ from families.lerobot_pi05.openpi import POLICIES
 TOKENIZER = Path(sys.prefix) / "trtmc-reference" / "paligemma-tokenizer"
 STATS_ROOT = Path(sys.prefix) / "trtmc-reference" / "openpi-stats"
 DTYPES = {"fp32": "float32", "bf16": "bfloat16"}
+SUPPORTED_POLICIES = ("pi05_libero", "pi05_droid")
 MAX_ACTION_DIM = 32
 
 
@@ -55,8 +56,10 @@ class Adapter:
         if spec.precision not in DTYPES:
             raise host.Error("the OpenPI pi0.5 reference runs at fp32 or bf16")
         policy_name = str(spec.options.get("openpi_policy") or "")
-        if policy_name not in POLICIES:
-            raise host.Error(f"unsupported openpi_policy {policy_name!r}")
+        if policy_name not in SUPPORTED_POLICIES:
+            raise host.Error(
+                f"unsupported openpi_policy {policy_name!r}; supported policies are {SUPPORTED_POLICIES}"
+            )
         self.spec, self.host, self.torch = spec, host, torch
         self.policy_name = policy_name
         self.policy_spec = POLICIES[policy_name]
