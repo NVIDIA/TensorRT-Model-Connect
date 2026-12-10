@@ -1027,17 +1027,15 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
             obj_span = [o_idx, o_idx + len(obj.encode("utf-8"))]
         return {"prompt": text, "subject_span": subj_span, "object_span": obj_span}
     if task == "text_prediction_positions_to_token_scores":
+        req: dict[str, Any] = {}
         for key in ("token_ids", "attention_mask", "segment_ids", "prediction_positions"):
-            if key not in case:
+            value = _explicit(case, key)
+            if value is _MISSING:
                 raise BenchmarkError(f"text_prediction_positions_to_token_scores requires {key}")
-        req: dict[str, Any] = {
-            "token_ids": list(case["token_ids"]),
-            "attention_mask": list(case["attention_mask"]),
-            "segment_ids": list(case["segment_ids"]),
-            "prediction_positions": list(case["prediction_positions"]),
-        }
-        if "blocked_attention" in case:
-            req["blocked_attention"] = list(case["blocked_attention"])
+            req[key] = list(value)
+        blocked = _explicit(case, "blocked_attention")
+        if blocked is not _MISSING:
+            req["blocked_attention"] = list(blocked)
         return req
     if task in {"video_to_token_features", "text_video_to_relevance"}:
         req = {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image")}
@@ -1419,14 +1417,17 @@ def _prompt(case: Mapping[str, Any], root: Path) -> str:
 
 
 def _image_path(case: Mapping[str, Any], root: Path) -> str:
-    return _required_asset(case, ("image_path", "test_image", "image"), root, "image")
+    keys = ("image_path", "test_image", "image")
+    # Keep the existing outer spelling and precedence for older manifests.
+    source = case if any(isinstance(case.get(k), str) and case[k] for k in keys) else _inputs(case)
+    return _required_asset(source, keys, root, "image")
 
 
 def _audio_path(case: Mapping[str, Any], root: Path) -> str:
     inputs = _inputs(case)
     for mapping, keys in (
         (case, ("test_input_audio", "audio_path")),
-        (inputs, ("audio", "speech_source_relative_path")),
+        (inputs, ("audio", "speech_source_relative_path", "audio_path", "test_input_audio")),
     ):
         try:
             return _required_asset(mapping, keys, root, "audio")
