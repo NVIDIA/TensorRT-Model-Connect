@@ -506,7 +506,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
     for group in (
         "audio", "features", "numeric", "stream", "video", "perception",
         "language", "tracking", "speech", "action", "recurrent", "structure",
-        "point_cloud", "ranking",
+        "point_cloud", "ranking", "decision",
     ):
         expected_api.update(
             {
