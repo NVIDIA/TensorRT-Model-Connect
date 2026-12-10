@@ -57,8 +57,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     using namespace trtmc;
     const auto& data = flux_factory::require_section(context.reader, "runtime.json");
     const std::string runtime(data.begin(), data.end());
-    const auto document = nlohmann::json::parse(runtime);
+    const auto document = flux::parse_plan_runtime(runtime);
     const auto parallel = flux_factory::parse_parallel(document);
+    const flux::PlanSections plans(context.reader, document);
     flux_runtime::DistributedGroup group;
     if (parallel.distributed())
         group = flux_runtime::initialize_group(parallel.size);
@@ -75,8 +76,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         denoiser_options.distributed_owner = group.owner;
         distributed_options = &denoiser_options;
     }
-    auto parts = load_diffusion_parts(&context.backend, context.reader, runtime, options, denoiser,
-                                      distributed_options);
+    auto parts = load_diffusion_parts(&context.backend, context.reader, runtime, plans, options,
+                                      denoiser, distributed_options);
     const auto& batch = document.at("max_batch_size");
     parts.config.max_batch_size.dit = flux::profile_int(batch.at("dit"), "dit");
     parts.config.max_batch_size.text_encoder =

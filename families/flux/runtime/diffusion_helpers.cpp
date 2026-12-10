@@ -220,35 +220,38 @@ FluxDiffusionConfig make_diffusion_config(const std::string& json) {
 }
 
 DiffusionParts load_diffusion_parts(IBackend* backend, const BundleReader& bundle,
-                                    const std::string& json, const ModuleCreateOptions& options,
+                                    const std::string& json, const flux::PlanSections& plans,
+                                    const ModuleCreateOptions& options,
                                     const std::string& denoiser_section_name,
                                     const ModuleCreateOptions* denoiser_options) {
     DiffusionParts parts;
 
     const ModuleCreateOptions& effective_denoiser_options =
         denoiser_options != nullptr ? *denoiser_options : options;
-    const auto denoiser_plan = bundle.read_section(denoiser_section_name);
-    parts.denoiser = load_trt_module_from_plan(
-        backend, &denoiser_plan, denoiser_section_name.c_str(), effective_denoiser_options);
-    const auto vae_plan = bundle.read_section("vae.plan");
-    parts.vae = load_trt_module_from_plan(backend, &vae_plan, "vae.plan", options);
+    const auto load_weights = [&] {
+        const auto* weights = bundle.find_section("preprocessor.weights");
+        if (weights && weights->length)
+            parts.weights = parse_preprocessor_weights(bundle.read_section("preprocessor.weights"));
+    };
+    if (plans.chunked()) {
+        load_weights();
+        if (parts.weights.vae_bn_mean.empty())
+            throw std::runtime_error("FLUX chunked plans require FLUX.2 preprocessor weights");
+    }
+    parts.denoiser = plans.load(backend, denoiser_section_name, effective_denoiser_options);
+    parts.vae = plans.load(backend, "vae.plan", options);
 
     const auto text_encoder_count =
-        nlohmann::json::parse(json).at("num_text_encoders").get<std::int32_t>();
-    if (text_encoder_count <= 0)
-        throw std::runtime_error("text_encoder_count must be positive");
-    for (std::int32_t index = 0; index < text_encoder_count; ++index) {
-        const std::string label = "text_encoder." + std::to_string(index) + ".plan";
-        const auto plan = bundle.read_section(label);
+        flux::profile_int(nlohmann::json::parse(json).at("num_text_encoders"), "num_text_encoders");
+    if (text_encoder_count <= 0 || text_encoder_count > 2)
+        throw std::runtime_error("FLUX requires one or two text encoders");
+    for (std::int32_t index = 0; index < text_encoder_count; ++index)
         parts.text_encoders.push_back(
-            load_trt_module_from_plan(backend, &plan, label.c_str(), options));
-    }
+            plans.load(backend, "text_encoder." + std::to_string(index) + ".plan", options));
 
     parts.config = make_diffusion_config(json);
-    const auto* weights = bundle.find_section("preprocessor.weights");
-    if (weights != nullptr && weights->length > 0)
-        parts.weights = parse_preprocessor_weights(bundle.read_section("preprocessor.weights"));
-
+    if (!plans.chunked())
+        load_weights();
     parts.tokenizer = create_tokenizer_from_bundle(bundle);
     return parts;
 }
