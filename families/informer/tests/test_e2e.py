@@ -173,21 +173,33 @@ def reference(root, requests, case):
     return results
 
 
+def _native_paths():
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    binary = Path(os.environ.get("TRTMC_BINARY") or runtime / "trtmc").resolve()
+    assert binary.is_file() and os.access(binary, os.X_OK), f"missing native executable: {binary}"
+    consumer = native_build / "informer_e2e"
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        helper_build = ["cmake", "--build", str(native_build), "--target", "informer_e2e"]
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": helper_build})
+            subprocess.run(helper_build, check=True, timeout=1800)
+    assert consumer.is_file() and os.access(consumer, os.X_OK), f"missing native executable: {consumer}"
+    return runtime, binary, consumer
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.informer.tests.math_check import check_stages
 
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32" and case["attention_seed"] == 0
+    runtime, binary, consumer = _native_paths()
     check_stages()
     root = checkpoint()
-    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "informer_e2e"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "informer"
     requests = fixtures()
+    benchmark_input = Path(__file__).parent / case["inputs"]["request_path"]
+    assert json.loads(benchmark_input.read_text()) == requests[0]
     record_evidence("inputs", dict(manifest=MANIFEST, case=case, requests=requests))
     record_evidence(
         "checkpoint",
@@ -213,7 +225,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(native_build / "informer_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(consumer), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -226,7 +238,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         path = tmp_path / "request.json"
         path.write_text(json.dumps(requests[0]))
         command = [
-            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
+            str(binary),
             "forecast-conditioned",
             str(bundle),
             "--runtime-root",
@@ -242,4 +254,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         )
         assert cli["values"] == actual[0]
         record_evidence("commands", dict(argv=command))
+        # The legacy JSON input can express a fractional mask that the typed byte mask cannot.
+        invalid = dict(requests[0], observed_mask=[0.5] + [1] * 60)
+        path.write_text(json.dumps(invalid))
+        rejection = subprocess.run(command, capture_output=True, text=True, timeout=300)
+        assert rejection.returncode != 0 and not rejection.stdout.strip()
+        assert "mask" in rejection.stderr.lower(), rejection.stderr
     record_evidence("native", actual)

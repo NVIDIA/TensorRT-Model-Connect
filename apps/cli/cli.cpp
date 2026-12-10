@@ -10,6 +10,7 @@
 #include "cli/family_cli.h"
 #include "cli/io.h"
 #include "cli/sdk_dispatch.h"
+#include "conditioned_forecast.h"
 #include "config.h"
 #include "task_runtime.h"
 #include "trtmc/control.hpp"
@@ -1733,78 +1734,19 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         std::ifstream input(require_option(command, "--input"));
         if (!input)
             throw std::invalid_argument("cannot open conditioned forecast JSON");
-        const auto json = nlohmann::json::parse(input);
-        if (!json.is_object())
-            throw std::invalid_argument("conditioned forecast input must be an object");
-        const std::vector<std::string> fields{"past_values",
-                                              "observed_mask",
-                                              "past_time_features",
-                                              "future_time_features",
-                                              "static_categorical_features",
-                                              "static_real_features"};
-        for (const auto& item : json.items())
-            if (std::find(fields.begin(), fields.end(), item.key()) == fields.end())
-                throw std::invalid_argument("unknown conditioned forecast input: " + item.key());
-        const auto numeric_array = [](const nlohmann::json& array, const char* name) {
-            if (!array.is_array() || !std::all_of(array.begin(), array.end(), [](const auto& item) {
-                    return item.is_number();
-                }))
-                throw std::invalid_argument(std::string(name) + " must contain only numbers");
-            auto values = array.get<std::vector<float>>();
-            require_finite(values, name);
-            return values;
-        };
-        const auto values = numeric_array(json.at("past_values"), "past_values");
-        const auto mask =
-            numeric_array(json.value("observed_mask", nlohmann::json::array()), "observed_mask");
-        const auto real = numeric_array(json.value("static_real_features", nlohmann::json::array()),
-                                        "static_real_features");
-        if (values.empty() || (!mask.empty() && mask.size() != values.size()))
-            throw std::invalid_argument(
-                "conditioned forecast past values and mask have incompatible sizes");
-        std::vector<std::int32_t> categorical;
-        const auto categories = json.value("static_categorical_features", nlohmann::json::array());
-        if (!categories.is_array())
-            throw std::invalid_argument("static categorical features must be an array");
-        for (const auto& value : categories) {
-            constexpr auto low = std::numeric_limits<std::int32_t>::min();
-            constexpr auto high = std::numeric_limits<std::int32_t>::max();
-            if (value.is_number_unsigned()) {
-                if (value.get<std::uint64_t>() > static_cast<std::uint64_t>(high))
-                    throw std::invalid_argument("static categorical features must be int32 values");
-            } else if (!value.is_number_integer() || value.get<std::int64_t>() < low ||
-                       value.get<std::int64_t>() > high) {
-                throw std::invalid_argument("static categorical features must be int32 values");
-            }
-            categorical.push_back(value.get<std::int32_t>());
-        }
-        std::vector<float> past, future;
-        auto matrix = [&](const char* name, std::vector<float>& data) {
-            const auto& rows = json.at(name);
-            if (!rows.is_array() || rows.empty() || !rows.at(0).is_array() || rows.at(0).empty())
-                throw std::invalid_argument(std::string(name) + " must be a nonempty matrix");
-            const auto columns = rows.at(0).size();
-            for (const auto& row : rows) {
-                if (!row.is_array() || row.size() != columns)
-                    throw std::invalid_argument(std::string(name) + " must be rectangular");
-                const auto values = numeric_array(row, name);
-                data.insert(data.end(), values.begin(), values.end());
-            }
-            return ForecastFeatureMatrix{{data.data(), data.size()},
-                                         checked_count(rows.size(), name),
-                                         checked_count(columns, name)};
-        };
-        const auto past_matrix = matrix("past_time_features", past);
-        const auto future_matrix = matrix("future_time_features", future);
-        if (past_matrix.rows != checked_count(values.size(), "past values") ||
-            past_matrix.columns != future_matrix.columns)
-            throw std::invalid_argument("conditioned forecast time feature dimensions differ");
-        const ConditionalForecastRequest request{{values.data(), values.size()},
-                                                 {mask.data(), mask.size()},
-                                                 past_matrix,
-                                                 future_matrix,
-                                                 {categorical.data(), categorical.size()},
-                                                 {real.data(), real.size()}};
+        const auto series = app::conditioned_series(nlohmann::json::parse(input));
+        const std::vector<float> mask(series.observed.begin(), series.observed.end());
+        const ConditionalForecastRequest request{
+            {series.history.data(), series.history.size()},
+            {mask.data(), mask.size()},
+            {{series.past.values.data(), series.past.values.size()},
+             series.past.rows,
+             series.past.columns},
+            {{series.future.values.data(), series.future.values.size()},
+             series.future.rows,
+             series.future.columns},
+            {series.categories.data(), series.categories.size()},
+            {series.static_real.data(), series.static_real.size()}};
         const auto result =
             require_interface<IConditionalTimeSeriesForecast>(task).forecast(request);
         require_finite(result.values, "forecast values");

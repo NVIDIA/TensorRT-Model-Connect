@@ -503,6 +503,26 @@ int main(int argc, char** argv) {
         trtmc::LoadOptions options;
         options.runtime_root = root.string();
         auto model = trtmc::Model::load(full.string(), options);
+        const auto conditioned = root / "numeric-cpp-covariates.bundle";
+        bundle(conditioned, TRTMC_TASK_SERIES_AND_COVARIATES_TO_POINT_FORECAST);
+        const float records[] = {0, 2}, past_features[] = {1, 2}, future_features[] = {3, 4},
+                    real_features[] = {0.5F};
+        const int32_t categories[] = {1};
+        const uint8_t observed[] = {0, 1};
+        const trtmc::SeriesAndCovariatesToPointForecastRequest request{
+            trtmc::SeriesHistory::from_flat({records}, {observed}),
+            {{past_features}, 2, 1},
+            {{future_features}, 2, 1},
+            {categories},
+            {real_features}};
+        const auto forecast_result = trtmc::Model::load(conditioned.string(), options)
+                                         .task<trtmc::SeriesAndCovariatesToPointForecast>()
+                                         .run(request);
+        check(forecast_result.view().values.count == 2 &&
+                  forecast_result.view().values.data[1] == 9.5F &&
+                  forecast_result.view().axes.horizon_steps.data[0] == 1,
+              "owned C++ point forecast with covariates");
+        std::filesystem::remove(conditioned);
         regression_values(root, options);
         const float values[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
         const std::uint8_t mask[] = {0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};

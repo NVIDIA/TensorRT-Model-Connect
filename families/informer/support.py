@@ -5,7 +5,7 @@ from tensorrt_model_connect.model_support import family_support
 describe = family_support(
     model_types=("informer",),
     architectures=("InformerForPrediction",),
-    tasks=("conditional_time_series_forecast",),
-    default_task="conditional_time_series_forecast",
+    tasks=("series_and_covariates_to_point_forecast",),
+    default_task="series_and_covariates_to_point_forecast",
     default_precision="fp32",
 )

@@ -347,3 +347,13 @@ ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
 `TextResult`. Each frame carries RGB byte or float storage, an element count,
 height, width, and format. Frame limits, preprocessing, prompting, and model
 execution belong to the family.
+
+### Point forecasts with covariates
+
+`SeriesAndCovariatesToPointForecast` takes the historical values and observation
+mask, past and future feature matrices, and static categorical and real-valued
+features. Matrices use one row per time step. The loaded model declares its
+input profile. The result owns its point values in `[horizon, channel]` order
+and the corresponding horizon offsets. Keep the result alive while reading
+its view. Use `forecast-conditioned --input request.json` with the existing
+flat univariate history and arrays of feature rows.

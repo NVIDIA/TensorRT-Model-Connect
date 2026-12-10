@@ -156,6 +156,7 @@ const TASKS = {
   text_pair_label_classification: ['Text-pair label classification', 'Natural Language Processing', 'text-classification', null],
   text_encoder_decoder_hidden_states: ['Text encoder-decoder hidden states', 'Natural Language Processing', 'feature-extraction', null],
 
+  series_and_covariates_to_point_forecast: ['Point forecasts with covariates', 'Time Series', 'time-series-forecasting', 'forecast-conditioned'],
   series_to_point_forecast: ['Point forecasting', 'Time Series', null, 'forecast'],
   series_to_quantile_forecast: ['Quantile forecasting', 'Time Series', null, 'forecast'],
   series_to_point_and_quantile_forecast: ['Point and quantile forecasting', 'Time Series', null, 'forecast'],
