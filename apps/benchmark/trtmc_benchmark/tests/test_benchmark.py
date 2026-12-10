@@ -661,6 +661,76 @@ def test_pose_replay_requires_explicit_crop_query_and_input_geometry(latent_asse
         resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
 
 
+@pytest.mark.parametrize("task,operation", [
+    ("pose_hypotheses_crops_to_refined_poses", "refine_pose"), ("crop_pose_tracking", "track_pose"),
+])
+def test_external_pose_records_complete_a_testcase_without_rendered_assets(
+    task: str, operation: str, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/pose.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({
+        "name": "pose", "family": "example", "task": task, "bundle": "pose.bundle",
+        "precision": "fp32", "testcases": [{"name": "external-crops"}],
+    }))
+    bundle = tmp_path / "pose.bundle"
+    bundle.touch()
+    args = ["run", "--model", "pose", "--manifest-root", str(root), "--bundle", str(bundle),
+            "--no-build", "--dry-run"]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)[0]["request_error"]
+    asset = tmp_path / "crop.f32"
+    asset.touch()
+    batch = {"stage": "refinement", "iteration": 0, "shape": [1, 1, 1, 6], "pose_independent": True,
+             "rendered_path": asset.name, "observed_path": asset.name}
+    records = []
+    for name in ("first", "second"):
+        poses = tmp_path / f"{name}.f32"
+        poses.touch()
+        initial = {"candidate_poses_path": poses.name, "hypothesis_count": 1, "mesh_diameter_meters": 1.0,
+                   "crop_batches": [batch]}
+        request = ({"initialization": initial, "updates": [{"crop_batches": [batch]}]}
+                   if operation == "track_pose" else initial)
+        records.append({"name": name, "request": request})
+    data = tmp_path / "requests.json"
+    data.write_text(json.dumps(records))
+    assert main([*args, "--data", str(data), "--sweep", "measurement.warmup=0,2"]) == 0
+    cases = json.loads(capsys.readouterr().out)
+    assert [c["name"].split("/")[-1] for c in cases] == ["first", "second"] * 2
+    assert [c["measurement"]["warmup"] for c in cases] == [0, 0, 2, 2]
+    for case in cases:
+        assert case["operation"] == operation and case["measurement"]["iterations"] == 5
+        assert "request_error" not in case and case["testcase"] == "external-crops"
+        payload = case["request"].get("initialization", case["request"])
+        assert payload["candidate_poses_path"] == str(tmp_path / (case["name"].split("/")[-1] + ".f32"))
+        assert payload["crop_batches"][0]["rendered_path"] == str(asset)
+
+    data.write_text(json.dumps([records[0], {"name": "incomplete", "request": {}}]))
+    with pytest.raises(SystemExit):
+        main([*args, "--data", str(data)])
+    assert "requires" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main([*args, "--data", str(data), "--operation", "generate"])
+    assert "cannot run operation" in capsys.readouterr().err
+
+    if operation == "refine_pose":
+        available = json.loads(manifest.read_text())
+        complete = dict(records[0]["request"])
+        complete["candidate_poses_path"] = str(tmp_path / "first.f32")
+        complete["crop_batches"] = [{**batch, "rendered_path": str(asset), "observed_path": str(asset)}]
+        available["testcases"][0]["inputs"] = complete
+        manifest.write_text(json.dumps(available))
+        assert main(args) == 0
+        original = json.loads(capsys.readouterr().out)[0]
+        data.write_text(json.dumps({"mesh_diameter_meters": 2.0}))
+        assert main([*args, "--data", str(data)]) == 0
+        merged = json.loads(capsys.readouterr().out)[0]
+        assert merged["request"] == {**original["request"], "mesh_diameter_meters": 2.0}
+        assert original["measurement"] == merged["measurement"]
+
+
+
 def test_tracking_and_pose_rates_count_actual_output_units() -> None:
     masks = reduce_metrics("track_masks", [{"runtime_e2e_wall_ms": 100.0, "tracked_frames": 5, "mask_elements": 30}])
     assert masks["frames_per_s"] == 50.0 and masks["mask_elements_per_s"] == 300.0
