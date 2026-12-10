@@ -159,7 +159,13 @@ def _attention(g, cfg, weights, prefix, normed, caches, mask, positions, tables)
     q = _rope(g, q, heads, width, tables, positions, width)
     k = _rope(g, k, kv_heads, width, tables, positions, width)
     keys = g.net.add_concatenation([caches[0], k])
-    values = g.net.add_concatenation([caches[1], v])
+    # Stale value rows must be zero before the weighted reduction: zero probability
+    # multiplied by an infinite stale value still propagates a NaN.
+    first_position = g.net.add_slice(positions, (0, 0), (1, 1), (1, 1)).get_output(0)
+    cache_rows = g.const(np.arange(caches[1].shape[0], dtype=np.int32)[:, None])
+    live = g.ew(cache_rows, first_position, _EW.LESS)
+    live_values = g.net.add_select(live, caches[1], g.scalar(0.0, 2)).get_output(0)
+    values = g.net.add_concatenation([live_values, v])
     keys.axis = values.axis = 0
 
     # Keep grouped keys and values compact, broadcasting each across its query group.

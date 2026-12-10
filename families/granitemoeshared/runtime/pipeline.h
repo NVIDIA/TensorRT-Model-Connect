@@ -59,6 +59,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     std::unique_ptr<Tokenizer> tokenizer_;
     PipelineConfig config_;
     bool decode_bound_{false};
+    bool stream_failed_{false};
     std::atomic<bool> active_{false};
 };
 

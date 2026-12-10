@@ -98,3 +98,35 @@ def test_feed_forward_sums_routed_and_shared_experts_for_each_token():
     shared = np.array([[-40, 80], [-80, 160]], np.float32)
     actual = _run(x, lambda graph, tensor: _feed_forward(graph, cfg, weights, "layer", tensor))
     np.testing.assert_allclose(actual, routed + shared, rtol=0, atol=1e-4)
+
+
+def test_attention_excludes_nonfinite_stale_cache_rows():
+    from families.granitemoeshared.graph import _attention
+
+    cfg = SimpleNamespace(
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        head_dim=2,
+        hidden_size=2,
+        attention_multiplier=1.0,
+    )
+    weights = {
+        "layer.q_proj": np.zeros((2, 2), np.float32),
+        "layer.k_proj": np.zeros((2, 2), np.float32),
+        "layer.v_proj": np.eye(2, dtype=np.float32),
+        "layer.o_proj": np.eye(2, dtype=np.float32),
+    }
+
+    def define(g, x):
+        keys = g.const(np.zeros((2, 2), np.float32))
+        values = g.const(np.array([[2.0, 4.0], [np.inf, -np.inf]], np.float32))
+        mask = g.const(np.array([[[[0.0, -1.0e4, 0.0]]]], np.float32))
+        position = g.const(np.array([[1]], np.int32))
+        tables = (g.const(np.ones((3, 1), np.float32)), g.const(np.zeros((3, 1), np.float32)))
+        result, _, _ = _attention(
+            g, cfg, weights, "layer", x, (keys, values), mask, position, tables
+        )
+        return result
+
+    actual = _run(np.array([[4.0, 8.0]], np.float32), define)
+    np.testing.assert_array_equal(actual, [[3.0, 6.0]])

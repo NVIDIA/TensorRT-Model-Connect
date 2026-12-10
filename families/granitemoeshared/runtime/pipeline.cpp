@@ -69,7 +69,7 @@ TextGenerationConfig text_config(internal::ConfigView supplied) {
     cfg.temperature = number("temperature");
     cfg.top_p = number("top_p");
     cfg.min_p = number("min_p");
-    if (cfg.max_new_tokens <= 0 || cfg.top_k < 0 || cfg.top_p > 1 || cfg.min_p > 1)
+    if (cfg.max_new_tokens <= 0 || cfg.top_k < 0 || cfg.seed < -1 || cfg.top_p > 1 || cfg.min_p > 1)
         throw internal::ConfigError("GraniteMoEShared generation config is out of range");
     return cfg;
 }
@@ -105,6 +105,12 @@ double elapsed_ms(std::chrono::steady_clock::time_point since) {
         .count();
 }
 
+void require_finite_logits(const std::vector<float>& logits) {
+    if (!std::all_of(logits.begin(), logits.end(),
+                     [](float value) { return std::isfinite(value); }))
+        throw std::runtime_error("GraniteMoEShared engine returned non-finite logits");
+}
+
 void copy_logits(const TensorMap& outputs, std::int32_t vocab, std::vector<float>& logits) {
     const auto it = outputs.find("logits");
     if (it == outputs.end() || it->second.data == nullptr ||
@@ -113,9 +119,7 @@ void copy_logits(const TensorMap& outputs, std::int32_t vocab, std::vector<float
         throw std::runtime_error("GraniteMoEShared engine returned no [1, vocab] float32 logits");
     logits.resize(static_cast<std::size_t>(vocab));
     std::memcpy(logits.data(), it->second.data, logits.size() * sizeof(float));
-    if (!std::all_of(logits.begin(), logits.end(),
-                     [](float value) { return std::isfinite(value); }))
-        throw std::runtime_error("GraniteMoEShared engine returned non-finite logits");
+    require_finite_logits(logits);
 }
 
 } // namespace
@@ -149,6 +153,8 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
     const auto cfg = text_config(config);
     reject_unsupported(cfg);
     Lease lease(active_);
+    if (stream_failed_)
+        throw std::runtime_error("GraniteMoEShared cannot reuse a failed CUDA stream");
     require_live_profiles(prefill_->ok(), decode_->ok());
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
         if (cfg.max_new_tokens >= cache_->max_length())
@@ -196,7 +202,7 @@ void Pipeline::prefill(const std::vector<std::int32_t>& input_ids, std::vector<f
         token.dtype = DType::kInt32;
         inputs["token_id"] = token;
         cache_->prepare(inputs, rows);
-        const TensorMap outputs = prefill_->forward(inputs);
+        prefill_->forward_async(inputs);
         for (std::int32_t layer = 0; layer < config_.num_layers; ++layer) {
             const auto index = static_cast<std::size_t>(layer);
             present_k[index] = prefill_->device_ptr(layer_tensor_name("present_k", layer));
@@ -206,8 +212,22 @@ void Pipeline::prefill(const std::vector<std::int32_t>& input_ids, std::vector<f
                     "GraniteMoEShared prefill context has no present K/V output");
         }
         cache_->append(present_k, present_v, rows);
-        if (start + rows == total)
-            copy_logits(outputs, config_.vocab_size, logits);
+        // Complete enqueued work before reusing the host positions and mask.
+        prefill_->sync();
+        if (start + rows == total) {
+            const void* output = prefill_->device_ptr("logits");
+            if (output == nullptr ||
+                prefill_->tensor_shape("logits") !=
+                    std::vector<std::int64_t>{1, config_.vocab_size} ||
+                prefill_->tensor_dtype("logits") != DType::kFloat32)
+                throw std::runtime_error(
+                    "GraniteMoEShared engine returned no [1, vocab] float32 logits");
+            logits.resize(static_cast<std::size_t>(config_.vocab_size));
+            if (cudaMemcpy(logits.data(), output, logits.size() * sizeof(float),
+                           cudaMemcpyDeviceToHost) != cudaSuccess)
+                throw std::runtime_error("GraniteMoEShared prefill logits transfer failed");
+            require_finite_logits(logits);
+        }
     }
 }
 
@@ -286,7 +306,7 @@ TextResult Pipeline::generate_tokens(const std::vector<std::int32_t>& input_ids,
             const double decode_ms = elapsed_ms(decode_start);
             return TextResult(tokenizer_->decode(generated), generated, prefill_ms, decode_ms);
         },
-        [&] { (void)cudaStreamSynchronize(decode_->stream()); });
+        [&] { stream_failed_ = cudaStreamSynchronize(decode_->stream()) != cudaSuccess; });
 }
 
 } // namespace trtmc::granitemoeshared
