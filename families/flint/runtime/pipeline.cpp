@@ -215,6 +215,7 @@ class Pipeline final : public ITextGeneration, public internal::IModel, public D
         for (std::size_t i = 0; i < types_.size(); ++i)
             layers_.push_back(load(plans[i]));
         head_ = load(plans.back());
+        validate_engines();
         allocate_device_state();
         continuation_ = std::make_unique<Continuation>(
             *tokenizer_, vocab_, limit_,
@@ -323,6 +324,31 @@ class Pipeline final : public ITextGeneration, public internal::IModel, public D
                 throw std::runtime_error("invalid Flint layer cache output shape");
     }
 
+    void validate_engines() {
+        capacities_.resize(layers_.size());
+        for (std::size_t i = 0; i < layers_.size(); ++i) {
+            auto& module = *layers_[i];
+            require(module, "hidden", DType::kBFloat16, true);
+            require(module, "hidden_out", DType::kBFloat16, false);
+            require(module, "mask", DType::kFloat32, true);
+            for (const auto* name : {"past_k", "past_v"})
+                require(module, name, DType::kBFloat16, true);
+            for (const auto* name : {"present_k", "present_v"})
+                require(module, name, DType::kBFloat16, false);
+            const auto max = module.input_profile_shape("past_k", 0, ProfileShapeSelector::kMax);
+            if (max.size() != 3 || max[0] != heads_ || max[2] != dim_ || max[1] < 1 ||
+                max[1] != (types_[i] == "sliding_attention" ? std::min(limit_, window_) : limit_))
+                throw std::runtime_error("Flint engine has an invalid KV cache profile");
+            validate_layer(module, max[1], types_[i] == "sliding_attention");
+            capacities_[i] = max[1];
+        }
+        require(*head_, "hidden", DType::kBFloat16, true);
+        require(*head_, "logits", DType::kFloat32, false);
+        if (head_->tensor_shape("hidden") != std::vector<int64_t>{1, hidden_} ||
+            head_->tensor_shape("logits") != std::vector<int64_t>{1, vocab_})
+            throw std::runtime_error("Flint head engine has an invalid logits shape");
+    }
+
     // Device buffers are sized once from the engines' maximum cache length and
     // stay bound across requests. Only the KV ping-pong addresses change.
     void allocate_device_state() {
@@ -349,33 +375,15 @@ class Pipeline final : public ITextGeneration, public internal::IModel, public D
                                    stream),
                    "position upload");
         caches_.resize(layers);
-        capacities_.resize(layers);
         for (std::size_t i = 0; i < layers; ++i) {
             auto& module = *layers_[i];
-            require(module, "hidden", DType::kBFloat16, true);
-            require(module, "hidden_out", DType::kBFloat16, false);
-            require(module, "mask", DType::kFloat32, true);
-            for (const auto* name : {"past_k", "past_v"})
-                require(module, name, DType::kBFloat16, true);
-            for (const auto* name : {"present_k", "present_v"})
-                require(module, name, DType::kBFloat16, false);
-            const auto max = module.input_profile_shape("past_k", 0, ProfileShapeSelector::kMax);
-            if (max.size() != 3 || max[0] != heads_ || max[2] != dim_ || max[1] < 1 ||
-                max[1] > limit_)
-                throw std::runtime_error("Flint engine has an invalid KV cache profile");
-            validate_layer(module, max[1], types_[i] == "sliding_attention");
-            capacities_[i] = max[1];
             for (auto* pair : {&caches_[i].k, &caches_[i].v})
                 for (auto& buffer : *pair)
-                    buffer = device_tensor({heads_, max[1] + 1, dim_}, DType::kBFloat16, stream);
+                    buffer =
+                        device_tensor({heads_, capacities_[i] + 1, dim_}, DType::kBFloat16, stream);
             bind(module, "hidden", hiddens_[i % 2].data());
             bind(module, "hidden_out", hiddens_[(i + 1) % 2].data());
         }
-        require(*head_, "hidden", DType::kBFloat16, true);
-        require(*head_, "logits", DType::kFloat32, false);
-        if (head_->tensor_shape("hidden") != std::vector<int64_t>{1, hidden_} ||
-            head_->tensor_shape("logits") != std::vector<int64_t>{1, vocab_})
-            throw std::runtime_error("Flint head engine has an invalid logits shape");
         logits_ = device_tensor({1, vocab_}, DType::kFloat32, stream);
         bind(*head_, "hidden", hiddens_[layers % 2].data());
         bind(*head_, "logits", logits_.data());

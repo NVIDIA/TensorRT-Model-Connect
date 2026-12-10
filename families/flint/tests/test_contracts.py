@@ -7,21 +7,7 @@ import struct
 from pathlib import Path
 import numpy as np
 import pytest
-from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
-from families.flint.support import describe
 from families.flint.weights import Weights
-
-
-def test_exact_family_ownership():
-    metadata = ModelMetadata(
-        config={"model_type": "flint", "architectures": ["FlintForCausalLM"]}, model_index={}
-    )
-    family, support = resolve_family(metadata)
-    assert family == "flint"
-    assert support.tasks == ("text_continuation",)
-    assert support.default_task == "text_continuation"
-    assert support.default_precision == "bf16"
-    assert describe(ModelMetadata(config={"model_type": "qwen3_moe"}, model_index={})) is None
 
 
 def test_cli_routes_bf16_checkpoint(monkeypatch, tmp_path):

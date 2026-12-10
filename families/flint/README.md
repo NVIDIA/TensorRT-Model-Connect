@@ -20,14 +20,17 @@ trtmc build RecursiveSI/flint -o flint.bundle --max-sequence-length 1024
 Both C11 and C++17 can run `text_continuation` v1 on new bundles and on existing
 `text_generation` bundles. Pass UTF-8 text or a prepared sequence of vocabulary
 IDs. For a single user message, set `use_chat_template` to true and optionally
-supply `system_prompt`. Prepared IDs contain their own framing. The family’s
+supply `system_prompt`. The typed API accepts up to 1 MiB of combined system and
+user text before templating. The same transport limit applies to raw input if
+the tokenizer can discard byte sequences. Prepared IDs contain their own framing. The family’s
 native logit trace remains available for its checkpoint oracle.
 
 The native default is greedy generation with a 128-token budget. A zero budget
 returns an empty suffix for a valid nonempty prefix. The prompt and budget must
 fit the built context. `temperature`, `top_k`, `top_p`, `min_p` and `seed` select
 the sampler. A negative `eos_token_id` uses all four end tokens from the pinned
-checkpoint. The public result owns the generated IDs, decoded suffix and timing.
+checkpoint. As with the native interface, a nonnegative override outside the
+vocabulary never matches, so generation can run to the requested budget. The public result owns the generated IDs, decoded suffix and timing.
 
 ## Quantization
 

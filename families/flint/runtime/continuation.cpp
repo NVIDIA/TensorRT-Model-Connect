@@ -24,7 +24,8 @@ Span<const ConfigField> fields() {
         {"seed", ConfigKind::I64, ConfigValue{std::int64_t{-1}},
          "Sampling seed; negative selects the family default"},
         {"eos_token_id", ConfigKind::I64, ConfigValue{std::int64_t{-1}},
-         "End token override; negative uses all checkpoint end tokens"},
+         "End token override; negative uses checkpoint end tokens, out-of-vocabulary never "
+         "matches"},
         {"use_chat_template", ConfigKind::Bool, ConfigValue{false},
          "Frame a single user message for generation"},
         {"system_prompt", ConfigKind::String, ConfigValue{std::string_view{}},
@@ -160,7 +161,15 @@ TextResult Continuation::run(const internal::TextContinuationRequest& request,
     if (!system.empty() && !cfg.use_chat_template)
         throw internal::ConfigError("system_prompt requires use_chat_template");
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        validate_string(*text);
         validate_string(system);
+        // Templating may remove arbitrary stretches of text. A sparse vocabulary may
+        // also omit unrepresentable pieces, so these borrowed inputs need their own bound.
+        constexpr std::size_t max_transport_bytes = 1024 * 1024;
+        if ((cfg.use_chat_template || tokenizer_.maximum_bytes_per_token() == 0) &&
+            (text->size() > max_transport_bytes ||
+             system.size() > max_transport_bytes - text->size()))
+            throw std::invalid_argument("Flint borrowed prompt exceeds the 1 MiB transport limit");
         if (!system.empty())
             cfg.system_prompt = system;
         return generate(*text, cfg);
