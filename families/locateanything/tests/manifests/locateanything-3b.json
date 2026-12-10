@@ -4,7 +4,7 @@
   "hf_revision": "c32291ca5e996f5a7a485845b4f57a233936bba0",
   "bundle": "locateanything-3b.bundle",
   "family": "locateanything",
-  "task": "vision_language_generation",
+  "task": "images_text_to_text",
   "precision": "fp16",
   "testcases": [
     {

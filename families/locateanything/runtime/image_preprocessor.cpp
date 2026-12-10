@@ -79,7 +79,7 @@ static bool normalize_to_chw(const std::vector<unsigned char>& resized, int targ
 // Load strategies
 // ---------------------------------------------------------------------------
 
-static LoadedImage load_resize_normalize(const runtime::adapters::io::DecodedImage& image,
+static LoadedImage load_resize_normalize(const LocateAnythingRgbView& image,
                                          const LocateAnythingPreprocessConfig& config) {
     LoadedImage loaded;
 
@@ -111,7 +111,7 @@ static LoadedImage load_resize_normalize(const runtime::adapters::io::DecodedIma
 }
 
 // Center-crop to square, then resize + normalize.
-static LoadedImage load_crop_resize_normalize(const runtime::adapters::io::DecodedImage& image,
+static LoadedImage load_crop_resize_normalize(const LocateAnythingRgbView& image,
                                               const LocateAnythingPreprocessConfig& config) {
     LoadedImage loaded;
 
@@ -154,7 +154,7 @@ static LoadedImage load_crop_resize_normalize(const runtime::adapters::io::Decod
 
 // Aspect-ratio-preserving resize + zero-pad to square, then normalize.
 static LoadedImage
-load_aspect_preserve_resize_normalize(const runtime::adapters::io::DecodedImage& image,
+load_aspect_preserve_resize_normalize(const LocateAnythingRgbView& image,
                                       const LocateAnythingPreprocessConfig& config) {
     LoadedImage loaded;
 
@@ -206,9 +206,8 @@ load_aspect_preserve_resize_normalize(const runtime::adapters::io::DecodedImage&
 
 // Aspect-ratio-preserving resize + center-pad with mean color, then normalize.
 // Matches PIL ImageOps.pad(image, (size, size), color=mean*255).
-static LoadedImage
-load_pad_center_resize_normalize(const runtime::adapters::io::DecodedImage& image,
-                                 const LocateAnythingPreprocessConfig& config) {
+static LoadedImage load_pad_center_resize_normalize(const LocateAnythingRgbView& image,
+                                                    const LocateAnythingPreprocessConfig& config) {
     LoadedImage loaded;
 
     if (image.empty()) {
@@ -368,7 +367,7 @@ preprocess_patchify_chw(const LoadedImage& loaded, const LocateAnythingPreproces
 // Dispatcher
 // ---------------------------------------------------------------------------
 
-using LoadImageFn = LoadedImage (*)(const runtime::adapters::io::DecodedImage& image,
+using LoadImageFn = LoadedImage (*)(const LocateAnythingRgbView& image,
                                     const LocateAnythingPreprocessConfig& config);
 
 using PreprocessImageFn = LocateAnythingPreprocessedImage (*)(
@@ -397,7 +396,7 @@ static PreprocessDispatch resolve_preprocess_dispatch(const std::string& preproc
 }
 
 static LocateAnythingPreprocessedImage
-run_preprocess_dispatch(const runtime::adapters::io::DecodedImage& image,
+run_preprocess_dispatch(const LocateAnythingRgbView& image,
                         const LocateAnythingPreprocessConfig& config,
                         const PreprocessDispatch& dispatch) {
     LoadedImage loaded = dispatch.load_fn(image, config);
@@ -408,8 +407,8 @@ run_preprocess_dispatch(const runtime::adapters::io::DecodedImage& image,
 }
 
 LocateAnythingPreprocessedImage
-locateanything_preprocess_decoded_image(const runtime::adapters::io::DecodedImage& image,
-                                        const LocateAnythingPreprocessConfig& config) {
+locateanything_preprocess_rgb(const LocateAnythingRgbView& image,
+                              const LocateAnythingPreprocessConfig& config) {
     const auto dispatch = resolve_preprocess_dispatch(config.preprocessor_type);
     if (dispatch.warn_unknown_type) {
         std::cerr << "[trtmc] WARNING: Unknown preprocessor_type \"" << config.preprocessor_type
@@ -417,6 +416,13 @@ locateanything_preprocess_decoded_image(const runtime::adapters::io::DecodedImag
     }
 
     return run_preprocess_dispatch(image, config, dispatch);
+}
+
+LocateAnythingPreprocessedImage
+locateanything_preprocess_decoded_image(const runtime::adapters::io::DecodedImage& image,
+                                        const LocateAnythingPreprocessConfig& config) {
+    return locateanything_preprocess_rgb(
+        {{image.pixels.data(), image.pixels.size()}, image.width, image.height}, config);
 }
 
 std::string locateanything_format_prompt(const std::string& user_prompt,
@@ -465,6 +471,10 @@ int32_t require_preprocess_int(const nlohmann::json& document, const char* key) 
     const auto& value = require_preprocess_member(document, key);
     if (!value.is_number_integer() && !value.is_number_unsigned())
         throw std::runtime_error(std::string("runtime.json '") + key + "' must be an integer");
+    if (value.is_number_unsigned()
+            ? value.get<std::uint64_t>() > INT32_MAX
+            : value.get<std::int64_t>() < INT32_MIN || value.get<std::int64_t>() > INT32_MAX)
+        throw std::runtime_error(std::string("runtime.json integer exceeds int32: ") + key);
     return value.get<int32_t>();
 }
 
@@ -521,6 +531,14 @@ locateanything_parse_preprocess_config(const std::string& config_text) {
     if (cfg.fixed_image_size <= 0 || cfg.patch_size <= 0 || cfg.merge_size <= 0 ||
         cfg.temporal_patch_size <= 0 || cfg.vision_output_dim <= 0)
         throw std::runtime_error("runtime.json has invalid preprocessing geometry");
+    if (cfg.fixed_image_size > INT32_MAX / 3 / cfg.fixed_image_size ||
+        cfg.fixed_image_size % cfg.patch_size || cfg.num_image_pad_tokens < 1 ||
+        cfg.image_token_str.empty() ||
+        std::any_of(
+            cfg.image_mean, cfg.image_mean + 3, [](float x) { return !std::isfinite(x); }) ||
+        std::any_of(
+            cfg.image_std, cfg.image_std + 3, [](float x) { return !std::isfinite(x) || x <= 0; }))
+        throw std::runtime_error("invalid LocateAnything image grid or normalization");
     if (cfg.interpolation != "nearest" && cfg.interpolation != "bilinear" &&
         cfg.interpolation != "bicubic")
         throw std::runtime_error("runtime.json has unsupported interpolation");

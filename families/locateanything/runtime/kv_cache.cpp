@@ -14,6 +14,22 @@
 #include <stdexcept>
 
 namespace trtmc {
+namespace {
+
+void require_tensor_shape(const ITrtModule& module, const std::string& name,
+                          const std::vector<int64_t>& expected, bool input, DType dtype) {
+    const bool exists = input ? module.has_input(name) : module.has_output(name);
+    if (!exists) {
+        throw std::runtime_error("standard decoder contract is missing " +
+                                 std::string(input ? "input '" : "output '") + name + "'");
+    }
+    if (module.tensor_shape(name) != expected || module.tensor_dtype(name) != dtype) {
+        throw std::runtime_error("standard decoder contract shape or dtype mismatch for '" + name +
+                                 "'");
+    }
+}
+
+} // namespace
 
 LocateanythingKvCache::LocateanythingKvCache(int32_t num_layers, int32_t max_length, int32_t kv_dim,
                                              cudaStream_t stream, DType cache_dtype,
@@ -159,36 +175,49 @@ void LocateanythingKvCache::prepare_bidirectional_step(TensorMap& inputs, int32_
 }
 
 void LocateanythingKvCache::bind_to(ITrtModule& module) {
-    if (names_.cache_k.empty())
-        throw std::runtime_error("locateanything KV cache has no cache tensor names");
-    const auto cache_shape = module.tensor_shape(names_.cache_k.front());
-    const std::vector<int64_t> expected_cache_shape{max_length_, kv_dim_};
-    if (module.input_rank(names_.cache_k.front()) != 2 ||
-        module.input_is_dynamic(names_.cache_k.front()) || cache_shape != expected_cache_shape) {
-        throw std::runtime_error(
-            "locateanything decoder does not match its fixed KV-cache contract");
-    }
-    const int32_t mask_rank = module.input_rank(names_.attention_mask);
-    if (mask_rank != 2)
-        throw std::runtime_error("locateanything decoder has an invalid attention-mask rank");
-
     bound_module_ = &module;
     has_position_input_ = module.has_input(names_.position_id);
+    require_tensor_shape(module, names_.attention_mask, {1, max_length_ + 1}, true,
+                         DType::kFloat32);
+    if (has_position_input_)
+        require_tensor_shape(module, names_.position_id, {1}, true, DType::kInt32);
+    const std::vector<int64_t> cache_shape{max_length_, kv_dim_};
+    const std::vector<int64_t> present_shape{1, kv_dim_};
+
     for (int32_t i = 0; i < num_layers_; ++i) {
-        const auto layer = static_cast<std::size_t>(i);
-        module.bind_external(names_.cache_k[layer], cache_k_[layer].data());
-        module.bind_external(names_.cache_v[layer], cache_v_[layer].data());
-        module.bind_external(names_.present_k[layer], present_k_[layer].data());
-        module.bind_external(names_.present_v[layer], present_v_[layer].data());
+        auto li = static_cast<std::size_t>(i);
+        require_tensor_shape(module, names_.cache_k[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.cache_v[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.present_k[li], present_shape, false, cache_dtype_);
+        require_tensor_shape(module, names_.present_v[li], present_shape, false, cache_dtype_);
+        module.bind_external(names_.cache_k[li], cache_k_[li].data());
+        module.bind_external(names_.cache_v[li], cache_v_[li].data());
+        module.bind_external(names_.present_k[li], present_k_[li].data());
+        module.bind_external(names_.present_v[li], present_v_[li].data());
     }
 }
 
 void LocateanythingKvCache::bind_cache_inputs(ITrtModule& module) {
     has_position_input_ = module.has_input(names_.position_id);
+    const std::vector<int64_t> cache_shape{max_length_, kv_dim_};
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
+        require_tensor_shape(module, names_.cache_k[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.cache_v[li], cache_shape, true, cache_dtype_);
         module.bind_external(names_.cache_k[li], cache_k_[li].data());
         module.bind_external(names_.cache_v[li], cache_v_[li].data());
+    }
+}
+
+void LocateanythingKvCache::check_prefill_outputs(const ITrtModule& module,
+                                                  int32_t sequence_length) const {
+    for (std::size_t layer = 0; layer < names_.present_k.size(); ++layer) {
+        for (const auto& name : {names_.present_k[layer], names_.present_v[layer]}) {
+            const auto shape = module.tensor_shape(name);
+            if (!module.has_output(name) || module.tensor_dtype(name) != cache_dtype_ ||
+                shape.size() != 2 || shape[0] < sequence_length || shape[1] != kv_dim_)
+                throw std::runtime_error("locateanything incompatible prefill KV output: " + name);
+        }
     }
 }
 

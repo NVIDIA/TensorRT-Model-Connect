@@ -5,7 +5,7 @@
 
 #pragma once
 
-// LocateAnythingPipeline: vision-language generation (Qwen2.5-VL, Qwen3-VL, InternVL3, Phi4).
+// LocateAnything groundings and raw text continuations share the text decoder.
 // Composes: vision_encoder ITrtModule + text_decoder ITrtModule + LocateanythingKvCache.
 
 #include "families/locateanything/runtime/image_preprocessor.h"
@@ -13,11 +13,15 @@
 #include "families/locateanything/runtime/kv_cache.h"
 #include "families/locateanything/runtime/sampler.h"
 #include "families/locateanything/runtime/tokenizer.h"
+#include "trtmc/internal/language.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -49,19 +53,26 @@ struct LocateAnythingConfig {
     std::string present_v_pattern{"present_v_{i}"};
 };
 
-class LocateAnythingPipeline final : public ITextGeneration, public IVisionLanguageGeneration {
+class LocateAnythingPipeline final : public ITextGeneration,
+                                     public IVisionLanguageGeneration,
+                                     public internal::IModel,
+                                     public internal::IImagesTextToText,
+                                     public internal::ITextContinuation {
   public:
-    const char* task() const noexcept override { return IVisionLanguageGeneration::kTask; }
+    const char* task() const noexcept override { return primary_task_.c_str(); }
     std::int32_t default_max_new_tokens() const override { return config_.prefill_max_length; }
 
-    LocateAnythingPipeline(std::unique_ptr<ITrtModule> text_decoder,
-                           std::unique_ptr<ITrtModule> vision_encoder,
-                           std::unique_ptr<LocateanythingInferenceState> state,
-                           LocateAnythingConfig config,
-                           LocateAnythingPreprocessConfig vl_preprocess, cudaStream_t stream,
-                           std::shared_ptr<ITokenizer> tokenizer = nullptr,
-                           std::string model_id_str = "",
-                           std::unique_ptr<ITrtModule> prefill = nullptr);
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::ImagesTextToTextRequest&, internal::ConfigView) override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
+
+    LocateAnythingPipeline(
+        std::unique_ptr<ITrtModule> text_decoder, std::unique_ptr<ITrtModule> vision_encoder,
+        std::unique_ptr<LocateanythingInferenceState> state, LocateAnythingConfig config,
+        LocateAnythingPreprocessConfig vl_preprocess, cudaStream_t stream,
+        std::shared_ptr<ITokenizer> tokenizer = nullptr, std::string model_id_str = "",
+        std::unique_ptr<ITrtModule> prefill = nullptr,
+        std::string primary_task = std::string(internal::IImagesTextToText::kTask));
 
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
 
@@ -80,6 +91,12 @@ class LocateAnythingPipeline final : public ITextGeneration, public IVisionLangu
     bool has_vision_encoder() const { return vision_encoder_ != nullptr; }
 
   private:
+    std::mutex generation_mutex_;
+    std::string primary_task_;
+    void validate_prefix(const std::vector<int32_t>& ids) const;
+    TextResult continue_tokens(const std::vector<int32_t>& ids, const TextGenerationConfig& cfg);
+    TextResult ground(const std::vector<int32_t>& ids, const LocateAnythingPreprocessedImage& image,
+                      const TextGenerationConfig& cfg);
     std::unique_ptr<ITrtModule> text_decoder_;
     std::unique_ptr<ITrtModule> prefill_;
     std::unique_ptr<ITrtModule> vision_encoder_;
