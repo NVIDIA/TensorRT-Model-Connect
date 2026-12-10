@@ -25,6 +25,13 @@ Json parse_record(const std::string& document) {
     }
 }
 
+std::size_t decision_capacity(const Json& config, const char* field) {
+    const auto& value = config.at(field);
+    if (!value.is_number_integer() || value < 1 || value > INT32_MAX)
+        throw std::invalid_argument(std::string("invalid Laya bundle capacity: ") + field);
+    return value.get<std::size_t>();
+}
+
 std::vector<float> softmax(const float* values, std::size_t count) {
     if (count == 0)
         throw std::invalid_argument("empty probability distribution");
@@ -70,12 +77,9 @@ class Pipeline final : public DecisionModel {
         config_ = Json::parse(metadata.begin(), metadata.end());
         if (config_.at("precision") != "bf16")
             throw std::invalid_argument("Laya requires BF16 matrix precision");
-        max_batch_ = config_.at("max_batch_size").get<std::size_t>();
-        max_options_ = config_.at("max_options").get<std::size_t>();
-        actions_ = config_.at("num_actions").get<std::size_t>();
-        if (!max_batch_ || max_batch_ > INT32_MAX || !max_options_ || max_options_ > INT32_MAX ||
-            !actions_ || actions_ > INT32_MAX)
-            throw std::invalid_argument("invalid Laya bundle geometry");
+        max_batch_ = decision_capacity(config_, "max_batch_size");
+        max_options_ = decision_capacity(config_, "max_options");
+        actions_ = decision_capacity(config_, "num_actions");
         const auto tokenizer = context.reader.read_section(prefix + "tokenizer.json");
         tokenizer_ = CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), false);
         const auto plan = context.reader.read_section(prefix + "model.plan");
