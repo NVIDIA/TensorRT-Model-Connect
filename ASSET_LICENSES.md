@@ -191,6 +191,9 @@ distributed under the Apache License 2.0 with the rest of the project:
   synthetic test patterns written by the checked-in
   `families/phi4_multimodal/tests/data/dynamic-hd/generate.py` for Dynamic-HD
   preprocessing goldens
+- `families/pp_ocrv5_mobile_rec/tests/data/balance.png` — synthetic OCR text drawn with Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/pp_ocrv5_mobile_rec/tests/data/cafe.png` — synthetic OCR text drawn with DejaVu Sans (https://dejavu-fonts.github.io/License.html)
+- `families/pp_ocrv5_mobile_rec/tests/data/station.png` — synthetic OCR text drawn with Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qianfan_ocr/tests/data/invoice.png` — synthetic OCR text drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qianfan_ocr/tests/data/total.png` — synthetic OCR text drawn with Pillow's
@@ -592,6 +595,17 @@ Commons CC0. This copy is the perspective-corrected and cropped version
 distributed by [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/brick.png).
 See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.brick).
 
+## Middlebury Stereo Aloe images
+
+The EfficientLoFTR test fixtures come from the Middlebury 2006 Aloe stereo
+pair, distributed as sample images in [OpenCV 4.13.0](https://github.com/opencv/opencv/tree/4.13.0/samples/data).
+The [Middlebury dataset page](https://vision.middlebury.edu/stereo/data/)
+grants permission to use and publish these images and requests citation of
+Daniel Scharstein and Chris Pal, *Learning Conditional Random Fields for
+Stereo*, CVPR 2007.
+
+- `families/efficientloftr/tests/data/aloe-left.jpg` is a copy of `aloeL.jpg`.
+- `families/efficientloftr/tests/data/aloe-right.jpg` is a copy of `aloeR.jpg`.
 ## SuperGlue image fixture
 
 The family owns the E2E fixture at `families/superglue/tests/data/astronaut.png`. It is NASA's photograph of astronaut Eileen Collins, distributed in the public domain with [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/astronaut.png). See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.astronaut).
