@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -206,19 +207,21 @@ class _FluxModel:
                 raise NotImplementedError(
                     "FLUX Ulysses context parallelism is supported for FLUX.1 only"
                 )
-            return self._build_flux2_components(
-                model_dir,
-                config,
-                weights,
-                tc=tc,
-                verbose=verbose,
-                fp8_scales=fp8_scales,
-                nvfp4_checkpoint=nvfp4_checkpoint,
-                precision=precision,
-                build_timing=build_timing,
-                parallel_config=parallel_config,
-                max_batch_size=max_batch_size,
-            )
+            with tempfile.TemporaryDirectory(prefix="flux-plans-") as spill_dir:
+                return self._build_flux2_components(
+                    model_dir,
+                    config,
+                    weights,
+                    tc=tc,
+                    spill_dir=spill_dir,
+                    verbose=verbose,
+                    fp8_scales=fp8_scales,
+                    nvfp4_checkpoint=nvfp4_checkpoint,
+                    precision=precision,
+                    build_timing=build_timing,
+                    parallel_config=parallel_config,
+                    max_batch_size=max_batch_size,
+                )
 
         return self._build_flux1_components(
             model_dir,
@@ -510,6 +513,7 @@ class _FluxModel:
         weights: WeightDict,
         *,
         tc: dict,
+        spill_dir: str,
         precision: str = "fp32",
         verbose: bool = False,
         fp8_scales: dict | None = None,
@@ -631,7 +635,6 @@ class _FluxModel:
 
         import gc
         import os
-        import tempfile
 
         dit_plan = None
         _dit_tmp = None
@@ -660,9 +663,10 @@ class _FluxModel:
                         fp8_scales=fp8_scales,
                         parallel_config=parallel.for_rank(rank),
                     )
-                    rank_tmp = tempfile.NamedTemporaryFile(suffix=f".rank{rank}.plan", delete=False)
-                    rank_tmp.write(rank_plan)
-                    rank_tmp.close()
+                    with tempfile.NamedTemporaryFile(
+                        dir=spill_dir, suffix=f".rank{rank}.plan", delete=False
+                    ) as rank_tmp:
+                        rank_tmp.write(rank_plan)
                     _dit_rank_tmps[rank] = rank_tmp.name
                     rank_plan = None  # type: ignore[assignment]
                     gc.collect()
@@ -687,9 +691,8 @@ class _FluxModel:
         # Spill the large DiT plan before building the remaining components so
         # only one TensorRT component build holds plan bytes at a time.
         if not parallel.enabled:
-            _dit_tmp = tempfile.NamedTemporaryFile(suffix=".plan", delete=False)
-            _dit_tmp.write(dit_plan)
-            _dit_tmp.close()
+            with tempfile.NamedTemporaryFile(dir=spill_dir, suffix=".plan", delete=False) as _dit_tmp:
+                _dit_tmp.write(dit_plan)
             dit_plan = None  # type: ignore[assignment]
         gc.collect()
 
@@ -734,9 +737,8 @@ class _FluxModel:
                 )
             text_encoders.append((te_spec["kind"], mistral_plan))
 
-            _te_tmp = tempfile.NamedTemporaryFile(suffix=".plan", delete=False)
-            _te_tmp.write(text_encoders[0][1])  # write plan bytes
-            _te_tmp.close()
+            with tempfile.NamedTemporaryFile(dir=spill_dir, suffix=".plan", delete=False) as _te_tmp:
+                _te_tmp.write(text_encoders[0][1])
             text_encoders[0] = (text_encoders[0][0], None)  # release bytes
             mistral_weights = None  # type: ignore[assignment]
             mistral_plan = None  # type: ignore[assignment]
