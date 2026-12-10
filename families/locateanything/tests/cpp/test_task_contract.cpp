@@ -131,6 +131,14 @@ void check(bool condition, const char* why) {
     if (!condition)
         throw std::runtime_error(why);
 }
+void check_sparse_vocabulary() {
+    const std::string data = R"({"model":{"type":"BPE","vocab":{"a":0},"merges":[]}})";
+    auto tokenizer = CreateBpeTokenizer(data.data(), data.size());
+    check(tokenizer->max_input_bytes_per_token() == 0 &&
+              tokenizer->encode(std::string(1000, 'x') + "a") == std::vector<int32_t>{0},
+          "unmapped source bytes do not impose a token-count bound");
+}
+
 void check_processor_recipe() {
     const nlohmann::json original = {{"preprocessor_type", "patchify_chw"},
                                      {"image_token_id", 6},
@@ -307,6 +315,7 @@ void exercise() {
 } // namespace
 int main() {
     try {
+        check_sparse_vocabulary();
         check_processor_recipe();
         exercise();
         return 0;
