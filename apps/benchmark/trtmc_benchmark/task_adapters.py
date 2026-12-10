@@ -1597,10 +1597,9 @@ def _recorded_frame_request(case: Mapping[str, Any], root: Path) -> dict[str, An
     noise_inputs = inputs if source is case else source
     if source is not case and isinstance(source["noise"], list):
         values = source["noise"]
-        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or
-               not -3.4028234663852886e38 <= v <= 3.4028234663852886e38 for v in values):
-            raise BenchmarkError("record noise must contain finite float32 values")
-        request["noise"] = [float(v) for v in values]
+        if any(type(value) not in (int, float) for value in values):
+            raise BenchmarkError("record noise must contain numbers")
+        request["noise"] = list(values)
     elif "noise" in noise_inputs:
         noise = array("f")
         noise.frombytes(Path(_required_asset(noise_inputs, ("noise",), root, "noise")).read_bytes())
