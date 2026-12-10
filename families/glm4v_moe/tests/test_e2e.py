@@ -349,8 +349,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 .float()
                 .numpy()
             )
+            features = wanted["features"]
             np.testing.assert_allclose(
-                actual, wanted["features"], atol=case["vision_atol"], rtol=case["vision_rtol"]
+                actual, features, atol=case["vision_atol"], rtol=case["vision_rtol"]
+            )
+            relative_rms = np.linalg.norm(actual - features) / np.linalg.norm(features)
+            assert relative_rms <= case["vision_max_relative_rms"], (
+                f"Vision image {i} relative RMS error {relative_rms:.6f} exceeds "
+                f"{case['vision_max_relative_rms']:.6f}"
             )
         del context, engine, trt_runtime, plan
     requests = []

@@ -41,8 +41,9 @@
         "",
         ""
       ],
-      "vision_atol": 0.03125,
+      "vision_atol": 0.125,
       "vision_rtol": 0.015625,
+      "vision_max_relative_rms": 0.04,
       "prompts": [
         "Describe this image.",
         "Name the visible colors.",

@@ -48,6 +48,10 @@ The tests compare native preprocessing, multilingual tokenization, raw and chat
 positions, vision-stage outputs, dense and MoE decoder outputs, exact expert
 selection, FP32 routing, and exact generated tokens and text. Full validation
 also covers repeated requests, invalid-request recovery and CLI output.
+The full-checkpoint vision comparison bounds individual feature errors with
+absolute tolerance `0.125` and relative tolerance `0.015625`. Different BF16
+convolution lowerings produce sparse larger errors that propagate through the
+vision blocks. A 4% relative RMS limit also bounds error across the tensor.
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
