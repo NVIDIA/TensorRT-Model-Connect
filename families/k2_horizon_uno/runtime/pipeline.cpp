@@ -6,6 +6,7 @@
 #include "families/k2_horizon_uno/runtime/pipeline.h"
 
 #include "families/k2_horizon_uno/runtime/chat_template.h"
+#include "families/k2_horizon_uno/runtime/task_config.h"
 #include "trtmc/internal/config.h"
 
 #include <algorithm>
@@ -53,9 +54,11 @@ void validate_generation_inputs(const std::vector<int32_t>& token_ids, int32_t m
 
 K2HorizonUnoTextGenerationPipeline::K2HorizonUnoTextGenerationPipeline(
     std::unique_ptr<ITrtModule> lora_decoder, std::unique_ptr<ITrtModule> base_decoder,
-    std::unique_ptr<K2HorizonUnoKvCache> cache, std::shared_ptr<ITokenizer> tokenizer)
+    std::unique_ptr<K2HorizonUnoKvCache> cache, std::shared_ptr<ITokenizer> tokenizer,
+    std::string primary_task)
     : lora_decoder_(std::move(lora_decoder)), base_decoder_(std::move(base_decoder)),
-      cache_(std::move(cache)), tokenizer_(std::move(tokenizer)) {
+      cache_(std::move(cache)), tokenizer_(std::move(tokenizer)),
+      primary_task_(std::move(primary_task)) {
     validate_pipeline_components(lora_decoder_, base_decoder_, cache_);
     const auto maximum = base_decoder_->input_profile_shape(
         "token_id", base_decoder_->profile_idx(), ProfileShapeSelector::kMax);
@@ -75,6 +78,34 @@ K2HorizonUnoTextGenerationPipeline::K2HorizonUnoTextGenerationPipeline(
     lora_decoder_->enable_cuda_graph();
 }
 
+std::vector<internal::TaskInstance> K2HorizonUnoTextGenerationPipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, k2_horizon_uno::fields)};
+}
+TextResult K2HorizonUnoTextGenerationPipeline::run(const internal::TextContinuationRequest& request,
+                                                   internal::ConfigView options) {
+    const auto cfg = k2_horizon_uno::task_config(options);
+    if (cfg.eos_token_id >= kVocabSize || (cfg.use_chat_template && cfg.eos_token_id >= 0))
+        throw internal::ConfigError("invalid Uno EOS override for the requested mode");
+    if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("Uno text prefix has no storage");
+        return generate(std::string(*text), cfg);
+    }
+    if (cfg.use_chat_template)
+        throw internal::ConfigError("Uno token-ID prefixes must already contain any chat framing");
+    const auto ids = std::get<Span<const int32_t>>(request.prefix);
+    const auto capacity = static_cast<size_t>(cache_->max_length());
+    if (ids.size() > capacity || static_cast<size_t>(cfg.max_new_tokens) > capacity - ids.size())
+        throw internal::ConfigError("Uno prefix and generation exceed the cache capacity");
+    if (!ids.empty() &&
+        (!ids.data() || reinterpret_cast<std::uintptr_t>(ids.data()) % alignof(int32_t)))
+        throw std::invalid_argument("Uno token IDs require aligned storage");
+    std::vector<int32_t> prefix;
+    if (!ids.empty())
+        prefix.assign(ids.begin(), ids.end());
+    return continue_encoded(prefix, cfg);
+}
+
 TextResult K2HorizonUnoTextGenerationPipeline::generate(const std::string& prompt,
                                                         const TextGenerationConfig& cfg) {
     (void)k2_horizon_uno_resolve_generate_config(cfg);
@@ -90,7 +121,14 @@ TextResult K2HorizonUnoTextGenerationPipeline::generate(const std::string& promp
                                     kK2HorizonUnoPublisherChatTemplateFormat, prompt, "high")
                               : prompt;
     const auto input_ids = tokenizer_->encode(effective_prompt);
-
+    return continue_encoded(input_ids, cfg);
+}
+TextResult
+K2HorizonUnoTextGenerationPipeline::continue_encoded(const std::vector<int32_t>& input_ids,
+                                                     const TextGenerationConfig& cfg) {
+    if (!tokenizer_)
+        throw std::runtime_error("Uno requires its bundled tokenizer");
+    const std::lock_guard lock(generation_mutex_);
     last_setup_ms_ = 0.0;
     auto generated = generate_from_ids(input_ids, cfg);
     std::vector<int32_t> new_tokens(generated.token_ids.begin() +
@@ -288,7 +326,9 @@ void K2HorizonUnoTextGenerationPipeline::run_block(const std::vector<int32_t>& t
 
     const TensorMap outputs = decoder.forward(inputs);
     const auto found = outputs.find("logits");
-    if (found == outputs.end() || found->second.dtype != DType::kFloat32 ||
+    if (found == outputs.end() || !found->second.data ||
+        reinterpret_cast<std::uintptr_t>(found->second.data) % alignof(float) ||
+        found->second.dtype != DType::kFloat32 ||
         found->second.shape != std::vector<int64_t>{rows, kVocabSize}) {
         throw std::runtime_error(
             "K2-Horizon-Uno engine must return float32 full logits [S,vocab_size]");

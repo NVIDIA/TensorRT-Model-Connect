@@ -750,13 +750,14 @@ def _load_config(model_dir: Path) -> SimpleNamespace:
 
 
 def _resolve_base_model() -> Path:
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import constants, snapshot_download
 
     return Path(
         snapshot_download(
             repo_id=BASE_MODEL_ID,
             revision=BASE_REVISION,
             allow_patterns=_BASE_ALLOW_PATTERNS,
+            local_files_only=constants.HF_HUB_OFFLINE,
         )
     )
 
@@ -780,8 +781,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("K2-Horizon-Uno does not support tensor parallelism")
     if request.context_parallel_size != 1:
         raise NotImplementedError("K2-Horizon-Uno does not support context parallelism")
-    if request.task != "text_generation":
-        raise ValueError("K2-Horizon-Uno supports only task=text_generation")
+    if request.task not in {"text_continuation", "text_generation"}:
+        raise ValueError("K2-Horizon-Uno requires text_continuation or its legacy text_generation alias")
     if str(request.precision).lower() != "bf16":
         raise ValueError("K2-Horizon-Uno currently supports only BF16 builds")
     if request.backend != "trt":

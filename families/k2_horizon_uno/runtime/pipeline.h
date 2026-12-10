@@ -8,17 +8,22 @@
 #include "families/k2_horizon_uno/runtime/algorithm.h"
 #include "families/k2_horizon_uno/runtime/kv_cache.h"
 #include "families/k2_horizon_uno/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace trtmc {
 
-class K2HorizonUnoTextGenerationPipeline final : public ITextGeneration {
+class K2HorizonUnoTextGenerationPipeline final : public ITextGeneration,
+                                                 public internal::IModel,
+                                                 public internal::ITextContinuation {
   public:
     // lora_decoder runs engine profile 0 (one LoRA mask value per row);
     // base_decoder runs profile 1 (empty mask, LoRA branch skipped). Both are
@@ -26,8 +31,12 @@ class K2HorizonUnoTextGenerationPipeline final : public ITextGeneration {
     K2HorizonUnoTextGenerationPipeline(std::unique_ptr<ITrtModule> lora_decoder,
                                        std::unique_ptr<ITrtModule> base_decoder,
                                        std::unique_ptr<K2HorizonUnoKvCache> cache,
-                                       std::shared_ptr<ITokenizer> tokenizer = nullptr);
+                                       std::shared_ptr<ITokenizer> tokenizer = nullptr,
+                                       std::string primary_task = "text_generation");
 
+    const char* task() const noexcept override { return primary_task_.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
     int32_t default_max_new_tokens() const override { return 128; }
 
@@ -47,6 +56,7 @@ class K2HorizonUnoTextGenerationPipeline final : public ITextGeneration {
         DecodeStats stats;
     };
 
+    TextResult continue_encoded(const std::vector<int32_t>& ids, const TextGenerationConfig& cfg);
     TimedGenResult generate_from_ids(const std::vector<int32_t>& input_ids,
                                      const TextGenerationConfig& cfg);
     TimedGenResult generate_ar(const std::vector<int32_t>& input_ids,
@@ -71,6 +81,8 @@ class K2HorizonUnoTextGenerationPipeline final : public ITextGeneration {
     int32_t prompt_rows_{1};
     std::unique_ptr<K2HorizonUnoKvCache> cache_;
     std::shared_ptr<ITokenizer> tokenizer_;
+    const std::string primary_task_;
+    std::mutex generation_mutex_;
     double last_setup_ms_{0.0};
 };
 
