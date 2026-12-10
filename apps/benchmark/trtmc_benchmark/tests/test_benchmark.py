@@ -854,6 +854,25 @@ def test_external_canonical_media_replaces_legacy_template_asset(task, original,
     assert "requires an audio input" in message or f"asset does not exist: {missing}" in message
 
 
+def test_external_language_controls_override_legacy_adapter_defaults(tmp_path, capsys):
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"name": "external", "family": "example", "task": "text_generation",
+                                    "bundle": "model.bundle", "precision": "fp32",
+                                    "testcases": [{"name": "generate", "prompt": "Hello."}]}))
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    data = tmp_path / "data.json"
+    controls = {"max_new_tokens": 3, "top_k": 4, "seed": 17, "top_p": 0.91}
+    data.write_text(json.dumps([{"request": controls}]))
+    assert main(["run", "--model", "external", "--manifest-root", str(root), "--bundle", str(bundle),
+                 "--data", str(data), "--no-build", "--dry-run", "--sweep", "measurement.warmup=0,2"]) == 0
+    cases = json.loads(capsys.readouterr().out)
+    assert [c["measurement"]["warmup"] for c in cases] == [0, 2]
+    assert all(c["request"][k] == value for c in cases for k, value in controls.items())
+
+
 @pytest.mark.parametrize("bad", [None, 4, "12", [True], [1.25]])
 def test_masked_token_records_require_integer_arrays(bad, tmp_path):
     request = {"token_ids": [1, 2], "attention_mask": [1, 1], "segment_ids": [0, 0],
