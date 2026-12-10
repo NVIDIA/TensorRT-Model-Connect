@@ -538,7 +538,6 @@ class _FluxModel:
         from .flux2_dit_builder import build_flux2_dit_engine, load_flux2_dit_weights
         from .quantization import load_flux2_dit_weights_nvfp4
         from .flux2_dit_tp_builder import build_flux2_dit_engine as build_flux2_dit_tp_engine
-        from .flux_vae_builder import build_flux_vae_decoder_engine
         from .parallel import normalize_parallel_config
 
         parallel = normalize_parallel_config(parallel_config)
@@ -747,6 +746,8 @@ class _FluxModel:
         # 3. VAE decoder (32 latent ch → 3ch image at 8x upsampling)
         # Use identity scaling (1.0/0.0) since BN denorm is handled in C++ runtime
         t0 = time.perf_counter()
+        from .flux_vae_builder import build_flux_vae_decoder_engine
+
         vae_plan = build_flux_vae_decoder_engine(
             vae_dir,
             latent_channels=vae_latent_channels,

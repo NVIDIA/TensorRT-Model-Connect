@@ -6,7 +6,9 @@
 import errno
 import json
 import struct
+import sys
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,21 +18,22 @@ from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC, BundleWriter
 
 @pytest.mark.parametrize(("tp", "fail_on"), [(1, 1), (1, 2), (2, 2)])
 def test_partial_compiler_spill_is_cleaned(tmp_path, monkeypatch, tp, fail_on):
-    from families.flux import (
-        flux2_dit_builder,
-        flux2_dit_tp_builder,
-        mistral_encoder_builder,
-        model,
-    )
+    from families.flux import model
 
-    monkeypatch.setattr(flux2_dit_builder, "load_flux2_dit_weights", lambda *a, **kw: {})
-    monkeypatch.setattr(flux2_dit_builder, "build_flux2_dit_engine", lambda *a, **kw: b"plan")
-    monkeypatch.setattr(flux2_dit_tp_builder, "build_flux2_dit_engine", lambda *a, **kw: b"rank")
-    monkeypatch.setattr(
-        mistral_encoder_builder, "load_mistral_encoder_weights", lambda *a, **kw: {}
+    # Exercise the real spill and cleanup path with generated plan bytes. No graph is compiled.
+    def stub_builder(name, **functions):
+        monkeypatch.setitem(sys.modules, f"families.flux.{name}", SimpleNamespace(**functions))
+
+    stub_builder(
+        "flux2_dit_builder",
+        load_flux2_dit_weights=lambda *args, **kwargs: {},
+        build_flux2_dit_engine=lambda *args, **kwargs: b"plan",
     )
-    monkeypatch.setattr(
-        mistral_encoder_builder, "build_mistral_encoder_engine", lambda *a, **kw: b"text"
+    stub_builder("flux2_dit_tp_builder", build_flux2_dit_engine=lambda *args, **kwargs: b"rank")
+    stub_builder(
+        "mistral_encoder_builder",
+        load_mistral_encoder_weights=lambda *args, **kwargs: {},
+        build_mistral_encoder_engine=lambda *args, **kwargs: b"text",
     )
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     unrelated = tmp_path / "other-build.plan"

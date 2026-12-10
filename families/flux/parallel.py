@@ -8,7 +8,6 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 import numpy as np
-import tensorrt as trt
 
 
 @dataclass(frozen=True)
@@ -81,6 +80,8 @@ def _slice_last_dim(value: np.ndarray, rank: int, size: int) -> np.ndarray:
 def add_all_reduce_sum(network, tensor, tp_size: int):
     if tp_size <= 1:
         return tensor
+    import tensorrt as trt
+
     layer = network.add_dist_collective(
         tensor, trt.CollectiveOperation.ALL_REDUCE, trt.ReduceOperation.SUM, -1, []
     )
