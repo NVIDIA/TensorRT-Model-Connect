@@ -11,7 +11,9 @@ accept the explicit `text_generation` build alias.
 
 The native Task exposes `stop_on_boxed_answer` and `stop_check_interval`
 for dataset evaluation. When enabled, the decoder checks newly generated text
-at the selected interval and stops after a complete boxed answer.
+at the selected interval. It stops after a nonempty, balanced `\boxed{...}`
+answer or a completed `Final answer:` line. A plain answer that still ends
+at the current token boundary can continue until a newline or the checkpoint EOS.
 
 For example, build a text bundle with `trtmc gemma build MODEL -o gemma.bundle`
 and use `trtmc run gemma.bundle --prompt "Hello" --max-new-tokens 8`. C11

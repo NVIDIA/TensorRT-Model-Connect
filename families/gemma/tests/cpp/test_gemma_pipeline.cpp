@@ -44,8 +44,18 @@ class TestTokenizer : public trtmc::ITokenizer {
 
 class BoxedAnswerTokenizer final : public TestTokenizer {
   public:
+    enum class Reply { Box, PlainLine, NestedBox };
+    Reply reply{Reply::Box};
     std::string decode(const std::vector<std::int32_t>& ids) const override {
-        return ids.empty() ? "" : R"(\boxed{4})";
+        if (ids.empty())
+            return {};
+        if (reply == Reply::PlainLine)
+            return ids.size() == 1   ? "Final answer: 1"
+                   : ids.size() == 2 ? "Final answer: 12"
+                                     : "Final answer: 123\n";
+        if (reply == Reply::NestedBox)
+            return ids.size() == 1 ? R"(\boxed{\frac{1})" : R"(\boxed{\frac{1}{2}})";
+        return R"(\boxed{4})";
     }
 };
 
@@ -429,9 +439,9 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
     config.num_layers = 1;
     config.prefill_max_length = 704;
 
+    const auto answer_tokenizer = std::make_shared<BoxedAnswerTokenizer>();
     trtmc::GemmaTextGenerationPipeline pipeline(std::move(decoder), std::move(cache), config,
-                                                std::make_shared<BoxedAnswerTokenizer>(),
-                                                std::move(prefill));
+                                                answer_tokenizer, std::move(prefill));
 
     const auto bindings = pipeline.task_bindings();
     check(bindings.size() == 1 && bindings[0].key.id == "text_continuation",
@@ -510,8 +520,8 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
     check(prefill_stats->shapes["token_id"] == std::vector<int64_t>({700}),
           "prefill receives the complete prompt");
 
-    const auto run_boxed = [&](bool stop, std::int64_t interval) {
-        const trtmc::internal::ConfigEntry controls[]{{"max_new_tokens", std::int64_t{3}},
+    const auto run_boxed = [&](bool stop, std::int64_t interval, std::int64_t budget = 3) {
+        const trtmc::internal::ConfigEntry controls[]{{"max_new_tokens", budget},
                                                       {"eos_token_id", std::int64_t{3}},
                                                       {"stop_on_boxed_answer", stop},
                                                       {"stop_check_interval", interval}};
@@ -520,6 +530,11 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
     check(run_boxed(false, 1) == 3, "disabled boxed-answer stopping reaches budget");
     check(run_boxed(true, 1) == 1, "typed continuation stops at first complete boxed answer");
     check(run_boxed(true, 2) == 2, "typed continuation checks at requested interval");
+    answer_tokenizer->reply = BoxedAnswerTokenizer::Reply::PlainLine;
+    check(run_boxed(true, 1, 4) == 3,
+          "plain final-answer prefixes continue until the complete line");
+    answer_tokenizer->reply = BoxedAnswerTokenizer::Reply::NestedBox;
+    check(run_boxed(true, 1, 4) == 2, "an inner closing brace does not finish a boxed answer");
     cudaStreamDestroy(stream);
     request.max_new_tokens = 6;
     try {

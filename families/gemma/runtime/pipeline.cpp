@@ -32,23 +32,49 @@ bool kv_cache_full(const GemmaInferenceState& state) {
 }
 
 bool contains_boxed_answer(const std::string& text) {
-    const std::string marker = "\\boxed{";
-    const auto start = text.find(marker);
-    if (start == std::string::npos)
-        return false;
-    return text.find('}', start + marker.size()) != std::string::npos;
+    const std::string_view marker = "\\boxed{";
+    auto start = text.find(marker);
+    while (start != std::string::npos) {
+        std::size_t depth = 1;
+        bool content = false;
+        std::size_t i = start + marker.size();
+        for (; i < text.size(); ++i) {
+            const char c = text[i];
+            if (c == '\\' && i + 1 < text.size() &&
+                (text[i + 1] == '{' || text[i + 1] == '}' || text[i + 1] == '\\')) {
+                ++i;
+                content = true;
+            } else if (c == '{') {
+                ++depth;
+            } else if (c == '}') {
+                if (--depth == 0)
+                    break;
+            } else if (!std::isspace(static_cast<unsigned char>(c))) {
+                content = true;
+            }
+        }
+        if (depth)
+            return false;
+        if (content)
+            return true;
+        start = text.find(marker, i + 1);
+    }
+    return false;
 }
 
 bool contains_final_answer(const std::string& text) {
-    const std::string marker = "Final answer:";
+    const std::string_view marker = "Final answer:";
     const auto start = text.find(marker);
     if (start == std::string::npos)
         return false;
-    for (std::size_t i = start + marker.size(); i < text.size(); ++i) {
-        if (!std::isspace(static_cast<unsigned char>(text[i])))
-            return true;
-    }
-    return false;
+    const auto first = text.find_first_not_of(" \t\r\n", start + marker.size());
+    if (first == std::string::npos)
+        return false;
+    const auto end = text.find_first_of("\r\n", first);
+    if (end == std::string::npos)
+        return false; // The decoder may still append digits or words to this line.
+    return std::string_view(text).substr(first, end - first).find("\\boxed{") ==
+           std::string_view::npos;
 }
 
 GemmaTextGenConfig normalize_eos_token_ids(GemmaTextGenConfig config) {
