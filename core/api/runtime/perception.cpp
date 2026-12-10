@@ -181,6 +181,17 @@ struct MasksStorage final : ResultStorage {
     std::vector<trtmc_mask_proposal_v1> proposals;
     trtmc_masks_view_v1 view{};
 };
+struct ForegroundProbabilityStorage final : ResultStorage {
+    explicit ForegroundProbabilityStorage(internal::ForegroundProbabilityMapResult result)
+        : value(std::move(result)), view{matrix_result_view(value.probabilities)} {
+        valid_output(value.probabilities.rows && value.probabilities.columns,
+                     "empty foreground probability map");
+        for (const float p : value.probabilities.values)
+            valid_output(std::isfinite(p) && p >= 0 && p <= 1, "invalid foreground probability");
+    }
+    internal::ForegroundProbabilityMapResult value;
+    trtmc_foreground_probability_map_view_v1 view;
+};
 struct AlphaMatteStorage final : ResultStorage {
     explicit AlphaMatteStorage(internal::AlphaMatteResult result) : value(std::move(result)) {
         view = {matrix_result_view(value.alpha)};
@@ -562,6 +573,22 @@ TRTMC_PERCEPTION_RUN(prior_masks, IImageMaskToMasks, MasksStorage,
 TRTMC_PERCEPTION_RUN(proposals, IImageToMaskProposals, MasksStorage,
                      trtmc_perception_image_request_v1,
                      { return family.run({image_input(in.image)}, options); })
+TRTMC_PERCEPTION_RUN(text_probabilities, IImageTextToForegroundProbabilityMap,
+                     ForegroundProbabilityStorage, trtmc_image_query_request_v1, {
+                         const auto query = string_view(in.text);
+                         require(!query.empty(),
+                                 "foreground probability map requires a text query");
+                         const auto image = image_input(in.image);
+                         require(image.channels == 3, "foreground probability map requires RGB");
+                         if (image.format == internal::ImageFormat::Float32) {
+                             const auto* pixels = static_cast<const float*>(image.data);
+                             for (std::size_t i = 0; i < image.byte_size / sizeof(float); ++i)
+                                 require(std::isfinite(pixels[i]) && pixels[i] >= 0 &&
+                                             pixels[i] <= 1,
+                                         "foreground probability map requires normalized RGB");
+                         }
+                         return family.run({image, query}, options);
+                     })
 TRTMC_PERCEPTION_RUN(text_masks, IImageTextToInstanceMasks, MasksStorage,
                      trtmc_image_query_request_v1,
                      { return family.run({image_input(in.image), string_view(in.text)}, options); })
@@ -699,6 +726,9 @@ TRTMC_PERCEPTION_TABLE(prior_api, trtmc_image_mask_to_masks_api_v1, prior_masks,
                        trtmc_masks_view_v1)
 TRTMC_PERCEPTION_TABLE(proposals_api, trtmc_image_to_mask_proposals_api_v1, proposals, MasksStorage,
                        trtmc_masks_view_v1)
+TRTMC_PERCEPTION_TABLE(text_probabilities_api,
+                       trtmc_image_text_to_foreground_probability_map_api_v1, text_probabilities,
+                       ForegroundProbabilityStorage, trtmc_foreground_probability_map_view_v1)
 TRTMC_PERCEPTION_TABLE(text_masks_api, trtmc_image_text_to_instance_masks_api_v1, text_masks,
                        MasksStorage, trtmc_masks_view_v1)
 TRTMC_PERCEPTION_TABLE(exemplars_api, trtmc_image_box_exemplars_to_instance_masks_api_v1,
@@ -801,6 +831,7 @@ Span<const TaskBinding> perception_task_bindings() noexcept {
         B(IImageBoxToMasks, box_api),
         B(IImageMaskToMasks, prior_api),
         B(IImageToMaskProposals, proposals_api),
+        B(IImageTextToForegroundProbabilityMap, text_probabilities_api),
         B(IImageTextToInstanceMasks, text_masks_api),
         B(IImageBoxExemplarsToInstanceMasks, exemplars_api),
         B(IImageTrimapToAlpha, matting_api),
