@@ -21,6 +21,28 @@ Span<const T> decision_array(const T* data, std::uint64_t count) {
     require(result.empty() || aligned(data), "misaligned decision input array");
     return result;
 }
+// Check each typed address before the shared converter borrows or visits its entries.
+void check_config_storage(const trtmc_config_view_v1* config) {
+    if (!config)
+        return;
+    require(aligned(config), "misaligned decision config header");
+    for (const auto& entry : decision_array(config->entries, config->count)) {
+        const auto& value = entry.value;
+        switch (value.kind) {
+        case TRTMC_CONFIG_I64_LIST:
+            (void)decision_array(value.as.i64_list.data, value.as.i64_list.size);
+            break;
+        case TRTMC_CONFIG_F64_LIST:
+            (void)decision_array(value.as.f64_list.data, value.as.f64_list.size);
+            break;
+        case TRTMC_CONFIG_STRING_LIST:
+            (void)decision_array(value.as.string_list.data, value.as.string_list.size);
+            break;
+        default:
+            break;
+        }
+    }
+}
 std::string_view record_text(trtmc_string_view document) {
     const auto value = string_view(document);
     require(!value.empty(), "a decision record is required");
@@ -106,6 +128,7 @@ trtmc_status TRTMC_CALL run(trtmc_model* model, const Request* request,
                 "aligned decision request and result output are required");
         const std::lock_guard<std::mutex> lock(model_mutex(model));
         auto& family = require_interface<Interface>(model, Interface::kTask);
+        check_config_storage(config);
         const ConvertedConfig options(config);
         validate_task_config(model_owner(model), internal::contract_key<Interface>(),
                              options.view());
