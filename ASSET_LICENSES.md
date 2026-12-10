@@ -155,6 +155,9 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/deepseek_vl/tests/data/blue-square.png` — synthetic blue shape drawn with Pillow
 - `families/deepseek_vl/tests/data/park-sign.png` — synthetic sign drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/deepseek_vl_hybrid/tests/data/blue-circle.png` — synthetic RGB circle drawn with Pillow
+- `families/deepseek_vl_hybrid/tests/data/stop-sign.png` — synthetic sign drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/glm_ocr/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the page the GLM-OCR E2E
   cases read
@@ -184,6 +187,21 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/timm_xception/tests/data/stop.png` — byte-identical copy of
   `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
   class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
+- `families/mgp_str/tests/data/word_house.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_kingdom.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_small.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_tall.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_ticket.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
 - `families/minicpmv4_6/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the text-reading
   E2E cases
@@ -191,6 +209,9 @@ distributed under the Apache License 2.0 with the rest of the project:
   synthetic test patterns written by the checked-in
   `families/phi4_multimodal/tests/data/dynamic-hd/generate.py` for Dynamic-HD
   preprocessing goldens
+- `families/pp_ocrv5_mobile_rec/tests/data/balance.png` — synthetic OCR text drawn with Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/pp_ocrv5_mobile_rec/tests/data/cafe.png` — synthetic OCR text drawn with DejaVu Sans (https://dejavu-fonts.github.io/License.html)
+- `families/pp_ocrv5_mobile_rec/tests/data/station.png` — synthetic OCR text drawn with Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qianfan_ocr/tests/data/invoice.png` — synthetic OCR text drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qianfan_ocr/tests/data/total.png` — synthetic OCR text drawn with Pillow's
@@ -337,6 +358,7 @@ International license:
 - `families/granite_speech5/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/higgs_audio_v2_tokenizer/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/hubert/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/kyutai_speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/mimi/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/moonshine_streaming/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/nemotron3_diarization/tests/data/librispeech-test-clean-6930-75918-0003.wav`
@@ -344,6 +366,7 @@ International license:
 - `families/qwen3_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/sew_d/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/univnet/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/unispeech/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/voxtral/tests/data/librispeech-test-clean-6930-75918-0003.wav`

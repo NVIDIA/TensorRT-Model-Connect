@@ -1,0 +1,29 @@
+{
+  "name": "deepseek-vl-7b-chat",
+  "hf_id": "deepseek-community/deepseek-vl-7b-chat",
+  "hf_revision": "4d6f7f4aad464b5426a5321d176a11da6191ba60",
+  "bundle": "deepseek-vl-7b-chat.bundle",
+  "family": "deepseek_vl_hybrid",
+  "task": "images_text_to_text",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 672,
+  "testcases": [
+    {
+      "name": "deepseek-vl-7b-chat-ocr",
+      "premerge": true,
+      "prompt": "Read the word on the sign. Answer with only the word.",
+      "test_image": "data/stop-sign.png",
+      "max_new_tokens": 8,
+      "expected_text": "STOP"
+    },
+    {
+      "name": "deepseek-vl-7b-chat-color",
+      "premerge": true,
+      "prompt": "What color is the circle? Answer with one word.",
+      "test_image": "data/blue-circle.png",
+      "max_new_tokens": 8,
+      "expected_text": "blue"
+    }
+  ]
+}

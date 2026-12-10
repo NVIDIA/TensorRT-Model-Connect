@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Numeric regression checks for the production normalization graph."""
+
+import numpy as np
+import pytest
+
+
+@pytest.mark.trt
+def test_normalization_preserves_finite_high_magnitude_inputs():
+    import tensorrt as trt
+    import torch
+
+    from families.omnigen.graph import Graph
+
+    logger = trt.Logger(trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    graph = Graph(network, {})
+    values = graph.input("values", (2, 4))
+    graph.output(graph.normalize(values, 2, 1e-6, center=False), "rms")
+    graph.output(graph.normalize(values, 2, 1e-6, center=True), "centered")
+    config = builder.create_builder_config()
+    engine_bytes = builder.build_serialized_network(network, config)
+    assert engine_bytes is not None
+    runtime = trt.Runtime(logger)
+    engine = runtime.deserialize_cuda_engine(engine_bytes)
+    context = engine.create_execution_context()
+
+    samples = np.array([[2e20, -2e20, 0.0, 0.0], [2e20, 2e20, 2e20, 2e20]], dtype=np.float32)
+    inputs = torch.from_numpy(samples).to("cuda")
+    rms = torch.empty_like(inputs)
+    centered = torch.empty_like(inputs)
+    for name, buffer in (("values", inputs), ("rms", rms), ("centered", centered)):
+        assert context.set_tensor_address(name, buffer.data_ptr())
+    stream = torch.cuda.current_stream()
+    assert context.execute_async_v3(stream.cuda_stream)
+    stream.synchronize()
+
+    samples = samples.astype(np.float64)
+    detrended = samples - samples.mean(axis=1, keepdims=True)
+    for actual, reference in ((rms, samples), (centered, detrended)):
+        expected = reference / np.sqrt(np.mean(reference ** 2, axis=1, keepdims=True) + 1e-6)
+        assert np.allclose(actual.cpu().numpy(), expected, atol=3e-6, rtol=0.0)
+
+
+@pytest.mark.trt
+def test_biased_linear_rounds_after_adding_bias():
+    import ml_dtypes
+    import tensorrt as trt
+    import torch
+
+    from families.omnigen.graph import Graph
+
+    logger = trt.Logger(trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    weights = {
+        ("projection.weight", (1, 2)): np.ones((1, 2), dtype=ml_dtypes.bfloat16),
+        ("projection.bias", (1,)): np.array([-1.0], dtype=ml_dtypes.bfloat16),
+    }
+    graph = Graph(network, weights)
+    features = graph.input("features", (1, 1, 2), trt.bfloat16)
+    graph.output(graph.linear(features, "projection", 1), "result")
+    config = builder.create_builder_config()
+    plan = builder.build_serialized_network(network, config)
+    assert plan is not None
+    runtime = trt.Runtime(logger)
+    engine = runtime.deserialize_cuda_engine(plan)
+    context = engine.create_execution_context()
+
+    features = torch.tensor([[[1.0, 2.0 ** -8]]], device="cuda", dtype=torch.bfloat16)
+    result = torch.empty((1, 1, 1), device="cuda", dtype=torch.float32)
+    assert context.set_tensor_address("features", features.data_ptr())
+    assert context.set_tensor_address("result", result.data_ptr())
+    stream = torch.cuda.current_stream()
+    assert context.execute_async_v3(stream.cuda_stream)
+    stream.synchronize()
+    assert result.item() == 2.0 ** -8
