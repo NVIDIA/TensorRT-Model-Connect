@@ -239,8 +239,8 @@ class EdgeTask final : public ITextGeneration,
           runtime_(make_runtime(artifacts_, marker, stream_.get())),
           capacity_(marker.at("max_sequence_length").get<int>()),
           input_limit_(marker.at("max_input_length").get<int>()),
-          raw_prefix_(bundle_raw_prefix(bundle)), chat_format_(bundle_chat_format(bundle)), vocabulary_(vocabulary),
-          primary_(bundle.info().task) {}
+          raw_prefix_(bundle_raw_prefix(bundle)), chat_format_(bundle_chat_format(bundle)),
+          vocabulary_(vocabulary), primary_(bundle.info().task) {}
 
     std::int32_t default_max_new_tokens() const override { return 128; }
 
