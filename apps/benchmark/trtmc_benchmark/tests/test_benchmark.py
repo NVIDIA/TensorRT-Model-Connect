@@ -773,6 +773,53 @@ def test_external_records_supply_nested_task_inputs(task, initial_inputs, field,
     assert "requires" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("task, asset_key", [
+    ("text_prediction_positions_to_token_scores", None),
+    ("images_text_to_text", "image_path"),
+    ("audio_text_to_text", "audio_path"),
+])
+def test_external_token_and_media_payloads_use_real_task_adapters(task, asset_key, tmp_path, capsys):
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    testcase = {"name": "from-data"}
+    if asset_key:
+        testcase["prompt"] = "Describe the input."
+    record = {"name": "external", "family": "example", "task": task, "bundle": "model.bundle",
+              "precision": "fp32", "testcases": [testcase]}
+    manifest.write_text(json.dumps(record))
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    records = []
+    for index in (0, 1):
+        if asset_key:
+            asset = tmp_path / f"asset-{index}"
+            asset.write_bytes(b"fixture")
+            request = {asset_key: str(asset)}
+        else:
+            request = {"token_ids": [10 + index, 20], "attention_mask": [1, 1],
+                       "segment_ids": [0, 0], "prediction_positions": [index]}
+            if index:
+                request["blocked_attention"] = [1, 0]
+        records.append({"name": str(index), "request": request})
+    data = tmp_path / "records.json"
+    data.write_text(json.dumps(records))
+    args = ["run", "--model", "external", "--manifest-root", str(root), "--bundle", str(bundle),
+            "--data", str(data), "--no-build", "--dry-run"]
+    assert main(args) == 0
+    resolved = json.loads(capsys.readouterr().out)
+    assert len(resolved) == len(records)
+    for example, case in zip(records, resolved):
+        for key, value in example["request"].items():
+            assert case["request"][key] == value
+    # Existing outer-level manifest fields still work without a data file.
+    testcase.update(records[-1]["request"])
+    manifest.write_text(json.dumps(record))
+    assert main([x for x in args if x not in ("--data", str(data))]) == 0
+    direct = json.loads(capsys.readouterr().out)[0]["request"]
+    assert all(direct[k] == value for k, value in records[-1]["request"].items())
+
+
 def test_tracking_and_pose_rates_count_actual_output_units() -> None:
     masks = reduce_metrics("track_masks", [{"runtime_e2e_wall_ms": 100.0, "tracked_frames": 5, "mask_elements": 30}])
     assert masks["frames_per_s"] == 50.0 and masks["mask_elements_per_s"] == 300.0
