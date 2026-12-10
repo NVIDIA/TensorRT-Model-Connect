@@ -86,7 +86,7 @@ void LocateAnythingPipeline::validate_text_size(std::size_t bytes) const {
     const auto capacity = state_->max_length();
     if (width && bytes && capacity >= 0 &&
         (bytes - 1) / width >= static_cast<std::size_t>(capacity))
-        throw std::invalid_argument("LocateAnything text cannot fit the bundle token profile");
+        throw internal::ConfigError("LocateAnything text cannot fit the bundle token profile");
 }
 
 void LocateAnythingPipeline::validate_prefix(const std::vector<int32_t>& ids) const {

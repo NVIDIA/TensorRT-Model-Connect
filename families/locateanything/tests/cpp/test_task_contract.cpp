@@ -303,13 +303,20 @@ void exercise() {
     bool rejected_text = false;
     try {
         (void)text.run({std::string_view{too_long}}, {});
-    } catch (const std::invalid_argument&) {
+    } catch (const internal::ConfigError&) {
         rejected_text = true;
     }
     check(rejected_text && dec->calls == before,
           "impossible text reached the tokenizer or decoder");
     parts[1] = internal::TextPartView{too_long};
-    reject();
+    bool rejected_vision = false;
+    try {
+        (void)visual.run(req, {});
+    } catch (const internal::ConfigError&) {
+        rejected_vision = true;
+    }
+    check(rejected_vision && encoder->calls == 0 && dec->calls == before,
+          "overlong image prompt must report capacity before inference");
     parts[1] = internal::TextPartView{"color?"};
     const internal::ConfigEntry one{"max_new_tokens", std::int64_t{1}};
     const auto result = visual.run(req, {&one, 1});
