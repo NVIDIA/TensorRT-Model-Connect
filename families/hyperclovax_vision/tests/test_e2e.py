@@ -18,8 +18,9 @@ TASKS = frozenset({"image_to_spatial_features"})
 MANIFEST = json.loads((Path(__file__).parent / "manifests/hyperclovax-think-32b.json").read_text())
 
 
-def test_official_checkpoint_e2e(pytestconfig, tmp_path):
-    if not _selected(pytestconfig):
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    if not _selected(pytestconfig, case_name):
         pytest.skip("select hyperclovax_vision with an explicit E2E selector")
     import torch
     from PIL import Image
@@ -129,7 +130,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path):
         assert transform["coordinates"] == "image_edges"
 
 
-def _selected(config):
+def _selected(config, case_name):
     models = set()
     for value in config.getoption("--e2e-model") or []:
         models.update(value.split(","))
@@ -145,6 +146,6 @@ def _selected(config):
         cases.update(value.split(","))
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, MANIFEST["name"]}))
-        and (not cases or MANIFEST["name"] in cases)
+        and (not models or bool(models & {FAMILY, case_name}))
+        and (not cases or case_name in cases)
     )

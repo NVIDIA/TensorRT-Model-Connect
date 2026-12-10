@@ -19,7 +19,8 @@ text generation, arbitrary image resizing and video are outside this slice.
 The direct native Task test compares two images with the independent,
 unmodified Transformers 5.2 `Qwen2_5_VisionTransformerPretrainedModel`
 and `torch.nn.Linear` projector, loading the exact pinned checkpoint
-subsets strictly. All weights are qualified at `atol=0.001`, `rtol=0.0001`.
+subsets strictly. The test compares the output feature maps at
+`atol=0.001` and `rtol=0.0001`.
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
