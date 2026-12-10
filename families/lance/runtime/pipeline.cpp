@@ -459,7 +459,6 @@ TextResult LancePipeline::generate(const std::string& prompt, const float* image
     auto decoded = convert_float_to_decoded(image_pixels, image_height, image_width);
     std::lock_guard<std::mutex> lock(generation_mutex_);
     auto ids = tokenizer_->encode(lance_format_prompt(prompt, vl_preprocess_));
-    validate_prefix(ids);
     return generate_image(ids, lance_preprocess_decoded_image(decoded, vl_preprocess_), cfg);
 }
 
@@ -617,6 +616,7 @@ bool LancePipeline::run_vl_prefill_batched(
 
     std::vector<const void*> present_k;
     std::vector<const void*> present_v;
+    kv_cache->check_prefill_outputs(*prefill_, sq);
     if (!gather_vl_prefill_kv_pointers(*prefill_, config_, present_k, present_v))
         return false;
     kv_cache->write_prefill_kv(present_k, present_v, sq);
