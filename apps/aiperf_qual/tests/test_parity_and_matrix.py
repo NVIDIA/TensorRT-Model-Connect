@@ -319,11 +319,15 @@ def test_the_order_check_command_builds_a_missing_bundle_and_skips_a_failed_buil
     monkeypatch.setattr(runner, "order_check", lambda environment, model, out: checked.append(model["model"]) or
                         {"model": model["model"], "status": "within-limit", "order_effect": {}, "largest": 0.0,
                          "problems": []})
+    stale = tmp_path / "order" / "broken" / "order.json"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_text(json.dumps({"model": "broken", "status": "within-limit"}))
     code = cli.main(["order-check", "--environment", str(tmp_path / "env.yaml"), "--profile", "broken", "--profile", "ok",
                      "--out-root", str(tmp_path / "order")])
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
     assert code == 0 and built == ["broken", "ok"] and checked == ["ok"]
     assert lines[0]["status"] == "build-failed" and lines[1]["status"] == "within-limit"
+    assert json.loads(stale.read_text())["status"] == "build-failed"
     assert json.loads((tmp_path / "order" / "ok" / "build.json").read_text())["status"] == "built"
 
 
