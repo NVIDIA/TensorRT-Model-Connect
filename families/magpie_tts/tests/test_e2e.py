@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 import pytest
@@ -171,6 +172,7 @@ def _run_json(
     command: str,
     *arguments: str,
     rank_output_root: Path | None = None,
+    process_evidence: str = "native",
 ) -> dict:
     tp_size = int(manifest["tensor_parallel_size"])
     invocation = [
@@ -221,7 +223,7 @@ def _run_json(
             timeout=int(case.get("runtime_timeout_s", 3600)),
         )
     record_evidence("commands", {"argv": getattr(completed, "args", None)})
-    record_evidence("native", {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
+    record_evidence(process_evidence, {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
     payloads = []
     for line in completed.stdout.splitlines():
         if tp_size > 1:
@@ -244,6 +246,8 @@ def test_tp_audio_launcher_uses_rank_local_output_and_rank_zero_json(
     monkeypatch, tmp_path: Path
 ) -> None:
     captured = {}
+    evidence = {"native": {"num_samples": 1024}}
+    monkeypatch.setattr(sys.modules[__name__], "record_evidence", evidence.__setitem__)
 
     def fake_run(command, **kwargs):
         captured["command"] = command
@@ -264,7 +268,10 @@ def test_tp_audio_launcher_uses_rank_local_output_and_rank_zero_json(
         "--prompt",
         "hello",
         rank_output_root=output_root,
+        process_evidence="stream_native_process",
     ) == {"rank": 0}
+    assert evidence["native"] == {"num_samples": 1024}
+    assert "stdout" in evidence["stream_native_process"]
     command = captured["command"]
     wrapper = command[command.index("bash") + 2]
     assert str(output_root) in command
@@ -490,7 +497,8 @@ def _public_speech(helper, binary, runtime, bundle, manifest, case, tmp_path, na
         output = [] if rank_output else ["--output", str(streamed)]
         _run_json(binary, runtime, bundle, manifest, case, "generate-audio",
                   "--prompt", prompt, "--max-new-tokens", str(streaming_budget), "--seed", str(seed),
-                  "--stream", "true", "--chunk-frames", "16", *output, rank_output_root=rank_output)
+                  "--stream", "true", "--chunk-frames", "16", *output, rank_output_root=rank_output,
+                  process_evidence="stream_native_process")
         if rank_output:
             streamed = rank_output / "rank_0/native.wav"
         assert streamed.is_file() and streamed.stat().st_size > 0 and streamed.stat().st_size % 4 == 0
