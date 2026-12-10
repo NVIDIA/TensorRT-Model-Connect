@@ -192,8 +192,8 @@ def compile_engine(config, weights, capacity, verbose=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("gptj does not support dynamic_kv_cache")
-    if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("gptj requires text_generation, precision=fp32, backend=trt")
+    if request.task not in {"text_continuation", "text_generation"} or request.precision != "fp32" or request.backend != "trt":
+        raise ValueError("gptj requires text continuation, precision=fp32, backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1), ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),

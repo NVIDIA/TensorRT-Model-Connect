@@ -4,7 +4,7 @@
   "hf_revision": "47e169305d2e8376be1d31e765533382721b2cc1",
   "bundle": "gpt-j-6b.bundle",
   "family": "gptj",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "max_sequence_length": 128,

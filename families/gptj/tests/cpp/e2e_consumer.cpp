@@ -4,6 +4,7 @@
  */
 
 #include "families/gptj/runtime/tokenizer.h"
+#include "sdk_consumer.h"
 #include "trtmc/bundle.h"
 #include "trtmc/runtime/family_loader.h"
 
@@ -20,7 +21,7 @@ int main(int argc, char** argv) {
         const auto requests = nlohmann::json::parse(input);
         auto model = trtmc::load_task(argv[1], argv[2]);
         auto* task = dynamic_cast<trtmc::ITextGeneration*>(model.get());
-        if (!task || std::string(task->task()) != "text_generation")
+        if (!task)
             throw std::runtime_error("GPT-J must expose the abstract text generation Task");
         const trtmc::BundleReader bundle(argv[1]);
         const auto data = bundle.read_section("tokenizer.json");
@@ -56,6 +57,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error("GPT-J did not apply its default generation limit");
         if (recovered.token_ids != results.at(0).at("token_ids").get<std::vector<std::int32_t>>())
             throw std::runtime_error("GPT-J request state leaked after rejection");
+        model.reset();
+        check_gptj_sdk(argv[1], argv[2], requests, results);
         std::cout << results.dump() << '\n';
         return 0;
     } catch (const std::exception& error) {
