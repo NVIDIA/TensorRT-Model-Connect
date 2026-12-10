@@ -61,8 +61,8 @@ def validate_request(
         or text.get("hidden_act", "silu") != "silu"
     ):
         raise ValueError("unsupported Molmo2 decoder topology")
-    if task != "vision_language_generation" or backend != "trt":
-        raise ValueError("molmo2 requires task=vision_language_generation and backend=trt")
+    if task not in {"images_text_to_text", "vision_language_generation"} or backend != "trt":
+        raise ValueError("molmo2 requires its image-conditioned generation profile and backend=trt")
     if precision not in {"fp32", "bf16"}:
         raise ValueError("molmo2 supports fp32 or bf16 compute")
     if dynamic_kv_cache:

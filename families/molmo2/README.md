@@ -5,6 +5,18 @@ single-image, greedy vision-language generation. The default build uses BF16,
 one GPU, and a 2,048-token total sequence limit. The checkpoint revision is
 `e28fa28597e5ec5e0cca2201dd8ab33d48bc4a1b`.
 
+New bundles expose `images_text_to_text` as their primary Task and also bind
+`text_continuation`. For an image, pass one user message with an RGB image
+followed by a nonempty prompt. Molmo2 supplies the crop tokens and its one-turn
+chat framing. Pixels may be contiguous HWC bytes or FP32 values in [0, 1].
+For text alone, pass a raw UTF-8 prompt or already formatted input IDs.
+`use_chat_template` applies the checkpoint template to string inputs on the
+text-only Task. Supplied token IDs preserve their original order and BOS.
+Both Tasks return the generated suffix IDs, including a terminal EOS, and the
+decoded answer. Rebuild to write the semantic primary into the bundle header.
+Existing `vision_language_generation` bundles and that explicit build selector
+continue to load.
+
 The family owns the SigLIP vision tower, the ordered `[-3, -9]` feature
 concatenation, masked 2×2 attention pooling, SwiGLU image projection, and the
 36-layer Qwen3-derived text decoder. Image features are added to their token

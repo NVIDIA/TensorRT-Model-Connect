@@ -3,7 +3,7 @@
   "hf_id": "allenai/Molmo2-8B",
   "hf_revision": "e28fa28597e5ec5e0cca2201dd8ab33d48bc4a1b",
   "family": "molmo2",
-  "task": "vision_language_generation",
+  "task": "images_text_to_text",
   "precision": "bf16",
   "quantization": "fp8",
   "tensor_parallel_size": 1,
@@ -13,7 +13,9 @@
   "testcases": [
     {
       "name": "molmo2-fp8-red",
+      "image_path": "data/red.png",
       "premerge": true,
+      "tested_tasks": ["text_continuation"],
       "color": [
         255,
         0,
@@ -28,7 +30,9 @@
     },
     {
       "name": "molmo2-fp8-blue",
+      "image_path": "data/blue.png",
       "premerge": true,
+      "tested_tasks": ["text_continuation"],
       "color": [
         0,
         0,
@@ -44,6 +48,7 @@
     {
       "name": "molmo2-fp8-car",
       "premerge": true,
+      "tested_tasks": ["text_continuation"],
       "test_image": "data/test_img.jpeg",
       "prompt": "What is the main object in this image? Answer with one word.",
       "max_new_tokens": 16
