@@ -847,7 +847,8 @@ Command parse_args(int argc, char** argv) {
             throw std::invalid_argument(option + " may be specified only once");
         const bool optional_negative_prompt =
             command.kind == CommandKind::kGenerateAudioDiffusion && option == "--negative-prompt";
-        command.options.emplace(option, take_value(argc, argv, index, option, optional_negative_prompt));
+        command.options.emplace(option,
+                                take_value(argc, argv, index, option, optional_negative_prompt));
     }
     const int byok_option_count = static_cast<int>(command.options.count("--byok-library") +
                                                    command.options.count("--byok-function") +
@@ -1539,7 +1540,8 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
     case CommandKind::kGenerateAudioDiffusion: {
         AudioDiffusionConfig config;
         config.num_steps = int_option(command, "--num-steps", config.num_steps, 0);
-        config.duration_seconds = float_option(command, "--duration-seconds", config.duration_seconds);
+        config.duration_seconds =
+            float_option(command, "--duration-seconds", config.duration_seconds);
         config.guidance_scale = float_option(command, "--guidance-scale", config.guidance_scale);
         config.seed = int_option(command, "--seed", config.seed, -1);
         if (has_option(command, "--negative-prompt"))
@@ -1551,8 +1553,10 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
             require_option(command, "--prompt"), config);
         require_finite(result.samples, "generated audio");
         io::write_wav(result, path);
-        write_json(output, {{"output", path}, {"sample_rate", result.sample_rate},
-                            {"num_channels", result.num_channels}, {"num_samples", result.samples.size()}});
+        write_json(output, {{"output", path},
+                            {"sample_rate", result.sample_rate},
+                            {"num_channels", result.num_channels},
+                            {"num_samples", result.samples.size()}});
         return EXIT_SUCCESS;
     }
     case CommandKind::kTranscribe: {
