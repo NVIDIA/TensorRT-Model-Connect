@@ -15,7 +15,8 @@ namespace trtmc::hyperclovax_vision {
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> engine, RuntimeConfig config)
     : engine_(std::move(engine)), config_(std::move(config)) {
     if (!engine_ || !engine_->ok() || config_.outputs.empty())
-        throw std::invalid_argument("hyperclovax_vision requires a valid engine and output metadata");
+        throw std::invalid_argument(
+            "hyperclovax_vision requires a valid engine and output metadata");
     validate_hyperclovax_vision_preprocess(config_.preprocess);
     std::set<std::string> names;
     for (const auto& output : config_.outputs) {
@@ -44,8 +45,8 @@ Pipeline::run(const internal::ImageToSpatialFeaturesRequest& request, internal::
         throw std::invalid_argument("hyperclovax_vision requires contiguous float32 RGB input");
     const auto height = static_cast<std::int32_t>(image.height);
     const auto width = static_cast<std::int32_t>(image.width);
-    auto pixels = preprocess_hyperclovax_vision_image(static_cast<const float*>(image.data), height, width,
-                                            config_.preprocess);
+    auto pixels = preprocess_hyperclovax_vision_image(static_cast<const float*>(image.data), height,
+                                                      width, config_.preprocess);
     Tensor input{pixels.data(),
                  {1, 3, config_.preprocess.input_image_h, config_.preprocess.input_image_w},
                  DType::kFloat32};
@@ -62,7 +63,8 @@ Pipeline::run(const internal::ImageToSpatialFeaturesRequest& request, internal::
             config_.preprocess.input_image_w / metadata.stride};
         if (found == outputs.end() || !found->second.data ||
             found->second.dtype != DType::kFloat32 || found->second.shape != expected)
-            throw std::runtime_error("hyperclovax_vision engine returned unusable spatial features");
+            throw std::runtime_error(
+                "hyperclovax_vision engine returned unusable spatial features");
         internal::SpatialFeatureMap map;
         map.name = metadata.name;
         map.channels = metadata.channels;

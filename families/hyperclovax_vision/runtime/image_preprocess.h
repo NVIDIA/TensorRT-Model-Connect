@@ -15,5 +15,5 @@ struct HyperClovaXVisionPreprocessConfig {
 void validate_hyperclovax_vision_preprocess(const HyperClovaXVisionPreprocessConfig&);
 // Native-resolution float32 RGB HWC in [0,1], quantized to uint8 then normalized CHW.
 std::vector<float> preprocess_hyperclovax_vision_image(const float*, std::int32_t, std::int32_t,
-                                             const HyperClovaXVisionPreprocessConfig&);
+                                                       const HyperClovaXVisionPreprocessConfig&);
 } // namespace trtmc::hyperclovax_vision

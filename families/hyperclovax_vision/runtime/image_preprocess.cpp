@@ -13,11 +13,12 @@ void validate_hyperclovax_vision_preprocess(const HyperClovaXVisionPreprocessCon
     if (config.input_image_h <= 0 || config.input_image_h != config.input_image_w ||
         config.image_mean != std::vector<float>{0.48145466F, 0.4578275F, 0.40821073F} ||
         config.image_std != std::vector<float>{0.26862954F, 0.26130258F, 0.27577711F})
-        throw std::invalid_argument("hyperclovax_vision requires the checkpoint square CLIP processor");
+        throw std::invalid_argument(
+            "hyperclovax_vision requires the checkpoint square CLIP processor");
 }
-std::vector<float> preprocess_hyperclovax_vision_image(const float* pixels, std::int32_t height,
-                                             std::int32_t width,
-                                             const HyperClovaXVisionPreprocessConfig& config) {
+std::vector<float>
+preprocess_hyperclovax_vision_image(const float* pixels, std::int32_t height, std::int32_t width,
+                                    const HyperClovaXVisionPreprocessConfig& config) {
     validate_hyperclovax_vision_preprocess(config);
     if (!pixels || height != config.input_image_h || width != config.input_image_w)
         throw std::invalid_argument(
