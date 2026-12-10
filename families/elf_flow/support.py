@@ -33,7 +33,11 @@ def describe(metadata: ModelMetadata) -> FamilySupport | None:
     support = _STATIC(metadata)
     if support is None:
         return None
-    source_length = metadata.config.get("max_input_length") or metadata.config.get("elf_max_input_length")
-    if isinstance(source_length, (int, str)) and str(source_length).isdecimal() and int(source_length) > 0:
+    value = metadata.config.get("max_input_length") or metadata.config.get("elf_max_input_length") or 0
+    try:
+        source_length = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return support
+    if source_length > 0:
         return FamilySupport(tasks=_TASKS, default_task=_CONDITIONAL)
     return support
