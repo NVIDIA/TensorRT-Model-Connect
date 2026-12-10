@@ -76,12 +76,16 @@ def test_recorded_frame_accepts_native_noise_without_requiring_a_noise_file(tmp_
         array("f", [1, -1]).tofile(out)
     cases = [{"name": "control", "inputs": {"frame": str(frame), "noise": str(noise)}}]
     resolved = resolve_records(tmp_path, capsys, "images_state_text_to_action_chunk", cases,
-                               [{"noise": [0.25, -2.0]}, {"noise": []}, {"noise": str(noise)}, {}])
-    assert [c["request"]["noise"] for c in resolved] == [[0.25, -2.0], [], [1.0, -1.0], [1.0, -1.0]]
+                               [{"noise": [0.25, -2.0]}, {"noise": []}, {"noise": str(noise)}, {},
+                                {"noise": [1e40, -1e40]}])
+    assert [c["request"]["noise"] for c in resolved] == [
+        [0.25, -2.0], [], [1.0, -1.0], [1.0, -1.0], [1e40, -1e40],
+    ]
     assert all(c["request"]["state"] == [1.0] for c in resolved)
     with pytest.raises(SystemExit):
         resolve_records(tmp_path, capsys, "images_state_text_to_action_chunk", cases, [{"noise": [True]}])
-    assert "finite float32" in capsys.readouterr().err
+    assert "noise must contain numbers" in capsys.readouterr().err
+
 
 def test_semantic_batch_alias_wins_over_cli(tmp_path, capsys):
     cases = [{"name": "batch", "inputs": {"batch_prompts": ["template"]}}]
