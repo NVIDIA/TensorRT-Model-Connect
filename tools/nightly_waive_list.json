@@ -8,18 +8,6 @@
       "testcase": "apertus-8b-fp8-text"
     },
     {
-      "family": "exaone4_5",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3443",
-      "reason": "exaone4_5 hardware test test_attention_scales_large_queries_before_fp32_accumulation overflows to inf/-inf on TensorRT 11.5.0.63 (#3247).",
-      "testcase": "exaone-4-5-33b-bf16-ocr-blue"
-    },
-    {
-      "family": "exaone4_5",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3443",
-      "reason": "exaone4_5 hardware test test_attention_scales_large_queries_before_fp32_accumulation overflows to inf/-inf on TensorRT 11.5.0.63 (#3247).",
-      "testcase": "exaone-4-5-33b-bf16-ocr-park"
-    },
-    {
       "family": "kimi_linear",
       "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3077",
       "reason": "kimi-linear-48b-fp16 intermittently splits at the final greedy token (a vs two) on GB300 (observed on e331320f8).",
