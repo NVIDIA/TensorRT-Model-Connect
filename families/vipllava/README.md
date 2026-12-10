@@ -21,7 +21,8 @@ and crop dimensions. Native pixels are quantized to uint8 and normalized
 with the checkpoint CLIP means and deviations. The source transform is
 identity. Other input sizes and language generation are outside this slice.
 
-The direct test compares two images with the independent Transformers 5.2
+The direct test compares two generated images and a licensed vehicle photograph
+with the independent Transformers 5.2
 `VipLlavaModel.get_image_features` and the published processor at
 `atol=0.001`, `rtol=0.0001`. CPU tests compare native preprocessing.
 The builder reads only vision/projector tensors from the indexed shards.

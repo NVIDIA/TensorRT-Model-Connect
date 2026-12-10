@@ -23,7 +23,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select vipllava with an explicit E2E selector")
     import torch
-    from PIL import Image
+    from PIL import Image, ImageOps
     from transformers import VipLlavaModel, CLIPImageProcessor
 
     model_dir = os.environ.get("TRTMC_VIPLLAVA_MODEL_DIR")
@@ -55,10 +55,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     assert not loading["mismatched_keys"]
     reference = reference.eval()
     pixels = np.random.default_rng(497).integers(0, 256, (336, 336, 3), dtype=np.uint8)
-    # Native-resolution single-canvas inputs preserve the published processor defaults.
-    for index, source in enumerate((pixels, pixels[::-1].copy())):
-        image = Image.fromarray(source)
-        path = tmp_path / f"input-{index}.png"
+    # Prepare all fixtures on the supported single-image canvas.
+    with Image.open(Path(__file__).parent / "data/vehicle.jpeg") as photograph:
+        vehicle = ImageOps.fit(photograph.convert("RGB"), (336, 336), Image.Resampling.BICUBIC)
+    fixtures = (
+        ("seeded-noise", Image.fromarray(pixels)),
+        ("flipped-noise", Image.fromarray(pixels[::-1].copy())),
+        ("vehicle-photo", vehicle),
+    )
+    for name, image in fixtures:
+        path = tmp_path / f"{name}.png"
         image.save(path)
         result = subprocess.run(
             [
@@ -99,7 +105,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             assert native["stride_y"] == native["stride_x"] == 14
             values = np.asarray(native["values"], dtype=np.float32).reshape(features.shape)
             assert np.isfinite(values).all()
-            np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
+            np.testing.assert_allclose(
+                values, features, atol=0.001, rtol=0.0001, err_msg=f"fixture: {name}"
+            )
         transform = actual["source_to_processed"]
         assert transform["scale_y"] == transform["scale_x"] == 1.0
         assert transform["offset_y"] == transform["offset_x"] == 0.0
