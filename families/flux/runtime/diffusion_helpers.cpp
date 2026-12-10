@@ -5,6 +5,8 @@
 
 #include "diffusion_helpers.h"
 
+#include "families/flux/runtime/profile_int.h"
+
 #include <iostream>
 #include <nlohmann/json.hpp>
 
@@ -26,10 +28,7 @@ const nlohmann::json& require_member(const nlohmann::json& document, const char*
 }
 
 int32_t require_int(const nlohmann::json& document, const char* key) {
-    const auto& value = require_member(document, key);
-    if (!value.is_number_integer() && !value.is_number_unsigned())
-        throw std::runtime_error(std::string("runtime.json '") + key + "' must be an integer");
-    return value.get<int32_t>();
+    return flux::profile_int(require_member(document, key), key);
 }
 
 int32_t optional_int(const nlohmann::json& document, const char* key, int32_t default_value) {
@@ -64,7 +63,7 @@ std::vector<int32_t> require_int_array(const nlohmann::json& document, const cha
         if (!element.is_number_integer() && !element.is_number_unsigned())
             throw std::runtime_error(std::string("runtime.json '") + key +
                                      "' must contain only integers");
-        result.push_back(element.get<int32_t>());
+        result.push_back(flux::profile_int(element, key));
     }
     return result;
 }
@@ -154,8 +153,13 @@ void finalize_preprocessor_weights(FluxPreprocessorWeights& w) {
         throw std::runtime_error(
             "FLUX preprocessor VAE batch normalization weights are incomplete");
     if (!w.patch_embed_weight.empty() && !w.patch_embed_bias.empty()) {
-        const auto dit_dim = static_cast<int32_t>(w.patch_embed_bias.size());
-        w.patch_dim = static_cast<int32_t>(w.patch_embed_weight.size()) / dit_dim;
+        const auto dit_dim = w.patch_embed_bias.size();
+        if (dit_dim > INT32_MAX)
+            throw std::runtime_error("FLUX patch embedding dimension exceeds int32");
+        const auto width = w.patch_embed_weight.size() / static_cast<std::size_t>(dit_dim);
+        if (width > INT32_MAX || w.patch_embed_weight.size() % static_cast<std::size_t>(dit_dim))
+            throw std::runtime_error("FLUX invalid patch embedding dimensions");
+        w.patch_dim = static_cast<int32_t>(width);
     }
     w.valid = !w.patch_embed_weight.empty() && !w.time_emb_0_weight.empty() &&
               !w.time_emb_2_weight.empty() && !w.context_embed_weight.empty();

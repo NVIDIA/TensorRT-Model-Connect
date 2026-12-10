@@ -9,14 +9,20 @@
 // (context embedder, timestep embedding) that are not yet baked into TRT engines.
 
 #include <cstdint>
+#include <memory>
 
 namespace trtmc {
 
-void flux_gpu_matmul_init();
-void flux_gpu_matmul_shutdown();
+class FluxGpuMatmul {
+  public:
+    FluxGpuMatmul();
+    ~FluxGpuMatmul();
+    void bias(const float* a, const float* b, const float* add, float* out, std::int32_t m,
+              std::int32_t k, std::int32_t n);
 
-// GPU matmul: out[M,N] = A[M,K] @ B[K,N] + bias[N]
-void flux_gpu_matmul_bias(const float* A, const float* B, const float* bias, float* out, int32_t M,
-                          int32_t K, int32_t N);
+  private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
 
 } // namespace trtmc

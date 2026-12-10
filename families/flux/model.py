@@ -1129,9 +1129,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.video_num_frames is not None:
         raise NotImplementedError("flux does not support video_num_frames")
 
-    if request.task not in {"image_generation", "image_generation_batch"}:
-        raise ValueError("flux supports image_generation and image_generation_batch")
-    if (request.task == "image_generation_batch") != (request.max_batch_size > 1):
+    if request.task not in {"text_to_image", "batch_text_to_image", "image_generation", "image_generation_batch"}:
+        raise ValueError("unsupported FLUX image generation Task")
+    if (request.task in {"batch_text_to_image", "image_generation_batch"}) != (request.max_batch_size > 1):
         raise ValueError(
             "FLUX task=image_generation_batch requires max_batch_size>1; "
             "task=image_generation requires max_batch_size=1"

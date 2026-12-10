@@ -1,0 +1,24 @@
+# FLUX
+
+The FLUX family generates RGB images from text with FLUX.1-schnell, FLUX.2-dev
+and the FLUX.2 Klein base checkpoint. New single-image bundles use
+`text_to_image`. An explicitly batched build with `max_batch_size > 1` uses
+`batch_text_to_image` and also supports single-image requests. The original
+`image_generation` and `image_generation_batch` selectors remain available.
+
+Load a bundle with the C11 or C++17 SDK to discover the version 1.0 Tasks and
+their configuration fields. The output width and height are fixed by the
+bundle. Set `num_steps`, `seed` or `guidance_scale` per request. A negative
+seed selects the original default of 42. The Klein base checkpoint accepts
+`negative_prompt` for true classifier-free guidance. Each public prompt and
+negative prompt can contain up to 1 MiB of UTF-8. The model’s tokenizer retains
+its existing sequence handling.
+
+The optional float32 initial latent array uses the same channel-major layout
+as `trtmc generate-image --initial-latents-raw`. Supply the complete tensor
+for a single image or omit it to use the family RNG. A native batch takes
+ordered prompts and unsigned per-item seeds. Items share the diffusion
+schedule and guidance settings. The family chunks larger requests to its
+built batch capacity. The output for each item owns its normalized HWC RGB
+pixels. With tensor or context parallelism, rank zero returns the pixels and
+the other ranks signal completion.

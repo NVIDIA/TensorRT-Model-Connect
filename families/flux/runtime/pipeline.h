@@ -10,31 +10,39 @@
 
 #include "families/flux/runtime/flux_diffusion_types.h"
 #include "families/flux/runtime/flux_generation_plan.h"
+#include "families/flux/runtime/gpu_matmul.h"
 #include "families/flux/runtime/tokenizer.h"
+#include "trtmc/internal/image.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace trtmc {
 
-class FluxPipeline final : public IImageGeneration, public IImageBatchGeneration {
+class FluxPipeline final : public IImageGeneration,
+                           public IImageBatchGeneration,
+                           public internal::IModel,
+                           public internal::ITextToImage,
+                           public internal::IBatchTextToImage {
   public:
-    const char* task() const noexcept override {
-        return config_.max_batch_size.dit > 1 ? IImageBatchGeneration::kTask
-                                              : IImageGeneration::kTask;
-    }
+    const char* task() const noexcept override { return primary_.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    ImageResult run(const internal::TextToImageRequest&, internal::ConfigView) override;
+    std::vector<ImageResult> run_batch(const internal::BatchTextToImageRequest&) override;
 
     FluxPipeline(std::vector<std::unique_ptr<ITrtModule>> text_encoders,
                  std::unique_ptr<ITrtModule> denoiser, std::unique_ptr<ITrtModule> vae,
                  FluxDiffusionConfig config, FluxPreprocessorWeights weights,
                  std::shared_ptr<ITokenizer> tokenizer, std::unique_ptr<ITokenizer> clip_tokenizer,
                  std::string model_id_str, std::shared_ptr<void> distributed_owner = nullptr,
-                 int32_t parallel_rank = 0, int32_t parallel_size = 1);
+                 int32_t parallel_rank = 0, int32_t parallel_size = 1, std::string primary = {});
 
     ~FluxPipeline() override;
 
@@ -50,6 +58,21 @@ class FluxPipeline final : public IImageGeneration, public IImageBatchGeneration
                          const ImageGenerationConfig& cfg = {}) override;
 
   private:
+    mutable FluxGpuMatmul matmul_;
+    std::int32_t packed_channels_{};
+    std::string primary_;
+    std::vector<internal::ConfigField> fields_;
+    std::mutex execution_;
+    bool legacy_diagnostics_{false};
+    std::vector<ImageResult> generate_batch(const std::vector<std::string>&,
+                                            const std::vector<std::uint32_t>&,
+                                            const ImageGenerationConfig&, bool legacy_diagnostics);
+    struct Settings {
+        ImageGenerationConfig config;
+        std::uint32_t seed;
+    };
+    Settings settings(internal::ConfigView, bool batch) const;
+    void validate_input(const internal::TextToImageRequest&) const;
     bool run_clip_encoder(const std::vector<int32_t>& input_ids, std::vector<float>& pooled_output);
     bool run_t5_encoder(int32_t encoder_idx, const std::vector<int32_t>& input_ids,
                         std::vector<float>& text_embeddings);
@@ -184,7 +207,6 @@ class FluxPipeline final : public IImageGeneration, public IImageBatchGeneration
     std::shared_ptr<ITokenizer> tokenizer_;
     std::unique_ptr<ITokenizer> clip_tokenizer_;
     std::string model_id_;
-    std::string raw_prompt_;
 
     int32_t h_latent_{0};
     int32_t w_latent_{0};

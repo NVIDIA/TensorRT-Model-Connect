@@ -4,7 +4,7 @@
   "hf_revision": "26afe3a78bb242c0a8bb181dcc8937bb16e5c66c",
   "bundle": "flux-2-dev-fp8-l0.bundle",
   "family": "flux",
-  "task": "image_generation",
+  "task": "text_to_image",
   "precision": "fp16",
   "testcases": [
     {

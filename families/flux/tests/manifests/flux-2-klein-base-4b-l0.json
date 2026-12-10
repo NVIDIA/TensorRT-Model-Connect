@@ -4,7 +4,7 @@
   "hf_revision": "a3b4f4849157f664bdbc776fd7453c2783562f4d",
   "bundle": "flux-2-klein-base-4b-l0.bundle",
   "family": "flux",
-  "task": "image_generation",
+  "task": "text_to_image",
   "precision": "bf16",
   "testcases": [
     {

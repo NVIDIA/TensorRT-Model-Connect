@@ -8,6 +8,7 @@ add_library(trtmc_model_flux SHARED
   distributed_runtime.cpp
   gpu_matmul.cpp
   pipeline.cpp
+  task_api.cpp
   plugin.cpp
   plugin_helpers.cpp
 )
@@ -41,6 +42,19 @@ install(TARGETS trtmc_model_flux
 )
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_flux_semantic ../tests/cpp/test_semantic.cpp)
+  target_include_directories(test_flux_semantic PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_include_directories(test_flux_semantic SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_flux_semantic PRIVATE trtmc_model_flux trtmc_core)
+  add_test(NAME test_flux_semantic COMMAND test_flux_semantic)
+  set_tests_properties(test_flux_semantic PROPERTIES LABELS cpu)
+  add_executable(test_flux_sdk ../tests/cpp/sdk_check.c ../tests/cpp/sdk_consumer.cpp)
+  target_link_libraries(test_flux_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_flux_sdk PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
   foreach(test_name IN ITEMS
       test_flux_batch_utils
       test_flux_denoising_step_seam
