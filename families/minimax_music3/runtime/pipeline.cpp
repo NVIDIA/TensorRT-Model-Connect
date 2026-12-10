@@ -341,7 +341,7 @@ void MinimaxMusic3TextToMusicPipeline::commit_branch(int32_t branch, int32_t pos
     // A prompt at the token cap plus a full-length generation reaches the last
     // row; one more step would write past the cache the engine was built for.
     if (position < 0 || position >= cache_rows_)
-        throw std::runtime_error("MiniMax-Music3 ran past its key/value cache at position " +
+        throw internal::ConfigError("MiniMax-Music3 ran past its key/value cache at position " +
                                  std::to_string(position) + " of " + std::to_string(cache_rows_) +
                                  " rows; shorten the prompt or the requested frame count");
     const auto row_bytes = present_k_.front().nbytes();
@@ -387,6 +387,8 @@ std::vector<int32_t> MinimaxMusic3TextToMusicPipeline::tokenize_prompt(
     if (ids.size() > static_cast<std::size_t>(minimax_music3::kMaxPromptTokens))
         throw internal::ConfigError("MiniMax-Music3 prompt is longer than the checkpoint's budget");
 
+    if (ids.size() > static_cast<std::size_t>(cache_rows_))
+        throw internal::ConfigError("MiniMax-Music3 prompt exceeds the loaded decoder cache");
     report_stage_count("prompt_tokens", ids.size());
     if (legacy_diagnostics && std::getenv("TRTMC_MM3_DEBUG") != nullptr) {
         std::cerr << "[mm3] prompt_ids";
@@ -607,7 +609,7 @@ const float* MinimaxMusic3TextToMusicPipeline::decode_step(int32_t branch, int32
                                                            const float* frame_embed) {
     auto& lm = *engines_.language_model;
     if (position < 0 || position >= cache_rows_)
-        throw std::runtime_error("MiniMax-Music3 exceeded the decoder cache row capacity");
+        throw internal::ConfigError("MiniMax-Music3 exceeded the decoder cache row capacity");
     if (token_id < 0 || token_id >= config_.language_model_vocab_size)
         throw std::invalid_argument(
             "MiniMax-Music3 token ID lies outside the language model vocabulary");

@@ -66,9 +66,10 @@ namespace {
 class Words final : public ITokenizer {
   public:
     mutable int calls = 0;
+    std::vector<int32_t> ids{1, 2, 3};
     std::vector<int32_t> encode(const std::string&) const override {
         ++calls;
-        return {1, 2, 3};
+        return ids;
     }
     std::string decode(const std::vector<int32_t>&) const override { return {}; }
     int32_t id_for_token(std::string_view) const override { return -1; }
@@ -297,6 +298,17 @@ void run() {
                 f.vocoder->calls == 0,
             "oversized combined lyrics and caption reached the tokenizer or an engine");
     const auto call = [&] { return p->run({"[verse] x"}, {}); };
+    f.words->ids.assign(1024, 1);
+    bool too_many_tokens = false;
+    try {
+        (void)call();
+    } catch (const internal::ConfigError&) {
+        too_many_tokens = true;
+    }
+    require(too_many_tokens && f.lm->calls == 0 && f.depth->calls == 0 && f.encoder->calls == 0 &&
+                f.dit->calls == 0 && f.vocoder->calls == 0,
+            "prompt exceeding the real decoder cache reached inference");
+    f.words->ids = {1, 2, 3};
     const auto result = call();
     require(result.samples == std::vector<float>{.25F, -.25F, .25F, -.25F} && result.channels == 2,
             "five-stage provider must produce exact interleaved samples");
