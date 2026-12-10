@@ -127,6 +127,12 @@ class FakeTextEncoderModule final : public trtmc::ITrtModule {
         tensor.data = output_.data();
         tensor.shape = {1, kMaxLength, kTextDim};
         tensor.dtype = trtmc::DType::kFloat32;
+        if (wrong_type)
+            tensor.dtype = trtmc::DType::kFloat16;
+        if (wrong_axes)
+            tensor.shape = {1, kTextDim, kMaxLength};
+        if (unaligned)
+            tensor.data = reinterpret_cast<char*>(output_.data()) + 1;
         return {{"text_embeddings", tensor}};
     }
 
@@ -159,6 +165,9 @@ class FakeTextEncoderModule final : public trtmc::ITrtModule {
     void set_timing_label(std::string /*label*/) override {}
     void keep_alive(std::shared_ptr<void> resource) override { keep_alive_ = std::move(resource); }
 
+    bool wrong_type{false};
+    bool wrong_axes{false};
+    bool unaligned{false};
     bool saw_prompt_ids{false};
     bool saw_prompt_mask{false};
 
@@ -258,6 +267,8 @@ class FakeElfModule final : public trtmc::ITrtModule {
     void set_timing_label(std::string /*label*/) override {}
     void keep_alive(std::shared_ptr<void> resource) override { keep_alive_ = std::move(resource); }
 
+    bool wrong_shape{false};
+    bool wrong_dtype{false};
     bool saw_denoise_call{false};
     bool saw_decode_call{false};
     bool decode_received_final_latent{false};
@@ -347,6 +358,10 @@ class FakeElfModule final : public trtmc::ITrtModule {
         tensor.data = output_.data();
         tensor.shape = {kMaxLength, kTextDim};
         tensor.dtype = trtmc::DType::kFloat32;
+        if (wrong_shape)
+            tensor.shape = {kTextDim, kMaxLength};
+        if (wrong_dtype)
+            tensor.dtype = trtmc::DType::kFloat16;
         return {{"denoised", tensor}};
     }
 
@@ -381,6 +396,10 @@ class FakeElfModule final : public trtmc::ITrtModule {
         tensor.data = output_.data();
         tensor.shape = {kMaxLength, kVocabSize};
         tensor.dtype = trtmc::DType::kFloat32;
+        if (wrong_shape)
+            tensor.shape = {kVocabSize, kMaxLength};
+        if (wrong_dtype)
+            tensor.dtype = trtmc::DType::kFloat16;
         return {{"decoder_logits", tensor}};
     }
 
@@ -635,6 +654,18 @@ void check_invalid(Operation operation, const char* name) {
     check(false, name);
 }
 
+template <class Operation>
+void check_bad_output(Operation operation, const char* name) {
+    try {
+        operation();
+    } catch (const std::runtime_error& error) {
+        check(std::string(error.what()).find("unexpected output tensor") != std::string::npos,
+              name);
+        return;
+    }
+    check(false, name);
+}
+
 void test_task_bindings() {
     using namespace trtmc::internal;
     auto module = std::make_unique<FakeElfModule>();
@@ -642,6 +673,7 @@ void test_task_bindings() {
     auto tokenizer = std::make_shared<FakeTokenizer>();
     tokenizer->encoded_ids = {2};
     auto encoder = std::make_unique<FakeTextEncoderModule>();
+    auto* encoder_outputs = encoder.get();
     trtmc::ElfFlowPipeline model(std::move(module), 3, 1, 4, 2, 4, 2.0F, -1.5F, 0.8F, 0.05F,
                                  tokenizer, "fake-elf", std::move(encoder), 1.0F, 2.0F, 1);
     const auto tasks = model.task_bindings();
@@ -658,6 +690,14 @@ void test_task_bindings() {
     check_invalid([&] { step.run({shape, {}, std::numeric_limits<double>::infinity()}, {}); },
                   "non-finite timestep rejected before inference");
     check(denoiser->denoise_calls == 0, "invalid requests never call the module");
+    for (auto* invalid : {&denoiser->wrong_dtype, &denoiser->wrong_shape}) {
+        *invalid = true;
+        check_bad_output([&] { step.run({shape, {}, 0.0}, {}); },
+                         "validate returned denoiser tensor");
+        check_bad_output([&] { bound<ILatentToTokenLogits>(tasks).run({shape, {}, 1.0}, {}); },
+                         "validate returned logits tensor");
+        *invalid = false;
+    }
     const auto clean = step.run({shape, {}, 0.0}, {}).latents;
     check(clean.rows == 3 && clean.columns == 2 &&
               clean.values == std::vector<float>{0.25F, 0.5F, 0.75F, 1.0F, 1.25F, 1.5F},
@@ -698,6 +738,13 @@ void test_task_bindings() {
     const std::int32_t ids[] = {2};
     check_invalid([&] { text.run({trtmc::Span<const std::int32_t>{bad}}, cfg); },
                   "out-of-vocabulary source rejected");
+    for (auto* invalid : {&encoder_outputs->wrong_type, &encoder_outputs->wrong_axes,
+                          &encoder_outputs->unaligned}) {
+        *invalid = true;
+        check_bad_output([&] { text.run({std::string_view{"Quelle"}}, cfg); },
+                         "validate returned text embeddings");
+        *invalid = false;
+    }
     const auto typed = text.run({trtmc::Span<const std::int32_t>{ids}}, cfg);
     const auto source = text.run({std::string_view{"Quelle"}}, cfg);
     check(raw.text == "BC" && raw.token_ids == std::vector<int32_t>{2, 3} &&
