@@ -137,13 +137,30 @@ def build_engine(weights, cfg, *, verbose=False):
         layer.axis = axis
         return layer.get_output(0)
 
-    def linear(source, prefix):
+    def linear(source, prefix, *, block_size=None):
         weight = weights[prefix + ".weight"]
         rank = len(source.shape)
-        table = constant(weight.reshape((1,) * (rank - 2) + weight.shape))
+        output_features, input_features = weight.shape
+        blocked = (
+            block_size is not None
+            and input_features > block_size
+            and input_features % block_size == 0
+        )
+        if blocked:
+            groups = input_features // block_size
+            source = shuffle(source, (0, 0, groups, block_size), (0, 2, 1, 3))
+            table = constant(
+                weight.reshape(1, output_features, groups, block_size).transpose(0, 2, 1, 3)
+            )
+        else:
+            table = constant(weight.reshape((1,) * (rank - 2) + weight.shape))
         result = network.add_matrix_multiply(
             source, trt.MatrixOperation.NONE, table, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
+        if blocked:
+            result = network.add_reduce(result, trt.ReduceOperation.SUM, 1 << 1, False).get_output(
+                0
+            )
         bias = weights.get(prefix + ".bias")
         if bias is not None:
             result = add(result, constant(bias.reshape((1,) * (rank - 1) + (-1,))))
@@ -346,6 +363,8 @@ def build_engine(weights, cfg, *, verbose=False):
                     linear(source, prefix + ".feed_forward.up_proj"),
                 ),
                 prefix + ".feed_forward.down_proj",
+                # Shorter dot products reduce FP32 error before the residual addition.
+                block_size=256,
             ),
         )
     hidden = norm(hidden, "final_layernorm")
