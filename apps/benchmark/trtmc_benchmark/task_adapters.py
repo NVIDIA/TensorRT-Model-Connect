@@ -285,7 +285,8 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             raise BenchmarkError("structured_decision requires a JSON document string or document_path")
         result = {"document": document, "max_state_tokens": inputs.get("max_state_tokens", -1)}
         for name in ("image_paths", "video_frame_paths"):
-            paths = inputs.get(name, [])
+            row = _operand_source(case, name, name)
+            paths = (inputs if row is case else row).get(name, [])
             if not isinstance(paths, list):
                 raise BenchmarkError(f"{name} must be an array")
             if name == "image_paths":
@@ -1182,7 +1183,7 @@ def _semantic_media_request(task: str, case: Mapping[str, Any], root: Path) -> d
             "test_prompt", "source_text", "prompt_file", "prompt_repeat"
         )):
             raise BenchmarkError("batch prompts cannot also supply scalar prompt sources")
-        prompts = _explicit(case, "batch_prompts", "prompt")
+        prompts = _explicit(case, "prompt", "batch_prompts")
         if not isinstance(prompts, list) or not prompts or not all(isinstance(value, str) for value in prompts):
             raise BenchmarkError("batch prompts must be a non-empty list of strings")
         request: dict[str, Any] = {"prompt": list(prompts)}
@@ -1343,8 +1344,11 @@ def _initial_image_video_request(case: Mapping[str, Any], root: Path) -> dict[st
     image is optional here because a testcase may only flag ``initial_image`` and leave the picture to the
     benchmark (an AIPerf suite supplies one of the bundle's size). An image-only model (Stable Video Diffusion)
     states no prompt: its request carries the empty prompt its Task requires."""
-    stated = any(case.get(key) for key in ("prompt", "test_prompt", "prompt_file", "prompt_repeat")) or any(
-        _inputs(case).get(key) for key in ("prompt", "source_text"))
+    stated = (
+        _operand_source(case, None, *_PROMPT_SOURCES) is not case
+        or any(case.get(key) for key in ("prompt", "test_prompt", "prompt_file", "prompt_repeat"))
+        or any(_inputs(case).get(key) for key in ("prompt", "source_text"))
+    )
     base = _image_generation_request("image_generation", case if stated else {**case, "prompt": "unused"}, root)
     request: dict[str, Any] = {"prompt": base["prompt"] if stated else ""}
     if base["negative_prompt"]:
