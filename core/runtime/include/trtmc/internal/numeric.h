@@ -17,6 +17,12 @@ struct SeriesHistory {
     FloatMatrixView past_values;
     Span<const std::uint8_t> observed; // Empty or same element count; 1 means observed.
 };
+struct SeriesAndCovariatesToPointForecastRequest {
+    SeriesHistory history;
+    FloatMatrixView past_time_features, future_time_features;
+    Span<const std::int32_t> static_categorical_features;
+    Span<const float> static_real_features;
+};
 struct SeriesToPointForecastRequest {
     SeriesHistory history;
 };
@@ -118,6 +124,9 @@ struct LatentTokenLogitsResult {
         virtual ~I##Name() = default;                                                              \
         virtual Result run(const Request&, ConfigView) = 0;                                        \
     };
+TRTMC_NUMERIC_INTERFACE(SeriesAndCovariatesToPointForecast,
+                        "series_and_covariates_to_point_forecast",
+                        SeriesAndCovariatesToPointForecastRequest, PointForecastResult)
 TRTMC_NUMERIC_INTERFACE(SeriesToPointForecast, "series_to_point_forecast",
                         SeriesToPointForecastRequest, PointForecastResult)
 TRTMC_NUMERIC_INTERFACE(SeriesToQuantileForecast, "series_to_quantile_forecast",

@@ -19,6 +19,16 @@ typedef struct {
     uint64_t observed_count;
 } trtmc_series_request_v1;
 
+/* Borrowed history, row-major features per past/future step, and static features
+ * for one series. An absent optional matrix has zero rows, columns and count.
+ * The family declares required inputs, their feature counts and category vocabulary. */
+typedef struct {
+    trtmc_series_request_v1 history;
+    trtmc_f32_matrix_view_v1 past_time_features, future_time_features;
+    trtmc_i32_view static_categorical_features;
+    trtmc_f32_view static_real_features;
+} trtmc_series_covariates_request_v1;
+
 typedef struct {
     trtmc_i64_view horizon_steps; /* Positive offsets from final input step, one per horizon row. */
     trtmc_strings_view channel_names; /* Empty = unspecified; otherwise one per channel. */
@@ -104,6 +114,7 @@ typedef struct {
     trtmc_string_view vocabulary_id; /* Empty = unknown; columns use model-local token order. */
 } trtmc_latent_token_logits_view_v1;
 
+#define TRTMC_TASK_SERIES_AND_COVARIATES_TO_POINT_FORECAST "series_and_covariates_to_point_forecast"
 #define TRTMC_TASK_SERIES_TO_POINT_FORECAST "series_to_point_forecast"
 #define TRTMC_TASK_SERIES_TO_QUANTILE_FORECAST "series_to_quantile_forecast"
 #define TRTMC_TASK_SERIES_TO_POINT_AND_QUANTILE_FORECAST "series_to_point_and_quantile_forecast"
@@ -121,6 +132,8 @@ typedef struct {
                                       trtmc_result**, trtmc_error**);                              \
         trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, View*, trtmc_error**);          \
     } Name;
+TRTMC_NUMERIC_API(trtmc_series_and_covariates_to_point_forecast_api_v1,
+                  trtmc_series_covariates_request_v1, trtmc_point_forecast_view_v1)
 TRTMC_NUMERIC_API(trtmc_series_to_point_forecast_api_v1, trtmc_series_request_v1,
                   trtmc_point_forecast_view_v1)
 TRTMC_NUMERIC_API(trtmc_series_to_quantile_forecast_api_v1, trtmc_series_request_v1,

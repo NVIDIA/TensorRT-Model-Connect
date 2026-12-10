@@ -4,9 +4,11 @@
  */
 
 #include "cli/sdk_dispatch.h"
+#include "conditioned_forecast.h"
 #include "trtmc/numeric.hpp"
 
 #include <algorithm>
+#include <fstream>
 #include <nlohmann/json.hpp>
 
 namespace trtmc::cli {
@@ -154,6 +156,8 @@ json matrix_json(const trtmc_f32_matrix_view_v1& matrix, const char* axis) {
 } // namespace
 
 std::string_view numeric_task_for_command(const Command& command, const Model& model) {
+    if (command.kind == CommandKind::kForecastConditioned && command.selected_task.empty())
+        return SeriesAndCovariatesToPointForecast::kTask;
     if (command.kind == CommandKind::kSolve)
         return solve_controls(command).task;
     if (command.kind != CommandKind::kForecast || !command.selected_task.empty())
@@ -173,6 +177,24 @@ std::string_view numeric_task_for_command(const Command& command, const Model& m
 }
 bool dispatch_sdk_numeric(const Command& command, const Model& model, std::string_view id,
                           std::ostream& output) {
+    if (command.kind == CommandKind::kForecastConditioned &&
+        id == SeriesAndCovariatesToPointForecast::kTask) {
+        std::ifstream input(detail::require_option(command, "--input"));
+        if (!input)
+            throw std::invalid_argument("cannot open conditioned forecast JSON");
+        const auto data = app::conditioned_series(json::parse(input));
+        const auto task = model.task<SeriesAndCovariatesToPointForecast>();
+        const auto config = detail::task_config(command, task.config_fields(), {"--input"});
+        const auto owned = task.run(data.view(), config);
+        const auto view = owned.view();
+        auto result = point_json(view);
+        if (view.values.columns == 1) {
+            result["shape"] = {view.values.rows};
+            result["axes"] = {"horizon"};
+        }
+        detail::write_json(output, result);
+        return true;
+    }
     if (command.kind == CommandKind::kSolve) {
         const auto controls = solve_controls(command);
         if (id != controls.task)

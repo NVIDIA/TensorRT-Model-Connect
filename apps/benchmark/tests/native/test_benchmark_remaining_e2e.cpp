@@ -793,6 +793,22 @@ int main(int argc, char** argv) {
         request["request"]["config"]["distribution"] = "normal";
         run(false);
 
+        select("series_and_covariates_to_point_forecast", "numeric_fixture", "solve",
+               {{"past_values", {0, 2}},
+                {"observed_mask", {0, 1}},
+                {"past_time_features", {{1}, {2}}},
+                {"future_time_features", {{3}, {4}}},
+                {"static_categorical_features", {1}},
+                {"static_real_features", {0.5}}});
+        const auto conditioned = run();
+        const auto predicted = conditioned.at("output_summary");
+        check(predicted.at("values") == Json::array({8.5, 9.5}) &&
+                  predicted.at("horizon_steps") == Json::array({1, 2}) &&
+                  predicted.at("shape") == Json::array({2, 1}),
+              "conditioned benchmark consumes temporal and static covariates");
+        for (const auto& observation : conditioned.at("observations"))
+            check(observation.at("windows") == 1 && observation.at("forecast_elements") == 2,
+                  "conditioned forecast reports throughput counters");
         select("series_to_point_forecast", "numeric_fixture", "regress",
                {{"past_values", {1, 2, 3, 4}},
                 {"shape", {2, 2}},

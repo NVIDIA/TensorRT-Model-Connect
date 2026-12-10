@@ -519,6 +519,58 @@ static void unknown_logits_identity(const char* root) {
     }
 }
 
+static void check_covariate_forecast(const char* dir, const trtmc_load_options_v1* options) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/numeric-c-covariates.bundle", dir);
+    write_bundle(path, TRTMC_TASK_SERIES_AND_COVARIATES_TO_POINT_FORECAST);
+    trtmc_error* error = NULL;
+    trtmc_model* model = NULL;
+    trtmc_result* result = NULL;
+    const trtmc_api_header* header = NULL;
+    checked(core->model_load(string(path), options, &model, &error), TRTMC_OK, &error,
+            "load conditioned forecast");
+    if (!model)
+        return;
+    checked(core->model_get_task_api(model,
+                                     string(TRTMC_TASK_SERIES_AND_COVARIATES_TO_POINT_FORECAST), 1,
+                                     0, &header, &error),
+            TRTMC_OK, &error, "C lookup conditioned forecast");
+    if (!header) {
+        core->model_release(model);
+        return;
+    }
+    const trtmc_series_and_covariates_to_point_forecast_api_v1* task =
+        (const trtmc_series_and_covariates_to_point_forecast_api_v1*)header;
+    float values[] = {0, 2}, past[] = {1, 2}, future[] = {3, 4}, fixed[] = {0.5F};
+    const uint8_t mask[] = {0, 1};
+    const int32_t cats[] = {1};
+    trtmc_series_covariates_request_v1 in = {
+        {{values, 2, 2, 1}, mask, 2}, {past, 2, 2, 1}, {future, 2, 2, 1}, {cats, 1}, {fixed, 1}};
+    in.past_time_features.rows = 1;
+    checked(task->run(model, &in, NULL, &result, &error), TRTMC_INVALID_ARGUMENT, &error,
+            "mismatched past covariate shape rejected");
+    in.past_time_features.rows = 2;
+    in.static_real_features.data = (const float*)((const unsigned char*)fixed + 1);
+    checked(task->run(model, &in, NULL, &result, &error), TRTMC_INVALID_ARGUMENT, &error,
+            "unaligned static floats rejected");
+    in.static_real_features.data = fixed;
+    checked(task->run(model, &in, NULL, &result, &error), TRTMC_OK, &error,
+            "C conditioned forecast");
+    core->model_release(model);
+    future[0] = 0;
+    if (result) {
+        trtmc_point_forecast_view_v1 out = {0};
+        checked(task->result_view(result, &out, &error), TRTMC_OK, &error,
+                "result survives model release");
+        check(out.values.rows == 2 && out.values.columns == 1 && out.values.count == 2 &&
+                  out.values.data[0] == 8.5F && out.values.data[1] == 9.5F &&
+                  out.axes.horizon_steps.size == 2 && out.axes.horizon_steps.data[1] == 2,
+              "all covariates and point axes are retained");
+        core->result_release(result);
+    }
+    remove(path);
+}
+
 int main(int argc, char** argv) {
     char full[4096], restricted_path[4096];
     trtmc_load_options_v1 options = {0};
@@ -544,6 +596,7 @@ int main(int argc, char** argv) {
             "load numeric model");
     checked(core->model_load(string(restricted_path), &options, &restricted, &error), TRTMC_OK,
             &error, "load restricted numeric model");
+    check_covariate_forecast(argv[1], &options);
     if (model && restricted) {
         tests(model, restricted, &retained, &retained_joint);
         retained_batch = batch_forecasts(model, restricted);
