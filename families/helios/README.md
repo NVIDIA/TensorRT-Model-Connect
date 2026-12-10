@@ -20,3 +20,6 @@ Load the bundle with the C++ SDK and acquire
 `model.task<trtmc::VideoTextToFutureVideo>()`. Pass RGB frame views and, when
 available, their timestamps. Configure `num_steps`, `seed`, `guidance_scale`
 and `negative_prompt` through the Task configuration fields.
+
+Pass normalized UTF-8 prose to the prompt fields. Supply decoded characters
+for HTML entities and omit tokenizer control literals.

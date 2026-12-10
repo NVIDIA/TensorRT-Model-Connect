@@ -5,6 +5,7 @@
 
 import gc
 import json
+import math
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
@@ -91,8 +92,78 @@ def _validate_scheduler(root):
         "use_flow_sigmas": True,
     }
     for field, value in expected.items():
-        if field not in settings or settings[field] != value:
+        if (
+            field not in settings
+            or type(settings[field]) is not type(value)
+            or settings[field] != value
+        ):
             raise ValueError(f"Unsupported Helios scheduler setting {field!r}")
+    shift_defaults = {
+        "base_image_seq_len": 256,
+        "max_image_seq_len": 4096,
+        "base_shift": 0.5,
+        "max_shift": 1.15,
+    }
+    for field, value in shift_defaults.items():
+        if field in settings and (
+            type(settings[field]) is not type(value) or settings[field] != value
+        ):
+            raise ValueError(f"Unsupported Helios scheduler setting {field!r}")
+
+
+def _validated_components(root):
+    from sentencepiece import SentencePieceProcessor
+
+    def read_config(component):
+        data = json.loads((root / component / "config.json").read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid Helios {component} config")
+        return data
+
+    text = read_config("text_encoder")
+    denoiser = read_config("transformer")
+    vae = read_config("vae")
+    if (
+        text.get("d_model") != 4096
+        or denoiser.get("text_dim") != 4096
+        or denoiser.get("in_channels") != 16
+        or denoiser.get("out_channels") != 16
+        or denoiser.get("patch_size") != [1, 2, 2]
+        or denoiser.get("has_multi_term_memory_patch") is not True
+        or vae.get("z_dim") != 16
+        or vae.get("dim_mult") != [1, 2, 4, 4]
+        or vae.get("temperal_downsample") != [False, True, True]
+    ):
+        raise ValueError("Helios checkpoint component geometry disagrees with its runtime profile")
+
+    mean, std = vae.get("latents_mean"), vae.get("latents_std")
+    for values in (mean, std):
+        if (
+            not isinstance(values, list)
+            or len(values) != 16
+            or any(type(value) not in (int, float) or not math.isfinite(value) for value in values)
+        ):
+            raise ValueError("Invalid Helios VAE latent normalization")
+    if any(value <= 0 for value in std):
+        raise ValueError("Helios VAE latent standard deviations must be positive")
+
+    tokenizer_dir = root / "tokenizer"
+    token_bytes = (tokenizer_dir / "spiece.model").read_bytes()
+    tokenizer = SentencePieceProcessor(model_proto=token_bytes)
+    vocab_size = text.get("vocab_size")
+    if (
+        type(vocab_size) is not int
+        or not 1 <= vocab_size <= 2**31 - 1
+        or tokenizer.get_piece_size() > vocab_size
+        or tokenizer.pad_id() != 0
+        or tokenizer.eos_id() != 1
+    ):
+        raise ValueError("Helios tokenizer is incompatible with its text encoder")
+    tokenizer_json = json.loads((tokenizer_dir / "tokenizer.json").read_text(encoding="utf-8"))
+    added = sorted({entry["content"] for entry in tokenizer_json["added_tokens"]})
+    if not all(isinstance(value, str) and value for value in added):
+        raise ValueError("Invalid Helios added-token spellings")
+    return vocab_size, mean, std, token_bytes, added
 
 
 def build(request, writer):
@@ -113,15 +184,16 @@ def build(request, writer):
     if request.video_num_frames not in (None, FRAME_COUNT):
         raise ValueError("Helios builds exactly 33 future frames")
     profile = Profile(
-        height=request.image_height or 384,
-        width=request.image_width or 640,
-        text_length=request.max_sequence_length or 512,
+        height=384 if request.image_height is None else request.image_height,
+        width=640 if request.image_width is None else request.image_width,
+        text_length=512 if request.max_sequence_length is None else request.max_sequence_length,
     )
     output_dir, verbose = request.output_path.parent, request.verbose
     root = request.model_dir
     if describe(load_model_metadata(root)) is None:
         raise ValueError("Helios requires the base Diffusers pipeline components")
     _validate_scheduler(root)
+    vocab_size, latent_mean, latent_std, token_bytes, added = _validated_components(root)
 
     import torch
     from diffusers import AutoencoderKLWan, HeliosTransformer3DModel
@@ -136,7 +208,6 @@ def build(request, writer):
         attn_implementation="eager",
         local_files_only=True,
     )
-    vocab_size = text.config.vocab_size
     text_length = profile.text_length
     _compile(
         TextGraph(text),
@@ -157,8 +228,6 @@ def build(request, writer):
     vae = AutoencoderKLWan.from_pretrained(
         root / "vae", torch_dtype=torch.float32, local_files_only=True
     )
-    latent_mean = vae.config.latents_mean
-    latent_std = vae.config.latents_std
     _compile(
         VideoEncoderGraph(vae),
         (torch.zeros(profile.pixel_shape),),
@@ -203,12 +272,13 @@ def build(request, writer):
         verbose,
         writer,
     )
-    writer.add_bytes("spiece.model", (root / "tokenizer" / "spiece.model").read_bytes())
+    writer.add_bytes("spiece.model", token_bytes)
     writer.add_json(
         "runtime.json",
         {
             **asdict(profile),
             "vocab_size": vocab_size,
+            "added_tokens": added,
             "latent_mean": latent_mean,
             "latent_std": latent_std,
             "schedules": {

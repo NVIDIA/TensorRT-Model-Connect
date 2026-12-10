@@ -43,9 +43,12 @@ def pytest_generate_tests(metafunc):
         if part.strip()
     }
     active = models or cases
-    wanted = (
-        not models or models.intersection({MANIFEST["name"], MANIFEST["family"], CASE["name"]})
-    ) and (not cases or CASE["name"] in cases)
+    family_selected = bool(
+        models.intersection({MANIFEST["name"], MANIFEST["family"], CASE["name"]})
+    )
+    if family_selected and cases and CASE["name"] not in cases:
+        raise pytest.UsageError("no Helios testcase matches the explicit selection")
+    wanted = (not models or family_selected) and (not cases or CASE["name"] in cases)
     if active and not wanted:
         return metafunc.parametrize("case_name", [])
     marks = [] if active else [pytest.mark.skip(reason="requires explicit E2E selection")]
@@ -56,6 +59,11 @@ def save_animation(frames, path):
     frames[0].save(
         path, save_all=True, append_images=frames[1:], duration=[40, 40, 50] * 11, loop=0
     )
+
+
+def video_psnr(actual, expected):
+    error = np.mean(np.square(actual.astype(np.float64) - expected))
+    return float(-10.0 * np.log10(max(error, 1e-12)))
 
 
 def source_frames(path, width, height):
@@ -116,7 +124,8 @@ def test_e2e(case_name, tmp_path):
     frames = source_frames(source_path, width, height)
     assert len(frames) == MANIFEST["video_num_frames"]
     pixels = tmp_path / "source.rgb"
-    np.asarray([np.asarray(frame) for frame in frames], dtype=np.uint8).tofile(pixels)
+    history = np.asarray([np.asarray(frame) for frame in frames], dtype=np.uint8)
+    history.tofile(pixels)
     record_evidence(
         "checkpoint", {"repo_id": MANIFEST["hf_id"], "revision": MANIFEST["hf_revision"]}
     )
@@ -180,9 +189,14 @@ def test_e2e(case_name, tmp_path):
         save_animation(images, path)
     record_evidence("native", {"video": native_path})
     record_evidence("reference", {"video": reference_path})
-    error = np.mean(np.square(actual.astype(np.float64) - expected))
-    psnr = -10.0 * np.log10(max(error, 1e-12))
+    psnr = video_psnr(actual, expected)
     limit = case["minimum_psnr_db"]
+    controls = {
+        "input replay": video_psnr(history / 255.0, expected),
+        "frozen last history frame": video_psnr(history[-1] / 255.0, expected),
+        "reversed future": video_psnr(expected[::-1], expected),
+        "mirrored future": video_psnr(expected[:, :, ::-1], expected),
+    }
     record_evidence(
         "reference_comparison",
         {
@@ -204,4 +218,6 @@ def test_e2e(case_name, tmp_path):
             ],
         },
     )
+    record_evidence("diagnostics", {"negative_control_psnr_db": controls})
     assert psnr >= limit, f"Video PSNR {psnr:.2f} dB is below {limit} dB"
+    assert max(controls.values()) < limit, f"Threshold permits a wrong continuation: {controls}"

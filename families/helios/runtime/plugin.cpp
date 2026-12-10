@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "prompt.h"
 #include "sampling.h"
 #include "trtmc/internal/model.h"
 #include "trtmc/internal/video.h"
@@ -15,8 +16,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <sentencepiece_processor.h>
-#include <unicode/uchar.h>
-#include <unicode/utf8.h>
+#include <set>
 
 namespace trtmc::helios {
 namespace {
@@ -55,28 +55,34 @@ std::vector<float> read_output(const TensorMap& outputs, const char* name, std::
     return {data, data + count};
 }
 
-std::string prepare_prompt(std::string_view prompt) {
-    if (prompt.size() > static_cast<std::size_t>(std::numeric_limits<int32_t>::max()))
-        throw std::invalid_argument("Helios prompt is too long");
-    const auto len = static_cast<int32_t>(prompt.size());
-    std::string result;
-    bool space = false;
-    for (int32_t offset = 0; offset < len;) {
-        const auto begin = offset;
-        UChar32 character;
-        U8_NEXT(prompt.data(), offset, len, character);
-        if (character < 0)
-            throw std::invalid_argument("Helios prompt must be valid UTF-8");
-        if (u_isUWhiteSpace(character)) {
-            space = !result.empty();
-        } else {
-            if (space)
-                result += ' ';
-            space = false;
-            result.append(prompt.substr(begin, offset - begin));
-        }
-    }
-    return result;
+Json decode_config(const std::vector<char>& raw) {
+    std::vector<std::set<std::string>> object_keys;
+    return Json::parse(raw.begin(), raw.end(), [&](int, Json::parse_event_t event, Json& data) {
+        if (event == Json::parse_event_t::object_start)
+            object_keys.emplace_back();
+        if (event == Json::parse_event_t::key &&
+            !object_keys.back().insert(data.get<std::string>()).second)
+            throw std::runtime_error("Duplicate key in Helios bundle metadata");
+        if (event == Json::parse_event_t::object_end)
+            object_keys.pop_back();
+        return true;
+    });
+}
+
+int checked_integer(const Json& config, const char* key, int minimum, int maximum) {
+    const auto& value = config.at(key);
+    if (!value.is_number_integer() || value < minimum || value > maximum)
+        throw std::runtime_error(std::string("Invalid Helios bundle field ") + key);
+    return value.get<int>();
+}
+
+void require_tensor(const ITrtModule& module, const char* name,
+                    std::initializer_list<int64_t> shape, bool input = true,
+                    DType dtype = DType::kFloat32) {
+    if (!(input ? module.has_input(name) : module.has_output(name)) ||
+        module.tensor_dtype(name) != dtype ||
+        module.tensor_shape(name) != std::vector<int64_t>(shape))
+        throw std::runtime_error(std::string("Invalid Helios engine binding ") + name);
 }
 
 struct Step {
@@ -102,13 +108,11 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
         if (context.reader.info().task != kTask)
             throw std::invalid_argument("Helios requires a video continuation bundle");
         const auto raw = read_section(context.reader, "runtime.json");
-        const auto config = Json::parse(raw.begin(), raw.end());
-        height_ = config.at("height").get<int>();
-        width_ = config.at("width").get<int>();
-        text_length_ = config.at("text_length").get<int>();
-        if (height_ < 128 || width_ < 128 || height_ % 64 || width_ % 64 ||
-            static_cast<int64_t>(height_) * width_ > 384 * 640 || text_length_ < 2 ||
-            text_length_ > 512)
+        const auto config = decode_config(raw);
+        height_ = checked_integer(config, "height", 128, 1920);
+        width_ = checked_integer(config, "width", 128, 1920);
+        text_length_ = checked_integer(config, "text_length", 2, 512);
+        if (height_ % 64 || width_ % 64 || static_cast<int64_t>(height_) * width_ > 384 * 640)
             throw std::runtime_error("Invalid Helios bundle dimensions");
         auto read_normalization = [&](const char* key, bool positive) {
             const auto values = config.at(key).get<std::vector<float>>();
@@ -140,9 +144,15 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
             }
         }
         const auto token_model = read_section(context.reader, "spiece.model");
+        const auto vocab_size =
+            checked_integer(config, "vocab_size", 1, std::numeric_limits<int>::max());
+        added_tokens_ = config.at("added_tokens").get<std::vector<std::string>>();
+        if (std::any_of(added_tokens_.begin(), added_tokens_.end(),
+                        [](const auto& value) { return value.empty(); }))
+            throw std::runtime_error("Invalid Helios added-token spellings");
         if (!tokenizer_.LoadFromSerializedProto({token_model.data(), token_model.size()}).ok() ||
             tokenizer_.pad_id() != 0 || tokenizer_.eos_id() != 1 ||
-            tokenizer_.GetPieceSize() > config.at("vocab_size").get<int>())
+            tokenizer_.GetPieceSize() > vocab_size)
             throw std::runtime_error("Helios tokenizer is incompatible with its text encoder");
         for (const char* name :
              {"text.plan", "video_encoder.plan", "video_decoder.plan", "denoiser.plan"}) {
@@ -152,6 +162,7 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
                 throw std::runtime_error(std::string("Failed to load Helios ") + name);
             modules_.push_back(std::move(module));
         }
+        validate_bindings();
     }
 
     const char* task() const noexcept override { return kTask.data(); }
@@ -192,6 +203,29 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
     }
 
   private:
+    void validate_bindings() const {
+        const auto h = height_ / 8, w = width_ / 8;
+        const auto& text = *modules_[0];
+        require_tensor(text, "input_ids", {1, text_length_}, true, DType::kInt32);
+        require_tensor(text, "attention_mask", {1, text_length_}, true, DType::kInt32);
+        require_tensor(text, "context", {1, text_length_, 4096}, false);
+        const auto& encoder = *modules_[1];
+        require_tensor(encoder, "pixels", {1, 3, kFrames, height_, width_});
+        require_tensor(encoder, "mean", {1, kChannels, kLatentFrames, h, w}, false);
+        require_tensor(encoder, "std", {1, kChannels, kLatentFrames, h, w}, false);
+        const auto& decoder = *modules_[2];
+        require_tensor(decoder, "latents", {1, kChannels, kLatentFrames, h, w});
+        require_tensor(decoder, "video", {1, 3, kFrames, height_, width_}, false);
+        const auto& denoiser = *modules_[3];
+        require_tensor(denoiser, "latents", {1, kChannels, kLatentFrames, h, w});
+        require_tensor(denoiser, "timestep", {1});
+        require_tensor(denoiser, "context", {1, text_length_, 4096});
+        require_tensor(denoiser, "short", {1, kChannels, 2, h, w});
+        require_tensor(denoiser, "mid", {1, kChannels, 2, h, w});
+        require_tensor(denoiser, "long", {1, kChannels, 16, h, w});
+        require_tensor(denoiser, "prediction", {1, kChannels, kLatentFrames, h, w}, false);
+    }
+
     template <std::size_t N>
     static std::array<float, N> read_coefficients(const Json& data) {
         if (!data.is_array() || data.size() != N)
@@ -255,7 +289,7 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
 
     std::vector<float> encode(std::string_view prompt) {
         std::vector<int> tokens;
-        if (!tokenizer_.Encode(prepare_prompt(prompt), &tokens).ok())
+        if (!tokenizer_.Encode(prepare_prompt(prompt, added_tokens_), &tokens).ok())
             throw std::invalid_argument("Helios could not tokenize the prompt");
         if (tokens.size() >= static_cast<std::size_t>(text_length_))
             tokens.resize(text_length_ - 1);
@@ -383,6 +417,7 @@ class Pipeline final : public internal::IModel, public internal::IVideoTextToFut
     std::vector<float> latent_mean_, latent_std_;
     std::vector<std::unique_ptr<ITrtModule>> modules_;
     sentencepiece::SentencePieceProcessor tokenizer_;
+    std::vector<std::string> added_tokens_;
     std::array<std::vector<Step>, 101> schedules_;
     std::array<internal::ConfigField, 4> fields_;
     std::mutex mutex_;

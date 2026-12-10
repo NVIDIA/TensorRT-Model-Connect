@@ -20,6 +20,7 @@ install(TARGETS trtmc_model_helios LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 if(TRTMC_BUILD_TESTS)
   add_executable(test_helios_sampling ${CMAKE_CURRENT_SOURCE_DIR}/../tests/test_sampling.cpp)
+  target_link_libraries(test_helios_sampling PRIVATE ICU::uc)
   add_test(NAME test_helios_sampling COMMAND test_helios_sampling)
   add_executable(test_helios_sdk_cpp ${CMAKE_CURRENT_SOURCE_DIR}/../tests/sdk_consumer.cpp)
   target_link_libraries(test_helios_sdk_cpp PRIVATE trtmc_c)

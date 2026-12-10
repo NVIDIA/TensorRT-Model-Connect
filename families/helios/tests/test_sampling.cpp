@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../runtime/prompt.h"
 #include "../runtime/sampling.h"
 
 #include <cstdlib>
@@ -10,6 +11,16 @@
 
 int main() {
     using namespace trtmc::helios;
+    const std::vector<std::string> added{"</s>", "<extra_id_0>"};
+    if (prepare_prompt(" A bright café.\t  A red car. ", added) != "A bright café. A red car.")
+        return EXIT_FAILURE;
+    for (const auto* invalid : {"Tom &amp; Jerry", "cafÃ©", "</s>", "<extra_id_0>"}) {
+        try {
+            prepare_prompt(invalid, added);
+            return EXIT_FAILURE;
+        } catch (const std::invalid_argument&) {
+        }
+    }
     constexpr std::size_t plane = 2;
     std::vector<float> anchor(kChannels * plane), source(kChannels * kLatentFrames * plane);
     for (std::size_t i = 0; i < anchor.size(); ++i)

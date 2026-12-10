@@ -29,13 +29,31 @@ def test_wan_encoder_and_decoder_compile_fp32_spatial_attention(tmp_path):
     from families.helios.graphs import VideoDecoderGraph, VideoEncoderGraph
     from families.helios.model import _compile
 
-    vae = AutoencoderKLWan(base_dim=8, dim_mult=[1, 2, 4, 4])
+    torch.manual_seed(37)
+    vae = AutoencoderKLWan(base_dim=8, dim_mult=[1, 2, 4, 4]).eval()
+    pixels = torch.randn(1, 3, 5, 32, 32)
+    latents = torch.randn(1, 16, 2, 4, 4)
+    with torch.inference_mode():
+        posterior = vae.encode(pixels, return_dict=False)[0]
+        expected = {
+            "mean": posterior.mean,
+            "std": posterior.std,
+            "video": vae.decode(latents, return_dict=False)[0],
+        }
+
+    plans = {}
+
+    class CapturingWriter(BundleWriter):
+        def add_bytes(self, name, data):
+            plans[name] = bytes(data)
+            super().add_bytes(name, data)
+
     path = tmp_path / "vae.bundle"
-    writer = BundleWriter(path)
+    writer = CapturingWriter(path)
     writer.set_header(family="helios", task="video_text_to_future_video", backend="trt")
     _compile(
         VideoEncoderGraph(vae),
-        (torch.zeros(1, 3, 5, 32, 32),),
+        (pixels,),
         ["pixels"],
         ["mean", "std"],
         "video_encoder.plan",
@@ -45,7 +63,7 @@ def test_wan_encoder_and_decoder_compile_fp32_spatial_attention(tmp_path):
     )
     _compile(
         VideoDecoderGraph(vae),
-        (torch.zeros(1, 16, 2, 4, 4),),
+        (latents,),
         ["latents"],
         ["video"],
         "video_decoder.plan",
@@ -55,3 +73,29 @@ def test_wan_encoder_and_decoder_compile_fp32_spatial_attention(tmp_path):
     )
     writer.finish()
     assert path.is_file()
+    outputs = _execute(plans["video_encoder.plan"], {"pixels": pixels}, ("mean", "std"))
+    outputs.update(_execute(plans["video_decoder.plan"], {"latents": latents}, ("video",)))
+    for name, value in outputs.items():
+        torch.testing.assert_close(value, expected[name], atol=2e-4, rtol=2e-4)
+
+
+def _execute(plan, inputs, output_names):
+    import tensorrt as trt
+    import torch
+
+    logger = trt.Logger(trt.Logger.ERROR)
+    runtime = trt.Runtime(logger)
+    engine = runtime.deserialize_cuda_engine(plan)
+    assert engine is not None
+    context = engine.create_execution_context()
+    assert context is not None
+    buffers = {name: value.to("cuda") for name, value in inputs.items()}
+    for name in output_names:
+        assert engine.get_tensor_dtype(name) == trt.float32
+        buffers[name] = torch.empty(tuple(engine.get_tensor_shape(name)), device="cuda")
+    for name, value in buffers.items():
+        assert context.set_tensor_address(name, value.data_ptr())
+    stream = torch.cuda.current_stream()
+    assert context.execute_async_v3(stream.cuda_stream)
+    stream.synchronize()
+    return {name: buffers[name].cpu() for name in output_names}
