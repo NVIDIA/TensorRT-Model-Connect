@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Full AuraFlow v0.3 comparison using one prompt and one initial noise tensor."""
+"""Full AuraFlow v0.3 comparison (FP32 and BF16) using one prompt and one initial noise tensor."""
 
 import json
 import math
@@ -15,8 +15,8 @@ import pytest
 from tools.e2e_evidence import record_evidence
 
 FAMILY = "aura_flow"
-CASE = "auraflow-v03-768"
 ROOT = Path(__file__).parent
+CASES = tuple(sorted(path.stem for path in (ROOT / "manifests").glob("*.json")))
 
 
 def pytest_generate_tests(metafunc):
@@ -26,6 +26,7 @@ def pytest_generate_tests(metafunc):
         value.strip()
         for argument in (metafunc.config.getoption("--e2e-model") or [])
         for value in argument.split(",")
+        if value.strip()
     }
     models_file = metafunc.config.getoption("--e2e-models-file")
     if models_file:
@@ -37,28 +38,37 @@ def pytest_generate_tests(metafunc):
         value.strip()
         for argument in (metafunc.config.getoption("--e2e-testcase") or [])
         for value in argument.split(",")
+        if value.strip()
     }
-    owns_model_selection = bool({FAMILY, CASE} & model_selectors)
+    known_cases = set(CASES)
+    owns_model_selection = bool(({FAMILY} | known_cases) & model_selectors)
     family_only = all(
         Path(argument.split("::", 1)[0]).resolve().is_relative_to(ROOT.parent.resolve())
         for argument in metafunc.config.args
     )
-    if case_selectors and CASE not in case_selectors and (
+    if case_selectors and not (case_selectors & known_cases) and (
         owns_model_selection or (not model_selectors and metafunc.config.args and family_only)
     ):
         raise pytest.UsageError("the selected aura_flow testcase does not exist")
     enabled = bool(model_selectors or case_selectors)
-    selected = (not model_selectors or bool({FAMILY, CASE} & model_selectors)) and (
-        not case_selectors or CASE in case_selectors
-    )
     if not enabled:
-        params = [pytest.param(CASE, marks=pytest.mark.skip(reason="requires an explicit E2E selector"))]
+        params = [
+            pytest.param(case, marks=pytest.mark.skip(reason="requires an explicit E2E selector"))
+            for case in CASES
+        ]
+        ids = list(CASES)
     else:
-        params = [CASE] if selected else []
-    metafunc.parametrize("case_name", params, ids=[CASE] if params else [])
+        selected = [
+            case for case in CASES
+            if (not model_selectors or bool({FAMILY, case} & model_selectors))
+            and (not case_selectors or case in case_selectors)
+        ]
+        params = selected
+        ids = selected
+    metafunc.parametrize("case_name", params, ids=ids)
 
 
-def _reference(model, case, latents_path, shape):
+def _reference(model, case, latents_path, shape, precision):
     import torch
     from diffusers import AuraFlowPipeline
 
@@ -66,15 +76,18 @@ def _reference(model, case, latents_path, shape):
 
     # Re-read the exact raw file the native CLI consumed.
     noise = np.fromfile(latents_path, dtype="<f4").reshape(shape)
+    dtype = torch.bfloat16 if precision == "bf16" else torch.float32
     original_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
     original_cudnn_tf32 = torch.backends.cudnn.allow_tf32
     pipeline = None
     try:
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
+        if precision == "fp32":
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+        text_encoder = load_text_encoder(model / "text_encoder").to(dtype=dtype)
         pipeline = AuraFlowPipeline.from_pretrained(
-            model, torch_dtype=torch.float32, local_files_only=True, use_safetensors=True,
-            text_encoder=load_text_encoder(model / "text_encoder"),
+            model, torch_dtype=dtype, local_files_only=True, use_safetensors=True,
+            text_encoder=text_encoder,
         ).to("cuda")
         pipeline.set_progress_bar_config(disable=True)
         with torch.inference_mode():
@@ -85,7 +98,7 @@ def _reference(model, case, latents_path, shape):
                 width=shape[3] * 8,
                 num_inference_steps=case["num_inference_steps"],
                 guidance_scale=case["guidance_scale"],
-                latents=torch.from_numpy(noise).to("cuda"),
+                latents=torch.from_numpy(noise).to(device="cuda", dtype=dtype),
                 output_type="np",
             ).images[0]
         assert np.isfinite(output).all()
@@ -140,7 +153,7 @@ def test_checkpoint_e2e(case_name, tmp_path):
     with Image.open(native_path) as native_file:
         native = np.asarray(native_file.convert("RGB"))
     record_evidence("native", {"image": native_path})
-    reference = _reference(model, case, latents_path, shape)
+    reference = _reference(model, case, latents_path, shape, manifest["precision"])
     Image.fromarray(reference).save(reference_path)
     record_evidence("reference", {"image": reference_path})
     assert native.shape == reference.shape == (height, width, 3)
@@ -151,7 +164,7 @@ def test_checkpoint_e2e(case_name, tmp_path):
     mse = float(np.mean(np.square(native.astype(np.float64) - reference)))
     psnr = 99.0 if mse == 0.0 else 10.0 * math.log10(255.0**2 / mse)
     record_evidence("reference_comparison", {
-        "label": "AuraFlow v0.3 text-to-image",
+        "label": f"AuraFlow v0.3 text-to-image ({manifest['precision']})",
         "scope": "independent_reference",
         "enforced": True,
         "native": native_path,
