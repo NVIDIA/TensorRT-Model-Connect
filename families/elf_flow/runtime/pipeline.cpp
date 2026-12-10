@@ -395,7 +395,7 @@ ElfFlowPipeline::trim_prompt_tokens(const std::vector<int32_t>& encoded,
         max_input_length_ > 0 ? std::min(max_input_length_, max_length_) : max_length_;
     span.length = static_cast<int32_t>(std::min<std::size_t>(prompt_limit, span.end - span.begin));
     if (span.length <= 0)
-        throw std::runtime_error("ElfFlowPipeline: prompt encoded to no ELF condition tokens");
+        throw std::invalid_argument("ElfFlowPipeline: prompt encoded to no ELF condition tokens");
     return span;
 }
 

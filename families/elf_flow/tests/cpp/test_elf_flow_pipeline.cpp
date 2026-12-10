@@ -731,9 +731,19 @@ void test_task_bindings() {
     const float prefix[] = {9, 8, 0, 0, 0, 0};
     check_invalid([&] { condition.run({prefix, {}, z, {}, {}}, cfg); },
                   "latent condition requires its position mask");
+    const float sparse[] = {0, 1, 0};
+    const float negative[] = {1, -1, 0};
+    check_invalid([&] { condition.run({prefix, sparse, z, {}, {}}, cfg); },
+                  "conditioned positions must form a leading prefix");
+    check_invalid([&] { condition.run({prefix, negative, z, {}, {}}, cfg); },
+                  "mask weights must be nonnegative");
     denoiser->expect_condition = true;
     const auto raw = condition.run({prefix, mask, z, {}, "ignored"}, cfg);
     auto& text = bound<IConditionalTextGeneration>(tasks);
+    const auto calls = denoiser->denoise_calls;
+    check_invalid([&] { text.run({std::string_view{}}, cfg); },
+                  "empty source cannot select unconditional generation");
+    check(denoiser->denoise_calls == calls, "empty conditional input rejected before inference");
     const std::int32_t bad[] = {4};
     const std::int32_t ids[] = {2};
     check_invalid([&] { text.run({trtmc::Span<const std::int32_t>{bad}}, cfg); },
