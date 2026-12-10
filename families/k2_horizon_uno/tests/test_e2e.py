@@ -40,7 +40,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY, path
-        assert manifest["task"] == "text_generation", path
+        assert manifest["task"] == "text_continuation", path
         assert manifest["precision"] == "bf16", path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert manifest["tensor_parallel_size"] == 1, path
@@ -104,28 +104,37 @@ def _require_selected(case_name: str, manifest: dict, config) -> None:
 
 
 def _required_environment():
-    binary_value = os.environ.get("TRTMC_BINARY")
-    runtime_value = os.environ.get("TRTMC_RUNTIME_ROOT")
-    assert binary_value, "selected E2E requires TRTMC_BINARY"
-    assert runtime_value, "selected E2E requires TRTMC_RUNTIME_ROOT"
-    binary = Path(binary_value)
-    runtime_root = Path(runtime_value)
-    assert binary.is_file() and os.access(binary, os.X_OK), binary
-    assert runtime_root.is_dir(), runtime_root
-    assert (runtime_root / "libtrtmc_backend_trt.so").is_file(), runtime_root
-    assert (runtime_root / f"libtrtmc_model_{_FAMILY}.so").is_file(), runtime_root
-
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    configured = (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK)
+    helper = native_build / "test_k2_horizon_uno_sdk"
+    targets = [helper.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime and (runtime / "trtmc").is_file():
+        binary = runtime / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if configured:
+        command = ["cmake", "--build", str(native_build), "--target", *targets]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
+    for exe in (binary, helper):
+        assert exe.is_file() and os.access(exe, os.X_OK), f"missing native executable: {exe}"
+    assert (runtime / "libtrtmc_backend_trt.so").is_file(), runtime
+    assert (runtime / "libtrtmc_model_k2_horizon_uno.so").is_file(), runtime
     import torch
 
     assert torch.cuda.is_available(), "selected E2E requires CUDA"
-    return binary, runtime_root, torch
+    return binary, runtime, torch, helper
 
 
 def _snapshot(repo_id: str, revision: str) -> Path:
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import constants, snapshot_download
 
     assert isinstance(revision, str) and len(revision) == 40
-    return Path(snapshot_download(repo_id=repo_id, revision=revision))
+    return Path(snapshot_download(repo_id=repo_id, revision=revision, local_files_only=constants.HF_HUB_OFFLINE))
 
 
 def _checkpoints(manifest: dict) -> tuple[Path, Path]:
@@ -287,7 +296,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         record_evidence(
             "thresholds", {"exact_token_ids": True, "exact_text": True, "case_contract": case}
         )
-    binary, runtime_root, torch = _required_environment()
+    binary, runtime_root, torch, helper = _required_environment()
     assert version("transformers") == "5.15.0"
     assert version("safetensors") == "0.8.0"
     adapter, base = _checkpoints(manifest)
@@ -339,3 +348,20 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
             }
         if case["generation_mode"] == "linear_spec_lora":
             assert stats["committed_tokens"] > stats["forwards"]
+
+    with evidence_stage("sdk"):
+        keys = ("max_new_tokens", "temperature", "top_k", "generation_mode", "block_length",
+                "use_chat_template", "enable_thinking")
+        fixture = tmp_path / "sdk-fixture.json"
+        fixture.write_text(json.dumps({"prompt": case["prompt"], "source_ids": case["expected_prompt_token_ids"],
+                                      "config": {key: case[key] for key in keys},
+                                      "target_ids": payload["token_ids"], "text": payload["text"]}), encoding="utf-8")
+        for language in ("c", "cpp"):
+            command = [str(helper), str(bundle), str(runtime_root), str(fixture), language]
+            record_evidence("commands", {"argv": command})
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=900)
+            assert completed.returncode == 0, completed.stderr
+            receipts = [parse_decode_receipt(line) for line in completed.stderr.splitlines()
+                        if _DECODE_RECEIPT.fullmatch(line.strip())]
+            assert receipts == [stats] * (1 if language == "c" else 2)
+            record_evidence("sdk_decode_receipts", {"language": language, "values": receipts})

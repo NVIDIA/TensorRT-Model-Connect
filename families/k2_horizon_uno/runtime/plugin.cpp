@@ -228,6 +228,9 @@ ITask* create(const FamilyContext& context) {
     if (backend_name == nullptr || std::string(backend_name) != "trt")
         throw std::runtime_error("K2-Horizon-Uno requires the TensorRT backend");
 
+    const auto& primary = context.reader.info().task;
+    if (primary != "text_generation" && primary != internal::ITextContinuation::kTask)
+        throw std::invalid_argument("Uno requires a text continuation bundle");
     const auto max_cache_length =
         parse_max_cache_length(require_text_section(context.reader, "runtime.json"));
     (void)require_section(context.reader, "chat_template.jinja");
@@ -239,6 +242,8 @@ ITask* create(const FamilyContext& context) {
     auto base_decoder = std::move(decoders.decode);
     auto cache_names = make_cache_names();
     validate_engine(*lora_decoder, cache_names);
+    K2HorizonUnoKvCache::validate_engine_contract(*lora_decoder, cache_names, max_cache_length);
+    K2HorizonUnoKvCache::validate_engine_contract(*base_decoder, cache_names, max_cache_length);
     auto cache = std::make_unique<K2HorizonUnoKvCache>(max_cache_length, lora_decoder->stream(),
                                                        std::move(cache_names));
     if (!cache->ok())
@@ -247,7 +252,7 @@ ITask* create(const FamilyContext& context) {
     cache->bind_to(*base_decoder);
 
     return new K2HorizonUnoTextGenerationPipeline(std::move(lora_decoder), std::move(base_decoder),
-                                                  std::move(cache), std::move(tokenizer));
+                                                  std::move(cache), std::move(tokenizer), primary);
 }
 
 } // namespace trtmc::k2_horizon_uno

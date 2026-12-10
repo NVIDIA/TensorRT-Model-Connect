@@ -57,6 +57,8 @@ class K2HorizonUnoKvCache {
 
     void reset();
     void bind_to(ITrtModule& module);
+    static void validate_engine_contract(const ITrtModule& module,
+                                         const K2HorizonUnoKvCacheNames& names, int32_t capacity);
     void prepare_block(TensorMap& inputs, int32_t sequence_length);
     void advance(int32_t sequence_length);
     void rollback(int32_t position);
@@ -66,7 +68,6 @@ class K2HorizonUnoKvCache {
     bool ok() const;
 
   private:
-    void validate_engine_contract(ITrtModule& module) const;
     void bind_cache_aliases(ITrtModule& module);
 
     std::vector<DeviceTensor> cache_k_;
