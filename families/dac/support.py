@@ -5,7 +5,7 @@ from tensorrt_model_connect.model_support import family_support
 describe = family_support(
     model_types=("dac",),
     architectures=("DacModel",),
-    tasks=("audio_codec",),
-    default_task="audio_codec",
+    tasks=("audio_to_codec_tokens", "codec_tokens_to_audio", "audio_codec"),
+    default_task="audio_to_codec_tokens",
     default_precision="fp32",
 )
