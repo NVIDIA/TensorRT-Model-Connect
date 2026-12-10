@@ -36,6 +36,7 @@ class State final : public LocateanythingInferenceState {
 
 class Tokenizer final : public ITokenizer {
   public:
+    std::size_t max_input_bytes_per_token() const noexcept override { return 10; }
     std::vector<std::int32_t> encode(const std::string& text) const override {
         if (text == "USER: <image><image>\ncolor? ASSISTANT:")
             return {1, 6, 6, 2};
@@ -258,6 +259,18 @@ void exercise() {
                                              {"generation_mode", std::string_view{"hybrid"}},
                                              {"seed", std::int64_t{INT64_MAX}}})
         reject({&bad_option, 1});
+    const std::string too_long(1321, 'x');
+    bool rejected_text = false;
+    try {
+        (void)text.run({std::string_view{too_long}}, {});
+    } catch (const std::invalid_argument&) {
+        rejected_text = true;
+    }
+    check(rejected_text && dec->calls == before,
+          "impossible text reached the tokenizer or decoder");
+    parts[1] = internal::TextPartView{too_long};
+    reject();
+    parts[1] = internal::TextPartView{"color?"};
     const internal::ConfigEntry one{"max_new_tokens", std::int64_t{1}};
     const auto result = visual.run(req, {&one, 1});
     check(result.token_ids == std::vector<int32_t>{6} && result.text == "<321>" &&
