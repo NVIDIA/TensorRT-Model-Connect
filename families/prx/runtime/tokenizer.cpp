@@ -5,9 +5,10 @@
 
 #include "families/prx/runtime/tokenizer.h"
 
+#include "families/prx/runtime/json.h"
+
 #include <algorithm>
 #include <limits>
-#include <nlohmann/json.hpp>
 #include <queue>
 #include <stdexcept>
 #include <tuple>
@@ -119,9 +120,7 @@ struct Candidate {
 } // namespace
 
 Tokenizer::Tokenizer(std::string_view json, std::int32_t vocab_size) {
-    if (json.find('\0') != std::string_view::npos)
-        throw std::invalid_argument("PRX tokenizer JSON contains a NUL");
-    const auto root = Json::parse(json.begin(), json.end());
+    const auto root = parse_unique_json(json);
     validate_format(root);
     const auto& model = root.at("model");
     vocab_ = parse_vocabulary(model.at("vocab"), vocab_size);

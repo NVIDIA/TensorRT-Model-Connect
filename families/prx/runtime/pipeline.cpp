@@ -5,12 +5,13 @@
 
 #include "families/prx/runtime/pipeline.h"
 
+#include "families/prx/runtime/json.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iostream>
 #include <limits>
-#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <utility>
 
@@ -63,9 +64,7 @@ std::int64_t require_positive(const nlohmann::json& root, const char* key) {
 } // namespace
 
 RuntimeConfig parse_runtime_config(std::string_view json_text) {
-    if (json_text.find('\0') != std::string_view::npos)
-        throw std::invalid_argument("PRX runtime.json contains a NUL");
-    const auto root = nlohmann::json::parse(json_text);
+    const auto root = parse_unique_json(json_text);
     for (const char* key :
          {"vae_scaling_factor", "vae_shift_factor", "scheduler_shift", "default_guidance_scale"}) {
         if (!root.at(key).is_number())

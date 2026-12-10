@@ -9,13 +9,20 @@ from pathlib import Path
 
 from safetensors import safe_open
 
+from .config import _unique_json_object
+
 
 class Weights:
     def __init__(self, stack: ExitStack, directory: Path, filename: str):
         index = directory / f"{filename}.index.json"
         if index.is_file():
             with index.open(encoding="utf-8") as handle:
-                self._index = json.load(handle)["weight_map"]
+                data = json.load(handle, object_pairs_hook=_unique_json_object)
+            if not isinstance(data, dict) or not isinstance(data.get("weight_map"), dict):
+                raise ValueError("PRX shard index must contain a weight_map object")
+            self._index = data["weight_map"]
+            if not self._index or any(not isinstance(name, str) for name in self._index.values()):
+                raise ValueError("PRX shard index must name each tensor's shard")
             names = set(self._index.values())
         else:
             self._index = None

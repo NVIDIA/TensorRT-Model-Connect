@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "families/prx/runtime/json.h"
 #include "families/prx/runtime/sampling.h"
 #include "families/prx/runtime/tokenizer.h"
 
@@ -28,6 +29,15 @@ int main(int argc, char** argv) {
     }
     if (argc != 1)
         return 2;
+
+    const auto raw = std::string_view{R"({"left":{"x":1},"right":{"x":2}})"};
+    if (parse_unique_json(raw).at("right").at("x") != 2)
+        return 7;
+    try {
+        parse_unique_json(R"({"left":{"x":1,"x":2}})");
+        return 8;
+    } catch (const std::invalid_argument&) {
+    }
 
     // The reference shifts a linspace ending at the pre-shifted training sigma.
     const auto sigma = flow_match_sigmas(4, 3.0F);
