@@ -201,14 +201,22 @@ def reference(root, images, case, processor):
 
 def _native_paths():
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
-    binary = Path(os.environ.get("TRTMC_BINARY") or runtime / "trtmc").resolve()
     build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
-    assert binary.is_file() and os.access(binary, os.X_OK), f"missing native CLI: {binary}"
+    targets = ["granite4_vision_e2e"]
+    if override := os.environ.get("TRTMC_BINARY"):
+        binary = Path(override).resolve()
+        assert binary.is_file() and os.access(binary, os.X_OK), f"missing native CLI: {binary}"
+    elif runtime != build_dir and (runtime / "trtmc").is_file() and os.access(runtime / "trtmc", os.X_OK):
+        binary = runtime / "trtmc"
+    else:
+        binary = build_dir / "trtmc"
+        targets.append("trtmc")
     if (build_dir / "CMakeCache.txt").is_file() and os.access(build_dir, os.W_OK):
-        command = ["cmake", "--build", str(build_dir), "--target", "granite4_vision_e2e"]
+        command = ["cmake", "--build", str(build_dir), "--target", *targets]
         with evidence_stage("native_helpers"):
             record_evidence("commands", {"argv": command})
             subprocess.run(command, check=True, timeout=1800)
+    assert binary.is_file() and os.access(binary, os.X_OK), f"missing native CLI: {binary}"
     for name in ("granite4_vision_e2e", "granite4_vision_preprocess", "granite4_vision_tokenizer"):
         target = build_dir / name
         assert target.is_file() and os.access(target, os.X_OK), f"missing native helper: {target}"
@@ -224,7 +232,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert case["reference_precision"] == "fp32"
     runtime, binary, native_build = _native_paths()
     check_stages()
-    root=checkpoint()
+    root = checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == "granite4_vision"
     assert (runtime / "libtrtmc_model_granite4_vision.so").is_file()
     processor = Granite4VisionProcessor.from_pretrained(

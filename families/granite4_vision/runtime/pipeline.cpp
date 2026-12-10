@@ -72,6 +72,9 @@ TextGenerationConfig controls(internal::ConfigView options) {
         throw internal::ConfigError("granite4_vision requires its greedy generation settings");
     TextGenerationConfig cfg;
     cfg.max_new_tokens = integer("max_new_tokens");
+    if (cfg.max_new_tokens <= 0 || cfg.max_new_tokens >= 512)
+        throw internal::ConfigError(
+            "granite4_vision requires a generation budget between 1 and 511");
     cfg.eos_token_id = integer("eos_token_id");
     cfg.seed = integer("seed");
     const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");

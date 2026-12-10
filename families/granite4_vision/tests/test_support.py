@@ -9,4 +9,5 @@ def test_granite4_vision_owner():
         ModelMetadata(config={"model_type": "granite4_vision"}, model_index={})
     )
     assert family == "granite4_vision" and support.default_task == "images_text_to_text"
+    assert support.tasks == ("images_text_to_text", "vision_language_generation")
     assert describe(ModelMetadata(config={"model_type": "mistral"}, model_index={})) is None

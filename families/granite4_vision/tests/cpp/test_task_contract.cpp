@@ -222,6 +222,16 @@ int main() {
             check(rejected, "invalid prompt accepted");
         }
         parts[1] = TextPartView{"Q"};
+        for (const int64_t bad_limit : {0, 512}) {
+            const ConfigEntry invalid_limit[] = {{"max_new_tokens", bad_limit}};
+            rejected = false;
+            try {
+                (void)api.run({{&user, 1}, {}}, invalid_limit);
+            } catch (const ConfigError&) {
+                rejected = true;
+            }
+            check(rejected, "out-of-range generation budget accepted");
+        }
         const ConfigEntry bad_seed[] = {{"seed", int64_t{INT32_MAX} + 1}};
         rejected = false;
         try {

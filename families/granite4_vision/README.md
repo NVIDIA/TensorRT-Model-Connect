@@ -1,7 +1,7 @@
 # Granite Vision 4.1
 
 This family owns `ibm-granite/granite-vision-4.1-4b`, revision
-`37d591f06319e8f1638b5adcf58bdf50e0f84f7a`, through the public C11 and C++17 `images_text_to_text` v1.0 Task and `trtmc run --image`. Supply one user message with the image followed by ordinary text. The image may use packed uint8 RGB or float32 RGB in [0,1]. The result owns the decoded text and newly generated IDs after the model is released. Earlier `vision_language_generation` bundles remain loadable.
+`37d591f06319e8f1638b5adcf58bdf50e0f84f7a`, through the public C11 and C++17 `images_text_to_text` v1.0 Task and `trtmc run --image`. Supply one user message with the image followed by ordinary text. The image may use packed uint8 RGB or float32 RGB in [0,1]. The result owns the decoded text and newly generated IDs after the model is released. The builder accepts the earlier `vision_language_generation` Task name explicitly, and those bundles remain loadable.
 
 The first profile uses FP32 and one 384×384 RGB image. The encoded prefix
 (including image and chat-template tokens) and requested greedy output share a
