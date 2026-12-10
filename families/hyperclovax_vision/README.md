@@ -16,7 +16,8 @@ patch embedding's temporal axis, and packs 2x2 groups before windowing.
 The native runtime rejects other source geometries. The language decoder,
 text generation, arbitrary image resizing and video are outside this slice.
 
-The direct native Task test compares two images with the independent,
+The direct native Task test compares two generated images and a licensed
+vehicle photograph with the independent,
 unmodified Transformers 5.2 `Qwen2_5_VisionTransformerPretrainedModel`
 and `torch.nn.Linear` projector, loading the exact pinned checkpoint
 subsets strictly. The test compares the output feature maps at
