@@ -10,5 +10,5 @@ def test_gptj_owner():
                              model_index={})
     family, support = resolve_family(metadata)
     assert family == "gptj"
-    assert support.default_task == "text_generation"
+    assert support.default_task == "text_continuation"
     assert describe(ModelMetadata(config={"model_type": "gpt2"}, model_index={})) is None
