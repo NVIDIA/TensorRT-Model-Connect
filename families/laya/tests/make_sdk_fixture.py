@@ -8,8 +8,8 @@ import sys
 from tensorrt_model_connect.bundle_writer import BundleWriter
 
 
-if __name__ == "__main__":
-    writer = BundleWriter(Path(sys.argv[1]))
+def write(path, **overrides):
+    writer = BundleWriter(path)
     writer.set_header(family="laya", backend="test", task="decision_record_to_scored_answers")
     writer.add_json(
         "runtime.json",
@@ -24,6 +24,7 @@ if __name__ == "__main__":
             "mask_token_id": 1,
             "cls_token_id": 2,
             "sep_token_id": 3,
+            **overrides,
         },
     )
     vocab = {
@@ -38,3 +39,13 @@ if __name__ == "__main__":
     )
     writer.add_bytes("model.plan", b"fixture")
     writer.finish()
+
+
+if __name__ == "__main__":
+    regular, boundary, fractional, boolean, huge, negative = map(Path, sys.argv[1:])
+    write(regular)
+    write(boundary, max_batch_size=2**31 - 1, max_options=2**31 - 1, num_actions=2**31 - 1)
+    write(fractional, max_batch_size=1.5)
+    write(boolean, max_options=True)
+    write(huge, num_actions=2**64 - 1)
+    write(negative, max_batch_size=-1)

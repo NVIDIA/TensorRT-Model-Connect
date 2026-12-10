@@ -94,8 +94,27 @@ class RecordingBackend final : public IBackend {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 2)
+        if (argc != 7)
             return 2;
+        for (int i = 3; i < argc; ++i) {
+            BundleReader bad_reader(argv[i]);
+            RecordingBackend unused;
+            try {
+                std::unique_ptr<ITask> bad(trtmc_create_family({bad_reader, unused}));
+                throw std::runtime_error("invalid bundle capacity passed");
+            } catch (const std::invalid_argument& error) {
+                check(std::string(error.what()).find("invalid Laya bundle capacity: ") == 0 &&
+                          !unused.engine,
+                      "invalid capacity reached engine construction");
+            }
+        }
+        {
+            BundleReader boundary_reader(argv[2]);
+            RecordingBackend limit;
+            std::unique_ptr<ITask> maximum(trtmc_create_family({boundary_reader, limit}));
+            check(maximum && limit.engine,
+                  "maximum signed capacity did not reach engine construction");
+        }
         RecordingBackend backend;
         BundleReader reader(argv[1]);
         std::unique_ptr<ITask> family(trtmc_create_family({reader, backend}));

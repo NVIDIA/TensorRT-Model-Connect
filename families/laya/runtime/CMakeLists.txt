@@ -21,17 +21,20 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(laya_sdk_probe PRIVATE trtmc_c nlohmann_json::nlohmann_json)
   set_target_properties(laya_sdk_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN")
   add_dependencies(laya_sdk_probe trtmc_model_laya trtmc_cli_laya trtmc_backend_trt trtmc)
-  set(_laya_fixture "${CMAKE_CURRENT_BINARY_DIR}/sdk_fixture.bundle")
-  add_custom_command(OUTPUT "${_laya_fixture}"
+  set(_laya_fixtures)
+  foreach(case IN ITEMS regular boundary fractional boolean huge negative)
+    list(APPEND _laya_fixtures "${CMAKE_CURRENT_BINARY_DIR}/sdk_fixture_${case}.bundle")
+  endforeach()
+  add_custom_command(OUTPUT ${_laya_fixtures}
     COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${PROJECT_SOURCE_DIR}/core/builder"
-            ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/../tests/make_sdk_fixture.py" "${_laya_fixture}"
+            ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/../tests/make_sdk_fixture.py" ${_laya_fixtures}
     DEPENDS ../tests/make_sdk_fixture.py VERBATIM)
-  add_custom_target(laya_sdk_fixture DEPENDS "${_laya_fixture}")
+  add_custom_target(laya_sdk_fixture DEPENDS ${_laya_fixtures})
   add_executable(test_laya_sdk_contract ../tests/test_sdk_contract.cpp)
   target_include_directories(test_laya_sdk_contract PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
   target_link_libraries(test_laya_sdk_contract PRIVATE trtmc_model_laya trtmc_core nlohmann_json::nlohmann_json)
   add_dependencies(test_laya_sdk_contract laya_sdk_fixture laya_sdk_probe)
-  add_test(NAME test_laya_sdk_contract COMMAND test_laya_sdk_contract "${_laya_fixture}")
+  add_test(NAME test_laya_sdk_contract COMMAND test_laya_sdk_contract ${_laya_fixtures})
   set_tests_properties(test_laya_sdk_contract PROPERTIES LABELS "cpu")
   add_executable(laya_routing_probe ../tests/routing_probe.cpp routing.cpp)
   target_include_directories(laya_routing_probe PRIVATE ${PROJECT_SOURCE_DIR})
