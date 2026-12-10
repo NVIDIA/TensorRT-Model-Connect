@@ -137,10 +137,18 @@ void exercise() {
     };
     const int32_t invalid[] = {157184};
     reject({Span<const int32_t>{invalid}}, quality);
-    const internal::ConfigEntry too_large{"threshold", std::numeric_limits<double>::max()};
-    reject({std::string_view{"x"}}, {&too_large, 1});
-    const internal::ConfigEntry mode{"generation_mode", std::string_view{"ar"}};
-    reject({std::string_view{"x"}}, {&mode, 1});
+    for (const internal::ConfigEntry bad :
+         {internal::ConfigEntry{"threshold", std::numeric_limits<double>::max()},
+          {"max_new_tokens", int64_t{0}},
+          {"block_length", int64_t{7}},
+          {"generation_mode", std::string_view{"ar"}}}) {
+        try {
+            (void)task.run({std::string_view{"x"}}, {&bad, 1});
+            throw std::runtime_error("invalid settings accepted");
+        } catch (const internal::ConfigError&) {
+            check(first.calls == calls, "invalid config reached the engines");
+        }
+    }
     const internal::ConfigEntry chat{"use_chat_template", true};
     reject({Span<const int32_t>{prefix}}, {&chat, 1});
     const auto recovered = task.run({Span<const int32_t>{prefix}}, speed);
