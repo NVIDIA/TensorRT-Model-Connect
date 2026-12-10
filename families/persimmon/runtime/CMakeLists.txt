@@ -43,7 +43,7 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_persimmon_tokenizer_probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
   set_target_properties(test_persimmon_tokenizer_probe PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-  add_test(NAME persimmon_tokenizer_scope
+  add_test(NAME test_persimmon_tokenizer_probe
     COMMAND test_persimmon_tokenizer_probe --self-test)
   add_dependencies(test_persimmon_sdk_cpp test_persimmon_sdk_c test_persimmon_tokenizer_probe)
 endif()
