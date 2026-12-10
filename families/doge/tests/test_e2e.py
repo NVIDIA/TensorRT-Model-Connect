@@ -18,7 +18,7 @@ TASKS = frozenset({"text_to_token_features"})
 MANIFEST = json.loads((Path(__file__).parent / "manifests/doge.json").read_text())
 
 
-def _selected(config):
+def _selected(config, case_name):
     models = set()
     for value in config.getoption("--e2e-model") or []:
         models.update(item.strip() for item in value.split(",") if item.strip())
@@ -34,13 +34,14 @@ def _selected(config):
         cases.update(item.strip() for item in value.split(",") if item.strip())
     return (
         bool(models or cases)
-        and (not models or bool(models & {FAMILY, MANIFEST["name"]}))
-        and (not cases or MANIFEST["name"] in cases)
+        and (not models or bool(models & {FAMILY, case_name}))
+        and (not cases or case_name in cases)
     )
 
 
-def test_official_checkpoint_e2e(pytestconfig, tmp_path):
-    if not _selected(pytestconfig):
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    if not _selected(pytestconfig, case_name):
         pytest.skip("select doge with an explicit E2E selector")
     import torch
     from transformers import AutoModelForCausalLM
@@ -91,20 +92,43 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path):
             *arguments,
         ]
 
+    requests = []
     for length in (1, 5, 13, 32, 64, 5):
         ids = [int((index * 71 + 2) % reference.config.vocab_size) for index in range(length)]
         if length > 1:
             ids[1] = reference.config.vocab_size - 1
         if length > 2:
             ids[2] = 2  # All supplied IDs are valid; zero is not implicitly masked.
-        completed = subprocess.run(
-            invocation(["--token-ids", json.dumps(ids)]),
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        actual = json.loads(completed.stdout)
+        requests.append(ids)
+
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    consumer = native_build / "test_doge_sdk_cpp"
+    assert consumer.is_file(), f"Missing Doge C++ SDK consumer at {consumer}"
+    request_file = tmp_path / "token_ids.json"
+    request_file.write_text(json.dumps(requests), encoding="utf-8")
+    completed = subprocess.run(
+        [str(consumer), str(bundle), str(runtime), str(request_file)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    results = json.loads(completed.stdout)
+
+    cli = subprocess.run(
+        invocation(["--token-ids", json.dumps(requests[0])]),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    cli_result = json.loads(cli.stdout)
+    assert cli_result["shape"] == results[0]["shape"]
+    assert cli_result["tokens"] == results[0]["tokens"]
+    np.testing.assert_allclose(cli_result["values"], results[0]["values"], atol=1e-6, rtol=1e-6)
+
+    for ids, actual in zip(requests, results, strict=True):
+        length = len(ids)
         inputs = torch.tensor([ids])
         with torch.inference_mode():
             expected = reference(
@@ -128,4 +152,4 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path):
         ["--text", "pretokenized IDs are required"],
     ):
         rejected = subprocess.run(invocation(arguments), capture_output=True, text=True, timeout=60)
-        assert rejected.returncode != 0
+        assert rejected.returncode > 0, rejected.stderr

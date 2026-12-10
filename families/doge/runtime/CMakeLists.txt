@@ -30,3 +30,13 @@ set_target_properties(trtmc_model_doge PROPERTIES
 install(TARGETS trtmc_model_doge
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
+if(TRTMC_BUILD_TESTS)
+  add_executable(test_doge_sdk_cpp
+    ${PROJECT_SOURCE_DIR}/families/doge/tests/sdk_consumer.cpp
+  )
+  target_link_libraries(test_doge_sdk_cpp PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  target_compile_options(test_doge_sdk_cpp PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  set_target_properties(test_doge_sdk_cpp PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+endif()
