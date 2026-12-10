@@ -604,9 +604,13 @@ class BpeTokenizer final : public ITokenizer {
         tokenizer->mAddSpecialTokens = add_special_tokens;
         tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size);
         if (tokenizer->preserves_source_bytes()) {
-            for (const auto& piece : tokenizer->mVocab)
+            // Multiple input spellings can share the same display ID.
+            for (const auto& entry : tokenizer->mTokenToId)
                 tokenizer->mMaxInputBytesPerToken =
-                    std::max(tokenizer->mMaxInputBytesPerToken, piece.size());
+                    std::max(tokenizer->mMaxInputBytesPerToken, entry.first.size());
+            for (const auto& added : tokenizer->mAddedTokenPatterns)
+                tokenizer->mMaxInputBytesPerToken =
+                    std::max(tokenizer->mMaxInputBytesPerToken, added.first.size());
         }
         return tokenizer;
     }
