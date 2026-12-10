@@ -6,7 +6,7 @@
 import numpy as np
 from safetensors import safe_open
 
-from .config import IMAGE_SIZE, TEXT, VISION
+from .config import CHART_MODEL_TYPE, IMAGE_SIZE, TEXT, VISION
 
 LANGUAGE = "language_model.model."
 VISION_TOWER = "vision_tower."
@@ -63,29 +63,43 @@ def expected_shapes():
     return shapes
 
 
-def validate_checkpoint(path):
+def tensor_names(model_type):
+    """Map graph weight names to the names in the published checkpoint."""
+    shapes = expected_shapes()
+    if model_type != CHART_MODEL_TYPE:
+        return {name: name for name in shapes}
+    return {
+        name: "lm_head.weight" if name == EMBEDDING else "model." + name.replace(LANGUAGE, "language_model.", 1)
+        for name in shapes
+    }
+
+
+def validate_checkpoint(path, model_type="got_ocr2"):
     """Reject bad shapes, weights, or unexpected topology before compilation."""
     shapes = expected_shapes()
+    layout = tensor_names(model_type)
+    expected = set(layout.values())
+    dtype = "F32" if model_type == CHART_MODEL_TYPE else "BF16"
     with safe_open(path, framework="np") as tensors:
         names = set(tensors.keys())
-        if names != shapes.keys():
-            raise ValueError(f"GOT-OCR 2.0 tensor inventory differs: missing {sorted(shapes.keys() - names)}, "
-                             f"extra {sorted(names - shapes.keys())}")
-        for name, shape in shapes.items():
-            tensor = tensors.get_slice(name)
-            if tuple(tensor.get_shape()) != shape or tensor.get_dtype() != "BF16":
-                raise ValueError(f"GOT-OCR 2.0 tensor {name} has incompatible shape or storage type")
+        if names != expected:
+            raise ValueError(f"GOT-OCR family tensor inventory differs: missing {sorted(expected - names)}, "
+                             f"extra {sorted(names - expected)}")
+        for name, stored in layout.items():
+            tensor = tensors.get_slice(stored)
+            if tuple(tensor.get_shape()) != shapes[name] or tensor.get_dtype() != dtype:
+                raise ValueError(f"GOT-OCR family tensor {stored} has incompatible shape or storage type")
 
 
-def load_weights(path, prefixes):
+def load_weights(path, prefixes, model_type="got_ocr2"):
     """Read full-precision views of weights for one engine."""
     with safe_open(path, framework="pt", device="cpu") as tensors:
         weights = {}
-        for name in tensors.keys():
+        for name, stored in tensor_names(model_type).items():
             if not name.startswith(prefixes):
                 continue
-            value = tensors.get_tensor(name).float().numpy()
+            value = tensors.get_tensor(stored).float().numpy()
             if not np.isfinite(value).all():
-                raise ValueError(f"GOT-OCR 2.0 tensor {name} contains nonfinite values")
+                raise ValueError(f"GOT-OCR family tensor {stored} contains nonfinite values")
             weights[name] = value
     return weights
