@@ -20,8 +20,12 @@ void require(bool ok, const char* message) {
 
 class Tokenizer final : public ITokenizer {
   public:
+    std::size_t max_input_bytes_per_token() const noexcept override { return 16; }
     std::vector<int32_t> encode(const std::string& prompt) const override {
-        require(prompt == "prefix", "unexpected raw prefix");
+        require(prompt == "prefix" ||
+                    prompt == "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nprefix"
+                              "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+                "unexpected raw or templated prefix");
         return {10, 11, 12, 13, 14};
     }
     std::string decode(const std::vector<int32_t>& tokens) const override {
@@ -62,6 +66,7 @@ void check_continuation() {
     config.prefill_max_length = 4;
     config.vocab_size = 16;
     config.id_eos = 9;
+    config.chat_template_format = "llama3_user_header";
     config.num_layers = 1;
     auto cache = std::make_unique<LlamaKvCache>(1, 11, 2, stream, DType::kFloat16);
     auto decode = module(decode_trace);
@@ -84,6 +89,21 @@ void check_continuation() {
     }
     require(rejected && prefill_trace->calls.empty() && decode_trace->calls.empty(),
             "out-of-vocabulary token reached the model");
+    const internal::ConfigEntry chat[] = {{"use_chat_template", true},
+                                          {"max_new_tokens", int64_t{2}}};
+    const std::string spaces(512, ' ');
+    const std::string padded = spaces + "\u3000prefix\u00a0" + spaces;
+    require(task.run({std::string_view{padded}}, chat).text == "suffix",
+            "discarded chat whitespace incorrectly consumed cache capacity");
+    const std::string oversized(512, 'x');
+    prefill_trace->calls.clear();
+    bool over_capacity = false;
+    try {
+        task.run({std::string_view{oversized}}, chat);
+    } catch (const internal::ConfigError&) {
+        over_capacity = true;
+    }
+    require(over_capacity && prefill_trace->calls.empty(), "oversized content reached the model");
     for (auto* engine : engines) {
         for (auto fault : {OutputFixture::Fault::type, OutputFixture::Fault::width,
                            OutputFixture::Fault::missing}) {

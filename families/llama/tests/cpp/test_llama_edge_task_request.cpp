@@ -71,6 +71,31 @@ int main() {
         }
         if (!rejected)
             return 1;
+        const std::string long_chat(256 * 1024, ' ');
+        auto long_message = edge_llm::make_request(long_chat, chat, 128, raw_prefix);
+        auto long_borrowed =
+            edge_llm::make_task_request(std::string_view{long_chat}, chat, 128, raw_prefix, 8, 10);
+        if (long_message.requests.front().messages.front().contents.front().content != long_chat ||
+            long_borrowed.requests.front().messages.front().contents.front().content != long_chat)
+            return 1;
+        const std::string padded(2 * trt_edgellm::limits::tokenizer::kMaxInputTextSizeBytes, ' ');
+        const auto legacy = edge_llm::make_request(padded, chat, 128, raw_prefix);
+        const auto trimmed = edge_llm::make_task_request(std::string_view{padded}, chat, 128,
+                                                         raw_prefix, 8, 10, "llama3_user_header");
+        if (legacy.requests.front().messages.front().contents.front().content != padded ||
+            !trimmed.requests.front().messages.front().contents.front().content.empty())
+            return 1;
+        const std::string oversized_raw(trt_edgellm::limits::tokenizer::kMaxInputTextSizeBytes,
+                                        'x');
+        rejected = false;
+        try {
+            (void)edge_llm::make_task_request(std::string_view{oversized_raw}, cfg, 128, raw_prefix,
+                                              8, 10);
+        } catch (const internal::ConfigError&) {
+            rejected = true;
+        }
+        if (!rejected)
+            return 1;
         const internal::ConfigEntry benchmark_options[] = {{"temperature", 0.0},
                                                            {"top_k", std::int64_t{1}},
                                                            {"top_p", 1.0},
