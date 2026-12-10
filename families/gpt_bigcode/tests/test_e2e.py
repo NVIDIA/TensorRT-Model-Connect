@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned-checkpoint continuations through the CLI and public C and C++ SDKs."""
+"""Pinned-checkpoint continuations through the CLI and public C and C++ SDKs.
+
+The float32 bundle must generate exactly the greedy token IDs of the float32
+transformers model. A case with ``logit_margin`` (fp16 and quantized bundles, whose
+rounding can flip a near tie) instead requires every generated token to be within that
+margin of the float32 model's largest logit given the same prefix, and the SDK callers
+to return the command line's tokens.
+"""
 
 from __future__ import annotations
 
@@ -24,7 +31,13 @@ _TASK = "text_continuation"
 _MANIFEST = json.loads(
     (_TEST_DIR / "manifests" / "tiny-starcoder-py.json").read_text(encoding="utf-8")
 )
-_CASES = {case["name"]: (_MANIFEST, case) for case in _MANIFEST["testcases"]}
+_MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((_TEST_DIR / "manifests").glob("*.json"))
+]
+_CASES = {
+    case["name"]: (manifest, case) for manifest in _MANIFESTS for case in manifest["testcases"]
+}
 
 
 def _csv_values(values: list[str]) -> set[str]:
@@ -312,6 +325,45 @@ def _record_output(tmp_path, label, actual, reference, reference_file) -> None:
     assert actual["text"] == reference["text"]
 
 
+def _greedy_gaps(model, torch, prompt_ids, native_ids) -> list[float]:
+    """Per generated token: the float32 reference's largest logit minus that token's logit."""
+    # The last generated token is never fed back, so a full-cache case still fits.
+    with torch.inference_mode():
+        sequence = torch.tensor([prompt_ids + native_ids[:-1]], device="cuda")
+        logits = model(sequence).logits[0, len(prompt_ids) - 1 :].float()
+    chosen = logits.gather(1, torch.tensor(native_ids, device="cuda")[:, None])[:, 0]
+    return (logits.max(dim=1).values - chosen).tolist()
+
+
+def _check_near_greedy(tmp_path, label, output, gaps, margin) -> None:
+    output_file = tmp_path / f"{label}.json"
+    output_file.write_text(json.dumps({**output, "logit_gaps": gaps}), encoding="utf-8")
+    worst = max(gaps)
+    print(f"{label}: largest greedy logit gap {worst:.4g} (bound {margin})")
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": label,
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": output_file,
+            "reference": output_file,
+            "checks": [
+                {
+                    "name": "greedy_logit_gap",
+                    "label": "Largest gap between the reference's top logit and the generated token's",
+                    "scope": "independent_reference",
+                    "actual": worst,
+                    "operator": "<=",
+                    "expected": margin,
+                    "passed": worst <= margin,
+                }
+            ],
+        },
+    )
+    assert worst <= margin, (label, gaps)
+
+
 def _transformers_result(model, torch, tokenizer, prompt_ids, max_new_tokens) -> dict:
     with torch.inference_mode():
         prefix = torch.tensor([prompt_ids], device="cuda")
@@ -390,6 +442,32 @@ def test_e2e(case_name: str, request, tmp_path: Path, _bundles, _reference_model
     native_ids, native_text = native["token_ids"], native["text"]
     record_evidence("native", {"token_ids": native_ids, "text": native_text})
 
+    margin = case.get("logit_margin")
+    if margin is not None:
+        with evidence_stage("reference"):
+            reference_model = _reference_model(_reference_models, model_dir, torch)
+            gaps = _greedy_gaps(reference_model, torch, prompt_ids, native_ids)
+            if followup_file is not None:
+                followup_output = sdk_outputs.pop("sdk_cpp_followup")
+                followup_gaps = _greedy_gaps(
+                    reference_model, torch, followup_ids, followup_output["token_ids"]
+                )
+        with evidence_stage("compare"):
+            # The bundle is deterministic: every caller returns the command line's tokens.
+            for label, output in sdk_outputs.items():
+                assert output["token_ids"] == native_ids and output["text"] == native_text, label
+            _check_near_greedy(tmp_path, "cli", native, gaps, margin)
+            if followup_file is not None:
+                _check_near_greedy(
+                    tmp_path,
+                    "cpp_same_model_second_request",
+                    followup_output,
+                    followup_gaps,
+                    margin,
+                )
+            assert native_text.strip(), "the case must produce a visible code continuation"
+            assert len(native_ids) == controls["max_new_tokens"] or case["input"] == "text"
+        return
     with evidence_stage("reference"):
         reference_model = _reference_model(_reference_models, model_dir, torch)
         reference_result = _transformers_result(
@@ -430,10 +508,14 @@ def test_e2e(case_name: str, request, tmp_path: Path, _bundles, _reference_model
 
 
 def test_cases_cover_the_contract() -> None:
-    assert _MANIFEST["tensor_parallel_size"] == 1
-    assert len(_CASES) == len(_MANIFEST["testcases"]) == 4
-    assert any(case.get("prefix_tokens") == 31 for _, case in _CASES.values())
-    assert any(case.get("followup_prompt") for _, case in _CASES.values())
-    assert any(case["max_new_tokens"] == 1 for _, case in _CASES.values())
-    assert {case["input"] for _, case in _CASES.values()} == {"text", "token_ids"}
+    assert _MANIFEST["tensor_parallel_size"] == 1 and _MANIFEST["precision"] == "fp32"
+    cases = _MANIFEST["testcases"]
+    assert len(cases) == 4
+    assert any(case.get("prefix_tokens") == 31 for case in cases)
+    assert any(case.get("followup_prompt") for case in cases)
+    assert any(case["max_new_tokens"] == 1 for case in cases)
+    assert {case["input"] for case in cases} == {"text", "token_ids"}
     assert all(case["premerge"] is True for _, case in _CASES.values())
+    # Exact tokens for the float32 bundle; a logit margin for every other precision.
+    for manifest, case in _CASES.values():
+        assert ("logit_margin" in case) == (manifest["precision"] != "fp32"), case["name"]

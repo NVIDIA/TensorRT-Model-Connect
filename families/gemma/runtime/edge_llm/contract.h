@@ -13,9 +13,14 @@
 
 namespace trtmc::gemma::edge_llm {
 
-#ifdef TRTMC_GEMMA_EDGE_012
+#ifdef TRTMC_GEMMA_EDGE_PATCH_1
+inline constexpr const char* kRelease = "0.12.1";
+inline constexpr const char* kRevision = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+#elif defined(TRTMC_GEMMA_EDGE_012)
+inline constexpr const char* kRelease = "0.12.0";
 inline constexpr const char* kRevision = "513dcd18291e587c80928911a480761352f3c2d8";
 #else
+inline constexpr const char* kRelease = "0.11.0";
 inline constexpr const char* kRevision = "95515c2f87fba8982db5a519f9022277667b3cc9";
 #endif
 

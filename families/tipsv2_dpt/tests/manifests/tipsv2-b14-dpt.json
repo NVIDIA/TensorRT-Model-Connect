@@ -1,0 +1,27 @@
+{
+  "name": "tipsv2-b14-dpt-spatial-features",
+  "hf_id": "google/tipsv2-b14-dpt",
+  "hf_revision": "da81b552538c453432e7a1efea39737c89580424",
+  "family": "tipsv2_dpt",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "tipsv2-b14-dpt-spatial-features.bundle",
+  "reference_code": {
+    "hf_id": "google/tipsv2-b14",
+    "hf_revision": "ed1e4dc6b74bf3935ae099e9d5eb30fa96528454",
+    "filename": "image_encoder.py"
+  },
+  "testcases": [
+    {
+      "name": "tipsv2-b14-dpt-spatial-features",
+      "premerge": true
+    }
+  ],
+  "external_files": [
+    {
+      "path": "reference/image_encoder.py",
+      "url": "https://huggingface.co/google/tipsv2-b14/resolve/ed1e4dc6b74bf3935ae099e9d5eb30fa96528454/image_encoder.py"
+    }
+  ]
+}

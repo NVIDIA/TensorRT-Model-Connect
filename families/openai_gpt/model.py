@@ -17,7 +17,9 @@ if TYPE_CHECKING:
 FAMILY = "openai_gpt"
 TASK = "text_continuation"
 # The checkpoint is float32, and float32 is the only precision this family builds.
+# runtime.json precision names the cache and logits type, float32 for every graph precision.
 PRECISION = "fp32"
+PRECISIONS = ("fp16", "fp32")
 
 
 def runtime_config(config: OpenAIGPTConfig, max_cache_length: int) -> dict:
@@ -39,8 +41,8 @@ def build(request, writer: "BundleWriter") -> None:
     if request.backend != "trt":
         raise ValueError(f"{FAMILY} supports only the trt backend")
     precision = str(request.precision).lower()
-    if precision != PRECISION:
-        raise ValueError(f"{FAMILY} builds the float32 checkpoint at fp32 only, got {precision}")
+    if precision not in PRECISIONS:
+        raise ValueError(f"{FAMILY} builds the float32 checkpoint at fp16 or fp32, got {precision}")
     if request.quantization not in (None, "none"):
         raise NotImplementedError(f"{FAMILY} does not support quantization={request.quantization!r}")
     for name, value in (
@@ -78,7 +80,11 @@ def build(request, writer: "BundleWriter") -> None:
 
     weights = load_weights(model_dir, config)
     plan = build_engine(
-        config, weights, max_cache_length=max_cache_length, verbose=bool(request.verbose)
+        config,
+        weights,
+        max_cache_length=max_cache_length,
+        verbose=bool(request.verbose),
+        precision=precision,
     )
     del weights
     writer.set_header(family="openai_gpt", task=request.task, backend=request.backend)

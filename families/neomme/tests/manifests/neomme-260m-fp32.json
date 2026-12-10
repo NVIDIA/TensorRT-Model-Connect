@@ -1,0 +1,22 @@
+{
+  "name": "neomme-260m-fp32",
+  "hf_id": "Hcompany/NeoMME-260M",
+  "hf_revision": "5ba79fb246e23776d2c2fcead975eae2775ed94b",
+  "family": "neomme",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "bundle": "neomme-260m-fp32.bundle",
+  "testcases": [
+    {
+      "name": "neomme-260m-fp32-mlm",
+      "premerge": true,
+      "mode": "mlm",
+      "prompt": "<doc>Paris is the capital of <mask>.",
+      "expected_top1_normalized": "france",
+      "cosine_min": 0.99999,
+      "max_relative_l2": 0.002
+    }
+  ]
+}

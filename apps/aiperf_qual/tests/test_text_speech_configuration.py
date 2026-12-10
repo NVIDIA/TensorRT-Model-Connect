@@ -18,6 +18,7 @@ def test_text_translation_head_scores_and_tts_profiles_are_selected_and_executab
     env = Environment({"repo": str(REPOSITORY)})
     expected = {
         "seamless-m4t-v2-large-text": "families/seamless_m4t_v2/reference/adapter.py",
+        "seamless-m4t-v2-large-text-fp32": "families/seamless_m4t_v2/reference/adapter.py",
         "seamless-m4t-v2-large-text-fp8": "families/seamless_m4t_v2/reference/adapter.py",
         "openmed-chemicaldetect-euromed": "families/eurobert/reference/adapter.py",
         "privacy-filter-nemotron-v2": "families/openai_privacy_filter/reference/adapter.py",

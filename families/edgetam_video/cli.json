@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "name": "track",
+      "help": "Track prompted object masks across RGB video frames with EdgeTAM",
+      "executor": "native",
+      "handler": "track",
+      "arguments": [
+        {
+          "name": "bundle",
+          "type": "path",
+          "help": "Trusted locally built edgetam_video bundle"
+        },
+        {
+          "name": "frames",
+          "flags": ["--frame"],
+          "type": "path",
+          "action": "append",
+          "required": true,
+          "help": "Ordered video frame image path (repeatable)"
+        },
+        {
+          "name": "prompt_frame",
+          "flags": ["--prompt-frame"],
+          "type": "int",
+          "help": "Zero-based index of the initial prompt frame (default: 0)"
+        },
+        {
+          "name": "object_id",
+          "flags": ["--object-id"],
+          "type": "int",
+          "help": "Tracked object identifier (default: 1)"
+        },
+        {
+          "name": "points",
+          "flags": ["--point"],
+          "type": "string",
+          "action": "append",
+          "help": "Point prompt x,y or x,y,label where label is 1 (foreground) or 0 (background)"
+        },
+        {
+          "name": "box",
+          "flags": ["--box"],
+          "type": "string",
+          "help": "Bounding-box prompt x_min,y_min,x_max,y_max in original-frame pixels"
+        },
+        {
+          "name": "mask",
+          "flags": ["--mask"],
+          "type": "path",
+          "help": "Original-resolution binary mask image (nonzero pixels are foreground)"
+        },
+        {
+          "name": "direction",
+          "flags": ["--direction"],
+          "type": "string",
+          "choices": ["forward", "backward"],
+          "help": "Propagation direction (default: forward)"
+        },
+        {
+          "name": "start_frame",
+          "flags": ["--start-frame"],
+          "type": "int",
+          "help": "Zero-based propagation start frame (default: prompt frame)"
+        },
+        {
+          "name": "frame_count",
+          "flags": ["--frame-count"],
+          "type": "int",
+          "help": "Number of frames to propagate (default: remaining clip in direction)"
+        },
+        {
+          "name": "include_logits_b64",
+          "flags": ["--include-logits-b64"],
+          "type": "bool",
+          "action": "store_true",
+          "help": "Include base64-encoded float32 [frame,object,H,W] mask logits in JSON stdout"
+        },
+        {
+          "name": "runtime_root",
+          "flags": ["--runtime-root"],
+          "type": "path",
+          "help": "Trusted directory containing TRTMC backend and family runtime shared libraries"
+        }
+      ]
+    }
+  ]
+}

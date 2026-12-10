@@ -1,0 +1,116 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pinned checkpoint -> native depth task -> unchanged official no-prompt reference."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import numpy as np
+import pytest
+
+from tensorrt_model_connect import BuildRequest, build
+
+FAMILY = "prompt_depth_anything"
+TASKS = frozenset({"monocular_depth"})
+MANIFEST = json.loads(
+    (Path(__file__).parent / "manifests/prompt-depth-anything-vits.json").read_text()
+)
+
+
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    if not _selected(pytestconfig, case_name):
+        pytest.skip("select prompt_depth_anything with an explicit E2E selector")
+    import torch
+    from PIL import Image
+    from transformers import (
+        PromptDepthAnythingForDepthEstimation,
+        PromptDepthAnythingImageProcessor,
+    )
+
+    model_dir = os.environ.get("TRTMC_PROMPT_DEPTH_ANYTHING_MODEL_DIR")
+    if not model_dir:
+        from huggingface_hub import snapshot_download
+
+        model_dir = snapshot_download(
+            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
+    binary, runtime = Path(os.environ["TRTMC_BINARY"]), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    assert (runtime / "libtrtmc_model_prompt_depth_anything.so").is_file()
+    bundle = tmp_path / MANIFEST["bundle"]
+    build(
+        BuildRequest(
+            model_dir=Path(model_dir),
+            output_path=bundle,
+            family=FAMILY,
+            task=MANIFEST["task"],
+            precision=MANIFEST["precision"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+        )
+    )
+    torch.set_num_threads(4)
+    processor = PromptDepthAnythingImageProcessor.from_pretrained(model_dir)
+    reference, loading = PromptDepthAnythingForDepthEstimation.from_pretrained(
+        model_dir, dtype=torch.float32, attn_implementation="eager", output_loading_info=True
+    )
+    assert not loading["missing_keys"]
+    assert not loading["mismatched_keys"]
+    reference.eval()
+    generator = np.random.default_rng(451)
+    # Preserve the published processor's aspect-ratio, size, and filter defaults.
+    for side in (173, 756):
+        source = generator.integers(0, 256, (side, side, 3), dtype=np.uint8)
+        image = Image.fromarray(source)
+        path = tmp_path / f"input-{side}.png"
+        image.save(path)
+        result = subprocess.run(
+            [
+                str(binary),
+                "depth",
+                str(bundle),
+                "--runtime-root",
+                str(runtime),
+                "--image",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        actual = json.loads(result.stdout)
+        assert actual["height"] == actual["width"] == side
+        values = np.asarray(actual["depth"], dtype=np.float32).reshape(side, side)
+        assert np.isfinite(values).all()
+        inputs = processor(images=image, return_tensors="pt", input_data_format="channels_last")
+        assert tuple(inputs["pixel_values"].shape) == (1, 3, 756, 756)
+        with torch.inference_mode():
+            outputs = reference(**inputs)
+            expected = processor.post_process_depth_estimation(
+                outputs, target_sizes=[(side, side)]
+            )[0]["predicted_depth"].numpy()
+        np.testing.assert_allclose(values, expected, atol=0.001, rtol=0.0001)
+
+
+def _selected(config, case_name):
+    models = set()
+    for value in config.getoption("--e2e-model") or []:
+        models.update(value.split(","))
+    selected_file = config.getoption("--e2e-models-file")
+    if selected_file:
+        models.update(
+            line.strip()
+            for line in Path(selected_file).read_text().splitlines()
+            if not line.lstrip().startswith("#")
+        )
+    cases = set()
+    for value in config.getoption("--e2e-testcase") or []:
+        cases.update(value.split(","))
+    return (
+        bool(models or cases)
+        and (not models or bool(models & {FAMILY, case_name}))
+        and (not cases or case_name in cases)
+    )

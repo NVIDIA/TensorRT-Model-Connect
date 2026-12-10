@@ -41,7 +41,7 @@ class EncoderAttention:
 
         in_group = g.binary(global_ids, group, EW.EQUAL)
         valid_members = g.binary(in_group, g.reshape(valid_tokens, (1, self.slots)), EW.AND)
-        self.aggregate = g.network.add_cast(valid_members, trt.float32).get_output(0)
+        self.aggregate = g.network.add_cast(valid_members, g.work).get_output(0)
         self.valid_tokens = valid_tokens
 
         indices, relative = local_windows(blocks, block)
@@ -67,7 +67,7 @@ class EncoderAttention:
         buckets = self._buckets(relative)
         local = g.weights[f"{prefix}.relative_attention_bias.weight"][buckets]
         local_bias = g.constant(local.transpose(2, 0, 1)[None, ...])
-        local_bias = g.sum(local_bias, g.constant(np.zeros((blocks, 1, 1, 1), np.float32)))
+        local_bias = g.sum(local_bias, g.constant(np.zeros((blocks, 1, 1, 1))))
         relative = global_positions[None, :] - np.arange(-1, globals_count)[:, None]
         side = g.weights[f"{prefix}.global_relative_attention_bias.weight"][self._buckets(relative)]
         side_table = g.constant(side.transpose(0, 2, 1))
@@ -75,7 +75,7 @@ class EncoderAttention:
         side_bias = g.gather(side_table, group_row)
         side_bias = g.reshape(side_bias, (blocks, block, cfg.heads, globals_count), (0, 2, 1, 3))
         self.bias = g.concat([local_bias, side_bias], 3)
-        self.block_broadcast = g.constant(np.zeros((blocks, 1, 1, 1), np.float32))
+        self.block_broadcast = g.constant(np.zeros((blocks, 1, 1, 1)))
 
     def _buckets(self, positions):
         cfg = self.config
@@ -108,9 +108,12 @@ class EncoderAttention:
         return g.sum(hidden, g.linear(shuffle.get_output(0), f"{name}.o"))
 
 
-def build_encoder(config, weights, slots, verbose):
+def build_encoder(config, weights, slots, verbose, precision="fp32", fp8_scales=None):
     _logger, builder, network, options = network_builder(verbose)
-    g = Graph(network, weights, config.epsilon)
+    if fp8_scales:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    g = Graph(network, weights, config.epsilon, precision, fp8_scales)
     token_ids = network.add_input("input_ids", trt.int32, (slots,))
     source_length = network.add_input("source_length", trt.int32, (1,))
     full_blocks = network.add_input("full_blocks", trt.int32, (1,))
@@ -126,5 +129,8 @@ def build_encoder(config, weights, slots, verbose):
     for layer in range(config.decoder_layers):
         prefix = f"decoder.block.{layer}.layer.1.EncDecAttention"
         for role in ("k", "v"):
-            g.output(g.linear(hidden, f"{prefix}.{role}"), f"cross_{role}_{layer}")
+            # The cross-attention keys and values leave the engine as float32.
+            g.output(
+                g.cast(g.linear(hidden, f"{prefix}.{role}"), trt.float32), f"cross_{role}_{layer}"
+            )
     return serialize(builder, network, options, "encoder")

@@ -1,0 +1,165 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pinned checkpoint -> bundle -> native task -> independent CPU reference."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import numpy as np
+import pytest
+
+from tensorrt_model_connect import BuildRequest, build
+
+FAMILY = "tipsv2_dpt"
+TASKS = frozenset({"image_to_spatial_features"})
+MANIFEST = json.loads((Path(__file__).parent / "manifests/tipsv2-b14-dpt.json").read_text())
+
+
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    if not _selected(pytestconfig, case_name):
+        pytest.skip("select tipsv2_dpt with an explicit E2E selector")
+    import torch
+    from PIL import Image
+    import importlib.util
+    from safetensors.torch import load_file
+    from torchvision import transforms
+
+    model_dir = os.environ.get("TRTMC_TIPSV2_DPT_MODEL_DIR")
+    staged_reference = None
+    if model_dir:
+        reference_file = Path(model_dir) / MANIFEST["external_files"][0]["path"]
+        if reference_file.is_file():
+            staged_reference = reference_file
+            if not (Path(model_dir) / "config.json").is_file():
+                model_dir = None
+    if not model_dir:
+        from huggingface_hub import snapshot_download
+
+        model_dir = snapshot_download(
+            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
+    binary, runtime = Path(os.environ["TRTMC_BINARY"]), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    assert (runtime / "libtrtmc_model_tipsv2_dpt.so").is_file()
+    bundle = tmp_path / MANIFEST["bundle"]
+    build(
+        BuildRequest(
+            model_dir=Path(model_dir),
+            output_path=bundle,
+            family=FAMILY,
+            task=MANIFEST["task"],
+            precision=MANIFEST["precision"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+        )
+    )
+    torch.set_num_threads(4)
+    code = MANIFEST["reference_code"]
+    explicit = os.environ.get("TRTMC_TIPSV2_DPT_REFERENCE_ROOT")
+    if explicit:
+        reference_path = Path(explicit) / code["filename"]
+    elif staged_reference is not None:
+        reference_path = staged_reference
+    else:
+        from huggingface_hub import hf_hub_download
+
+        reference_path = Path(
+            hf_hub_download(
+                code["hf_id"], code["filename"], revision=code["hf_revision"], local_files_only=True
+            )
+        )
+    spec = importlib.util.spec_from_file_location("tipsv2_pinned_reference", reference_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    reference = module.vit_base(
+        img_size=448,
+        patch_size=14,
+        ffn_layer="mlp",
+        block_chunks=0,
+        init_values=1.0,
+        interpolate_antialias=True,
+        interpolate_offset=0.0,
+    ).eval()
+    tensors = load_file(str(Path(model_dir) / "model.safetensors"))
+    reference.load_state_dict(
+        {
+            k.removeprefix("vision_encoder."): v
+            for k, v in tensors.items()
+            if k.startswith("vision_encoder.")
+        },
+        strict=True,
+    )
+    stages = json.loads((Path(model_dir) / "config.json").read_text())["backbone_config"][
+        "out_indices"
+    ]
+    processor = transforms.Compose([transforms.Resize((448, 448)), transforms.ToTensor()])
+    pixels = np.random.default_rng(503).integers(0, 256, (448, 448, 3), dtype=np.uint8)
+    # Native-resolution single-canvas inputs preserve the published processor defaults.
+    for index, source in enumerate((pixels, pixels[::-1].copy())):
+        image = Image.fromarray(source)
+        path = tmp_path / f"input-{index}.png"
+        image.save(path)
+        result = subprocess.run(
+            [
+                str(binary),
+                "extract-features",
+                str(bundle),
+                "--runtime-root",
+                str(runtime),
+                "--task",
+                MANIFEST["task"],
+                "--image",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        actual = json.loads(result.stdout)
+        pixels_chw = processor(image)[None]
+        assert tuple(pixels_chw.shape) == (1, 3, 448, 448)
+        with torch.inference_mode():
+            expected = reference.get_intermediate_layers(
+                pixels_chw, n=[s - 1 for s in stages], reshape=True, norm=True
+            )
+        height = width = 448
+        assert actual["processed_image_height"] == height
+        assert actual["processed_image_width"] == width
+        assert len(actual["maps"]) == len(expected) == 4
+        for stage, native, features in zip(stages, actual["maps"], expected):
+            features = features.numpy()[0]
+            assert native["shape"] == list(features.shape)
+            assert native["name"] == f"stage{stage}"
+            assert native["axes"] == ["channel", "y", "x"]
+            assert native["stride_y"] == native["stride_x"] == 14
+            values = np.asarray(native["values"], dtype=np.float32).reshape(features.shape)
+            assert np.isfinite(values).all()
+            np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
+        transform = actual["source_to_processed"]
+        assert transform["scale_y"] == transform["scale_x"] == 1.0
+        assert transform["offset_y"] == transform["offset_x"] == 0.0
+        assert transform["coordinates"] == "image_edges"
+
+
+def _selected(config, case_name):
+    models = set()
+    for value in config.getoption("--e2e-model") or []:
+        models.update(value.split(","))
+    selected_file = config.getoption("--e2e-models-file")
+    if selected_file:
+        models.update(
+            line.strip()
+            for line in Path(selected_file).read_text().splitlines()
+            if not line.lstrip().startswith("#")
+        )
+    cases = set()
+    for value in config.getoption("--e2e-testcase") or []:
+        cases.update(value.split(","))
+    return (
+        bool(models or cases)
+        and (not models or bool(models & {FAMILY, case_name}))
+        and (not cases or case_name in cases)
+    )

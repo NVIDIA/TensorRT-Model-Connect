@@ -1,0 +1,31 @@
+{
+  "name": "plbart-base",
+  "hf_id": "uclanlp/plbart-base",
+  "hf_revision": "cf5287241fcff3819f6ade49635dc2d77efee032",
+  "bundle": "plbart-base.bundle",
+  "family": "plbart",
+  "task": "conditional_text_generation",
+  "precision": "fp32",
+  "max_sequence_length": 1024,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "plbart-base-java-getter",
+      "premerge": true,
+      "prompt": "public String getName() { <mask> this.name; }",
+      "max_new_tokens": 32
+    },
+    {
+      "name": "plbart-base-python-add",
+      "premerge": true,
+      "prompt": "<s> def add(a, b): <mask> a + b",
+      "max_new_tokens": 32
+    },
+    {
+      "name": "plbart-base-java-add",
+      "premerge": true,
+      "prompt": "<s> public int add(int a, int b) { <mask> a + b; }",
+      "max_new_tokens": 32
+    }
+  ]
+}

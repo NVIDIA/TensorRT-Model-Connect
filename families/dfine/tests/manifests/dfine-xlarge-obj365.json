@@ -1,0 +1,27 @@
+{
+  "name": "dfine-xlarge-obj365",
+  "family": "dfine",
+  "hf_id": "ustc-community/dfine-xlarge-obj365",
+  "hf_revision": "a99923ec2727499f769a82edba864299fceaca48",
+  "trust_remote_code": false,
+  "task": "object_detection",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1,
+  "image_height": 640,
+  "image_width": 640,
+  "bundle": "dfine-xlarge-obj365.bundle",
+  "testcases": [
+    {
+      "name": "dfine-xlarge-obj365-fp32",
+      "reference_precision": "fp32",
+      "premerge": true,
+      "logits_atol": 0.003,
+      "logits_rtol": 0.0005,
+      "boxes_atol": 0.0003,
+      "boxes_rtol": 0.0005,
+      "score_atol": 0.0003,
+      "pixel_box_atol": 0.15
+    }
+  ]
+}

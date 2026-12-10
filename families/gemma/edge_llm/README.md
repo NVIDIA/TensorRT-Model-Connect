@@ -1,11 +1,92 @@
 # Gemma4 Edge-LLM execution
 
 Gemma owns complete-network offload to the Edge-LLM SDK selected when building
-Model Connect: 0.12.0 by default, or an explicit 0.11.0 build. The family maps the upstream
+Model Connect. During migration, 0.12.0 is the default; 0.12.1 and 0.11.0 are explicit build choices. The family maps the upstream
 ONNX exporter, native component builders and persistent C++ runtime. The 0.12
 Bolt-E4B DFlash pair uses the release's checkpoint-direct builder instead. No shared
 model selection, cross-compilation or model-time installation is introduced.
 Earlier Gemma generations keep their existing native implementation.
+
+## Edge 0.12.1: MTP and measured media accuracy
+
+### Standalone text and media
+
+The table reports normalized edit distance (NED) on one image-description
+request, compared with an independent FP32 reference for the **same weights**.
+**Bold** values missed the 0.15 gate. Those builds and inference commands
+succeeded and remain runnable. Each completed route matched the reference
+tokens on the separate greedy text request. These are not cross-platform or
+catalog-wide accuracy claims. The two native FP8 rows were retested on
+independently regenerated checkpoints. Each route was scored against its own
+prepared weights; the Edge and native numbers do not isolate backend effects.
+
+| Checkpoint and weight format (FP16 compute) | Edge image NED | Native image NED |
+| --- | ---: | ---: |
+| E2B, original | **0.4803** | 0.0000 |
+| E4B, original | **0.2164** | 0.0971 |
+| Unified 12B, original | **0.3560** | **0.2504** |
+| 26B-A4B, original | Blocked: fused experts | 0.1115 |
+| 26B-A4B, QAT unquantized | Blocked: fused experts | 0.0420 |
+| 26B-A4B, NVFP4 + FP8 KV | **0.3350** | **0.1886** |
+| 31B, original | **0.1979** | 0.0000 |
+| 31B, NVFP4 + FP8 KV | **0.4211** | **0.3741** |
+| Bolt-E4B, original | **0.2852** | 0.0000 |
+| Unified 12B, calibrated FP8 | **0.2155** | **0.3686** |
+| Unified 12B, calibrated NVFP4 | **0.4606** | **0.5394** |
+| E2B, calibrated FP8 | **0.5801** | 0.0258 |
+
+- On E2B, E4B, Unified 12B and Bolt-E4B, the separate audio request passed on
+  both backends. For prepared Unified 12B, audio NED was 0.0408/0.0800
+  (Edge/native) with FP8 and 0/0.1176 with NVFP4.
+- In the SM120 runs, the Unified 12B FP8 engines used 328 calibrated decoder
+  projections, including the 48 MLP down-projections. The NVFP4 engines used
+  280 calibrated projections and left those 48 unquantized.
+  Neither format quantized the media towers or KV cache. E2B FP8 calibrated
+  275 decoder projections and kept the shared per-layer projection in FP16.
+  Native FP8 applies the input scale to the FP32 gated MLP product before
+  narrowing. This preserves finite values outside the FP16 range.
+- The direct Edge runner reproduced the Model Connect image answer on the
+  ordinary original E2B, E4B, 12B, 31B and Bolt-E4B engines, both prepared
+  Unified 12B engines, prepared E2B and prepared dense 31B. For prepared
+  26B-A4B both answers missed the gate but differed; do not attribute that
+  discrepancy to a specific layer from these results.
+- Original-weight 12B ran on SM80 (Edge) and SM86 (native). Both dense 31B
+  variants ran on SM103. The published 26B QAT checkpoint contains
+  **unquantized** fused floating-point experts, not packed Q4_0 weights. The
+  Edge adapter declines this layout rather than export unmapped weights.
+  Model Connect warns and builds the native model.
+
+### Speculative text decoding
+
+- For MTP, the published E2B target at `4adf1574` and its assistant at
+  `2d874ef7` disagree on token ID 249788. Edge export rejects the pair; MC
+  warns and runs native instead of remapping tokens. The earlier target at
+  `3e22461f` passed on both backends with the same assistant. Read-only
+  assistant inputs are supported.
+- E4B, Unified 12B and 31B MTP matched the greedy FP32 reference on both
+  backends with verification active. A separate E4B Edge request crossed the
+  512-token sliding window and verified seven steps. The 12B adapter reserves
+  physical KV beyond the exported window without changing the caller's limit.
+- The 12B EAGLE3, DSpark and DFlash block-7/block-16 pairs and original 31B
+  DFlash block-16 pair passed the measured request with active verification on
+  both backends. Native 12B EAGLE3 proposed 59 tokens, DSpark seven, and DFlash
+  block-16 fifteen; each accepted one. Bolt-E4B DFlash chain (top-k 1) and tree
+  (top-k 4) passed with verification active on Edge and native on SM120. These
+  are correctness checks, not speedup measurements.
+- Original floating-point 26B-A4B MTP, DFlash and JetSpec use native fallback;
+  no Edge engine was produced for those pairs.
+- Prepared 26B-A4B NVFP4 JetSpec matched the greedy FP32 reference on Edge
+  (SM120) and native (SM100), with an FP8 target cache, draft top-k 7 and a
+  128-entry verification tree. Native proposed 127 nodes and accepted 1.
+
+For standalone prepared 26B-A4B NVFP4, the native FP8 KV configuration did
+not fit on a 32 GiB SM120; the native image score above is from the same
+precision on SM100. An SDK-free ordinary SM86 build ran but did not
+preserve calibrated expert activations or FP8 KV; its scores are **not**
+same-precision evidence. Inspect `expert_activation_quantization` and
+`kv_cache_dtype` in `runtime.json` instead of inferring precision from the
+input checkpoint name. Other sections labeled 0.12 without a patch number
+describe 0.12.0 results.
 
 ## Installation and build
 
@@ -19,10 +100,10 @@ same Python environment does not override that choice. The 0.11 SDK prerequisite
 `tensorrt-edgellm[export]` Python dependencies. Pip tools do not replace the
 C++ headers, archives, plugin and native builders required by this adapter.
 
-For 0.12, configure with `-DTRTMC_EDGELLM_RELEASE=0.12.0`. The SDK and its
+To select the patch release, configure with `-DTRTMC_EDGELLM_RELEASE=0.12.1`. The SDK and its
 native plugin must match the installed Model Connect runner. Use a separate
-Python environment with the matching 0.12 source installation or
-`tensorrt-edgellm[onnx]==0.12.0` wheel and the same TensorRT version. Pass
+Python environment with the matching tagged source installation or
+`tensorrt-edgellm[onnx]==0.12.1` wheel and the same TensorRT version. Pass
 that interpreter to the family command, for example:
 
 ```sh

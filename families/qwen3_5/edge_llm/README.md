@@ -3,10 +3,20 @@
 This family owns Edge selection, checkpoint admission, build arguments, bundles,
 runtime orchestration and validation. Model-specific dispatch does not change
 shared Model Connect code.
-Edge-enabled builds default to 0.12.0. To pin that release explicitly, configure
-`-DTRTMC_EDGELLM_RELEASE=0.12.0` and select its matching wheel- or source-installed
-builder with the family option `--edge-builder-python /absolute/path/to/python`.
-The option selects builder tools, not a different C++ runtime.
+Edge-enabled builds default to 0.12.0 during migration. For 0.12.1, follow the
+[SDK build and install instructions](../../../cmake/edge_llm/README.md) in a
+fresh directory with `-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.12.1`.
+Build and install before running the family command. Use a matched Model Connect
+installation or a standalone frontend and runner with that installed SDK prefix.
+A packaged Model Connect runner uses its packaged SDK, not a different release
+from `CMAKE_PREFIX_PATH`. The installed `share/trtmc/edge-llm.json` must report
+the release used by its C++ runtime.
+
+Pass `--edge-builder-python /absolute/path/to/python` on `trtmc qwen3_5 build`
+to choose the matching wheel- or source-installed Edge builder. This option
+selects Python tools, not a C++ runtime. Rebuild the bundle when changing Edge
+releases. The 0.12.1 adapter forwards the public repetition penalty per request;
+older Edge releases still reject a nondefault value.
 
 To check which path ran, use `trtmc inspect MODEL.bundle`: the Edge bundle
 contains `edge_llm.json`; an ordinary single-GPU native bundle contains
@@ -17,7 +27,16 @@ wheel returned the FP32 reference answer without the checkpoint or builder
 environment present at inference time. This check does not qualify sampled
 generation or a different model.
 
-### Measured 0.12 text profiles
+### Measured 0.12.1 ordinary text profiles
+
+The original 0.8B, 2B, 4B and 9B checkpoints passed the short FP32 reference
+check on both MC Edge and native TensorRT (FP16, TP1). For the prepared
+`AxionML/Qwen3.5-9B-NVFP4` checkpoint, the SM103 run returned the manifest's
+expected answer on MC Edge, standalone Edge using the same engine, and native
+TensorRT. This NVFP4 check uses the expected answer, not an FP32 logits
+comparison. It does not qualify speculative decoding, vision or another GPU.
+
+### Measured 0.12.0 text profiles
 
 The ordinary runs below used original weights, FP16 compute, one GPU, batch
 one and a 256-token capacity. MC Edge and native TRT passed the short HF FP32
@@ -52,18 +71,26 @@ verification steps respectively on the long request. The original **27B
 linear DFlash** pair also passed these checks at a 256-token capacity.
 
 The prepared **Qwen3.5-4B-NVFP4 + Qwen3.5-4B-DFlash-NVFP4** pair uses
-the 0.12 ONNX exporter and native Edge compilers. The direct builder recurses
-while resolving the tied quantized output head. Install the `onnx` extra for
-the matching Edge Python package and configure the SDK with
-`-DTRTMC_EDGELLM_ONNX=ON`. For example:
+the direct builder on **0.12.1**. On **0.12.0** the direct builder recurses
+while resolving the tied output head, so that release uses the ONNX exporter
+and native Edge compilers. For 0.12.0 install the matching Edge Python `onnx`
+extra and configure `-DTRTMC_EDGELLM_ONNX=ON`. Both releases use the same MC
+command, for example:
 
 ```sh
 trtmc qwen3_5 build "$TARGET" -o model.bundle --task text_generation --precision fp16 \
   --execution-variant dflash --companion "draft=$DRAFT" --max-sequence-length 2048
 ```
 
-If those tools are unavailable, the family retains both checkpoints and builds native TensorRT
-target and draft plans; native does not export ONNX. On SM120, both MC routes
+On 0.12.1, the prepared text chain, text DDTree and single-image chain ran on
+SM120 at batch one and capacity 2,048. The short reference checks passed,
+as did the released long-text ROUGE checks in MC and standalone Edge. Stock
+Edge reported 59, 53 and 64 verification steps respectively. This does not
+qualify a vision DDTree.
+
+If the selected tools are unavailable, the family retains both checkpoints and builds native TensorRT
+target and draft plans; native does not export ONNX. In the earlier 0.12.0
+validation on SM120, both MC routes
 matched the HF FP32 reference text for the two short thinking-mode checks at
 batch one and capacity 2,048, and passed the released long greedy check.
 Separate vision bundles on both routes also passed the existing car-color

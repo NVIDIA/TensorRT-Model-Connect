@@ -10,6 +10,8 @@ import subprocess
 from unittest.mock import patch
 
 import numpy as np
+
+from families.ddpm.reference.noise import gaussian_draws
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
@@ -49,22 +51,6 @@ def _checkpoint():
     from huggingface_hub import snapshot_download
     return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
                                   local_files_only=True))
-
-
-def _gaussian_draws(seed):
-    """Independent NumPy realization of the bundle's portable noise-input protocol."""
-    random = np.random.RandomState(seed)
-    def draw(shape, *, device, dtype, **_):
-        import torch
-        count = int(np.prod(shape))
-        assert count % 2 == 0
-        integers = random.randint(0, 2**32, size=(count // 2, 2), dtype=np.uint32).astype(np.float64)
-        uniform = (integers + 0.5) / 2**32
-        radius = np.sqrt(-2 * np.log(uniform[:, 0]))
-        angle = 2 * np.pi * uniform[:, 1]
-        values = np.column_stack((radius * np.cos(angle), radius * np.sin(angle))).astype(np.float32)
-        return torch.from_numpy(values.reshape(shape)).to(device=device, dtype=dtype)
-    return draw
 
 
 def _native_denoiser(plan, sample, timestep):
@@ -121,7 +107,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             image = torch.from_numpy(sample.copy()).cuda()
             # Freeze only the random inputs. The independent upstream UNet,
             # fixed-large variance, clipping, and step implementation stay intact.
-            with patch("diffusers.schedulers.scheduling_ddpm.randn_tensor", _gaussian_draws(seed)), torch.inference_mode():
+            with patch("diffusers.schedulers.scheduling_ddpm.randn_tensor", gaussian_draws(seed)), torch.inference_mode():
                 for timestep in scheduler.timesteps:
                     noise = model(image, timestep).sample
                     image = scheduler.step(noise, timestep, image).prev_sample

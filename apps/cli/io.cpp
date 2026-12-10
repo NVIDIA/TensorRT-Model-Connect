@@ -5,15 +5,106 @@
 
 #include "cli/io.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdlib>
+#include <list>
+#include <new>
+#include <utility>
+
+namespace {
+class ImageDecodeBudget;
+thread_local ImageDecodeBudget* active_decode_budget = nullptr;
+
+class ImageDecodeBudget {
+  public:
+    explicit ImageDecodeBudget(std::size_t bytes)
+        : previous_(std::exchange(active_decode_budget, bytes == 0 ? nullptr : this)),
+          remaining_(bytes) {}
+    ~ImageDecodeBudget() {
+        active_decode_budget = previous_;
+        for (void* memory : allocations_)
+            std::free(memory);
+    }
+
+    void* allocate(std::size_t bytes) {
+        if (!charge(bytes))
+            return nullptr;
+        void* memory = std::malloc(bytes);
+        if (memory) {
+            try {
+                allocations_.push_back(memory);
+            } catch (const std::bad_alloc&) {
+                std::free(memory);
+                return nullptr;
+            }
+        }
+        return memory;
+    }
+
+    void* reallocate(void* memory, std::size_t bytes) {
+        if (!memory)
+            return allocate(bytes);
+        if (bytes == 0) {
+            forget(memory);
+            std::free(memory);
+            return nullptr;
+        }
+        if (!charge(bytes))
+            return nullptr;
+        const auto entry = std::find(allocations_.begin(), allocations_.end(), memory);
+        void* resized = std::realloc(memory, bytes);
+        if (resized && entry != allocations_.end())
+            *entry = resized;
+        return resized;
+    }
+
+    void forget(void* memory) { allocations_.remove(memory); }
+    bool exhausted() const { return exhausted_; }
+
+  private:
+    bool charge(std::size_t bytes) {
+        if (bytes > remaining_) {
+            exhausted_ = true;
+            return false;
+        }
+        remaining_ -= bytes;
+        return true;
+    }
+
+    ImageDecodeBudget* previous_;
+    std::size_t remaining_;
+    bool exhausted_ = false;
+    std::list<void*> allocations_;
+};
+
+void* allocate_image_bytes(std::size_t bytes) {
+    return active_decode_budget ? active_decode_budget->allocate(bytes) : std::malloc(bytes);
+}
+
+void* reallocate_image_bytes(void* memory, std::size_t bytes) {
+    // Charge the complete request because realloc may allocate a new buffer.
+    return active_decode_budget ? active_decode_budget->reallocate(memory, bytes)
+                                : std::realloc(memory, bytes);
+}
+
+void free_image_bytes(void* memory) {
+    if (active_decode_budget)
+        active_decode_budget->forget(memory);
+    std::free(memory);
+}
+} // namespace
+
+#define STBI_MALLOC(size) allocate_image_bytes(size)
+#define STBI_REALLOC(memory, size) reallocate_image_bytes(memory, size)
+#define STBI_FREE(memory) free_image_bytes(memory)
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
-#include <algorithm>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -224,7 +315,8 @@ AudioResult read_wav(const std::string& path) {
     return result;
 }
 
-LoadedImage read_image(const std::string& path, int expected_height, int expected_width) {
+LoadedImage read_image(const std::string& path, int expected_height, int expected_width,
+                       std::size_t max_pixels, std::size_t max_decode_bytes) {
     const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"),
                                                                   std::fclose);
     if (!file)
@@ -234,17 +326,35 @@ LoadedImage read_image(const std::string& path, int expected_height, int expecte
     int height = 0;
     int channels = 0;
     const auto validate_shape = [&] {
-        if ((expected_height > 0 && height != expected_height) ||
+        // stb reports the signed height of top-down BMPs when probing the header.
+        const auto rows = height < 0 ? -static_cast<std::int64_t>(height) : height;
+        if (max_pixels &&
+            (width <= 0 || rows <= 0 || rows > std::numeric_limits<int>::max() ||
+             static_cast<std::size_t>(width) > max_pixels / static_cast<std::size_t>(rows)))
+            throw std::invalid_argument("image exceeds the decoded pixel limit: " + path);
+        if ((expected_height > 0 && rows != expected_height) ||
             (expected_width > 0 && width != expected_width))
             throw std::invalid_argument("image dimensions do not match the model profile: " + path);
     };
-    if (expected_height > 0 || expected_width > 0) {
+    if (max_pixels || expected_height > 0 || expected_width > 0) {
+        if (max_pixels && std::fseek(file.get(), 0, SEEK_SET) != 0)
+            throw std::invalid_argument("image pixel limit requires a seekable file: " + path);
         if (!stbi_info_from_file(file.get(), &width, &height, &channels))
             return {};
         validate_shape();
+        if (max_pixels && std::fseek(file.get(), 0, SEEK_SET) != 0)
+            throw std::invalid_argument("could not rewind image after checking its dimensions: " +
+                                        path);
     }
-    const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> raw(
-        stbi_load_from_file(file.get(), &width, &height, &channels, 3), stbi_image_free);
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> raw(nullptr, stbi_image_free);
+    {
+        ImageDecodeBudget budget(max_decode_bytes);
+        raw.reset(stbi_load_from_file(file.get(), &width, &height, &channels, 3));
+        // Transfer the successful output out of the decoder's allocation scope.
+        budget.forget(raw.get());
+        if (budget.exhausted())
+            throw std::invalid_argument("image exceeds the decoder allocation budget: " + path);
+    }
     if (!raw)
         return {};
     validate_shape();

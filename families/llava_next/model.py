@@ -36,7 +36,8 @@ class Checkpoint:
         }
         self.weights = []
 
-    def tensor(self, name, shape):
+    def tensor(self, name, shape, *, keep=True):
+        """Read one FP16 tensor; ``keep`` holds it until the plan is serialized."""
         if name not in self.mapping:
             raise ValueError(f"LLaVA-NeXT checkpoint is missing {name}")
         reader = self.readers[self.mapping[name]]
@@ -44,8 +45,14 @@ class Checkpoint:
         if tuple(data.get_shape()) != shape or data.get_dtype() != "F16":
             raise ValueError(f"LLaVA-NeXT tensor {name} must be FP16 with shape {shape}")
         tensor = reader.get_tensor(name)
-        self.weights.append(tensor)
+        if keep:
+            self.weights.append(tensor)
         return tensor
+
+    def quantized_names(self):
+        """Tensor names that only a quantized checkpoint has."""
+        suffixes = ("weight_scale", "input_scale", "weight_scale_2", "_amax")
+        return sorted(name for name in self.mapping if name.endswith(suffixes))
 
 
 def sequence_length(requested, config):
@@ -229,8 +236,11 @@ def build(request, writer):
         raise NotImplementedError("llava_next does not support dynamic_kv_cache")
     if request.task != "images_text_to_text" or request.backend != "trt":
         raise ValueError("LLaVA-NeXT requires images_text_to_text with backend=trt")
-    if request.precision != "fp16" or request.quantization not in (None, "none"):
-        raise ValueError("LLaVA-NeXT supports unquantized FP16")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"LLaVA-NeXT quantization must be none or fp8, not {quantization!r}")
+    if request.precision != "fp16":
+        raise ValueError("LLaVA-NeXT supports FP16 builds (with optional FP8 quantization)")
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
@@ -261,6 +271,18 @@ def build(request, writer):
             raise ValueError(f"LLaVA-NeXT generation configuration disagrees on {name}")
 
     checkpoint = Checkpoint(directory)
+    quant = None
+    if quantization != "none":
+        quantized = checkpoint.quantized_names()
+        if quantized:
+            raise ValueError(
+                "LLaVA-NeXT checkpoint is already quantized; FP8 self-quantization "
+                f"needs the original FP16 checkpoint (found {quantized[0]})"
+            )
+        from .quantization import decoder_quantization
+
+        norm = checkpoint.tensor("language_model.model.norm.weight", (config.hidden,), keep=False)
+        quant = decoder_quantization(config, norm, quantization)
     newline = checkpoint.tensor("image_newline", (config.hidden,)).astype("<f4")
     if not np.isfinite(newline).all():
         raise ValueError("LLaVA-NeXT image newline contains nonfinite values")
@@ -271,7 +293,9 @@ def build(request, writer):
     writer.set_header(family="llava_next", task=request.task, backend=request.backend)
     writer.add_bytes("vision.plan", build_vision(checkpoint, config, request.verbose))
     checkpoint.weights.clear()
-    writer.add_bytes("decoder.plan", build_decoder(checkpoint, config, length, request.verbose))
+    writer.add_bytes(
+        "decoder.plan", build_decoder(checkpoint, config, length, request.verbose, quant)
+    )
     writer.add_bytes("image_newline.bin", newline.tobytes())
     writer.add_bytes("tokenizer.json", tokenizer.read_bytes())
     writer.add_json(

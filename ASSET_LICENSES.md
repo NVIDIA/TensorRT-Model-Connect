@@ -44,10 +44,13 @@ provided by the project maintainer who took the photograph and authorized its
 inclusion and redistribution in this repository under the Apache License 2.0:
 
 - `families/blip2/tests/data/test_img.jpeg`
+- `families/superpoint/tests/data/photo.jpg`
 - `families/clipseg/tests/data/test_img.jpeg`
 - `families/chinese_clip/tests/data/test_img.jpeg`
 - `families/idefics3/tests/data/test_img.jpeg`
 - `families/vilt/tests/data/test_img.jpeg`
+- `families/dab_detr/tests/data/vehicle.jpeg`
+- `families/deit/tests/data/test_img.jpeg`
 - `families/detr/tests/data/test_img.jpeg`
 - `families/depth_pro/tests/data/test_img.jpeg`
 - `families/dinov2_with_registers/tests/data/test_img.jpeg`
@@ -58,10 +61,12 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/dinov3/tests/data/test_img.jpeg`
 - `families/dpt/tests/data/test_img.jpeg`
 - `families/gemma3n/tests/data/test_img.jpeg`
+- `families/glpn/tests/data/vehicle.jpg`
 - `families/internvl/tests/data/test_img.jpeg`
 - `families/lance/tests/data/test_img.jpeg`
 - `families/llava_onevision/tests/data/test_img.jpeg`
 - `families/locateanything/tests/data/test_img.jpeg`
+- `families/marigold/tests/data/test_img.jpeg`
 - `families/metaclip_2/tests/data/test_img.jpeg`
 - `families/minicpmv4_6/tests/data/test_img.jpeg`
 - `families/mm_grounding_dino/tests/data/test_img.jpeg`
@@ -77,6 +82,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/qwen3_vl_moe/tests/data/test_img.jpeg`
 - `families/qwen4_moe/tests/data/test_img.jpeg`
 - `families/rt_detr/tests/data/test_img.jpeg`
+- `families/pvt_v2/tests/data/test_img.jpeg`
 - `families/sam/tests/data/test_img.jpeg`
 - `families/sam3/tests/data/test_img.jpeg`
 - `families/segformer/tests/data/test_img.jpeg`
@@ -91,6 +97,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/timm_resnet/tests/data/test_img.jpeg`
 - `families/timm_vgg/tests/data/test_img.jpeg`
 - `families/timm_vit/tests/data/test_img.jpeg`
+- `families/video_llava/tests/data/test_img.jpeg`
 - `families/videomae/tests/data/test_img.jpeg` (the E2E cuts a 16-frame
   camera pan of 224x224 crops from it)
 - `families/x_clip/tests/data/test_img.jpeg`
@@ -109,13 +116,19 @@ and saved losslessly as PNG (its pixels equal Pillow's decode of the
 
 Byte-identical copies of that PNG are stored at:
 
+- `families/align/tests/data/test_img.png`
 - `families/aria/tests/data/test_img.png`
 - `families/bridgetower/tests/data/test_img.png`
 - `families/convnextv2/tests/data/test_img.png`
+- `families/edgetam/tests/data/test_img.png`
+- `families/edgetam_video/tests/data/test_img.png`
 - `families/eomt/tests/data/test_img.png`
 - `families/ijepa/tests/data/test_img.png`
 - `families/mask2former/tests/data/test_img.png`
+- `families/maskformer/tests/data/test_img.png`
 - `families/minicpmv4_7/tests/data/test_img.png`
+- `families/mobilenet_v1/tests/data/test_img.png`
+- `families/neomme/tests/data/test_img.png`
 - `families/shieldgemma2/tests/data/test_img.png`
 - `families/tipsv2/tests/data/test_img.png`
 
@@ -132,10 +145,19 @@ distributed under the Apache License 2.0 with the rest of the project:
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/beit/tests/data/letter.png` — fictional letter drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/cohere_compass/tests/data/blue-moon.png` — synthetic OCR text drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/cohere_compass/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
 - `families/conditional_detr/tests/data/person.png` — byte-identical copy of
   `families/vitpose/tests/data/person.png`, used to test clothing detection.
 - `families/deepseek_ocr/tests/data/orc_test_img.jpeg` — screenshot of
   project source text created for OCR regression testing
+- `families/deepseek_vl/tests/data/blue-square.png` — synthetic blue shape drawn with Pillow
+- `families/deepseek_vl/tests/data/park-sign.png` — synthetic sign drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/deepseek_vl_hybrid/tests/data/blue-circle.png` — synthetic RGB circle drawn with Pillow
+- `families/deepseek_vl_hybrid/tests/data/stop-sign.png` — synthetic sign drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/glm_ocr/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the page the GLM-OCR E2E
   cases read
@@ -144,14 +166,42 @@ distributed under the Apache License 2.0 with the rest of the project:
   single-line GLM-OCR E2E cases
 - `families/got_ocr2/tests/data/invoice.png` — synthetic invoice drawn with Pillow's default Aileron Regular font
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/idefics/tests/data/red_circle.png` — synthetic RGB circle drawn with Pillow
+- `families/idefics/tests/data/stop.png` — synthetic word drawn with Pillow's default Aileron Regular font
+  (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/lighton_ocr/tests/data/invoice.png` — synthetic invoice with
   invented data rendered by the family-owned `generate_fixture.py`
 - `families/llava_next/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
 - `families/llava_next/tests/data/stop.png` — synthetic sign drawn with Pillow's default Aileron Regular font
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/timm_hrnet/tests/data/stop.png` — byte-identical copy of
+  `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
+  class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
 - `families/timm_regnet/tests/data/stop.png` — byte-identical copy of
   `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
   class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
+- `families/timm_res2net/tests/data/stop.png` — byte-identical copy of
+- `families/timm_resnest/tests/data/stop.png` — byte-identical copy of
+  `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
+  class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
+- `families/timm_xception/tests/data/stop.png` — byte-identical copy of
+  `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
+  class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
+- `families/mgp_str/tests/data/word_house.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_kingdom.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_small.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_tall.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
+- `families/mgp_str/tests/data/word_ticket.png` — synthetic scene-text word drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+  by `families/mgp_str/tests/data/generate.py`
 - `families/minicpmv4_6/tests/data/orc_test_img.jpeg` — byte-identical copy of
   `families/deepseek_ocr/tests/data/orc_test_img.jpeg`, the input of the text-reading
   E2E cases
@@ -159,10 +209,15 @@ distributed under the Apache License 2.0 with the rest of the project:
   synthetic test patterns written by the checked-in
   `families/phi4_multimodal/tests/data/dynamic-hd/generate.py` for Dynamic-HD
   preprocessing goldens
+- `families/pp_ocrv5_mobile_rec/tests/data/balance.png` — synthetic OCR text drawn with Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/pp_ocrv5_mobile_rec/tests/data/cafe.png` — synthetic OCR text drawn with DejaVu Sans (https://dejavu-fonts.github.io/License.html)
+- `families/pp_ocrv5_mobile_rec/tests/data/station.png` — synthetic OCR text drawn with Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qianfan_ocr/tests/data/invoice.png` — synthetic OCR text drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qianfan_ocr/tests/data/total.png` — synthetic OCR text drawn with Pillow's
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/qwen4_moe_fp8/tests/data/printed-tensor.png` — synthetic OCR text drawn with
+  Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/swin2sr/tests/data/rectangle.png` — synthetic color and edge pattern drawn with Pillow
 - `families/swin2sr/tests/data/square.png` — synthetic landscape pattern drawn with Pillow
 - `families/timm_inception/tests/data/orc_test_img.jpeg` — byte-identical copy of
@@ -197,6 +252,14 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/table_transformer/tests/data/structure-table.jpeg` — synthetic
   scientific table with invented values, rendered for structure-recognition
   parity testing; no external document or model output is embedded
+
+## BiT-50 classification fixture
+
+- `families/bit/tests/data/chelsea.png` — Stefan van der Walt's photograph of Chelsea, distributed under
+  CC0 1.0 as documented by [scikit-image](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.chelsea).
+  Byte-identical to [the scikit-image v0.25.2 fixture](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/chelsea.png).
+
+- `families/focalnet/tests/data/chelsea.png` — byte-identical copy of the BiT-50 Chelsea fixture above.
 
 ## Project overview media
 
@@ -253,6 +316,7 @@ stored at:
 - `families/granite_speech5/tests/data/maintainer-recording-16k-mono.wav`
 - `families/nemotron3_diarization/tests/data/maintainer-recording-16k-mono.wav`
 - `families/voxtral/tests/data/probe_02_clean_16k_mono_no_resample.wav`
+- `families/xcodec/tests/data/speech_16k_mono.wav`
 
 The PersonaPlex fixture contains the same maintainer-owned spoken recording,
 converted to mono 24 kHz float32 for official-reference regression tests:
@@ -289,15 +353,20 @@ The following files are byte-identical PCM WAV conversions of utterance
 distributes as FLAC in SLR12 under the Creative Commons Attribution 4.0
 International license:
 
+- `families/data2vec_audio/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/glmasr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/granite_speech5/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/higgs_audio_v2_tokenizer/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/hubert/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/kyutai_speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/mimi/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/moonshine_streaming/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/nemotron3_diarization/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/qwen2_audio/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/qwen3_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/sew_d/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/univnet/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/voxtral/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/wav2vec2_bert/tests/data/librispeech-test-clean-6930-75918-0003.wav`
@@ -515,3 +584,48 @@ entry 1UBQ (wwPDB archive data, CC0 1.0):
 
 `families/wav2vec2_conformer/tests/data/speech.flac` is a lossless conversion of
 the Apache-2.0 Speech fixture cited in [Nemotron VoiceChat report audio](#nemotron-voicechat-report-audio).
+
+## SwiftFormer XS classification photograph
+
+- `families/swiftformer/tests/data/beagle.png` is a lossless RGB PNG encoding of
+  [Beagle-dog.jpg by Karen Arnold](https://commons.wikimedia.org/wiki/File:Beagle-dog.jpg),
+  released under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+
+## TimeSformer video classification frames
+
+These eight frames were sampled at 4 fps from the 8-second point of
+[Juggling with swing poi](https://commons.wikimedia.org/wiki/File:Juggling_with_swing_poi.webm)
+by Visualfracto ([CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)).
+The frames were resized to 256 pixels wide and encoded as PNG.
+
+- `families/timesformer/tests/data/poi-01.png`
+- `families/timesformer/tests/data/poi-02.png`
+- `families/timesformer/tests/data/poi-03.png`
+- `families/timesformer/tests/data/poi-04.png`
+- `families/timesformer/tests/data/poi-05.png`
+- `families/timesformer/tests/data/poi-06.png`
+- `families/timesformer/tests/data/poi-07.png`
+- `families/timesformer/tests/data/poi-08.png`
+
+## SuperPoint image fixture
+
+The family owns `families/superpoint/tests/data/brick.png`. The original
+brick wall photograph is from CC0Textures and is licensed under Creative
+Commons CC0. This copy is the perspective-corrected and cropped version
+distributed by [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/brick.png).
+See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.brick).
+
+## Middlebury Stereo Aloe images
+
+The EfficientLoFTR test fixtures come from the Middlebury 2006 Aloe stereo
+pair, distributed as sample images in [OpenCV 4.13.0](https://github.com/opencv/opencv/tree/4.13.0/samples/data).
+The [Middlebury dataset page](https://vision.middlebury.edu/stereo/data/)
+grants permission to use and publish these images and requests citation of
+Daniel Scharstein and Chris Pal, *Learning Conditional Random Fields for
+Stereo*, CVPR 2007.
+
+- `families/efficientloftr/tests/data/aloe-left.jpg` is a copy of `aloeL.jpg`.
+- `families/efficientloftr/tests/data/aloe-right.jpg` is a copy of `aloeR.jpg`.
+## SuperGlue image fixture
+
+The family owns the E2E fixture at `families/superglue/tests/data/astronaut.png`. It is NASA's photograph of astronaut Eileen Collins, distributed in the public domain with [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/astronaut.png). See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.astronaut).

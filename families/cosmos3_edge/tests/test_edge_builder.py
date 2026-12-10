@@ -87,6 +87,7 @@ def test_cancelled_build_is_not_retried(request_, monkeypatch):
 
 @pytest.mark.parametrize(("version", "module"), [
     ("0.11.0", "experimental.builder.cli"), ("0.12.0", "tensorrt_edgellm.builder.cli"),
+    ("0.12.1", "tensorrt_edgellm.builder.cli"),
 ])
 def test_nested_checkpoint_packaged_without_copying_shards(request_, monkeypatch, tmp_path, version, module):
     root = request_.model_dir
@@ -98,12 +99,12 @@ def test_nested_checkpoint_packaged_without_copying_shards(request_, monkeypatch
     ignored = root / "vae/policy.safetensors"
     ignored.parent.mkdir()
     ignored.write_bytes(b"not part of reasoning")
-    monkeypatch.setattr(builder, "installed_package", lambda t: {
+    monkeypatch.setattr(builder, "installed_package", lambda t, flow: {
         "version": version, "revision": "95515c2f87fba8982db5a519f9022277667b3cc9",
         "release_revision": None,
         "python": "/sdk/python", "plugin": "/sdk/plugin",
     })
-    monkeypatch.setattr(builder, "builder_python", lambda p, t, requested=None: p["python"])
+    monkeypatch.setattr(builder, "builder_python", lambda p, t, requested, flow: p["python"])
     commands = []
     def run(command, **kwargs):
         commands.append(command)
@@ -119,6 +120,7 @@ def test_nested_checkpoint_packaged_without_copying_shards(request_, monkeypatch
     files, marker = builder.prepare(request_, {"sm": 89}, staging, tmp_path / "build.log", 128)
     command = commands[0]
     assert command[command.index("-c") + 1] == f"from {module} import main; main()"
+    assert marker["build_flow"] == "checkpoint-direct"
     assert marker["edge_release"] == version
     assert command[command.index("--model-dir") + 1] == str(root.resolve())
     assert command[command.index("--components") + 1] == "llm,visual"
@@ -136,3 +138,61 @@ def test_wheel_or_source_python_uses_same_sdk_contract(monkeypatch, compatible):
         stdout=json.dumps(["0.11.0" if compatible else "0.10.0", "11.1.0.106"])))
     selected = builder.builder_python({"version": "0.11.0", "python": "/sdk/python"}, {"tensorrt_version": "11.1.0.106"})
     assert selected == (builder.sys.executable if compatible else "/sdk/python")
+
+
+@pytest.mark.parametrize("revision", [None, "23aa9e4da4a549f15cf0357e0ab1b1d26071132e"])
+def test_onnx_uses_matching_tools_and_embeds_weights(tmp_path, monkeypatch, revision):
+    prefix = tmp_path / "sdk"
+    target = dict(arch="x86_64", sm=80, cuda_version="13.3", tensorrt_version="11.4.0.106")
+    receipt = dict(schema_version=2, version="0.12.1", release_revision=revision, onnx=True,
+                   plugin="lib/plugin.so", onnx_builder="bin/llm_build", visual_builder="bin/visual_build",
+                   architectures=[80], **target)
+    manifest = prefix / "share/trtmc/edge-llm.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps(receipt))
+    for key in ("plugin", "onnx_builder", "visual_builder"):
+        path = prefix / receipt[key]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fixture")
+        path.chmod(0o755)
+    monkeypatch.setattr(builder, "_package_prefixes", lambda **kw: [prefix])
+    cmds = []
+    def run(cmd, **kw):
+        if kw.get("capture_output"):
+            assert "version('transformers')" in cmd[-1] and "import tensorrt;" not in cmd[-1]
+            return SimpleNamespace(stdout=json.dumps(["0.12.1", "5.17.0"]))
+        cmds.append(cmd)
+        assert kw["env"]["EDGELLM_PLUGIN_PATH"] == str(prefix / receipt["plugin"])
+        if "--engine-dir" in cmd:
+            engine = Path(cmd[cmd.index("--engine-dir") + 1])
+            names = (("llm.engine", "config.json", "embedding.safetensors", "tokenizer.json",
+                      "tokenizer_config.json", "chat_template.jinja") if cmd[0].endswith("llm_build")
+                     else ("visual/visual.engine", "visual/config.json", "visual/preprocessor_config.json"))
+            for name in names:
+                path = engine / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+    monkeypatch.setattr(builder.subprocess, "run", run)
+    request = SimpleNamespace(model_dir=tmp_path, edge_build_flow="onnx", verbose=False)
+    files, marker = builder.prepare(request, target, tmp_path, tmp_path / "build.log", 768)
+    assert marker["build_flow"] == "onnx" and marker["edge_revision"] == revision
+    graphs, engine = tmp_path / "graphs", tmp_path / "edge_llm/engine"
+    assert cmds == [
+        [builder.sys.executable, "-I", "-c", "from tensorrt_edgellm.cli import main; main()",
+         "export", str(tmp_path), str(graphs), "--task", "reasoning"],
+        [str(prefix / "bin/llm_build"), "--onnx-dir", str(graphs / "llm"), "--engine-dir", str(engine),
+         "--max-input-len", "768", "--max-kv-cache-capacity", "768", "--max-batch-size", "1"],
+        [str(prefix / "bin/visual_build"), "--onnx-dir", str(graphs / "visual"), "--engine-dir",
+         str(engine), "--min-image-tokens", "4", "--max-image-tokens", "768", "--max-image-tokens-per-image", "768"],
+    ]
+    assert "edge_llm/engine/embedding.safetensors" in files
+    assert all(name.startswith("edge_llm/engine/") for name in files)
+    for bad, message in [
+        (dict(release_revision="stale"), "source revision"),
+        (dict(version="0.12.0", release_revision=None), "0.12.1 ONNX tools"),
+        (dict(onnx=False), "0.12.1 ONNX tools"),
+        (dict(visual_builder="../other-sdk/bin/visual_build"), "contained"),
+    ]:
+        manifest.write_text(json.dumps({**receipt, **bad}))
+        with pytest.raises(ValueError, match=message):
+            builder.installed_package(target, "onnx")

@@ -37,6 +37,7 @@ set_target_properties(trtmc_model_lfm3 PROPERTIES
   BUILD_RPATH "\$ORIGIN"
   INSTALL_RPATH "\$ORIGIN"
 )
+include("${CMAKE_CURRENT_LIST_DIR}/edge_llm/Adapter.cmake")
 install(TARGETS trtmc_model_lfm3
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )

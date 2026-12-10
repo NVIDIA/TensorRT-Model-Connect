@@ -289,9 +289,13 @@ def _cosine(left: list[float], right: list[float]) -> float:
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
+    # A reduced-precision case states its own bounds in the manifest; the defaults are
+    # the fp32 bounds.
+    cosine_floor = float(case.get("cosine_floor", _COSINE_FLOOR))
+    score_tolerance = float(case.get("score_tolerance", _SCORE_TOLERANCE))
     record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
-        "thresholds", {"embedding_cosine_min": _COSINE_FLOOR, "score_atol": _SCORE_TOLERANCE}
+        "thresholds", {"embedding_cosine_min": cosine_floor, "score_atol": score_tolerance}
     )
 
     record_evidence(
@@ -341,7 +345,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     )
     record_evidence("metrics", {"task": "image_to_embedding", "cosine": image_cosine})
     with evidence_stage("comparison"):
-        assert image_cosine >= _COSINE_FLOOR, f"image embedding cosine {image_cosine}"
+        assert image_cosine >= cosine_floor, f"image embedding cosine {image_cosine}"
 
     text_cosines = []
     native_texts = []
@@ -364,7 +368,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         )
         record_evidence("metrics", {"task": "text_to_embedding", "text": text, "cosine": cosine})
         with evidence_stage("comparison"):
-            assert cosine >= _COSINE_FLOOR, f"text embedding cosine {cosine} for {text!r}"
+            assert cosine >= cosine_floor, f"text embedding cosine {cosine} for {text!r}"
         text_cosines.append(cosine)
 
     # The scored pair must agree with the reference in value, and the query
@@ -404,7 +408,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         )
         record_evidence("metrics", {"query": text, "score_abs_error": abs(score - expected_score)})
         with evidence_stage("comparison"):
-            assert abs(score - expected_score) <= _SCORE_TOLERANCE, (
+            assert abs(score - expected_score) <= score_tolerance, (
                 f"relevance {score} differs from reference {expected_score} for {text!r}"
             )
         scores.append(score)

@@ -1,0 +1,22 @@
+{
+  "name": "dinov2-with-registers-base-fp8",
+  "hf_id": "facebook/dinov2-with-registers-base",
+  "hf_revision": "a1d738ccfa7ae170945f210395d99dde8adb1805",
+  "bundle": "dinov2-with-registers-base-fp8.bundle",
+  "family": "dinov2_with_registers",
+  "task": "image_to_token_and_pooled_features",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "dinov2-with-registers-base-fp8",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg",
+      "num_register_tokens": 4,
+      "max_feature_error": 3.0,
+      "min_feature_cosine": 0.98,
+      "min_row_cosine": 0.8
+    }
+  ]
+}

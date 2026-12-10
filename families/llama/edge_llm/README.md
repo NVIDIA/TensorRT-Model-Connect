@@ -18,8 +18,8 @@ the family-owned fallback.
   the experimental builder can run in the current Python installation if Edge
   and TensorRT match the SDK; otherwise use the SDK's bundled interpreter.
 - **Default Edge-enabled build: 0.12.0** (official revision `513dcd18291e587c80928911a480761352f3c2d8`):
-  configure MC with `TRTMC_ENABLE_EDGELLM=ON` and
-  `TRTMC_EDGELLM_RELEASE=0.12.0`. Pass
+  configure MC with `-DTRTMC_ENABLE_EDGELLM=ON` and
+  `-DTRTMC_EDGELLM_RELEASE=0.12.0`. Pass
   `--edge-builder-python /absolute/path/to/python` to `trtmc llama build`.
   The interpreter needs the release's builder (PyPI or from source),
   Transformers 5.17.0 and matching TensorRT bindings. If omitted, the
@@ -32,7 +32,15 @@ the family-owned fallback.
   on all Llama builds. Native only needs to read the tensors; safetensors
   inputs do not need Torch for this purpose.
 
-Both paths require the matching native CMake SDK, not just Python modules.
+- **0.12.1 migration build** (official revision
+  `23aa9e4da4a549f15cf0357e0ab1b1d26071132e`): select
+  `-DTRTMC_EDGELLM_RELEASE=0.12.1` when configuring the Edge-enabled MC
+  build. Use the same family command with the matching 0.12.1 Python
+  builder. MC checks the builder and runtime releases separately; an
+  external SDK with no source revision must still match the bundle's
+  release.
+
+All paths require the matching native CMake SDK, not just Python modules.
 The family finds the SDK receipt in the installed MC package or CMake prefix;
 the 0.12 receipt contains no machine-specific path to a build interpreter.
 A provisioned source SDK records its checked revision. An external native SDK
@@ -172,6 +180,40 @@ oracle with a different chat template.
 
 These exact local results do not qualify other contexts, source revisions,
 sampling policies, CPU architectures or operating systems.
+
+## Edge 0.12.1 validation
+
+Each route below used the installed TensorRT runtime, batch one, FP16 compute
+and a 256-token capacity. The numbers count passing requests out of three:
+capital, arithmetic and raw continuation, compared with independent FP32
+inference. A native fallback does not count as an Edge result.
+
+| Source checkpoint | Edge 0.12.1 | Native TensorRT |
+| --- | --- | --- |
+| Meta Llama 3.2 1B Instruct | 3/3 | 3/3 |
+| Meta Llama 3.2 3B Instruct | 3/3 | 3/3 |
+| Meta Llama 3.1 8B Instruct | 3/3 | 3/3 |
+| RedHatAI Llama 3.2 1B Instruct FP8 | 3/3 | 2/3; arithmetic miss |
+| NVIDIA Llama 3.1 8B Instruct FP8 | 3/3 | 3/3 |
+| NVIDIA Llama 3.1 8B Instruct NVFP4 | 3/3 | 3/3 |
+| Llama 3.1 8B Instruct + EAGLE3 draft | 3/3 | 3/3 |
+
+The original dense models ran on SM80. The prepared models and the explicit
+EAGLE3 pair use SM120. For NVIDIA’s prepared 8B checkpoints, the FP32
+reference used the prepared tokenizer and the original base-model weights:
+their chat prefixes differ from Meta’s original checkpoint. For RedHatAI 1B
+FP8, native returned `14` for 9 + 7 instead of `16`, with all 48 prompt
+tokens matching the reference. The route remains executable but unqualified
+for this case. The access-restricted Llama 3.0 8B checkpoint was not run
+and has no new Edge profile.
+
+Both EAGLE3 routes matched the FP32 reference for these requests. The Edge
+bundle contained both the target and draft engines. In the native verifier,
+ordinary, chain and tree decoding produced the same 32 greedy tokens from
+a 96-token input; reset, short prompts and all 16 sampling cases passed.
+These checks establish correctness for the measured pair, not a speedup.
+
+The FP8 and NVFP4 8B runs used the prepared checkpoints without new calibration. Both Edge engine configurations declared FP8 KV cache, and each native engine exposed 128 linear FP8 past/present bindings.
 
 ## Edge 0.12.0 validation
 

@@ -46,6 +46,48 @@ The categories
 match the pinned tokenizer regex for every Unicode scalar. The notice is installed
 with this family.
 
+## Optional Edge build
+
+An Edge-enabled Model Connect installation with the exact 0.12.1 SDK can offload
+the unquantized FP16 1.7B model on one local GPU. Pass a matching builder
+interpreter if the Python builder is installed separately:
+
+```bash
+trtmc lfm3 build LiquidAI/LFM3-1.7B \
+  --revision ac2586a34f1a1c03329dbdcdefabd8b6478ddaa7 \
+  --precision fp16 --max-sequence-length 512 \
+  --edge-builder-python /path/to/edge-env/bin/python -o lfm3.bundle
+trtmc inspect lfm3.bundle
+trtmc run lfm3.bundle --prompt "The capital of France is" --max-new-tokens 16
+```
+
+Without `--edge-builder-python`, the family probes the interpreter running
+`trtmc`. The released Edge builder requires Transformers 5.17.0; the LFM3
+family's HF reference requirements pin 5.23.0. Keep the reference environment
+separate. If `trtmc` uses the family requirements or Model Connect's base
+Transformers pin, pass the absolute path to the matching Edge builder Python.
+Neither the reference pin nor the quality oracle should be changed to enable
+offload.
+
+The default Edge build uses the checkpoint directly. To export ONNX first,
+add `--edge-build-flow onnx`, use an interpreter with the release’s ONNX extras,
+and install the SDK with its ONNX tools. To select a weightless plan, pass
+`--edge-build-flow weightless` with a source-built SDK that enables native
+refit. The installed runtime must retain that capability to load the bundle.
+The ordinary SDK and published wheels are not substitutes for a refit build.
+
+ONNX is not used by the native fallback.
+
+An Edge bundle contains `edge_llm.json` and the engine. A direct bundle includes
+the checkpoint weights it binds at load time; an ONNX bundle includes the
+exported embedding table instead. Its C++ runtime consumes the same bundle; it does not
+download the checkpoint. Temporary disk space for the extracted artifacts is
+required while the task is loaded. Without the matching SDK, or if the Edge
+builder fails, the existing native TensorRT builder handles the request. A
+builder failure emits a warning and a diagnostic log. Inspect the bundle for
+`engine.plan` to identify native execution; it is not evidence of Edge parity.
+BF16 and the native calibrated FP8 profile do not use the Edge builder.
+
 ## Quantization
 
 `quantization=fp8` (fp16 or bf16) quantizes `LiquidAI/LFM3-1.7B` at build time:

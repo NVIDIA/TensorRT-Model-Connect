@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Standalone PyTorch reference used by the family tests.
+diffusers==0.39.0
+
+# Keep the reference dependencies within the repository's runtime constraints.
+huggingface_hub==1.21.0
+numpy>=1.24,<2.5

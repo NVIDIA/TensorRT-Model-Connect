@@ -1,0 +1,11 @@
+{
+  "name": "efficientloftr-middlebury-aloe",
+  "hf_id": "zju-community/efficientloftr",
+  "hf_revision": "face1a79050ffa3e9da28720d1cf93aaf2e8f421",
+  "family": "efficientloftr",
+  "task": "images_to_keypoint_matches",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "efficientloftr-middlebury-aloe.bundle",
+  "testcases": [{"name": "efficientloftr-middlebury-aloe", "premerge": true}]
+}

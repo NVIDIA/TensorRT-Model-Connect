@@ -120,3 +120,16 @@ def test_bf16_query_scale_rounds_once():
     x = torch.tensor([[1.046875]])
     actual = _run(lambda g, value: g.scale_query(value, 128), x, "bf16", x.shape)
     assert actual.item() == float((x * (128 ** -0.5)).bfloat16().item())
+
+
+def test_bf16_projection_multiplies_in_bf16_and_adds_the_bias_in_fp32():
+    import tensorrt as trt
+    import torch
+
+    # 1.0078125 * 1.0078125 = 1.01568603...: a BF16 GEMM rounds it to 1.015625 before
+    # the FP32 bias is added; an FP32 GEMM would keep 1.01568603.
+    x = torch.tensor([[1.0078125]])
+    weight = np.array([[1.0078125]], dtype=np.float32)
+    bias = np.array([2.0 ** -12], dtype=np.float32)
+    actual = _run(lambda g, value: g.linear(g.cast(value, trt.float32), weight, bias), x, "bf16", x.shape)
+    assert actual.item() == np.float32(1.015625) + np.float32(2.0 ** -12)

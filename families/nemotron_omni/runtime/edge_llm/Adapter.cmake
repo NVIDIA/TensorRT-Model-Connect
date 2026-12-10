@@ -5,6 +5,11 @@
 # Each installation links exactly one SDK. Remove the legacy branch after
 # the default SDK changes and all family owners have migrated.
 if(TARGET TensorRTEdgeLLM::Core)
+  if(TRTMC_EDGELLM_RELEASE STREQUAL "0.12.1")
+    target_compile_definitions(trtmc_model_nemotron_omni PRIVATE TRTMC_NEMOTRON_OMNI_EDGE_0121=1)
+  elseif(NOT TRTMC_EDGELLM_RELEASE STREQUAL "0.12.0")
+    return()
+  endif()
   set(_nemotron_omni_sdk TensorRTEdgeLLM)
   target_compile_definitions(trtmc_model_nemotron_omni PRIVATE TRTMC_NEMOTRON_OMNI_EDGE_012=1)
 elseif(TARGET EdgeLLM::Core)

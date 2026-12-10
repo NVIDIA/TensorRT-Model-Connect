@@ -5,11 +5,12 @@
 
 #pragma once
 
-#include "trtmc/task.h"
+#include "trtmc/internal/config.h"
 
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace trtmc::cosmos3 {
 
@@ -45,7 +46,8 @@ struct GenerationRequest {
 };
 
 RuntimeConfig parse_runtime_config(std::string_view text);
-GenerationRequest resolve_request(const RuntimeConfig& runtime,
-                                  const ImageGenerationConfig& request);
+std::vector<internal::ConfigField> config_fields(const RuntimeConfig& runtime);
+GenerationRequest resolve_request(const RuntimeConfig& runtime, internal::ConfigView config,
+                                  Span<const internal::ConfigField> fields);
 
 } // namespace trtmc::cosmos3

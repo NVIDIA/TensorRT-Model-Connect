@@ -66,6 +66,11 @@ class IImageTrimapToAlpha {
 struct ImageToSemanticSegmentationRequest {
     ImageView image;
 };
+struct ImageMaskExemplarToSemanticSegmentationRequest {
+    ImageView image, exemplar_image;
+    // Row-major nonnegative IDs aligned to exemplar_image; zero is background.
+    Span<const std::int32_t> exemplar_labels;
+};
 struct ImagePointsToMasksRequest {
     ImageView image;
     Span<const PointPrompt> points;
@@ -260,6 +265,18 @@ struct ObjectPoseResult {
         object_to_camera{};     // ORIGINAL object frame, not internally centered mesh.
     std::optional<float> score; // Raw scorer output when provided, not a probability.
     bool rigid{false};
+};
+
+class IImageMaskExemplarToSemanticSegmentation {
+  public:
+    using TaskInterface = IImageMaskExemplarToSemanticSegmentation;
+    static constexpr std::string_view kTask = "image_mask_exemplar_to_semantic_segmentation";
+    virtual ~IImageMaskExemplarToSemanticSegmentation() = default;
+    // Validate profile metadata before the SDK traverses the exemplar labels.
+    virtual void validate_request(const ImageMaskExemplarToSemanticSegmentationRequest&,
+                                  ConfigView) const = 0;
+    virtual SemanticSegmentationResult run(const ImageMaskExemplarToSemanticSegmentationRequest&,
+                                           ConfigView) = 0;
 };
 
 #define TRTMC_PERCEPTION_INTERFACE(Name, Id, Result)                                               \

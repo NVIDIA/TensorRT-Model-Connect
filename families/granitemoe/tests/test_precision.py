@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression tests for FP32 arithmetic inside reduced-precision graph paths."""
+"""Regression tests for the arithmetic precision inside reduced-precision graph paths."""
 
 from types import SimpleNamespace
 
@@ -59,7 +59,11 @@ def test_rms_stats_widen_before_squaring():
 
 
 @pytest.mark.parametrize("work", ["float16", "bf16"])
-def test_moe_product_and_down_projection_keep_fp32(work):
+def test_moe_down_projection_input_precision(work):
+    """Without a BF16 build the expert product reaches the down projection in FP32.
+
+    A BF16 build rounds it to BF16 for the BF16 GEMM, as Transformers BF16 does.
+    """
     from families.granitemoe.checkpoint import BF16
     from families.granitemoe.graph import _moe
 
@@ -84,4 +88,19 @@ def test_moe_product_and_down_projection_keep_fp32(work):
         narrowed = terms.astype(dtype).astype(np.float32)
         old_output = narrowed[0] - narrowed[1]
     assert not np.isclose(old_output, expected[0, 0])
+    if work == "bf16":
+        expected = np.full_like(actual, old_output)
     np.testing.assert_allclose(actual, expected, atol=0.01, rtol=0)
+
+
+def test_bf16_weight_gemm_rounds_its_output_like_transformers():
+    """A BF16 build's weight GEMM gives a BF16 product (as ``nn.Linear`` in BF16), widened to FP32."""
+    from families.granitemoe.checkpoint import BF16
+
+    weight = np.zeros((1, 8), dtype=BF16)
+    weight[0, :2] = 1
+    x = np.zeros((1, 8), dtype=np.float32)
+    x[0, :2] = [256, 1]
+    # 257 is halfway between the BF16 neighbours 256 and 258 and rounds to even.
+    actual = _run(x, "bf16", lambda graph, tensor: graph.project(tensor, weight))
+    np.testing.assert_array_equal(actual, [[256]])

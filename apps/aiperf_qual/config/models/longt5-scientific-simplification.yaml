@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/longt5/reference/adapter.py
+  precision: fp32
+  timing_precision: fp32
+  mode: eager
+absolute: [plos_lay_summaries]
+benchmarks:
+  plos_lay_summaries:
+    suite: plos-lay-summaries
+    suite_definition: plos-lay-summaries-38
+    metric: rouge_l
+    gate: {margin: 1.0}
+    quantized_gate: {margin: 2.0}
+performance:
+  suite: {from_benchmark: plos-lay-summaries}

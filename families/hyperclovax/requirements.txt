@@ -1,0 +1,2 @@
+ml_dtypes>=0.5
+transformers==5.9.0

@@ -277,6 +277,29 @@ void masks_and_geometry(const trtmc::Model& model, const trtmc::ImageInput& imag
           "semantic class IDs, vocabulary and ignore/background labels are explicit");
     check(s.score_count == 12 && s.score_kind == TRTMC_SCORE_LOGIT && s.class_scores[0] == -2,
           "class logits are not silently normalized");
+    const std::int32_t labels[]{0, 5, 5, 0, 5, 0};
+    auto exemplar = model.task<trtmc::ImageMaskExemplarToSemanticSegmentation>();
+    auto transferred = exemplar.run({image, image, {{labels}, 2, 3}});
+    check(transferred.view().height == 2 && transferred.view().width == 3 &&
+              transferred.view().labels[0] == 5,
+          "semantic exemplar task receives the aligned label map");
+    rejects([&] { (void)exemplar.run({image, image, {{labels}, 3, 2}}); }, TRTMC_INVALID_ARGUMENT,
+            "transposed semantic exemplar mask is rejected");
+    const std::int32_t negative[]{0, -1, 5, 0, 5, 0};
+    rejects([&] { (void)exemplar.run({image, image, {{negative}, 2, 3}}); }, TRTMC_INVALID_ARGUMENT,
+            "negative exemplar label IDs are rejected");
+    const std::uint8_t oversized_pixels[12]{};
+    const trtmc::ImageInput oversized({oversized_pixels}, 1, 4);
+    const std::int32_t oversized_labels[]{-1, 0, 0, 0};
+    bool rejected_profile_first = false;
+    try {
+        (void)exemplar.run({image, oversized, {{oversized_labels}, 1, 4}});
+    } catch (const trtmc::Error& error) {
+        rejected_profile_first =
+            error.code() == TRTMC_INVALID_ARGUMENT &&
+            std::string_view(error.what()) == "fixture rejects exemplar image profile";
+    }
+    check(rejected_profile_first, "exemplar profile validation precedes label scan");
     const trtmc::PointPrompt points[] = {{{1.5F, 0.5F}, false}, {{2.5F, 1.5F}, true}};
     auto p = model.task<trtmc::ImagePointsToMasks>().run({image, {points}});
     const auto pv = p.view();
@@ -537,8 +560,9 @@ int main(int argc, char** argv) {
             },
             TRTMC_INTERNAL_ERROR,
             "nonempty point masks cannot omit their required learned quality");
-        check(model.tasks().size() == 14 && model.supports<trtmc::ImagesToKeypointMatches>(),
-              "all fourteen perception contracts are explicitly advertised by fixture");
+        check(model.tasks().size() == 15 && model.supports<trtmc::ImagesToKeypointMatches>() &&
+                  model.supports<trtmc::ImageMaskExemplarToSemanticSegmentation>(),
+              "all fifteen perception contracts are explicitly advertised by fixture");
         masks_and_geometry(model, image);
         required_mask_outputs(root, options, image);
         pose(model);

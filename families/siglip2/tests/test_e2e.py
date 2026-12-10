@@ -401,9 +401,14 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         "text_embeddings": np.asarray(native_texts, dtype=np.float32),
         "relevance_probabilities": np.asarray(scores),
     })
-    record_evidence("thresholds", {"embedding_max_abs": _EMBEDDING_TOLERANCE,
-                                   "embedding_cosine_min": _COSINE_FLOOR,
-                                   "relevance_logit_abs": _LOGIT_TOLERANCE})
+    # A reduced-precision case states its own bounds in the manifest; the defaults are the
+    # fp32 bounds.
+    embedding_tolerance = float(case.get("embedding_tolerance", _EMBEDDING_TOLERANCE))
+    logit_tolerance = float(case.get("logit_tolerance", _LOGIT_TOLERANCE))
+    cosine_floor = float(case.get("cosine_floor", _COSINE_FLOOR))
+    record_evidence("thresholds", {"embedding_max_abs": embedding_tolerance,
+                                   "embedding_cosine_min": cosine_floor,
+                                   "relevance_logit_abs": logit_tolerance})
 
     with evidence_stage("compare"):
         image_deltas = [_max_abs(n, r) for n, r in zip(native_images, reference_images)]
@@ -411,12 +416,12 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         logit_deltas = [abs(_logit(score) - expected)
                         for score, expected in zip(scores, expected_logits)]
         checks = [_check(f"image_{index}_maxabs", f"Image {path.name} embedding max |diff|",
-                         delta, _EMBEDDING_TOLERANCE)
+                         delta, embedding_tolerance)
                   for index, (path, delta) in enumerate(zip(images, image_deltas))]
         checks += [_check(f"text_{index}_maxabs", f"Text {index} embedding max |diff|", delta,
-                          _EMBEDDING_TOLERANCE) for index, delta in enumerate(text_deltas)]
+                          embedding_tolerance) for index, delta in enumerate(text_deltas)]
         checks += [_check(f"logit_{index}_absdiff", f"Relevance logit {index} |diff|", delta,
-                          _LOGIT_TOLERANCE) for index, delta in enumerate(logit_deltas)]
+                          logit_tolerance) for index, delta in enumerate(logit_deltas)]
         _record_comparison(
             tmp_path,
             {"images": native_images, "texts": native_texts, "probabilities": scores},
@@ -427,18 +432,18 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         for path, native, expected, delta in zip(images, native_images, reference_images,
                                                  image_deltas):
             cosine = _cosine(native, expected)
-            assert cosine >= _COSINE_FLOOR, f"image embedding cosine {cosine} for {path.name}"
-            assert delta <= _EMBEDDING_TOLERANCE, (
+            assert cosine >= cosine_floor, f"image embedding cosine {cosine} for {path.name}"
+            assert delta <= embedding_tolerance, (
                 f"image embedding of {path.name} differs from the reference by {delta}")
         for text, native, expected, delta in zip(texts, native_texts, reference_texts,
                                                  text_deltas):
             cosine = _cosine(native, expected)
-            assert cosine >= _COSINE_FLOOR, f"text embedding cosine {cosine} for {text!r}"
-            assert delta <= _EMBEDDING_TOLERANCE, (
+            assert cosine >= cosine_floor, f"text embedding cosine {cosine} for {text!r}"
+            assert delta <= embedding_tolerance, (
                 f"text embedding for {text!r} differs from the reference by {delta}")
         for text, score, delta in zip(texts, scores, logit_deltas):
             assert 0.0 <= score <= 1.0, f"{FAMILY} returned a score outside [0, 1]: {score}"
-            assert delta <= _LOGIT_TOLERANCE, f"relevance logit for {text!r} differs by {delta}"
+            assert delta <= logit_tolerance, f"relevance logit for {text!r} differs by {delta}"
         assert scores[0] > scores[1], f"{FAMILY} scored the negative text higher: {scores}"
     print(
         f"{FAMILY} parity: grids {grids}, image maxabs "

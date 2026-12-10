@@ -35,7 +35,7 @@ from typing import Any, Callable, Mapping, Sequence
 from . import cancel, execution, gold_metrics, noninferiority
 from .aiperf_runner import run_aiperf
 from .config import ConfigError, Environment
-from .judge import light
+from .judge import CPU_REFERENCE_TIMING, light
 from .services import serving_replicas
 from .suites import SELECTION_SEED, build_suite, request_sha
 
@@ -380,10 +380,12 @@ def _suite_side(environment: Environment, service: Mapping[str, Any], model: Map
         body = json.loads(record["responses"][-1]["text"])
         key = request_sha(record["payload"]["request"])
         by_request[key] = body.get("trtmc_observation") or {}
-        if item.get("postprocess"):
+        if item.get("postprocess") or bool((item.get("gate") or {}).get("keep_artifacts")):
             by_request[key]["artifact_directory"] = str(Path(service["records"]).parent / "scratch" / body["id"])
-        timing_by_request[key] = {"model_call_ms": float((body.get("trtmc_timing") or {}).get("model_call_ms", 0)),
-                                  "completion_tokens": by_request[key].get("output_tokens")}
+        timing = body.get("trtmc_timing") or {}
+        timing_by_request[key] = {"model_call_ms": float(timing.get("model_call_ms", 0)),
+                                  "completion_tokens": by_request[key].get("output_tokens"),
+                                  **({"reference_device": timing["reference_device"]} if timing.get("reference_device") else {})}
     observations = {index: by_request[problem["request_sha"]] for index, problem in enumerate(problems)
                     if problem["request_sha"] in by_request}
     found = {index: timing_by_request[problem["request_sha"]] for index, problem in enumerate(problems)
@@ -548,8 +550,8 @@ def failed_reason(raw_records: Sequence[Mapping[str, Any]], count: int) -> str:
     return f"{count} requests failed: {str(message)[:300]}"
 
 
-def timings(raw_records: Sequence[Mapping[str, Any]], indices: Mapping[str, int] | None = None) -> dict[int, dict[str, float]]:
-    """Per problem: the server's model-call time and token counts (from the OpenAI response body)."""
+def timings(raw_records: Sequence[Mapping[str, Any]], indices: Mapping[str, int] | None = None) -> dict[int, dict[str, Any]]:
+    """Read each problem's model-call time, token counts, and optional reference device."""
     found = {}
     for record in raw_records:
         for response in record.get("responses") or []:
@@ -561,9 +563,10 @@ def timings(raw_records: Sequence[Mapping[str, Any]], indices: Mapping[str, int]
             if timing.get("model_call_ms") is not None:
                 metadata = record["metadata"]
                 position = indices[metadata["conversation_id"]] if indices is not None else int(metadata["session_num"])
-                found[position] = {
-                    "model_call_ms": float(timing["model_call_ms"]), "prompt_tokens": usage.get("prompt_tokens"),
-                    "completion_tokens": usage.get("completion_tokens")}
+                found[position] = {"model_call_ms": float(timing["model_call_ms"]),
+                                   "prompt_tokens": usage.get("prompt_tokens"),
+                                   "completion_tokens": usage.get("completion_tokens"),
+                                   **({"reference_device": timing["reference_device"]} if timing.get("reference_device") else {})}
     return found
 
 
@@ -579,10 +582,12 @@ def workload_perf(candidate: Mapping[int, Mapping[str, Any]], native: Mapping[in
     # The TRTMC backend does not count prompt tokens (0): the native side's count.
     prompts = [theirs_item.get("prompt_tokens") or item.get("prompt_tokens") for item, theirs_item in pairs]
     prompts = [value for value in prompts if value]
-    return {"pairs": len(pairs), "trtmc_p50_ms": round(mine, 2), "native_p50_ms": round(theirs, 2),
-            "speedup": round(theirs / mine, 3) if mine else None,
-            "light": light(mine, theirs, WORKLOAD_MARGIN_PERCENT) if mine and theirs else "white",
-            "prompt_tokens_p50": statistics.median(prompts) if prompts else None}
+    result = {"pairs": len(pairs), "trtmc_p50_ms": round(mine, 2), "native_p50_ms": round(theirs, 2),
+              "prompt_tokens_p50": statistics.median(prompts) if prompts else None}
+    if any(item.get("reference_device") == "cpu" for item in native.values()):
+        return {**result, "light": "white", "note": CPU_REFERENCE_TIMING}
+    return {**result, "speedup": round(theirs / mine, 3) if mine else None,
+            "light": light(mine, theirs, WORKLOAD_MARGIN_PERCENT) if mine and theirs else "white"}
 
 
 NO_ANSWER = "(no TRTMC answer)"
@@ -1161,8 +1166,9 @@ def entries(model: Mapping[str, Any], plans: Mapping[str, Sequence], candidate: 
                           (("native", native.get("replicas", 1)), ("TRTMC", candidate_replicas)) if copies > 1]
             concurrent += ["both sides answered at once"] if concurrent_sides else []
             if concurrent and entry.get("workload_perf", {}).get("pairs"):
-                entry["workload_perf"] = {**entry["workload_perf"], "light": "white",
-                                          "note": f"{'; '.join(concurrent)}: model-call times are not comparable"}
+                perf = entry["workload_perf"]
+                note = perf.get("note") or f"{'; '.join(concurrent)}: model-call times are not comparable"
+                entry["workload_perf"] = {**perf, "light": "white", "note": note}
             entry["candidate_replicas"], entry["candidate_mps"] = candidate_replicas, candidate_mps
             if concurrent_sides:
                 entry["sides_concurrent"] = True

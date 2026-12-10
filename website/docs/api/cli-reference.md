@@ -106,6 +106,7 @@ Common load options are:
 | Text or vision-language generation | `run` with `--prompt`, and optional `--image` |
 | Encoding and embedding | `encode --text TEXT`, `encode-document --input JSON`, `embed --text TEXT` |
 | Reranking | `rerank --query TEXT --document TEXT` |
+| Keypoint detection | `detect-keypoints --image PATH [--regions JSON]` |
 | Classification and features | `classify --image PATH`, `classify-video --frame PATH` (repeat for each frame), `extract-features --image PATH` |
 | Stereo and geometry | `disparity --left PATH --right PATH`, `geometry --image PATH --output DIR` |
 | Segmentation | `segment --image PATH`, `segment-prompted --image PATH` with text or point prompt, `video-segment --frame PATH --prompt TEXT` |
@@ -189,3 +190,42 @@ in PCM samples. Each family owns supported audio formats and preprocessing.
 Use `--image FILE` instead to embed a document image. Supply exactly one input.
 The JSON result contains a row-major `data` array, `num_vectors`, and `dim`;
 each row represents one vector. Input limits and formatting belong to the family.
+
+### Conditioned time-series forecasting
+
+`forecast-conditioned BUNDLE --input REQUEST.json` passes time features and static
+features through `IConditionalTimeSeriesForecast`. The input contains univariate
+`past_values`, optional `observed_mask`, rectangular `past_time_features` and
+`future_time_features` matrices, and optional `static_categorical_features` and
+`static_real_features` arrays. The past matrix has one row per past value; both
+time matrices have the same number of columns. Category IDs are int32 integers.
+The family owns feature meanings, category ranges and the forecast horizon.
+
+```json
+{
+  "past_values": [1, 2, 3],
+  "observed_mask": [1, 1, 1],
+  "past_time_features": [[0, 1], [0.1, 1.1], [0.2, 1.2]],
+  "future_time_features": [[0.3, 1.3], [0.4, 1.4]],
+  "static_categorical_features": [7],
+  "static_real_features": []
+}
+```
+
+The response has `values` and `shape` fields. Consult the selected family's
+profile for its required history, feature dimensions and output interpretation.
+
+### Keypoint detection
+
+`detect-keypoints BUNDLE --image input.png --regions regions.json` accepts an
+optional JSON array of `[left, top, width, height]` regions in source-image pixels.
+The output contains ordered `instances`, each with its `box` in corner form and
+`keypoints` carrying `x`, `y`, `score`, and `label`. Coordinates refer to the source
+image. The family defines default regions, supported geometry and point labels.
+
+### Video-language generation
+
+`trtmc describe-video BUNDLE --frame FIRST --frame NEXT --prompt TEXT`
+passes frames in command-line order and returns generated text and token IDs.
+Use `--max-new-tokens` to bound generation. The command accepts the common
+sampling and chat options. Each family declares its supported options and frame profile.

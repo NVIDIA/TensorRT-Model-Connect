@@ -198,21 +198,32 @@ def test_source_sidecar_conflict_rejects(source):
         precision.source_policy(request, raw)
 
 
-def test_success_publishes_without_native_fallback(source, monkeypatch):
+@pytest.mark.parametrize("arch,release", [("x86_64", "0.12.0"), ("aarch64", "0.12.1"), ("aarch64", "0.12.0"), ("aarch64", None)])
+def test_selected_route_publishes_or_uses_native(source, monkeypatch, arch, release):
     request, _, kind = source
-    target = {**TARGET, "sm": 100 if kind == "nvfp4" else 80}
+    target = {**TARGET, "arch": arch, "sm": 100 if arch == "aarch64" or kind == "nvfp4" else 80}
     monkeypatch.setattr(edge_llm, "local_target", lambda: target)
+    monkeypatch.setattr(edge_llm, "selected_release", lambda: release)
     prepare = Mock(return_value=({}, {}))
     publish = Mock()
-    monkeypatch.setattr(
-        dispatch,
-        "EDGE_DISPATCH",
-        {("linux", "x86_64", target["sm"], "nvfp4" if kind == "nvfp4" else "int4"): prepare},
-    )
+    # The existing x86 adapter uses the static table. GB200 selection must
+    # instead require a matching patch SDK and prepared NVFP4 weights.
+    if arch == "x86_64":
+        monkeypatch.setattr(
+            dispatch, "EDGE_DISPATCH",
+            {("linux", arch, target["sm"], "nvfp4" if kind == "nvfp4" else "int4"): prepare},
+        )
+    else:
+        monkeypatch.setattr(edge_llm, "prepare", prepare)
     monkeypatch.setattr(edge_llm, "publish", publish)
     writer = object()
     native = Mock()
     dispatch.build(request, writer, native)
+    if arch == "aarch64" and (release != "0.12.1" or kind != "nvfp4"):
+        native.assert_called_once_with(request, writer)
+        prepare.assert_not_called()
+        publish.assert_not_called()
+        return
     native.assert_not_called()
     prepare.assert_called_once()
     publish.assert_called_once_with(request, writer, {}, {})

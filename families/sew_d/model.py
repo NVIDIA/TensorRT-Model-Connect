@@ -1,0 +1,85 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Build the SEW-D CTC engine and its native runtime metadata."""
+
+from pathlib import Path
+
+import numpy as np
+from safetensors import safe_open
+
+from . import config
+
+
+def _load_weights(directory):
+    expected = config.weight_shapes()
+    path = directory / "model.safetensors"
+    weights = {}
+    with safe_open(path, framework="numpy") as checkpoint:
+        names = set(checkpoint.keys())
+        training_only = {"sew_d.masked_spec_embed"}
+        missing = expected.keys() - names
+        extra = names - expected.keys() - training_only
+        if missing or extra:
+            raise ValueError(
+                f"SEW-D checkpoint weights: missing {sorted(missing)}, extra {sorted(extra)}"
+            )
+        for name, shape in expected.items():
+            tensor = checkpoint.get_slice(name)
+            if tuple(tensor.get_shape()) != shape or tensor.get_dtype() != "F32":
+                raise ValueError(f"SEW-D weight {name} must be FP32 with shape {shape}")
+            value = checkpoint.get_tensor(name)
+            if not np.isfinite(value).all():
+                raise ValueError(f"SEW-D weight {name} contains non-finite values")
+            weights[name] = value
+    return weights
+
+
+def build(request, writer):
+    if request.task != "speech_transcription" or request.backend != "trt":
+        raise ValueError("SEW-D requires speech_transcription and backend=trt")
+    if request.precision != "fp32" or request.quantization not in (None, "none"):
+        raise ValueError("SEW-D requires unquantized FP32")
+    if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
+        1,
+        1,
+        1,
+    ):
+        raise ValueError("SEW-D requires one utterance and one GPU")
+    unsupported = (
+        request.image_height,
+        request.image_width,
+        request.video_num_frames,
+        request.mtp_seq_len,
+        request.graph_transform,
+    )
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("sew_d does not support dynamic_kv_cache")
+    if request.fp32_layers or any(item is not None for item in unsupported):
+        raise ValueError("SEW-D does not support the requested build options")
+
+    max_samples = request.max_sequence_length
+    if max_samples is None:
+        max_samples = config.MAX_SAMPLES
+    if type(max_samples) is not int or not config.MIN_SAMPLES <= max_samples <= config.MAX_SAMPLES:
+        raise ValueError(
+            f"SEW-D max_sequence_length must be in [{config.MIN_SAMPLES}, {config.MAX_SAMPLES}]"
+        )
+
+    directory = Path(request.model_dir)
+    eps, feature_eps, normalize, tokens, blank = config.resolve(directory)
+    weights = _load_weights(directory)
+    from .graph import build_engine
+
+    plan = build_engine(weights, eps, feature_eps, max_samples, verbose=request.verbose)
+    writer.set_header(family="sew_d", task=request.task, backend=request.backend)
+    writer.add_bytes("model.plan", plan)
+    writer.add_json(
+        "runtime.json",
+        {
+            "normalize": normalize,
+            "max_samples": max_samples,
+            "tokens": tokens,
+            "blank": blank,
+        },
+    )

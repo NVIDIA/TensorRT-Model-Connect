@@ -11,4 +11,5 @@ describe = family_support(
     architectures=("EsmcForMaskedLM",),
     tasks=("masked_text_to_token_scores",),
     default_task="masked_text_to_token_scores",
+    default_precision="fp16",
 )

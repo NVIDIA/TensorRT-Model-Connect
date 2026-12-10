@@ -153,7 +153,7 @@ class BundleWriter:
         self.add_bytes(name, data)
 
     def finish(self) -> None:
-        """Write the staged bundle and atomically replace the destination."""
+        """Consume staged sections and atomically publish, aborting on write failure."""
 
         self._ensure_writable()
         if self._header is None:
@@ -199,8 +199,12 @@ class BundleWriter:
                 for _, section_path in self._sections:
                     with section_path.open("rb") as section:
                         shutil.copyfileobj(section, output)
+                    section_path.unlink()
             os.replace(temporary_path, self._destination)
             temporary_path = None
+        except BaseException:
+            self.abort()
+            raise
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)

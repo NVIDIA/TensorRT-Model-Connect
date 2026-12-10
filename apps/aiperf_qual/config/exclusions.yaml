@@ -23,3 +23,5 @@ exclude:
     reason: Qwen4ExpForConditionalGeneration ModelOpt NVFP4 checkpoint that Transformers cannot load natively (no unquantized reference checkpoint or modelopt quantizer in Transformers)
   - profile: qwen3-moe-tiny-random
     reason: random-weight test model; there is no accuracy to measure, and its timing of a few ms per call adds no qualification signal (on Jetson Thor it varied beyond the 5% comparability bound)
+  - profile: tiny-ernie-image
+    reason: The synthetic checkpoint has a zero denoiser output head. The family end-to-end tests cover fixed-noise pixel parity and a separate nonzero denoiser fixture.

@@ -255,9 +255,8 @@ def _collect_outputs(environment: Environment, service: Mapping[str, Any], model
     return observations
 
 
-def _responses(run: AiperfRun) -> list[tuple[float | None, dict[str, Any] | None]]:
-    """(server model-call ms or None, observation or None) of every successful timed request; a success
-    without a readable body has neither."""
+def _responses(run: AiperfRun) -> list[tuple[float | None, dict[str, Any] | None, str | None]]:
+    """Server model-call time, observation, and reference device of each successful response."""
     found = []
     for record in run.raw_records():
         if record.get("status") != 200:
@@ -265,10 +264,12 @@ def _responses(run: AiperfRun) -> list[tuple[float | None, dict[str, Any] | None
         try:
             body = json.loads(record["responses"][-1]["text"])
         except (KeyError, IndexError, TypeError, ValueError):
-            found.append((None, None))
+            found.append((None, None, None))
             continue
-        timing = (body.get("trtmc_timing") or {}).get("model_call_ms")
-        found.append((None if timing is None else float(timing), body.get("trtmc_observation")))
+        timing = body.get("trtmc_timing") or {}
+        model_ms = timing.get("model_call_ms")
+        found.append((None if model_ms is None else float(model_ms), body.get("trtmc_observation"),
+                      timing.get("reference_device")))
     return found
 
 
@@ -298,11 +299,14 @@ def _measure_workload(environment: Environment, service: Mapping[str, Any], mode
     # AIPerf 0.13.0's --num-profile-runs breaks endpoints with tokenizes_input: false (trtmc_task);
     # the repetitions run here.
     runs, busy, per_run, work, untimed = [], [], [], [], 0
+    reference_devices: set[str] = set()
     for index in range(1, int(measurement.get("runs", 1)) + 1):
         busy.append(gpu_busy_percent())
         runs.append(run_aiperf(environment, out / f"run_{index:02d}", arguments,
                                timeout_s=absolute.run_timeout(environment, model)))
-        responses = _responses(runs[-1])
+        records = _responses(runs[-1])
+        reference_devices.update(device for _, _, device in records if device)
+        responses = [(ms, obs) for ms, obs, _ in records]
         if per_audio_second:
             responses = [(None if ms is None or not _audio_seconds(obs) else ms / _audio_seconds(obs), obs)
                          for ms, obs in responses]
@@ -315,6 +319,8 @@ def _measure_workload(environment: Environment, service: Mapping[str, Any], mode
         # Per audio second, the work is the request itself (its generated length is normalized out).
         work += [() if per_audio_second else judge.work_signature(model["operation"], obs) for _, obs in responses]
     stats = judge.across_runs(per_run, aggregation)
+    if reference_devices:
+        stats["reference_devices"] = sorted(reference_devices)
     stats["work"] = list(dict.fromkeys(signature for signature in work if signature is not None))  # distinct
     stats["work_missing"] = sum(signature is None for signature in work)
     if model.get("service_metrics"):
@@ -717,7 +723,10 @@ def _order_timings(environment: Environment, model: Mapping[str, Any], out: Path
     policy = model["performance"]
     max_ci = float(policy["max_ci_percent"])
     python = reference_python(environment, model)
-    perf_suite = build_suite(policy["suite"], environment)
+    suite_definition = policy["suite"]
+    if (suite_definition.get("source") or {}).get("kind") == "family_inputs":
+        suite_definition = {**suite_definition, "source": {**suite_definition["source"], "python": python}}
+    perf_suite = build_suite(suite_definition, environment)
     with serving(environment, dict(model), "trtmc", out / "order-probe") as service:
         suites = perf_suites(environment, model, perf_suite, service)
     precision = timing_precisions(model["reference"])[0]
@@ -746,6 +755,8 @@ def _order_timings(environment: Environment, model: Mapping[str, Any], out: Path
                     "native_second": measured(native, "order-native-second")}
     problems = [f"{name} {suite.name}: {problem}" for name, by_suite in timings.items() for suite in suites
                 for problem in judge.measurement_problems(by_suite.get(suite.name) or {}, max_ci)]
+    if any("cpu" in stats.get("reference_devices", ()) for by_suite in timings.values() for stats in by_suite.values()):
+        problems.append(judge.CPU_REFERENCE_TIMING)
     for first, second in (("native_first", "trtmc_second"), ("trtmc_first", "native_second")):
         problems += [f"{first}/{second} {suite.name}: {reason}" for suite in suites
                      if (reason := judge.work_check(timings[first].get(suite.name) or {},

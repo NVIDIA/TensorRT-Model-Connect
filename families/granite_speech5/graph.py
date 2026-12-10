@@ -7,7 +7,8 @@ Matrix products run in the work type (FP32 or BF16), with their bias accumulated
 Everything between them is computed in FP32: normalisation, activations, the gated linear unit, the
 depthwise convolution with its batch norm, attention scores, softmax and its product, the residual
 stream and the logits. A BF16 engine therefore rounds only matrix-product operands and outputs, as
-the reference's BF16 kernels do.
+the reference's BF16 kernels do. With a quantization context, the products it names are FP8
+Q/DQ matrix products (see quantization.py).
 """
 
 from __future__ import annotations
@@ -26,11 +27,12 @@ FOLDED = object()
 class Graph:
     """One network, its work type and the host buffers its constants reference until the build ends."""
 
-    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType):
+    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType, quant=None):
         if work not in _FLOAT_TYPES:
             raise ValueError(f"granite_speech5 builds FP32 or BF16, not {work}")
         self.network = network
         self.work = work
+        self.quant = quant
         self._keep: list = []
 
     # ---- constants -----------------------------------------------------------------------
@@ -139,14 +141,23 @@ class Graph:
         ones = self.rows(self.constant(pattern, tensor.dtype), self.dim(tensor, 0), mode=trt.SampleMode.CLAMP)
         return self.concat([tensor, ones], 1)
 
-    def linear(self, tensor: trt.ITensor, weight, bias=None) -> trt.ITensor:
+    def linear(self, tensor: trt.ITensor, weight, bias=None, *, name: str | None = None) -> trt.ITensor:
         """``tensor @ weight.T + bias`` in the tensor's type, with torch.nn.Linear's ``[out, in]`` layout.
 
         A bias is accumulated with the product and rounded once, as the reference adds it in the product's
         epilogue: the input gets a column of ones and the weight the bias as its matching column
         (:meth:`folded`). A bias added after a rounded BF16 product would lose cancellation residuals.
         ``weight`` is a host array, or with ``bias=FOLDED`` a constant made by :meth:`folded`.
+        When the quantization context quantizes ``name`` (the checkpoint name without ``.weight``), the
+        product is an FP8 Q/DQ matrix product and the bias is added after it in the tensor's type.
         """
+        if self.quant is not None and name is not None and self.quant.should_quantize(name):
+            product = self.quant.matmul(self.network, tensor, name, np.asarray(weight, dtype=np.float32))
+            if bias is None:
+                return product
+            rank = len(tensor.shape)
+            bias = np.asarray(bias, dtype=np.float32)
+            return self.add(product, self.constant(bias, tensor.dtype, (1,) * (rank - 1) + bias.shape))
         if bias is None:
             weight = np.asarray(weight)
             kernel = self.constant(weight, tensor.dtype, (1,) * (len(tensor.shape) - 2) + tuple(weight.shape))
