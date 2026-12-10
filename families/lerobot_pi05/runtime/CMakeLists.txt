@@ -74,6 +74,15 @@ if(TRTMC_BUILD_TESTS)
   add_test(NAME lerobot_pi05_prompt COMMAND test_lerobot_pi05_prompt)
   set_tests_properties(lerobot_pi05_prompt PROPERTIES LABELS "cpu")
 
+  add_executable(test_lerobot_pi05_request ../tests/cpp/test_request.cpp)
+  target_include_directories(test_lerobot_pi05_request PRIVATE
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/core/runtime/include
+  )
+  target_compile_options(test_lerobot_pi05_request PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME lerobot_pi05_request COMMAND test_lerobot_pi05_request)
+  set_tests_properties(lerobot_pi05_request PROPERTIES LABELS cpu)
+
   add_executable(test_lerobot_pi05_normalization
     ${PROJECT_SOURCE_DIR}/families/lerobot_pi05/tests/cpp/test_normalization.cpp
     ${PROJECT_SOURCE_DIR}/families/lerobot_pi05/runtime/normalization.cpp
