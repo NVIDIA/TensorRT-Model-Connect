@@ -9,16 +9,17 @@
 #include <iostream>
 #include <iterator>
 #include <nlohmann/json.hpp>
+#include <sentencepiece_trainer.h>
 #include <stdexcept>
 #include <string>
 
 namespace {
 
-bool rejects_incomplete_model(const std::string& model) {
+bool rejects_model(const std::string& model, int vocab, int bos, std::string_view diagnostic) {
     try {
-        const trtmc::persimmon::Tokenizer tokenizer(model, 4, 1);
+        const trtmc::persimmon::Tokenizer tokenizer(model, vocab, bos);
     } catch (const std::invalid_argument& error) {
-        return std::string_view(error.what()).find("serialization") != std::string_view::npos;
+        return std::string_view(error.what()).find(diagnostic) != std::string_view::npos;
     }
     return false;
 }
@@ -36,10 +37,23 @@ int self_test() {
         return 1;
 
     // A truncated field and a scalar in place of a normalizer message.
-    return rejects_incomplete_model(model + "\x80"s) &&
-                   rejects_incomplete_model(model + "\x18\x00"s)
-               ? 0
-               : 1;
+    if (!rejects_model(model + "\x80"s, 4, 1, "serialization") ||
+        !rejects_model(model + "\x18\x00"s, 4, 1, "serialization"))
+        return 1;
+
+    // Train a conventional model to exercise the boundary with a valid table.
+    std::string normalized;
+    const std::vector<std::string> corpus{"the capital of France is Paris", "Paris is a capital"};
+    const auto status = sentencepiece::SentencePieceTrainer::Train(
+        "--vocab_size=32 --hard_vocab_limit=false --normalization_rule_name=nmt_nfkc "
+        "--user_defined_symbols=|ENDOFTEXT| --minloglevel=2",
+        corpus, &normalized);
+    if (!status.ok()) {
+        std::cerr << status.ToString() << '\n';
+        return 1;
+    }
+    // The guard runs before validation of the vocabulary.
+    return rejects_model(normalized, 4, 1, "precompiled normalization") ? 0 : 1;
 }
 
 } // namespace

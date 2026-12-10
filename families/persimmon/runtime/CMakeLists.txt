@@ -35,11 +35,14 @@ if(TRTMC_BUILD_TESTS)
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
   endforeach()
   target_link_libraries(test_persimmon_sdk_cpp PRIVATE nlohmann_json::nlohmann_json)
+  find_library(PERSIMMON_SENTENCEPIECE_TRAIN_LIBRARY NAMES sentencepiece_train
+    HINTS "${PERSIMMON_SENTENCEPIECE_LIBDIR}" NO_DEFAULT_PATH REQUIRED)
   add_executable(test_persimmon_tokenizer_probe ../tests/tokenizer_probe.cpp tokenizer.cpp)
   target_include_directories(test_persimmon_tokenizer_probe PRIVATE
     ${PROJECT_SOURCE_DIR} ${PERSIMMON_SENTENCEPIECE_INCLUDE_DIR})
   target_link_libraries(test_persimmon_tokenizer_probe PRIVATE
-    nlohmann_json::nlohmann_json ICU::uc ${PERSIMMON_SENTENCEPIECE_LIBRARY})
+    nlohmann_json::nlohmann_json ICU::uc ${PERSIMMON_SENTENCEPIECE_LIBRARY}
+    ${PERSIMMON_SENTENCEPIECE_TRAIN_LIBRARY})
   target_compile_options(test_persimmon_tokenizer_probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
   set_target_properties(test_persimmon_tokenizer_probe PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
