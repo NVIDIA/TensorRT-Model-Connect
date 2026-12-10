@@ -150,12 +150,12 @@ Pipeline::run(const internal::MolecularDocumentToStructureRequest& request,
     internal::MolecularStructureResult result;
     result.structure = cif.str();
     result.format = trtmc::StructureFormat::kMmcif;
-    result.metadata_json = nlohmann::json{
-        {"residue_type", residue_types},
-        {"atom_mask", atom_masks},
-        {"emit_mask", std::vector<bool>(count, true)},
-        {"coordinate_units", "angstrom"},
-        {"chain_id", "A"}}.dump();
+    result.metadata_json = nlohmann::json{{"residue_type", residue_types},
+                                          {"atom_mask", atom_masks},
+                                          {"emit_mask", std::vector<bool>(count, true)},
+                                          {"coordinate_units", "angstrom"},
+                                          {"chain_id", "A"}}
+                               .dump();
     return result;
 }
 } // namespace trtmc::rfd4_proteina
