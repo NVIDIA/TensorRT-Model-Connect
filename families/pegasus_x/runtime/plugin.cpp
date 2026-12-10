@@ -13,6 +13,7 @@
 #include "trtmc/runtime/trt_module.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -112,12 +113,17 @@ std::vector<std::string> cache_names(std::string_view phase, std::int32_t layers
     return names;
 }
 
-Span<const float> coefficients(const TensorMap& outputs, const std::string& name,
-                               const Shape& shape) {
-    const auto& tensor = outputs.at(name);
-    if (tensor.data == nullptr || tensor.dtype != kFloat || tensor.shape != shape)
-        throw std::runtime_error("Malformed PEGASUS-X output: " + name);
-    return {static_cast<const float*>(tensor.data), tensor.numel()};
+void check_cuda(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("PEGASUS-X ") + operation + ": " +
+                                 cudaGetErrorString(status));
+}
+
+void* device_buffer(const ITrtModule& engine, const char* name) {
+    auto* ptr = engine.device_ptr(name);
+    if (!ptr)
+        throw std::runtime_error(std::string("Missing PEGASUS-X device buffer: ") + name);
+    return ptr;
 }
 
 class Pipeline final : public internal::IModel, public internal::IConditionalTextGeneration {
@@ -173,17 +179,39 @@ class Pipeline final : public internal::IModel, public internal::IConditionalTex
         std::fill_n(mask.begin(), ids.size(), 0.0F);
         ids.resize(source_rows, config_.pad_id);
         const std::lock_guard lock(mutex_);
-        const auto encoded = encoder_->forward({
-            {"source_ids", {ids.data(), {source_rows}, kInt}},
-            {"source_mask", {mask.data(), {source_rows}, kFloat}},
-        });
-        const auto encoder_output = coefficients(encoded, "encoder_output", encoder_shape_);
-        std::vector<float> memory(encoder_output.begin(), encoder_output.end());
-        auto output = generate(memory, mask, static_cast<std::int32_t>(limit));
+        if (stream_failed_)
+            throw std::runtime_error("PEGASUS-X execution is unusable after a stream failure");
+        std::vector<std::int32_t> output;
+        try {
+            encoder_->forward_async({
+                {"source_ids", {ids.data(), {source_rows}, kInt}},
+                {"source_mask", {mask.data(), {source_rows}, kFloat}},
+            });
+            encoder_->sync();
+            decoder_->bind_external("encoder_output", device_buffer(*encoder_, "encoder_output"));
+            decoder_->bind_external("source_mask", device_buffer(*encoder_, "source_mask"));
+            output = generate(static_cast<std::int32_t>(limit));
+        } catch (...) {
+            // Do not overwrite encoder buffers while a failed decoder may still read them.
+            stream_failed_ = !drain_after_failure();
+            throw;
+        }
         return {tokenizer_->decode(output), std::move(output)};
     }
 
   private:
+    bool drain_after_failure() noexcept {
+        bool drained = true;
+        for (auto* module : {decoder_.get(), encoder_.get()}) {
+            try {
+                module->sync();
+            } catch (...) {
+                drained = false;
+            }
+        }
+        return drained;
+    }
+
     std::vector<std::int32_t> source_ids(const internal::TextSource& source) const {
         const auto capacity = static_cast<std::size_t>(config_.source_limit);
         std::vector<std::int32_t> ids;
@@ -208,28 +236,56 @@ class Pipeline final : public internal::IModel, public internal::IConditionalTex
         return ids;
     }
 
-    std::vector<std::int32_t> generate(std::vector<float>& memory, std::vector<float>& mask,
-                                       std::int32_t limit) {
-        const auto cache_elements = static_cast<std::size_t>(config_.decoder_limit) * config_.width;
-        std::vector<std::vector<float>> cache(inputs_.size(), std::vector<float>(cache_elements));
+    void allocate_cache() {
+        std::vector<std::array<DeviceTensor, 2>> banks;
+        banks.reserve(inputs_.size());
+        for (std::size_t i = 0; i < inputs_.size(); ++i) {
+            std::array<DeviceTensor, 2> pair{
+                DeviceTensor(cache_shape_, kFloat, decoder_->stream()),
+                DeviceTensor(cache_shape_, kFloat, decoder_->stream()),
+            };
+            if (!pair[0].ok() || !pair[1].ok())
+                throw std::runtime_error("Could not allocate PEGASUS-X decoder cache");
+            banks.push_back(std::move(pair));
+        }
+        cache_ = std::move(banks);
+    }
+
+    void bind_cache(std::int32_t position) {
+        const auto past = static_cast<std::size_t>(position % 2);
+        for (std::size_t i = 0; i < cache_.size(); ++i) {
+            auto& input = cache_[i][past];
+            decoder_->bind_external(inputs_[i], input.data());
+            decoder_->bind_external(outputs_[i], cache_[i][1 - past].data());
+            if (position == 0)
+                check_cuda(cudaMemsetAsync(input.data(), 0, input.nbytes(), decoder_->stream()),
+                           "reset decoder cache");
+        }
+    }
+
+    std::vector<std::int32_t> generate(std::int32_t limit) {
         std::vector<std::int32_t> output;
+        std::vector<float> logits(config_.vocab_size);
         std::int32_t token = config_.start_id;
         std::int32_t position = 0;
-        TensorMap inputs{
+        const TensorMap inputs{
             {"decoder_id", {&token, {1}, kInt}},
             {"position", {&position, {1}, kInt}},
-            {"encoder_output", {memory.data(), encoder_shape_, kFloat}},
-            {"source_mask", {mask.data(), {config_.source_rows}, kFloat}},
         };
-        for (std::size_t i = 0; i < cache.size(); ++i)
-            inputs.emplace(inputs_[i], Tensor{cache[i].data(), cache_shape_, kFloat});
         for (; position < limit; ++position) {
             if (position == limit - 1 && config_.forced_eos_id) {
                 output.push_back(*config_.forced_eos_id);
                 break;
             }
-            const auto tensors = decoder_->forward(inputs);
-            const auto logits = coefficients(tensors, "logits", {1, config_.vocab_size});
+            if (cache_.empty())
+                allocate_cache();
+            // The previous step has completed before either buffer is rebound.
+            bind_cache(position);
+            decoder_->forward_async(inputs);
+            decoder_->sync();
+            check_cuda(cudaMemcpy(logits.data(), device_buffer(*decoder_, "logits"),
+                                  logits.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                       "download logits");
             if (!std::all_of(logits.begin(), logits.end(),
                              [](float x) { return std::isfinite(x); }))
                 throw std::runtime_error("PEGASUS-X decoder returned nonfinite logits");
@@ -238,16 +294,14 @@ class Pipeline final : public internal::IModel, public internal::IConditionalTex
             output.push_back(token);
             if (token == config_.eos_id)
                 break;
-            for (std::size_t i = 0; i < cache.size(); ++i) {
-                const auto updated = coefficients(tensors, outputs_[i], cache_shape_);
-                std::copy(updated.begin(), updated.end(), cache[i].begin());
-            }
         }
         return output;
     }
 
     Config config_;
     std::unique_ptr<ITokenizer> tokenizer_;
+    // Decoder bindings borrow cache storage and encoder buffers. Destroy the decoder first.
+    std::vector<std::array<DeviceTensor, 2>> cache_;
     std::unique_ptr<ITrtModule> encoder_;
     std::unique_ptr<ITrtModule> decoder_;
     std::vector<std::string> inputs_;
@@ -255,6 +309,7 @@ class Pipeline final : public internal::IModel, public internal::IConditionalTex
     Shape encoder_shape_;
     Shape cache_shape_;
     std::mutex mutex_;
+    bool stream_failed_ = false;
 };
 
 } // namespace

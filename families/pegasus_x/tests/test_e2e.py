@@ -107,7 +107,13 @@ def check_tokenizer(directory, prompt, tmp_path):
     from tokenizers import Tokenizer
 
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    command = ["cmake", "--build", str(native_build), "--target", "pegasus_x_tokenizer"]
+    command = [
+        "cmake",
+        "--build",
+        str(native_build),
+        "--target",
+        "pegasus_x_tokenizer",
+    ]
     subprocess.run(command, check=True, timeout=600)
     path = directory / "tokenizer.json"
     tokenizer = Tokenizer.from_file(str(path))
@@ -202,6 +208,14 @@ def test_pegasus_x_e2e(case_name, tmp_path):
 
     with evidence_stage("tokenizer"):
         check_tokenizer(directory, prompt, tmp_path)
+    with evidence_stage("device_pipeline"):
+        native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+        command = ["cmake", "--build", str(native_build), "--target", "pegasus_x_device_pipeline"]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=600)
+        command = [str(native_build / "pegasus_x_device_pipeline")]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=90)
     with evidence_stage("reference"):
         source_ids, reference_ids, reference_text = reference_outputs(directory, prompt, limit)
         assert reference_text.strip() and reference_text in prompt
