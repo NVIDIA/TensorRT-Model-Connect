@@ -4,7 +4,9 @@
  */
 #include "native_task.h"
 
+#include "dflash_session.h"
 #include "lexical_table.h"
+#include "mtp_session.h"
 #include "native_decoder.h"
 #include "native_visual.h"
 #include "sampler.h"
@@ -20,6 +22,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_set>
 
 namespace trtmc::qwen3_8_flash_next {
 namespace {
@@ -169,6 +172,7 @@ Span<const api::ConfigField> fields(bool media) {
         {"temperature", api::ConfigKind::F64, 1.0, "Sampling temperature"},
         {"top_k", api::ConfigKind::I64, int64_t{1}, "Top-k sampling"},
         {"top_p", api::ConfigKind::F64, 1.0, "Nucleus sampling"},
+        {"repetition_penalty", api::ConfigKind::F64, 1.0, "Penalty for previously seen tokens"},
         {"seed", api::ConfigKind::I64, int64_t{-1}, "Sampling seed; -1 leaves it unspecified"},
         {"use_chat_template", api::ConfigKind::Bool, false, "Apply checkpoint provider template"},
         {"enable_thinking", api::ConfigKind::Bool, true, "Provider template thinking option"},
@@ -202,6 +206,7 @@ TextGenerationConfig generation_config(api::ConfigView supplied, bool media, int
     cfg.seed = integer("seed", -1);
     cfg.temperature = *api::config_get<double>(supplied, schema, "temperature");
     cfg.top_p = *api::config_get<double>(supplied, schema, "top_p");
+    cfg.repetition_penalty = *api::config_get<double>(supplied, schema, "repetition_penalty");
     cfg.use_chat_template = *api::config_get<bool>(supplied, schema, "use_chat_template");
     cfg.enable_thinking = *api::config_get<bool>(supplied, schema, "enable_thinking");
     if (media && !cfg.use_chat_template)
@@ -387,7 +392,8 @@ class NativeMediaTask final : public ITextGeneration,
         if (!std::isfinite(c.temperature) || c.temperature < 0 || !std::isfinite(c.top_p) ||
             c.top_p <= 0 || c.top_p > 1 || c.top_k < 0 || c.seed < -1 || !std::isfinite(c.min_p) ||
             c.min_p < 0 || c.min_p > 1 || c.eos_token_id < -1 || c.eos_token_id >= 248320 ||
-            c.repetition_penalty != 1 || !c.lora_adapter_id.empty() || c.stop_on_boxed_answer ||
+            !std::isfinite(c.repetition_penalty) || c.repetition_penalty <= 0 ||
+            !c.lora_adapter_id.empty() || c.stop_on_boxed_answer ||
             (c.text_generation_mode != "auto" && c.text_generation_mode != "autoregressive") ||
             c.source_language_token_id != -1 || c.forced_bos_token_id != -1 ||
             c.guidance_scale != -1 || c.cfg_scale != -1 || c.num_steps != -1 || c.sde_gamma != -1 ||
@@ -431,6 +437,8 @@ class NativeMediaTask final : public ITextGeneration,
         const auto pos = prompt_positions(types, images, videos, 2, input_limit_);
         std::vector<std::uint16_t> logits;
         decoder_.reset();
+        MtpSession mtp(decoder_);
+        DFlashSession external(decoder_);
         std::size_t gi = 0, row = 0;
         for (std::size_t off = 0; off < ids.size();) {
             const auto last = std::min(ids.size(), off + decoder_.max_chunk());
@@ -448,9 +456,17 @@ class NativeMediaTask final : public ITextGeneration,
                     ++gi;
                 }
             }
-            logits = decoder_.forward({ids.begin() + off, ids.begin() + last},
-                                      {pos.prompt.begin() + off, pos.prompt.begin() + last}, mask,
-                                      pixels, last == ids.size());
+            NativeDecoder::Feedback capture;
+            const std::vector<Position> chunk_pos(pos.prompt.begin() + off,
+                                                  pos.prompt.begin() + last);
+            logits = decoder_.forward({ids.begin() + off, ids.begin() + last}, chunk_pos, mask,
+                                      pixels, last == ids.size(),
+                                      (decoder_.mtp_steps() || decoder_.has_dflash()) ? &capture
+                                                                                      : nullptr);
+            if (decoder_.mtp_steps())
+                mtp.observe(capture, chunk_pos);
+            else if (decoder_.has_dflash())
+                external.observe(capture);
             off = last;
         }
         const auto params = flash_next_sampling_params_from_config(
@@ -458,16 +474,42 @@ class NativeMediaTask final : public ITextGeneration,
         auto sampler = create_flash_next_sampler(params);
         std::vector<int32_t> answer;
         std::vector<float> scores(logits.size());
-        for (int step = 0; step < budget; ++step) {
-            for (std::size_t k = 0; k < logits.size(); ++k) {
+        // Repetition is applied once per distinct prompt or generated token.
+        std::unordered_set<int32_t> seen;
+        if (c.repetition_penalty != 1)
+            seen.insert(ids.begin(), ids.end());
+        auto select = [&](const std::uint16_t* row, std::size_t vocab) {
+            if (vocab != scores.size())
+                throw std::runtime_error("Flash-Next vocabulary changed during decoding");
+            for (std::size_t k = 0; k < vocab; ++k) {
                 __half_raw raw{};
-                raw.x = logits[k];
+                raw.x = row[k];
                 scores[k] = __half2float(static_cast<__half>(raw));
                 if (!std::isfinite(scores[k]))
                     throw std::runtime_error("Flash-Next returned non-finite logits");
             }
+            for (const int32_t id : seen) {
+                if (id >= 0 && static_cast<std::size_t>(id) < scores.size()) {
+                    float& value = scores[id];
+                    value = value < 0 ? value * c.repetition_penalty : value / c.repetition_penalty;
+                }
+            }
             const auto token =
                 sampler->sample(scores.data(), static_cast<int32_t>(scores.size()), params);
+            if (c.repetition_penalty != 1)
+                seen.insert(token.token_id);
+            return token;
+        };
+        if (decoder_.mtp_steps()) {
+            answer = mtp.generate(logits, budget, pos.next, select);
+            return {tokenizer_.decode(answer), std::move(answer)};
+        }
+        if (decoder_.has_dflash()) {
+            answer = external.generate(logits, budget, pos.next, select);
+            return {tokenizer_.decode(answer), std::move(answer)};
+        }
+        for (int step = 0; step < budget; ++step) {
+            const auto token = select(logits.data(), logits.size());
             answer.push_back(token.token_id);
             if (token.is_eos || step + 1 == budget)
                 break;

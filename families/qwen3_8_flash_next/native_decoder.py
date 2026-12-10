@@ -4,7 +4,8 @@
 
 import tensorrt as trt
 
-from .decoder import decoder_layer, embed_tokens, token_logits
+from .decoder import decoder_layer, embed_tokens, token_logits, vocabulary_logits
+from .residual import collapse_residual
 from .expert_weights import write_expert
 from .experts import routed_expert
 from .moe import combine_experts
@@ -36,7 +37,7 @@ def _write_plan(writer, section, chunk, define):
         sink.write(plan)
 
 
-def write_layer_plan(checkpoint, writer, config, layer, chunk, capacity):
+def write_layer_plan(checkpoint, writer, config, layer, chunk, capacity, *, predictor=False):
     def define(n, rows):
         fp16, fp32 = trt.float16, trt.float32
         state = {}
@@ -52,12 +53,22 @@ def write_layer_plan(checkpoint, writer, config, layer, chunk, capacity):
             for name in ("key", "value"):
                 state[name] = n.add_input(name, fp16, (capacity, 2, 256))
             state["index_key"] = n.add_input("index_key", fp16, (capacity, 128))
-        return decoder_layer(n, rows("hyper", fp16, 10240), state, checkpoint, config, layer, chunk)
+        return decoder_layer(
+            n,
+            rows("hyper", fp16, 10240),
+            state,
+            checkpoint,
+            config,
+            layer,
+            chunk,
+            predictor=predictor,
+        )
 
-    _write_plan(writer, f"layer.{layer}.plan", chunk, define)
+    section = f"mtp.layer.{layer}.plan" if predictor else f"layer.{layer}.plan"
+    _write_plan(writer, section, chunk, define)
 
 
-def write_shared_decoder_plans(checkpoint, writer, config, chunk):
+def write_shared_decoder_plans(checkpoint, writer, config, chunk, *, mtp=False):
     def embedding(n, rows):
         return {
             "hyper": embed_tokens(
@@ -81,7 +92,27 @@ def write_shared_decoder_plans(checkpoint, writer, config, chunk):
             )
         }
 
-    for name, define in (("embed", embedding), ("head", head)):
+    stages = [("embed", embedding)]
+    if mtp:
+        # Target and predictor learn different exits but share a 248320-row vocabulary matrix.
+        def mix(n, rows):
+            return {
+                "mixed": collapse_residual(
+                    n, rows("hyper", trt.float16, 10240), checkpoint, config["rms_norm_eps"]
+                )
+            }
+
+        def vocab(n, rows):
+            return {
+                "logits": vocabulary_logits(
+                    n, rows("mixed", trt.float16, 2560), checkpoint, config["vocab_size"]
+                )
+            }
+
+        stages.extend([("base.collapse", mix), ("vocab", vocab)])
+    else:
+        stages.append(("head", head))
+    for name, define in stages:
         _write_plan(writer, name + ".plan", chunk, define)
     write_moe_plans(writer, chunk)
 
@@ -108,7 +139,9 @@ def write_moe_plans(writer, chunk):
         _write_plan(writer, name + ".plan", chunk, define)
 
 
-def write_language_decoder(checkpoint, writer, config, *, chunk, capacity):
+def write_language_decoder(
+    checkpoint, writer, config, *, chunk, capacity, mtp_steps=0, draft_dir=None
+):
     """Write language stages, lookup metadata and expert banks, not a vision frontend."""
     if chunk < 1 or capacity < chunk or capacity % 4:
         raise ValueError("Flash-Next requires a positive chunk and a four-row-aligned KV capacity")
@@ -149,16 +182,50 @@ def write_language_decoder(checkpoint, writer, config, *, chunk, capacity):
         "linear_attention",
     }:
         raise ValueError("Invalid Flash-Next layer topology")
-    write_shared_decoder_plans(checkpoint, writer, config, chunk)
+    if mtp_steps and not 0 < mtp_steps < chunk:
+        raise ValueError(
+            "Flash-Next MTP verification needs room for the confirmed token and proposals"
+        )
+    if draft_dir is not None:
+        import json
+        from .native_dflash2 import DFlash2Config, load_draft_weights, write_draft_stages
+
+        if mtp_steps or chunk < 8:
+            raise ValueError("DFlash2 block8 cannot be combined with embedded MTP")
+        draft = DFlash2Config.from_dict(json.loads((draft_dir / "config.json").read_text()), config)
+        write_draft_stages(writer, draft, load_draft_weights(draft_dir, draft), chunk, capacity)
+    write_shared_decoder_plans(
+        checkpoint, writer, config, chunk, mtp=bool(mtp_steps) or draft_dir is not None
+    )
     write_checkpoint_ngram_table(checkpoint, writer)
     for layer in range(len(kinds)):
         write_layer_plan(checkpoint, writer, config, layer, chunk, capacity)
         for expert in range(config["num_experts"]):
             write_expert(checkpoint, writer, layer, expert)
+    if mtp_steps:
+        from .native_mtp import write_predictor_expert, write_predictor_layers
+
+        write_predictor_layers(checkpoint, writer, config, chunk, capacity)
+        for expert in range(config["num_experts"]):
+            write_predictor_expert(checkpoint, writer, expert)
     writer.add_json(
         "decoder_layout.json",
         {
-            "format": 1,
+            "format": 3 if draft_dir is not None else (2 if mtp_steps else 1),
+            **(
+                {
+                    "dflash": {
+                        "feature_layers": list(draft.feature_layers),
+                        "mask_token": draft.mask_token,
+                        "window": draft.window,
+                        "rank": draft.selector_rank,
+                        "top_k": draft.selector_top_k,
+                    }
+                }
+                if draft_dir is not None
+                else {}
+            ),
+            **({"mtp_steps": mtp_steps} if mtp_steps else {}),
             "rope_theta": rope["rope_theta"],
             "ngram_eos": config["eos_token_id"],
             "max_chunk": chunk,

@@ -84,7 +84,13 @@ def write_native(request, writer, cfg, input_limit, capacity):
                 out.write(plan)
             del plan
         write_language_decoder(
-            ck, writer, cfg["text_config"], chunk=min(16, input_limit), capacity=capacity
+            ck,
+            writer,
+            cfg["text_config"],
+            chunk=min(16, input_limit),
+            capacity=capacity,
+            draft_dir=getattr(request, "draft_dir", None),
+            mtp_steps=(getattr(request, "mtp_seq_len", None) or 1) - 1,
         )
     with writer.open_section("tokenizer.json") as out, (root / "tokenizer.json").open("rb") as src:
         import shutil

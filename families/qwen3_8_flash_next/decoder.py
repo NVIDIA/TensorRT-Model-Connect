@@ -28,7 +28,13 @@ def embed_tokens(network, token_ids, media_mask, media_vectors, checkpoint, voca
 
 def token_logits(network, hyper, checkpoint, vocab, eps):
     """The model exits directly through the trained mixer, with no extra RMSNorm."""
-    last = collapse_residual(network, hyper, checkpoint, eps)
+    return vocabulary_logits(
+        network, collapse_residual(network, hyper, checkpoint, eps), checkpoint, vocab
+    )
+
+
+def vocabulary_logits(network, last, checkpoint, vocab):
+    """Read out either residual mixer through the same checkpoint vocabulary weights."""
     w = checkpoint.bf16("lm_head.weight", (vocab, 2560))
     table = network.add_constant(w.shape, w).get_output(0)
     x = network.add_cast(last, trt.float32).get_output(0)
@@ -39,7 +45,7 @@ def token_logits(network, hyper, checkpoint, vocab, eps):
     return network.add_cast(y.get_output(0), trt.float16).get_output(0)
 
 
-def decoder_layer(network, hyper, state, checkpoint, config, layer, max_chunk):
+def decoder_layer(network, hyper, state, checkpoint, config, layer, max_chunk, *, predictor=False):
     """Return the residual skip, sparse FFN inputs and the tentative attention state.
 
     The caller runs the selected experts, combines them, and commits cache
@@ -65,6 +71,7 @@ def decoder_layer(network, hyper, state, checkpoint, config, layer, max_chunk):
         )
         hyper = network.add_elementwise(hyper, lexical, trt.ElementWiseOperation.SUM).get_output(0)
 
+    prefix = f"mtp.layers.{layer}" if predictor else f"model.language_model.layers.{layer}"
     kind = config["layer_types"][layer]
     if kind == "linear_attention":
         hyper, (updated["new_history"], updated["new_state"]) = delta_attention_sublayer(
@@ -73,13 +80,13 @@ def decoder_layer(network, hyper, state, checkpoint, config, layer, max_chunk):
     elif kind == "full_attention":
         past = state["key"], state["value"], state["index_key"]
         hyper, (cache, _) = sparse_attention_sublayer(
-            network, hyper, state["position"], state["rotary"], past, checkpoint, layer, eps
+            network, hyper, state["position"], state["rotary"], past, checkpoint, prefix, eps
         )
         updated["new_key"], updated["new_value"], updated["new_index_key"] = cache
     else:
         raise ValueError(f"Unsupported Flash-Next attention type: {kind}")
 
-    h, ids, weights, shared, inject = route_experts(network, hyper, checkpoint, layer, eps)
+    h, ids, weights, shared, inject = route_experts(network, hyper, checkpoint, prefix, eps)
     return {
         "skip": hyper,
         "tokens": h,

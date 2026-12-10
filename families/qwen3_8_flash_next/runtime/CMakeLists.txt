@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 find_package(ICU REQUIRED COMPONENTS uc i18n)
-add_library(trtmc_model_qwen3_8_flash_next SHARED plugin.cpp native_task.cpp native_decoder.cpp decoder_layer.cpp experts.cpp positions.cpp ngram.cpp ple_rows.cpp lexical_table.cpp native_visual.cpp tokenizer.cpp sampler.cpp)
+add_library(trtmc_model_qwen3_8_flash_next SHARED plugin.cpp native_task.cpp mtp_session.cpp dflash_session.cpp native_decoder.cpp decoder_layer.cpp experts.cpp positions.cpp ngram.cpp ple_rows.cpp lexical_table.cpp native_visual.cpp tokenizer.cpp sampler.cpp)
 target_include_directories(trtmc_model_qwen3_8_flash_next SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
 target_include_directories(trtmc_model_qwen3_8_flash_next PRIVATE
   ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
