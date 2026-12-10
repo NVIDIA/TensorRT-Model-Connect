@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "families/llama/runtime/chat_templates.h"
 #include "families/llama/runtime/edge_llm/contract.h"
 #include "families/llama/runtime/task_config.h"
 
@@ -45,23 +46,16 @@ inline std::string raw_prompt_prefix(const nlohmann::json& config,
 }
 
 /// Map Model Connect text arguments to the pinned Edge API; rejects unmapped controls.
-inline trt_edgellm::rt::LLMGenerationRequest make_task_request(const internal::TextSource& source,
-                                                               const TextGenerationConfig& config,
-                                                               int default_length,
-                                                               const std::string& raw_prefix,
-                                                               int input_limit, int vocabulary) {
+inline trt_edgellm::rt::LLMGenerationRequest
+make_generation_request(const internal::TextSource& source, const TextGenerationConfig& config,
+                        int default_length, const std::string& raw_prefix, int input_limit,
+                        int vocabulary) {
     validate_generation(config);
     trt_edgellm::rt::LLMGenerationRequest request{};
     request.requests.resize(1);
     if (const auto* text = std::get_if<std::string_view>(&source)) {
         if (!text->empty() && !text->data())
             throw std::invalid_argument("Llama Edge text storage is missing");
-        const std::size_t limit = config.use_chat_template
-                                      ? trt_edgellm::limits::security::kMaxMessageContentSizeBytes
-                                      : trt_edgellm::limits::tokenizer::kMaxInputTextSizeBytes;
-        const std::size_t prefix_bytes = config.use_chat_template ? 0 : raw_prefix.size();
-        if (prefix_bytes > limit || text->size() > limit - prefix_bytes)
-            throw internal::ConfigError("Llama Edge text exceeds the SDK input size");
         auto& message = request.requests.front().messages.emplace_back();
         message.role = "user";
         message.contents.push_back({"text", config.use_chat_template
@@ -82,10 +76,29 @@ inline trt_edgellm::rt::LLMGenerationRequest make_task_request(const internal::T
     request.maxGenerateLength = config.max_new_tokens > 0 ? config.max_new_tokens : default_length;
     return request;
 }
+inline trt_edgellm::rt::LLMGenerationRequest
+make_task_request(const internal::TextSource& source, const TextGenerationConfig& config,
+                  int default_length, const std::string& raw_prefix, int input_limit,
+                  int vocabulary, std::string_view format = {}) {
+    if (const auto* text = std::get_if<std::string_view>(&source)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("Llama Edge text storage is missing");
+        const auto content = llama_user_content(*text, format, config.use_chat_template);
+        const std::size_t prefix_bytes = config.use_chat_template ? 0 : raw_prefix.size();
+        constexpr auto limit = trt_edgellm::limits::tokenizer::kMaxInputTextSizeBytes;
+        if (prefix_bytes > limit || content.size() > limit - prefix_bytes)
+            throw internal::ConfigError("Llama Edge text exceeds the SDK tokenizer limit");
+        return make_generation_request(content, config, default_length, raw_prefix, input_limit,
+                                       vocabulary);
+    }
+    return make_generation_request(source, config, default_length, raw_prefix, input_limit,
+                                   vocabulary);
+}
 inline trt_edgellm::rt::LLMGenerationRequest make_request(const std::string& prompt,
                                                           const TextGenerationConfig& config,
                                                           int default_length,
                                                           const std::string& raw_prefix = {}) {
-    return make_task_request(std::string_view{prompt}, config, default_length, raw_prefix, 0, 0);
+    return make_generation_request(std::string_view{prompt}, config, default_length, raw_prefix, 0,
+                                   0);
 }
 } // namespace trtmc::llama::edge_llm

@@ -183,8 +183,9 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& input,
     if (const auto* text = std::get_if<std::string_view>(&input.prefix)) {
         if (!text->empty() && !text->data())
             throw std::invalid_argument("missing Llama EAGLE3 prompt");
-        tokenizer_->validate_input_size(text->size(), target_->contract().capacity);
-        ids = encode(std::string(*text), cfg);
+        const auto content = llama_user_content(*text, template_format_, cfg.use_chat_template);
+        tokenizer_->validate_input_size(content.size(), target_->contract().capacity);
+        ids = encode(std::string(content), cfg);
     } else {
         ids = llama::token_prefix(std::get<Span<const int32_t>>(input.prefix),
                                   target_->contract().capacity, target_->contract().vocab,

@@ -181,6 +181,11 @@ class Stream {
 };
 
 /// Read tokenizer policy using the same bundle byte parser as other family metadata.
+std::string bundle_chat_format(const BundleReader& bundle) {
+    const auto bytes = bundle.read_section("edge_llm/engine/chat_template.jinja");
+    return llama_detect_chat_template_format(std::string(bytes.begin(), bytes.end()));
+}
+
 std::string bundle_raw_prefix(const BundleReader& bundle) {
     const auto bytes = bundle.read_section("edge_llm/engine/tokenizer_config.json");
     const auto tokenizer = bundle.read_section("edge_llm/engine/tokenizer.json");
@@ -234,7 +239,7 @@ class EdgeTask final : public ITextGeneration,
           runtime_(make_runtime(artifacts_, marker, stream_.get())),
           capacity_(marker.at("max_sequence_length").get<int>()),
           input_limit_(marker.at("max_input_length").get<int>()),
-          raw_prefix_(bundle_raw_prefix(bundle)), vocabulary_(vocabulary),
+          raw_prefix_(bundle_raw_prefix(bundle)), chat_format_(bundle_chat_format(bundle)), vocabulary_(vocabulary),
           primary_(bundle.info().task) {}
 
     std::int32_t default_max_new_tokens() const override { return 128; }
@@ -245,21 +250,20 @@ class EdgeTask final : public ITextGeneration,
     }
     TextResult run(const internal::TextContinuationRequest& input,
                    internal::ConfigView config) override {
-        return continue_from(input.prefix, llama::task_config(config, false));
+        return execute(make_task_request(input.prefix, llama::task_config(config, false),
+                                         default_max_new_tokens(), raw_prefix_, input_limit_,
+                                         vocabulary_, chat_format_));
     }
     /// Drain work from failed requests before destroying the runtime and its weight buffers.
     ~EdgeTask() override { cudaStreamSynchronize(stream_.get()); }
 
     /// Invoke Edge once; failures propagate without attempting native inference.
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override {
-        return continue_from(std::string_view{prompt}, config);
+        return execute(make_request(prompt, config, default_max_new_tokens(), raw_prefix_));
     }
 
   private:
-    TextResult continue_from(const internal::TextSource& source,
-                             const TextGenerationConfig& config) {
-        auto request = make_task_request(source, config, default_max_new_tokens(), raw_prefix_,
-                                         input_limit_, vocabulary_);
+    TextResult execute(trt_edgellm::rt::LLMGenerationRequest request) {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto counts = runtime_->countPromptTokens(request);
         if (counts.size() != 1)
@@ -294,6 +298,7 @@ class EdgeTask final : public ITextGeneration,
     int capacity_;
     int input_limit_;
     std::string raw_prefix_;
+    std::string chat_format_;
     int vocabulary_;
     std::string primary_;
     std::mutex mutex_;
