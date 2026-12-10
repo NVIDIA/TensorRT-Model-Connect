@@ -181,9 +181,9 @@ int main(int argc, char** argv) {
             !optional_number(fields[i], &n, "cfg_scale", argv[10]))
             goto done;
         if (*argv[11])
-            fields[i][n++] = (trtmc_config_entry_v1){
-                text("negative_prompt"),
-                {.kind = TRTMC_CONFIG_STRING, .as.string = text(argv[11])}};
+            fields[i][n++] =
+                (trtmc_config_entry_v1){text("negative_prompt"),
+                                        {.kind = TRTMC_CONFIG_STRING, .as.string = text(argv[11])}};
         items[i].input.prompt = text(argv[13 + 2 * i]);
         items[i].input.initial_latents = (trtmc_f32_view){latents, latent_count};
         items[i].config = (trtmc_config_view_v1){fields[i], n};
