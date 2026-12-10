@@ -71,12 +71,29 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         )
     )
     torch.set_num_threads(4)
+    # Large terms in adjacent residual blocks cancel. Use higher-precision
+    # reference projections so FP32 GEMM rounding does not dominate the comparison.
     reference, loading = BambaModel.from_pretrained(
-        model_dir, dtype=torch.float32, attn_implementation="eager", output_loading_info=True
+        model_dir, dtype=torch.float64, attn_implementation="eager", output_loading_info=True
     )
     assert not loading["missing_keys"]
     assert not loading["mismatched_keys"]
     reference.eval()
+
+    vocab_size = reference.config.vocab_size
+    requests = []
+    with torch.inference_mode():
+        for length in (1, 5, 13, 32, 64, 5):
+            ids = [(index * 71 + 2) % vocab_size for index in range(length)]
+            if length > 1:
+                ids[1] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+            inputs = torch.tensor([ids])
+            expected = reference(
+                input_ids=inputs, attention_mask=torch.ones_like(inputs), use_cache=False
+            ).last_hidden_state.numpy()[0]
+            requests.append((ids, expected))
+    # Release the FP64 weights before the CLI loads the full engine.
+    del reference
 
     def invocation(arguments):
         return [
@@ -90,10 +107,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             *arguments,
         ]
 
-    for length in (1, 5, 13, 32, 64, 5):
-        ids = [int((index * 71 + 2) % reference.config.vocab_size) for index in range(length)]
-        if length > 1:
-            ids[1] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+    for ids, expected in requests:
+        length = len(ids)
         completed = subprocess.run(
             invocation(["--token-ids", json.dumps(ids)]),
             check=True,
@@ -102,15 +117,12 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=CLI_TIMEOUT_SECONDS,
         )
         actual = json.loads(completed.stdout)
-        inputs = torch.tensor([ids])
-        with torch.inference_mode():
-            expected = reference(
-                input_ids=inputs, attention_mask=torch.ones_like(inputs), use_cache=False
-            ).last_hidden_state.numpy()[0]
         assert actual["shape"] == list(expected.shape)
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
         assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        np.testing.assert_allclose(
+            native, expected, atol=0.001, rtol=0.0001, err_msg=f"Bamba sequence length {length}"
+        )
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(
@@ -122,7 +134,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     for arguments, diagnostic in (
         (["--token-ids", "[]"], token_count_error),
         (["--token-ids", "[-1]"], token_id_error),
-        (["--token-ids", json.dumps([reference.config.vocab_size])], token_id_error),
+        (["--token-ids", json.dumps([vocab_size])], token_id_error),
         (["--token-ids", json.dumps([2] * 65)], token_count_error),
         (["--text", "no tokenizer assets"], "bamba checkpoint has no tokenizer; provide token IDs"),
     ):
