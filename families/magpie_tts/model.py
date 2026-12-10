@@ -1661,8 +1661,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "audio_generation":
-        raise ValueError("magpie_tts supports only task=audio_generation")
+    if request.task not in {"text_to_speech", "streaming_text_to_speech", "audio_generation"}:
+        raise ValueError(f"unsupported Magpie TTS task: {request.task}")
     quantized = request.quantization not in {None, "none"}
     if quantized and request.precision != "fp16":
         raise ValueError("MagpieTTS quantization requires precision=fp16")

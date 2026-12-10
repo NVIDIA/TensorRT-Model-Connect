@@ -11,6 +11,8 @@
 #include "families/magpie_tts/runtime/tensor_names.h"
 #include "trtmc/runtime/family_factory.h"
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -27,6 +29,20 @@ std::vector<char> require_section(const BundleReader& bundle, const char* name) 
     return bundle.read_section(name);
 }
 
+std::size_t bytes_for(std::initializer_list<std::size_t> dimensions, std::size_t element_size) {
+    std::size_t result = element_size;
+    for (const auto dimension : dimensions) {
+        if (dimension == 0 || dimension > static_cast<std::size_t>(PTRDIFF_MAX) / result)
+            throw std::runtime_error("invalid Magpie tensor storage size");
+        result *= dimension;
+    }
+    return result;
+}
+void require_length(const BundleReader& reader, const char* name, std::size_t expected) {
+    const auto* section = reader.find_section(name);
+    if (!section || section->length != expected)
+        throw std::runtime_error(std::string("Magpie section size mismatch: ") + name);
+}
 bool is_single_frame_profile(const ITrtModule& module) {
     const auto opt =
         module.input_profile_shape("input_embed", module.profile_idx(), ProfileShapeSelector::kOpt);
@@ -40,10 +56,45 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("magpie_tts does not support --kv-cache-size");
     using namespace trtmc;
+    const auto& primary = context.reader.info().task;
+    if (primary != IAudioGeneration::kTask && primary != internal::ITextToSpeech::kTask &&
+        primary != internal::IStreamingTextToSpeech::kTask)
+        throw std::invalid_argument("unsupported Magpie TTS bundle task");
     const auto& runtime_data = magpie_factory::require_section(context.reader, "runtime.json");
     const std::string runtime(runtime_data.begin(), runtime_data.end());
     const auto document = nlohmann::json::parse(runtime);
-    const auto tp_size = document.at("tensor_parallel_size").get<std::int32_t>();
+    const auto config = build_magpie_config(runtime);
+    const auto tp_size = magpie_runtime_integer(document, "tensor_parallel_size");
+    const auto max_cache = magpie_runtime_integer(document, "max_cache_length");
+    if (max_cache <= 0 || max_cache > INT32_MAX / 1024)
+        throw std::runtime_error("Magpie cache capacity exceeds the PCM frame range");
+    const auto hidden = static_cast<std::size_t>(config.hidden_size);
+    const auto positions = static_cast<std::size_t>(config.max_source_positions);
+    const auto speakers = static_cast<std::size_t>(config.num_speakers);
+    magpie_factory::require_length(
+        context.reader, "audio.embed",
+        magpie_factory::bytes_for({static_cast<size_t>(config.num_codebooks),
+                                   static_cast<size_t>(config.codebook_size), hidden},
+                                  sizeof(float)));
+    magpie_factory::require_length(
+        context.reader, "text.embed",
+        magpie_factory::bytes_for({static_cast<size_t>(config.text_vocab_size), hidden},
+                                  sizeof(float)));
+    magpie_factory::require_length(context.reader, "context.lengths",
+                                   magpie_factory::bytes_for({speakers}, sizeof(int32_t)));
+    const auto* context_section = context.reader.find_section("context.embed");
+    const auto context_stride = magpie_factory::bytes_for({speakers, hidden}, sizeof(float));
+    if (!context_section || !context_section->length || context_section->length > PTRDIFF_MAX ||
+        context_section->length % context_stride)
+        throw std::runtime_error("Magpie speaker context size mismatch");
+    const auto lengths_data = magpie_factory::require_section(context.reader, "context.lengths");
+    auto context_lengths = section_to_int32s(&lengths_data);
+    const auto available_context = context_section->length / context_stride;
+    for (const auto length : context_lengths)
+        if (length < 0 || static_cast<uint64_t>(length) > available_context)
+            throw std::runtime_error("Magpie speaker length exceeds its context embedding table");
+    if (context_lengths.front() >= max_cache)
+        throw std::runtime_error("Magpie speaker context leaves no decoder cache capacity");
     if (tp_size <= 0)
         throw std::runtime_error("Magpie tensor_parallel_size must be positive");
     const auto group = magpie_tts::initialize_tensor_parallel_group(tp_size);
@@ -91,13 +142,45 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     step_decoder->keep_alive(stream_owner);
     auto codec = load("codec.plan");
 
-    auto config = build_magpie_config(runtime);
-    const auto max_cache = document.at("max_cache_length").get<std::int32_t>();
     const auto shape = step_decoder->tensor_shape("cache_k_0");
-    if (max_cache <= 0 || shape.size() < 2 || shape[1] <= 0)
+    if (shape.size() != 2 || shape[0] != max_cache || shape[1] <= 0 || shape[1] > INT32_MAX ||
+        static_cast<size_t>(config.decoder_layers) > step_decoder->input_info().size() / 2)
         throw std::runtime_error("Magpie decoder cache geometry is invalid");
     const auto kv_dim = static_cast<std::int32_t>(shape[1]);
     const auto cache_dtype = step_decoder->tensor_dtype("cache_k_0");
+    if (cache_dtype != DType::kFloat32 && cache_dtype != DType::kFloat16 &&
+        cache_dtype != DType::kBFloat16)
+        throw std::runtime_error("Magpie cache element type is unsupported");
+    magpie_factory::bytes_for({static_cast<size_t>(kv_dim), static_cast<size_t>(max_cache)},
+                              dtype_size(cache_dtype));
+    for (const auto* module : {step_decoder.get(), prefill_decoder.get()}) {
+        if (!module)
+            continue;
+        for (int layer = 0; layer < config.decoder_layers; ++layer)
+            for (const auto* prefix : {"cache_k_", "cache_v_"}) {
+                const auto name = std::string(prefix) + std::to_string(layer);
+                if (!module->has_input(name) || module->tensor_shape(name) != shape ||
+                    module->tensor_dtype(name) != cache_dtype)
+                    throw std::runtime_error("Magpie decoder cache binding mismatch: " + name);
+            }
+    }
+    const std::vector<int64_t> encoder_shape{config.max_source_positions, config.hidden_size};
+    if (!encoder->has_output("encoder_output") ||
+        encoder->tensor_shape("encoder_output") != encoder_shape ||
+        encoder->tensor_dtype("encoder_output") != DType::kFloat32)
+        throw std::runtime_error("Magpie encoder output does not match its memory buffer");
+    const auto logits = step_decoder->tensor_shape("logits");
+    if (!step_decoder->has_output("logits") ||
+        step_decoder->tensor_dtype("logits") != DType::kFloat32 || logits.size() != 2 ||
+        logits[1] != config.num_codebooks * config.codebook_size)
+        throw std::runtime_error("Magpie decoder logits disagree with its codebooks");
+    const auto codec_shape = codec->tensor_shape("codec_tokens");
+    if (!codec->has_input("codec_tokens") || codec->tensor_dtype("codec_tokens") != DType::kInt32 ||
+        codec_shape.size() != 2 || codec_shape[0] != config.num_codebooks || codec_shape[1] <= 0 ||
+        codec_shape[1] > INT32_MAX / 1024 || !codec->has_output("waveform") ||
+        codec->tensor_dtype("waveform") != DType::kFloat32 ||
+        codec->tensor_shape("waveform") != std::vector<int64_t>{1, codec_shape[1] * 1024})
+        throw std::runtime_error("Magpie codec geometry disagrees with its waveform");
     auto state = std::make_unique<MagpieKvCache>(config.decoder_layers, max_cache, kv_dim,
                                                  options.stream, cache_dtype);
     std::unique_ptr<MagpieInferenceState> unconditional_state;
@@ -106,8 +189,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
                                                               kv_dim, options.stream, cache_dtype);
     }
 
-    const auto encoder_bytes = static_cast<std::size_t>(config.max_source_positions) *
-                               static_cast<std::size_t>(config.hidden_size) * sizeof(float);
+    const auto encoder_bytes = magpie_factory::bytes_for({positions, hidden}, sizeof(float));
     // Bundles with cross_kv.plan project the encoder output to per-layer cross
     // K/V once per request; the decoder's cross_k/cross_v inputs are those rows.
     std::unique_ptr<ITrtModule> cross_kv_projector;
@@ -152,14 +234,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         const auto section = magpie_factory::require_section(context.reader, name);
         return section_to_floats(&section);
     };
-    const auto ints = [&context](const char* name) {
-        const auto section = magpie_factory::require_section(context.reader, name);
-        return section_to_int32s(&section);
-    };
     auto audio_embed = floats("audio.embed");
     auto text_embed = floats("text.embed");
     auto context_embed = floats("context.embed");
-    auto context_lengths = ints("context.lengths");
     if (audio_embed.empty() || text_embed.empty() || context_embed.empty() ||
         context_lengths.empty())
         throw std::runtime_error("Magpie embedding sections are invalid");
@@ -170,7 +247,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         std::move(unconditional_k), std::move(unconditional_v), std::move(encoder_output),
         std::move(unconditional_output), std::move(audio_embed), std::move(text_embed),
         std::move(context_embed), std::move(context_lengths), std::move(config), options.stream,
-        make_ipa_tok(context.reader));
+        make_ipa_tok(context.reader), "", primary, group.sampling_seed);
     pipeline->set_context_prefill_decoder(std::move(prefill_decoder));
     pipeline->set_cross_kv_projector(std::move(cross_kv_projector));
     return pipeline.release();

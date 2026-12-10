@@ -100,8 +100,11 @@ MagpiePipeline::MagpiePipeline(
     MagpieCudaBuffer encoder_output, MagpieCudaBuffer encoder_output_uncond,
     std::vector<float> audio_embed, std::vector<float> text_embed, std::vector<float> context_embed,
     std::vector<int32_t> context_lengths, MagpieTTSConfig config, cudaStream_t stream,
-    std::shared_ptr<ITokenizer> tokenizer, std::string model_id_str)
-    : encoder_(std::move(encoder)), decoder_(std::move(decoder)),
+    std::shared_ptr<ITokenizer> tokenizer, std::string model_id_str, std::string primary,
+    std::optional<uint32_t> distributed_seed)
+    : primary_(std::move(primary)), speech_(*this, *this, static_cast<uint32_t>(config.sample_rate),
+                                            distributed_seed.has_value()),
+      encoder_(std::move(encoder)), decoder_(std::move(decoder)),
       decoder_state_(std::move(decoder_state)), codec_(std::move(codec)),
       decoder_state_uncond_(std::move(decoder_state_uncond)), cross_k_(std::move(cross_k)),
       cross_v_(std::move(cross_v)), cross_k_uncond_(std::move(cross_k_uncond)),
@@ -114,11 +117,15 @@ MagpiePipeline::MagpiePipeline(
       device_codes_(static_cast<std::size_t>(config.num_codebooks) * sizeof(int32_t)),
       device_full_argmax_(static_cast<std::size_t>(config.num_codebooks) * sizeof(int32_t)),
       device_prev_codes_(static_cast<std::size_t>(config.num_codebooks) * sizeof(int32_t)),
-      device_all_codes_(static_cast<std::size_t>(512) * config.num_codebooks * sizeof(int32_t)),
+      device_all_codes_(static_cast<std::size_t>(decoder_state_ && decoder_state_->max_length() > 0
+                                                     ? decoder_state_->max_length()
+                                                     : 512) *
+                        config.num_codebooks * sizeof(int32_t)),
       device_logits_cond_(0), device_logits_uncond_(0),
       device_rand_vals_(static_cast<std::size_t>(config.num_codebooks) * sizeof(float)),
       stream_(stream), config_(config), tokenizer_(std::move(tokenizer)),
-      model_id_(std::move(model_id_str)), rng_(std::random_device{}()) {
+      model_id_(std::move(model_id_str)),
+      rng_(distributed_seed ? *distributed_seed : std::random_device{}()) {
     if (!decoder_ || !decoder_->ok())
         throw std::runtime_error("MagpiePipeline: invalid decoder module");
     if (!decoder_state_ || !decoder_state_->ok())
@@ -571,6 +578,7 @@ bool MagpiePipeline::prefill_context_batched(DecoderLoopState& state, int32_t ct
         mask.shape.insert(mask.shape.begin(), 1);
         prefill_decoder_->forward_async(inputs);
         std::vector<const void*> present_k, present_v;
+        cache.validate_present(*prefill_decoder_, ctx_frames, cache.max_length());
         for (int32_t i = 0; i < cache.num_layers(); ++i) {
             present_k.push_back(
                 prefill_decoder_->device_ptr(magpie_layer_tensor_name("present_k", i)));
@@ -1550,7 +1558,11 @@ std::vector<float> MagpiePipeline::run_codec(const std::vector<int32_t>& codes,
     }
 
     const auto& wt = it->second;
-    const auto total_out = wt.numel();
+    if (!wt.data || reinterpret_cast<uintptr_t>(wt.data) % alignof(float) ||
+        wt.dtype != DType::kFloat32 || wt.shape.size() != 2 || wt.shape[0] != 1 ||
+        wt.shape[1] != static_cast<int64_t>(plan.output_elems))
+        throw std::runtime_error("Magpie codec waveform storage or shape is invalid");
+    const auto total_out = plan.output_elems;
     const auto trimmed = plan.valid_samples;
     const auto copy_n = std::min(static_cast<std::size_t>(total_out), trimmed);
 
@@ -1667,13 +1679,40 @@ void MagpiePipeline::run_cfg_encoder(const std::vector<int32_t>& text_ids) {
 // generate_audio() -- full pipeline orchestration
 // ---------------------------------------------------------------------------
 
+namespace {
+class GenerationGuard {
+  public:
+    GenerationGuard(std::recursive_mutex& mutex, bool& active) : lock_(mutex), active_(active) {
+        if (active_)
+            throw std::invalid_argument(
+                "cannot start a nested Magpie request from a streaming callback");
+        active_ = true;
+    }
+    ~GenerationGuard() { active_ = false; }
+
+  private:
+    std::lock_guard<std::recursive_mutex> lock_;
+    bool& active_;
+};
+} // namespace
+
+void MagpiePipeline::validate_text_ids(const std::vector<int32_t>& ids) const {
+    if (ids.size() > static_cast<std::size_t>(config_.max_source_positions))
+        throw internal::ConfigError("Magpie transcript exceeds the encoder text profile");
+    if (std::any_of(ids.begin(), ids.end(),
+                    [&](auto id) { return id < 0 || id >= config_.text_vocab_size; }))
+        throw std::invalid_argument("Magpie text token is outside the bundled vocabulary");
+}
+
 AudioResult MagpiePipeline::generate_audio(const std::string& prompt,
                                            const AudioGenerationConfig& cfg) {
+    GenerationGuard guard(generation_mutex_, generating_);
     if (cfg.talker_max_new_tokens != 0)
         throw std::invalid_argument("Magpie TTS does not accept a talker token limit");
     std::vector<int32_t> input_ids;
     if (tokenizer_)
         input_ids = tokenizer_->encode(prompt);
+    validate_text_ids(input_ids);
 
     int32_t max_frames = cfg.max_new_tokens > 0 ? cfg.max_new_tokens : 512;
 
@@ -1746,11 +1785,13 @@ int32_t MagpiePipeline::generate_audio_streaming(const std::string& prompt,
                                                  const AudioGenerationConfig& cfg,
                                                  AudioChunkCallback audio_callback,
                                                  int32_t chunk_frames) {
+    GenerationGuard guard(generation_mutex_, generating_);
     if (cfg.talker_max_new_tokens != 0)
         throw std::invalid_argument("Magpie TTS does not accept a talker token limit");
     std::vector<int32_t> input_ids;
     if (tokenizer_)
         input_ids = tokenizer_->encode(prompt);
+    validate_text_ids(input_ids);
     const int32_t max_frames = cfg.max_new_tokens > 0 ? cfg.max_new_tokens : 512;
     return generate_audio_streaming(input_ids, max_frames, std::move(audio_callback), chunk_frames,
                                     cfg.seed);

@@ -12,6 +12,7 @@
 #include "families/magpie_tts/runtime/inference_state.h"
 #include "families/magpie_tts/runtime/kv_cache.h"
 #include "families/magpie_tts/runtime/magpie_config.h"
+#include "families/magpie_tts/runtime/speech_tasks.h"
 #include "families/magpie_tts/runtime/tokenizer.h"
 #include "plugin_helpers.h"
 #include "trtmc/runtime/trt_module.h"
@@ -21,13 +22,17 @@
 #include <cuda_runtime_api.h>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
 
 namespace trtmc {
 
-class MagpiePipeline final : public IAudioGeneration, public IStreamingAudioGeneration {
+class MagpiePipeline final : public IAudioGeneration,
+                             public IStreamingAudioGeneration,
+                             public internal::IModel {
   public:
     MagpiePipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
                    std::unique_ptr<MagpieInferenceState> decoder_state,
@@ -40,9 +45,13 @@ class MagpiePipeline final : public IAudioGeneration, public IStreamingAudioGene
                    std::vector<float> text_embed, std::vector<float> context_embed,
                    std::vector<int32_t> context_lengths, MagpieTTSConfig config,
                    cudaStream_t stream, std::shared_ptr<ITokenizer> tokenizer = nullptr,
-                   std::string model_id_str = "");
+                   std::string model_id_str = "",
+                   std::string primary = std::string(internal::ITextToSpeech::kTask),
+                   std::optional<uint32_t> distributed_seed = std::nullopt);
 
     ~MagpiePipeline() override;
+    const char* task() const noexcept override { return primary_.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override { return speech_.bindings(); }
 
     AudioResult generate_audio(const std::string& prompt,
                                const AudioGenerationConfig& cfg = {}) override;
@@ -63,6 +72,11 @@ class MagpiePipeline final : public IAudioGeneration, public IStreamingAudioGene
     void set_cross_kv_projector(std::unique_ptr<ITrtModule> cross_kv_projector);
 
   private:
+    std::string primary_;
+    MagpieSpeechTasks speech_;
+    std::recursive_mutex generation_mutex_;
+    bool generating_{false};
+    void validate_text_ids(const std::vector<int32_t>& ids) const;
     struct DecoderLoopState {
         int32_t hidden{0};
         int32_t num_cb{0};
