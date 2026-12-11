@@ -3,8 +3,10 @@
 
 """Compare native SkyReels V2 output to Diffusers from the same replay file."""
 
+from concurrent.futures import ProcessPoolExecutor
 import html
 import json
+from multiprocessing import get_context
 import os
 from pathlib import Path
 import re
@@ -101,8 +103,11 @@ def _check_tokenizer(model_dir, build_dir, prompt):
         input=prompts,
         encoding="utf-8",
         capture_output=True,
-        check=True,
+        check=False,
         timeout=60,
+    )
+    assert outcome.returncode == 0, (
+        f"Native tokenizer exited with {outcome.returncode}\n{outcome.stderr}\n{outcome.stdout}"
     )
     actual = [json.loads(line) for line in outcome.stdout.splitlines()]
     expected = [
@@ -142,10 +147,13 @@ def _native(binary, runtime, bundle, output, latents, prompt):
             "--num-steps",
             str(CASE["num_inference_steps"]),
         ],
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
         timeout=7200,
+    )
+    assert result.returncode == 0, (
+        f"Native generation exited with {result.returncode}\n{result.stderr}\n{result.stdout}"
     )
     payload = json.loads(result.stdout)
     images = []
@@ -221,13 +229,11 @@ def _score(native_frames, reference_frames):
 
 def _psnr_checks(native, reference):
     scores = _score(native, reference)
-    # Calibrated across 17 GB300 frames with the aarch64 CI image. The
-    # untied embedding and FP32 position bias controls scored 7.43/8.63
-    # and 17.44/18.65 dB (minimum/mean). Both passing runs at the same
-    # settings scored 18.05/19.15 dB.
+    # The 17-frame replay scored 22.90/23.39 dB (minimum/mean) with
+    # matched attention and RoPE. The two-window control scored 18.05/19.15 dB.
     return [
-        _comparison_check("minimum_frame_psnr", float(scores.min()), ">=", 15.0),
-        _comparison_check("mean_frame_psnr", float(scores.mean()), ">=", 19.0),
+        _comparison_check("minimum_frame_psnr", float(scores.min()), ">=", 21.0),
+        _comparison_check("mean_frame_psnr", float(scores.mean()), ">=", 22.0),
     ]
 
 
@@ -255,7 +261,7 @@ def test_psnr_rejects_one_corrupt_frame():
     native = reference.copy()
     _assert_comparison(_psnr_checks(native, reference))
     native[1] = 0
-    assert _score(native, reference).mean() > 19.0
+    assert _score(native, reference).mean() > 22.0
     with pytest.raises(AssertionError, match="minimum_frame_psnr"):
         _assert_comparison(_psnr_checks(native, reference))
 
@@ -353,7 +359,10 @@ def test_e2e(case_name, request, tmp_path):
         native = _native(binary, runtime, bundle, tmp_path / "frames", latents, prompt)
     mark_loaded()
     with evidence_stage("reference"):
-        reference = _reference(model_dir, latents, prompt, profile)
+        # TensorRT and the reference may load different CUDA library builds
+        # into one process. The reference reads the same replay in its own process.
+        with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as executor:
+            reference = executor.submit(_reference, model_dir, latents, prompt, profile).result()
 
     expected_shape = (profile.frames, profile.height, profile.width, 3)
     for video in (native, reference):
@@ -366,8 +375,13 @@ def test_e2e(case_name, request, tmp_path):
     reference_path = tmp_path / "reference.mp4"
     _save_video(native_path, native)
     _save_video(reference_path, reference)
-    record_evidence("native", {"video": native_path})
-    record_evidence("reference", {"video": reference_path})
+    dimensions = f"{profile.width} × {profile.height}"
+    record_evidence(
+        "native", {"text": f"{len(native)} frames at {dimensions}", "video": native_path}
+    )
+    record_evidence(
+        "reference", {"text": f"{len(reference)} frames at {dimensions}", "video": reference_path}
+    )
 
     checks = _psnr_checks(native, reference)
     checks.append(

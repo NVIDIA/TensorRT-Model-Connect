@@ -3,13 +3,12 @@
 
 """Standard SkyReels V2 text-to-video diffusion transformer."""
 
-import math
-
 import tensorrt as trt
 
 from .checkpoint import BLOCKS, FREQ_DIM, HEAD_DIM, HEADS, HIDDEN, NORM_EPS, TEXT_DIM
 from .graph import Graph
 from .position import rotary_tables
+from .precision import add_precision_layer
 from .profile import TEXT_LENGTH
 from .weights import dit_shapes, open_shards
 
@@ -18,12 +17,10 @@ def _heads(graph, tensor, length):
     return graph.reshape(tensor, (1, length, HEADS, HEAD_DIM), after=[0, 2, 1, 3])
 
 
-def _rope(graph, tensor, coefficients):
-    tensor = graph.cast(tensor, trt.float32)
-    layer = graph.net.add_rotary_embedding(tensor, *coefficients, True, HEAD_DIM)
-    if layer is None:
-        raise RuntimeError("TensorRT could not create SkyReels V2 rotary embedding")
-    return graph.cast(layer.get_output(0), trt.bfloat16)
+def _rope(graph, tensor, coefficients, name):
+    # Preserve both FP32 products before adding or subtracting a rotary pair.
+    values = graph.cast(tensor, trt.bfloat16)
+    return add_precision_layer(graph, "rotary", [values, *coefficients], name)
 
 
 def _attention(graph, weights, prefix, hidden, context, rope=None):
@@ -34,29 +31,27 @@ def _attention(graph, weights, prefix, hidden, context, rope=None):
     key = _linear(graph, weights, f"{prefix}.to_k", context)
     value = _linear(graph, weights, f"{prefix}.to_v", context)
     query = _heads(
-        graph, graph.rms_norm(query, weights(f"{prefix}.norm_q.weight"), NORM_EPS), query_length
+        graph,
+        graph.rms_norm(
+            query, weights(f"{prefix}.norm_q.weight"), NORM_EPS, round_before_affine=False
+        ),
+        query_length,
     )
     key = _heads(
-        graph, graph.rms_norm(key, weights(f"{prefix}.norm_k.weight"), NORM_EPS), context_length
+        graph,
+        graph.rms_norm(
+            key, weights(f"{prefix}.norm_k.weight"), NORM_EPS, round_before_affine=False
+        ),
+        context_length,
     )
     value = _heads(graph, value, context_length)
     if rope is not None:
-        query = _rope(graph, query, rope)
-        key = _rope(graph, key, rope)
-    query = graph.cast(
-        graph.product(graph.cast(query, trt.float32), graph.scalar(1.0 / math.sqrt(HEAD_DIM), 4)),
-        trt.bfloat16,
-    )
-    attention = graph.net.add_attention(
-        query, key, value, trt.AttentionNormalizationOp.SOFTMAX, False
-    )
-    if attention is None:
-        raise RuntimeError("TensorRT could not create SkyReels V2 fused attention")
-    # A dense attention score tensor is larger than a single GPU at 720p.
-    attention.decomposable = False
-    if attention.decomposable:
-        raise RuntimeError("TensorRT did not preserve memory-bounded attention")
-    rows = graph.reshape(attention.get_output(0), (query_length, HIDDEN), before=[0, 2, 1, 3])
+        query = _rope(graph, query, rope, f"{prefix}.rope_query")
+        key = _rope(graph, key, rope, f"{prefix}.rope_key")
+    # cuDNN applies logit scaling inside memory-bounded SDPA, using FP32
+    # without rounding a pre-scaled query to BF16.
+    output = add_precision_layer(graph, "attention", [query, key, value], f"{prefix}.sdpa")
+    rows = graph.reshape(output, (query_length, HIDDEN), before=[0, 2, 1, 3])
     return _linear(graph, weights, f"{prefix}.to_out.0", rows)
 
 
@@ -111,6 +106,14 @@ def _block(graph, weights, index, hidden, context, modulation, rope):
     )
 
 
+def _patch_projection(graph, patches, weight, bias):
+    # The reference Conv3d stores the BF16 convolution result before adding
+    # bias. Other projections follow the fused linear bias contract.
+    projected = graph.linear(patches, weight)
+    offset = graph.constant(bias.reshape(1, -1), trt.bfloat16)
+    return add_precision_layer(graph, "patch_bias", [projected, offset], "patch_embedding.bias")
+
+
 def _build(weights, profile, verbose):
     graph = Graph(verbose=verbose)
     latent = graph.net.add_input("latents", trt.float32, profile.latent_shape)
@@ -121,7 +124,8 @@ def _build(weights, profile, verbose):
 
     patch = graph.reshape(latent, (16, frames, h // 2, 2, w // 2, 2), after=[1, 2, 4, 0, 3, 5])
     patch = graph.reshape(patch, (tokens, 64))
-    hidden = graph.linear(
+    hidden = _patch_projection(
+        graph,
         patch,
         weights("patch_embedding.weight").reshape(HIDDEN, 64),
         weights("patch_embedding.bias"),

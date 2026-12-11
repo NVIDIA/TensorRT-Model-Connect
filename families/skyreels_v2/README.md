@@ -6,6 +6,13 @@ through the `text_to_video` Task. The bundle contains a BF16 UMT5 encoder and
 denoiser and FP32 causal VAE decoders. The family runs on one GPU and uses
 UniPC flow shift 8 and 24 fps.
 
+The native build uses the TVM-FFI BYOK bridge and cuDNN 9.13 or newer
+for the denoiser's fused attention.
+CMake accepts a system cuDNN installation or the cuDNN package in the build's
+Python environment. Keep the same cuDNN library available to the runtime.
+For a source build, include the native build directory in `CMAKE_PREFIX_PATH`
+when building a bundle.
+
 Build the bundle with a fixed size. The width and height are multiples of 16
 and the frame count is one plus a multiple of four, up to 1280 × 720 and 121
 frames. The CLI accepts `--num-steps`, `--seed`, `--guidance-scale` and

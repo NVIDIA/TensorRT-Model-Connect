@@ -417,10 +417,14 @@ class Model final : public internal::IModel, public ITextToVideo {
 } // namespace
 } // namespace trtmc::skyreels_v2
 
+extern "C" const char* trtmc_skyreels_register_precision_kernels() noexcept;
+
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("skyreels_v2 does not support --kv-cache-size");
     if (context.reader.info().task != "text_to_video")
         throw std::invalid_argument("SkyReels V2 requires a text_to_video bundle");
+    if (const char* error = trtmc_skyreels_register_precision_kernels())
+        throw std::runtime_error(error);
     return new trtmc::skyreels_v2::Model(context);
 }

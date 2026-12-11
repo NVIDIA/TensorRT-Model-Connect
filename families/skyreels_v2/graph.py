@@ -112,7 +112,7 @@ class Graph:
         layer.epsilon = epsilon
         return layer.get_output(0)
 
-    def rms_norm(self, tensor, weights, epsilon):
+    def rms_norm(self, tensor, weights, epsilon, *, round_before_affine=True):
         tensor = self.cast(tensor, trt.float32)
         # Divide before squaring so BF16 inputs near its maximum exponent
         # do not overflow even when the reduction itself runs in FP32.
@@ -126,7 +126,8 @@ class Graph:
         scaled_eps = self.binary(scaled_eps, scale, trt.ElementWiseOperation.DIV)
         root = self.net.add_unary(self.add(mean, scaled_eps), trt.UnaryOperation.SQRT).get_output(0)
         normalized = self.binary(scaled, root, trt.ElementWiseOperation.DIV)
-        normalized = self.cast(normalized, trt.bfloat16)
+        if round_before_affine:
+            normalized = self.cast(normalized, trt.bfloat16)
         multiplier = self.constant(weights.reshape(1, -1), trt.bfloat16)
         return self.cast(
             self.product(self.cast(normalized, trt.float32), self.cast(multiplier, trt.float32)),
