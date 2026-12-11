@@ -14,8 +14,9 @@ static trtmc_string_view text(const char* s) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        fprintf(stderr, "usage: mt5_sdk_c BUNDLE RUNTIME_ROOT SOURCE MAX_NEW_TOKENS\n");
+    if (argc != 5 && argc != 6) {
+        fprintf(stderr,
+                "usage: mt5_sdk_c BUNDLE RUNTIME_ROOT SOURCE MAX_NEW_TOKENS [REJECTED_SOURCE]\n");
         return 2;
     }
     char* end;
@@ -45,17 +46,34 @@ int main(int argc, char** argv) {
     trtmc_conditional_text_generation_request_v1 req = {0};
     req.source.kind = TRTMC_TEXT_UTF8;
     req.source.as.text = text(argv[3]);
-    trtmc_config_entry_v1 field = {0};
-    field.name = text("top_k");
-    field.value.kind = TRTMC_CONFIG_I64;
-    field.value.as.i64 = 2;
-    const trtmc_config_view_v1 config = {&field, 1};
+    trtmc_config_entry_v1 fields[2] = {0};
+    fields[0].name = text("top_k");
+    fields[0].value.kind = TRTMC_CONFIG_I64;
+    fields[0].value.as.i64 = 2;
+    trtmc_config_view_v1 config = {fields, 1};
     if (task->run(model, &req, &config, &result, &error) != TRTMC_INVALID_CONFIG || result)
         goto done;
     core->error_release(error);
     error = NULL;
-    field.name = text("max_new_tokens");
-    field.value.as.i64 = limit;
+    fields[0].name = text("max_new_tokens");
+    fields[0].value.as.i64 = limit;
+    if (argc == 6) {
+        fields[1].name = text("use_chat_template");
+        fields[1].value.kind = TRTMC_CONFIG_BOOL;
+        fields[1].value.as.boolean = 1;
+        config.count = 2;
+        if (task->run(model, &req, &config, &result, &error) != TRTMC_INVALID_CONFIG || result)
+            goto done;
+        core->error_release(error);
+        error = NULL;
+        fields[1].value.as.boolean = 0;
+        req.source.as.text = text(argv[5]);
+        if (task->run(model, &req, &config, &result, &error) != TRTMC_INVALID_CONFIG || result)
+            goto done;
+        core->error_release(error);
+        error = NULL;
+        req.source.as.text = text(argv[3]);
+    }
     if (task->run(model, &req, &config, &result, &error) != TRTMC_OK)
         goto done;
     core->model_release(model);
