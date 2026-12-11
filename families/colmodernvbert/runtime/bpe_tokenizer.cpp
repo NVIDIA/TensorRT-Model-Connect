@@ -661,6 +661,8 @@ class BpeTokenizer final : public ITokenizer {
         return it != mTokenToId.end() ? it->second : -1;
     }
 
+    std::size_t max_token_bytes() const override { return mMaxTokenBytes; }
+
     std::string token_for_id(int32_t id) const override {
         if (const auto it = mAddedIdToToken.find(id); it != mAddedIdToToken.end())
             return it->second;
@@ -1374,6 +1376,10 @@ class BpeTokenizer final : public ITokenizer {
         parse_vocab(j);
         parse_merges(j);
         parse_added_tokens(j);
+        for (const auto& content : mVocab)
+            mMaxTokenBytes = std::max(mMaxTokenBytes, content.size());
+        for (const auto& entry : mAddedIdToToken)
+            mMaxTokenBytes = std::max(mMaxTokenBytes, entry.second.size());
         parse_post_processor(j);
         detect_normalizer(j);
         detect_pre_tokenizer(j);
@@ -1521,6 +1527,7 @@ class BpeTokenizer final : public ITokenizer {
     // ─── Data members ───
 
     std::vector<std::string> mVocab;
+    size_t mMaxTokenBytes = 1;
     std::unordered_map<int32_t, std::string> mAddedIdToToken;
     std::unordered_map<std::string, int32_t> mTokenToId;
 

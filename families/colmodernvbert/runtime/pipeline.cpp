@@ -28,11 +28,19 @@ std::vector<float> output(const TensorMap& values, const char* name, size_t coun
 } // namespace
 std::vector<int32_t> query_tokens(const ITokenizer& tokenizer, const RuntimeConfig& config,
                                   std::string_view query) {
-    if (query.size() > 16384)
-        throw std::invalid_argument("colmodernvbert query exceeds the 16 KiB input limit");
-    for (unsigned char c : query)
+    constexpr std::string_view whitespace = " \t\r\n\f\v";
+    // Added tokens can strip whitespace. Counting ordinary bytes gives a
+    // conservative lower bound without rejecting valid framed queries.
+    size_t ordinary_bytes = 0;
+    for (unsigned char c : query) {
         if (c > 127)
             throw std::invalid_argument("colmodernvbert currently accepts ASCII queries");
+        if (whitespace.find(c) == std::string_view::npos &&
+            ordinary_bytes++ / tokenizer.max_token_bytes() >=
+                static_cast<size_t>(config.max_query_length))
+            throw std::invalid_argument(
+                "colmodernvbert query exceeds the 512-token prefix profile");
+    }
     auto ids = tokenizer.encode(config.query_prefix + std::string(query) + config.query_suffix);
     if (ids.empty() || ids.size() > static_cast<size_t>(config.max_query_length))
         throw std::invalid_argument("colmodernvbert query exceeds the 512-token prefix profile");
