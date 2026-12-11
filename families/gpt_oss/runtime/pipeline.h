@@ -14,6 +14,8 @@
 #include "families/gpt_oss/runtime/inference_state.h"
 #include "families/gpt_oss/runtime/sampler.h"
 #include "families/gpt_oss/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
@@ -39,15 +41,23 @@ struct GptOssTextGenConfig {
     int32_t prefill_max_length{0};
     int32_t num_layers{0};
     std::vector<int32_t> id_eos_ids;
+    std::string primary_task{"text_generation"};
 };
 
-class GptOssTextGenerationPipeline final : public ITextGeneration {
+class GptOssTextGenerationPipeline final : public ITextGeneration,
+                                           public internal::IModel,
+                                           public internal::ITextContinuation {
   public:
     GptOssTextGenerationPipeline(std::unique_ptr<ITrtModule> decoder,
                                  std::unique_ptr<GptOssInferenceState> state,
                                  GptOssTextGenConfig config, std::shared_ptr<ITokenizer> tokenizer,
                                  std::unique_ptr<ITrtModule> prefill,
                                  std::shared_ptr<void> distributed_owner = nullptr);
+
+    const char* task() const noexcept override { return config_.primary_task.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest& request,
+                   internal::ConfigView config) override;
 
     // Public API: takes raw text, returns typed result.
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
@@ -70,6 +80,7 @@ class GptOssTextGenerationPipeline final : public ITextGeneration {
     std::shared_ptr<ITokenizer> tokenizer_;
     std::string logits_output_name_;
     bool state_bound_{false};
+    TextResult continue_ids(const std::vector<int32_t>& input_ids, const TextGenerationConfig& cfg);
     double last_setup_ms_{0.0};
 
     // Internal: generate from token IDs with sampling parameters and timing.

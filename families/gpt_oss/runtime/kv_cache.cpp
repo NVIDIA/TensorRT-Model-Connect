@@ -5,6 +5,7 @@
 
 #include "families/gpt_oss/runtime/kv_cache.h"
 
+#include "families/gpt_oss/runtime/tensor_names.h"
 #include "trtmc/internal/config.h"
 #include "trtmc/runtime/trt_module.h"
 
@@ -18,18 +19,34 @@ namespace trtmc {
 namespace {
 
 void require_tensor_shape(const ITrtModule& module, const std::string& name,
-                          const std::vector<int64_t>& expected, bool input) {
+                          const std::vector<int64_t>& expected, bool input, DType dtype) {
     const bool exists = input ? module.has_input(name) : module.has_output(name);
     if (!exists) {
         throw std::runtime_error("standard decoder contract is missing " +
                                  std::string(input ? "input '" : "output '") + name + "'");
     }
-    if (module.tensor_shape(name) != expected) {
-        throw std::runtime_error("standard decoder contract shape mismatch for '" + name + "'");
+    if (module.tensor_shape(name) != expected || module.tensor_dtype(name) != dtype) {
+        throw std::runtime_error("standard decoder contract shape or dtype mismatch for '" + name +
+                                 "'");
     }
 }
 
 } // namespace
+
+void GptOssKvCache::validate_plan(const ITrtModule& module, int32_t layers, int32_t capacity,
+                                  int32_t kv_width, DType dtype) {
+    const auto inputs = module.input_info();
+    const auto cache_inputs = std::count_if(inputs.begin(), inputs.end(), [](const TensorInfo& t) {
+        return t.name.compare(0, 8, "cache_k_") == 0 || t.name.compare(0, 8, "cache_v_") == 0;
+    });
+    if (cache_inputs != static_cast<int64_t>(layers) * 2)
+        throw std::runtime_error("gpt_oss layer count differs from the plan's cache inputs");
+    const std::vector<int64_t> shape{capacity, kv_width};
+    for (int32_t layer = 0; layer < layers; ++layer)
+        for (const auto* stem : {"cache_k", "cache_v"})
+            require_tensor_shape(module, gpt_oss_layer_tensor_name(stem, layer), shape, true,
+                                 dtype);
+}
 
 GptOssKvCache::GptOssKvCache(int32_t num_layers, int32_t max_length, int32_t kv_dim,
                              cudaStream_t stream, DType cache_dtype, GptOssKvCacheNames names)
@@ -170,18 +187,19 @@ void GptOssKvCache::prepare_bidirectional_step(TensorMap& inputs, int32_t seq_le
 
 void GptOssKvCache::bind_to(ITrtModule& module) {
     has_position_input_ = module.has_input(names_.position_id);
-    require_tensor_shape(module, names_.attention_mask, {1, max_length_ + 1}, true);
+    require_tensor_shape(module, names_.attention_mask, {1, max_length_ + 1}, true,
+                         DType::kFloat32);
     if (has_position_input_)
-        require_tensor_shape(module, names_.position_id, {1}, true);
+        require_tensor_shape(module, names_.position_id, {1}, true, DType::kInt32);
     const std::vector<int64_t> cache_shape{max_length_, kv_dim_};
     const std::vector<int64_t> present_shape{1, kv_dim_};
 
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        require_tensor_shape(module, names_.cache_k[li], cache_shape, true);
-        require_tensor_shape(module, names_.cache_v[li], cache_shape, true);
-        require_tensor_shape(module, names_.present_k[li], present_shape, false);
-        require_tensor_shape(module, names_.present_v[li], present_shape, false);
+        require_tensor_shape(module, names_.cache_k[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.cache_v[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.present_k[li], present_shape, false, cache_dtype_);
+        require_tensor_shape(module, names_.present_v[li], present_shape, false, cache_dtype_);
         module.bind_external(names_.cache_k[li], cache_k_[li].data());
         module.bind_external(names_.cache_v[li], cache_v_[li].data());
         module.bind_external(names_.present_k[li], present_k_[li].data());
@@ -194,10 +212,21 @@ void GptOssKvCache::bind_cache_inputs(ITrtModule& module) {
     const std::vector<int64_t> cache_shape{max_length_, kv_dim_};
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        require_tensor_shape(module, names_.cache_k[li], cache_shape, true);
-        require_tensor_shape(module, names_.cache_v[li], cache_shape, true);
+        require_tensor_shape(module, names_.cache_k[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.cache_v[li], cache_shape, true, cache_dtype_);
         module.bind_external(names_.cache_k[li], cache_k_[li].data());
         module.bind_external(names_.cache_v[li], cache_v_[li].data());
+    }
+}
+
+void GptOssKvCache::check_prefill_outputs(const ITrtModule& module, int32_t sequence_length) const {
+    for (std::size_t layer = 0; layer < names_.present_k.size(); ++layer) {
+        for (const auto& name : {names_.present_k[layer], names_.present_v[layer]}) {
+            const auto shape = module.tensor_shape(name);
+            if (!module.has_output(name) || module.tensor_dtype(name) != cache_dtype_ ||
+                shape.size() != 2 || shape[0] < sequence_length || shape[1] != kv_dim_)
+                throw std::runtime_error("gpt_oss incompatible prefill KV output: " + name);
+        }
     }
 }
 
@@ -216,10 +245,12 @@ void GptOssKvCache::write_prefill_kv(const std::vector<const void*>& prefill_k,
     const auto block_bytes = static_cast<std::size_t>(seq_len) * row_bytes;
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        cudaMemcpyAsync(cache_k_[li].data(), prefill_k[li], block_bytes, cudaMemcpyDeviceToDevice,
-                        stream_);
-        cudaMemcpyAsync(cache_v_[li].data(), prefill_v[li], block_bytes, cudaMemcpyDeviceToDevice,
-                        stream_);
+        if (cudaMemcpyAsync(cache_k_[li].data(), prefill_k[li], block_bytes,
+                            cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+            throw std::runtime_error("gpt_oss KV cache copy failed");
+        if (cudaMemcpyAsync(cache_v_[li].data(), prefill_v[li], block_bytes,
+                            cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+            throw std::runtime_error("gpt_oss KV cache copy failed");
     }
     position_ = seq_len;
 }
@@ -240,10 +271,12 @@ void GptOssKvCache::append_prefill_kv(const std::vector<const void*>& prefill_k,
     const auto offset = static_cast<std::size_t>(position_) * row_bytes;
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset, prefill_k[li],
-                        block_bytes, cudaMemcpyDeviceToDevice, stream_);
-        cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset, prefill_v[li],
-                        block_bytes, cudaMemcpyDeviceToDevice, stream_);
+        if (cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset, prefill_k[li],
+                            block_bytes, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+            throw std::runtime_error("gpt_oss KV cache copy failed");
+        if (cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset, prefill_v[li],
+                            block_bytes, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+            throw std::runtime_error("gpt_oss KV cache copy failed");
     }
     position_ += seq_len;
 }
@@ -270,10 +303,14 @@ void GptOssKvCache::advance(int32_t n_tokens) {
     const auto offset = static_cast<std::size_t>(position_) * row_bytes;
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset, present_k_[li].data(),
-                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
-        cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset, present_v_[li].data(),
-                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
+        if (cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset,
+                            present_k_[li].data(), row_bytes, cudaMemcpyDeviceToDevice,
+                            stream_) != cudaSuccess)
+            throw std::runtime_error("gpt_oss KV cache copy failed");
+        if (cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset,
+                            present_v_[li].data(), row_bytes, cudaMemcpyDeviceToDevice,
+                            stream_) != cudaSuccess)
+            throw std::runtime_error("gpt_oss KV cache copy failed");
     }
     ++position_;
 }

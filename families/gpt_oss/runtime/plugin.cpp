@@ -13,10 +13,12 @@
 #include "trtmc/runtime/family_factory.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace trtmc::gpt_oss {
@@ -40,10 +42,26 @@ struct RuntimeConfig {
     std::string decoder_engine_layout;
 };
 
+std::int32_t signed_integer(const nlohmann::json& value, const char* name) {
+    if (value.is_number_unsigned()) {
+        const auto n = value.get<std::uint64_t>();
+        if (n <= std::numeric_limits<std::int32_t>::max())
+            return static_cast<std::int32_t>(n);
+    } else if (value.is_number_integer()) {
+        const auto n = value.get<std::int64_t>();
+        if (n >= std::numeric_limits<std::int32_t>::min() &&
+            n <= std::numeric_limits<std::int32_t>::max())
+            return static_cast<std::int32_t>(n);
+    }
+    throw std::runtime_error(std::string("gpt_oss runtime.json has invalid '") + name + "'");
+}
+
 template <typename T>
 T require_value(const nlohmann::json& json, const char* name) {
     if (!json.contains(name))
         throw std::runtime_error(std::string("gpt_oss runtime.json missing '") + name + "'");
+    if constexpr (std::is_same_v<T, std::int32_t>)
+        return signed_integer(json.at(name), name);
     try {
         return json.at(name).get<T>();
     } catch (const nlohmann::json::exception&) {
@@ -80,10 +98,14 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         require_value<std::string>(json, "precision"),
         require_value<std::string>(json, "decoder_engine_layout"),
     };
+    // A full prefill mask spans the cache and up to one cache-length of new tokens.
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 || config.vocab_size <= 0 ||
-        config.max_cache_length <= 0 || config.tensor_parallel_size <= 0 ||
-        config.num_key_value_heads * config.head_dim > config.hidden_size) {
+        config.max_cache_length <= 0 ||
+        config.max_cache_length > std::numeric_limits<std::int32_t>::max() / 2 ||
+        config.tensor_parallel_size <= 0 ||
+        static_cast<std::int64_t>(config.num_key_value_heads) * config.head_dim >
+            config.hidden_size) {
         throw std::runtime_error("gpt_oss runtime.json contains invalid dimensions");
     }
     if (config.num_key_value_heads % config.tensor_parallel_size != 0)
@@ -95,8 +117,8 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         config.decoder_engine_layout != "dual_profile") {
         throw std::runtime_error("gpt_oss runtime.json contains invalid decoder_engine_layout");
     }
-    if (config.decoder_engine_layout != "dual_profile" && config.tensor_parallel_size != 1)
-        throw std::runtime_error("gpt_oss non-dual-profile engines require tensor_parallel_size=1");
+    if (config.decoder_engine_layout == "split" && config.tensor_parallel_size != 1)
+        throw std::runtime_error("gpt_oss split engines require tensor_parallel_size=1");
     const std::string expected_mode =
         config.tensor_parallel_size > 1 ? "tensor_parallel" : "single";
     if (config.tensor_parallel_mode != expected_mode)
@@ -141,19 +163,6 @@ DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& c
     DistributedRuntimeGroup group = initialize_tensor_parallel_group(config.tensor_parallel_size);
     DecoderModules modules;
     modules.distributed_owner = group.owner;
-    if (config.decoder_engine_layout == "single") {
-        modules.decode = load_engine(
-            context.backend, require_section(context.reader, "engine.plan"), "gpt_oss decoder");
-        return modules;
-    }
-    if (config.decoder_engine_layout == "split") {
-        modules.decode = load_engine(
-            context.backend, require_section(context.reader, "engine.plan"), "gpt_oss decoder");
-        modules.prefill = load_engine(
-            context.backend, require_section(context.reader, "prefill.plan"), "gpt_oss prefill");
-        return modules;
-    }
-
     ModuleCreateOptions options;
     if (config.tensor_parallel_size > 1) {
         options.distributed_communicator = group.communicator;
@@ -161,8 +170,23 @@ DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& c
     }
     const std::string section = config.tensor_parallel_size > 1
                                     ? "engine.rank" + std::to_string(group.rank) + ".plan"
-                                    : std::string("engine.plan");
-    const auto& plan = require_section(context.reader, section);
+                                    : "engine.plan";
+    const auto plan = require_section(context.reader, section);
+    if (config.decoder_engine_layout != "dual_profile" || config.tensor_parallel_size > 1) {
+        modules.decode = load_engine(context.backend, plan, "gpt_oss decoder", options);
+        if (config.decoder_engine_layout == "single")
+            return modules;
+        if (config.decoder_engine_layout == "split") {
+            modules.prefill =
+                load_engine(context.backend, require_section(context.reader, "prefill.plan"),
+                            "gpt_oss prefill", options);
+            return modules;
+        }
+        // Earlier TP exports labelled the static single-profile rank plans as dual-profile.
+        if (modules.decode->optimization_profile_count() == 1)
+            return modules;
+        modules.decode.reset();
+    }
     auto dual = context.backend.create_dual_profile_modules(plan.data(), plan.size(), options);
     if (dual.decode == nullptr || !dual.decode->ok() || dual.prefill == nullptr ||
         !dual.prefill->ok()) {
@@ -181,13 +205,19 @@ ITask* create(const FamilyContext& context) {
     const cudaStream_t stream = modules.decode->stream();
     const std::int32_t kv_dim =
         (config.num_key_value_heads / config.tensor_parallel_size) * config.head_dim;
+    const auto dtype = cache_dtype(config.precision);
+    GptOssKvCache::validate_plan(*modules.decode, config.num_layers, config.max_cache_length,
+                                 kv_dim, dtype);
+    if (modules.prefill)
+        GptOssKvCache::validate_plan(*modules.prefill, config.num_layers, config.max_cache_length,
+                                     kv_dim, dtype);
     auto state = std::make_unique<GptOssKvCache>(config.num_layers, config.max_cache_length, kv_dim,
-                                                 stream, cache_dtype(config.precision),
-                                                 make_kv_names(config.num_layers));
+                                                 stream, dtype, make_kv_names(config.num_layers));
     if (!state->ok())
         throw std::runtime_error("gpt_oss failed to create KV cache");
 
     GptOssTextGenConfig text_config;
+    text_config.primary_task = context.reader.info().task;
     text_config.vocab_size = config.vocab_size;
     text_config.id_bos = config.bos_token_id;
     text_config.id_eos = config.eos_token_ids.front();
@@ -206,6 +236,9 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::gpt_oss
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    const auto task = context.reader.info().task;
+    if (task != "text_generation" && task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("gpt_oss requires a text continuation bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("gpt_oss does not support --kv-cache-size");
     return trtmc::gpt_oss::create(context);

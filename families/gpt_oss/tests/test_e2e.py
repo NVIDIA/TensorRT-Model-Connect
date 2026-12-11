@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -30,7 +31,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY, path
-        assert manifest["task"] == "text_generation", path
+        assert manifest["task"] == "text_continuation", path
         assert isinstance(manifest["precision"], str), path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert isinstance(manifest["tensor_parallel_size"], int), path
@@ -76,12 +77,23 @@ def _require_selected(case_name: str, manifest: dict, config) -> None:
 def _required_environment(tp_size: int):
     binary_value = os.environ.get("TRTMC_BINARY")
     runtime_value = os.environ.get("TRTMC_RUNTIME_ROOT")
-    assert binary_value, "selected E2E requires TRTMC_BINARY"
     assert runtime_value, "selected E2E requires TRTMC_RUNTIME_ROOT"
 
-    binary = Path(binary_value)
-    runtime_root = Path(runtime_value)
-    assert binary.is_file() and os.access(binary, os.X_OK), binary
+    runtime_root = Path(runtime_value).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    consumer = native_build / "test_gpt_oss_sdk"
+    targets = [consumer.name]
+    if binary_value:
+        binary = Path(binary_value).resolve()
+    elif native_build != runtime_root and (runtime_root / "trtmc").is_file():
+        binary = runtime_root / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1200)
+    for executable in (binary, consumer):
+        assert executable.is_file() and os.access(executable, os.X_OK), executable
     assert runtime_root.is_dir(), runtime_root
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file(), runtime_root
     assert (runtime_root / f"libtrtmc_model_{_FAMILY}.so").is_file(), runtime_root
@@ -94,7 +106,7 @@ def _required_environment(tp_size: int):
     )
     if tp_size > 1:
         assert shutil.which("mpirun"), "selected TP E2E requires mpirun"
-    return binary, runtime_root, torch
+    return binary, runtime_root, torch, consumer
 
 
 def _checkpoint(manifest: dict) -> Path:
@@ -142,7 +154,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
             model_dir=model_dir,
             output_path=bundle,
             family=_FAMILY,
-            task="text_generation",
+            task=manifest["task"],
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
@@ -165,7 +177,7 @@ def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
     record_evidence("native", {"stdout": getattr(inspected, "stdout", None), "stderr": getattr(inspected, "stderr", None)})
     payload = json.loads(inspected.stdout)
     assert payload["family"] == _FAMILY
-    assert payload["task"] == "text_generation"
+    assert payload["task"] == "text_continuation"
     if tp_size > 1:
         rank_sections = {
             name
@@ -206,6 +218,25 @@ def _native_arguments(bundle: Path, runtime_root: Path, prompt: str, case: dict)
     return arguments
 
 
+def _invoke(command: list[str], tp_size: int, tmp_path: Path):
+    environment = dict(os.environ)
+    # Each collective launch needs a fresh NCCL unique ID, including repeated requests.
+    with tempfile.TemporaryDirectory(dir=tmp_path) as rendezvous_dir:
+        if tp_size > 1:
+            environment["TRTMC_NCCL_RENDEZVOUS"] = str(Path(rendezvous_dir) / "nccl.id")
+            prefix = ["mpirun", "--tag-output", "-np", str(tp_size)]
+            for name in ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "TRTMC_NCCL_RENDEZVOUS"):
+                if name in environment:
+                    prefix.extend(["-x", name])
+            command = [*prefix, *command]
+        record_evidence("commands", {"argv": command})
+        completed = subprocess.run(
+            command, capture_output=True, text=True, timeout=600, env=environment,
+        )
+        assert completed.returncode == 0, completed.stderr
+        return completed
+
+
 def _run_native(
     binary: Path,
     runtime_root: Path,
@@ -216,25 +247,8 @@ def _run_native(
     tmp_path: Path,
 ) -> dict:
     command = [str(binary), *_native_arguments(bundle, runtime_root, prompt, case)]
-    environment = dict(os.environ)
-    if tp_size > 1:
-        environment["TRTMC_NCCL_RENDEZVOUS"] = str(tmp_path / "nccl.rendezvous")
-        prefix = ["mpirun", "--tag-output", "-np", str(tp_size)]
-        for name in ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "TRTMC_NCCL_RENDEZVOUS"):
-            if name in environment:
-                prefix.extend(["-x", name])
-        command = [*prefix, *command]
-
-    completed = subprocess.run(
-        command,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=600,
-        env=environment,
-    )
-    record_evidence("commands", {"argv": getattr(completed, "args", None)})
-    record_evidence("native", {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
+    completed = _invoke(command, tp_size, tmp_path)
+    record_evidence("native", {"stdout": completed.stdout, "stderr": completed.stderr})
     if tp_size == 1:
         return json.loads(completed.stdout)
 
@@ -334,8 +348,8 @@ def _hf_reference(
     prompt: str,
     actual_ids: list[int],
     torch,
-) -> tuple[list[int], str, float | None, str]:
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+) -> tuple[list[int], str, float | None, str, list[int]]:
+    from transformers import AutoModelForCausalLM, AutoTokenizer, Mxfp4Config
 
     trust_remote_code = bool(manifest.get("trust_remote_code", False))
     tokenizer = AutoTokenizer.from_pretrained(
@@ -353,16 +367,20 @@ def _hf_reference(
         "bf16": torch.bfloat16,
     }
     assert reference_precision in dtypes, reference_precision
-    model = (
-        AutoModelForCausalLM.from_pretrained(
-            model_dir,
-            local_files_only=True,
-            trust_remote_code=trust_remote_code,
-            dtype=dtypes[reference_precision],
-        )
-        .eval()
-        .to("cuda")
-    )
+    load_options = {}
+    if reference_precision == "fp32":
+        # The upstream MXFP4 fallback materializes expert matrices as BF16.
+        # Unpack them first, then run every floating-point parameter at the requested FP32.
+        load_options["quantization_config"] = Mxfp4Config(dequantize=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_dir, local_files_only=True, trust_remote_code=trust_remote_code,
+        dtype=dtypes[reference_precision], **load_options,
+    ).eval()
+    if reference_precision == "fp32":
+        model = model.to(device="cuda", dtype=torch.float32)
+        assert all(p.dtype == torch.float32 for p in model.parameters() if p.is_floating_point())
+    else:
+        model = model.to("cuda")
     inputs = _render_prompt(tokenizer, prompt, case).to(model.device)
     prompt_ids = inputs["input_ids"][0].tolist()
     if "expected_prompt_token_ids" in case:
@@ -420,7 +438,7 @@ def _hf_reference(
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    return reference_ids, reference_text, sampling_support, actual_decoded
+    return reference_ids, reference_text, sampling_support, actual_decoded, prompt_ids
 
 
 def _normalized_edit_distance(left: str, right: str) -> float:
@@ -486,7 +504,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     _require_selected(case_name, manifest, request.config)
     record_evidence("inputs", {"manifest": manifest, "case": _CASES[case_name][-1]})
     tp_size = manifest["tensor_parallel_size"]
-    binary, runtime_root, torch = _required_environment(tp_size)
+    binary, runtime_root, torch, consumer = _required_environment(tp_size)
     model_dir = _checkpoint(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
     prompt = _prompt(case)
@@ -539,4 +557,32 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     if not _is_sampling(case):
         _record_text_diagnostics(payload["token_ids"], reference[0])
     with evidence_stage("compare"):
-        _assert_correctness(payload, case, record_evidence("thresholds", _thresholds(case_name)), *reference)
+        _assert_correctness(payload, case, record_evidence("thresholds", _thresholds(case_name)), *reference[:4])
+
+    with evidence_stage("sdk"):
+        controls = {
+            key: case[key] for key in ("max_new_tokens", "temperature", "top_k", "top_p", "min_p",
+                                       "seed", "repetition_penalty", "use_chat_template", "enable_thinking")
+            if key in case
+        }
+
+        def compare_clients(text, ids, controls, expected):
+            fixture = tmp_path / "sdk-fixture.json"
+            fixture.write_text(json.dumps({"prompt": text, "source_ids": ids, "config": controls,
+                                           "target_ids": expected["token_ids"], "text": expected["text"]}))
+            for language in ("c", "cpp"):
+                _invoke([str(consumer), str(bundle), str(runtime_root), str(fixture), language],
+                        tp_size, tmp_path)
+
+        compare_clients(prompt, reference[4], controls, payload)
+        if case_name == "gpt-oss-20b-l0":
+            from transformers import AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+            question = "What is the capital of France?"
+            rendered = tokenizer.apply_chat_template([{"role": "user", "content": question}],
+                                                     add_generation_prompt=True, tokenize=False)
+            ids = tokenizer(rendered, add_special_tokens=False)["input_ids"]
+            expected = _run_native(binary, runtime_root, bundle, rendered,
+                                   {**case, "use_chat_template": False}, tp_size, tmp_path)
+            compare_clients(question, ids, {**controls, "use_chat_template": True}, expected)

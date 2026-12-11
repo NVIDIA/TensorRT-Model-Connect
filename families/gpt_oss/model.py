@@ -1141,8 +1141,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "text_generation":
-        raise ValueError("gpt_oss supports only task=text_generation")
+    if request.task not in {"text_continuation", "text_generation"}:
+        raise ValueError("gpt_oss supports text continuation")
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
     if str(config.model_type).lower() != "gpt_oss":
@@ -1196,7 +1196,6 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
                 parallel_config=parallel.for_rank(rank),
             )
             writer.add_bytes(f"engine.rank{rank}.plan", plan)
-        layout = "dual_profile"
     else:
         plan = model.build_engine(
             config,
@@ -1209,7 +1208,6 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             parallel_config=parallel,
         )
         writer.add_bytes("engine.plan", plan)
-        layout = "single"
     writer.add_json(
         "runtime.json",
         _runtime_config(
@@ -1218,7 +1216,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             model,
             precision=precision,
             max_cache_length=max_sequence_length,
-            decoder_engine_layout=layout,
+            decoder_engine_layout="single",
             tensor_parallel_size=parallel.tp_size,
             tensor_parallel_mode="tensor_parallel" if parallel.enabled else "single",
         ),
