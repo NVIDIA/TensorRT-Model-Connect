@@ -116,6 +116,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     interpreter = os.environ.get("TRTMC_PIXTRAL_MLX_REFERENCE_PYTHON")
     environment = dict(os.environ, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
     if not interpreter:
+        assert MANIFEST["reference_environment"] == "isolated"
         interpreter = prepared_python(ROOT.parents[2], MANIFEST["family"], environment)
         environment.pop("PYTHONPATH", None)
         environment.pop("PYTHONHOME", None)
