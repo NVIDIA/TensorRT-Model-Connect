@@ -6,6 +6,7 @@
   "hf_revision": "c0d9c6ceda8a69c78091abb7aa734a97b75b89fd",
   "bundle": "rag.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "rag-capital-context",
