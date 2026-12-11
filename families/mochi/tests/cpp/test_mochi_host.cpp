@@ -12,6 +12,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 using namespace trtmc::mochi;
@@ -35,7 +36,7 @@ T5Tokenizer tokenizer(const char* added) {
 }
 
 bool rejects_token_alias() {
-    if (tokenizer("new").encode("new").front() != 4)
+    if (tokenizer("new").encode("new") != std::vector<std::int32_t>{4, 1})
         return false;
     try {
         (void)tokenizer("a");
@@ -46,7 +47,7 @@ bool rejects_token_alias() {
     }
 }
 
-bool rejects_before_loading(bool negative) {
+bool validates_prompt_size_before_loading(bool negative, bool oversized) {
     bool loaded = false;
     Pipeline pipeline(
         [&](const std::string&) -> std::unique_ptr<trtmc::ITrtModule> {
@@ -54,18 +55,19 @@ bool rejects_before_loading(bool negative) {
             throw std::runtime_error("engine requested");
         },
         tokenizer("new"), {64, 64, 1});
-    const std::string oversized(1024 * 1024 + 1, 'x');
+    const std::string prompt(1024 * 1024 + (oversized ? 1 : 0), ' ');
     const trtmc::internal::TextToVideoRequest request{
-        negative ? std::string_view("a") : std::string_view(oversized), {}};
-    const trtmc::internal::ConfigEntry entry{"negative_prompt", std::string_view(oversized)};
+        negative ? std::string_view("a") : std::string_view(prompt), {}};
+    const trtmc::internal::ConfigEntry entry{"negative_prompt", std::string_view(prompt)};
     try {
         (void)pipeline.run(request, negative ? trtmc::internal::ConfigView(&entry, 1)
                                              : trtmc::internal::ConfigView{});
     } catch (const std::invalid_argument& error) {
-        return !loaded && std::string_view(error.what()).find("exceeds the 1 MiB byte limit") !=
-                              std::string_view::npos;
-    } catch (const std::runtime_error&) {
-        return false;
+        return oversized && !loaded &&
+               std::string_view(error.what()).find("exceeds the 1 MiB byte limit") !=
+                   std::string_view::npos;
+    } catch (const std::runtime_error& error) {
+        return !oversized && loaded && std::string_view(error.what()) == "engine requested";
     }
     return false;
 }
@@ -73,7 +75,9 @@ bool rejects_before_loading(bool negative) {
 
 int main() {
     using namespace trtmc::mochi;
-    if (!rejects_token_alias() || !rejects_before_loading(false) || !rejects_before_loading(true)) {
+    if (!rejects_token_alias() || !validates_prompt_size_before_loading(false, true) ||
+        !validates_prompt_size_before_loading(true, true) ||
+        !validates_prompt_size_before_loading(false, false)) {
         std::cerr << "Mochi tokenizer or prompt validation failed\n";
         return 1;
     }
