@@ -5,6 +5,7 @@
 
 #include "families/poolformer/runtime/image_preprocess.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -30,10 +31,34 @@ void require_throws(Fn&& fn, const char* message) {
     require(threw, message);
 }
 
+void check_portrait_resize() {
+    using namespace trtmc::poolformer;
+    constexpr int width = 11;
+    constexpr int height = 40;
+    std::vector<std::uint8_t> input(width * height * 3);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const auto value = static_cast<std::uint8_t>((y * 71 + x * 137 + y * x * 13) % 256);
+            const auto offset = (y * width + x) * 3;
+            input[offset] = input[offset + 1] = input[offset + 2] = value;
+        }
+    }
+    // Pillow 13 RGB bicubic resize to 6x21 followed by the center crop.
+    constexpr std::array<int, 16> expected{107, 127, 140, 137, 152, 143, 101, 125,
+                                           118, 132, 143, 147, 81,  124, 101, 112};
+    const PreprocessConfig config{4, 6, {0.0F, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F}};
+    const auto output = preprocess_image_u8(input.data(), height, width, config);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        require(std::lround(output[i] * 255.0F) == expected[i], "portrait bicubic pixel mismatch");
+    }
+}
+
 } // namespace
 
 int main() {
     using namespace trtmc::poolformer;
+
+    check_portrait_resize();
 
     // Aspect-preserving shortest-edge resize math matches PoolFormerImageProcessor.
     const auto sq = resized_dimensions(224, 224, 248);

@@ -37,7 +37,7 @@ double bicubic(double distance) {
     return 0.0;
 }
 
-// Build Pillow 12 bicubic coefficients only for pixels retained by the center crop.
+// Build Pillow bicubic coefficients only for pixels retained by the center crop.
 // See families/poolformer/NOTICE for the resampler attribution.
 std::vector<Span> crop_plan(std::int32_t input_size, std::int32_t resize_size,
                             std::int32_t crop_size) {
@@ -113,10 +113,14 @@ std::vector<float> run_preprocess(std::int32_t image_height, std::int32_t image_
     const auto vertical = crop_plan(image_height, resize_h, config.image_size);
     const auto size = vertical.size();
     const auto plane = size * size;
-    std::vector<std::int64_t> sums(kChannels * plane, kCoefficientScale / 2);
-
     std::vector<std::uint8_t> input_row(static_cast<std::size_t>(image_width) * kChannels);
     std::vector<std::uint8_t> resized_row(horizontal.size() * kChannels);
+    // Pillow 13 rounds after each pass, so the order affects RGB bytes.
+    const auto height_reduction = static_cast<std::int64_t>(image_height) - resize_h;
+    const auto width_reduction = static_cast<std::int64_t>(image_width) - resize_w;
+    const bool vertical_first = height_reduction > 0 && height_reduction > 2 * width_reduction;
+    const auto stride = vertical_first ? input_row.size() : resized_row.size();
+    std::vector<std::int64_t> sums(size * stride, kCoefficientScale / 2);
     std::size_t first = 0;
     std::size_t end = 0;
     for (auto y = vertical.front().first; y < span_end(vertical.back()); ++y) {
@@ -128,21 +132,28 @@ std::vector<float> run_preprocess(std::int32_t image_height, std::int32_t image_
             continue;
 
         load_row(y, input_row);
-        resize_horizontal_u8(input_row.data(), horizontal, resized_row);
+        if (!vertical_first)
+            resize_horizontal_u8(input_row.data(), horizontal, resized_row);
+        const auto& row = vertical_first ? input_row : resized_row;
         for (auto output_y = first; output_y < end; ++output_y) {
             const auto& span = vertical[output_y];
             const auto coefficient = span.coefficients[y - span.first];
-            auto* output = sums.data() + output_y * resized_row.size();
-            for (std::size_t i = 0; i < resized_row.size(); ++i)
-                output[i] += static_cast<std::int64_t>(resized_row[i]) * coefficient;
+            auto* output = sums.data() + output_y * stride;
+            for (std::size_t i = 0; i < stride; ++i)
+                output[i] += static_cast<std::int64_t>(row[i]) * coefficient;
         }
     }
 
     std::vector<float> output(kChannels * plane);
     for (std::size_t y = 0; y < size; ++y) {
+        auto& row = vertical_first ? input_row : resized_row;
+        const auto* start = sums.data() + y * stride;
+        std::transform(start, start + stride, row.begin(), rounded_byte);
+        if (vertical_first)
+            resize_horizontal_u8(row.data(), horizontal, resized_row);
         for (std::size_t x = 0; x < size; ++x) {
             for (std::size_t channel = 0; channel < kChannels; ++channel) {
-                const auto byte = rounded_byte(sums[(y * size + x) * kChannels + channel]);
+                const auto byte = resized_row[x * kChannels + channel];
                 const auto pixel = static_cast<float>(static_cast<double>(byte) * kByteToUnit);
                 output[channel * plane + y * size + x] =
                     (pixel - config.image_mean[channel]) / config.image_std[channel];

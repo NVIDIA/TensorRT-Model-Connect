@@ -8,7 +8,7 @@ semantic Task SDK contract.
 
 - Precision: strongly typed FP32 (TF32 disabled).
 - Topology: single GPU, batch size 1, fixed 224x224 crop input.
-- Preprocessing: aspect-ratio-preserving Pillow bicubic shortest-edge resize
+- Preprocessing: aspect-ratio-preserving Pillow 13 bicubic shortest-edge resize
   (`int(size / crop_pct)`) followed by center crop and RGB ImageNet normalization
   in native C++.
 - Output: raw ImageNet-1k logits (`ScoreKind::Logit`) with consecutive `id2label`

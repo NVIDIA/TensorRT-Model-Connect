@@ -8,7 +8,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from families.poolformer import config, graph
+from families.poolformer import config
 from tools.variant_coverage import covers_variant
 
 pytestmark = [pytest.mark.gpu, pytest.mark.trt]
@@ -40,6 +40,8 @@ def _run_trt_plan(plan: bytes, pixels: np.ndarray) -> np.ndarray:
 def test_tiny_poolformer_matches_transformers_fp32(use_layer_scale: bool) -> None:
     import torch
     from transformers import PoolFormerConfig, PoolFormerForImageClassification
+
+    from families.poolformer import graph
 
     assert torch.cuda.is_available()
     saved_tf32 = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)

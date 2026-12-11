@@ -1,6 +1,7 @@
-The bicubic filter, coefficient rounding, and separable RGB resize in runtime/image_preprocess.cpp are adapted from Pillow 12.0.0 (src/libImaging/Resample.c).
+The bicubic filter, coefficient rounding, and separable RGB resize in runtime/image_preprocess.cpp are adapted from Pillow (src/libImaging/Resample.c).
 
 https://github.com/python-pillow/Pillow/blob/12.0.0/src/libImaging/Resample.c
+https://github.com/python-pillow/Pillow/blob/13.0.0/src/libImaging/Resample.c
 
 The Python Imaging Library (PIL) is
 
