@@ -50,5 +50,7 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(test_lumina_tokenizer_policy PRIVATE ICU::uc)
   target_compile_options(test_lumina_tokenizer_policy PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME lumina_tokenizer_policy COMMAND test_lumina_tokenizer_policy)
+  # Family proof builds CTest targets against an installed runtime wheel.
+  add_dependencies(test_lumina_tokenizer_policy test_lumina_tokenizer)
   add_dependencies(trtmc_model_lumina test_lumina_sampling test_lumina_tokenizer test_lumina_tokenizer_policy)
 endif()
