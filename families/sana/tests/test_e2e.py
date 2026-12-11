@@ -19,16 +19,19 @@ MANIFEST = json.loads((ROOT / "manifests/sana-1600m-1024-fp32.json").read_text()
 
 
 def selected(config, case):
-    names = set()
-    for option in ("--e2e-model", "--e2e-testcase"):
-        for raw in config.getoption(option) or []:
-            names.update(value.strip() for value in raw.split(",") if value.strip())
+    models = {name.strip() for raw in config.getoption("--e2e-model") or []
+              for name in raw.split(",") if name.strip()}
+    cases = {name.strip() for raw in config.getoption("--e2e-testcase") or []
+             for name in raw.split(",") if name.strip()}
     models_file = config.getoption("--e2e-models-file")
     if models_file:
-        names.update(line.strip() for line in Path(models_file).read_text().splitlines()
-                     if line.strip() and not line.lstrip().startswith("#"))
-    return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]})
+        models.update(line.strip() for line in Path(models_file).read_text().splitlines()
+                      if line.strip() and not line.lstrip().startswith("#"))
+    if not models and not cases:
+        return os.environ.get("TRTMC_E2E") == "1"
+    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"]})) and (
+        not cases or case["name"] in cases
+    )
 
 
 @pytest.fixture(scope="module")
@@ -93,7 +96,7 @@ def test_official_checkpoint_e2e(case, request, tmp_path):
             guidance_scale=case["guidance_scale"], eta=0.0, latents=torch.from_numpy(noise).cuda(),
             output_type="np").images[0]
     record_evidence("native", {"pixels": str(destination)})
-    record_evidence("reference", {"shape": list(expected.shape)})
+    record_evidence("reference", {"pixels": expected})
     record_evidence("thresholds", {"psnr": 40.0, "mean_absolute_error": 0.003})
     with evidence_stage("compare"):
         assert actual.shape == expected.shape == (1024, 1024, 3)

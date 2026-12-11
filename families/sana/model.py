@@ -49,6 +49,7 @@ def build(request, writer):
     pipeline.vae.eval()
     validate_scheduler(pipeline.scheduler.config)
     if (pipeline.vae_scale_factor != 32 or pipeline.text_encoder.config.hidden_size != 2304
+            or pipeline.text_encoder.config.vocab_size != 256000
             or pipeline.transformer.config.sample_size != 32
             or pipeline.transformer.config.in_channels != 32
             or pipeline.transformer.config.out_channels != 32):

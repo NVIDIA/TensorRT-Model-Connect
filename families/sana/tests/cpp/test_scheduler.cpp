@@ -24,8 +24,11 @@ int main() {
     for (size_t step = 0; step < 3; ++step) {
         const float i = static_cast<float>(step);
         scheduler.step({.1F + i * .05F, .2F - i * .03F, -.3F + i * .02F}, sample, step);
-        for (size_t j = 0; j < sample.size(); ++j)
-            check(std::abs(sample[j] - expected[step][j]) < 2e-6F);
+        check(sample.size() == expected[step].size());
+        if (sample.size() == expected[step].size()) {
+            for (size_t j = 0; j < sample.size(); ++j)
+                check(std::abs(sample[j] - expected[step][j]) < 2e-6F);
+        }
     }
     auto rejects = [&](auto fn) {
         bool failed = false;

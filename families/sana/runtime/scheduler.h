@@ -25,7 +25,7 @@ class FlowDpmScheduler {
     const std::vector<int32_t>& timesteps() const { return timesteps_; }
     void step(const std::vector<float>& flow, std::vector<float>& sample, size_t index) {
         if (index >= timesteps_.size() || index != next_ || flow.size() != sample.size() ||
-            sample.empty())
+            sample.empty() || (index > 0 && sample.size() != previous_.size()))
             throw std::invalid_argument("sana scheduler requires aligned sequential steps");
         const auto source = sigmas_[index], target = sigmas_[index + 1];
         std::vector<float> x0(sample.size());

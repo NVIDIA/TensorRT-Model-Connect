@@ -156,9 +156,12 @@ ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     result.channels = 3;
     result.pixels.resize(pixels.size());
     for (size_t index = 0; index < 1024 * 1024; ++index)
-        for (size_t channel = 0; channel < 3; ++channel)
-            result.pixels[3 * index + channel] =
-                std::clamp(pixels[channel * 1024 * 1024 + index] / 2 + 0.5F, 0.0F, 1.0F);
+        for (size_t channel = 0; channel < 3; ++channel) {
+            const float pixel = pixels[channel * 1024 * 1024 + index];
+            if (!std::isfinite(pixel))
+                throw std::runtime_error("sana decoder produced a non-finite pixel");
+            result.pixels[3 * index + channel] = std::clamp(pixel / 2 + 0.5F, 0.0F, 1.0F);
+        }
     return result;
 }
 } // namespace trtmc::sana

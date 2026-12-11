@@ -23,6 +23,9 @@
 namespace trtmc::sana {
 namespace {
 
+// The supported Sana checkpoint uses a Gemma encoder with 256000 embeddings.
+constexpr size_t kEncoderVocabularySize = 256000;
+
 // ─── UTF-8 helpers ───
 
 // Decode one UTF-8 codepoint from s starting at pos, advance pos.
@@ -1085,6 +1088,8 @@ class BpeTokenizer final : public ITokenizer {
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab_obj = j["model"]["vocab"];
         size_t vocab_size = vocab_obj.size();
+        if (vocab_size > kEncoderVocabularySize)
+            throw std::runtime_error("Invalid tokenizer.json: model.vocab exceeds encoder vocabulary");
         mVocab.resize(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
@@ -1131,17 +1136,25 @@ class BpeTokenizer final : public ITokenizer {
     void parse_added_tokens(const nlohmann::json& j) {
         if (!j.contains("added_tokens"))
             return;
-        for (auto& tok : j["added_tokens"]) {
-            std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
+        const auto& tokens = j.at("added_tokens");
+        if (!tokens.is_array())
+            throw std::runtime_error("Invalid tokenizer.json: added_tokens must be an array");
+        for (const auto& tok : tokens) {
+            const auto& text = tok.at("content");
+            const auto& token_id = tok.at("id");
+            if (!text.is_string() || text.get_ref<const std::string&>().empty() ||
+                !token_id.is_number_integer())
+                throw std::runtime_error("Invalid tokenizer.json: added token requires content and an integer ID");
+            const auto index = token_id.get<uint64_t>();
+            if (index >= kEncoderVocabularySize)
+                throw std::runtime_error("Invalid tokenizer.json: added token ID exceeds encoder vocabulary");
+            const auto& content = text.get_ref<const std::string&>();
+            const auto id = static_cast<int32_t>(index);
 
-            if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
-                mVocab.resize(static_cast<size_t>(id) + 1);
-            }
-            if (id >= 0) {
-                mVocab[id] = content;
-                mTokenToId[content] = id;
-            }
+            if (index >= mVocab.size())
+                mVocab.resize(index + 1);
+            mVocab[id] = content;
+            mTokenToId[content] = id;
 
             if (tok.value("special", false)) {
                 mSpecialTokens[content] = id;
