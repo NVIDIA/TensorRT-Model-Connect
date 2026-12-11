@@ -1909,15 +1909,34 @@ def test_reference_build_packages_use_the_prepared_environment(tmp_path, monkeyp
     def record(command, **kwargs):
         if list(command[1:3]) == ["-m", "pip"]:
             commands.append((command, kwargs))
+            # The offline fixture has a wheel. Exercise the real installer and
+            # receipt checks while recording the source-only install flag.
+            command = [item for item in command if item != "--no-binary=:all:"]
         return run(command, **kwargs)
 
     monkeypatch.setattr(context, "run", record)
     reference.ReferenceEnvironment(context).prepare_selected()
     base, build = commands
     assert "--requirement" in base[0]
-    assert "--no-build-isolation" in build[0]
-    assert build[1]["updates"] == {"CUDA_VISIBLE_DEVICES": "", "PROBE_N_WORKERS": "4"}
-    assert reference.prepared_python(tmp_path, "alpha", context.env).is_file()
+    assert {
+        "--no-build-isolation",
+        "--ignore-installed",
+        "--no-deps",
+        "--no-binary=:all:",
+        "--no-cache-dir",
+    }.issubset(build[0])
+    updates = build[1]["updates"]
+    assert updates["CUDA_VISIBLE_DEVICES"] == ""
+    assert updates["PROBE_N_WORKERS"] == "4"
+    assert Path(updates["PATH"].split(os.pathsep)[0]) == Path(build[0][0]).absolute().parent
+    python = reference.prepared_python(tmp_path, "alpha", context.env)
+    receipt = python.parent.parent / "ready.json"
+    ready = json.loads(receipt.read_text())
+    stale = {**ready, "native_provenance": {**ready["native_provenance"], "torch_record": "stale"}}
+    receipt.write_text(json.dumps(stale))
+    with pytest.raises(CiError, match="stale"):
+        reference.prepared_python(tmp_path, "alpha", context.env)
+    receipt.write_text(json.dumps(ready))
 
     configuration.write_text(json.dumps({
         "packages": ["reference-probe==2.0"],
