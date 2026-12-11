@@ -1,0 +1,25 @@
+{
+  "name": "cwm-32b-greedy",
+  "hf_id": "facebook/cwm",
+  "hf_revision": "1b572b04e7f9613bb8ea902fedff4a1ed887c573",
+  "bundle": "cwm-32b-greedy.bundle",
+  "family": "cwm",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "trust_remote_code": false,
+  "max_sequence_length": 96,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "cwm-32b-greedy",
+      "premerge": false,
+      "nightly": false,
+      "reference_precision": "fp32",
+      "prompts": [
+        "def square(number):\n    return",
+        "def is_even(number):\n    return"
+      ],
+      "max_new_tokens": 4
+    }
+  ]
+}
