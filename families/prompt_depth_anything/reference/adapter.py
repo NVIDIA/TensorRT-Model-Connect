@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Any, Mapping
+
+_TF32_LOCK = threading.Lock()
 
 
 class Adapter:
@@ -30,19 +33,34 @@ class Adapter:
         )
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
+        import torch
+
         image = self.host.load_image(str(self.host.required(request, "image_path")))
         if image.width != image.height:
             raise self.host.Error("prompt_depth_anything requires square RGB images")
-        inputs = self.processor(images=image, return_tensors="pt", input_data_format="channels_last")
-        pixels_cpu = inputs["pixel_values"]
 
         def run():
-            pixels = pixels_cpu.to(device=self.spec.device, dtype=self.spec.dtype)
-            outputs = self.model(pixel_values=pixels)
-            predicted = self.processor.post_process_depth_estimation(
-                outputs, target_sizes=[(image.height, image.width)]
-            )[0]["predicted_depth"]
-            return predicted.float().flatten().cpu().numpy()
+            with _TF32_LOCK:
+                prev_m = torch.backends.cuda.matmul.allow_tf32
+                prev_c = torch.backends.cudnn.allow_tf32
+                try:
+                    if self.spec.precision == "fp32":
+                        torch.backends.cuda.matmul.allow_tf32 = False
+                        torch.backends.cudnn.allow_tf32 = False
+                    inputs = self.processor(
+                        images=image, return_tensors="pt", input_data_format="channels_last"
+                    )
+                    pixels = inputs["pixel_values"].to(
+                        device=self.spec.device, dtype=self.spec.dtype
+                    )
+                    outputs = self.model(pixel_values=pixels)
+                    predicted = self.processor.post_process_depth_estimation(
+                        outputs, target_sizes=[(image.height, image.width)]
+                    )[0]["predicted_depth"]
+                    return predicted.float().flatten().cpu().numpy()
+                finally:
+                    torch.backends.cuda.matmul.allow_tf32 = prev_m
+                    torch.backends.cudnn.allow_tf32 = prev_c
 
         depth, model_ms = self.host.timed(run)
         observation = self.host.deferred_values(
