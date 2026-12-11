@@ -8,13 +8,14 @@ from trtmc_benchmark.task_adapters import resolve_task_case
 from trtmc_benchmark.types import BenchmarkError
 
 
-def test_document_and_media_order_are_preserved(tmp_path):
+@pytest.mark.parametrize("task", ["structured_decision", "visual_decision_record_to_scored_answers"])
+def test_document_and_media_order_are_preserved(tmp_path, task):
     document = '{"questions":{"z":{},"a":{}},"state":"café"}'
     (tmp_path / "record.json").write_text(document)
     for name in ("first.png", "second.png"):
         (tmp_path / name).write_bytes(b"fixture")
     resolved = resolve_task_case(
-        "structured_decision",
+        task,
         {
             "inputs": {
                 "document_path": "record.json",
@@ -39,6 +40,25 @@ def test_document_and_media_order_are_preserved(tmp_path):
     assert operation_for_name("decide").rate_metrics[0].observation_field == "questions"
 
 
+def test_record_task_keeps_the_document_and_only_explicit_config(tmp_path):
+    document = '{ "id": "first", "questions": {} }'
+    case = {"document": document}
+    resolved = resolve_task_case("decision_record_to_scored_answers", case, tmp_path)
+    assert resolved.request == {"document": document, "image_paths": [], "video_frame_paths": []}
+    assert (resolved.measurement.warmup, resolved.measurement.iterations) == (5, 30)
+    case["inputs"] = {"max_state_tokens": 0}
+    assert resolve_task_case("decision_record_to_scored_answers", case, tmp_path).request["max_state_tokens"] == 0
+
+
+def test_decision_task_selection_requires_matching_operands(tmp_path):
+    (tmp_path / "image.ppm").write_text("P3\n1 1\n255\n0 0 0\n")
+    with pytest.raises(BenchmarkError, match="record-only"):
+        resolve_task_case("decision_record_to_scored_answers",
+                          {"document": "{}", "image_paths": ["image.ppm"]}, tmp_path)
+    with pytest.raises(BenchmarkError, match="requires an image or video"):
+        resolve_task_case("visual_decision_record_to_scored_answers", {"document": "{}"}, tmp_path)
+
+
 @pytest.mark.parametrize(
     "inputs",
     [
@@ -52,3 +72,10 @@ def test_document_and_media_order_are_preserved(tmp_path):
 def test_invalid_decision_request_fails_before_execution(tmp_path, inputs):
     with pytest.raises(BenchmarkError):
         resolve_task_case("structured_decision", {"inputs": inputs}, tmp_path)
+
+
+@pytest.mark.parametrize("task", ["structured_decision", "decision_record_to_scored_answers",
+                                  "visual_decision_record_to_scored_answers"])
+def test_missing_document_identifies_the_requested_task(tmp_path, task):
+    with pytest.raises(BenchmarkError, match=rf"^{task} requires a JSON document"):
+        resolve_task_case(task, {"inputs": {}}, tmp_path)

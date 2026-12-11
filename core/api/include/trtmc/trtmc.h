@@ -9,6 +9,7 @@
 #include "trtmc/action.h"
 #include "trtmc/audio.h"
 #include "trtmc/control.h"
+#include "trtmc/decision.h"
 #include "trtmc/features.h"
 #include "trtmc/image.h"
 #include "trtmc/language.h"

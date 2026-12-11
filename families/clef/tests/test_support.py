@@ -15,7 +15,8 @@ CONFIG = {"model_type": "qwen3_5", "text_config": {"output_gate_type": "swish"}}
 def test_checkpoint_has_one_decision_owner():
     family, support = resolve_family(ModelMetadata(CONFIG, {}, FILES))
     assert family == "clef"
-    assert support.tasks == ("structured_decision",)
+    assert support.default_task == "decision_record_to_scored_answers"
+    assert support.tasks == ("decision_record_to_scored_answers", "visual_decision_record_to_scored_answers", "structured_decision")
     assert support.default_precision == "bf16"
 
 

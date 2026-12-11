@@ -66,6 +66,42 @@ def clef_bundle(tmp_path_factory):
     return resolve
 
 
+def _record_path(case, tmp_path):
+    fixture = ROOT / case["inputs"]["document_path"]
+    inputs = case["inputs"]
+    if inputs.get("image_paths") or inputs.get("video_frame_paths"):
+        document = json.loads(fixture.read_text())
+        if inputs.get("image_paths"):
+            document["images"] = [str(ROOT / path) for path in inputs["image_paths"]]
+        if inputs.get("video_frame_paths"):
+            document["videos"] = [
+                [str(ROOT / path) for path in frames] for frames in inputs["video_frame_paths"]
+            ]
+        fixture = tmp_path / (case["name"] + ".json")
+        fixture.write_text(json.dumps(document))
+    return fixture
+
+
+@pytest.fixture(scope="module")
+def public_results(clef_sdk_probe, clef_bundle, request, tmp_path_factory):
+    selected = _selection(request.config)
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+
+    @cache
+    def resolve(name):
+        manifest = MANIFESTS[name]
+        _, bundle = clef_bundle(name)
+        root = tmp_path_factory.mktemp(name + "-public")
+        cases = [case for case in manifest["testcases"]
+                 if not selected or selected.intersection({"clef", name, case["name"]})]
+        command = [str(clef_sdk_probe), str(bundle), str(runtime),
+                   *(str(_record_path(case, root)) for case in cases)]
+        results = json.loads(subprocess.check_output(command, text=True))
+        return dict(zip((case["name"] for case in cases), results, strict=True))
+
+    return resolve
+
+
 @pytest.mark.parametrize(
     ("manifest", "case"),
     [
@@ -94,18 +130,7 @@ def test_e2e(manifest, case, request, tmp_path):
     from families.clef.tests.media_fixtures import reference_record
     import torch
 
-    fixture = ROOT / case["inputs"]["document_path"]
-    inputs = case["inputs"]
-    if inputs.get("image_paths") or inputs.get("video_frame_paths"):
-        document = json.loads(fixture.read_text())
-        if inputs.get("image_paths"):
-            document["images"] = [str(ROOT / path) for path in inputs["image_paths"]]
-        if inputs.get("video_frame_paths"):
-            document["videos"] = [
-                [str(ROOT / path) for path in frames] for frames in inputs["video_frame_paths"]
-            ]
-        fixture = tmp_path / "record.json"
-        fixture.write_text(json.dumps(document))
+    fixture = _record_path(case, tmp_path)
     record = reference_record(fixture)
     # Loading on CPU then moving the unchanged BF16 module avoids Transformers'
     # single 51 GiB allocator-warmup reservation. The complete reference forward
@@ -125,6 +150,9 @@ def test_e2e(manifest, case, request, tmp_path):
         for name in native["loaded_libraries"]
     )
     first = native["results"][0]
+    public = request.getfixturevalue("public_results")(manifest["name"])[case["name"]]
+    assert public["selected_task"] == case.get("selected_task", manifest["task"])
+    assert public["scores"] == first["scores"] and public["response"] == first["response"]
     assert first["scores"] == native["results"][1]["scores"]
     assert first["response"]["usage"] == {
         "input_tokens": len(encoded.input_ids),
