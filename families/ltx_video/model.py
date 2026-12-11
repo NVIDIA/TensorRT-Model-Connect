@@ -359,7 +359,7 @@ def _compile_ltx_vae_decoder_engine(
 
 
 def build(request: "BuildRequest", writer: "BundleWriter") -> None:
-    """Build one LTX-Video image-generation bundle."""
+    """Build an LTX-Video bundle with its fixed frame profile."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("LTX-Video does not support MTP speculative decoding")
     if request.dynamic_kv_cache:
@@ -371,8 +371,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "image_generation":
-        raise ValueError("ltx_video supports only task=image_generation")
+    if request.task not in {"text_to_video", "text_to_image", "image_generation"}:
+        raise ValueError(f"unsupported LTX-Video task: {request.task}")
     if request.tensor_parallel_size != 1:
         raise NotImplementedError("LTX-Video requires tensor_parallel_size=1")
     if request.max_batch_size != 1:
@@ -387,7 +387,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     model_dir = Path(request.model_dir)
     height = int(request.image_height or _LTXVideoModel._DEFAULT_HEIGHT)
     width = int(request.image_width or _LTXVideoModel._DEFAULT_WIDTH)
-    frames = int(request.video_num_frames or _LTXVideoModel._DEFAULT_NUM_FRAMES)
+    default_frames = 1 if request.task == "text_to_image" else _LTXVideoModel._DEFAULT_NUM_FRAMES
+    frames = int(request.video_num_frames or default_frames)
+    if height <= 0 or width <= 0 or frames <= 0 or (request.task == "text_to_image" and frames != 1):
+        raise ValueError("LTX-Video requires a positive profile and one frame for text_to_image")
     if height % _LTXVideoModel._SCALE_FACTOR_SPATIAL:
         raise ValueError("LTX-Video image_height must be divisible by 32")
     if width % _LTXVideoModel._SCALE_FACTOR_SPATIAL:

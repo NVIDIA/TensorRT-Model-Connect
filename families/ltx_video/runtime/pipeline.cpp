@@ -8,10 +8,12 @@
 #include "families/ltx_video/runtime/ltx_video_scheduler_helpers.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <numeric>
 #include <random>
@@ -81,8 +83,17 @@ std::vector<half_bits_t> convert_float_to_16(const std::vector<float>& src, DTyp
     return dst;
 }
 
-std::vector<float> tensor_to_float_vector(const Tensor& tensor, std::size_t count) {
-    if (tensor.data == nullptr || tensor.numel() != count)
+std::vector<float> tensor_to_float_vector(const Tensor& tensor, const std::vector<int64_t>& shape) {
+    if (tensor.shape != shape)
+        throw std::runtime_error("LTX engine output layout disagrees with its built profile");
+    std::size_t count = 1;
+    for (const auto value : shape) {
+        if (value <= 0 || static_cast<uint64_t>(value) > std::vector<float>().max_size() / count)
+            throw std::runtime_error("LTX engine output dimensions exceed addressable storage");
+        count *= static_cast<size_t>(value);
+    }
+    const auto alignment = tensor.dtype == DType::kFloat32 ? alignof(float) : alignof(half_bits_t);
+    if (tensor.data == nullptr || reinterpret_cast<std::uintptr_t>(tensor.data) % alignment)
         throw std::runtime_error("LTX engine output size does not match its contract");
     std::vector<float> out(count);
     if (tensor.dtype == DType::kFloat32) {
@@ -109,6 +120,8 @@ Tensor make_model_tensor(const std::vector<float>& values, std::vector<half_bits
                          DType dtype, const std::vector<int64_t>& shape) {
     if (dtype == DType::kFloat32)
         return make_float_tensor(values, shape);
+    if (dtype != DType::kFloat16 && dtype != DType::kBFloat16)
+        throw std::runtime_error("LTX expected a floating-point engine input");
     scratch16 = convert_float_to_16(values, dtype);
     return Tensor{scratch16.data(), shape, dtype};
 }
@@ -130,7 +143,12 @@ int32_t latent_width(const LTXVideoDiffusionConfig& config) {
 }
 
 int32_t ltx_sequence_length(const LTXVideoDiffusionConfig& config) {
-    return latent_frames(config) * latent_height(config) * latent_width(config);
+    const int32_t frames = latent_frames(config), height = latent_height(config),
+                  width = latent_width(config);
+    if (frames <= 0 || height <= 0 || width <= 0 || frames > INT32_MAX / height ||
+        frames * height > INT32_MAX / width)
+        throw std::runtime_error("LTX packed latent sequence exceeds the profile");
+    return frames * height * width;
 }
 
 std::vector<int32_t> tokenize_t5(const ITokenizer& tokenizer, const std::string& text,
@@ -141,7 +159,7 @@ std::vector<int32_t> tokenize_t5(const ITokenizer& tokenizer, const std::string&
         ids.erase(ids.begin());
     if (ids.empty() || ids.back() != kT5EosTokenId)
         ids.push_back(kT5EosTokenId);
-    if (static_cast<int32_t>(ids.size()) > max_len) {
+    if (ids.size() > static_cast<size_t>(max_len)) {
         ids.resize(static_cast<std::size_t>(max_len));
         ids.back() = kT5EosTokenId;
     }
@@ -235,7 +253,9 @@ void vae_output_to_video(const std::vector<float>& raw, const LTXVideoDiffusionC
                 const auto dst = spatial * 3U;
                 for (int32_t c = 0; c < 3; ++c) {
                     const auto src = static_cast<std::size_t>(c) * channel_stride + spatial;
-                    const float v = (raw[std::min(src, raw.size() - 1)] + 1.0F) * 0.5F;
+                    const float v = (raw[src] + 1.0F) * 0.5F;
+                    if (!std::isfinite(v))
+                        throw std::runtime_error("LTX VAE returned a non-finite pixel");
                     result.frames[dst + static_cast<std::size_t>(c)] = std::clamp(v, 0.0F, 1.0F);
                 }
             }
@@ -296,19 +316,56 @@ LTXVideoOptions parse_ltx_video_options(const std::string& config_json) {
         throw std::runtime_error("LTX runtime.json guidance_rescale must be numeric");
     LTXVideoOptions options;
     options.negative_prompt = document.at("negative_prompt").get<std::string>();
+    if (frame_rate <= 0 || frame_rate > INT32_MAX)
+        throw std::runtime_error("LTX frame rate exceeds its profile");
     options.frame_rate = frame_rate.get<int32_t>();
     options.guidance_rescale = guidance_rescale.get<float>();
+    if (!std::isfinite(options.guidance_rescale))
+        throw std::runtime_error("Invalid LTX guidance rescale");
     return options;
+}
+
+void validate_ltx_profile(const LTXVideoDiffusionConfig& c, const LTXVideoOptions& options) {
+    if (c.video_num_frames <= 0 || c.video_height <= 0 || c.video_width <= 0 ||
+        c.scale_factor_temporal <= 0 || c.scale_factor_spatial <= 0 ||
+        (c.video_num_frames - 1) % c.scale_factor_temporal ||
+        c.video_height % c.scale_factor_spatial || c.video_width % c.scale_factor_spatial ||
+        c.z_dim <= 0 || c.text_seq_len <= 0 || c.text_encoder_dim <= 0 ||
+        c.num_inference_steps <= 0 || c.num_inference_steps == INT32_MAX ||
+        !std::isfinite(c.guidance_scale) || options.frame_rate <= 0)
+        throw std::runtime_error("Invalid LTX video, text or diffusion profile");
+    const auto max = std::vector<float>().max_size();
+    const auto seq = static_cast<size_t>(ltx_sequence_length(c));
+    if (seq > max / static_cast<size_t>(c.z_dim) ||
+        static_cast<size_t>(c.text_seq_len) > max / static_cast<size_t>(c.text_encoder_dim) ||
+        static_cast<size_t>(c.video_num_frames) >
+            max / 3U / static_cast<size_t>(c.video_height) / static_cast<size_t>(c.video_width))
+        throw std::runtime_error("LTX profile exceeds addressable tensor storage");
 }
 
 LTXVideoPipeline::LTXVideoPipeline(std::unique_ptr<ITrtModule> text_encoder,
                                    std::unique_ptr<ITrtModule> denoiser,
                                    std::unique_ptr<ITrtModule> vae, LTXVideoDiffusionConfig config,
                                    LTXVideoOptions options, std::shared_ptr<ITokenizer> tokenizer,
-                                   std::string model_id_str)
+                                   std::string model_id_str, std::string primary_task)
     : text_encoder_(std::move(text_encoder)), denoiser_(std::move(denoiser)), vae_(std::move(vae)),
       config_(std::move(config)), options_(std::move(options)), tokenizer_(std::move(tokenizer)),
-      model_id_(std::move(model_id_str)) {}
+      model_id_(std::move(model_id_str)), primary_task_(std::move(primary_task)) {
+    validate_ltx_profile(config_, options_);
+    using K = internal::ConfigKind;
+    fields_ = {{"seed", K::I64, int64_t{0},
+                "Native RNG seed; negative values use zero. Replay latents bypass initialization."},
+               {"num_steps", K::I64, int64_t{config_.num_inference_steps},
+                "Denoising steps; nonpositive selects the bundle default."},
+               {"guidance_scale", K::F64, static_cast<double>(config_.guidance_scale),
+                "Classifier-free guidance scale; negative selects the bundle default."},
+               {"negative_prompt", K::String, std::string_view{options_.negative_prompt},
+                "The native T5 encoder uses the negative prompt saved in the bundle."},
+               {"height", K::I64, int64_t{config_.video_height}, "Fixed output height."},
+               {"width", K::I64, int64_t{config_.video_width}, "Fixed output width."},
+               {"num_frames", K::I64, int64_t{config_.video_num_frames},
+                "Fixed number of output frames."}};
+}
 
 LTXVideoPipeline::~LTXVideoPipeline() = default;
 
@@ -319,7 +376,7 @@ bool LTXVideoPipeline::run_t5_encoder(const std::vector<int32_t>& input_ids,
 
     const int32_t seq_len = config_.text_seq_len;
     const int32_t text_dim = config_.text_encoder_dim;
-    real_tokens = std::min<int32_t>(seq_len, static_cast<int32_t>(input_ids.size()));
+    real_tokens = static_cast<int32_t>(std::min(input_ids.size(), static_cast<size_t>(seq_len)));
 
     std::vector<int32_t> padded(static_cast<std::size_t>(seq_len), 0);
     std::copy_n(input_ids.begin(), static_cast<std::size_t>(real_tokens), padded.begin());
@@ -340,8 +397,7 @@ bool LTXVideoPipeline::run_t5_encoder(const std::vector<int32_t>& input_ids,
     if (it == outputs.end())
         throw std::runtime_error("LTX text encoder output text_embeddings is missing");
 
-    const auto count = static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(text_dim);
-    text_embeddings = tensor_to_float_vector(it->second, count);
+    text_embeddings = tensor_to_float_vector(it->second, {1, seq_len, text_dim});
     return true;
 }
 
@@ -411,8 +467,7 @@ bool LTXVideoPipeline::run_denoiser(const std::vector<float>& packed_latents,
     if (it == outputs.end())
         throw std::runtime_error("LTX denoiser output sample is missing");
 
-    const auto count = static_cast<std::size_t>(seq) * static_cast<std::size_t>(channels);
-    output = tensor_to_float_vector(it->second, count);
+    output = tensor_to_float_vector(it->second, {1, seq, channels});
     return true;
 }
 
@@ -442,11 +497,8 @@ bool LTXVideoPipeline::decode_vae(const std::vector<float>& packed_latents,
     if (it == outputs.end())
         throw std::runtime_error("LTX VAE output sample is missing");
 
-    const auto raw_count = static_cast<std::size_t>(3) *
-                           static_cast<std::size_t>(config_.video_num_frames) *
-                           static_cast<std::size_t>(config_.video_height) *
-                           static_cast<std::size_t>(config_.video_width);
-    const std::vector<float> raw = tensor_to_float_vector(it->second, raw_count);
+    const auto raw = tensor_to_float_vector(
+        it->second, {1, 3, config_.video_num_frames, config_.video_height, config_.video_width});
     vae_output_to_video(raw, config_, result);
     return true;
 }
@@ -515,8 +567,80 @@ bool LTXVideoPipeline::denoise_loop(std::vector<float>& latents,
     return true;
 }
 
+std::vector<internal::TaskInstance> LTXVideoPipeline::task_bindings() {
+    std::vector<internal::TaskInstance> bindings;
+    bindings.push_back(
+        internal::bind<internal::ITextToVideo>(*this, {fields_.data(), fields_.size()}));
+    if (config_.video_num_frames == 1)
+        bindings.push_back(
+            internal::bind<internal::ITextToImage>(*this, {fields_.data(), fields_.size()}));
+    return bindings;
+}
+ImageResult LTXVideoPipeline::run_clip(std::string_view prompt, Span<const float> initial,
+                                       internal::ConfigView options) {
+    const Span<const internal::ConfigField> fields{fields_.data(), fields_.size()};
+    internal::validate_config(fields, options);
+    const auto integer = [&](std::string_view name) {
+        const auto v = *internal::config_get<int64_t>(options, fields, name);
+        if (v < INT32_MIN || v > INT32_MAX)
+            throw internal::ConfigError(std::string(name) + " must fit int32");
+        return static_cast<int32_t>(v);
+    };
+    if (integer("height") != config_.video_height || integer("width") != config_.video_width ||
+        integer("num_frames") != config_.video_num_frames)
+        throw internal::ConfigError("LTX frame geometry must match the loaded bundle");
+    ImageGenerationConfig cfg;
+    cfg.seed = integer("seed");
+    cfg.num_steps = integer("num_steps");
+    const auto guidance = *internal::config_get<double>(options, fields, "guidance_scale");
+    if (!std::isfinite(guidance) || guidance > std::numeric_limits<float>::max() ||
+        cfg.num_steps == INT32_MAX)
+        throw internal::ConfigError("LTX guidance or step count is not representable");
+    cfg.guidance_scale = guidance < 0 ? -1.0F : static_cast<float>(guidance);
+    if (guidance > 0 && cfg.guidance_scale == 0)
+        throw internal::ConfigError("LTX guidance is below float32 range");
+    // The Unigram tokenizer scores a complete word before truncating to the T5 profile.
+    constexpr std::size_t max_prompt_bytes = 1024 * 1024;
+    if (prompt.size() > max_prompt_bytes || (!prompt.empty() && !prompt.data()))
+        throw std::invalid_argument("LTX Task prompt requires at most 1 MiB of UTF-8 storage");
+    const auto count = static_cast<size_t>(ltx_sequence_length(config_)) * config_.z_dim;
+    if (!initial.empty() &&
+        (initial.size() != count || !initial.data() ||
+         reinterpret_cast<std::uintptr_t>(initial.data()) % alignof(float) ||
+         !std::all_of(initial.begin(), initial.end(), [](float x) { return std::isfinite(x); })))
+        throw std::invalid_argument("LTX replay requires the exact finite packed latent tensor");
+    return generate_clip(std::string(prompt), cfg, initial);
+}
+internal::VideoResult LTXVideoPipeline::run(const internal::TextToVideoRequest& req,
+                                            internal::ConfigView options) {
+    auto start = std::chrono::steady_clock::now();
+    auto frames = run_clip(req.prompt, req.initial_latents, options);
+    if (frames.pixels.empty())
+        throw std::runtime_error("LTX failed to generate the clip");
+    std::vector<double> timestamps(frames.num_frames);
+    for (int32_t f = 0; f < frames.num_frames; ++f)
+        timestamps[f] = static_cast<double>(f) / options_.frame_rate;
+    const auto elapsed =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    return {std::move(frames), std::move(timestamps), 0, 0, elapsed};
+}
+ImageResult LTXVideoPipeline::run(const internal::TextToImageRequest& req,
+                                  internal::ConfigView options) {
+    if (config_.video_num_frames != 1)
+        throw std::invalid_argument("image generation requires a one-frame LTX bundle");
+    auto image = run_clip(req.prompt, req.initial_latents, options);
+    if (image.pixels.empty())
+        throw std::runtime_error("LTX failed to generate the image");
+    return image;
+}
 ImageResult LTXVideoPipeline::generate_image(const std::string& prompt,
                                              const ImageGenerationConfig& cfg) {
+    return generate_clip(prompt, cfg, {cfg.initial_latents.data(), cfg.initial_latents.size()});
+}
+ImageResult LTXVideoPipeline::generate_clip(const std::string& prompt,
+                                            const ImageGenerationConfig& cfg,
+                                            Span<const float> initial) {
+    const std::lock_guard<std::mutex> lock(mutex_);
     const int32_t num_steps = (cfg.num_steps > 0) ? cfg.num_steps : config_.num_inference_steps;
     const float guidance_scale =
         (cfg.guidance_scale >= 0.0F) ? cfg.guidance_scale : config_.guidance_scale;
@@ -540,13 +664,13 @@ ImageResult LTXVideoPipeline::generate_image(const std::string& prompt,
     }
 
     std::vector<float> latents;
-    if (!cfg.initial_latents.empty()) {
-        if (cfg.initial_latents.size() != latent_count) {
-            std::cerr << "[ltx-video] Initial latents size mismatch: got "
-                      << cfg.initial_latents.size() << ", expected " << latent_count << "\n";
+    if (!initial.empty()) {
+        if (initial.size() != latent_count) {
+            std::cerr << "[ltx-video] Initial latents size mismatch: got " << initial.size()
+                      << ", expected " << latent_count << "\n";
             return {};
         }
-        latents = cfg.initial_latents;
+        latents.assign(initial.begin(), initial.end());
     } else {
         latents = make_initial_packed_latents(latent_count, seed);
     }

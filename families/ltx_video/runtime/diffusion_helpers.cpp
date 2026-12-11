@@ -28,6 +28,10 @@ int32_t require_int(const nlohmann::json& document, const char* key) {
     const auto& value = require_member(document, key);
     if (!value.is_number_integer() && !value.is_number_unsigned())
         throw std::runtime_error(std::string("runtime.json '") + key + "' must be an integer");
+    if (value.is_number_unsigned()
+            ? value.get<uint64_t>() > INT32_MAX
+            : (value.get<int64_t>() < INT32_MIN || value.get<int64_t>() > INT32_MAX))
+        throw std::runtime_error(std::string("runtime.json int32 range exceeded for ") + key);
     return value.get<int32_t>();
 }
 
@@ -63,6 +67,11 @@ std::vector<int32_t> require_int_array(const nlohmann::json& document, const cha
         if (!element.is_number_integer() && !element.is_number_unsigned())
             throw std::runtime_error(std::string("runtime.json '") + key +
                                      "' must contain only integers");
+        if (element.is_number_unsigned()
+                ? element.get<uint64_t>() > INT32_MAX
+                : (element.get<int64_t>() < INT32_MIN || element.get<int64_t>() > INT32_MAX))
+            throw std::runtime_error(std::string("runtime.json int32 array range exceeded for ") +
+                                     key);
         result.push_back(element.get<int32_t>());
     }
     return result;
