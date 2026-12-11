@@ -65,8 +65,16 @@ def validate_config(config, processor):
         },
         "config",
     )
+    backbone_source = {
+        "use_timm_backbone": False,
+        "use_pretrained_backbone": False,
+        "backbone": None,
+        "backbone_kwargs": None,
+    }
+    _check_fields(backbone_source | config, backbone_source, "config")
+    backbone = config.get("backbone_config")
     _check_fields(
-        config.get("backbone_config"),
+        backbone,
         {
             "model_type": "hgnet_v2",
             "arch": "L",
@@ -75,6 +83,27 @@ def validate_config(config, processor):
         },
         "backbone_config",
     )
+    # The pinned Transformers HGNetV2 config supplies these defaults when absent.
+    graph_defaults = {
+        "hidden_act": "relu",
+        "out_indices": [2, 3, 4],
+        "depths": [3, 4, 6, 3],
+        "hidden_sizes": [256, 512, 1024, 2048],
+        "num_channels": 3,
+        "stem_channels": [3, 32, 48],
+        "stem_strides": [2, 1, 1, 2, 1],
+        "stage_in_channels": [48, 128, 512, 1024],
+        "stage_mid_channels": [48, 96, 192, 384],
+        "stage_out_channels": [128, 512, 1024, 2048],
+        "stage_num_blocks": [1, 1, 3, 1],
+        "stage_downsample": [False, True, True, True],
+        "stage_downsample_strides": [2, 2, 2, 2],
+        "stage_light_block": [False, False, True, True],
+        "stage_kernel_size": [3, 3, 5, 5],
+        "stage_numb_of_layers": [6, 6, 6, 6],
+        "use_learnable_affine_block": False,
+    }
+    _check_fields(graph_defaults | backbone, graph_defaults, "backbone_config")
     _check_fields(
         config.get("reading_order_config"),
         {

@@ -4,6 +4,7 @@
 """Independent reference checks for PP-DocLayoutV2 outputs."""
 
 import math
+from itertools import groupby
 
 # Four FP32 native cases (two documents, both Tasks) on B300A had
 # minimum IoU 0.99997 and maximum score error 5.2e-6. Mirroring the
@@ -90,14 +91,32 @@ def _check(name, label, actual, operator, expected):
     )
 
 
+def _match_reading_order(native, reference):
+    ranks = [region.get("order") for region in reference]
+    if any(type(rank) is not int for rank in ranks) or ranks != sorted(ranks):
+        raise ValueError("reference reading ranks must be integers in non-decreasing order")
+    if len(native) != len(reference):
+        return []
+    pairs = []
+    offset = 0
+    for _, tied in groupby(reference, key=lambda region: region["order"]):
+        expected = list(tied)
+        end = offset + len(expected)
+        actual = native[offset:end]
+        # Labels predicted for the same detector query share a reading rank.
+        # Keep ranks ordered while matching detections within a tied rank.
+        if len(expected) == 1:
+            pairs.append((actual[0], expected[0]))
+        else:
+            pairs.extend(_match(actual, expected))
+        offset = end
+    return pairs
+
+
 def compare_regions(native, reference, *, ordered):
     _check_regions(native)
     _check_regions(reference)
-    same_length = len(native) == len(reference)
-    if ordered:
-        pairs = list(zip(native, reference, strict=True)) if same_length else []
-    else:
-        pairs = _match(native, reference)
+    pairs = _match_reading_order(native, reference) if ordered else _match(native, reference)
     return [
         _check("count", "Region count", len(native), "==", len(reference)),
         _check("nonempty", "Document regions", len(native), ">=", 3),

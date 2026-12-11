@@ -95,3 +95,64 @@ def test_checkpoint_tensor_schema_rejects_unexpected_names_and_half_storage():
     observed["unexpected.weight"] = observed.pop(tensor)
     with pytest.raises(ValueError, match="unexpected.weight"):
         validate_tensor_schema(observed)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("hidden_act", "silu"),
+        ("hidden_act", None),
+        ("stem_strides", [1, 1, 1, 2, 1]),
+        ("stage_downsample", [False, True, False, True]),
+        ("stage_light_block", [False, False, False, True]),
+        ("use_learnable_affine_block", True),
+    ],
+)
+def test_backbone_rejects_overrides_that_change_the_fixed_graph(configs, name, value):
+    config, processor = configs
+    config["backbone_config"][name] = value
+    with pytest.raises(ValueError, match=rf"backbone_config\.{name}"):
+        validate_config(config, processor)
+
+
+def test_backbone_accepts_explicit_reference_activation(configs):
+    config, processor = configs
+    config["backbone_config"]["hidden_act"] = "relu"
+    assert len(validate_config(config, processor)["labels"]) == 25
+
+
+@pytest.mark.parametrize(
+    ("section", "name", "value"),
+    [
+        (None, "use_timm_backbone", True),
+        (None, "use_pretrained_backbone", True),
+        (None, "backbone", "some-other-backbone"),
+        (None, "backbone_kwargs", {"out_indices": [0, 1, 2]}),
+        ("backbone_config", "out_indices", [1, 2, 3]),
+        ("backbone_config", "depths", [1, 2, 3]),
+        ("backbone_config", "hidden_sizes", [1, 2, 3, 4]),
+    ],
+)
+def test_backbone_rejects_incompatible_source_or_feature_selection(configs, section, name, value):
+    config, processor = configs
+    (config[section] if section else config)[name] = value
+    with pytest.raises(ValueError, match=name):
+        validate_config(config, processor)
+
+
+@pytest.mark.parametrize(
+    "name", ["use_timm_backbone", "use_pretrained_backbone", "backbone", "backbone_kwargs"]
+)
+def test_omitted_backbone_source_matches_explicit_default(configs, name):
+    config, processor = configs
+    explicit = validate_config(config, processor)
+    del config[name]
+    assert validate_config(config, processor) == explicit
+
+
+@pytest.mark.parametrize("name", ["use_timm_backbone", "use_pretrained_backbone"])
+def test_null_backbone_source_switch_is_rejected(configs, name):
+    config, processor = configs
+    config[name] = None
+    with pytest.raises(ValueError, match=name):
+        validate_config(config, processor)
