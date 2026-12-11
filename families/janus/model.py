@@ -155,6 +155,9 @@ def build_engine(weights, cfg, *, verbose=False):
             )
             for name in ("q", "k", "v")
         ]
+        # A common key offset adds the same constant to all scores for a query.
+        key_mean = network.add_reduce(k, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
+        k = network.add_elementwise(k, key_mean, trt.ElementWiseOperation.SUB).get_output(0)
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
@@ -165,8 +168,16 @@ def build_engine(weights, cfg, *, verbose=False):
         ).get_output(0)
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
+        # Restore the value mean after the weighted sum, since probabilities sum to one.
+        value_mean = network.add_reduce(v, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
+        centered_values = network.add_elementwise(
+            v, value_mean, trt.ElementWiseOperation.SUB
+        ).get_output(0)
         context = network.add_matrix_multiply(
-            probability.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
+            probability.get_output(0), trt.MatrixOperation.NONE, centered_values, trt.MatrixOperation.NONE
+        ).get_output(0)
+        context = network.add_elementwise(
+            context, value_mean, trt.ElementWiseOperation.SUM
         ).get_output(0)
         context = shuffle(context, (1, heads, length, head_dim), (0, 2, 1, 3))
         hidden = g.add_sum(
