@@ -1,12 +1,24 @@
 # Mamba
 
 This family builds Mamba-1 language models (`state-spaces/mamba-130m-hf` in the
-manifests, also with tensor parallel size 4) for `text_generation`. The engine
+manifests, also with tensor parallel size 4) for `text_continuation` v1.0. The engine
 runs one recurrent step per call: input `token_id [1]`, batch 1, the conv and
 SSM states of every layer as inputs and outputs. The native runtime runs this
 step once per prompt token (prefill) and once per generated token (decode). The
 manifests use fp32; `precision=fp16` is also allowed (the scan, softplus and `A`
 stay fp32). The family has no quantized build.
+
+The public C11 and C++17 clients accept UTF-8 text and checkpoint token IDs.
+Each request starts with fresh recurrent state and returns only the generated
+IDs and decoded text. The default budget is 128. Rebuild older
+`text_generation` bundles. The recurrent state has fixed storage independent
+of the number of input tokens. All four ranks participate on a TP4 bundle.
+The decoder supports temperature, top-k, top-p, min-p, a sampling seed and an
+EOS override. Nonpositive top-k values leave the vocabulary unrestricted when
+sampling. Negative EOS overrides select the checkpoint EOS. Only a neutral
+repetition penalty is supported. A bundle with
+a recognized chat template can format single-user text and its thinking
+prefix. The base 130M checkpoint accepts raw text or pretokenized input.
 
 ## FP8 quantization study (not shipped)
 
