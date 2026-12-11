@@ -264,8 +264,10 @@ def build(request, writer):
     ):
         if value != default:
             raise ValueError(f"hunyuan_vl does not support {name}={value!r}")
-    if request.quantization not in (None, "none"):
-        raise ValueError("hunyuan_vl builds the released BF16 weights without quantization")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"hunyuan_vl supports quantization fp8 or none; got {request.quantization!r}"
+        )
     if (request.image_height is None) != (request.image_width is None):
         raise ValueError("hunyuan_vl image_height and image_width bound the image area together")
     precision = request.precision.lower()
@@ -332,6 +334,13 @@ def build(request, writer):
     weights = CheckpointWeights(root)
     # The output head is tied to the embeddings, so a checkpoint may omit its stored copy.
     weights.check(config.tensor_shapes(), optional={"lm_head.weight"})
+    # fp8: the decoder projections are quantized from the original checkpoint while the graph is
+    # built, with the stored activation scales. FP8 weights are never stored.
+    quant = None
+    if request.quantization == "fp8":
+        from .quantization import make_quant_context
+
+        quant = make_quant_context(config.tensor_shapes(), config, "fp8")
     writer.set_header(family="hunyuan_vl", task=request.task, backend=request.backend)
     writer.add_bytes(
         "decoder.plan",
@@ -342,6 +351,7 @@ def build(request, writer):
             max_input_length=max_input,
             precision=precision,
             verbose=request.verbose,
+            quant=quant,
         ),
     )
     writer.add_bytes(
