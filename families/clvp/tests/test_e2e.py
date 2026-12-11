@@ -15,6 +15,8 @@ import pytest
 from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
 from tools.variant_coverage import covers_variant
 
+from families.clvp.assets import TORTOISE_ID, TORTOISE_REVISION
+
 from .selection import selectors
 
 MANIFEST = json.loads((Path(__file__).parent / "manifests/clvp-fp32.json").read_text())
@@ -41,10 +43,55 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", selected)
 
 
+def _run_checked(argv):
+    try:
+        subprocess.run(argv, check=True, stderr=subprocess.PIPE, text=True, errors="replace")
+    except subprocess.CalledProcessError as error:
+        sys.stderr.write(error.stderr)
+        raise
+
+
+def _auxiliary_cache(root):
+    from huggingface_hub import snapshot_download
+
+    staged = os.environ.get("TRTMC_CLVP_MODEL_DIR")
+    if staged is None:
+        snapshot = snapshot_download(TORTOISE_ID, revision=TORTOISE_REVISION, local_files_only=True)
+        return None, Path(snapshot) / ".models"
+
+    names = ("diffusion_decoder.pth", "rlg_auto.pth", "rlg_diffuser.pth", "vocoder.pth")
+    pinned = f"https://huggingface.co/{TORTOISE_ID}/resolve/{TORTOISE_REVISION}/.models/"
+    expected = [{"path": name, "url": pinned + name} for name in names]
+    if MANIFEST["external_files"] != expected:
+        raise ValueError("CLVP external_files must stage the four pinned TorToiSe weights")
+
+    sources = Path(staged).resolve()
+    for asset in MANIFEST["external_files"]:
+        source = sources / asset["path"]
+        if not source.is_file():
+            raise FileNotFoundError(f"CLVP staged TorToiSe weight is missing: {source}")
+
+    # Keep the production builder's pinned Hub lookup and the independent
+    # reference pointed at the same bytes without modifying the runner's cache.
+    cache = root / "tortoise-hub"
+    snapshot = (
+        cache
+        / f"models--{TORTOISE_ID.replace('/', '--')}"
+        / "snapshots"
+        / TORTOISE_REVISION
+        / ".models"
+    )
+    snapshot.mkdir(parents=True)
+    for asset in MANIFEST["external_files"]:
+        name = asset["path"]
+        (snapshot / name).symlink_to(sources / name)
+    return cache, sources
+
+
 @covers_variant(precision="fp32")
 @pytest.mark.gpu
 def test_e2e(case_name, tmp_path):
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import constants, snapshot_download
     from scipy.io import wavfile
     from tensorrt_model_connect import BuildRequest, build
     from transformers import ClvpTokenizer
@@ -57,19 +104,13 @@ def test_e2e(case_name, tmp_path):
             MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
         )
     )
-    (dependency,) = MANIFEST["hf_dependencies"]
-    aux_root = (
-        Path(
-            snapshot_download(
-                dependency["repo_id"], revision=dependency["revision"], local_files_only=True
-            )
-        )
-        / ".models"
-    )
+    auxiliary_cache, aux_root = _auxiliary_cache(tmp_path)
     text, seed = CASE["inputs"]["text"], CASE["inputs"]["seed"]
-    record_evidence("inputs", {"text": text, "seed": seed, "language": "en"})
+    record_evidence("inputs", {"prompt": text, "seed": seed, "language": "en"})
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    with evidence_stage("build"):
+    with evidence_stage("build"), pytest.MonkeyPatch.context() as patch:
+        if auxiliary_cache is not None:
+            patch.setattr(constants, "HF_HUB_CACHE", str(auxiliary_cache))
         bundle = tmp_path / MANIFEST["bundle"]
         build(
             BuildRequest(
@@ -83,9 +124,7 @@ def test_e2e(case_name, tmp_path):
             )
         )
     with evidence_stage("load"):
-        subprocess.run(
-            [str(native_build / "test_clvp_sdk_cpp"), str(bundle), str(runtime)], check=True
-        )
+        _run_checked([str(native_build / "test_clvp_sdk_cpp"), str(bundle), str(runtime)])
         mark_loaded()
     tokenizer = ClvpTokenizer.from_pretrained(model, local_files_only=True)
     tokenizer_inputs = [
@@ -133,7 +172,7 @@ def test_e2e(case_name, tmp_path):
     assert native_ids == reference_ids
     reference_wav = tmp_path / "reference.wav"
     with evidence_stage("reference"):
-        subprocess.run(
+        _run_checked(
             [
                 sys.executable,
                 "-m",
@@ -144,13 +183,12 @@ def test_e2e(case_name, tmp_path):
                 str(reference_wav),
                 str(aux_root),
             ],
-            check=True,
         )
         record_evidence("reference", {"audio": reference_wav})
     sdk_outputs = {suffix: tmp_path / f"sdk_{suffix}.f32" for suffix in ("c", "cpp")}
     with evidence_stage("native"):
         native_wav = tmp_path / "native.wav"
-        subprocess.run(
+        _run_checked(
             [
                 str(binary),
                 "generate-audio",
@@ -166,11 +204,10 @@ def test_e2e(case_name, tmp_path):
                 "--output",
                 str(native_wav),
             ],
-            check=True,
         )
         record_evidence("native", {"audio": native_wav})
         for suffix, sdk_output in sdk_outputs.items():
-            subprocess.run(
+            _run_checked(
                 [
                     str(native_build / f"test_clvp_sdk_{suffix}"),
                     str(bundle),
@@ -179,7 +216,6 @@ def test_e2e(case_name, tmp_path):
                     str(seed),
                     str(sdk_output),
                 ],
-                check=True,
             )
     native_rate, native = wavfile.read(native_wav)
     reference_rate, reference = wavfile.read(reference_wav)
