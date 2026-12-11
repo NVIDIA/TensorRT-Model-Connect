@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <unicode/bytestream.h>
 #include <unicode/casemap.h>
+#include <unicode/uchar.h>
 #include <unicode/utf8.h>
 
 namespace trtmc::allegro {
@@ -57,12 +58,24 @@ std::string normalize_prompt(std::string_view prompt) {
         throw std::invalid_argument("Allegro prompt exceeds 65536 bytes");
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(prompt.data());
     const auto length = static_cast<std::int32_t>(prompt.size());
+    std::int32_t first = -1;
+    std::int32_t last = 0;
     for (std::int32_t offset = 0; offset < length;) {
+        const auto start = offset;
         UChar32 codepoint = 0;
         U8_NEXT(bytes, offset, length, codepoint);
         if (codepoint < 0)
             throw std::invalid_argument("Allegro prompt is not valid UTF-8");
+        // Python str.strip additionally recognizes the four ASCII separators.
+        if (u_isUWhiteSpace(codepoint) || (codepoint >= 0x1c && codepoint <= 0x1f))
+            continue;
+        if (first < 0)
+            first = start;
+        last = offset;
     }
+    if (first < 0)
+        return {};
+    prompt = prompt.substr(first, last - first);
     UErrorCode error = U_ZERO_ERROR;
     std::string result;
     icu::StringByteSink<std::string> sink(&result);

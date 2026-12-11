@@ -117,6 +117,10 @@ int main(int argc, char** argv) {
                       "dimension");
     require(normalize_prompt("ZÜRICH Café É") == "zürich café é");
     require(normalize_prompt("").empty());
+    require(normalize_prompt("\x1c\x1f").empty());
+    require(normalize_prompt("  A\x1c"
+                             "B\xc2\xa0") == "a\x1c"
+                                             "b");
     require_rejection([] { normalize_prompt("\xC0\xAF"); }, "UTF-8");
     require_rejection(
         [] {

@@ -140,6 +140,7 @@ class SafetensorsDirectory:
     def __init__(self, root: Path):
         from contextlib import ExitStack
 
+        import ml_dtypes  # noqa: F401 - register the NumPy BF16 dtype before reading shards.
         from safetensors import safe_open
 
         self._stack = ExitStack()
@@ -150,7 +151,7 @@ class SafetensorsDirectory:
                 for name in shard.keys():
                     if name in self._tensors:
                         raise ValueError(f"Allegro duplicate tensor {name!r} in {root}")
-                    self._tensors[name] = (shard, path)
+                    self._tensors[name] = shard
             if not self._tensors:
                 raise ValueError(f"Allegro no tensors in {root}")
         except BaseException:
@@ -162,19 +163,9 @@ class SafetensorsDirectory:
 
     def require_tensors(self, expected, dtype="F32"):
         for name, shape in expected.items():
-            tensor = self._tensors[name][0].get_slice(name)
+            tensor = self._tensors[name].get_slice(name)
             if tuple(tensor.get_shape()) != shape or tensor.get_dtype() != dtype:
                 raise ValueError(f"Allegro {name}: expected {dtype} tensor with shape {shape}")
 
     def __getitem__(self, name):
-        shard, path = self._tensors[name]
-        if shard.get_slice(name).get_dtype() == "BF16":
-            import ml_dtypes
-            import torch
-            from safetensors import safe_open
-
-            with safe_open(path, framework="pt") as torch_shard:
-                return (
-                    torch_shard.get_tensor(name).view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
-                )
-        return shard.get_tensor(name)
+        return self._tensors[name].get_tensor(name)

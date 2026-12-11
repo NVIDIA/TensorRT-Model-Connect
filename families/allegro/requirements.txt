@@ -6,3 +6,4 @@ diffusers==0.39.0
 huggingface-hub==1.21.0
 ml-dtypes==0.5.4
 numpy>=1.24,<2.5
+safetensors==0.8.0

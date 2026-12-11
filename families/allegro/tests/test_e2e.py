@@ -381,6 +381,7 @@ def _official(model_dir, manifest, case, noise, late_state=None):
     from diffusers import AllegroPipeline, AutoencoderKLAllegro
     from diffusers.schedulers import scheduling_euler_ancestral_discrete as euler
     from torch.nn.attention import SDPBackend, sdpa_kernel
+    from transformers import T5EncoderModel
 
     frames, height, width = (
         manifest["video_num_frames"],
@@ -396,9 +397,28 @@ def _official(model_dir, manifest, case, noise, late_state=None):
             model_dir / "vae", local_files_only=True, torch_dtype=torch.float32
         )
         vae.enable_tiling()
+        encoder = T5EncoderModel.from_pretrained(
+            model_dir / "text_encoder", local_files_only=True, torch_dtype=torch.float32
+        )
         pipe = AllegroPipeline.from_pretrained(
-            model_dir, vae=vae, local_files_only=True, torch_dtype=torch.bfloat16
+            model_dir,
+            vae=vae,
+            text_encoder=encoder,
+            local_files_only=True,
+            torch_dtype=torch.bfloat16,
         ).to("cuda")
+        assert pipe.text_encoder.dtype == torch.float32
+        assert pipe.transformer.dtype == torch.bfloat16 and pipe.vae.dtype == torch.float32
+        encode_prompt = pipe.encode_prompt
+
+        def encode_conditioning(*args, **kwargs):
+            positive, mask, negative, negative_mask = encode_prompt(*args, **kwargs)
+            assert positive.dtype == torch.float32
+            if negative is not None:
+                assert negative.dtype == torch.float32
+                negative = negative.to(torch.bfloat16)
+            return positive.to(torch.bfloat16), mask, negative, negative_mask
+
         pipe.set_progress_bar_config(disable=True)
         replayed = 0
         forward = pipe.transformer.forward
@@ -445,6 +465,7 @@ def _official(model_dir, manifest, case, noise, late_state=None):
         with torch.inference_mode(), pytest.MonkeyPatch.context() as patch:
             patch.setattr(euler, "randn_tensor", ancestral_noise)
             patch.setattr(pipe.transformer, "forward", sequential_guidance)
+            patch.setattr(pipe, "encode_prompt", encode_conditioning)
             output = pipe(
                 prompt=case["prompt"],
                 negative_prompt=case["negative_prompt"],

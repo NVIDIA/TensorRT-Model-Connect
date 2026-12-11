@@ -154,6 +154,8 @@ def tokenizer_json(model_dir: Path, vocab_limit: int) -> bytes:
             f"Allegro native tokenizer requires truncation_side='right', "
             f"got {getattr(tokenizer, 'truncation_side', None)!r}"
         )
+    if getattr(tokenizer, "split_special_tokens", False):
+        raise ValueError("Allegro native tokenizer requires split_special_tokens=False")
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None:
         raise ValueError("the Allegro tokenizer must load as a tokenizers-backed T5 tokenizer")
