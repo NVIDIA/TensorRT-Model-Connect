@@ -1,0 +1,16 @@
+{
+  "name": "v-splade-quality",
+  "hf_id": "naver/v-splade-quality",
+  "hf_revision": "99bdc93f42460e595b2fb1e78b96edd44e898441",
+  "bundle": "v-splade-quality.bundle",
+  "family": "modernvbert",
+  "task": "image_to_embedding",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {"name": "v-splade-quality-image", "premerge": true, "mode": "image"},
+    {"name": "v-splade-quality-caption", "premerge": true, "mode": "caption"},
+    {"name": "v-splade-quality-text", "premerge": true, "mode": "text"},
+    {"name": "v-splade-quality-query", "premerge": true, "mode": "query"}
+  ]
+}

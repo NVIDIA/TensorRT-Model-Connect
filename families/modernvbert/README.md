@@ -1,0 +1,32 @@
+# ModernVBERT V-SPLADE retrieval
+
+This family implements [V-SPLADE Quality](https://huggingface.co/naver/v-splade-quality)
+with TensorRT on one GPU. It returns a 50,368-element vector indexed by the
+checkpoint's base vocabulary. Zero entries correspond to absent terms. The
+query and document use the same vocabulary and can be scored by dot product.
+
+The document encoder merges SigLIP image tokens into ModernBERT and applies
+SPLADE term expansion and max pooling. The `query` role sums the checkpoint's
+static weights for repeated query tokens. Text embeddings default to the
+`document` role. Image-plus-text embeddings treat the supplied text as part
+of the document.
+
+```bash
+python -m tensorrt_model_connect build naver/v-splade-quality \
+  --revision 99bdc93f42460e595b2fb1e78b96edd44e898441 -o v-splade.bundle
+trtmc embed v-splade.bundle --task image_to_embedding --image document.png
+trtmc embed v-splade.bundle --task image_text_to_embedding --image document.png --text 'Archived copy'
+trtmc embed v-splade.bundle --task text_to_embedding --role query --text 'signed forms'
+```
+
+The BF16 plans promote normalization, attention scores and softmax, and the
+sparse head reduction to FP32. The sequence profile defaults to 1,536 tokens.
+The supported Tasks accept one input at a time. Image views and their size
+follow the checkpoint's Idefics3 processor configuration.
+
+Validation compares the public Task results against PyTorch and the pinned
+checkpoint, covering image, joint, text document and query requests.
+
+Image inputs are limited to 32 Mi pixels before tiling. Text requests, including
+image captions, are limited to 1 MiB of UTF-8 before tokenization. Both limits
+apply to native Task calls.
