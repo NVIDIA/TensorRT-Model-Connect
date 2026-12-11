@@ -14,8 +14,10 @@
 #include "families/deepseek_ocr/runtime/runtime_config.h"
 #include "families/deepseek_ocr/runtime/sampler.h"
 #include "families/deepseek_ocr/runtime/tokenizer.h"
+#include "trtmc/internal/config.h"
+#include "trtmc/internal/language.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
@@ -25,10 +27,10 @@
 
 namespace trtmc {
 
-class DeepseekOcrPipeline final : public ITextGeneration, public IVisionLanguageGeneration {
+class DeepseekOcrPipeline final : public internal::IModel, public internal::IImagesTextToText {
   public:
-    const char* task() const noexcept override { return IVisionLanguageGeneration::kTask; }
-    std::int32_t default_max_new_tokens() const override { return config_.prefill_max_length; }
+    const char* task() const noexcept override { return internal::IImagesTextToText::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
 
     DeepseekOcrPipeline(std::unique_ptr<ITrtModule> text_decoder,
                         std::unique_ptr<ITrtModule> vision_encoder,
@@ -38,17 +40,8 @@ class DeepseekOcrPipeline final : public ITextGeneration, public IVisionLanguage
                         std::string model_id_str = "",
                         std::unique_ptr<ITrtModule> prefill = nullptr);
 
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
-
-    TextResult generate(const std::string& prompt, const float* image_pixels, int32_t image_height,
-                        int32_t image_width, const TextGenerationConfig& cfg = {}) override;
-
-    // Token-ID-based generation (for unit tests and internal callers).
-    struct GenerationResult {
-        std::vector<int32_t> token_ids;
-    };
-    GenerationResult generate_ids(const std::vector<int32_t>& input_ids,
-                                  const TextGenerationConfig& cfg);
+    TextResult run(const internal::ImagesTextToTextRequest& request,
+                   internal::ConfigView config) override;
 
     // VL preprocessing config (public for testing).
     const DeepseekOcrPreprocessConfig& vl_preprocess_config() const { return vl_preprocess_; }
@@ -75,8 +68,6 @@ class DeepseekOcrPipeline final : public ITextGeneration, public IVisionLanguage
         const std::vector<int32_t>& input_ids, const std::vector<float>& image_features,
         const std::vector<std::vector<float>>& deepstack_features, int32_t num_features,
         int32_t feature_dim, int32_t max_new_tokens, const DeepseekOcrSamplingParams& params);
-
-    std::pair<int32_t, int32_t> resolve_gen_limits(const TextGenerationConfig& cfg) const;
 
     void reset_generation_context(int32_t prompt_length);
 

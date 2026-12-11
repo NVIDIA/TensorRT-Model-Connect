@@ -1,7 +1,7 @@
 # DeepSeek-OCR
 
 This family builds DeepSeek-OCR-2 (`deepseek-ai/DeepSeek-OCR-2`) for
-`vision_language_generation`. A single-GPU build writes a vision engine
+`images_text_to_text`. A single-GPU build writes a vision engine
 (`vision.plan`), a batched prefill engine (`prefill.plan`) and a single-token
 decode engine (`engine.plan`). The language decoder is DeepSeek-V2 style: 12
 layers, a dense MLP in layer 0, and 64 routed experts (top-6) plus two shared

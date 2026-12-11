@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace trtmc {
@@ -44,6 +46,122 @@ void sync_vision_config(DeepseekOcrConfig& config, const DeepseekOcrPreprocessCo
         config.vision_output_dim = preprocess.vision_output_dim;
 }
 
+Span<const internal::ConfigField> deepseek_ocr_config_fields() {
+    static const std::vector<internal::ConfigField> fields{
+        {"max_new_tokens", internal::ConfigKind::I64, internal::ConfigValue{INT64_C(128)},
+         "Maximum number of new tokens to generate."},
+        {"temperature", internal::ConfigKind::F64, internal::ConfigValue{1.0},
+         "Sampling temperature (>= 0.0)."},
+        {"top_k", internal::ConfigKind::I64, internal::ConfigValue{INT64_C(1)},
+         "Top-K sampling limit (1 = greedy unless top_p/min_p active; <= 0 = disabled)."},
+        {"top_p", internal::ConfigKind::F64, internal::ConfigValue{1.0},
+         "Nucleus sampling probability threshold in [0.0, 1.0]."},
+        {"min_p", internal::ConfigKind::F64, internal::ConfigValue{0.0},
+         "Minimum probability filter threshold in [0.0, 1.0]."},
+        {"seed", internal::ConfigKind::I64, internal::ConfigValue{INT64_C(-1)},
+         "Random seed (-1 = deterministic argmax when sampling disabled)."},
+        {"eos_token_id", internal::ConfigKind::I64, std::nullopt,
+         "Override EOS token ID (-1 or omitted uses the model default)."},
+    };
+    return {fields.data(), fields.size()};
+}
+
+int32_t checked_i32(int64_t value, const char* name, int64_t min_value, int64_t max_value) {
+    if (value < min_value || value > max_value)
+        throw internal::ConfigError(std::string(name) + " out of range");
+    return static_cast<int32_t>(value);
+}
+
+float checked_f32(double value, const char* name, double min_value, double max_value) {
+    if (!std::isfinite(value) || value < min_value || value > max_value)
+        throw internal::ConfigError(std::string(name) + " out of range");
+    return static_cast<float>(value);
+}
+
+struct ResolvedConfig {
+    int32_t max_new_tokens{128};
+    DeepseekOcrSamplingParams sampling;
+};
+
+ResolvedConfig resolve_config(internal::ConfigView config, int32_t default_eos) {
+    internal::validate_config(deepseek_ocr_config_fields(), config);
+
+    ResolvedConfig resolved;
+    resolved.sampling.eos_token_id = default_eos;
+
+    const auto i32_min = static_cast<int64_t>(std::numeric_limits<int32_t>::min());
+    const auto i32_max = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    const auto f32_max = static_cast<double>(std::numeric_limits<float>::max());
+
+    for (const auto& entry : config) {
+        if (entry.name == "max_new_tokens") {
+            resolved.max_new_tokens = checked_i32(internal::config_value_as<int64_t>(entry.value),
+                                                  "max_new_tokens", 1, i32_max);
+        } else if (entry.name == "temperature") {
+            resolved.sampling.temperature = checked_f32(
+                internal::config_value_as<double>(entry.value), "temperature", 0.0, f32_max);
+        } else if (entry.name == "top_k") {
+            resolved.sampling.top_k = checked_i32(internal::config_value_as<int64_t>(entry.value),
+                                                  "top_k", i32_min, i32_max);
+        } else if (entry.name == "top_p") {
+            resolved.sampling.top_p =
+                checked_f32(internal::config_value_as<double>(entry.value), "top_p", 0.0, 1.0);
+        } else if (entry.name == "min_p") {
+            resolved.sampling.min_p =
+                checked_f32(internal::config_value_as<double>(entry.value), "min_p", 0.0, 1.0);
+        } else if (entry.name == "seed") {
+            resolved.sampling.seed =
+                checked_i32(internal::config_value_as<int64_t>(entry.value), "seed", -1, i32_max);
+        } else if (entry.name == "eos_token_id") {
+            const int32_t eos = checked_i32(internal::config_value_as<int64_t>(entry.value),
+                                            "eos_token_id", -1, i32_max);
+            resolved.sampling.eos_token_id = (eos >= 0) ? eos : default_eos;
+        }
+    }
+    return resolved;
+}
+
+struct ParsedRequest {
+    std::string prompt;
+    const internal::ImageView* image{nullptr};
+};
+
+ParsedRequest parse_request(const internal::ImagesTextToTextRequest& request) {
+    if (!request.tools.empty() || request.messages.size() != 1 ||
+        request.messages[0].role != internal::MessageRole::User) {
+        throw std::invalid_argument(
+            "DeepseekOcrPipeline requires exactly one user message without tools");
+    }
+
+    ParsedRequest parsed;
+    for (const auto& part : request.messages[0].parts) {
+        if (const auto* text = std::get_if<internal::TextPartView>(&part)) {
+            parsed.prompt.append(text->text);
+        } else if (const auto* image = std::get_if<internal::ImageView>(&part)) {
+            if (parsed.image != nullptr)
+                throw std::invalid_argument("DeepseekOcrPipeline supports at most one image");
+            parsed.image = image;
+        } else {
+            throw std::invalid_argument("DeepseekOcrPipeline supports only text and image parts");
+        }
+    }
+
+    if (parsed.prompt.empty() && parsed.image == nullptr)
+        throw std::invalid_argument("DeepseekOcrPipeline requires non-empty text or an image");
+
+    if (parsed.image != nullptr) {
+        const auto& img = *parsed.image;
+        if (img.pixels == nullptr || img.height <= 0 || img.width <= 0 || img.channels != 3)
+            throw std::invalid_argument("DeepseekOcrPipeline: invalid RGB float image");
+        const auto h = static_cast<std::size_t>(img.height);
+        const auto w = static_cast<std::size_t>(img.width);
+        if (h > std::numeric_limits<std::size_t>::max() / w / 3 || img.pixel_count != h * w * 3)
+            throw std::invalid_argument("DeepseekOcrPipeline: image pixel_count mismatch");
+    }
+
+    return parsed;
+}
+
 } // namespace
 
 DeepseekOcrPipeline::DeepseekOcrPipeline(std::unique_ptr<ITrtModule> text_decoder,
@@ -62,21 +180,57 @@ DeepseekOcrPipeline::DeepseekOcrPipeline(std::unique_ptr<ITrtModule> text_decode
     sync_vision_config(config_, vl_preprocess_);
 }
 
-TextResult DeepseekOcrPipeline::generate(const std::string& prompt,
-                                         const TextGenerationConfig& cfg) {
+std::vector<internal::TaskInstance> DeepseekOcrPipeline::task_bindings() {
+    return {internal::bind<internal::IImagesTextToText>(*this, deepseek_ocr_config_fields())};
+}
+
+TextResult DeepseekOcrPipeline::run(const internal::ImagesTextToTextRequest& request,
+                                    internal::ConfigView config) {
     if (!tokenizer_)
         throw std::runtime_error("DeepseekOcrPipeline: no tokenizer configured");
 
-    auto input_ids = tokenizer_->encode(prompt);
-    auto [max_new, eos] = resolve_gen_limits(cfg);
-    auto sp = deepseek_ocr_sampling_params_from_config(cfg, eos);
-    auto output_ids = generate_from_ids(input_ids, max_new, sp);
+    const auto resolved = resolve_config(config, config_.id_eos);
+    const auto parsed = parse_request(request);
 
-    std::vector<int32_t> new_tokens(
-        output_ids.begin() + static_cast<std::ptrdiff_t>(input_ids.size()), output_ids.end());
-    std::string text = tokenizer_->decode(new_tokens);
+    if (parsed.image == nullptr) {
+        auto input_ids = tokenizer_->encode(parsed.prompt);
+        auto output_ids = generate_from_ids(input_ids, resolved.max_new_tokens, resolved.sampling);
 
-    auto result = TextResult{std::move(text), std::move(new_tokens)};
+        std::vector<int32_t> new_tokens(
+            output_ids.begin() + static_cast<std::ptrdiff_t>(input_ids.size()), output_ids.end());
+        std::string text = tokenizer_->decode(new_tokens);
+
+        auto result = TextResult{std::move(text), std::move(new_tokens)};
+        result.setup_ms = last_setup_ms_;
+        return result;
+    }
+
+    if (!vision_encoder_)
+        throw std::runtime_error("DeepseekOcrPipeline: no vision encoder configured");
+
+    const auto decoded =
+        convert_float_to_decoded(parsed.image->pixels, parsed.image->height, parsed.image->width);
+    const auto preprocessed = deepseek_ocr_preprocess_decoded_image(decoded, vl_preprocess_);
+    if (!preprocessed.ok)
+        throw std::runtime_error("DeepseekOcrPipeline: image preprocessing failed");
+
+    std::vector<float> features;
+    std::vector<std::vector<float>> deepstack_features;
+    if (!run_vision_encoder(preprocessed, features, &deepstack_features))
+        throw std::runtime_error("DeepseekOcrPipeline: vision encoder failed");
+
+    const int32_t dim = infer_feature_dim(*vision_encoder_, config_.vision_output_dim);
+    if (dim <= 0)
+        throw std::runtime_error("DeepseekOcrPipeline: cannot determine vision feature dim");
+    const int32_t nf = static_cast<int32_t>(features.size() / static_cast<std::size_t>(dim));
+
+    auto input_ids = tokenizer_->encode(deepseek_ocr_format_prompt(parsed.prompt, vl_preprocess_));
+    auto out = generate_vl_from_ids(input_ids, features, deepstack_features, nf, dim,
+                                    resolved.max_new_tokens, resolved.sampling);
+
+    std::vector<int32_t> new_tokens(out.begin() + static_cast<std::ptrdiff_t>(input_ids.size()),
+                                    out.end());
+    auto result = TextResult{tokenizer_->decode(new_tokens), std::move(new_tokens)};
     result.setup_ms = last_setup_ms_;
     return result;
 }
@@ -369,62 +523,6 @@ void copy_deepstack_outputs(const TensorMap& outputs,
 }
 
 } // namespace
-
-std::pair<int32_t, int32_t>
-DeepseekOcrPipeline::resolve_gen_limits(const TextGenerationConfig& cfg) const {
-    int32_t max_new = (cfg.max_new_tokens > 0) ? cfg.max_new_tokens : 128;
-    int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
-    return {max_new, eos};
-}
-
-TextResult DeepseekOcrPipeline::generate(const std::string& prompt, const float* image_pixels,
-                                         int32_t image_height, int32_t image_width,
-                                         const TextGenerationConfig& cfg) {
-    if (!tokenizer_)
-        throw std::runtime_error("DeepseekOcrPipeline: no tokenizer configured");
-
-    bool valid = image_pixels && image_height > 0 && image_width > 0;
-    if (!valid || !vision_encoder_)
-        return generate(prompt, cfg);
-
-    // Preprocess and encode the image
-    auto decoded = convert_float_to_decoded(image_pixels, image_height, image_width);
-    auto preprocessed = deepseek_ocr_preprocess_decoded_image(decoded, vl_preprocess_);
-    if (!preprocessed.ok)
-        throw std::runtime_error("DeepseekOcrPipeline: image preprocessing failed");
-
-    std::vector<float> features;
-    std::vector<std::vector<float>> deepstack_features;
-    if (!run_vision_encoder(preprocessed, features, &deepstack_features))
-        throw std::runtime_error("DeepseekOcrPipeline: vision encoder failed");
-
-    int32_t dim = infer_feature_dim(*vision_encoder_, config_.vision_output_dim);
-    if (dim <= 0)
-        throw std::runtime_error("DeepseekOcrPipeline: cannot determine vision feature dim");
-    int32_t nf = static_cast<int32_t>(features.size() / static_cast<std::size_t>(dim));
-
-    // Format prompt, tokenize, generate with vision features
-    auto input_ids = tokenizer_->encode(deepseek_ocr_format_prompt(prompt, vl_preprocess_));
-    auto [max_new, eos] = resolve_gen_limits(cfg);
-    auto sp_vl = deepseek_ocr_sampling_params_from_config(cfg, eos);
-    auto out =
-        generate_vl_from_ids(input_ids, features, deepstack_features, nf, dim, max_new, sp_vl);
-
-    std::vector<int32_t> new_tokens(out.begin() + static_cast<std::ptrdiff_t>(input_ids.size()),
-                                    out.end());
-    auto result = TextResult{tokenizer_->decode(new_tokens), std::move(new_tokens)};
-    result.setup_ms = last_setup_ms_;
-    return result;
-}
-
-DeepseekOcrPipeline::GenerationResult
-DeepseekOcrPipeline::generate_ids(const std::vector<int32_t>& input_ids,
-                                  const TextGenerationConfig& cfg) {
-    int32_t max_new = cfg.max_new_tokens;
-    int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
-    auto sp = deepseek_ocr_sampling_params_from_config(cfg, eos);
-    return GenerationResult{generate_from_ids(input_ids, max_new, sp)};
-}
 
 void DeepseekOcrPipeline::reset_generation_context(int32_t prompt_length) {
     const auto start = std::chrono::steady_clock::now();

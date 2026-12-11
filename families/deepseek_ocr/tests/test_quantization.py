@@ -339,7 +339,7 @@ def _request(tmp_path: Path, **overrides) -> SimpleNamespace:
         "backend": "trt",
         "dynamic_kv_cache": False,
         "mtp_seq_len": None,
-        "task": "vision_language_generation",
+        "task": "images_text_to_text",
         "precision": "fp16",
         "max_sequence_length": 64,
         "tensor_parallel_size": 1,
