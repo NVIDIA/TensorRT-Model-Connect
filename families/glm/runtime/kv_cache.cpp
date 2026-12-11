@@ -18,14 +18,15 @@ namespace trtmc {
 namespace {
 
 void require_tensor_shape(const ITrtModule& module, const std::string& name,
-                          const std::vector<int64_t>& expected, bool input) {
+                          const std::vector<int64_t>& expected, bool input, DType dtype) {
     const bool exists = input ? module.has_input(name) : module.has_output(name);
     if (!exists) {
         throw std::runtime_error("standard decoder contract is missing " +
                                  std::string(input ? "input '" : "output '") + name + "'");
     }
-    if (module.tensor_shape(name) != expected) {
-        throw std::runtime_error("standard decoder contract shape mismatch for '" + name + "'");
+    if (module.tensor_shape(name) != expected || module.tensor_dtype(name) != dtype) {
+        throw std::runtime_error("standard decoder contract shape or dtype mismatch for '" + name +
+                                 "'");
     }
 }
 
@@ -170,18 +171,19 @@ void GlmKvCache::prepare_bidirectional_step(TensorMap& inputs, int32_t seq_len) 
 
 void GlmKvCache::bind_to(ITrtModule& module) {
     has_position_input_ = module.has_input(names_.position_id);
-    require_tensor_shape(module, names_.attention_mask, {1, max_length_ + 1}, true);
+    require_tensor_shape(module, names_.attention_mask, {1, max_length_ + 1}, true,
+                         DType::kFloat32);
     if (has_position_input_)
-        require_tensor_shape(module, names_.position_id, {1}, true);
+        require_tensor_shape(module, names_.position_id, {1}, true, DType::kInt32);
     const std::vector<int64_t> cache_shape{max_length_, kv_dim_};
     const std::vector<int64_t> present_shape{1, kv_dim_};
 
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        require_tensor_shape(module, names_.cache_k[li], cache_shape, true);
-        require_tensor_shape(module, names_.cache_v[li], cache_shape, true);
-        require_tensor_shape(module, names_.present_k[li], present_shape, false);
-        require_tensor_shape(module, names_.present_v[li], present_shape, false);
+        require_tensor_shape(module, names_.cache_k[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.cache_v[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.present_k[li], present_shape, false, cache_dtype_);
+        require_tensor_shape(module, names_.present_v[li], present_shape, false, cache_dtype_);
         module.bind_external(names_.cache_k[li], cache_k_[li].data());
         module.bind_external(names_.cache_v[li], cache_v_[li].data());
         module.bind_external(names_.present_k[li], present_k_[li].data());
@@ -194,10 +196,21 @@ void GlmKvCache::bind_cache_inputs(ITrtModule& module) {
     const std::vector<int64_t> cache_shape{max_length_, kv_dim_};
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        require_tensor_shape(module, names_.cache_k[li], cache_shape, true);
-        require_tensor_shape(module, names_.cache_v[li], cache_shape, true);
+        require_tensor_shape(module, names_.cache_k[li], cache_shape, true, cache_dtype_);
+        require_tensor_shape(module, names_.cache_v[li], cache_shape, true, cache_dtype_);
         module.bind_external(names_.cache_k[li], cache_k_[li].data());
         module.bind_external(names_.cache_v[li], cache_v_[li].data());
+    }
+}
+
+void GlmKvCache::check_prefill_outputs(const ITrtModule& module, int32_t sequence_length) const {
+    for (size_t li = 0; li < names_.present_k.size(); ++li) {
+        for (const auto& name : {names_.present_k[li], names_.present_v[li]}) {
+            const auto capacity = module.tensor_shape(name);
+            if (!module.has_output(name) || module.tensor_dtype(name) != cache_dtype_ ||
+                capacity.size() != 2 || capacity[0] < sequence_length || capacity[1] != kv_dim_)
+                throw std::runtime_error("glm incompatible prefill KV output: " + name);
+        }
     }
 }
 
@@ -215,10 +228,11 @@ void GlmKvCache::write_prefill_kv(const std::vector<const void*>& prefill_k,
     const auto block_bytes = static_cast<std::size_t>(seq_len) * row_bytes;
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        cudaMemcpyAsync(cache_k_[li].data(), prefill_k[li], block_bytes, cudaMemcpyDeviceToDevice,
-                        stream_);
-        cudaMemcpyAsync(cache_v_[li].data(), prefill_v[li], block_bytes, cudaMemcpyDeviceToDevice,
-                        stream_);
+        if (cudaMemcpyAsync(cache_k_[li].data(), prefill_k[li], block_bytes,
+                            cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
+            cudaMemcpyAsync(cache_v_[li].data(), prefill_v[li], block_bytes,
+                            cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+            throw std::runtime_error("glm failed to copy prefill KV rows");
     }
     position_ = seq_len;
 }
@@ -268,10 +282,13 @@ void GlmKvCache::advance(int32_t n_tokens) {
     const auto offset = static_cast<std::size_t>(position_) * row_bytes;
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset, present_k_[li].data(),
-                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
-        cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset, present_v_[li].data(),
-                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
+        if (cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset,
+                            present_k_[li].data(), row_bytes, cudaMemcpyDeviceToDevice,
+                            stream_) != cudaSuccess ||
+            cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset,
+                            present_v_[li].data(), row_bytes, cudaMemcpyDeviceToDevice,
+                            stream_) != cudaSuccess)
+            throw std::runtime_error("glm failed to append decoded KV row");
     }
     ++position_;
 }
