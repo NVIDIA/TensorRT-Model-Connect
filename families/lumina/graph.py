@@ -297,5 +297,7 @@ class Graph:
         return self.layer_norm(tensor, eps, (gamma, beta))
 
     def swiglu(self, gate, value):
+        # Keep the activation, product and consuming projection wide so BF16
+        # rounding cannot erase small residuals before they are accumulated.
         a, b = self.cast(gate, trt.float32), self.cast(value, trt.float32)
         return self.mul(self.silu(a), b)

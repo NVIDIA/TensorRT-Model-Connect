@@ -196,8 +196,8 @@ void validate_asset(const LuminaBpeAsset& asset) {
     }
     validate_special_id(asset, asset.unknown_id, SentencePieceType::kUnknown, "unknown id", true);
     validate_special_id(asset, asset.bos_id, SentencePieceType::kControl, "BOS id", true);
-    validate_special_id(asset, asset.eos_id, SentencePieceType::kControl, "EOS id", false);
-    validate_special_id(asset, asset.pad_id, SentencePieceType::kControl, "padding id", false);
+    validate_special_id(asset, asset.eos_id, SentencePieceType::kControl, "EOS id", true);
+    validate_special_id(asset, asset.pad_id, SentencePieceType::kControl, "padding id", true);
     if (asset.byte_fallback &&
         std::find(byte_found.begin(), byte_found.end(), false) != byte_found.end()) {
         throw std::invalid_argument(
@@ -605,8 +605,10 @@ LuminaBpeAsset parse_tokenizer_asset(std::string_view bytes) {
     asset.normalization_rules.reserve(rule_count);
     for (std::size_t i = 0; i < rule_count; ++i) {
         NormalizationRule rule;
-        rule.source = reader.read_string();
-        rule.replacement = reader.read_string();
+        const auto source_size = reader.read_u32();
+        const auto replacement_size = reader.read_u32();
+        rule.source = reader.read_raw(source_size);
+        rule.replacement = reader.read_raw(replacement_size);
         asset.normalization_rules.push_back(std::move(rule));
     }
     if (!reader.at_end()) {

@@ -79,6 +79,10 @@ def _unique_fields(pairs):
 def _matches(value, expected):
     if type(value) is not type(expected):
         return False
+    if isinstance(expected, dict):
+        return value.keys() == expected.keys() and all(
+            _matches(value[key], item) for key, item in expected.items()
+        )
     if isinstance(expected, list):
         return len(value) == len(expected) and all(
             _matches(a, b) for a, b in zip(value, expected, strict=True)
@@ -122,6 +126,14 @@ def validate_scheduler(path):
             raise ValueError(f"unsupported Lumina-Next scheduler option {field!r}")
 
 
+def validate_text_encoder(path):
+    data = read_config(path, TEXT_CONFIG)
+    if data.get("rope_parameters") is not None:
+        raise ValueError("nested Gemma rope_parameters are unsupported")
+    if data.get("use_bidirectional_attention", False) is not False:
+        raise ValueError("Lumina-Next requires causal Gemma text attention")
+
+
 def validate_snapshot(root):
     index = read_config(
         root / "model_index.json",
@@ -139,7 +151,7 @@ def validate_snapshot(root):
         ["transformers", "GemmaTokenizer"],
     ):
         raise ValueError("expected the Lumina-Next Gemma tokenizer")
-    read_config(root / "text_encoder/config.json", TEXT_CONFIG)
+    validate_text_encoder(root / "text_encoder/config.json")
     read_config(root / "transformer/config.json", DIT_CONFIG)
     read_config(root / "vae/config.json", VAE_CONFIG)
     validate_scheduler(root / "scheduler/scheduler_config.json")

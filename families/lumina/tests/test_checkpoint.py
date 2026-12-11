@@ -162,6 +162,21 @@ def test_fast_tokenizer_merge_rank_must_agree_with_sentencepiece():
         },
     }
     _validate_fast_model(fast, pieces)
+    model = fast["model"]
+    bos = fast["post_processor"]["special_tokens"]["<bos>"]
+    sequence = fast["post_processor"]["single"][1]["Sequence"]
+    for fields, key, invalid in (
+        (model, "fuse_unk", 1),
+        (model, "byte_fallback", 1.0),
+        (model["vocab"], "a", 0.0),
+        (bos, "ids", [2.0]),
+        (sequence, "type_id", False),
+    ):
+        original = fields[key]
+        fields[key] = invalid
+        with pytest.raises(TokenizerExportError):
+            _validate_fast_model(fast, pieces)
+        fields[key] = original
     fast["model"]["merges"].reverse()
     with pytest.raises(TokenizerExportError, match="merges disagree"):
         _validate_fast_model(fast, pieces)
@@ -204,3 +219,48 @@ def test_sentencepiece_normalization_matches_fast_gemma(field, invalid):
     _validate_fast_normalization(SimpleNamespace(**flags))
     with pytest.raises(TokenizerExportError, match="normalization disagrees"):
         _validate_fast_normalization(SimpleNamespace(**(flags | {field: invalid})))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"rope_parameters": {"rope_type": "default", "rope_theta": 500000.0}},
+        {"use_bidirectional_attention": True},
+    ],
+)
+def test_text_encoder_rejects_unsupported_effective_settings(tmp_path, overrides):
+    from families.lumina.checkpoint import TEXT_CONFIG, validate_text_encoder
+
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(TEXT_CONFIG))
+    validate_text_encoder(path)
+    path.write_text(json.dumps(TEXT_CONFIG | overrides))
+    with pytest.raises(ValueError):
+        validate_text_encoder(path)
+
+
+def test_tokenizer_rejects_duplicate_json_keys_before_model_load(tmp_path):
+    from families.lumina.tokenizer_asset import tokenizer_asset
+
+    config = {"add_bos_token": True, "add_eos_token": True, "padding_side": "right"}
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(config))
+    (tmp_path / "tokenizer.json").write_text('{"model": {"vocab": {"x": 0, "x": 1}}}')
+    with pytest.raises(ValueError, match="duplicate JSON field"):
+        tokenizer_asset(tmp_path)
+
+
+@pytest.mark.parametrize("special_id", ["eos_id", "pad_id"])
+def test_tokenizer_requires_eos_and_padding_ids(special_id):
+    from families.lumina.tokenizer_asset import FlatBpePiece, _validate_piece_inventory
+
+    ids = {"pad_id": 0, "eos_id": 1, "bos_id": 2, "unknown_id": 3}
+    pieces = [
+        FlatBpePiece("<pad>", 0, 3),
+        FlatBpePiece("<eos>", 0, 3),
+        FlatBpePiece("<bos>", 0, 3),
+        FlatBpePiece("<unk>", 0, 2),
+    ]
+    pieces[ids[special_id]] = FlatBpePiece("a", 0, 1)
+    ids[special_id] = -1
+    with pytest.raises(TokenizerExportError, match="missing"):
+        _validate_piece_inventory(pieces, byte_fallback=False, **ids)

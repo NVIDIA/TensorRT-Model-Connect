@@ -10,7 +10,7 @@ import pytest
 pytestmark = [pytest.mark.gpu, pytest.mark.trt]
 
 
-def _evaluate(build, arrays):
+def _evaluate(build, arrays, *, fp32_inputs=False):
     import tensorrt as trt
     import torch
 
@@ -20,8 +20,10 @@ def _evaluate(build, arrays):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     graph = Graph(network, "bf16")
+    trt_dtype = trt.float32 if fp32_inputs else trt.bfloat16
+    torch_dtype = torch.float32 if fp32_inputs else torch.bfloat16
     inputs = {
-        name: network.add_input(name, trt.bfloat16, array.shape) for name, array in arrays.items()
+        name: network.add_input(name, trt_dtype, array.shape) for name, array in arrays.items()
     }
     graph.output(build(graph, inputs), "result")
     config = builder.create_builder_config()
@@ -32,7 +34,7 @@ def _evaluate(build, arrays):
     engine = runtime.deserialize_cuda_engine(plan)
     context = engine.create_execution_context()
     tensors = {
-        name: torch.tensor(array, device="cuda", dtype=torch.bfloat16)
+        name: torch.tensor(array, device="cuda", dtype=torch_dtype)
         for name, array in arrays.items()
     }
     result = torch.empty(
@@ -126,21 +128,29 @@ def test_dit_rms_norm_rounds_before_the_affine_weight():
 
 
 def test_gemma_uses_exact_gelu_from_pinned_transformers_config():
-    import tensorrt as trt
     import torch
     from torch.nn.functional import gelu
+
+    from families.lumina.text_encoder import _mlp
 
     values = np.array([[[-2.0, -1.0, 1.0, 2.0]]], dtype=np.float32)
     tensor = torch.tensor(values)
     expected = gelu(tensor, approximate="none").numpy()
     assert np.max(np.abs(gelu(tensor, approximate="tanh").numpy() - expected)) > 1e-4
-    result = _evaluate(lambda g, xs: g.gelu_erf(g.cast(xs["x"], trt.float32)), {"x": values})
+
+    class Weights:
+        def get(self, name, shape):
+            assert shape == (4, 4)
+            if name == "mlp.up_proj.weight":
+                return np.diag([-0.5, -1, 1, 0.5]).astype(ml_dtypes.bfloat16)
+            assert name in ("mlp.gate_proj.weight", "mlp.down_proj.weight")
+            return np.eye(4, dtype=np.float32).astype(ml_dtypes.bfloat16)
+
+    result = _evaluate(lambda g, xs: _mlp(g, xs["x"], Weights(), "mlp", 4), {"x": values})
     np.testing.assert_allclose(result, expected, atol=2e-6, rtol=0)
 
 
 def test_vae_attention_uses_fp32_with_one_head_and_16384_keys():
-    import tensorrt as trt
-
     # Scores retain a small residual next to a large common product. FP16
     # score materialization overflows before softmax can subtract the maximum.
     query = np.zeros((1, 1, 512), dtype=np.float32)
@@ -148,12 +158,16 @@ def test_vae_attention_uses_fp32_with_one_head_and_16384_keys():
     query[..., 0] = 1600
     query[..., 1] = 1
     key[..., 0] = 1600
-    key[:, 8192:, 1] = 96
+    # The second group's FP32 dot product differs by 1600 - 1504.
+    # BF16 rounds 1601 to 1600 and reverses the ordering.
+    key[:, 8192:, 0] = 1601
+    key[:, 8192:, 1] = -1504
     values = np.full_like(key, 0.25)
     values[:, 8192:, :] = 0.75
     result = _evaluate(
-        lambda g, xs: g.attention(*(g.cast(xs[name], trt.float32) for name in ("q", "k", "v"))),
+        lambda g, xs: g.attention(xs["q"], xs["k"], xs["v"]),
         {"q": query, "k": key, "v": values},
+        fp32_inputs=True,
     )
     assert result.shape == query.shape
     np.testing.assert_allclose(result, 0.25 + 0.5 / (1 + np.exp(-96 / np.sqrt(512))), atol=0.002)

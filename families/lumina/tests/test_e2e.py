@@ -102,15 +102,16 @@ def _check_tokenizer(binary, tokenizer_dir, tmp_path, prompt):
     captured_reference = []
     for mode, limit in (("negative", 8), ("negative", 16), ("negative", 24), ("positive", 256)):
         reference.enable_truncation(limit)
-        output = subprocess.run(
+        completed = subprocess.run(
             [str(binary), str(native_asset), str(limit), mode],
             input="\n".join(captions) + "\n",
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
             timeout=60,
-        ).stdout
-        actual_ids = [list(map(int, line.split())) for line in output.splitlines()]
+        )
+        assert completed.returncode == 0, completed.stderr[-4000:]
+        actual_ids = [list(map(int, line.split())) for line in completed.stdout.splitlines()]
         reference_captions = (
             [caption.lower().strip() for caption in captions] if mode == "positive" else captions
         )

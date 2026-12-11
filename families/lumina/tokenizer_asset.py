@@ -212,14 +212,14 @@ def _validate_piece_inventory(
         eos_id,
         expected_type=_CONTROL,
         name="EOS id",
-        required=False,
+        required=True,
     )
     _special_piece(
         pieces,
         pad_id,
         expected_type=_CONTROL,
         name="padding id",
-        required=False,
+        required=True,
     )
     enabled_special_ids = [
         token_id for token_id in (unknown_id, bos_id, eos_id, pad_id) if token_id >= 0
@@ -525,6 +525,8 @@ def convert_lumina_tokenizer_model(
 
 def _validate_fast_model(fast, pieces):
     """Check the pinned fast tokenizer's conversion from the SentencePiece inventory."""
+    from .checkpoint import _matches
+
     model = fast["model"]
     settings = {
         "type": "BPE",
@@ -536,7 +538,7 @@ def _validate_fast_model(fast, pieces):
         "byte_fallback": True,
         "ignore_merges": False,
     }
-    if any(model.get(key) != value for key, value in settings.items()):
+    if any(not _matches(model.get(key), value) for key, value in settings.items()):
         raise TokenizerExportError("unexpected fast Gemma BPE settings")
     if (
         fast["normalizer"] != {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}
@@ -544,19 +546,19 @@ def _validate_fast_model(fast, pieces):
     ):
         raise TokenizerExportError("unexpected fast Gemma normalization")
     post = fast["post_processor"]
+    caption_template = [
+        {"SpecialToken": {"id": "<bos>", "type_id": 0}},
+        {"Sequence": {"id": "A", "type_id": 0}},
+        {"SpecialToken": {"id": "<eos>", "type_id": 0}},
+    ]
+    special_tokens = {
+        "<bos>": {"id": "<bos>", "ids": [2], "tokens": ["<bos>"]},
+        "<eos>": {"id": "<eos>", "ids": [1], "tokens": ["<eos>"]},
+    }
     if (
         post["type"] != "TemplateProcessing"
-        or post["single"]
-        != [
-            {"SpecialToken": {"id": "<bos>", "type_id": 0}},
-            {"Sequence": {"id": "A", "type_id": 0}},
-            {"SpecialToken": {"id": "<eos>", "type_id": 0}},
-        ]
-        or post["special_tokens"]
-        != {
-            "<bos>": {"id": "<bos>", "ids": [2], "tokens": ["<bos>"]},
-            "<eos>": {"id": "<eos>", "ids": [1], "tokens": ["<eos>"]},
-        }
+        or not _matches(post["single"], caption_template)
+        or not _matches(post["special_tokens"], special_tokens)
     ):
         raise TokenizerExportError("unexpected fast Gemma caption template")
 
@@ -566,7 +568,7 @@ def _validate_fast_model(fast, pieces):
     if "\t" not in vocab and "<0x09>" in vocab:
         vocab["\t"] = vocab.pop("<0x09>")
         scores["\t"] = scores.pop("<0x09>")
-    if model["vocab"] != vocab:
+    if not _matches(model["vocab"], vocab):
         raise TokenizerExportError("fast Gemma vocabulary disagrees with the SentencePiece model")
 
     merges = []
@@ -616,8 +618,6 @@ def _validate_fast_normalization(metadata):
 
 def tokenizer_asset(tokenizer_dir):
     """Validate the tokenizer and template expected by the Gemma encoder."""
-    import json
-
     from .checkpoint import read_config
 
     config = read_config(
@@ -626,10 +626,10 @@ def tokenizer_asset(tokenizer_dir):
     )
     if config.get("truncation_side", "right") != "right":
         raise TokenizerExportError("Lumina-Next requires right truncation")
+    fast = read_config(tokenizer_dir / "tokenizer.json", {})
     model_bytes = (tokenizer_dir / "tokenizer.model").read_bytes()
     proto = _load_sentencepiece_proto_module()
     model = proto.ModelProto.FromString(model_bytes)
-    fast = json.loads((tokenizer_dir / "tokenizer.json").read_text(encoding="utf-8"))
     _validate_fast_model(fast, model.pieces)
     added_ids = _added_token_ids(fast["added_tokens"], model.pieces)
     for token_id, piece in enumerate(model.pieces):

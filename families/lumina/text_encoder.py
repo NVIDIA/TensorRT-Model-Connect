@@ -32,6 +32,15 @@ def _heads(g, value, count):
     return g.transpose(g.reshape(value, (1, TEXT_LENGTH, count, 256)), (0, 2, 1, 3))
 
 
+def _mlp(g, norm, weights, prefix, intermediate_size):
+    # Widen exact GELU, the gated product and its down projection. The
+    # caller rounds once at the BF16 residual boundary.
+    gate = g.cast(g.project(norm, weights, prefix + ".gate_proj", intermediate_size), trt.float32)
+    up = g.cast(g.project(norm, weights, prefix + ".up_proj", intermediate_size), trt.float32)
+    product = g.mul(g.gelu_erf(gate), up)
+    return g.project(product, weights, prefix + ".down_proj", norm.shape[-1])
+
+
 def build_text_encoder(g, weights):
     ids = g.network.add_input("input_ids", trt.int32, (1, TEXT_LENGTH))
     table = g.constant(weights.get("embed_tokens.weight", (256000, TEXT_WIDTH)))
@@ -55,11 +64,5 @@ def build_text_encoder(g, weights):
         x = g.add(x, g.project(context, weights, prefix + ".o_proj", TEXT_WIDTH))
 
         norm = g.norm(x, weights, scope + ".post_attention_layernorm", 1e-6, rms=True, offset=True)
-        prefix = scope + ".mlp"
-        gate = g.cast(g.project(norm, weights, prefix + ".gate_proj", 16384), trt.float32)
-        up = g.cast(g.project(norm, weights, prefix + ".up_proj", 16384), trt.float32)
-        product = g.mul(g.gelu_erf(gate), up)
-        x = g.add(
-            x, g.cast(g.project(product, weights, prefix + ".down_proj", TEXT_WIDTH), g.dtype)
-        )
+        x = g.add(x, g.cast(_mlp(g, norm, weights, scope + ".mlp", 16384), g.dtype))
     g.output(x, "text_embeddings")
