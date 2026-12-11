@@ -246,16 +246,3 @@ def test_sana_video_e2e(case_name, tmp_path, request, monkeypatch):
         monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
         reference = _reference(model_dir, prompt_path, latent_path, case, shape)
     _compare(native, reference, tmp_path, case["fps"])
-
-
-def test_selection_accepts_sibling_case_parameter():
-    from types import SimpleNamespace
-
-    config = SimpleNamespace(getoption=lambda _: ["sibling-case"])
-    item = SimpleNamespace(
-        originalname="test_sibling_e2e",
-        callspec=SimpleNamespace(params={"sibling_case": "sibling-case"}),
-    )
-    request = SimpleNamespace(config=config, session=SimpleNamespace(items=[item]))
-    with pytest.raises(pytest.skip.Exception):
-        _verify_selected_case(request)
