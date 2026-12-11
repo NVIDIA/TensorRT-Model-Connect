@@ -7,3 +7,11 @@ The initial profile accepts one English utterance on one GPU, up to 128 phoneme 
 Install `requirements.txt` and provision NLTK `cmudict`, `averaged_perceptron_tagger`, and `averaged_perceptron_tagger_eng` before building. The builder reads the official g2p-en dictionary and excludes its homographs; its accepted vocabulary is retained in the bundle. The validation corpus data was pinned to `nltk/nltk_data` revision `550b6625bcef1f2abff2ff770a5a0d272c9c6b2a`. CMU dictionary licensing and attribution remain available in the provisioned corpus.
 
 Build with `trtmc build CHECKPOINT --family fastspeech2_conformer --task text_to_speech --precision fp32 --output model.bundle`. Select `pytest families/fastspeech2_conformer/tests --e2e-model fastspeech2_conformer` with `TRTMC_FASTSPEECH2_CONFORMER_MODEL_DIR`, `TRTMC_NATIVE_BUILD_DIR`, `TRTMC_RUNTIME_ROOT`, and `NLTK_DATA` set. Two full public-SDK waveform comparisons use the original Transformers tokenizer, complete acoustic model and pinned companion vocoder independently. Unit checks cover pronunciation, duration expansion and invalid profile handling.
+
+Run the native pronunciation and duration-expansion checks from a CMake build
+configured with `TRTMC_BUILD_TESTS=ON`.
+
+```sh
+cmake --build build --target test_fastspeech2_conformer_math
+ctest --test-dir build -R '^fastspeech2_conformer_math$' --output-on-failure
+```
