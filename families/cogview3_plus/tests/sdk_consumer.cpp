@@ -27,12 +27,16 @@ int main(int argc, char** argv) {
              {"guidance_scale", input.at("guidance_scale").get<double>()}});
         const auto pixels = result.pixels();
         std::ofstream raw(std::string(argv[4]) + ".f32", std::ios::binary);
+        raw.exceptions(std::ios::badbit | std::ios::failbit);
         raw.write(reinterpret_cast<const char*>(pixels.data()), pixels.size() * sizeof(float));
-        std::ofstream(argv[4]) << nlohmann::json{
-            {"height", result.height()},
-            {"width", result.width()},
-            {"channels",
-             result.channels()}}.dump();
+        raw.close();
+        std::ofstream metadata(argv[4]);
+        metadata.exceptions(std::ios::badbit | std::ios::failbit);
+        metadata << nlohmann::json{{"height", result.height()},
+                                   {"width", result.width()},
+                                   {"channels", result.channels()}}
+                        .dump();
+        metadata.close();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

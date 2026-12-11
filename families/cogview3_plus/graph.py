@@ -22,7 +22,7 @@ class DenoisingGraph(torch.nn.Module):
         super().__init__()
         self.model = model
         self.register_buffer("size", torch.tensor([[512, 512]], dtype=torch.float32))
-        self.register_buffer("crop", torch.zeros((1, 2)))
+        self.register_buffer("crop", torch.zeros((1, 2), dtype=torch.float32))
 
     def forward(self, sample, conditioning, timestep):
         return self.model(
@@ -81,7 +81,7 @@ def export_plan(module, inputs, names, output, directory: Path, verbose=False):
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("cogview3_plus TensorRT component build failed")
-    return bytes(plan)
+    return memoryview(plan)
 
 
 def compile_schedules(scheduler):
@@ -99,6 +99,13 @@ def compile_schedules(scheduler):
         root_beta = (1 - current_alpha) ** 0.5
         a = ((1 - previous_alpha) / (1 - current_alpha)) ** 0.5
         b = previous_alpha**0.5 - root_alpha * a
+        coefficients = torch.stack((root_alpha, root_beta, a, b)).float()
+        invalid = (~torch.isfinite(coefficients)).any(dim=0).nonzero()
+        if invalid.numel():
+            raise ValueError(
+                f"cogview3_plus nonfinite schedule coefficient at {count} steps, "
+                f"timestep {time[invalid[0, 0]].item()}"
+            )
         schedules.append(
             {
                 "time": time.tolist(),

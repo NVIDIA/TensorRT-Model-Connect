@@ -64,6 +64,7 @@ def build(request, writer):
         raise NotImplementedError(
             "cogview3_plus requires the published deterministic velocity DDIM scheduler"
         )
+    schedules = graph.compile_schedules(scheduler)
     writer.set_header(family="cogview3_plus", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="cogview3-plus-") as temporary:
         root = Path(temporary)
@@ -83,8 +84,8 @@ def build(request, writer):
             graph.export_plan(
                 graph.DenoisingGraph(pipeline.transformer),
                 (
-                    torch.zeros((1, 16, 64, 64)),
-                    torch.zeros((1, 224, 4096)),
+                    torch.zeros((1, 16, 64, 64), dtype=torch.float32),
+                    torch.zeros((1, 224, 4096), dtype=torch.float32),
                     torch.ones((1,), dtype=torch.int32),
                 ),
                 ("sample", "conditioning", "timestep"),
@@ -97,7 +98,7 @@ def build(request, writer):
             "decoder.plan",
             graph.export_plan(
                 graph.DecodeGraph(pipeline.vae),
-                (torch.zeros((1, 16, 64, 64)),),
+                (torch.zeros((1, 16, 64, 64), dtype=torch.float32),),
                 ("latents",),
                 "image",
                 root / "decoder",
@@ -116,6 +117,6 @@ def build(request, writer):
             "text_width": 4096,
             "eos_token_id": pipeline.tokenizer.eos_token_id,
             "pad_token_id": pipeline.tokenizer.pad_token_id,
-            "schedules": graph.compile_schedules(scheduler),
+            "schedules": schedules,
         },
     )
