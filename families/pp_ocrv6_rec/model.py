@@ -35,6 +35,17 @@ def build(request, writer):
             or any(processor.get(key) is not True for key in
                    ("do_resize", "do_rescale", "do_convert_rgb", "do_normalize", "do_pad"))):
         raise NotImplementedError("pp_ocrv6_rec requires the published image preprocessing")
+    # These are the published processor defaults used by the native runtime.
+    expected_preprocessing = {
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5],
+        "rescale_factor": 1 / 255,
+        "resample": 2,  # PIL.Resampling.BILINEAR
+    }
+    for field, required in expected_preprocessing.items():
+        if processor.get(field, required) != required:
+            raise NotImplementedError(f"pp_ocrv6_rec does not support preprocessing field {field}")
+
     from transformers import PPOCRV6SmallRecForTextRecognition
     from .graph import export_plan
     model = PPOCRV6SmallRecForTextRecognition.from_pretrained(directory,

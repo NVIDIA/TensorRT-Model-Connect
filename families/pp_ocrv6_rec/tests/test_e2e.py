@@ -16,18 +16,33 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/pp-ocrv6-medium-rec-fp32.json").read_text())
 
+CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 
-def selected(config, case):
-    names = set()
-    for option in ("--e2e-model", "--e2e-testcase"):
-        for raw in config.getoption(option) or []:
-            names.update(value.strip() for value in raw.split(",") if value.strip())
+def selected(config, case_name):
+    models = {
+        name.strip()
+        for raw in config.getoption("--e2e-model") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
+    cases = {
+        name.strip()
+        for raw in config.getoption("--e2e-testcase") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
     models_file = config.getoption("--e2e-models-file")
     if models_file:
-        names.update(line.strip() for line in Path(models_file).read_text().splitlines()
-                     if line.strip() and not line.lstrip().startswith("#"))
-    return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]})
+        models.update(
+            line.strip()
+            for line in Path(models_file).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+    if not models and not cases:
+        return os.environ.get("TRTMC_E2E") == "1"
+    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"]})) and (
+        not cases or case_name in cases
+    )
 
 
 @pytest.fixture(scope="module")
@@ -64,15 +79,17 @@ def invoke(bundle, data, tmp_path, *, check=True):
     source, destination = tmp_path / "input.json", tmp_path / "output.json"
     source.write_text(json.dumps(data))
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    result = subprocess.run([str(runtime / "test_pp_ocrv6_rec_sdk_cpp"), str(bundle), str(runtime),
+    consumer = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_pp_ocrv6_rec_sdk_cpp"
+    result = subprocess.run([str(consumer), str(bundle), str(runtime),
         str(source), str(destination)], capture_output=True, text=True, check=check, timeout=120)
     return json.loads(destination.read_text()) if check else result
 
 
-@pytest.mark.parametrize("case", MANIFEST["testcases"], ids=lambda case: case["name"])
-def test_official_checkpoint_e2e(case, request, tmp_path):
-    if not selected(request.config, case):
+@pytest.mark.parametrize("case_name", CASES)
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    if not selected(request.config, case_name):
         pytest.skip("real E2E requires an explicit selection")
+    case = CASES[case_name]
     directory = request.getfixturevalue("checkpoint")
     target = request.getfixturevalue("bundle")
     model, processor = request.getfixturevalue("reference")
@@ -85,8 +102,8 @@ def test_official_checkpoint_e2e(case, request, tmp_path):
     with evidence_stage("native"):
         actual = invoke(target, data, tmp_path)
         raw = tmp_path / "pixels.f32"
-        runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-        subprocess.run([str(runtime / "test_pp_ocrv6_rec_preprocess_dump"),
+        native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+        subprocess.run([str(native_build / "test_pp_ocrv6_rec_preprocess_dump"),
             str(tmp_path / "input.json"), str(raw)], check=True, capture_output=True, text=True)
         native_pixels = np.fromfile(raw, dtype=np.float32).reshape(1, 3, 48, 320)
     import torch
