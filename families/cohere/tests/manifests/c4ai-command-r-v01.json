@@ -1,0 +1,33 @@
+{
+  "name": "c4ai-command-r-v01",
+  "bundle": "c4ai-command-r-v01.bundle",
+  "hf_id": "CohereLabs/c4ai-command-r-v01",
+  "hf_revision": "760ddb6c203d87ebdbe3c9785b49570e1bf95585",
+  "family": "cohere",
+  "task": "text_continuation",
+  "precision": "fp16",
+  "max_sequence_length": 2048,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "c4ai-command-r-v01-english",
+      "premerge": true,
+      "prompt": "The capital of France is Paris, and the capital of Japan is",
+      "max_new_tokens": 16
+    },
+    {
+      "name": "c4ai-command-r-v01-chat",
+      "premerge": true,
+      "prompt": "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>Name three primary colors, separated by commas.<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>",
+      "min_prompt_tokens": 15,
+      "max_new_tokens": 24
+    },
+    {
+      "name": "c4ai-command-r-v01-chinese",
+      "premerge": true,
+      "prompt": "孟浩然是唐代诗人，他的《春晓》是一首五言绝句。请依照原文补全下列古诗，保持诗句和标点一致。\n\n《春晓》\n唐·孟浩然\n春眠不觉晓，处处闻啼鸟。\n夜来风雨声，",
+      "min_prompt_tokens": 40,
+      "max_new_tokens": 8
+    }
+  ]
+}
