@@ -1,0 +1,30 @@
+{
+  "name": "mistral4-reap-89e-fp32",
+  "family": "mistral4",
+  "task": "conditional_text_generation",
+  "hf_id": "Walltim3/Mistral-Small-4-REAP-89e",
+  "hf_revision": "bc897c4fd30103fb06b5e51cc2dfea0da5c30f3e",
+  "bundle": "mistral4.bundle",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "mistral4-capital",
+      "prompt": "What is the capital of France?",
+      "max_new_tokens": 4,
+      "token_input": false,
+      "expected_ids": [1784, 8961, 1307, 5498],
+      "expected_text": "The capital of France",
+      "premerge": true
+    },
+    {
+      "name": "mistral4-python",
+      "prompt": "Write a Python function returning the nth Fibonacci number.",
+      "max_new_tokens": 8,
+      "token_input": true,
+      "expected_ids": [1975, 29896, 1010, 3149, 9111, 87539, 4990, 3640],
+      "expected_text": "```python\ndef fibonacci(n):\n",
+      "premerge": true
+    }
+  ]
+}
