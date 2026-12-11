@@ -78,6 +78,8 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
         if (c > 127)
             throw std::invalid_argument("kandinsky5 currently accepts ASCII prompts");
     const auto prompt = clean_prompt(request.prompt);
+    if (std::any_of(prompt.begin(), prompt.end(), [](unsigned char c) { return c >= 128; }))
+        throw std::invalid_argument("kandinsky5 requires ASCII after HTML entity decoding");
     if (prompt.find("<|") != std::string::npos)
         throw std::invalid_argument("kandinsky5 does not accept tokenizer control tokens");
     auto encode = [&](std::string_view prompt) {
