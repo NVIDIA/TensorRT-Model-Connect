@@ -5,11 +5,13 @@
 
 #include "families/fast_foundation_stereo/runtime/stereo_pipeline.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -39,12 +41,26 @@ class FakeTrtModule final : public trtmc::ITrtModule {
     int32_t profile_idx() const override { return 0; }
     std::vector<trtmc::TensorInfo> input_info() const override { return {}; }
     std::vector<trtmc::TensorInfo> output_info() const override { return {}; }
-    bool has_input(const std::string&) const override { return false; }
+    std::vector<trtmc::TensorInfo> images{
+        {"left", {1, 3, 704, 704}, trtmc::DType::kFloat32, true},
+        {"right", {1, 3, 704, 704}, trtmc::DType::kFloat32, true}};
+    bool has_input(const std::string& name) const override {
+        return std::any_of(images.begin(), images.end(),
+                           [&](const auto& i) { return i.is_input && i.name == name; });
+    }
     bool has_output(const std::string& name) const override {
         return name == "disp" && has_disparity_;
     }
-    trtmc::DType tensor_dtype(const std::string&) const override { return disparity_dtype_; }
-    std::vector<int64_t> tensor_shape(const std::string&) const override {
+    trtmc::DType tensor_dtype(const std::string& name) const override {
+        for (const auto& image : images)
+            if (image.name == name)
+                return image.dtype;
+        return disparity_dtype_;
+    }
+    std::vector<int64_t> tensor_shape(const std::string& name) const override {
+        for (const auto& image : images)
+            if (image.name == name)
+                return image.shape;
         return disparity_shape_;
     }
     std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
@@ -197,6 +213,82 @@ void test_pipeline_validates_disparity_engine_contract() {
           "stereo pipeline rejects disparity shape mismatch");
 }
 
+void test_feature_upload_requires_exact_engine_inputs() {
+    using namespace trtmc;
+    for (const std::size_t side : {0U, 1U}) {
+        const auto rejected = [side](auto invalidate) {
+            auto feature =
+                std::make_unique<FakeTrtModule>(false, DType::kFloat32, std::vector<int64_t>{});
+            invalidate(feature->images.at(side));
+            auto post = std::make_unique<FakeTrtModule>(true, DType::kFloat32,
+                                                        std::vector<int64_t>{1, 1, 704, 704});
+            try {
+                FastFoundationStereoPipeline model(std::move(feature), std::move(post), "test");
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+            return false;
+        };
+        check(rejected([](TensorInfo& i) { i.is_input = false; }), "refuse upload to an output");
+        check(rejected([](TensorInfo& i) { i.dtype = DType::kFloat16; }),
+              "refuse upload into a half-sized element");
+        check(rejected([](TensorInfo& i) { i.shape.back() = 700; }),
+              "refuse upload to a smaller engine input");
+    }
+}
+
+void test_semantic_task_rejects_invalid_pairs_before_cuda() {
+    using namespace trtmc;
+    using namespace trtmc::internal;
+    auto feature = std::make_unique<FakeTrtModule>(false, DType::kFloat32, std::vector<int64_t>{});
+    auto post = std::make_unique<FakeTrtModule>(true, DType::kFloat32,
+                                                std::vector<int64_t>{1, 1, 704, 704});
+    FastFoundationStereoPipeline model(std::move(feature), std::move(post), "test");
+    const auto bindings = model.task_bindings();
+    check(bindings.size() == 1 && bindings.at(0).key.id == IStereoImagesToDisparity::kTask &&
+              bindings[0].key.major == 1 && bindings[0].key.minor == 0 &&
+              bindings[0].fields.empty(),
+          "one stereo disparity v1.0 binding");
+    auto& task = *static_cast<IStereoImagesToDisparity*>(bindings.at(0).implementation);
+    std::vector<float> pixels(700 * 700 * 3, 0.5F);
+    const ImageView image{pixels.data(),       pixels.size() * sizeof(float), 700, 700, 3,
+                          ImageFormat::Float32};
+    const auto rejects = [&](StereoImagesToDisparityRequest pair, ConfigView options) {
+        try {
+            (void)task.run(pair, options);
+            return false;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    auto invalid = image;
+    invalid.height = 699;
+    check(rejects({image, invalid}, {}), "reject mismatched right view before GPU work");
+    invalid = image;
+    --invalid.byte_size;
+    check(rejects({invalid, image}, {}), "reject truncated left image");
+    pixels.back() = std::numeric_limits<float>::quiet_NaN();
+    check(rejects({image, image}, {}), "reject nonfinite input");
+    pixels.back() = 0.5F;
+    const ConfigEntry option[] = {{"max_disparity", std::int64_t{12}}};
+    check(rejects({image, image}, option), "no per-request disparity override");
+}
+
+void test_original_left_grid_disparity() {
+    std::vector<float> padded(704 * 704, -500.0F);
+    for (int y = 0; y < 700; ++y)
+        for (int x = 0; x < 700; ++x)
+            padded[(y + 2) * 704 + x + 2] = float(y * 700 + x) / 4.0F - 1.0F;
+    auto result = trtmc::crop_fast_foundation_stereo_output({padded.data(), padded.size()});
+    const auto& map = result.disparity;
+    check(map.rows == 700 && map.columns == 700 && map.values.size() == 700 * 700,
+          "one disparity per original left-image pixel");
+    bool accurate = true;
+    for (std::size_t i = 0; i < map.values.size(); ++i)
+        accurate &= map.values[i] == std::max(0.0F, static_cast<float>(i) / 4.0F - 1.0F);
+    check(accurate, "discard the two-pixel border and retain nonnegative subpixel disparity");
+}
+
 } // namespace
 
 int main() {
@@ -204,6 +296,9 @@ int main() {
     test_preprocess_is_bitwise_equivalent_to_reference();
     test_preprocess_rejects_invalid_input();
     test_pipeline_validates_disparity_engine_contract();
+    test_feature_upload_requires_exact_engine_inputs();
+    test_semantic_task_rejects_invalid_pairs_before_cuda();
+    test_original_left_grid_disparity();
     if (failures == 0)
         std::cout << "All Fast Foundation Stereo preprocess tests passed\n";
     return failures == 0 ? 0 : 1;

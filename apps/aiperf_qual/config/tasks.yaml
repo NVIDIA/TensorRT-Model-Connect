@@ -537,8 +537,7 @@ tasks:
     absolute: [structure_parity]
     performance: {output_grader: parity_numeric,
                   output_grader_params: {fields: [structures, confidence.confidence_score], rtol: 0.2}}
-  stereo_disparity:
-    absolute: [disparity_parity]
+  stereo_images_to_disparity:
     performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
   monocular_geometry: &geometry
     absolute: [geometry_parity]
