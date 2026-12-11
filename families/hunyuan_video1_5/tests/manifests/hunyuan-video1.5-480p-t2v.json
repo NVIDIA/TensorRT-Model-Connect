@@ -1,0 +1,46 @@
+{
+  "name": "hunyuan-video1.5-480p-t2v",
+  "hf_id": "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+  "hf_revision": "286be7ce72277246578a3e3cc2487e95ddae5bcf",
+  "family": "hunyuan_video1_5",
+  "task": "text_to_video",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "image_height": 480,
+  "image_width": 848,
+  "video_num_frames": 9,
+  "max_sequence_length": 1000,
+  "bundle": "hunyuan-video1.5-480p-t2v.bundle",
+  "testcases": [
+    {
+      "name": "hunyuan-video1.5-480p-t2v-scene",
+      "consumer": "cpp",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompt": "A golden retriever runs joyfully across a sunlit green meadow toward a red wooden barn, smooth camera tracking shot, cinematic lighting.",
+      "negative_prompt": "",
+      "num_inference_steps": 20,
+      "guidance_scale": 6.0,
+      "fps": 15,
+      "seed": 42,
+      "mean_psnr_min": 14.0,
+      "min_psnr_min": 13.2,
+      "thumbnail_psnr_min": 14.5
+    },
+    {
+      "name": "hunyuan-video1.5-480p-t2v-glyph",
+      "consumer": "c",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompt": "A slow push-in shot of a wooden café sign hanging beside a brick doorway. The sign reads \"OPEN\" in bold white painted letters as sunlight shifts gently across the wall.",
+      "negative_prompt": "",
+      "num_inference_steps": 20,
+      "guidance_scale": 6.0,
+      "fps": 15,
+      "seed": 11,
+      "mean_psnr_min": 21.0,
+      "min_psnr_min": 20.0,
+      "thumbnail_psnr_min": 22.0
+    }
+  ]
+}

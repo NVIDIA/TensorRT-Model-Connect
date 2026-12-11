@@ -667,6 +667,9 @@ def status(entry: Mapping[str, Any]) -> tuple[str, list[str]]:
     reasons = [] if result == "pass" else [
         f"regression {test.get('regression_points', 0.0):+.3f} points against margin "
         f"{noninferiority.margin(gate, native):g}: {result}"]
+    guard_reasons = [str(reason) for reason in metrics.get("guard_reasons") or ()]
+    if guard_reasons:
+        return "fail", [*reasons, *guard_reasons] if result != "pass" else guard_reasons
     return result, reasons
 
 
@@ -875,13 +878,16 @@ def _kept(side: Mapping[str, Any], keep: Sequence[int]) -> dict[str, Any]:
 
 # Corpus metrics whose rows refer to each other (sentence pairs, a query and its documents): a row cannot leave alone.
 STRUCTURED_METRICS = {"sts_spearman", "retrieval_ndcg", "retrieval_ndcg10"}
+# Fixed-input custom family parity suites where every required sample must run (capacity rejections fail, never omit).
+STRICT_PARITY_METRICS = {"family_parity"}
 
 
 def judge_in_capacity(item: Mapping[str, Any], problems: Sequence[Mapping[str, Any]], candidate: Mapping[str, Any],
                       native: Mapping[str, Any]) -> dict[str, Any]:
     """``judge`` over the problems within the bundle's capacity: one TRTMC rejected as exceeding it (prompt or
     cache length, an input limit) leaves the comparison on both sides, and the entry reports how many did
-    (like an unfitted prompt). In a corpus whose rows refer to each other it stays a missing answer."""
+    (like an unfitted prompt). In a corpus whose rows refer to each other, or in a fixed-input family parity
+    check, a capacity rejection stays a missing answer."""
     beyond = rejected(candidate)
     if not beyond:
         return judge(item, problems, candidate, native)
@@ -890,6 +896,10 @@ def judge_in_capacity(item: Mapping[str, Any], problems: Sequence[Mapping[str, A
     if item.get("metric") in STRUCTURED_METRICS:
         entry = judge(item, problems, candidate, native)
         return {**entry, "out_of_capacity": len(beyond), "notes": [*entry.get("notes", []), note]}
+    if item.get("metric") in STRICT_PARITY_METRICS:
+        entry = judge(item, problems, candidate, native)
+        # Do not set out_of_capacity here: timing coverage must not treat rejected parity samples as excluded.
+        return {**entry, "capacity_rejections": len(beyond), "notes": [*entry.get("notes", []), note]}
     keep = [index for index in range(len(problems)) if index not in beyond]
     note += " and are left out on both sides"
     if not keep:

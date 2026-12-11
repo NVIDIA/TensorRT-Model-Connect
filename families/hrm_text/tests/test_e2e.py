@@ -1,0 +1,161 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pinned HRM-Text checkpoint -> TensorRT bundle -> native Task -> exact greedy tokens."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from tensorrt_model_connect import BuildRequest, build
+from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
+from tools.e2e_evidence import evidence_stage, record_evidence
+
+ROOT = Path(__file__).parent
+MANIFEST = json.loads((ROOT / "manifests/hrm-text-1b.json").read_text())
+
+
+def pytest_generate_tests(metafunc):
+    if "case_name" not in metafunc.fixturenames:
+        return
+    model_filters = set()
+    for value in metafunc.config.getoption("--e2e-model"):
+        model_filters.update(value.split(","))
+    models_file = metafunc.config.getoption("--e2e-models-file")
+    if models_file:
+        model_filters.update(Path(models_file).read_text().splitlines())
+    case_filters = set()
+    for value in metafunc.config.getoption("--e2e-testcase"):
+        case_filters.update(value.split(","))
+    enabled = bool(model_filters or case_filters)
+    parameters = []
+    for case in MANIFEST["testcases"]:
+        if model_filters and not model_filters.intersection({"hrm_text", MANIFEST["name"], case["name"]}):
+            continue
+        if case_filters and case["name"] not in case_filters:
+            continue
+        marks = [] if enabled else [pytest.mark.skip(reason="select HRM-Text E2E explicitly")]
+        parameters.append(pytest.param(case["name"], marks=marks))
+    metafunc.parametrize("case_name", parameters)
+
+
+def _checkpoint():
+    path = os.environ.get("TRTMC_HRM_TEXT_MODEL_DIR")
+    if path:
+        return Path(path)
+    from huggingface_hub import snapshot_download
+    return Path(snapshot_download(repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
+                                  local_files_only=True))
+
+
+def _reference(model_dir, prompts, max_new_tokens):
+    import torch
+    from transformers import AutoTokenizer, HrmTextForCausalLM
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
+    model = HrmTextForCausalLM.from_pretrained(model_dir, dtype=torch.float32,
+        trust_remote_code=False, attn_implementation="eager").cuda().eval()
+    results = []
+    for prompt in prompts:
+        sequence = tokenizer.encode(prompt) or [model.config.bos_token_id]
+        source = list(sequence)
+        prefix = len(source)
+        generated = []
+        for _ in range(max_new_tokens):
+            ids = torch.tensor([sequence], device="cuda")
+            token_types = torch.tensor([[1] * prefix + [0] * (len(sequence) - prefix)], device="cuda")
+            with torch.inference_mode():
+                logits = model(input_ids=ids, attention_mask=torch.ones_like(ids), token_type_ids=token_types,
+                               use_cache=False, logits_to_keep=1).logits[0, -1]
+            token = int(logits.argmax())
+            generated.append(token)
+            if token == model.config.eos_token_id:
+                break
+            sequence.append(token)
+        results.append({"source_ids": source, "token_ids": generated,
+            "text": tokenizer.decode(generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)})
+    return results
+
+
+def _check_native_tokenizer(model_dir, native_build, tmp_path):
+    from transformers import AutoTokenizer
+
+    texts = ["The capital of France is", "NASA'S isn't an ordinary contraction.",
+             "Café e\u0301 1234567890 中文かな 한국어", " A\tB\n\nC / 42! 😀",
+             "<|begin_of_text|>Hello<|end_of_text|>", ""]
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
+    path = tmp_path / "tokenizer-texts.json"
+    path.write_text(json.dumps(texts, ensure_ascii=False))
+    command = [str(native_build / "hrm_text_tokenizer"), str(model_dir / "tokenizer.json"), str(path)]
+    result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=60)
+    assert json.loads(result.stdout) == [tokenizer.encode(text) for text in texts]
+
+
+def test_official_checkpoint_e2e(case_name, tmp_path):
+    case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
+    assert case["reference_precision"] == "fp32"
+    from families.hrm_text.tests.math_check import check_math
+    check_math()
+    model_dir = _checkpoint()
+    assert resolve_family(load_model_metadata(model_dir))[0] == "hrm_text"
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    assert os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "set TRTMC_NATIVE_BUILD_DIR to a CMake build tree with tests enabled"
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    helper_build = ["cmake", "--build", str(native_build), "--target", "hrm_text_e2e", "hrm_text_tokenizer"]
+    with evidence_stage("native_helpers"):
+        record_evidence("commands", {"argv": helper_build})
+        subprocess.run(helper_build, check=True, timeout=1800)
+    _check_native_tokenizer(model_dir, native_build, tmp_path)
+    binary = Path(os.environ["TRTMC_BINARY"])
+    assert (runtime / "libtrtmc_model_hrm_text.so").is_file()
+    assert (runtime / "libtrtmc_backend_trt.so").is_file()
+    consumer = native_build / "hrm_text_e2e"
+    assert consumer.is_file()
+    # Leave fewer slots than the native default to exercise CLI clamping.
+    prefix_tokens = MANIFEST["max_sequence_length"] - case["max_new_tokens"]
+    capacity_prompt = " grass" * prefix_tokens
+    prompts = [*case["prompts"], case["prompts"][0], capacity_prompt]
+    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
+    if not os.environ.get("TRTMC_HRM_TEXT_MODEL_DIR"):
+        checkpoint.update(source="hub_snapshot", hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"])
+    record_evidence("checkpoint", checkpoint)
+    with evidence_stage("reference"):
+        expected = _reference(model_dir, prompts, case["max_new_tokens"])
+    assert expected[0]["token_ids"] != expected[1]["token_ids"], "reference must respond to its source"
+    assert expected[0]["token_ids"][-1] == 11, "the short answer must exercise EOS stopping"
+    assert len(expected[-1]["source_ids"]) == prefix_tokens
+    record_evidence("reference", expected)
+    bundle = tmp_path / MANIFEST["bundle"]
+    with evidence_stage("build"):
+        build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"],
+                           MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
+                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+    requests = tmp_path / "requests.json"
+    requests.write_text(json.dumps([{"prompt": text, "max_new_tokens": case["max_new_tokens"]}
+                                   for text in prompts]))
+    with evidence_stage("native"):
+        command = [str(consumer), str(bundle), str(runtime), str(requests)]
+        result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=600)
+        record_evidence("commands", {"argv": command})
+        actual = json.loads(result.stdout.strip().splitlines()[-1])
+    record_evidence("native", actual)
+    with evidence_stage("compare"):
+        assert len(actual) == len(expected)
+        for native, reference in zip(actual, expected):
+            assert reference["token_ids"] and reference["text"].strip()
+            assert native == reference
+        assert actual[0] == actual[-2]
+    with evidence_stage("cli"):
+        for index, flags in ((0, ["--max-new-tokens", str(case["max_new_tokens"])]), (-1, [])):
+            command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),
+                       "--prompt", prompts[index], *flags]
+            record_evidence("commands", {"argv": command})
+            result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=180)
+            tokens = json.loads(result.stdout.strip().splitlines()[-1])["token_ids"]
+            assert tokens == expected[index]["token_ids"]

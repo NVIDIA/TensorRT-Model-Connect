@@ -136,6 +136,13 @@ has no known space identifier. Its vectors, pooling and normalization are still
 available; two empty identifiers do not imply cross-model compatibility. Families
 must not fabricate identifiers or require a hash just to compute an embedding.
 
+`AudioToAudio` in `trtmc/audio.hpp` converts one complete clip, for example in
+an audio reconstruction model. Pass a nonempty, finite, interleaved float PCM
+clip with an explicit sample rate and channel count. The result owns the
+converted PCM and reports its actual rate and channel count. The loaded family
+defines supported formats and any preprocessing. The C table is
+`trtmc_audio_to_audio_api_v1` in `trtmc/audio.h`.
+
 `PointsToEmbedding` takes one point cloud as row-major `[num_points, input_dim]`
 float32 values and returns the same embedding result. The C++ wrapper rejects a
 span that does not hold exactly `num_points * input_dim` floats; the C request
@@ -347,3 +354,11 @@ ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
 `TextResult`. Each frame carries RGB byte or float storage, an element count,
 height, width, and format. Frame limits, preprocessing, prompting, and model
 execution belong to the family.
+
+### Audio, video, and text embedding Task
+
+`IAudioVideoTextEmbedding` exposes `embed_text(text)` and
+`embed_audio_video(mono_samples, sample_rate, frames)`, returning `EmbeddingResult`.
+The media method takes a mono PCM span and ordered `VideoFrameView` values.
+Callers synchronize the inputs and select the frames. The family defines its
+supported profiles and handles preprocessing, hidden-state alignment, and model execution.

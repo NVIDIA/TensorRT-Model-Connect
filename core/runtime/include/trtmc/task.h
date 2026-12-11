@@ -631,6 +631,14 @@ class ITextGenerationDefaults {
     virtual std::int32_t default_max_new_tokens() const = 0;
 };
 
+// Optional for families whose default generation budget depends on the prompt.
+class ITextGenerationRequestDefaults {
+  public:
+    virtual ~ITextGenerationRequestDefaults() = default;
+    virtual TextResult generate_with_default_limit(const std::string& prompt,
+                                                   TextGenerationConfig config) = 0;
+};
+
 class ITextGeneration : public virtual ITask {
   public:
     static constexpr const char* kTask = "text_generation";
@@ -646,6 +654,11 @@ class ITextGeneration : public virtual ITask {
         const auto* defaults = dynamic_cast<const ITextGenerationDefaults*>(this);
         config.max_new_tokens =
             defaults ? defaults->default_max_new_tokens() : default_max_new_tokens();
+        return generate_with_default_limit(prompt, std::move(config));
+    }
+    TextResult generate_with_default_limit(const std::string& prompt, TextGenerationConfig config) {
+        if (auto* defaults = dynamic_cast<ITextGenerationRequestDefaults*>(this))
+            return defaults->generate_with_default_limit(prompt, std::move(config));
         return generate(prompt, config);
     }
     TextResult generate(const std::string& prompt) {
@@ -728,6 +741,23 @@ class IVideoLanguageGeneration : public virtual ITask {
     const char* task() const noexcept override { return kTask; }
     virtual TextResult generate_video(const std::string& prompt, Span<const VideoFrameView> frames,
                                       const TextGenerationConfig& config = {}) = 0;
+};
+
+struct AudioVideoEmbeddingAudioProfile {
+    std::size_t sample_count{0};
+    std::int32_t sample_rate{0};
+};
+
+class IAudioVideoTextEmbedding : public virtual ITask {
+  public:
+    static constexpr const char* kTask = "audio_video_text_embedding";
+    const char* task() const noexcept override { return kTask; }
+    // Zero values leave those dimensions unrestricted by the CLI.
+    virtual AudioVideoEmbeddingAudioProfile audio_profile() const noexcept { return {}; }
+    virtual EmbeddingResult embed_text(const std::string& text) = 0;
+    virtual EmbeddingResult embed_audio_video(Span<const float> mono_samples,
+                                              std::int32_t sample_rate,
+                                              Span<const VideoFrameView> frames) = 0;
 };
 
 class IImageGeneration : public virtual ITask {

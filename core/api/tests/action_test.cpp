@@ -503,6 +503,76 @@ void exercise_multi_image(const std::filesystem::path& root) {
     rejects([&] { (void)malformed.run(request(forward, {state, 2}, text)); }, TRTMC_INTERNAL_ERROR,
             "malformed multi-image chunk shape does not escape C ABI");
 }
+void exercise_trajectory(const std::filesystem::path& root) {
+    using namespace trtmc;
+    auto model = load(root, "trajectory");
+    auto task = model.task<TrajectoryToControlPredictions>();
+    float states[]{1, 2, 3, 4}, actions[]{0.5F, -0.5F}, returns[]{8, 7};
+    int64_t times[]{10, 11};
+    uint8_t mask[]{0, 1};
+    TrajectoryToControlPredictionsRequest request{
+        {{states, 4}, 2, 2}, {{actions, 2}, 2, 1}, {{returns, 2}, 2, 1}, {times, 2}, {mask, 2}};
+    auto result = task.run(request);
+    check(result.states().rows == 2 && result.states().columns == 2 &&
+              result.states().values[0] == 11 && result.states().values[2] == 14,
+          "trajectory states and timesteps reach the provider in row order");
+    check(result.actions().values[0] == 1 && result.actions().values[1] == -0.5F &&
+              result.returns_to_go().values[0] == 0 && result.returns_to_go().values[1] == 1,
+          "trajectory action and attention mask transport preserves order");
+    auto bad = request;
+    bad.timesteps = {times, 1};
+    rejects([&] { (void)task.run(bad); }, TRTMC_INVALID_ARGUMENT,
+            "short trajectory timesteps rejected");
+    bad = request;
+    bad.actions = {{actions, 1}, 1, 1};
+    rejects([&] { (void)task.run(bad); }, TRTMC_INVALID_ARGUMENT, "unaligned trajectory rejected");
+    bad = request;
+    bad.returns_to_go = {{states, 4}, 2, 2};
+    rejects([&] { (void)task.run(bad); }, TRTMC_INVALID_ARGUMENT, "non-scalar returns rejected");
+    bad = request;
+    bad.states = {{nullptr, 4}, 2, 2};
+    rejects([&] { (void)task.run(bad); }, TRTMC_INVALID_ARGUMENT,
+            "null trajectory storage rejected");
+    bad = request;
+    bad.attention_mask = {mask, 1};
+    rejects([&] { (void)task.run(bad); }, TRTMC_INVALID_ARGUMENT, "short trajectory mask rejected");
+    mask[0] = 2;
+    rejects([&] { (void)task.run(request); }, TRTMC_INVALID_ARGUMENT, "nonbinary mask rejected");
+    mask[0] = 0;
+    rejects([&] { (void)task.run(request, {{"unknown", 1}}); }, TRTMC_INVALID_CONFIG,
+            "trajectory undeclared configuration rejected");
+    request.attention_mask = {};
+    auto second = task.run(request);
+    check(second.actions().values[0] == 2 && second.returns_to_go().values[0] == 1,
+          "empty trajectory mask means all valid and invalid requests never enter provider");
+    states[0] = 99;
+    check(result.states().values[0] == 11 && result.actions().values[0] == 1,
+          "trajectory snapshots survive subsequent calls and input mutation");
+    auto retained = load(root, "trajectory").task<TrajectoryToControlPredictions>().run(request);
+    check(retained.states().values[0] == 109,
+          "trajectory result survives release of public model and Task handles");
+    for (const auto* mode :
+         {"trajectory_bad_shape", "trajectory_bad_width", "trajectory_nonfinite"}) {
+        auto malformed = load(root, mode).task<TrajectoryToControlPredictions>();
+        rejects([&] { (void)malformed.run(request); }, TRTMC_INTERNAL_ERROR,
+                "malformed family trajectory output rejected");
+    }
+    auto reserved = load(root, "trajectory_with_queue");
+    auto trajectory = reserved.task<TrajectoryToControlPredictions>();
+    auto queue = reserved.task<ImageStateActionQueue>().create();
+    rejects([&] { (void)trajectory.run(request); }, TRTMC_BUSY,
+            "trajectory prediction cannot bypass a live queue reservation");
+    queue.close();
+    Synchronization hooks(root);
+    std::function<void()> nested = [&] {
+        rejects([&] { (void)trajectory.run(request); }, TRTMC_BUSY,
+                "reentrant trajectory prediction returns BUSY");
+    };
+    hooks.reenter([](void* context) { (*static_cast<std::function<void()>*>(context))(); },
+                  &nested);
+    check(trajectory.run(request).actions().values[0] == 1,
+          "rejected reserved and reentrant predictions never enter the provider");
+}
 } // namespace
 int main(int argc, char** argv) {
     if (argc != 2)
@@ -517,6 +587,7 @@ int main(int argc, char** argv) {
         exercise_unreserved_chunk_reentry(argv[1]);
         exercise_nested_models(argv[1]);
         exercise_multi_image(argv[1]);
+        exercise_trajectory(argv[1]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 2;

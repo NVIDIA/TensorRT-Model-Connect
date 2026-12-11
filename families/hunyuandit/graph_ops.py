@@ -72,6 +72,14 @@ class Graph:
         stride = (1,) * len(start)
         return self.network.add_slice(tensor, tuple(start), tuple(shape), stride).get_output(0)
 
+    def gather_index(
+        self, tensor: trt.ITensor, index: int, axis: int, *, keepdims: bool = False
+    ) -> trt.ITensor:
+        indices = self.constant(
+            np.array([index] if keepdims else index, dtype=np.int32), trt.int32
+        )
+        return self.network.add_gather(tensor, indices, axis % len(tensor.shape)).get_output(0)
+
     def concat(self, tensors, axis: int) -> trt.ITensor:
         layer = self.network.add_concatenation(list(tensors))
         layer.axis = axis
@@ -273,3 +281,26 @@ class Graph:
             probabilities.get_output(0), trt.MatrixOperation.NONE, v32, trt.MatrixOperation.NONE
         )
         return self.cast(context.get_output(0), q.dtype)
+
+    def fused_attention(
+        self,
+        q: trt.ITensor,
+        k: trt.ITensor,
+        v: trt.ITensor,
+        *,
+        scale: float | None = None,
+    ) -> trt.ITensor:
+        """Scaled dot-product attention via TensorRT's fused Attention layer."""
+        factor = float(q.shape[-1]) ** -0.5 if scale is None else float(scale)
+        if factor != 1.0:
+            q32 = self.cast(q, trt.float32)
+            scaled_q = self.cast(self.mul(q32, self.scalar(factor, q32)), q.dtype)
+        else:
+            scaled_q = q
+        layer = self.network.add_attention(
+            scaled_q, k, v, trt.AttentionNormalizationOp.SOFTMAX, False
+        )
+        if layer is None:
+            raise RuntimeError("TensorRT refused add_attention for HunyuanDiT")
+        layer.decomposable = True
+        return layer.get_output(0)

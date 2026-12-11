@@ -40,14 +40,47 @@ from .encoder_builder import build_encoder_engine
 
 
 def _detect_prefix(readers) -> str:
-    """Detect the weight prefix used in the checkpoint.
+    """Resolve one encoder root, including headless Data2VecText weights."""
+    roots = ("roberta.", "model.roberta.", "data2vec_text.", "")
+    matches = [root for root in roots
+               if _has_tensor(readers, root + "embeddings.word_embeddings.weight")]
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly one RoBERTa encoder root, found {matches}")
+    return matches[0]
 
-    Returns "roberta" or "model.roberta" depending on which prefix is found.
-    XLM-RoBERTa checkpoints sometimes nest under "model.roberta.*".
-    """
-    if _has_tensor(readers, "model.roberta.embeddings.word_embeddings.weight"):
-        return "model.roberta"
-    return "roberta"
+
+class _TorchReader:
+    """Tensor-only reader for the original Data2VecText PyTorch checkpoint."""
+
+    def __init__(self, path: Path):
+        import torch
+        from packaging.version import Version
+
+        if Version(torch.__version__) < Version("2.10"):
+            raise RuntimeError("Data2VecText .bin checkpoints require PyTorch 2.10 or newer")
+        self.state = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(self.state, dict) or not all(
+            isinstance(key, str) and isinstance(value, torch.Tensor)
+            for key, value in self.state.items()
+        ):
+            raise ValueError("Data2VecText checkpoint must be a tensor state dictionary")
+
+    def keys(self):
+        return self.state.keys()
+
+    def get_tensor(self, key):
+        return self.state[key].detach().float().numpy()
+
+
+def _checkpoint_readers(model_dir: Path, config: ModelConfig):
+    if (config.model_type == "data2vec-text"
+            and not (model_dir / "model.safetensors").is_file()
+            and not (model_dir / "model.safetensors.index.json").is_file()
+            and (model_dir / "pytorch_model.bin").is_file()):
+        from .checkpoint_mapper import _ReaderCollection
+
+        return _ReaderCollection([_TorchReader(model_dir / "pytorch_model.bin")])
+    return _open_safetensors(model_dir)
 
 
 def _load_ln(readers, prefix):
@@ -73,7 +106,7 @@ class _RobertaModel:
         config: ModelConfig,
     ) -> WeightDict:
         model_dir_path = Path(model_dir)
-        readers = _open_safetensors(model_dir_path)
+        readers = _checkpoint_readers(model_dir_path, config)
 
         hidden = config.hidden_size
         vocab = config.vocab_size
@@ -87,7 +120,7 @@ class _RobertaModel:
         weights = WeightDict()
 
         # Word embedding
-        embedding = _load_tensor(readers, f"{hf_root}.embeddings.word_embeddings.weight")
+        embedding = _load_tensor(readers, f"{hf_root}embeddings.word_embeddings.weight")
         assert embedding.shape == (vocab, hidden), (
             f"Embedding shape {embedding.shape} != ({vocab}, {hidden})"
         )
@@ -98,7 +131,7 @@ class _RobertaModel:
         # The position embedding table has (max_pos, hidden) rows where
         # rows 0 and 1 are padding-related. Slice starting at offset 2
         # so the encoder builder can use positions [0, 1, ..., N-1].
-        pos_embed_raw = _load_tensor(readers, f"{hf_root}.embeddings.position_embeddings.weight")
+        pos_embed_raw = _load_tensor(readers, f"{hf_root}embeddings.position_embeddings.weight")
         pad_idx = config.raw.get("pad_token_id", 1)
         pos_offset = pad_idx + 1  # RoBERTa positions start at padding_idx + 1
         pos_embed = pos_embed_raw[pos_offset:].astype(np.float32)
@@ -106,7 +139,7 @@ class _RobertaModel:
 
         # Token type embedding — present but unused (all zeros at inference).
         # Load if available; otherwise synthesize zeros.
-        tt_key = f"{hf_root}.embeddings.token_type_embeddings.weight"
+        tt_key = f"{hf_root}embeddings.token_type_embeddings.weight"
         if _has_tensor(readers, tt_key):
             tt_embed = _load_tensor(readers, tt_key)
             assert tt_embed.shape == (type_vocab_size, hidden), (
@@ -117,13 +150,13 @@ class _RobertaModel:
             weights["token_type_embedding"] = np.zeros((type_vocab_size, hidden), dtype=np.float32)
 
         # Embedding LayerNorm
-        embed_ln_w, embed_ln_b = _load_ln(readers, f"{hf_root}.embeddings.LayerNorm")
+        embed_ln_w, embed_ln_b = _load_ln(readers, f"{hf_root}embeddings.LayerNorm")
         weights["embed_norm"] = embed_ln_w
         weights["embed_norm_beta"] = embed_ln_b
 
         for layer_idx in range(num_layers):
             prefix = f"layer.{layer_idx}"
-            hf_prefix = f"{hf_root}.encoder.layer.{layer_idx}"
+            hf_prefix = f"{hf_root}encoder.layer.{layer_idx}"
 
             # Q, K, V projections — HF stores [out, in], transpose to [in, out]
             q_w = _load_tensor(readers, f"{hf_prefix}.attention.self.query.weight")
@@ -178,10 +211,10 @@ class _RobertaModel:
             weights[f"{prefix}.output_norm_beta"] = out_ln_b
 
         # Pooler (optional — used for [CLS] representation)
-        pooler_key = f"{hf_root}.pooler.dense.weight"
+        pooler_key = f"{hf_root}pooler.dense.weight"
         if _has_tensor(readers, pooler_key):
             pooler_w = _load_tensor(readers, pooler_key)
-            pooler_b = _load_tensor(readers, f"{hf_root}.pooler.dense.bias")
+            pooler_b = _load_tensor(readers, f"{hf_root}pooler.dense.bias")
             weights["pooler_w"] = np.ascontiguousarray(pooler_w.T.astype(np.float32))
             weights["pooler_bias"] = pooler_b.astype(np.float32)
 
@@ -330,10 +363,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("roberta task must be encoding or embedding")
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
-    if str(config.model_type).lower() not in {"roberta", "xlm-roberta", "camembert"}:
+    if str(config.model_type).lower() not in {"roberta", "xlm-roberta", "camembert", "data2vec-text"}:
         raise ValueError(
             f"RoBERTa builder requires model_type='roberta', got {config.model_type!r}"
         )
+    if config.model_type == "data2vec-text":
+        if request.task != "encoding":
+            raise ValueError("Data2VecText supports only encoding")
+        if config.raw.get("is_decoder") or config.raw.get("add_cross_attention"):
+            raise NotImplementedError("Data2VecText builds the bidirectional base encoder")
     precision = str(request.precision).lower()
     if precision not in {"fp32", "fp16", "bf16"}:
         raise ValueError("RoBERTa precision must be fp32, fp16, or bf16")

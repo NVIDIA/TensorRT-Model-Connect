@@ -4,9 +4,8 @@ The family owns source-policy admission, command mapping, tokenizer/EOS semantic
 engine composition and runtime orchestration. TensorRT Edge-LLM owns model graphs,
 lowering and execution. Provision the [optional native SDK](../../../cmake/edge_llm/README.md)
 from the official release selected at configure time. When Edge is enabled,
-the default is 0.12.0 (revision `513dcd18291e587c80928911a480761352f3c2d8`).
-Select `-DTRTMC_EDGELLM_RELEASE=0.12.1` for the 0.12.1 SDK, or
-`-DTRTMC_EDGELLM_RELEASE=0.11.0` for the older SDK. Build on the machine
+the default is 0.12.1 (revision `23aa9e4da4a549f15cf0357e0ab1b1d26071132e`).
+Use `-DTRTMC_EDGELLM_RELEASE=0.11.0` for the older SDK. Build on the machine
 that will run the model. Do not mix an SDK from one release with another
 release's builder or runtime.
 

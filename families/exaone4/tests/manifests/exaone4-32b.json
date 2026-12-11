@@ -1,0 +1,20 @@
+{
+  "name": "exaone4-32b",
+  "hf_id": "LGAI-EXAONE/EXAONE-4.0-32B",
+  "hf_revision": "a1d54d1c148c30881ed27e035b650da489b51b92",
+  "family": "exaone4",
+  "task": "text_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "bundle": "exaone4-32b.bundle",
+  "testcases": [
+    {
+      "name": "exaone4-32b-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 8,
+      "prompts": ["The capital of France is", "2 더하기 3은", "Café and café refer to"]
+    }
+  ]
+}

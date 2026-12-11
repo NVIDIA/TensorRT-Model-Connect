@@ -20,7 +20,7 @@ import numpy as np
 THUMBNAIL = 64
 SPECTRUM_BANDS = 64
 IMAGE_OPERATIONS = ("generate_image",)
-AUDIO_OPERATIONS = ("generate_audio", "speak")
+AUDIO_OPERATIONS = ("generate_audio", "speak", "codec_audio", "vocode", "decode_audio_codes")
 
 
 def _to_uint8(frame: np.ndarray) -> np.ndarray:

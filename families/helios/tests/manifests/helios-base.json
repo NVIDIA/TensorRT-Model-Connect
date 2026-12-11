@@ -1,0 +1,25 @@
+{
+  "name": "helios-base",
+  "family": "helios",
+  "task": "video_text_to_future_video",
+  "hf_id": "BestWishYsh/Helios-Base",
+  "hf_revision": "5c50b6bc90eae9bd815d2a50b0c9877e3fd2cf88",
+  "precision": "bf16",
+  "bundle": "helios-base.bundle",
+  "tensor_parallel_size": 1,
+  "image_height": 384,
+  "image_width": 640,
+  "video_num_frames": 33,
+  "max_sequence_length": 512,
+  "testcases": [
+    {
+      "name": "helios-base-video-continuation",
+      "premerge": true,
+      "prompt": "A red car drives right along a road through grassy hills. The camera stays fixed.",
+      "seed": 42,
+      "num_steps": 50,
+      "guidance_scale": 5.0,
+      "minimum_psnr_db": 24.0
+    }
+  ]
+}

@@ -5,6 +5,7 @@
 
 #include "api_internal.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -50,6 +51,36 @@ trtmc_status TRTMC_CALL audio_result_view(const trtmc_result* result,
 }
 
 namespace {
+
+extern "C" trtmc_status TRTMC_CALL audio_to_audio_run(trtmc_model* model,
+                                                      const trtmc_audio_to_audio_request_v1* input,
+                                                      const trtmc_config_view_v1* config,
+                                                      trtmc_result** output,
+                                                      trtmc_error** error) noexcept {
+    if (output)
+        *output = nullptr;
+    return guarded(error, [&] {
+        require(input && output, "audio conversion request and result output are required");
+        const internal::AudioToAudioRequest request{audio_view(input->audio)};
+        require(request.audio.sample_rate.has_value(), "audio conversion input rate is required");
+        const auto finite = [](float sample) { return std::isfinite(sample); };
+        require(!request.audio.samples.empty() &&
+                    std::all_of(request.audio.samples.begin(), request.audio.samples.end(), finite),
+                "audio conversion requires nonempty finite PCM");
+        const ConvertedConfig options(config);
+
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        auto& task =
+            require_interface<internal::IAudioToAudio>(model, internal::IAudioToAudio::kTask);
+        validate_task_config(model_owner(model), internal::contract_key<internal::IAudioToAudio>(),
+                             options.view());
+        auto result = task.run(request, options.view());
+        if (result.samples.empty() ||
+            !std::all_of(result.samples.begin(), result.samples.end(), finite))
+            throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned empty or nonfinite PCM audio"};
+        *output = make_result<AudioResultStorage>(std::move(result));
+    });
+}
 
 trtmc_status TRTMC_CALL spectrogram_audio_run(trtmc_model* model,
                                               const trtmc_spectrogram_to_audio_request_v1* input,
@@ -682,6 +713,9 @@ trtmc_status TRTMC_CALL text_speech_batch_run(trtmc_model* model,
     });
 }
 
+const trtmc_audio_to_audio_api_v1 audio_conversion_api{
+    {1, 0, sizeof(audio_conversion_api)}, audio_to_audio_run, audio_result_view};
+static_assert(offsetof(trtmc_audio_to_audio_api_v1, header) == 0);
 const trtmc_text_to_audio_api_v1 text_audio_api{
     {1, 0, sizeof(text_audio_api)}, text_to_audio_run, audio_result_view};
 const trtmc_spectrogram_to_audio_api_v1 spectrogram_audio_api{
@@ -737,6 +771,7 @@ const trtmc_batch_text_audio_token_history_to_audio_api_v1 history_audio_batch_a
 static_assert(offsetof(trtmc_batch_text_audio_token_history_to_audio_api_v1, header) == 0);
 
 const TaskBinding bindings[] = {
+    {internal::IAudioToAudio::kTask, 1, 0, &audio_conversion_api.header},
     {internal::ISpectrogramToAudio::kTask, 1, 0, &spectrogram_audio_api.header},
     {internal::IBatchTextAudioTokenHistoryToAudio::kTask, 1, 0, &history_audio_batch_api.header},
     {internal::ITextAudioTokenHistoryToAudio::kTask, 1, 0, &history_audio_api.header},

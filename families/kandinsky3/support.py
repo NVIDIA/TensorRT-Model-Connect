@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Checkpoint discovery independent of optional build dependencies."""
+
+from tensorrt_model_connect.model_support import family_support
+
+describe = family_support(
+    pipeline_classes=("Kandinsky3Pipeline",),
+    tasks=("text_to_image",),
+    default_task="text_to_image",
+    default_precision="fp32",
+)

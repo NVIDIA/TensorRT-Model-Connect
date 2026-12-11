@@ -108,8 +108,9 @@ def inject_block(network, hyper, result, weights):
     return out.get_output(0)
 
 
-def collapse_residual(network, hyper, checkpoint, eps):
+def collapse_residual(network, hyper, checkpoint, eps, *, predictor=False):
     """The stack-exit mixer reads all four streams but has no injection matrix."""
-    return _read(
-        network, hyper, checkpoint, "model.language_model.hyper_connection_mixer", eps, inject=False
-    )[0]
+    scope = "mtp" if predictor else "model.language_model"
+    return _read(network, hyper, checkpoint, f"{scope}.hyper_connection_mixer", eps, inject=False)[
+        0
+    ]

@@ -1,0 +1,25 @@
+{
+  "name": "xcodec2",
+  "hf_id": "HKUSTAudio/xcodec2",
+  "hf_revision": "e412427ed30f0cf9d5e3c95562113deb10a32d03",
+  "hf_dependencies": [
+    {
+      "repo_id": "HKUSTAudio/xcodec2-hf",
+      "revision": "64bd034d12d441299cdd535b15c33efd6ccdf252"
+    }
+  ],
+  "family": "xcodec2",
+  "task": "audio_codebook_tokens_to_audio",
+  "precision": "fp32",
+  "bundle": "xcodec2-speech.bundle",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 246,
+  "testcases": [
+    {
+      "name": "xcodec2-official-speech-decode",
+      "premerge": true,
+      "max_abs_error": 0.0001,
+      "min_snr_db": 60
+    }
+  ]
+}

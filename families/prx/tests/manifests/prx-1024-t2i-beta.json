@@ -1,0 +1,25 @@
+{
+  "name": "prx-1024-t2i-beta",
+  "hf_id": "Photoroom/prx-1024-t2i-beta",
+  "hf_revision": "0370504b9a433fbdff814b8fcba9da03bf72a7a3",
+  "family": "prx",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "bundle": "prx-1024-t2i-beta.bundle",
+  "tensor_parallel_size": 1,
+  "image_height": 1024,
+  "image_width": 1024,
+  "max_sequence_length": 256,
+  "testcases": [
+    {
+      "name": "prx-1024-t2i-beta",
+      "premerge": true,
+      "prompt": "a red lighthouse on a rocky island, ocean waves, cloudy sky, photograph",
+      "negative_prompt": "blur",
+      "num_inference_steps": 28,
+      "guidance_scale": 4.0,
+      "seed": 614,
+      "min_psnr_db": 22.0
+    }
+  ]
+}

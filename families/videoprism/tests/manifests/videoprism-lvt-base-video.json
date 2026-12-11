@@ -1,0 +1,18 @@
+{
+  "name": "videoprism-lvt-base-video",
+  "hf_id": "MHRDYN7/videoprism-lvt-base-f16r288",
+  "hf_revision": "99e250e6f7ac677cc694a078f1f73f9afec2d0d2",
+  "bundle": "videoprism-lvt-base-video.bundle",
+  "family": "videoprism",
+  "task": "text_video_to_relevance",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "videoprism-lvt-base-video-parked-car",
+      "premerge": true,
+      "candidates": ["a parked white car", "a person playing a piano", "a kitchen"],
+      "expected_top": 0
+    }
+  ]
+}

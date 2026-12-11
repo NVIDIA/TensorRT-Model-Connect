@@ -10,6 +10,29 @@
 
 namespace trtmc::internal {
 
+struct TrajectoryToControlPredictionsRequest {
+    FloatMatrixView states;             // [time,state component], in family-defined input units.
+    FloatMatrixView actions;            // [time,action component].
+    FloatMatrixView returns_to_go;      // [time,1].
+    Span<const int64_t> timesteps;      // One episode timestep per row.
+    Span<const uint8_t> attention_mask; // Empty means all valid; otherwise binary [time].
+};
+struct TrajectoryControlPredictionsResult {
+    FloatMatrix states;
+    FloatMatrix actions;
+    FloatMatrix returns_to_go;
+};
+class ITrajectoryToControlPredictions {
+  public:
+    using TaskInterface = ITrajectoryToControlPredictions;
+    static constexpr std::string_view kTask = "trajectory_to_control_predictions";
+    virtual ~ITrajectoryToControlPredictions() = default;
+    // Stateless. All three heads retain the input row order and component widths.
+    // The family owns normalization, context padding, masks and prediction semantics.
+    virtual TrajectoryControlPredictionsResult run(const TrajectoryToControlPredictionsRequest&,
+                                                   ConfigView) = 0;
+};
+
 struct ImageStateObservation {
     ImageView image;
     Span<const float> state; // One ordered state vector, interpreted by the family.

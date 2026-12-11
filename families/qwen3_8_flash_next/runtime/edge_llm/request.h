@@ -7,10 +7,49 @@
 #include "families/qwen3_8_flash_next/runtime/edge_llm/contract.h"
 
 #include <nlohmann/json.hpp>
+#ifdef TRTMC_FLASH_NEXT_EDGE_0121
+#include <tensorrt_edgellm/runtime/decoding/dflashDecodeUtils.h>
+#endif
 #include <tensorrt_edgellm/runtime/llmRuntimeUtils.h>
 #include <tensorrt_edgellm/runtime/streaming.h>
 
 namespace trtmc::qwen3_8_flash_next::edge_llm {
+
+/// Keep the response budget tied to the Edge decoder selected for this request.
+class DecoderBudget {
+  public:
+    explicit DecoderBudget(const nlohmann::json& marker)
+        : speculative_(generation_capacity(marker)) {
+#ifdef TRTMC_FLASH_NEXT_EDGE_0121
+        target_ = marker.at("max_sequence_length").get<int>() - 1;
+        mtp_ = marker.at("execution_variant") == "mtp";
+#endif
+    }
+
+    int select(trt_edgellm::rt::LLMGenerationRequest& request) const {
+#ifdef TRTMC_FLASH_NEXT_EDGE_0121
+        // Chain MTP verifies greedily. DFlash2 chain supports dense top-p and
+        // bounded top-k sampling. Use the target decoder outside that support.
+        if (target_ != speculative_ &&
+            trt_edgellm::shouldUseNonGreedySampling(request.temperature, request.topK,
+                                                    request.topP) &&
+            (mtp_ || request.topK > trt_edgellm::rt::dflash_utils::kDFlash2MaxSamplingSupport)) {
+            request.disableSpecDecode = true;
+            return target_;
+        }
+#else
+        (void)request;
+#endif
+        return speculative_;
+    }
+
+  private:
+    int speculative_;
+#ifdef TRTMC_FLASH_NEXT_EDGE_0121
+    int target_;
+    bool mtp_;
+#endif
+};
 
 /// Validate complete responses before exposing any partial output, even early EOS.
 inline void validate_response(const trt_edgellm::rt::LLMGenerationResponse& response,
@@ -36,6 +75,9 @@ make_request(const std::string& prompt, const TextGenerationConfig& config, bool
     validate_generation(config);
     trt_edgellm::rt::LLMGenerationRequest request{};
     request.requests.resize(1);
+#ifdef TRTMC_FLASH_NEXT_EDGE_0121
+    request.requests.front().repetitionPenalty = config.repetition_penalty;
+#endif
     auto& messages = request.requests.front().messages;
     if (has_image && !config.use_chat_template)
         throw std::invalid_argument("Flash-Next image input requires its provider chat template");
