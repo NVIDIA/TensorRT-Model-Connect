@@ -8,6 +8,7 @@ const path = require('path');
 
 const TASKS = {
   audio_codec: ['Audio codec', 'Audio', null, ['encode-audio', 'decode-audio']],
+  audio_to_audio: ['Audio to audio', 'Audio', 'audio-to-audio', null],
   audio_features: ['Audio frame features', 'Audio', null, 'extract-audio-features'],
   multi_vector_retrieval: ['Multi-vector retrieval', 'Multimodal', 'feature-extraction', 'retrieve-embeddings'],
   video_language_generation: ['Video-language generation', 'Multimodal', 'video-text-to-text', 'describe-video'],

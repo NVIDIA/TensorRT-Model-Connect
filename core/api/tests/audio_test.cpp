@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 
 namespace {
 int failures;
@@ -76,6 +77,49 @@ void test_spectrogram(const std::filesystem::path& root, const trtmc::LoadOption
     values.clear();
     check(owned.samples()[0] == -2 && owned.samples()[5] == 1,
           "spectrogram audio owns PCM after request and temporary model destruction");
+    std::filesystem::remove(path);
+}
+
+void test_audio_to_audio(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
+    using namespace trtmc;
+    const auto path = root / "audio-to-audio.bundle";
+    write_bundle(path, "audio_to_audio");
+    const float pcm[] = {-0.25F, 0.5F, 0.75F, -0.5F};
+    const AudioView input{{pcm, 4}, 16000, 2};
+    const auto model = Model::load(path.string(), options);
+    const auto task = model.task<AudioToAudio>();
+    const auto fields = task.config_fields();
+    check(model.tasks().size() == 1 && !model.supports<SpeechToSpeechResponse>() &&
+              fields.size() == 1 && fields[0].name == "gain",
+          "audio conversion advertises its own contract and declared config");
+    auto output =
+        Model::load(path.string(), options).task<AudioToAudio>().run({input}, {{"gain", 0.5}});
+    const float expected[] = {-0.125F, 0.25F, 0.375F, -0.25F};
+    check(output.sample_rate() == 24000 && output.channels() == 2 && output.frame_count() == 2 &&
+              output.setup_ms() == 16 && output.inference_ms() == 1 &&
+              std::equal(std::begin(expected), std::end(expected), output.samples().begin()),
+          "audio conversion preserves channel order and returns owned PCM and actual metadata");
+    const float nan_pcm[] = {std::numeric_limits<float>::quiet_NaN(), 0.0F};
+    const float inf = std::numeric_limits<float>::infinity();
+    const float positive_inf_pcm[] = {inf, 0.0F};
+    const float negative_inf_pcm[] = {-inf, 0.0F};
+    for (const AudioView invalid :
+         {AudioView{{pcm, 3}, 16000, 2}, AudioView{{pcm, 4}, std::nullopt, 2},
+          AudioView{{}, 16000, 2}, AudioView{{nan_pcm, 2}, 16000, 2},
+          AudioView{{positive_inf_pcm, 2}, 16000, 2}, AudioView{{negative_inf_pcm, 2}, 16000, 2}}) {
+        check(rejects([&] { (void)task.run({invalid}); }, TRTMC_INVALID_ARGUMENT),
+              "audio conversion rejects invalid PCM before dispatch");
+    }
+    check(rejects([&] { (void)task.run({input}, {{"unknown", true}}); }, TRTMC_INVALID_CONFIG),
+          "audio conversion rejects undeclared config");
+    check(task.run({input}).inference_ms() == 1, "invalid requests never reach the family");
+    for (const char* mode : {"audio_to_audio_nonfinite_output", "audio_to_audio_empty_output"}) {
+        const auto bad_path = root / (std::string{mode} + ".bundle");
+        write_bundle(bad_path, mode);
+        const auto bad_task = Model::load(bad_path.string(), options).task<AudioToAudio>();
+        check(rejects([&] { (void)bad_task.run({input}); }, TRTMC_INTERNAL_ERROR), mode);
+        std::filesystem::remove(bad_path);
+    }
     std::filesystem::remove(path);
 }
 
@@ -595,6 +639,9 @@ int main(int argc, char** argv) {
     const auto model = trtmc::Model::load(full.string(), options);
     test_stateless(model, audio);
     test_spectrogram(root, options);
+    test_audio_to_audio(root, options);
+    check(!model.supports<trtmc::AudioToAudio>(),
+          "a family without an advertised PCM conversion Task does not expose it");
     check(!model.supports<trtmc::SpectrogramToAudio>(),
           "a family without an advertised spectrogram Task does not expose it");
     test_history(full.string(), options);
