@@ -298,7 +298,7 @@ def test_ordinary_cli_keeps_edge_selection_in_the_family(tmp_path, monkeypatch):
     def select(request, writer, native):
         assert callable(native)
         assert request.family == "internvl"
-        assert request.task == "vision_language_generation"
+        assert request.task == "images_text_to_text"
         seen.append(request)
         writer.set_header(family=request.family, task=request.task, backend=request.backend)
         writer.add_json("edge-test.json", {"family": request.family})
@@ -482,7 +482,7 @@ def test_declared_build_matches_legacy_request(tmp_path, monkeypatch, options):
     with pytest.raises(ValueError, match="unknown"):
         coerce_request(SimpleNamespace(**vars(captured[1]), unexpected_option=True))
     assert captured[0].family == "internvl"
-    assert captured[0].task == "vision_language_generation"
+    assert captured[0].task == "images_text_to_text"
     assert captured[0].precision == ("fp16" if options else "fp32")
     assert not output.exists()
     from families.internvl.edge_llm.builder import int4_plugin_version, UnavailableEdgeConfiguration

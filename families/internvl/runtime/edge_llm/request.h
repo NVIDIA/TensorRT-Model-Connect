@@ -5,11 +5,14 @@
 #pragma once
 
 #include "families/internvl/runtime/edge_llm/contract.h"
+#include "families/internvl/runtime/task_inputs.h"
 
 #ifdef TRTMC_INTERNVL_EDGE_012
+#include <tensorrt_edgellm/common/inputLimits.h>
 #include <tensorrt_edgellm/runtime/llmRuntimeUtils.h>
 #include <tensorrt_edgellm/runtime/streaming.h>
 #else
+#include <edgellm/cpp/common/inputLimits.h>
 #include <edgellm/cpp/runtime/llmRuntimeUtils.h>
 #include <edgellm/cpp/runtime/streaming.h>
 #endif
@@ -17,6 +20,16 @@
 
 namespace trtmc::internvl::edge_llm {
 
+// Raw text is passed directly to the released tokenizer. A templated request
+// instead carries the question as one message content item.
+inline void validate_borrowed_text(std::string_view value, bool image) {
+    const auto limit = image ? trt_edgellm::limits::security::kMaxMessageContentSizeBytes
+                             : trt_edgellm::limits::tokenizer::kMaxInputTextSizeBytes;
+    if (value.size() > limit)
+        throw internal::ConfigError("InternVL Edge text exceeds the SDK input size");
+    if (!value.empty() && !value.data())
+        throw std::invalid_argument("InternVL Edge text has no storage");
+}
 /// ByteLevel postprocessing only changes offsets; reject unqualified token-ID framing.
 inline void validate_raw_tokenizer(const nlohmann::json& tokenizer,
                                    const nlohmann::json& config = nlohmann::json::object()) {
@@ -69,6 +82,18 @@ make_request(const std::string& prompt, const TextGenerationConfig& config, bool
     request.topP = config.top_p;
     // Native accessor returns context, but explicit nonpositive request is the sentinel128.
     request.maxGenerateLength = config.max_new_tokens > 0 ? config.max_new_tokens : 128;
+    return request;
+}
+
+inline trt_edgellm::rt::LLMGenerationRequest make_token_request(Span<const int32_t> ids,
+                                                                const TextGenerationConfig& config,
+                                                                int input_limit, int capacity,
+                                                                int vocabulary) {
+    auto request = make_request("", config, false);
+    auto row = token_prefix(ids, input_limit, vocabulary);
+    validate_capacity(static_cast<int>(row.size()), input_limit, capacity,
+                      request.maxGenerateLength);
+    request.preTokenizedInputIds.emplace_back(std::move(row));
     return request;
 }
 

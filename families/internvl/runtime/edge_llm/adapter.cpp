@@ -5,6 +5,8 @@
 #include "families/internvl/runtime/edge_llm/adapter.h"
 
 #include "families/internvl/runtime/edge_llm/request.h"
+#include "families/internvl/runtime/task_inputs.h"
+#include "trtmc/internal/model.h"
 
 #include <NvInferRuntime.h>
 #include <algorithm>
@@ -34,6 +36,15 @@ namespace trtmc::internvl::edge_llm {
 namespace {
 using EdgeDataType = decltype(trt_edgellm::rt::Tensor{}.getDataType());
 namespace fs = std::filesystem;
+
+int positive_integer(const nlohmann::json& source, const char* key) {
+    const auto& v = source.at(key);
+    if (!v.is_number_integer() || (v.is_number_unsigned() && v.get<uint64_t>() > INT32_MAX) ||
+        (!v.is_number_unsigned() && (v.get<int64_t>() <= 0 || v.get<int64_t>() > INT32_MAX)) ||
+        v == 0)
+        throw std::runtime_error(std::string("Invalid InternVL Edge integer: ") + key);
+    return v.get<int>();
+}
 
 /// Turn CUDA failures into caller-visible load or inference errors.
 void check_cuda(cudaError_t result) {
@@ -181,19 +192,53 @@ void validate_bundle_tokenizer(const BundleReader& bundle) {
 }
 
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.
-class EdgeTask final : public ITextGeneration, public IVisionLanguageGeneration {
+class EdgeTask final : public ITextGeneration,
+                       public IVisionLanguageGeneration,
+                       public internal::IModel,
+                       public internal::ITextContinuation,
+                       public internal::IImagesTextToText {
   public:
-    EdgeTask(const BundleReader& bundle, const nlohmann::json& marker)
+    EdgeTask(const BundleReader& bundle, const nlohmann::json& marker, int capacity, int limit,
+             int vocabulary)
         : artifacts_(bundle, marker), plugin_(load_plugin()),
           runtime_(artifacts_.engine(), artifacts_.engine(),
                    std::unordered_map<std::string, std::string>{}, stream_.get(),
                    trt_edgellm::rt::ContextCacheConfig{}, artifacts_.checkpoint()),
-          capacity_(marker.at("max_sequence_length").get<int>()),
-          input_limit_(marker.at("max_input_length").get<int>()) {
+          capacity_(capacity), input_limit_(limit), vocabulary_(vocabulary),
+          primary_(bundle.info().task) {
         validate_bundle_tokenizer(bundle);
     }
 
-    const char* task() const noexcept override { return IVisionLanguageGeneration::kTask; }
+    const char* task() const noexcept override { return primary_.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::IImagesTextToText>(*this, sdk_fields),
+                internal::bind<internal::ITextContinuation>(*this, sdk_fields)};
+    }
+    TextResult run(const internal::TextContinuationRequest& input,
+                   internal::ConfigView options) override {
+        const auto cfg = task_config(options, default_max_new_tokens(), vocabulary_, true);
+        if (const auto* text = std::get_if<std::string_view>(&input.prefix)) {
+            validate_borrowed_text(*text, false);
+            return generate(std::string(*text), cfg);
+        }
+        const auto ids = std::get<Span<const int32_t>>(input.prefix);
+        if (ids.empty())
+            return {};
+        auto request = make_token_request(ids, cfg, input_limit_, capacity_, vocabulary_);
+        return complete(request);
+    }
+    TextResult run(const internal::ImagesTextToTextRequest& input,
+                   internal::ConfigView options) override {
+        const auto cfg = task_config(options, 128, vocabulary_, true);
+        const auto operands = image_prompt(input);
+        validate_borrowed_text(operands.prompt, true);
+        std::vector<uint8_t> owned;
+        const auto bytes = rgb_bytes(operands.image, owned);
+        auto request = make_request(std::string(operands.prompt), cfg, true);
+        attach_image(request, bytes, static_cast<int32_t>(operands.image.height),
+                     static_cast<int32_t>(operands.image.width));
+        return complete(request);
+    }
     std::int32_t default_max_new_tokens() const override {
         // Some profiles allow inputs up to the entire KV capacity. Reserve one
         // output token there; a prompt occupying every slot still fails validation.
@@ -213,12 +258,20 @@ class EdgeTask final : public ITextGeneration, public IVisionLanguageGeneration 
                         std::int32_t width, const TextGenerationConfig& config) override {
         auto bytes = image_bytes(pixels, height, width);
         auto request = make_request(prompt, config, !bytes.empty());
-        if (!bytes.empty()) {
-            trt_edgellm::rt::Tensor tensor({1, height, width, 3}, trt_edgellm::rt::DeviceType::kCPU,
-                                           EdgeDataType::kUINT8);
-            std::memcpy(tensor.rawPointer(), bytes.data(), bytes.size());
-            request.requests.front().imageBuffers.emplace_back(std::move(tensor));
-        }
+        if (!bytes.empty())
+            attach_image(request, {bytes.data(), bytes.size()}, height, width);
+        return complete(request);
+    }
+
+  private:
+    static void attach_image(trt_edgellm::rt::LLMGenerationRequest& request,
+                             Span<const uint8_t> pixels, int32_t height, int32_t width) {
+        trt_edgellm::rt::Tensor tensor({1, height, width, 3}, trt_edgellm::rt::DeviceType::kCPU,
+                                       EdgeDataType::kUINT8);
+        std::memcpy(tensor.rawPointer(), pixels.data(), pixels.size());
+        request.requests.front().imageBuffers.emplace_back(std::move(tensor));
+    }
+    TextResult complete(trt_edgellm::rt::LLMGenerationRequest& request) {
         const auto requested_budget = request.maxGenerateLength;
         std::lock_guard<std::mutex> lock(mutex_);
         try {
@@ -227,6 +280,9 @@ class EdgeTask final : public ITextGeneration, public IVisionLanguageGeneration 
                 throw std::runtime_error("InternVL Edge generation failed");
             // Actual media expansion plus ORIGINAL budget, even for early EOS.
             validate_response(response, input_limit_, capacity_, requested_budget);
+            if (std::any_of(response.outputIds.front().begin(), response.outputIds.front().end(),
+                            [&](auto id) { return id < 0 || id >= vocabulary_; }))
+                throw std::runtime_error("InternVL Edge returned an out-of-vocabulary token");
             check_cuda(cudaStreamSynchronize(stream_.get()));
             return {std::move(response.outputTexts.front()), std::move(response.outputIds.front())};
         } catch (...) {
@@ -244,6 +300,8 @@ class EdgeTask final : public ITextGeneration, public IVisionLanguageGeneration 
     trt_edgellm::rt::LLMInferenceRuntime runtime_;
     int capacity_;
     int input_limit_;
+    int vocabulary_;
+    std::string primary_;
     std::mutex mutex_;
 };
 } // namespace
@@ -266,10 +324,9 @@ ITask* create(const BundleReader& bundle) {
 #else
     const bool language_fp8 = false;
 #endif
-    if (marker.at("version") != 1 || !compatible ||
-        marker.at("max_sequence_length").get<int>() <= 1 ||
-        marker.at("max_input_length").get<int>() <= 0 ||
-        marker.at("max_input_length").get<int>() > marker.at("max_sequence_length").get<int>() ||
+    const auto capacity = positive_integer(marker, "max_sequence_length"),
+               input_limit = positive_integer(marker, "max_input_length");
+    if (marker.at("version") != 1 || !compatible || capacity <= 1 || input_limit > capacity ||
         marker.at("max_batch_size") != 1 || marker.at("precision") != "fp16" ||
         (marker.at("weight_format") != "fp16" && !language_fp8 &&
          !(marker.at("weight_format") == "int4_awq" && packed_flow)) ||
@@ -277,8 +334,14 @@ ITask* create(const BundleReader& bundle) {
         marker.at("component_weight_formats").at("visual") != "fp16" ||
         marker.at("visual_image_tokens") != 256 || !marker.at("artifacts").is_array())
         throw std::runtime_error("Invalid InternVL Edge bundle contract");
+    const auto checkpoint_bytes = bundle.read_section("edge_llm/checkpoint/config.json");
+    const auto checkpoint = nlohmann::json::parse(checkpoint_bytes.begin(), checkpoint_bytes.end());
+    const auto& text = checkpoint.contains("text_config")  ? checkpoint.at("text_config")
+                       : checkpoint.contains("llm_config") ? checkpoint.at("llm_config")
+                                                           : checkpoint;
+    const int vocabulary = positive_integer(text, "vocab_size");
     validate_target(marker.at("target"));
-    return new EdgeTask(bundle, marker);
+    return new EdgeTask(bundle, marker, capacity, input_limit, vocabulary);
 }
 
 } // namespace trtmc::internvl::edge_llm
