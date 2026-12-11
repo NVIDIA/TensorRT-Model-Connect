@@ -47,18 +47,18 @@ def selected(config, case_name):
 
 @pytest.fixture(scope="module")
 def checkpoint():
-    explicit = os.environ.get("TRTMC_COLULTRAVBERT_MODEL_DIR")
-    if explicit:
-        snapshot = Path(explicit).resolve()
-    else:
-        from huggingface_hub import snapshot_download
+    from huggingface_hub import snapshot_download
 
-        snapshot = Path(snapshot_download(
+    snapshot = Path(
+        snapshot_download(
             MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )).resolve()
-    if not snapshot.is_dir() or snapshot.name != MANIFEST["hf_revision"]:
-        raise ValueError(f"ColUltraVBERT E2E requires checkpoint revision {MANIFEST['hf_revision']}")
+        )
+    ).resolve()
+    explicit = os.environ.get("TRTMC_COLULTRAVBERT_MODEL_DIR")
+    if explicit and Path(explicit).resolve() != snapshot:
+        raise ValueError(f"ColUltraVBERT E2E requires the cached snapshot {snapshot}")
     return snapshot
+
 
 
 @pytest.fixture(scope="module")
