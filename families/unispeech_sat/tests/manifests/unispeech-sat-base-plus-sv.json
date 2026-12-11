@@ -6,7 +6,6 @@
   "hf_revision": "a492b4bf41b1bd2fa6e6d07c6eae573b3f711b66",
   "bundle": "unispeech-sat.bundle",
   "precision": "fp32",
-  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "unispeech-sat-xvector",

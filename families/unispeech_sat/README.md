@@ -8,8 +8,9 @@ projection.
 The initial single-GPU profile accepts one mono 16 kHz PCM float32 utterance,
 from 8,000 through 160,000 samples, with values in [-1, 1]. The checkpoint
 uses the waveform's original scale. The result contains the raw embedding
-and a checkpoint weight fingerprint as its embedding-space identifier.
-Applications can apply cosine similarity within that space.
+with an empty embedding-space identifier because the local checkpoint has
+no canonical space identifier. Applications can compare vectors they
+know were produced by the same model and configuration.
 
 The manifest pins the checkpoint revision and compares the native SDK
 vectors and their pairwise cosine score with the upstream Transformers

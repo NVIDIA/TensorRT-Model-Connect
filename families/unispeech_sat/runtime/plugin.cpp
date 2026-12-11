@@ -23,7 +23,6 @@ struct Profile {
     std::size_t min_samples;
     std::size_t max_samples;
     std::int64_t dim;
-    std::string embedding_space;
 };
 
 class Pipeline final : public internal::IModel, public internal::IAudioToSpeakerEmbedding {
@@ -32,7 +31,7 @@ class Pipeline final : public internal::IModel, public internal::IAudioToSpeaker
         : engine_(std::move(engine)), profile_(std::move(profile)) {
         if (!engine_ || !engine_->ok() || profile_.rate != 16000 || profile_.min_samples < 5200 ||
             profile_.max_samples < profile_.min_samples || profile_.max_samples > 160000 ||
-            profile_.dim != 512 || profile_.embedding_space.empty()) {
+            profile_.dim != 512) {
             throw std::runtime_error("Invalid UniSpeech-SAT bundle profile");
         }
     }
@@ -77,7 +76,7 @@ class Pipeline final : public internal::IModel, public internal::IAudioToSpeaker
                          [](float value) { return std::isfinite(value); })) {
             throw std::runtime_error("UniSpeech-SAT returned a nonfinite embedding");
         }
-        return {{values, values + profile_.dim}, profile_.embedding_space, "statistics", "none"};
+        return {{values, values + profile_.dim}, "", "statistics", "none"};
     }
 
   private:
@@ -92,9 +91,11 @@ class Pipeline final : public internal::IModel, public internal::IAudioToSpeaker
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     using trtmc::unispeech_sat::Pipeline;
     using trtmc::unispeech_sat::Profile;
-    if (context.kv_cache_size_bytes != 0 ||
-        context.reader.info().task != trtmc::internal::IAudioToSpeakerEmbedding::kTask) {
-        throw std::invalid_argument("Invalid UniSpeech-SAT Task or KV cache configuration");
+    if (context.kv_cache_size_bytes != 0) {
+        throw std::invalid_argument("unispeech_sat does not support --kv-cache-size");
+    }
+    if (context.reader.info().task != trtmc::internal::IAudioToSpeakerEmbedding::kTask) {
+        throw std::invalid_argument("Invalid UniSpeech-SAT Task");
     }
     const auto metadata = context.reader.read_section("runtime.json");
     const auto profile = nlohmann::json::parse(metadata.begin(), metadata.end());
@@ -106,6 +107,5 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
                         Profile{profile.at("sample_rate").get<std::uint32_t>(),
                                 profile.at("min_samples").get<std::size_t>(),
                                 profile.at("max_samples").get<std::size_t>(),
-                                profile.at("embedding_dim").get<std::int64_t>(),
-                                profile.at("embedding_space").get<std::string>()});
+                                profile.at("embedding_dim").get<std::int64_t>()});
 }
