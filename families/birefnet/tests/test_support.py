@@ -27,8 +27,8 @@ def test_lite_checkpoint_resolves_one_owner_without_a_model_type_or_pipeline_ind
     assert metadata.model_type == "" and metadata.model_index == {}
     family, support = resolve_family(metadata)
     assert family == "birefnet"
-    assert support.tasks == ("segmentation",)
-    assert support.default_task == "segmentation"
+    assert support.tasks == ("image_to_semantic_segmentation",)
+    assert support.default_task == "image_to_semantic_segmentation"
 
 
 def test_an_unrelated_segmenter_is_not_claimed():
