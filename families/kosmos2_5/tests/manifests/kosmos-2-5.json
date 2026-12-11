@@ -1,0 +1,16 @@
+{
+  "name": "kosmos-2-5-document-features",
+  "hf_id": "microsoft/kosmos-2.5",
+  "hf_revision": "ec3c8051b697166514a31d646cfa36d6ef4c93d7",
+  "family": "kosmos2_5",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "kosmos-2-5-document-features.bundle",
+  "testcases": [
+    {
+      "name": "kosmos-2-5-document-features",
+      "premerge": true
+    }
+  ]
+}
