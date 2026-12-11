@@ -34,9 +34,22 @@ def local_checkpoint_or_skip(*, allow_patterns=None):
     import pytest
 
     try:
-        return resolve_checkpoint(allow_patterns=allow_patterns)
+        root = resolve_checkpoint(allow_patterns=allow_patterns)
     except LocalEntryNotFoundError:
         pytest.skip("requires the pinned Qwen3-Coder-Next checkpoint in the local Hub cache")
+    if os.environ.get("TRTMC_QWEN3_NEXT_CHECKPOINT"):
+        return root
+    if allow_patterns:
+        if any(not any(path.is_file() for path in root.glob(pattern)) for pattern in allow_patterns):
+            pytest.skip("the pinned Qwen3-Coder-Next cache lacks requested files")
+    else:
+        index = root / "model.safetensors.index.json"
+        if not (root / "config.json").is_file() or not index.is_file():
+            pytest.skip("the pinned Qwen3-Coder-Next cache lacks model metadata")
+        shards = set(json.loads(index.read_text())["weight_map"].values())
+        if not shards or any(not (root / name).is_file() for name in shards):
+            pytest.skip("the pinned Qwen3-Coder-Next cache lacks model weights")
+    return root
 
 
 def assert_pinned_checkpoint(directory, selected=None):

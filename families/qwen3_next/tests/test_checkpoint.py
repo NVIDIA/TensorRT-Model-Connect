@@ -3,9 +3,11 @@
 """Qualification rejects mismatched checkpoint and prebuilt-bundle provenance."""
 
 import copy
+import json
 
 import pytest
 
+from families.qwen3_next.tests import checkpoint
 from families.qwen3_next.tests.checkpoint import (
     assert_bundle_checkpoint, assert_pinned_checkpoint, manifest,
 )
@@ -87,3 +89,20 @@ def test_layer_revision_check_precedes_engine_construction(tmp_path, monkeypatch
     monkeypatch.setenv("TRTMC_QWEN3_NEXT_CHECKPOINT", str(path))
     with pytest.raises(AssertionError, match="pinned checkpoint"):
         test_checkpoint_layer(0)
+
+
+def test_optional_checkpoint_requires_the_assets_selected_by_each_test(tmp_path, monkeypatch):
+    monkeypatch.delenv("TRTMC_QWEN3_NEXT_CHECKPOINT", raising=False)
+    monkeypatch.setattr(checkpoint, "resolve_checkpoint", lambda **_: tmp_path)
+    (tmp_path / "tokenizer.json").write_text("{}")
+    assert checkpoint.local_checkpoint_or_skip(allow_patterns=["tokenizer.json"]) == tmp_path
+    with pytest.raises(pytest.skip.Exception, match="lacks model metadata"):
+        checkpoint.local_checkpoint_or_skip()
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"model.weight": "model.safetensors"}})
+    )
+    with pytest.raises(pytest.skip.Exception, match="lacks model weights"):
+        checkpoint.local_checkpoint_or_skip()
+    (tmp_path / "model.safetensors").touch()
+    assert checkpoint.local_checkpoint_or_skip() == tmp_path
