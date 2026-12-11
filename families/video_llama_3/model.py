@@ -74,7 +74,8 @@ def build_engine(weights, cfg, *, verbose=False):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
-    settings.builder_optimization_level = 3
+    # Higher optimization selected tactics that exceed the FP32 feature tolerance.
+    settings.builder_optimization_level = 0
     settings.clear_flag(trt.BuilderFlag.TF32)
     width, heads, patch = (cfg[k] for k in ("hidden_size", "num_attention_heads", "patch_size"))
     size = 224
