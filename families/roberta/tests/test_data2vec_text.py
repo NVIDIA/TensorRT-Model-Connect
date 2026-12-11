@@ -7,6 +7,7 @@ import json
 
 import numpy as np
 import pytest
+from packaging.version import Version
 
 from families.roberta import model, support
 from families.roberta.config import ModelConfig
@@ -38,8 +39,16 @@ def test_multiple_encoder_roots_are_rejected():
         model._detect_prefix(_ReaderCollection([reader]))
 
 
-def test_original_torch_checkpoint_matches_safetensors_mapping(tmp_path):
-    import torch
+@pytest.fixture
+def torch_for_bin_checkpoint():
+    torch = pytest.importorskip("torch")
+    if Version(torch.__version__) < Version("2.10"):
+        pytest.skip("Data2VecText .bin loading requires PyTorch 2.10 or newer")
+    return torch
+
+
+def test_original_torch_checkpoint_matches_safetensors_mapping(tmp_path, torch_for_bin_checkpoint):
+    torch = torch_for_bin_checkpoint
     from safetensors.numpy import load_file
     from .test_quantization import _write_tiny_roberta
 
@@ -58,10 +67,18 @@ def test_original_torch_checkpoint_matches_safetensors_mapping(tmp_path):
         np.testing.assert_array_equal(value, expected[name])
 
 
-def test_non_tensor_state_is_rejected(tmp_path):
-    import torch
+def test_non_tensor_state_is_rejected(tmp_path, torch_for_bin_checkpoint):
+    torch = torch_for_bin_checkpoint
 
     path = tmp_path / "pytorch_model.bin"
     torch.save({"metadata": "not a weight"}, path)
     with pytest.raises(ValueError, match="tensor state dictionary"):
         model._TorchReader(path)
+
+
+
+def test_old_torch_is_rejected_before_reading_checkpoint(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch, "__version__", "2.9.0")
+    with pytest.raises(RuntimeError, match=r"require PyTorch 2.10 or newer"):
+        model._TorchReader(tmp_path / "pytorch_model.bin")

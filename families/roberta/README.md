@@ -31,12 +31,13 @@ not qualify checkpoint inference, model quality or performance.
 ## Runtime input capacity
 
 `facebook/data2vec-text-base` uses this family's absolute-position, post-norm
-encoder through the `encoding` Task, which returns its final CLS features.
+encoder through the `encoding` Task only, returning its final CLS features.
 The original unprefixed `pytorch_model.bin` requires PyTorch 2.10 or newer.
 Install it separately before building a bundle from the original checkpoint.
 The equivalent safetensors checkpoint does not require PyTorch for weight loading.
-The pinned FP32 E2E cases cover plain and Unicode text and check both cosine
-similarity and absolute error against `Data2VecTextModel`.
+The pinned E2E cases use an FP32, 64-token profile validated on B200. They cover
+plain and Unicode text and check cosine similarity and absolute error against
+`Data2VecTextModel`.
 
 A fixed-sequence bundle accepts at most the number of token IDs declared by its
 `input_ids` engine binding. The limit includes tokenizer-added special tokens.
