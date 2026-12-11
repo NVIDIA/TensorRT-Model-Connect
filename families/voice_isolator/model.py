@@ -25,12 +25,8 @@ def _load_checkpoint(checkpoint):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("voice_isolator does not support dynamic_kv_cache")
-    if (
-        request.task != "speech_to_speech"
-        or request.backend != "trt"
-        or request.precision != "fp32"
-    ):
-        raise ValueError("voice_isolator supports only fp32 speech_to_speech on TensorRT")
+    if request.task != "audio_to_audio" or request.backend != "trt" or request.precision != "fp32":
+        raise ValueError("voice_isolator supports only fp32 audio_to_audio on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1

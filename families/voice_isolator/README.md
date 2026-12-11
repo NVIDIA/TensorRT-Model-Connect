@@ -2,17 +2,15 @@
 
 This family implements foreground voice isolation for the published offline
 `inworld/voice-isolator` checkpoint. It exposes the public native
-`trtmc::ISpeechToSpeech` Task and returns mono float PCM.
+`trtmc::AudioToAudio` Task and returns mono float PCM.
 
 ## Supported profile
 
 * Checkpoint: `inworld/voice-isolator@9b0285b3fe8403aa8e2f1dbb2165a80a4294c970`,
   `denoiser.safetensors`, 64,047,112 parameters.
 * FP32 TensorRT, batch one, tensor/context parallel size one.
-* Exactly 384,000 finite mono samples in `[-1,1]`, 48,000 Hz, one 8-second
-  offline window. An input rate of zero selects the bundle's 48,000 Hz rate.
-* `SpeechToSpeechConfig` must retain its defaults. This deterministic model
-  has no token-generation, seed or tail-frame options.
+* Exactly 384,000 finite mono samples in `[-1,1]`, with an explicit 48,000 Hz
+  rate, one 8-second offline window.
 
 Other lengths, streaming/realtime checkpoints, multichannel audio, resampling,
 long-clip overlap processing, quantization and mixed precision are rejected
@@ -47,15 +45,16 @@ build(
         model_dir=Path("/models/voice-isolator"),
         output_path=Path("voice-isolator.bundle"),
         family="voice_isolator",
-        task="speech_to_speech",
+        task="audio_to_audio",
         precision="fp32",
     )
 )
 ```
 
 Build `trtmc_model_voice_isolator` and the TensorRT backend using the source
-build guide. Load the bundle with `trtmc::load_task`, cast to
-`trtmc::ISpeechToSpeech`, and call `speak(samples, 384000, {}, 48000)`.
+build guide. Load the bundle with `trtmc::Model::load` and call
+`model.task<trtmc::AudioToAudio>().run(...)` with 384,000 mono samples and an
+explicit 48,000 Hz rate.
 Calls on one Task are serialized; each call starts with fresh Mamba state.
 
 The native frontend computes the centered periodic-Hann STFT, the TensorRT

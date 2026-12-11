@@ -468,7 +468,7 @@ bool dispatch_sdk_audio(const Command& command, const Model& model, std::string_
         const auto audio = read_audio(require_option(command, "--input"));
         const auto task = model.task<SpeechToSpeechResponse>();
         const auto config =
-            detail::task_config(command, task.config_fields(), {"--input", "--output"});
+            detail::task_config(command, task.config_fields(), {"--input", "--output", "--seed"});
         write_audio(task.run({audio_view(audio)}, config), require_option(command, "--output"),
                     output);
         return true;

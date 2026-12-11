@@ -9,7 +9,7 @@
   ],
   "bundle": "personaplex-7b-fp8.bundle",
   "family": "personaplex",
-  "task": "speech_to_speech",
+  "task": "speech_to_speech_response",
   "precision": "fp16",
   "testcases": [
     {

@@ -21,17 +21,21 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> module) : module_(std::move(modul
         throw std::invalid_argument("voice_isolator invalid offline engine geometry or dtype");
 }
 
-AudioResult Pipeline::speak(const float* audio, std::int32_t samples,
-                            const SpeechToSpeechConfig& config, std::int32_t sample_rate) {
-    if (!audio || samples != 384000 || (sample_rate != 0 && sample_rate != 48000) ||
-        config.max_new_tokens != 128 || config.seed != -1 || config.tail_frames != 0)
-        throw std::invalid_argument("voice_isolator requires exactly 384000 mono samples at 48000 "
-                                    "Hz and default generation options");
-    if (!std::all_of(audio, audio + samples,
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::IAudioToAudio>(*this)};
+}
+
+internal::AudioResult Pipeline::run(const internal::AudioToAudioRequest& request,
+                                    internal::ConfigView) {
+    const auto& audio = request.audio.samples;
+    if (audio.size() != 384000 || request.audio.sample_rate != 48000 || request.audio.channels != 1)
+        throw std::invalid_argument("voice_isolator requires exactly 384000 mono samples at "
+                                    "48000 Hz");
+    if (!std::all_of(audio.begin(), audio.end(),
                      [](float x) { return std::isfinite(x) && std::abs(x) <= 1.0F; }))
         throw std::invalid_argument("voice_isolator requires finite normalized PCM in [-1,1]");
     const std::lock_guard lock(mutex_);
-    auto spectrum = stft(audio, samples, 2048, 480);
+    auto spectrum = stft(audio.data(), static_cast<std::int32_t>(audio.size()), 2048, 480);
     Tensor input;
     input.data = spectrum.data();
     input.shape = {1, 1025, 801, 2};
@@ -47,13 +51,13 @@ AudioResult Pipeline::speak(const float* audio, std::int32_t samples,
         throw std::runtime_error("voice_isolator nonfinite decoder output");
     const std::vector<float> raw(values, values + count);
     AudioResult result;
-    result.samples = render(audio, samples, spectrum, raw, 2048, 480);
+    result.samples =
+        render(audio.data(), static_cast<std::int32_t>(audio.size()), spectrum, raw, 2048, 480);
     if (!std::all_of(result.samples.begin(), result.samples.end(),
                      [](float x) { return std::isfinite(x); }))
         throw std::runtime_error("voice_isolator nonfinite PCM output");
-    result.num_samples = samples;
     result.sample_rate = 48000;
-    result.num_channels = 1;
+    result.channels = 1;
     return result;
 }
 } // namespace trtmc::voice_isolator

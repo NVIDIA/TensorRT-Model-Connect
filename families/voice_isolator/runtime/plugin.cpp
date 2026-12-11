@@ -10,6 +10,8 @@
 #include <stdexcept>
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::IAudioToAudio::kTask)
+        throw std::invalid_argument("voice_isolator requires the audio_to_audio task");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("voice_isolator does not support --kv-cache-size");
     auto section = [&](const char* name) {

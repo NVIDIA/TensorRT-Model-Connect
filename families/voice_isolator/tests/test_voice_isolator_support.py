@@ -11,8 +11,8 @@ def test_official_snapshot_sentinels():
     support = describe(
         ModelMetadata({}, {}, ("denoiser.safetensors", "denoiser_realtime.safetensors"))
     )
-    assert support.tasks == ("speech_to_speech",)
-    assert support.default_task == "speech_to_speech"
+    assert support.tasks == ("audio_to_audio",)
+    assert support.default_task == "audio_to_audio"
     assert support.default_precision == "fp32"
 
 

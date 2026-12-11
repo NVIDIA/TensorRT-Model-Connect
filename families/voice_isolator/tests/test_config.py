@@ -51,7 +51,7 @@ def test_missing_configuration_is_not_a_default():
     [
         ("precision", "bf16"),
         ("backend", "trt_rtx"),
-        ("task", "audio_generation"),
+        ("task", "speech_to_speech"),
         ("max_batch_size", 2),
         ("tensor_parallel_size", 2),
         ("context_parallel_size", 2),
@@ -69,7 +69,7 @@ def test_build_options_are_explicitly_rejected(option, value):
     from families.voice_isolator.model import build
 
     request = BuildRequest(
-        Path("model"), Path("output.bundle"), "voice_isolator", "speech_to_speech", "fp32"
+        Path("model"), Path("output.bundle"), "voice_isolator", "audio_to_audio", "fp32"
     )
     error = NotImplementedError if option == "dynamic_kv_cache" else ValueError
     with pytest.raises(error, match="voice_isolator"):
@@ -80,7 +80,7 @@ def test_default_request_reaches_checkpoint_loading():
     from families.voice_isolator.model import build
 
     request = BuildRequest(
-        Path("model"), Path("output.bundle"), "voice_isolator", "speech_to_speech", "fp32"
+        Path("model"), Path("output.bundle"), "voice_isolator", "audio_to_audio", "fp32"
     )
     with pytest.raises(FileNotFoundError):
         build(request, None)

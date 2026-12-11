@@ -22,6 +22,6 @@ if(TRTMC_BUILD_TESTS)
   add_executable(voice_isolator_e2e
     ${PROJECT_SOURCE_DIR}/families/voice_isolator/tests/cpp/e2e_consumer.cpp)
   target_link_libraries(voice_isolator_e2e PRIVATE
-    trtmc_runtime nlohmann_json::nlohmann_json Threads::Threads)
+    trtmc_runtime trtmc_c nlohmann_json::nlohmann_json Threads::Threads)
   set_target_properties(voice_isolator_e2e PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()

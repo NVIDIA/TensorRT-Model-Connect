@@ -2,7 +2,6 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "trtmc/runtime/family_loader.h"
 
 #include <fstream>
 #include <future>
@@ -10,6 +9,7 @@
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <trtmc/audio.hpp>
 
 int main(int argc, char** argv) {
     try {
@@ -20,10 +20,10 @@ int main(int argc, char** argv) {
         if (!requests.is_array() || requests.empty() || requests.size() > 8)
             throw std::invalid_argument(
                 "voice_isolator fixture count must be between one and eight");
-        auto loaded = trtmc::load_task(argv[1], argv[2]);
-        auto* task = dynamic_cast<trtmc::ISpeechToSpeech*>(loaded.get());
-        if (!task || std::string(task->task()) != "speech_to_speech")
-            throw std::runtime_error("voice_isolator does not expose ISpeechToSpeech");
+        trtmc::LoadOptions options;
+        options.runtime_root = argv[2];
+        auto model = trtmc::Model::load(argv[1], options);
+        const auto task = model.task<trtmc::AudioToAudio>();
         std::vector<std::vector<float>> audio;
         for (const auto& request : requests) {
             std::vector<float> samples(384000);
@@ -33,10 +33,9 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("voice_isolator invalid PCM fixture length");
             audio.push_back(std::move(samples));
         }
-        for (int kind = 0; kind < 8; ++kind) {
+        for (int kind = 0; kind < 7; ++kind) {
             auto samples = audio[0];
-            auto config = trtmc::SpeechToSpeechConfig{};
-            int count = 384000, rate = 48000;
+            int count = 384000, rate = 48000, channels = 1;
             const float* pointer = samples.data();
             switch (kind) {
             case 0:
@@ -55,45 +54,45 @@ int main(int argc, char** argv) {
                 samples[0] = 1.01F;
                 break;
             case 5:
-                config.seed = 42;
+                rate = 0;
                 break;
             case 6:
-                config.tail_frames = 1;
-                break;
-            case 7:
-                config.max_new_tokens = 1;
+                channels = 2;
                 break;
             }
             bool rejected = false;
             try {
-                (void)task->speak(pointer, count, config, rate);
-            } catch (const std::invalid_argument&) {
+                (void)task.run({{{pointer, static_cast<std::size_t>(count)},
+                                 static_cast<std::uint32_t>(rate),
+                                 static_cast<std::uint32_t>(channels)}});
+            } catch (const trtmc::Error& error) {
+                if (error.code() != TRTMC_INVALID_ARGUMENT)
+                    throw;
                 rejected = true;
             }
             if (!rejected)
                 throw std::runtime_error("voice_isolator accepted an unsupported request");
         }
-        std::vector<std::future<trtmc::AudioResult>> pending;
+        std::vector<std::future<trtmc::AudioGenerationResult>> pending;
         for (std::size_t i = 0; i < audio.size(); ++i)
             pending.push_back(std::async(std::launch::async, [&, i] {
-                return task->speak(audio[i].data(), static_cast<std::int32_t>(audio[i].size()), {},
-                                   48000);
+                return task.run({{{audio[i].data(), audio[i].size()}, 48000, 1}});
             }));
         nlohmann::json results = nlohmann::json::array();
         for (std::size_t i = 0; i < audio.size(); ++i) {
             auto result = pending[i].get();
-            if (result.samples.size() != 384000 || result.num_samples != 384000 ||
-                result.sample_rate != 48000 || result.num_channels != 1)
+            if (result.samples().size() != 384000 || result.frame_count() != 384000 ||
+                result.sample_rate() != 48000 || result.channels() != 1)
                 throw std::runtime_error("voice_isolator changed waveform geometry");
             const auto path = requests.at(i).at("output").get<std::string>();
             std::ofstream file(path, std::ios::binary);
-            file.write(reinterpret_cast<const char*>(result.samples.data()),
-                       result.samples.size() * sizeof(float));
+            file.write(reinterpret_cast<const char*>(result.samples().data()),
+                       result.samples().size() * sizeof(float));
             if (!file)
                 throw std::runtime_error("voice_isolator cannot write PCM receipt");
-            results.push_back({{"samples", result.num_samples},
-                               {"sample_rate", result.sample_rate},
-                               {"channels", result.num_channels},
+            results.push_back({{"samples", result.samples().size()},
+                               {"sample_rate", result.sample_rate()},
+                               {"channels", result.channels()},
                                {"output", path}});
         }
         std::cout << results.dump() << '\n';

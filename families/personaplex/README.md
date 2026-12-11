@@ -1,7 +1,7 @@
 # PersonaPlex
 
 This family builds NVIDIA PersonaPlex (`nvidia/personaplex-7b-v1` in the
-manifests) for `speech_to_speech`: a full-duplex speech model with a 7B
+manifests) for `speech_to_speech_response`: a full-duplex speech model with a 7B
 temporal transformer (32 layers, hidden 4096, SwiGLU MLP 11264) that runs one
 step per 80 ms audio frame, a small depth transformer (16 engines, one per
 audio codebook) and the Mimi audio encoder and decoder. The manifests build

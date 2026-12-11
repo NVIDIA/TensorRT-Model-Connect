@@ -19,7 +19,7 @@ from tensorrt_model_connect import BuildRequest, build
 from .official_reference import generate as generate_official_reference
 
 FAMILY = "personaplex"
-TASKS = frozenset({"speech_to_speech"})
+TASKS = frozenset({"speech_to_speech_response"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"

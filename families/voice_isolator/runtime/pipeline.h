@@ -4,18 +4,19 @@
  */
 #pragma once
 
+#include "trtmc/internal/audio.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <mutex>
 
 namespace trtmc::voice_isolator {
-class Pipeline final : public ISpeechToSpeech {
+class Pipeline final : public internal::IModel, public internal::IAudioToAudio {
   public:
     explicit Pipeline(std::unique_ptr<ITrtModule> module);
-    AudioResult speak(const float* audio, std::int32_t samples,
-                      const SpeechToSpeechConfig& config = {},
-                      std::int32_t sample_rate = 0) override;
+    const char* task() const noexcept override { return internal::IAudioToAudio::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    internal::AudioResult run(const internal::AudioToAudioRequest&, internal::ConfigView) override;
 
   private:
     std::unique_ptr<ITrtModule> module_;
