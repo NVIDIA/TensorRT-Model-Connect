@@ -9,7 +9,7 @@ int main() {
     const float expected[]{1.364992297F, -.3965239753F, .0044985262F, -.5806130553F};
     auto actual = trtmc::motif_video::initial_noise(7, 4);
     for (size_t i = 0; i < 4; ++i)
-        if (std::abs(actual[i] - expected[i]) > 2e-7F)
+        if (!(std::abs(actual[i] - expected[i]) <= 2e-7F))
             return 1;
     if (trtmc::motif_video::initial_noise(8, 4) == actual)
         return 1;
@@ -29,7 +29,7 @@ int main() {
             conditional[i] = (static_cast<int>(i % 17) - 8) * .125F + step * .03125F;
         auto guided = trtmc::motif_video::adaptive_guidance(conditional, unconditional, state);
         for (size_t j = 0; j < 6; ++j)
-            if (std::abs(guided[probes[j]] - guidance_expected[step][j]) > 2e-6F)
+            if (!(std::abs(guided[probes[j]] - guidance_expected[step][j]) <= 2e-6F))
                 return 1;
     }
     return 0;

@@ -6,6 +6,7 @@
 #include "families/motif_video/runtime/tokenizer.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <climits>
 #include <cstdio>
@@ -659,6 +660,8 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     std::string token_for_id(int32_t id) const override {
+        if (const auto it = mAddedIdToToken.find(id); it != mAddedIdToToken.end())
+            return it->second;
         if (id >= 0 && static_cast<size_t>(id) < mVocab.size()) {
             return mVocab[id];
         }
@@ -710,7 +713,8 @@ class BpeTokenizer final : public ITokenizer {
     std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos) const {
         int32_t best_id = -1;
         size_t best_len = 0;
-        for (const auto& [content, id] : mAddedTokenPatterns) {
+        for (const auto& [content, id] :
+             mAddedTokenPatterns[static_cast<unsigned char>(text[pos])]) {
             if (pos + content.size() <= text.size() && content.size() > best_len &&
                 text.compare(pos, content.size(), content) == 0) {
                 best_id = id;
@@ -722,7 +726,7 @@ class BpeTokenizer final : public ITokenizer {
 
     std::vector<Segment> split_added_tokens(const std::string& text) const {
         std::vector<Segment> segments;
-        if (mAddedTokenPatterns.empty()) {
+        if (mAddedIdToToken.empty()) {
             segments.push_back({text, -1});
             return segments;
         }
@@ -866,9 +870,7 @@ class BpeTokenizer final : public ITokenizer {
         for (int32_t id : ids) {
             if (mSpecialIds.count(id))
                 continue;
-            if (id >= 0 && static_cast<size_t>(id) < mVocab.size()) {
-                joined += mVocab[id];
-            }
+            joined += token_for_id(id);
         }
         return joined;
     }
@@ -1130,15 +1132,13 @@ class BpeTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
-
-            if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
-                mVocab.resize(static_cast<size_t>(id) + 1);
-            }
-            if (id >= 0) {
-                mVocab[id] = content;
-                mTokenToId[content] = id;
-            }
+            const auto& raw_id = tok.at("id");
+            const uint64_t vocab_limit = 262144;
+            if (!raw_id.is_number_integer() || raw_id.get<uint64_t>() >= vocab_limit)
+                throw std::invalid_argument("invalid added token ID");
+            const auto id = raw_id.get<int32_t>();
+            mAddedIdToToken[id] = content;
+            mTokenToId[content] = id;
 
             if (tok.value("special", false)) {
                 mSpecialTokens[content] = id;
@@ -1150,11 +1150,10 @@ class BpeTokenizer final : public ITokenizer {
             // matching during encode, matching HuggingFace's AddedToken behavior.
             // The special flag only controls decode filtering (mSpecialIds) and
             // post_processor BOS/EOS insertion.
-            mAddedTokenPatterns.push_back({content, id});
+            if (!content.empty())
+                mAddedTokenPatterns[static_cast<unsigned char>(content.front())].emplace_back(
+                    content, id);
         }
-        // Sort by length descending for longest-match-first
-        std::sort(mAddedTokenPatterns.begin(), mAddedTokenPatterns.end(),
-                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     }
 
     // Parse digit group size from regex pattern like \p{N}{1,3} → 3.
@@ -1501,6 +1500,7 @@ class BpeTokenizer final : public ITokenizer {
     // ─── Data members ───
 
     std::vector<std::string> mVocab;
+    std::unordered_map<int32_t, std::string> mAddedIdToToken;
     std::unordered_map<std::string, int32_t> mTokenToId;
 
     struct PairHash {
@@ -1518,7 +1518,7 @@ class BpeTokenizer final : public ITokenizer {
     int32_t mEosId = -1;
 
     // Non-special added tokens: matched before pre-tokenization (longest first)
-    std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
+    std::array<std::vector<std::pair<std::string, int32_t>>, 256> mAddedTokenPatterns;
 
     bool mAddSpecialTokens = false;
     bool mUsePreTokenizer = true;

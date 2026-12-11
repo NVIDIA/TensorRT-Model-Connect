@@ -63,6 +63,7 @@ def build(request, writer):
         not isinstance(scheduler, FlowMatchEulerDiscreteScheduler)
         or scheduler.config.shift != 1
         or scheduler.config.use_dynamic_shifting
+        or scheduler.config.get("invert_sigmas", False)
     ):
         raise NotImplementedError(
             "motif_video requires the model-index-selected unit-shift Euler scheduler"
@@ -101,8 +102,8 @@ def build(request, writer):
             graph.export_plan(
                 graph.DenoisingGraph(pipeline.transformer),
                 (
-                    torch.zeros((1, 16, 3, 32, 32)),
-                    torch.zeros((1, 512, 2560)),
+                    torch.zeros((1, 16, 3, 32, 32), dtype=torch.float32),
+                    torch.zeros((1, 512, 2560), dtype=torch.float32),
                     torch.ones((1, 512), dtype=torch.int32),
                     torch.ones((1,), dtype=torch.float32),
                 ),
@@ -116,7 +117,7 @@ def build(request, writer):
             "decoder.plan",
             graph.export_plan(
                 graph.DecodeGraph(pipeline.vae),
-                (torch.zeros((1, 16, 3, 32, 32)),),
+                (torch.zeros((1, 16, 3, 32, 32), dtype=torch.float32),),
                 ("latents",),
                 "video",
                 root / "decoder",

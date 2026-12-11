@@ -79,6 +79,7 @@ def bundle(checkpoint, tmp_path_factory):
                 family=MANIFEST["family"],
                 task=MANIFEST["task"],
                 precision=MANIFEST["precision"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             )
         )
     return target
@@ -98,8 +99,9 @@ def reference(checkpoint):
     return pipeline
 
 
-@pytest.mark.parametrize("case", MANIFEST["testcases"], ids=lambda case: case["name"])
-def test_official_checkpoint_e2e(case, request, tmp_path):
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     if not selected(request.config, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
@@ -124,7 +126,7 @@ def test_official_checkpoint_e2e(case, request, tmp_path):
     with evidence_stage("native"):
         subprocess.run(
             [
-                str(runtime / "test_motif_video_sdk_cpp"),
+                str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_motif_video_sdk_cpp"),
                 str(target),
                 str(runtime),
                 str(source),
