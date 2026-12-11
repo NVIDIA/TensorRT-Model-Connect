@@ -6,6 +6,7 @@
   "hf_revision": "6748a1f5861a859aca13b30a0c65dd6f9942ca35",
   "bundle": "motif-video.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "motif-video-bird",
