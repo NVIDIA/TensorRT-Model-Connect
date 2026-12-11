@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tools.ci.environment import prepared_python
@@ -64,6 +65,41 @@ def bundle(checkpoint, tmp_path_factory):
     return target
 
 
+@pytest.fixture(scope="module")
+def reference_launch():
+    interpreter = os.environ.get("TRTMC_PIXTRAL_MLX_REFERENCE_PYTHON")
+    environment = dict(os.environ, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
+    library_override = environment.get("TRTMC_PIXTRAL_MLX_REFERENCE_LIBRARY_PATH")
+    if not interpreter:
+        assert MANIFEST["reference_environment"] == "isolated"
+        interpreter = prepared_python(ROOT.parents[2], MANIFEST["family"], environment)
+        environment.pop("PYTHONPATH", None)
+        environment.pop("PYTHONHOME", None)
+        if sys.platform.startswith("linux") and not library_override:
+            # MLX searches beside its own wheel. In CI, pip can satisfy its CUDA
+            # dependencies from the base interpreter instead.
+            python_paths = subprocess.check_output(
+                [interpreter, "-I", "-c", "import json, sys; print(json.dumps(sys.path))"],
+                text=True,
+                env=environment,
+                timeout=30,
+            )
+            paths = [
+                str(directory)
+                for site in map(Path, json.loads(python_paths))
+                if site.is_absolute()
+                for directory in sorted((site / "nvidia").glob("*/lib"))
+                if directory.is_dir()
+            ]
+            if inherited := environment.get("LD_LIBRARY_PATH"):
+                paths.append(inherited)
+            if paths:
+                environment["LD_LIBRARY_PATH"] = os.pathsep.join(dict.fromkeys(paths))
+    if library_override:
+        environment["LD_LIBRARY_PATH"] = library_override
+    return interpreter, environment
+
+
 @pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
@@ -113,15 +149,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             timeout=300,
             env=native_env,
         )
-    interpreter = os.environ.get("TRTMC_PIXTRAL_MLX_REFERENCE_PYTHON")
-    environment = dict(os.environ, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
-    if not interpreter:
-        assert MANIFEST["reference_environment"] == "isolated"
-        interpreter = prepared_python(ROOT.parents[2], MANIFEST["family"], environment)
-        environment.pop("PYTHONPATH", None)
-        environment.pop("PYTHONHOME", None)
-    if environment.get("TRTMC_PIXTRAL_MLX_REFERENCE_LIBRARY_PATH"):
-        environment["LD_LIBRARY_PATH"] = environment["TRTMC_PIXTRAL_MLX_REFERENCE_LIBRARY_PATH"]
+    interpreter, environment = request.getfixturevalue("reference_launch")
     with evidence_stage("reference"):
         subprocess.run(
             [
