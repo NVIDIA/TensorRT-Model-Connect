@@ -35,6 +35,8 @@ inline nlohmann::json parse_bundle_json(std::string_view bytes) {
 }
 
 inline std::uint32_t bundle_integer(const nlohmann::json& value, std::uint32_t maximum) {
+    if (value.is_number_integer() && !value.is_number_unsigned() && value.get<std::int64_t>() == 0)
+        return 0;
     if (!value.is_number_unsigned() || value.get<std::uint64_t>() > maximum)
         throw std::invalid_argument("CLVP JSON requires a bounded unsigned integer");
     return value.get<std::uint32_t>();

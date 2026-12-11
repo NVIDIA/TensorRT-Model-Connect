@@ -15,7 +15,8 @@ int main() {
     using trtmc::clvp::parse_bundle_json;
 
     if (bundle_integer(parse_bundle_json(R"({"value":160})").at("value"), 160) != 160 ||
-        bundle_integer(parse_bundle_json(R"({"value":0})").at("value"), 160) != 0)
+        bundle_integer(parse_bundle_json(R"({"value":0})").at("value"), 160) != 0 ||
+        bundle_integer(parse_bundle_json(R"({"value":-0})").at("value"), 160) != 0)
         return 1;
     for (std::string input : {
              R"({"value":160.5})",

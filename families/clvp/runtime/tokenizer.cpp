@@ -149,6 +149,15 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t l
         if (remaining.front() == ' ') {
             ids.push_back(2);
             ++start;
+            const auto after_space = std::string_view(lowered).substr(start);
+            std::size_t punctuation_length = 0;
+            while (punctuation_length < after_space.size() &&
+                   punctuation(after_space[punctuation_length]))
+                ++punctuation_length;
+            if (punctuation_length) {
+                append_piece(after_space.substr(0, punctuation_length), ids);
+                start += punctuation_length;
+            }
             continue;
         }
         std::size_t length = 1;

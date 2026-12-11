@@ -90,10 +90,27 @@ void validate_engine(const ITrtModule& module, std::initializer_list<Input> inpu
         }
     }
     for (const auto& output : outputs) {
-        if (!module.has_output(output.name) ||
+        if (!module.has_output(output.name) || !module.device_ptr(output.name) ||
             module.tensor_dtype(output.name) != DType::kFloat32 ||
             !matches_engine_shape(module.tensor_shape(output.name), output.shape))
             throw std::runtime_error("CLVP unexpected engine output: " + output.name);
+    }
+}
+
+void validate_decoder_sequence_axis(ITrtModule& decoder) {
+    std::int32_t text[] = {255, 14, 0, 0};
+    std::int32_t start[] = {8192, 83};
+    float voice[1024] = {};
+    for (std::int64_t length : {1, 2}) {
+        const auto result = decoder.forward({
+            {"text", {text, {1, 4}, DType::kInt32}},
+            {"speech", {start, {1, length}, DType::kInt32}},
+            {"voice", {voice, {1, 1, 1024}, DType::kFloat32}},
+        });
+        const auto found = result.find("latents");
+        if (found == result.end() || !found->second.data ||
+            found->second.shape != std::vector<std::int64_t>{1, length, 1024})
+            throw std::runtime_error("CLVP decoder latents do not follow speech length");
     }
 }
 } // namespace
@@ -156,5 +173,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         load("vocoder.plan", {mel, {"noise", f32, {1, 64, 14}, {1, 64, mel_size + 10}}},
              {{"pcm", {1, 1, -1}}}),
     };
+    validate_decoder_sequence_axis(*engines.decoder);
     return new Pipeline(std::move(engines), std::move(assets));
 }

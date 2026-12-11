@@ -51,6 +51,14 @@ int main(int argc, const char** argv) {
         expected.push_back(vocab.at(piece).get<std::int32_t>());
     if (tokenizer.encode("Hi  ?!  don't", 160) != expected)
         return 1;
+    const std::vector<std::int32_t> quoted{vocab.at("a"), vocab.at("[SPACE]"), vocab.at("'"),
+                                           vocab.at("hi"), vocab.at("'")};
+    if (tokenizer.encode("a 'hi'", 160) != quoted)
+        return 1;
+    const std::vector<std::int32_t> quoted_contraction{
+        vocab.at("a"), vocab.at("[SPACE]"), vocab.at("'"), vocab.at("da"), vocab.at("'")};
+    if (tokenizer.encode("a 'da'", 160) != quoted_contraction)
+        return 1;
     if (tokenizer.encode("Mr. Smith", 160) != tokenizer.encode("mister smith", 160) ||
         tokenizer.encode("Dr. Who", 160) != tokenizer.encode("doctor who", 160) ||
         tokenizer.encode("Mr.St. John", 160) != tokenizer.encode("misterst. john", 160) ||

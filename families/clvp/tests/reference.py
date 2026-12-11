@@ -69,12 +69,14 @@ def _generate(model, decoder_text, voice, uniforms):
     start = torch.tensor([codes], device=decoder_text.device)
     inputs, position = _decoder_input(model, decoder_text, voice, start)
     output = decoder(inputs_embeds=inputs, position_ids=position, use_cache=True)
-    for _ in range(256):
+    for step in range(257):
         code = _sample(output.logits[0, -1], codes, next(uniforms))
         if code == 8193:
             samples = codes[1:] + [83] * (257 - len(codes))
             samples[-3:] = [45, 45, 248]
             return samples
+        if step == 256:
+            break
         codes.append(code)
         output = decoder(
             input_ids=torch.tensor([[code]], device=decoder_text.device),
@@ -112,7 +114,7 @@ def synthesize(model_dir, text, seed, *, aux_root, device="cuda"):
         diffuser_voice = RandomLatentConverter(2048).eval()
         auto_voice.load_state_dict(_aux_weights("rlg_auto.pth", aux_root))
         diffuser_voice.load_state_dict(_aux_weights("rlg_diffuser.pth", aux_root))
-        torch.manual_seed(0)
+        torch.default_generator.manual_seed(0)
         voice = auto_voice(torch.zeros(1)).to(device)
         diffusion_voice = diffuser_voice(torch.zeros(1)).to(device)
         del auto_voice, diffuser_voice

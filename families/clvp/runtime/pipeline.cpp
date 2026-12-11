@@ -6,9 +6,9 @@
 #include "families/clvp/runtime/pipeline.h"
 
 #include "families/clvp/runtime/ddim.h"
+#include "families/clvp/runtime/generation.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -17,10 +17,7 @@
 
 namespace trtmc::clvp {
 namespace {
-constexpr std::int32_t kSpeechStart = 8192;
-constexpr std::int32_t kSpeechStop = 8193;
 constexpr std::int64_t kSampleRate = 24000;
-constexpr std::int32_t kSilence = 83;
 
 const internal::ConfigField kFields[] = {
     {"seed", internal::ConfigKind::I64, internal::ConfigValue{std::int64_t{0}},
@@ -102,22 +99,13 @@ std::int32_t sample(std::vector<float> logits, const std::vector<std::int32_t>& 
 
 std::vector<std::int32_t> generate(Engines& engines, Assets& assets,
                                    std::vector<std::int32_t>& text, Random& random) {
-    std::vector<std::int32_t> history{kSpeechStart};
-    for (std::size_t step = 0; step < assets.max_codes; ++step) {
+    return generate_codes(assets.max_codes, [&](std::vector<std::int32_t>& history) {
         const auto predicted =
             engines.decoder->forward({{"text", tokens(text)},
                                       {"speech", tokens(history)},
                                       {"voice", floats(assets.voice, {1, 1, 1024})}});
-        const auto code = sample(output(predicted, "logits", {1, 8194}), history, random);
-        if (code == kSpeechStop) {
-            history.erase(history.begin());
-            history.resize(assets.max_codes, kSilence);
-            std::copy_n(std::array<std::int32_t, 3>{45, 45, 248}.begin(), 3, history.end() - 3);
-            return history;
-        }
-        history.push_back(code);
-    }
-    return {};
+        return sample(output(predicted, "logits", {1, 8194}), history, random);
+    });
 }
 
 std::size_t trim(const std::vector<std::int32_t>& codes) {

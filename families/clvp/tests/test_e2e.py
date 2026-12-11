@@ -12,7 +12,7 @@ import sys
 import numpy as np
 import pytest
 
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_stage, mark_loaded, record_evidence
 from tools.variant_coverage import covers_variant
 
 from .selection import selectors
@@ -26,8 +26,9 @@ def pytest_generate_tests(metafunc):
         return
     model_filters, case_filters = selectors(metafunc.config)
     name = CASE["name"]
-    model_selected = bool({"clvp", MANIFEST["name"], name} & model_filters)
-    if model_selected and case_filters and name not in case_filters:
+    clvp_names = {"clvp", MANIFEST["name"], name}
+    model_selected = bool(clvp_names & model_filters)
+    if model_selected and model_filters <= clvp_names and case_filters and name not in case_filters:
         raise pytest.UsageError(f"CLVP has no selected testcase: {sorted(case_filters)}")
     if not model_filters and not case_filters:
         selected = [
@@ -67,9 +68,29 @@ def test_e2e(case_name, tmp_path):
     )
     text, seed = CASE["inputs"]["text"], CASE["inputs"]["seed"]
     record_evidence("inputs", {"text": text, "seed": seed, "language": "en"})
+    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
+    with evidence_stage("build"):
+        bundle = tmp_path / MANIFEST["bundle"]
+        build(
+            BuildRequest(
+                model_dir=model,
+                output_path=bundle,
+                family=MANIFEST["family"],
+                task=MANIFEST["task"],
+                precision=MANIFEST["precision"],
+                max_sequence_length=MANIFEST["max_sequence_length"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            )
+        )
+    with evidence_stage("load"):
+        subprocess.run(
+            [str(native_build / "test_clvp_sdk_cpp"), str(bundle), str(runtime)], check=True
+        )
+        mark_loaded()
     tokenizer = ClvpTokenizer.from_pretrained(model, local_files_only=True)
     tokenizer_inputs = [
         text,
+        "Say 'the word'.",
         "Don't stop?!",
         "I said 'go'...",
         "We've  been there.",
@@ -81,13 +102,14 @@ def test_e2e(case_name, tmp_path):
         "hello ",
         'He said "go"',
     ]
-    probe = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_clvp_tokenizer"
+    probe = native_build / "test_clvp_tokenizer"
     native_tokens = subprocess.run(
         [str(probe), str(model / "tokenizer.json"), *tokenizer_inputs],
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
     )
+    assert native_tokens.returncode == 0, native_tokens.stderr
     native_ids = [json.loads(line) for line in native_tokens.stdout.splitlines()]
     reference_ids = [
         tokenizer(prompt, add_special_tokens=False)["input_ids"] for prompt in tokenizer_inputs
@@ -124,19 +146,8 @@ def test_e2e(case_name, tmp_path):
             ],
             check=True,
         )
-    with evidence_stage("build"):
-        bundle = tmp_path / MANIFEST["bundle"]
-        build(
-            BuildRequest(
-                model_dir=model,
-                output_path=bundle,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
+        record_evidence("reference", {"audio": reference_wav})
+    sdk_outputs = {suffix: tmp_path / f"sdk_{suffix}.f32" for suffix in ("c", "cpp")}
     with evidence_stage("native"):
         native_wav = tmp_path / "native.wav"
         subprocess.run(
@@ -157,6 +168,19 @@ def test_e2e(case_name, tmp_path):
             ],
             check=True,
         )
+        record_evidence("native", {"audio": native_wav})
+        for suffix, sdk_output in sdk_outputs.items():
+            subprocess.run(
+                [
+                    str(native_build / f"test_clvp_sdk_{suffix}"),
+                    str(bundle),
+                    str(runtime),
+                    text,
+                    str(seed),
+                    str(sdk_output),
+                ],
+                check=True,
+            )
     native_rate, native = wavfile.read(native_wav)
     reference_rate, reference = wavfile.read(reference_wav)
     assert native_rate == reference_rate == 24000
@@ -164,6 +188,10 @@ def test_e2e(case_name, tmp_path):
     assert native.dtype == reference.dtype == np.float32
     assert np.isfinite(native).all() and np.isfinite(reference).all()
     assert np.max(np.abs(native)) > 0.01 and np.max(np.abs(reference)) > 0.01
+    for suffix, sdk_output in sdk_outputs.items():
+        samples = np.fromfile(sdk_output, dtype=np.float32)
+        np.testing.assert_array_equal(samples, native, err_msg=f"{suffix} SDK vs CLI")
+        record_evidence(f"sdk_{suffix}", {"sample_count": samples.size, "matches_cli": True})
     native64 = native.astype(np.float64)
     reference64 = reference.astype(np.float64)
     rmse = float(np.sqrt(np.mean(np.square(native64 - reference64))))
@@ -181,8 +209,6 @@ def test_e2e(case_name, tmp_path):
         },
     )
     assert shifted_rmse > 0.01 or shifted_correlation < 0.98
-    record_evidence("native", {"audio": native_wav})
-    record_evidence("reference", {"audio": reference_wav})
     record_evidence(
         "reference_comparison",
         {
