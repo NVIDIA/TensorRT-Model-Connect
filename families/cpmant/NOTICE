@@ -1,0 +1,10 @@
+CPM-Ant and the Transformers CPM-Ant reference
+
+Checkpoint: https://huggingface.co/openbmb/cpm-ant-10b
+OpenBMB CPM-Live: https://github.com/OpenBMB/CPM-Live
+
+Reference implementation: https://github.com/huggingface/transformers/tree/v5.2.0/src/transformers/models/cpmant
+Copyright 2022 The OpenBMB Team and The HuggingFace Inc. team.
+Licensed under the Apache License, Version 2.0.
+
+The model weights and vocabulary are supplied by the checkpoint.

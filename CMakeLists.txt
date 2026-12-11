@@ -142,6 +142,7 @@ add_library(trtmc_c SHARED
   core/api/runtime/control.cpp
   core/api/runtime/audio.cpp
   core/api/runtime/features.cpp
+  core/api/runtime/mesh.cpp
   core/api/runtime/numeric.cpp
   core/api/runtime/scores.cpp
   core/api/runtime/stream.cpp
@@ -958,6 +959,19 @@ if(TRTMC_BUILD_TESTS)
   add_dependencies(test_video_language_cli trtmc_api_test_backend trtmc_test_video_language_family)
   add_test(NAME video_language_cli COMMAND test_video_language_cli "${_trtmc_api_test_runtime_root}")
   set_tests_properties(video_language_cli PROPERTIES LABELS "cpu;e2e")
+
+  add_library(trtmc_test_audio_video_embedding_family SHARED apps/cli/tests/audio_video_embedding_family.cpp)
+  target_include_directories(trtmc_test_audio_video_embedding_family PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_link_libraries(trtmc_test_audio_video_embedding_family PRIVATE trtmc_core)
+  set_target_properties(trtmc_test_audio_video_embedding_family PROPERTIES
+    OUTPUT_NAME trtmc_model_audio_video_embedding_fixture
+    LIBRARY_OUTPUT_DIRECTORY "${_trtmc_api_test_runtime_root}")
+  add_executable(test_audio_video_embedding_cli apps/cli/tests/test_audio_video_embedding_cli.cpp)
+  target_link_libraries(test_audio_video_embedding_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_audio_video_embedding_cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_dependencies(test_audio_video_embedding_cli trtmc_api_test_backend trtmc_test_audio_video_embedding_family)
+  add_test(NAME audio_video_embedding_cli COMMAND test_audio_video_embedding_cli "${_trtmc_api_test_runtime_root}")
+  set_tests_properties(audio_video_embedding_cli PROPERTIES LABELS "cpu;e2e")
 
   add_executable(test_sdk_language_cli apps/cli/tests/test_sdk_language_cli.cpp)
   target_link_libraries(test_sdk_language_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)

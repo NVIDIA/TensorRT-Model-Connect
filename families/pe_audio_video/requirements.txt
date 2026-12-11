@@ -1,0 +1,10 @@
+numpy>=2
+safetensors>=0.7
+ml_dtypes>=0.5
+transformers==5.19.0
+torch>=2.12
+torchvision>=0.27
+
+# Required by the pinned checkpoint E2E reference and WAV fixture.
+timm==1.0.31
+soundfile>=0.13

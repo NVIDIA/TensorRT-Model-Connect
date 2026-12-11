@@ -401,6 +401,14 @@ def _write_semantic_artifacts(
     assert 1 <= sample_count <= min(6, len(actual_paths))
     if sample_count == 1:
         sample_indices = [(len(actual_paths) - 1) // 2]
+    elif case.get("initial_image") and len(actual_paths) > sample_count:
+        # Frame 0 is the VAE reconstruction of the injected synthetic initial
+        # image (already validated by min_first_frame_psnr). Sample only
+        # generated frames strictly after frame 0 for semantic assessment.
+        sample_indices = [
+            round(index * (len(actual_paths) - 1) / sample_count)
+            for index in range(1, sample_count + 1)
+        ]
     else:
         sample_indices = [
             round(index * (len(actual_paths) - 1) / (sample_count - 1))
@@ -577,6 +585,39 @@ def test_semantic_artifacts_reject_unpaired_frames(monkeypatch, tmp_path: Path) 
 
     with pytest.raises(AssertionError):
         _write_semantic_artifacts(case, [actual], [])
+
+
+def test_i2v_semantic_artifacts_skip_conditioning_frame_zero(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("TRTMC_E2E_ARTIFACT_DIR", str(tmp_path))
+    actual = tmp_path / "actual.png"
+    reference = tmp_path / "reference.png"
+    actual.write_bytes(b"actual")
+    reference.write_bytes(b"reference")
+
+    i2v_case = {
+        "name": "i2v-semantic-probe",
+        "prompt": "sun setting over sea",
+        "initial_image": True,
+        "semantic_assessment": True,
+        "semantic_samples": 6,
+    }
+    _write_semantic_artifacts(i2v_case, [actual] * 121, [reference] * 121)
+    i2v_meta = json.loads((tmp_path / "i2v-semantic-probe/metadata.json").read_text())
+    assert i2v_meta["sampled_frame_indices"] == [20, 40, 60, 80, 100, 120]
+    assert i2v_meta["sample_count"] == 6
+    assert not (tmp_path / "i2v-semantic-probe/trt-000.png").exists()
+
+    t2v_case = {
+        "name": "t2v-semantic-probe",
+        "prompt": "boxing cats",
+        "semantic_assessment": True,
+        "semantic_samples": 6,
+    }
+    _write_semantic_artifacts(t2v_case, [actual] * 121, [reference] * 121)
+    t2v_meta = json.loads((tmp_path / "t2v-semantic-probe/metadata.json").read_text())
+    assert t2v_meta["sampled_frame_indices"] == [0, 24, 48, 72, 96, 120]
 
 
 def _l0_image_to_video(tmp_path: Path):

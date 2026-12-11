@@ -145,6 +145,19 @@ a nonempty cloud. Which columns the model expects (for example XYZ plus color),
 which point counts it accepts and any normalization or sampling are the
 family's to define and validate.
 
+`TextVideoToTemporalSpan` in `trtmc/video.hpp` takes one clip, a nonempty text
+query and the original clip duration in seconds. Optional frame timestamps
+use the same clip-relative clock. The value returned by `run` contains
+`start_seconds` and `end_seconds`, both within the supplied duration. Core
+checks their order and range. The C table is declared in `trtmc/video.h`.
+
+`TextToMesh` in `trtmc/mesh.hpp` takes a text prompt and returns an owned
+triangle mesh. Its view exposes XYZ float32 triplets, zero-based vertex indices
+in triples and optional linear RGB float32 triplets in `[0,1]`. The result owns these
+arrays until it is released, even after the model is released. The loaded
+family defines the mesh coordinate frame and units. The C table is declared in
+`trtmc/mesh.h`.
+
 `SeriesToRegressionValues` consumes one `SeriesHistory` and returns finite
 predictions indexed by target, with optional target names and units. It has no
 forecast horizon or probability-distribution parameters. It uses the existing
@@ -345,3 +358,11 @@ scalar sample count. `AudioDiffusionConfig` carries `num_steps`,
 defaults. Seed minus one uses fresh entropy; nonnegative values request native
 reproducibility. Families validate duration, sampling, and latent tensor profiles.
 Supplying initial latents allows identical diffusion inputs across implementations.
+
+### Audio, video, and text embedding Task
+
+`IAudioVideoTextEmbedding` exposes `embed_text(text)` and
+`embed_audio_video(mono_samples, sample_rate, frames)`, returning `EmbeddingResult`.
+The media method takes a mono PCM span and ordered `VideoFrameView` values.
+Callers synchronize the inputs and select the frames. The family defines its
+supported profiles and handles preprocessing, hidden-state alignment, and model execution.

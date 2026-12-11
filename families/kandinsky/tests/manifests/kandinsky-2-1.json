@@ -1,0 +1,37 @@
+{
+  "name": "kandinsky-2-1",
+  "hf_id": "kandinsky-community/kandinsky-2-1",
+  "hf_revision": "04b366659663bf60deacb96fd3e38f1cb39a3be4",
+  "hf_dependencies": [
+    {
+      "repo_id": "kandinsky-community/kandinsky-2-1-prior",
+      "revision": "b726af62d69111bbf62b5d71bb9d90d9867fbce4"
+    }
+  ],
+  "bundle": "kandinsky-2-1.bundle",
+  "family": "kandinsky",
+  "task": "text_to_image",
+  "precision": "fp32",
+  "image_height": 512,
+  "image_width": 512,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "kandinsky-2-1-red-apple",
+      "premerge": true,
+      "prompt": "A studio photograph of a single shiny red apple on a white ceramic plate, plain blue background",
+      "num_inference_steps": 50,
+      "guidance_scale": 4.0,
+      "seed": 42
+    },
+    {
+      "name": "kandinsky-2-1-green-plate",
+      "premerge": true,
+      "prompt": "An empty emerald-green ceramic dinner plate on a white tabletop, studio product photography",
+      "negative_prompt": "food, fruit, text, watermark",
+      "num_inference_steps": 50,
+      "guidance_scale": 4.0,
+      "seed": 42
+    }
+  ]
+}

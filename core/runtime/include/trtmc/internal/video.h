@@ -21,6 +21,25 @@ struct VideoView {
     Span<const ImageView> frames;
     Span<const double> timestamps_seconds;
 };
+
+struct TextVideoToTemporalSpanRequest {
+    VideoView video; // Optional timestamps relative to clip start.
+    std::string_view query;
+    double duration_seconds; // Duration of the original clip.
+};
+
+struct TemporalSpan {
+    double start_seconds, end_seconds; // Relative to clip start.
+};
+
+class ITextVideoToTemporalSpan {
+  public:
+    using TaskInterface = ITextVideoToTemporalSpan;
+    static constexpr std::string_view kTask = "text_video_to_temporal_span";
+    virtual ~ITextVideoToTemporalSpan() = default;
+    virtual TemporalSpan run(const TextVideoToTemporalSpanRequest&, ConfigView) = 0;
+};
+
 struct VideoResult {
     ImageResult frames; // One owned contiguous THWC float32 buffer; num_frames=F.
     std::vector<double> timestamps_seconds;

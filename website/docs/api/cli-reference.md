@@ -242,3 +242,10 @@ supplies a finite float32 latent tensor in the family's declared layout and take
 precedence over the seed. The family validates supported profiles before running.
 Output is interleaved float32 PCM WAV and the JSON response includes
 `sample_rate`, `num_channels`, and total scalar `num_samples`.
+
+### Audio, video, and text embeddings
+
+`trtmc embed-av BUNDLE --text TEXT` returns the text embedding. Use
+`--audio MONO_WAV --frame FIRST --frame NEXT` for a paired audio/video embedding.
+Frames retain command-line order, and JSON contains `values` and `dim`.
+Families define the supported audio and frame profiles.

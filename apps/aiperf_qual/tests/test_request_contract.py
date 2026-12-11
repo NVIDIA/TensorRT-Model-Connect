@@ -67,11 +67,10 @@ def _image_edit_entry(name, manifest_path):
 
 def test_image_edit_task_sdk_profile_uses_image_edit_defaults(tmp_path, monkeypatch):
     from trtmc_aiperf_qual import models
-    from trtmc_aiperf_qual.selection import EXCLUSIONS_SOURCE, catalog
 
     manifest = tmp_path / "profile.json"
     manifest.write_text("{}", encoding="utf-8")
-    entry = _image_edit_entry("marigold-iid-appearance-v1-1", manifest)
+    entry = _image_edit_entry("synthetic-image-edit-fixture", manifest)
     monkeypatch.setattr(models, "catalog_profiles", lambda _: [entry])
     monkeypatch.setattr(models, "checkpoint_bytes", lambda *_: None)
     environment = Environment({"repo": str(tmp_path), "bundle_root": str(tmp_path)})
@@ -79,20 +78,39 @@ def test_image_edit_task_sdk_profile_uses_image_edit_defaults(tmp_path, monkeypa
     assert model["operation"] == "generate_image"
     assert model["reference"]["precision"] == "bf16"
 
-    profile, = catalog(tmp_path)
-    assert profile.source == EXCLUSIONS_SOURCE
-    assert "intrinsic-map" in profile.excluded
 
+def test_swin2sr_and_marigold_resolve_empty_prompt_parity_qualification():
+    from trtmc_aiperf_qual.selection import catalog
 
-def test_super_resolution_profiles_are_excluded_from_instruction_edit_qualification(tmp_path, monkeypatch):
-    from trtmc_aiperf_qual import models
-    from trtmc_aiperf_qual.selection import EXCLUSIONS_SOURCE, catalog
+    root = Path(__file__).resolve().parents[3]
+    environment = Environment({"repo": str(root), "bundle_root": "/tmp/bundles"})
+    selected = {profile.name: profile for profile in catalog(root)}
 
-    entry = _image_edit_entry("swin2sr-classical-sr-x2-64-qualification-fixture", tmp_path / "profile.json")
-    monkeypatch.setattr(models, "catalog_profiles", lambda _: [entry])
-    profile, = catalog(tmp_path)
-    assert profile.source == EXCLUSIONS_SOURCE
-    assert "empty prompt" in profile.excluded
+    for name, suite_name, size in (
+        ("swin2sr-classical-sr-x2-64-square", "swin2sr-coco-64x64", [64, 64]),
+        ("swin2sr-classical-sr-x2-64-rectangle", "swin2sr-coco-61x53", [61, 53]),
+    ):
+        assert selected[name].excluded is None
+        model = resolve_model(name, environment)
+        assert model["reference"]["adapter"] == "families/swin2sr/reference/adapter.py"
+        assert model["reference"]["precision"] == "fp32"
+        assert model["supplementary"] == []
+        assert [item["suite"] for item in model["absolute"]] == [suite_name]
+        suite = model["absolute"][0]["suite_definition"]
+        assert suite["letterbox"] == {"image": size}
+        assert suite["request"] == {"prompt": ""}
+        assert unstated_defaults({"prompt": "", "image_path": "a.png"}, "generate_image", model["catalog_request"]) == []
+
+    assert selected["marigold-iid-appearance-v1-1"].excluded is None
+    marigold = resolve_model("marigold-iid-appearance-v1-1", environment)
+    assert marigold["reference"]["adapter"] == "families/marigold/reference/adapter.py"
+    assert marigold["reference"]["precision"] == "fp32"
+    assert marigold["supplementary"] == []
+    assert [item["suite"] for item in marigold["absolute"]] == ["marigold-iid-appearance-fixed-latent"]
+    assert unstated_defaults(
+        {"prompt": "", "image_path": "a.png", "initial_latents_path": "z.f32", "num_steps": 4, "output": "albedo"},
+        "generate_image", marigold["catalog_request"],
+    ) == []
 
 
 def test_configured_image_profiles_state_every_control_and_new_ones_are_left_out():

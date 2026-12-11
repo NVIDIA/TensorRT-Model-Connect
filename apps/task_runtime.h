@@ -20,6 +20,7 @@ inline bool uses_existing_task_runtime(std::string_view primary_task) noexcept {
         ITextGeneration::kTask,
         IVisionLanguageGeneration::kTask,
         IVideoLanguageGeneration::kTask,
+        IAudioVideoTextEmbedding::kTask,
         IImageGeneration::kTask,
         IImageEditing::kTask,
         IImageBatchGeneration::kTask,

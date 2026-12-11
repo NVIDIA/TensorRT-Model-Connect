@@ -1,0 +1,27 @@
+{
+  "name": "deepseek-v4-flash-0731",
+  "hf_id": "deepseek-ai/DeepSeek-V4-Flash-0731",
+  "hf_revision": "7872f01b1d1fe23eabc4c98b48bffcef5a386062",
+  "bundle": "deepseek-v4-flash-0731-bf16.bundle",
+  "family": "deepseek_v4",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "max_sequence_length": 4096,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "deepseek-v4-flash-0731-capital",
+      "premerge": true,
+      "prompt": "The capital of France is",
+      "max_new_tokens": 2,
+      "expected_answer": "Paris."
+    },
+    {
+      "name": "deepseek-v4-flash-0731-planet",
+      "premerge": true,
+      "prompt": "A space probe travels outward past Mars and enters orbit around the largest planet in our solar system. The name of this gas giant planet is",
+      "max_new_tokens": 2,
+      "expected_answer": "Jupiter."
+    }
+  ]
+}

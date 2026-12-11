@@ -1,0 +1,16 @@
+{
+  "name": "unispeech-large-1500h-cv",
+  "hf_id": "microsoft/unispeech-large-1500h-cv",
+  "hf_revision": "4e1a2ace9d4d4ef4bafd208826ef02af0336ad7e",
+  "family": "unispeech",
+  "task": "audio_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "unispeech-large-1500h-cv.bundle",
+  "testcases": [
+    {
+      "name": "unispeech-large-1500h-cv",
+      "premerge": true
+    }
+  ]
+}

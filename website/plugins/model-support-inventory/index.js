@@ -20,6 +20,7 @@ const TASKS = {
   encoding: ['Encoding', 'Natural Language Processing', 'feature-extraction', 'encode'],
   image_edit: ['Image editing', 'Computer Vision', 'image-to-image', 'generate-image'],
   image_features: ['Image feature extraction', 'Computer Vision', 'image-feature-extraction', 'extract-features'],
+  audio_video_text_embedding: ['Audio, video, and text embeddings', 'Multimodal', 'feature-extraction', 'embed-av'],
   image_generation: ['Image generation', 'Computer Vision', 'text-to-image', 'generate-image'],
   image_generation_batch: ['Batch image generation', 'Computer Vision', 'text-to-image', 'generate-image-batch'],
   monocular_depth: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'depth'],
@@ -93,6 +94,7 @@ const TASKS = {
   text_pair_to_relevance: ['Text-pair relevance', 'Natural Language Processing', 'text-ranking', 'rerank'],
   text_image_to_relevance: ['Text and image relevance', 'Multimodal', null, 'rerank'],
   text_video_to_relevance: ['Text and video relevance', 'Multimodal', null, null],
+  text_video_to_temporal_span: ['Video temporal grounding', 'Multimodal', null, null],
   text_image_text_to_relevance: ['Text, image and text relevance', 'Multimodal', null, 'rerank'],
   image_to_class_scores: ['Image class scores', 'Computer Vision', 'image-classification', 'classify'],
   image_to_token_and_pooled_features: ['Image token and pooled features', 'Computer Vision', 'image-feature-extraction', 'extract-features'],
@@ -105,6 +107,7 @@ const TASKS = {
   batch_image_to_token_and_pooled_features: ['Batch image token and pooled features', 'Computer Vision', 'image-feature-extraction', null],
 
   text_to_image: ['Text to image', 'Computer Vision', 'text-to-image', 'generate-image'],
+  text_to_mesh: ['Text to mesh', 'Computer Vision', null, null],
   images_text_to_image_edit: ['Images and text to edited image', 'Multimodal', 'image-text-to-image', 'generate-image'],
   masked_image_text_to_image: ['Masked image and text to image', 'Computer Vision', 'image-to-image', 'generate-image'],
   batch_text_to_image: ['Batch text to image', 'Computer Vision', 'text-to-image', 'generate-image-batch'],

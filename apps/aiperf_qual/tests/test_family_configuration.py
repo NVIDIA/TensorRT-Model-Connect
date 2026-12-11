@@ -118,3 +118,95 @@ def test_newly_configured_family_environments_and_exclusions():
     excluded = {p.name: p.source for p in selection.catalog(REPOSITORY) if p.excluded}
     for name in ("mpt-tiny-random-fp32", "minimax-m2.5-fp32", "nemotron-bolt-74b-prepared", "qwen38-flash-next-nvfp4"):
         assert excluded[name] == selection.EXCLUSIONS_SOURCE
+
+
+def test_keep_artifacts_attaches_artifact_directory_to_gold_observations(tmp_path, monkeypatch):
+    import json
+
+    class _FakeRun:
+        exit_code = 0
+
+        def raw_records(self):
+            return [{
+                "status": 200,
+                "payload": {"request": {"prompt": ""}},
+                "responses": [{"text": json.dumps({
+                    "id": "req-1",
+                    "trtmc_observation": {"image_artifacts": ["output.0.0.png"]},
+                    "trtmc_timing": {"model_call_ms": 1.5},
+                })}],
+            }]
+
+    monkeypatch.setattr(absolute, "run_aiperf", lambda *_args, **_kwargs: _FakeRun())
+    service = {"url": "http://127.0.0.1:9999", "records": str(tmp_path / "records.jsonl")}
+    model = {"operation": "generate_image"}
+    item = {"suite": "sr", "gate": {"keep_artifacts": True}}
+    problems = [{"request": {"prompt": ""}, "request_sha": absolute.request_sha({"prompt": ""})}]
+    side = absolute._suite_side(Environment({}), service, model, item, problems, tmp_path / "run", capacity=False)
+    assert side["observations"]["greedy"][0]["artifact_directory"] == str(tmp_path / "scratch" / "req-1")
+
+
+def test_order_timings_passes_reference_python_for_family_inputs_suite(tmp_path, monkeypatch):
+    from trtmc_aiperf_qual import runner
+
+    seen = {}
+
+    def fake_build_suite(definition, _env):
+        seen["source"] = dict(definition["source"])
+        raise RuntimeError("stop after build_suite")
+
+    monkeypatch.setattr(runner, "reference_python", lambda _env, _model: "/fake/ref/bin/python")
+    monkeypatch.setattr(runner, "build_suite", fake_build_suite)
+    model = {
+        "model": "marigold-iid-appearance-v1-1",
+        "performance": {
+            "max_ci_percent": 5,
+            "suite": {
+                "suite": "marigold-first",
+                "version": 1,
+                "source": {"kind": "family_inputs", "module": "families/marigold/reference/inputs.py"},
+                "selection": {"method": "first", "count": 1},
+            },
+        },
+    }
+    result = runner.order_check(Environment({"repo": str(REPOSITORY)}), model, tmp_path)
+    assert seen["source"]["python"] == "/fake/ref/bin/python"
+    assert result["status"] == "unresolved"
+
+
+def test_openpi_and_isaac_groot_profiles_resolve_live_reference_qualification():
+    from trtmc_aiperf_qual import models, selection
+
+    env = Environment({"repo": str(REPOSITORY)})
+    catalog = {p.name: p for p in selection.catalog(REPOSITORY)}
+
+    for name, policy, prepare, module in (
+        ("pi05-openpi-libero-fp16", "pi05_libero",
+         "families/lerobot_pi05/reference/prepare_openpi_libero.py",
+         "families/lerobot_pi05/reference/openpi_libero_inputs.py"),
+        ("pi05-openpi-droid-fp16", "pi05_droid",
+         "families/lerobot_pi05/reference/prepare_openpi_droid.py",
+         "families/lerobot_pi05/reference/openpi_droid_inputs.py"),
+    ):
+        assert catalog[name].excluded is None
+        resolved = models.resolve_model(name, env)
+        assert resolved["reference"]["adapter"] == "families/lerobot_pi05/reference/openpi_adapter.py"
+        assert resolved["reference"]["prepare"] == prepare
+        assert "families/lerobot_pi05/openpi.py" in resolved["reference"]["prepare_inputs"]
+        assert resolved["reference"]["options"]["openpi_policy"] == policy
+        assert resolved["reference"]["precision"] == "fp32"
+        assert resolved["reference"]["timing_precision"] == "fp32"
+        assert resolved["absolute"][0]["suite_definition"]["source"]["module"] == module
+        assert resolved["performance"]["suite"]["source"]["module"] == module
+
+    assert catalog["groot-n17-isaac-libero10-fp16"].excluded is None
+    groot = models.resolve_model("groot-n17-isaac-libero10-fp16", env)
+    assert groot["candidate"]["model_directory"] == "trtmc-reference/isaac-libero10-root"
+    assert groot["reference"]["model_directory"] == "trtmc-reference/isaac-libero10-root/isaac-libero10"
+    assert groot["reference"]["adapter"] == "families/lerobot_groot/reference/isaac_adapter.py"
+    assert groot["reference"]["prepare"] == "families/lerobot_groot/reference/prepare_isaac.py"
+    assert groot["reference"]["precision"] == "fp32"
+    assert groot["reference"]["timing_precision"] == "fp32"
+    assert "gripper_component" not in groot["absolute"][0]["gate"]
+    assert groot["absolute"][0]["suite_definition"]["source"]["module"] == "families/lerobot_groot/reference/isaac_inputs.py"
+    assert groot["performance"]["suite"]["source"]["module"] == "families/lerobot_groot/reference/isaac_inputs.py"

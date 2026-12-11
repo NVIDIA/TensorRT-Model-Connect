@@ -194,3 +194,107 @@ def test_calibration_names_and_outliers():
     scales |= {enc_wo.format(9): 30.0, dec_wo.format(0): 30.0, dec_wo.format(1): 30.0}
     kept, excluded = calibration.split_outlier_scales(scales)
     assert excluded == [enc_wo.format(9)] and len(kept) == 11
+
+
+def test_concatenated_fp8_weight_packing_is_row_identical():
+    rng = np.random.default_rng(11)
+    w_k = rng.standard_normal((6, 16)).astype(np.float32)
+    w_v = rng.standard_normal((4, 16)).astype(np.float32)
+    w_k[2] = 0.0
+    w_v[1, 3] = 1e-30
+    pk, sk = Q.quantize_fp8_weight(w_k)
+    pv, sv = Q.quantize_fp8_weight(w_v)
+    p_all, s_all = Q.quantize_fp8_weight(np.concatenate([w_k, w_v], axis=0))
+    np.testing.assert_array_equal(p_all, np.concatenate([pk, pv], axis=0))
+    np.testing.assert_array_equal(s_all, np.concatenate([sk, sv], axis=0))
+
+
+def test_linear_group_merges_only_equal_fp8_scales_with_exact_slices(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    stub_trt = SimpleNamespace(
+        bfloat16="bf16",
+        float32="fp32",
+        DataType=SimpleNamespace(FP8="fp8"),
+        Weights=lambda *args: args[-1],
+        ElementWiseOperation=SimpleNamespace(),
+        MatrixOperation=SimpleNamespace(NONE=0, TRANSPOSE=1),
+        UnaryOperation=SimpleNamespace(),
+    )
+    if "tensorrt" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "tensorrt", stub_trt)
+    import families.longt5.graph as G
+
+    class StubTensor:
+        def __init__(self, shape, name="", data=None):
+            self.shape = tuple(shape)
+            self.name = name
+            self.data = data
+
+    class StubLayer:
+        def __init__(self, tensor):
+            self._tensor = tensor
+            self.axis = 0
+
+        def get_output(self, index):
+            assert index == 0
+            return self._tensor
+
+    class StubNetwork:
+        def __init__(self):
+            self.matmuls = []
+            self.slices = []
+            self.quantizes = []
+
+        def add_constant(self, shape, weights):
+            arr = weights if isinstance(weights, np.ndarray) else np.empty(shape)
+            return StubLayer(StubTensor(shape, data=arr))
+
+        def add_quantize(self, x, scale, dtype):
+            self.quantizes.append((x.name, float(scale.data.flat[0])))
+            return StubLayer(StubTensor(x.shape, name=f"q_{len(self.quantizes)}"))
+
+        def add_dequantize(self, x, scale, dtype):
+            return StubLayer(StubTensor(x.shape, name=f"dq_{x.name}"))
+
+        def add_matrix_multiply(self, a, op_a, b, op_b):
+            self.matmuls.append((a.name, b.shape))
+            return StubLayer(StubTensor((a.shape[0], b.shape[0]), name=f"mm_{len(self.matmuls)}"))
+
+        def add_slice(self, x, start, size, stride):
+            self.slices.append((x.name, tuple(start), tuple(size), tuple(stride)))
+            return StubLayer(StubTensor(size, name=f"sl_{start[1]}_{size[1]}"))
+
+    monkeypatch.setattr(G, "trt", stub_trt)
+    monkeypatch.setattr(G, "MM", stub_trt.MatrixOperation)
+    monkeypatch.setitem(G.WORK_TYPES, "bf16", (None, "bf16"))
+
+    weights = {
+        "a.weight": np.ones((4, 8), np.float32),
+        "b.weight": np.ones((6, 8), np.float32) * 2,
+        "c.weight": np.ones((5, 8), np.float32) * 3,
+        "d.weight": np.ones((3, 8), np.float32) * 4,
+    }
+    net = StubNetwork()
+    g = G.Graph(
+        net,
+        weights,
+        epsilon=1e-6,
+        precision="bf16",
+        fp8_scales={"a": 0.25, "b": 0.25, "c": 0.5, "d": None},
+    )
+    x = StubTensor((16, 8), name="hidden")
+    out_a, out_b, out_c, out_d = g.linear_group(x, ["a", "b", "c", "d"])
+
+    # a+b share scale 0.25 -> 1 merged FP8 matmul (rows=10) + 2 slices;
+    # c has distinct scale 0.5 -> separate FP8 matmul (rows=5);
+    # d has None -> stays BF16 unmerged (rows=3).
+    assert [shape for _, shape in net.matmuls] == [(3, 8), (10, 8), (5, 8)]
+    assert net.slices == [("mm_2", (0, 0), (16, 4), (1, 1)), ("mm_2", (0, 4), (16, 6), (1, 1))]
+    assert (out_a.shape, out_b.shape, out_c.shape, out_d.shape) == (
+        (16, 4),
+        (16, 6),
+        (16, 5),
+        (16, 3),
+    )
