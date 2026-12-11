@@ -5,11 +5,9 @@ title: Mistral W8A16 with Edge-LLM
 For `RedHatAI/Mistral-7B-Instruct-v0.3-quantized.w8a16`, use the prepared
 GPTQ weights with FP16 compute. The family can select the checkpoint-direct builder
 when the Edge-LLM Python package and the SDK linked into Model Connect use the
-same patch release (0.12.0 or 0.12.1). Rebuild the bundle when switching
-releases. During migration, configure Model Connect with
-`-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.12.1` to select that SDK;
-0.12.0 remains the default. Selection checks the installed version, not how it
-was installed.
+same patch release. Configure Model Connect with `-DTRTMC_ENABLE_EDGELLM=ON`
+for the default 0.12.1 SDK. Install the matching Python builder from PyPI or
+the release source, and rebuild any bundles made with 0.12.0.
 
 ```sh
 trtmc mistral build RedHatAI/Mistral-7B-Instruct-v0.3-quantized.w8a16 \

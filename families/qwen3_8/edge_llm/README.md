@@ -2,9 +2,9 @@
 
 This family owns checkpoint admission, build options, command mapping, bundle
 assets, runtime orchestration, and validation. Shared code contains no Edge
-selection. Edge-enabled builds use the **0.12.0** SDK by default. To build against
+selection. Edge-enabled builds use the **0.12.1** SDK by default. To build against
 **0.11.0** instead, set `TRTMC_EDGELLM_RELEASE=0.11.0` in a separate build
-directory. During the migration, set `TRTMC_EDGELLM_RELEASE=0.12.1` to select the patch SDK.
+directory.
 An installed runtime links exactly one release.
 
 A compatible installed Python wheel is preferred. Discovery checks the actual
