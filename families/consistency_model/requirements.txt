@@ -1,4 +1,4 @@
 torch>=2.6
-diffusers>=0.39
+diffusers==0.39.0
 onnx>=1.17
 safetensors>=0.5
