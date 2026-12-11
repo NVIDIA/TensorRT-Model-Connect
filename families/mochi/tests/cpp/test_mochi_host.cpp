@@ -40,8 +40,9 @@ bool rejects_token_alias() {
     try {
         (void)tokenizer("a");
         return false;
-    } catch (const std::invalid_argument&) {
-        return true;
+    } catch (const std::invalid_argument& error) {
+        return std::string_view(error.what()).find("already exists in the vocabulary") !=
+               std::string_view::npos;
     }
 }
 
@@ -59,8 +60,9 @@ bool rejects_before_loading(bool negative) {
     try {
         (void)pipeline.run(request, negative ? trtmc::internal::ConfigView(&entry, 1)
                                              : trtmc::internal::ConfigView{});
-    } catch (const std::invalid_argument&) {
-        return !loaded;
+    } catch (const std::invalid_argument& error) {
+        return !loaded && std::string_view(error.what()).find("exceeds the 1 MiB byte limit") !=
+                              std::string_view::npos;
     } catch (const std::runtime_error&) {
         return false;
     }
