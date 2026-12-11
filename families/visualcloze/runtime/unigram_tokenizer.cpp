@@ -305,6 +305,11 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
         pos = best[pos].prev_pos;
     }
 
+    ids.erase(std::unique(ids.begin(), ids.end(),
+                          [unk_id](int32_t first, int32_t second) {
+                              return first == unk_id && second == unk_id;
+                          }),
+              ids.end());
     std::reverse(ids.begin(), ids.end());
     return ids;
 }
@@ -437,8 +442,8 @@ class UnigramTokenizer final : public ITokenizer {
 
         for (size_t i = 0; i < vocab.size(); ++i) {
             auto& entry = vocab[i];
-            std::string token = entry[0].get<std::string>();
-            float score = entry[1].get<float>();
+            std::string token = entry.at(0).get<std::string>();
+            float score = entry.at(1).get<float>();
 
             mIdToToken[i] = token;
             mTokenToId[token] = static_cast<int32_t>(i);
