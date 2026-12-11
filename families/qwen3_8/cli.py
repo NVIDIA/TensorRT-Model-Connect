@@ -44,7 +44,8 @@ def build(
     quantization: str | None = None, mtp_seq_len: int | None = None,
     execution_variant: str | None = None, companion: list[str] | tuple[str, ...] = (),
     edge_builder_python: Path | None = None,
-    prefill_chunk_len: int | None = None,
+    prefill_chunk_len: int | None = None, prefill_engine: str = "auto",
+    prefill_opt_len: int | None = None,
 ) -> int:
     """Run the declared owner command; help never imports this handler."""
     execution = execution_inputs(execution_variant, companion)
@@ -60,6 +61,8 @@ def build(
         fp32_layers=tuple(fp32_layers),
         quantization=quantization,
         prefill_chunk_len=prefill_chunk_len,
+        prefill_engine=prefill_engine,
+        prefill_opt_len=prefill_opt_len,
         mtp_seq_len=mtp_seq_len,
     )
     if execution is not None or edge_builder_python is not None:
