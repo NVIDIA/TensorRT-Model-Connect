@@ -14,6 +14,8 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <unicode/uchar.h>
+#include <unicode/utf8.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -161,23 +163,25 @@ std::string lowercase_ascii(std::string text) {
 
 static const std::string kMetaspaceChar = "\xe2\x96\x81"; // ▁ U+2581
 
-inline bool is_ws(char c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+bool whitespace_at(std::string_view text, size_t& offset) {
+    UChar32 scalar;
+    U8_NEXT(text.data(), offset, text.size(), scalar);
+    return u_isUWhiteSpace(scalar);
 }
 
 std::vector<std::string> whitespace_split(const std::string& text) {
     std::vector<std::string> words;
-    size_t i = 0;
-    while (i < text.size()) {
-        while (i < text.size() && is_ws(text[i]))
-            ++i;
-        if (i >= text.size())
-            break;
-        size_t start = i;
-        while (i < text.size() && !is_ws(text[i]))
-            ++i;
-        words.push_back(text.substr(start, i - start));
+    size_t start = 0;
+    for (size_t position = 0; position < text.size();) {
+        const size_t previous = position;
+        if (!whitespace_at(text, position))
+            continue;
+        if (start < previous)
+            words.push_back(text.substr(start, previous - start));
+        start = position;
     }
+    if (start < text.size())
+        words.push_back(text.substr(start));
     return words;
 }
 
@@ -316,6 +320,11 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
         pos = best[pos].prev_pos;
     }
 
+    ids.erase(std::unique(ids.begin(), ids.end(),
+                          [unk_id](int32_t first, int32_t second) {
+                              return first == unk_id && second == unk_id;
+                          }),
+              ids.end());
     std::reverse(ids.begin(), ids.end());
     return ids;
 }
@@ -337,20 +346,17 @@ class UnigramTokenizer final : public ITokenizer {
             return mAddSpecialTokens ? make_special_frame({}) : std::vector<int32_t>{};
         }
 
-        // Normalize
-        std::string normalized = mPrecompiled ? mPrecompiled->normalize(text) : text;
-        if (mLowercase)
-            normalized = lowercase_ascii(std::move(normalized));
-
-        // Pre-tokenize: WhitespaceSplit → Metaspace
-        auto words = whitespace_split(normalized);
         std::vector<int32_t> ids;
-        for (size_t i = 0; i < words.size(); ++i) {
-            // Metaspace: prepend ▁ to each word
-            std::string processed = kMetaspaceChar + words[i];
-            auto word_ids = viterbi_encode(processed, mTrie, mUnkId, mUnkScore);
-            ids.insert(ids.end(), word_ids.begin(), word_ids.end());
-        }
+        split_added(text, false, ids, [&](std::string_view raw) {
+            const auto normalized = normalize(raw);
+            split_added(normalized, true, ids, [&](std::string_view plain) {
+                for (const auto& word : whitespace_split(std::string(plain))) {
+                    const auto word_ids =
+                        viterbi_encode(kMetaspaceChar + word, mTrie, mUnkId, mUnkScore);
+                    ids.insert(ids.end(), word_ids.begin(), word_ids.end());
+                }
+            });
+        });
 
         if (mAddSpecialTokens)
             ids = make_special_frame(ids);
@@ -383,6 +389,87 @@ class UnigramTokenizer final : public ITokenizer {
 
   private:
     UnigramTokenizer() = default;
+
+    struct AddedToken {
+        std::string content;
+        int32_t id;
+        bool normalized, lstrip, rstrip, single_word;
+    };
+
+    std::string normalize(std::string_view text) const {
+        const std::string source(text);
+        auto normalized = mPrecompiled ? mPrecompiled->normalize(source) : source;
+        return mLowercase ? lowercase_ascii(std::move(normalized)) : normalized;
+    }
+
+    static bool word_character(UChar32 cp) {
+        const auto category = u_charType(cp);
+        return u_isalnum(cp) || category == U_NON_SPACING_MARK ||
+               category == U_COMBINING_SPACING_MARK || category == U_ENCLOSING_MARK ||
+               category == U_CONNECTOR_PUNCTUATION;
+    }
+
+    static bool inside_word(std::string_view text, size_t start, size_t end) {
+        UChar32 before = -1, after = -1;
+        if (start > 0) {
+            auto previous = static_cast<int32_t>(start);
+            U8_PREV(text.data(), 0, previous, before);
+        }
+        if (end < text.size())
+            U8_NEXT(text.data(), end, text.size(), after);
+        return word_character(before) || word_character(after);
+    }
+
+    template <typename EncodeText>
+    void split_added(std::string_view text, bool normalized, std::vector<int32_t>& ids,
+                     EncodeText encode_text) const {
+        if (text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+            throw std::invalid_argument("GTE tokenizer input is too long");
+        size_t start = 0;
+        for (size_t position = 0; position < text.size();) {
+            const AddedToken* best = nullptr;
+            for (const auto& token : mAddedTokens) {
+                if (token.normalized != normalized ||
+                    (best && token.content.size() <= best->content.size()) ||
+                    text.compare(position, token.content.size(), token.content) != 0 ||
+                    (token.single_word &&
+                     inside_word(text, position, position + token.content.size())))
+                    continue;
+                best = &token;
+            }
+            if (!best) {
+                UChar32 ignored;
+                U8_NEXT(text.data(), position, text.size(), ignored);
+                continue;
+            }
+            size_t plain_end = position;
+            if (best->lstrip) {
+                while (plain_end > start) {
+                    auto previous = static_cast<int32_t>(plain_end);
+                    UChar32 scalar;
+                    U8_PREV(text.data(), static_cast<int32_t>(start), previous, scalar);
+                    if (!u_isUWhiteSpace(scalar))
+                        break;
+                    plain_end = previous;
+                }
+            }
+            if (start < plain_end)
+                encode_text(text.substr(start, plain_end - start));
+            ids.push_back(best->id);
+            position += best->content.size();
+            if (best->rstrip) {
+                while (position < text.size()) {
+                    size_t next = position;
+                    if (!whitespace_at(text, next))
+                        break;
+                    position = next;
+                }
+            }
+            start = position;
+        }
+        if (start < text.size())
+            encode_text(text.substr(start));
+    }
 
     static std::string decode_metaspace(const std::string& text) {
         std::string result;
@@ -539,6 +626,13 @@ class UnigramTokenizer final : public ITokenizer {
                 }
                 mIdToToken[tok_id] = content;
                 mTokenToId[content] = tok_id;
+                const bool normalized = tok.value("normalized", !tok.value("special", false));
+                auto pattern = normalized ? normalize(content) : content;
+                if (!pattern.empty()) {
+                    mAddedTokens.push_back({std::move(pattern), tok_id, normalized,
+                                            tok.value("lstrip", false), tok.value("rstrip", false),
+                                            tok.value("single_word", false)});
+                }
             }
         }
     }
@@ -617,6 +711,7 @@ class UnigramTokenizer final : public ITokenizer {
     std::unordered_map<std::string, int32_t> mTokenToId;
     std::unordered_set<int32_t> mDecodeSkipIds;
     Trie mTrie;
+    std::vector<AddedToken> mAddedTokens;
 
     int32_t mUnkId = 0;
     float mUnkScore = -100.0f;

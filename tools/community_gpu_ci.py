@@ -120,6 +120,21 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                     raise ValueError("hf_revision must be a non-empty string when present")
                 checkpoints.add((repo_id, revision))
             if selected_cases:
+                dependencies = manifest.get("hf_dependencies", [])
+                if not isinstance(dependencies, list):
+                    raise ValueError("hf_dependencies must be a list")
+                for dependency in dependencies:
+                    if not isinstance(dependency, dict):
+                        raise ValueError("each hf_dependency must be an object")
+                    repo_id = dependency.get("repo_id")
+                    revision = dependency.get("revision")
+                    if not isinstance(repo_id, str) or not repo_id:
+                        raise ValueError("hf_dependency repo_id must be a non-empty string")
+                    if revision is not None and (
+                        not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None
+                    ):
+                        raise ValueError("hf_dependency revision must be an immutable commit")
+                    checkpoints.add((repo_id, revision))
                 entries = manifest.get("external_files", [])
                 if not isinstance(entries, list):
                     raise ValueError("external_files must be a list")

@@ -48,8 +48,21 @@ int main(int argc, char** argv) {
     check(*create(sequence), u8"ＡＢ", {3, 4, 5});
     auto identity = fixture;
     identity["normalizer"] = nullptr;
-    check(*create(identity), u8"ＡＢ", {3, 0, 0});
-    check(*create(identity), "AB", {3, 4, 5});
+    check(*create(identity), u8"ＡＢ", {3, 0});
+    auto identity_tokenizer = create(identity);
+    check(*identity_tokenizer, "AB", {3, 4, 5});
+    check(*identity_tokenizer, u8"A\u0085B", {3, 4, 3, 5});
+
+    auto added = fixture;
+    added["added_tokens"].push_back({{"id", 12},
+                                     {"content", "<mask>"},
+                                     {"normalized", false},
+                                     {"lstrip", true},
+                                     {"rstrip", true},
+                                     {"special", true}});
+    auto added_tokenizer = create(added);
+    check(*added_tokenizer, "<mask>", {12});
+    check(*added_tokenizer, "A \t<mask> \nB", {3, 4, 12, 3, 5});
 
     const std::vector<std::string> corrupt_maps = {
         "", "!!!!", "AAAAA", "AAAAAA==", "AAQAAA==", "AAQAAAE=", "AAQAAAA===",

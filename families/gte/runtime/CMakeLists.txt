@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+find_package(ICU REQUIRED COMPONENTS uc)
+
 add_library(trtmc_model_gte SHARED
   wordpiece_tokenizer.cpp
   unigram_tokenizer.cpp
@@ -19,6 +21,7 @@ target_include_directories(trtmc_model_gte SYSTEM PRIVATE
 target_link_libraries(trtmc_model_gte PRIVATE
   trtmc_core
   nlohmann_json::nlohmann_json
+  ICU::uc
   ${TRTMC_CUDART_LIBRARY}
 )
 target_compile_options(trtmc_model_gte PRIVATE

@@ -76,6 +76,7 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
                 "family": "alpha",
                 "hf_id": "example/alpha",
                 "hf_revision": "a" * 40,
+                "hf_dependencies": [{"repo_id": "example/reference", "revision": "b" * 40}],
                 "testcases": [
                     {"name": "alpha-smoke", "premerge": True},
                     {"name": "alpha-nightly", "premerge": False},
@@ -92,7 +93,7 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
 
     assert plan.family == "alpha"
     assert plan.testcases == ("alpha-local", "alpha-smoke")
-    assert plan.checkpoints == (("example/alpha", "a" * 40),)
+    assert plan.checkpoints == (("example/alpha", "a" * 40), ("example/reference", "b" * 40))
 
 
 @pytest.mark.parametrize(
