@@ -11,6 +11,7 @@ import subprocess
 import numpy as np
 import pytest
 from tensorrt_model_connect import BuildRequest, build
+from tools.ci.environment import prepared_python
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
@@ -104,9 +105,8 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
 
     reference_python = os.environ.get("TRTMC_CHRONO_SDNQ_REFERENCE_PYTHON")
     if not reference_python:
-        raise RuntimeError(
-            "set TRTMC_CHRONO_SDNQ_REFERENCE_PYTHON to the pinned reference environment"
-        )
+        assert MANIFEST["reference_environment"] == "isolated"
+        reference_python = prepared_python(ROOT.parents[2], MANIFEST["family"], dict(os.environ))
     directory = request.getfixturevalue("checkpoint")
     target = request.getfixturevalue("bundle")
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
