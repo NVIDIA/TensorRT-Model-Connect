@@ -6,7 +6,6 @@
   "hf_revision": "042ba6cbcd94061400d781881084a8b745cd81df",
   "bundle": "fastspeech2-conformer.bundle",
   "precision": "fp32",
-  "tensor_parallel_size": 1,
   "vocoder_hf_id": "espnet/fastspeech2_conformer_hifigan",
   "vocoder_hf_revision": "70d3712097eca74aa6782a9f5d7e46203a0f7f04",
   "testcases": [
@@ -19,6 +18,28 @@
       "name": "fastspeech2-conformer-sun",
       "text": "The sun is warm today.",
       "premerge": true
+    }
+  ],
+  "external_files": [
+    {
+      "path": "vocoder/config.json",
+      "url": "https://huggingface.co/espnet/fastspeech2_conformer_hifigan/resolve/70d3712097eca74aa6782a9f5d7e46203a0f7f04/config.json"
+    },
+    {
+      "path": "vocoder/pytorch_model.bin",
+      "url": "https://huggingface.co/espnet/fastspeech2_conformer_hifigan/resolve/70d3712097eca74aa6782a9f5d7e46203a0f7f04/pytorch_model.bin"
+    },
+    {
+      "path": "nltk_data/corpora/cmudict.zip",
+      "url": "https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/corpora/cmudict.zip"
+    },
+    {
+      "path": "nltk_data/taggers/averaged_perceptron_tagger.zip",
+      "url": "https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/taggers/averaged_perceptron_tagger.zip"
+    },
+    {
+      "path": "nltk_data/taggers/averaged_perceptron_tagger_eng.zip",
+      "url": "https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/taggers/averaged_perceptron_tagger_eng.zip"
     }
   ]
 }

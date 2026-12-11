@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Independent full checkpoint-to-SDK document relevance comparison."""
+"""Compare native speech with the pinned acoustic model and vocoder."""
 
 import json
 import os
 from pathlib import Path
 import subprocess
+from zipfile import ZipFile
 import numpy as np
 import pytest
 from tensorrt_model_connect import BuildRequest, build
@@ -15,36 +16,73 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/fastspeech2-conformer-fp32.json").read_text())
 
+CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 
-def selected(config, case):
-    names = set()
-    for option in ("--e2e-model", "--e2e-testcase"):
-        for raw in config.getoption(option) or []:
-            names.update(value.strip() for value in raw.split(",") if value.strip())
+def selected(config, case_name):
+    models = {
+        name.strip()
+        for raw in config.getoption("--e2e-model") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
+    cases = {
+        name.strip()
+        for raw in config.getoption("--e2e-testcase") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
     models_file = config.getoption("--e2e-models-file")
     if models_file:
-        names.update(
+        models.update(
             line.strip()
             for line in Path(models_file).read_text().splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         )
-    return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]}
+    if not models and not cases:
+        return os.environ.get("TRTMC_E2E") == "1"
+    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"]})) and (
+        not cases or case_name in cases
     )
 
 
 @pytest.fixture(scope="module")
-def checkpoint():
+def checkpoint(tmp_path_factory):
     explicit = os.environ.get("TRTMC_FASTSPEECH2_CONFORMER_MODEL_DIR")
-    if explicit:
-        return Path(explicit)
+    provisioned = Path(explicit).resolve() if explicit else None
+    if provisioned is not None and (provisioned / "config.json").is_file():
+        yield provisioned
+        return
+
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
-    )
+    acoustic = Path(snapshot_download(
+        MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+    ))
+    if provisioned is None:
+        if (acoustic / "vocoder/config.json").is_file():
+            yield acoustic
+            return
+        raise FileNotFoundError("FastSpeech2 E2E requires the staged companion vocoder and NLTK data")
+
+    import nltk
+
+    root = tmp_path_factory.mktemp("fastspeech2-checkpoint")
+    for asset in acoustic.iterdir():
+        if asset.is_file():
+            (root / asset.name).symlink_to(asset)
+    (root / "vocoder").symlink_to(provisioned / "vocoder", target_is_directory=True)
+
+    nltk_root = root / "nltk_data"
+    tagger = "averaged_perceptron_tagger_eng"
+    unpacked = nltk_root / "taggers" / tagger
+    unpacked.mkdir(parents=True)
+    with ZipFile(provisioned / "nltk_data/taggers" / f"{tagger}.zip") as archive:
+        for part in ("weights", "tagdict", "classes"):
+            filename = f"{tagger}.{part}.json"
+            (unpacked / filename).write_bytes(archive.read(f"{tagger}/{filename}"))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(nltk.data, "path", [str(nltk_root), str(provisioned / "nltk_data"), *nltk.data.path])
+        yield root
 
 
 @pytest.fixture(scope="module")
@@ -82,16 +120,18 @@ def reference(checkpoint):
     )
 
 
-@pytest.mark.parametrize("case", MANIFEST["testcases"], ids=lambda case: case["name"])
-def test_official_checkpoint_e2e(case, request, tmp_path):
-    if not selected(request.config, case):
+@pytest.mark.parametrize("case_name", CASES)
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    if not selected(request.config, case_name):
         pytest.skip("real E2E requires an explicit selection")
+    case = CASES[case_name]
     checkpoint = request.getfixturevalue("checkpoint")
     target = request.getfixturevalue("bundle")
     tokenizer, model, vocoder = request.getfixturevalue("reference")
     source, destination = tmp_path / "input.json", tmp_path / "output.json"
     source.write_text(json.dumps({"text": case["text"]}))
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    consumer = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_fastspeech2_conformer_sdk_cpp"
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
@@ -101,12 +141,13 @@ def test_official_checkpoint_e2e(case, request, tmp_path):
             "hf_revision": MANIFEST["hf_revision"],
             "vocoder_hf_id": MANIFEST["vocoder_hf_id"],
             "vocoder_hf_revision": MANIFEST["vocoder_hf_revision"],
+            "external_files": MANIFEST["external_files"],
         },
     )
     with evidence_stage("native"):
         subprocess.run(
             [
-                str(runtime / "test_fastspeech2_conformer_sdk_cpp"),
+                str(consumer),
                 str(target),
                 str(runtime),
                 str(source),
