@@ -6,6 +6,7 @@
   "hf_revision": "486d2f2f1cf9b1cb23b250b0a04dc43a38971e80",
   "bundle": "colultravbert.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "colultravbert-revenue",
