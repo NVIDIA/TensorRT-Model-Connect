@@ -291,10 +291,12 @@ def build(request, writer):
             raise NotImplementedError(f"jamba does not support {field}")
     if request.quantization not in (None, "none"):
         raise NotImplementedError("jamba does not support quantization")
+    capacity = request.max_sequence_length or 256
+    if capacity < 2:
+        raise ValueError("jamba continuation requires at least two sequence slots")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     geometry(config)
-    capacity = request.max_sequence_length or 256
     if capacity > config["max_position_embeddings"]:
         raise ValueError("jamba sequence capacity exceeds checkpoint positions")
     weights = load_weights(root, config)

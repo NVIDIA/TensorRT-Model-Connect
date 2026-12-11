@@ -9,9 +9,12 @@ namespace {
 class Backend final : public trtmc::IBackend {
   public:
     const char* name() const override { return "jamba_test"; }
-    std::unique_ptr<trtmc::ITrtModule> create_module(const void*, std::size_t,
+    std::unique_ptr<trtmc::ITrtModule> create_module(const void* plan, std::size_t size,
                                                      const trtmc::ModuleCreateOptions&) override {
-        auto decoder = std::make_unique<trtmc::jamba::test::Decoder>();
+        if (size != 1)
+            throw std::invalid_argument("expected a single-byte test decoder capacity");
+        auto decoder =
+            std::make_unique<trtmc::jamba::test::Decoder>(*static_cast<const std::uint8_t*>(plan));
         decoder->repeat = true;
         return decoder;
     }

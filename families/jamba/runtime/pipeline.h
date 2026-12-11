@@ -41,6 +41,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     std::unique_ptr<ITrtModule> decoder_;
     std::unique_ptr<ITokenizer> tokenizer_;
     Config config_;
+    const internal::ConfigField fields_[10];
     std::mutex mutex_;
 };
 

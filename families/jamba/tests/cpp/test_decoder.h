@@ -13,14 +13,18 @@
 namespace trtmc::jamba::test {
 class Decoder final : public trtmc::ITrtModule {
   public:
+    explicit Decoder(std::int32_t capacity = 24) : capacity_(capacity), cache_(capacity) {}
+
     trtmc::TensorMap forward(const trtmc::TensorMap& inputs) override {
         const auto token = *static_cast<const std::int32_t*>(inputs.at("input_ids").data);
         const auto position = *static_cast<const std::int32_t*>(inputs.at("position").data);
         const auto& past = inputs.at("past_k_0");
-        if (past.shape != std::vector<std::int64_t>{24, 1} || position < 0 || position >= 24)
+        if (past.shape != std::vector<std::int64_t>{capacity_, 1} || position < 0 ||
+            position >= capacity_)
             throw std::runtime_error("incorrect KV profile");
         const auto* previous = static_cast<const float*>(past.data);
-        if (position == 0 && !std::all_of(previous, previous + 24, [](float v) { return v == 0; }))
+        if (position == 0 &&
+            !std::all_of(previous, previous + capacity_, [](float v) { return v == 0; }))
             throw std::runtime_error("KV cache leaked between requests");
         if (position > 0 && previous[position - 1] != position)
             throw std::runtime_error("KV output did not feed the next step");
@@ -31,13 +35,13 @@ class Decoder final : public trtmc::ITrtModule {
         if (state[0] != position || state[1] != -position)
             throw std::runtime_error("recurrent state was not reset or advanced");
         ssm_ = {static_cast<float>(position + 1), static_cast<float>(-position - 1)};
-        std::copy_n(previous, 24, cache_.begin());
+        std::copy_n(previous, capacity_, cache_.begin());
         cache_[position] = static_cast<float>(position + 1);
         logits_.fill(0);
         logits_.at(repeat ? token : (token + 1) % 8) = 1.0F;
         ++steps;
         return {{"logits", {logits_.data(), {1, 8}, trtmc::DType::kFloat32}},
-                {"present_k_0", {cache_.data(), {24, 1}, trtmc::DType::kFloat32}},
+                {"present_k_0", {cache_.data(), {capacity_, 1}, trtmc::DType::kFloat32}},
                 {"present_ssm_0", {ssm_.data(), {2, 1}, trtmc::DType::kFloat32}}};
     }
     int steps{0};
@@ -73,7 +77,8 @@ class Decoder final : public trtmc::ITrtModule {
     void keep_alive(std::shared_ptr<void>) override {}
 
   private:
-    std::array<float, 24> cache_{};
+    std::int32_t capacity_;
+    std::vector<float> cache_;
     std::array<float, 8> logits_{};
     std::array<float, 2> ssm_{};
 };
