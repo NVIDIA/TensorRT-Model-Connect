@@ -15,7 +15,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "depth_anything"
-TASKS = frozenset({"monocular_depth"})
+TASKS = frozenset({"image_to_relative_depth"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 
@@ -222,3 +222,19 @@ def test_e2e(case_name: str, tmp_path: Path) -> None:
     native, height, width = _native(binary, runtime_root, bundle, case)
     reference = _official_reference(model_dir, case, height, width)
     _assert_parity(native, reference, case)
+
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(_asset(case["test_image"])) as source:
+        rgb = source.convert("RGB")
+        assert rgb.size == (width, height)
+        pixels = tmp_path / "input.rgb"
+        pixels.write_bytes(rgb.tobytes())
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime_root))
+    prefix = tmp_path / "sdk"
+    subprocess.run([build_dir / "test_depth_anything_sdk_contract", bundle, runtime_root, pixels,
+                    str(height), str(width), prefix], check=True, timeout=3600)
+    for language in ("c", "cpp"):
+        scores = np.fromfile(tmp_path / f"sdk.{language}.f32", dtype=np.float32).astype(np.float64)
+        _assert_parity(scores, reference, case)

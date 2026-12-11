@@ -15,6 +15,15 @@ namespace {
 
 int failures = 0;
 
+std::vector<float> preprocess(const float* pixels, int height, int width,
+                              const trtmc::DepthAnythingPreprocessConfig& config) {
+    return trtmc::preprocess_depth_anything_image(
+        {pixels, static_cast<std::size_t>(height) * width * 3 * sizeof(float),
+         static_cast<std::uint32_t>(height), static_cast<std::uint32_t>(width), 3,
+         trtmc::internal::ImageFormat::Float32},
+        config);
+}
+
 void check(bool condition, const char* what) {
     if (!condition) {
         std::fprintf(stderr, "FAIL: %s\n", what);
@@ -40,7 +49,7 @@ void test_output_is_chw_and_normalized() {
     config.image_mean = {124.0F / 255.0F, 116.0F / 255.0F, 104.0F / 255.0F};
     const auto source = solid_image(4, 4, 124.0F / 255.0F, 116.0F / 255.0F, 104.0F / 255.0F);
 
-    const auto out = trtmc::preprocess_depth_anything_image(source.data(), 4, 4, config);
+    const auto out = preprocess(source.data(), 4, 4, config);
     check(out.size() == 3U * 8U * 16U, "output covers three planes of the engine input size");
 
     // A solid image at exactly the mean normalizes to zero everywhere.
@@ -56,7 +65,7 @@ void test_channels_are_separated_into_planes() {
     config.image_std = {1.0F, 1.0F, 1.0F};
     const auto source = solid_image(2, 2, 64.0F / 255.0F, 128.0F / 255.0F, 192.0F / 255.0F);
 
-    const auto out = trtmc::preprocess_depth_anything_image(source.data(), 2, 2, config);
+    const auto out = preprocess(source.data(), 2, 2, config);
     const std::size_t plane = 16U;
     check(std::fabs(out[0] - 64.0F / 255.0F) < 1e-6F, "first plane carries red");
     check(std::fabs(out[plane] - 128.0F / 255.0F) < 1e-6F, "second plane carries green");
@@ -76,13 +85,13 @@ void test_resize_matches_pillow_bilinear() {
 
     config.input_image_h = 1;
     config.input_image_w = 2;
-    auto out = trtmc::preprocess_depth_anything_image(source.data(), 1, 5, config);
+    auto out = preprocess(source.data(), 1, 5, config);
     check(std::lround(out[0] * 255.0F) == 103 && std::lround(out[1] * 255.0F) == 147,
           "a 5 to 2 downsample matches Pillow's bilinear filter");
 
     config.input_image_h = 2;
     config.input_image_w = 3;
-    out = trtmc::preprocess_depth_anything_image(source.data(), 1, 5, config);
+    out = preprocess(source.data(), 1, 5, config);
     const long expected[] = {91, 117, 159, 91, 117, 159};
     bool matches = true;
     for (std::size_t index = 0; index < 6U; ++index)
@@ -95,7 +104,7 @@ void test_rejects_bad_input() {
     const auto source = solid_image(2, 2, 0.1F, 0.1F, 0.1F);
     bool threw = false;
     try {
-        trtmc::preprocess_depth_anything_image(nullptr, 2, 2, config);
+        preprocess(nullptr, 2, 2, config);
     } catch (const std::invalid_argument&) {
         threw = true;
     }
@@ -104,7 +113,7 @@ void test_rejects_bad_input() {
     threw = false;
     config.image_std = {1.0F, 0.0F, 1.0F};
     try {
-        trtmc::preprocess_depth_anything_image(source.data(), 2, 2, config);
+        preprocess(source.data(), 2, 2, config);
     } catch (const std::invalid_argument&) {
         threw = true;
     }

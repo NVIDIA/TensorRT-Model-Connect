@@ -4,7 +4,7 @@
   "hf_revision": "5426e4f0f36572d16453bbda7a8389317b1bef99",
   "bundle": "depth-anything-v2-small.bundle",
   "family": "depth_anything",
-  "task": "monocular_depth",
+  "task": "image_to_relative_depth",
   "precision": "fp16",
   "trust_remote_code": false,
   "testcases": [

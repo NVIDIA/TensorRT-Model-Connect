@@ -217,6 +217,15 @@ struct KeypointMatchesStorage final : ResultStorage {
     std::vector<trtmc_keypoint_match_v1> matches;
     trtmc_keypoint_matches_view_v1 view{};
 };
+struct RelativeDepthStorage final : ResultStorage {
+    explicit RelativeDepthStorage(internal::RelativeDepthResult result)
+        : value(std::move(result)), view{matrix_result_view(value.depth)} {
+        for (const float score : value.depth.values)
+            valid_output(std::isfinite(score), "relative depth score must be finite");
+    }
+    internal::RelativeDepthResult value;
+    trtmc_relative_depth_view_v1 view;
+};
 struct GeometryStorage final : ResultStorage {
     explicit GeometryStorage(internal::MetricGeometryResult result) : value(std::move(result)) {
         const auto area = output_area(value.height, value.width);
@@ -620,6 +629,22 @@ TRTMC_PERCEPTION_RUN(keypoint_matches, IImagesToKeypointMatches, KeypointMatches
                                           "invalid original-image coordinate in keypoint match");
                          return result;
                      })
+TRTMC_PERCEPTION_RUN(relative_depth, IImageToRelativeDepth, RelativeDepthStorage,
+                     trtmc_perception_image_request_v1, {
+                         const auto image = image_input(in.image);
+                         require(image.channels == 3, "relative depth requires RGB input");
+                         if (image.format == internal::ImageFormat::Float32) {
+                             const auto* pixels = static_cast<const float*>(image.data);
+                             for (std::size_t i = 0; i < image.byte_size / sizeof(float); ++i)
+                                 require(pixels[i] >= 0 && pixels[i] <= 1,
+                                         "float RGB values must be in [0,1]");
+                         }
+                         auto result = family.run({image}, options);
+                         valid_output(result.depth.rows == image.height &&
+                                          result.depth.columns == image.width,
+                                      "relative depth dimensions must match the original image");
+                         return result;
+                     })
 TRTMC_PERCEPTION_RUN(geometry, IImageToMetricGeometry, GeometryStorage,
                      trtmc_perception_image_request_v1,
                      { return family.run({image_input(in.image)}, options); })
@@ -709,6 +734,8 @@ TRTMC_PERCEPTION_TABLE(stereo_api, trtmc_stereo_images_to_disparity_api_v1, ster
                        DisparityStorage, trtmc_disparity_view_v1)
 TRTMC_PERCEPTION_TABLE(keypoint_matches_api, trtmc_images_to_keypoint_matches_api_v1,
                        keypoint_matches, KeypointMatchesStorage, trtmc_keypoint_matches_view_v1)
+TRTMC_PERCEPTION_TABLE(relative_depth_api, trtmc_image_to_relative_depth_api_v1, relative_depth,
+                       RelativeDepthStorage, trtmc_relative_depth_view_v1)
 TRTMC_PERCEPTION_TABLE(geometry_api, trtmc_image_to_metric_geometry_api_v1, geometry,
                        GeometryStorage, trtmc_metric_geometry_view_v1)
 TRTMC_PERCEPTION_TABLE(detected_boxes_api, trtmc_image_to_boxes_api_v1, detect_boxes,
@@ -806,6 +833,7 @@ Span<const TaskBinding> perception_task_bindings() noexcept {
         B(IImageTrimapToAlpha, matting_api),
         B(IStereoImagesToDisparity, stereo_api),
         B(IImagesToKeypointMatches, keypoint_matches_api),
+        B(IImageToRelativeDepth, relative_depth_api),
         B(IImageToMetricGeometry, geometry_api),
         B(IImageToBoxes, detected_boxes_api),
         B(IImageTextToBoxes, boxes_api),

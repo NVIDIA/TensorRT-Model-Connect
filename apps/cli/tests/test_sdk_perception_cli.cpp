@@ -259,6 +259,14 @@ void exercise(const std::filesystem::path& root) {
     (void)trtmc::cli::detail::write_image({{a.data(), a.size()}, 2, 3, 3}, left.string());
     (void)trtmc::cli::detail::write_image({{b.data(), b.size()}, 2, 3, 3}, right.string());
     (void)trtmc::cli::detail::write_image({{one.data(), one.size()}, 1, 1, 3}, small.string());
+    const auto depth = run({"trtmc", "depth", all.string(), "--runtime-root", root.string(),
+                            "--image", left.string()});
+    check(depth.status == 0, "depth command selects the relative depth Task");
+    const auto raster = json::parse(depth.output);
+    const auto source_pixel = trtmc::cli::io::read_image(left.string()).pixels[0];
+    check(raster.at("height") == 2 && raster.at("width") == 3 && raster.at("depth").size() == 6 &&
+              raster.at("depth").at(5).get<float>() == source_pixel - 5.0F,
+          "depth command returns row-major original-size relative scores");
     const auto stereo = run({"trtmc", "disparity", all.string(), "--runtime-root", root.string(),
                              "--left", left.string(), "--right", right.string()});
     check(stereo.status == 0, "minimal stereo CLI reaches the public disparity Task");

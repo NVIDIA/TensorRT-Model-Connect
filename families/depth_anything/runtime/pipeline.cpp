@@ -54,9 +54,15 @@ DepthAnythingPipeline::DepthAnythingPipeline(std::unique_ptr<ITrtModule> model,
         throw std::runtime_error("DepthAnythingPipeline: invalid model");
 }
 
-MonocularDepthResult DepthAnythingPipeline::estimate_depth(const float* pixels, int32_t height,
-                                                           int32_t width) {
-    auto pixel_values = preprocess_depth_anything_image(pixels, height, width, preprocess_config_);
+internal::RelativeDepthResult
+DepthAnythingPipeline::run(const internal::ImageToRelativeDepthRequest& request,
+                           internal::ConfigView config) {
+    if (!config.empty())
+        throw internal::ConfigError("depth_anything has no runtime configuration fields");
+    const auto& source = request.image;
+    auto pixel_values = preprocess_depth_anything_image(source, preprocess_config_);
+    const auto height = static_cast<int32_t>(source.height);
+    const auto width = static_cast<int32_t>(source.width);
 
     Tensor image;
     image.data = pixel_values.data();
@@ -65,20 +71,15 @@ MonocularDepthResult DepthAnythingPipeline::estimate_depth(const float* pixels, 
 
     auto outputs = model_->forward({{"pixel_values", image}});
     const Tensor& depth = require_output(outputs, "predicted_depth");
-    if (depth.shape.size() < 2)
-        throw std::runtime_error("depth_anything engine output has unexpected rank");
+    if (!depth.data || depth.dtype != DType::kFloat32 ||
+        depth.shape != std::vector<int64_t>{1, 1, preprocess_config_.input_image_h,
+                                            preprocess_config_.input_image_w})
+        throw std::runtime_error(
+            "depth_anything expected a float32 depth plane on its engine input grid");
 
-    const auto source_h = static_cast<int32_t>(depth.shape[depth.shape.size() - 2]);
-    const auto source_w = static_cast<int32_t>(depth.shape[depth.shape.size() - 1]);
-    if (source_h <= 0 || source_w <= 0)
-        throw std::runtime_error("depth_anything engine output has unexpected shape");
-
-    MonocularDepthResult result;
-    result.height = height;
-    result.width = width;
-    result.depth =
-        resample(static_cast<const float*>(depth.data), source_h, source_w, height, width);
-    return result;
+    return {{resample(static_cast<const float*>(depth.data), preprocess_config_.input_image_h,
+                      preprocess_config_.input_image_w, height, width),
+             source.height, source.width}};
 }
 
 } // namespace trtmc

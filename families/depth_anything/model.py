@@ -365,8 +365,8 @@ def build_engine(tensors: dict, cfg: dict, *, precision: str, verbose: bool = Fa
 
 def build(request, writer) -> None:
     """Build one Depth Anything monocular-depth bundle."""
-    if request.task != "monocular_depth":
-        raise ValueError("depth_anything supports only task=monocular_depth")
+    if request.task != "image_to_relative_depth":
+        raise ValueError("depth_anything supports only task=image_to_relative_depth")
     if request.backend not in {"trt", "trt_rtx"}:
         raise ValueError("depth_anything supports only backend=trt")
     if request.dynamic_kv_cache:

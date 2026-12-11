@@ -158,6 +158,12 @@ typedef struct {
 typedef struct {
     trtmc_f32_matrix_view_v1 disparity; /* Left grid [H,W], x_left-x_right in original pixels. */
 } trtmc_disparity_view_v1;
+/* Borrowed row-major [H,W] scores aligned to the original RGB image. Larger
+ * scores indicate nearer points within the image. Scale and offset are
+ * uncalibrated; finite scores may be negative. */
+typedef struct {
+    trtmc_f32_matrix_view_v1 depth;
+} trtmc_relative_depth_view_v1;
 typedef struct {
     const float* points;
     uint64_t point_value_count; /* [H,W,3], meters, x right/y down/z forward. */
@@ -293,6 +299,7 @@ typedef struct {
 #define TRTMC_TASK_IMAGE_BOX_EXEMPLARS_TO_INSTANCE_MASKS "image_box_exemplars_to_instance_masks"
 #define TRTMC_TASK_STEREO_IMAGES_TO_DISPARITY "stereo_images_to_disparity"
 #define TRTMC_TASK_IMAGES_TO_KEYPOINT_MATCHES "images_to_keypoint_matches"
+#define TRTMC_TASK_IMAGE_TO_RELATIVE_DEPTH "image_to_relative_depth"
 #define TRTMC_TASK_IMAGE_TO_METRIC_GEOMETRY "image_to_metric_geometry"
 #define TRTMC_TASK_IMAGE_TO_BOXES "image_to_boxes"
 #define TRTMC_TASK_IMAGE_TEXT_TO_BOXES "image_text_to_boxes"
@@ -327,6 +334,8 @@ TRTMC_PERCEPTION_API(trtmc_stereo_images_to_disparity_api_v1, trtmc_stereo_image
                      trtmc_disparity_view_v1)
 TRTMC_PERCEPTION_API(trtmc_images_to_keypoint_matches_api_v1, trtmc_image_pair_request_v1,
                      trtmc_keypoint_matches_view_v1)
+TRTMC_PERCEPTION_API(trtmc_image_to_relative_depth_api_v1, trtmc_perception_image_request_v1,
+                     trtmc_relative_depth_view_v1)
 TRTMC_PERCEPTION_API(trtmc_image_to_metric_geometry_api_v1, trtmc_perception_image_request_v1,
                      trtmc_metric_geometry_view_v1)
 TRTMC_PERCEPTION_API(trtmc_image_to_boxes_api_v1, trtmc_perception_image_request_v1,
