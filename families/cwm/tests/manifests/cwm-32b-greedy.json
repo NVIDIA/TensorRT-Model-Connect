@@ -5,21 +5,18 @@
   "bundle": "cwm-32b-greedy.bundle",
   "family": "cwm",
   "task": "text_continuation",
-  "precision": "fp32",
-  "trust_remote_code": false,
   "max_sequence_length": 96,
-  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "cwm-32b-greedy",
       "premerge": false,
-      "nightly": false,
-      "reference_precision": "fp32",
       "prompts": [
         "def square(number):\n    return",
         "def is_even(number):\n    return"
       ],
       "max_new_tokens": 4
     }
-  ]
+  ],
+  "precision": "fp32",
+  "tensor_parallel_size": 1
 }

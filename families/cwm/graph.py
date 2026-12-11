@@ -78,6 +78,7 @@ def export_plan(module, inputs, names, axes, output, max_length, directory: Path
         ]
         profile.set_shape(name, *shapes)
     config = builder.create_builder_config()
+    config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     if config.add_optimization_profile(profile) < 0:
         raise RuntimeError("CWM could not add the TensorRT sequence profile")

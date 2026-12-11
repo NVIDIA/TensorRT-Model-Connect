@@ -14,6 +14,8 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 MANIFEST = json.loads((Path(__file__).parent / "manifests/cwm-32b-greedy.json").read_text())
 CASE = MANIFEST["testcases"][0]
+REDUCED = json.loads((Path(__file__).parent / "manifests/cwm-reduced-greedy.json").read_text())
+
 
 
 def _runtime():
@@ -57,13 +59,15 @@ def _reference(model, prefixes, limit):
     return outputs
 
 
-def _run_native(directory, tmp_path, prefixes, limit, length):
+def _run_native(directory, tmp_path, prefixes, limit, length, manifest):
     from tensorrt_model_connect import BuildRequest, build
 
     runtime, consumer = _runtime()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(directory, bundle, "cwm", "text_continuation", "fp32", max_sequence_length=length))
+        build(BuildRequest(directory, bundle, manifest["family"], manifest["task"],
+                           manifest["precision"], tensor_parallel_size=manifest["tensor_parallel_size"],
+                           max_sequence_length=length))
     outputs = []
     with evidence_stage("native"):
         for index, ids in enumerate(prefixes):
@@ -79,7 +83,8 @@ def _run_native(directory, tmp_path, prefixes, limit, length):
 
 
 @pytest.mark.skipif("TRTMC_RUNTIME_ROOT" not in os.environ, reason="requires a built native runtime")
-def test_reduced_checkpoint_native_parity(tmp_path):
+@pytest.mark.parametrize("case_name", [REDUCED["testcases"][0]["name"]])
+def test_reduced_checkpoint_e2e(case_name, tmp_path):
     import torch
     from transformers import CwmConfig, CwmForCausalLM
 
@@ -112,7 +117,12 @@ def test_reduced_checkpoint_native_parity(tmp_path):
     assert len(expected[0]) == 3 and len(expected[1]) < 3 and expected[1][-1] == eos_token
     directory = tmp_path / "checkpoint"
     model.to(torch.bfloat16).save_pretrained(directory, max_shard_size="10KB")
-    assert _run_native(directory, tmp_path, prefixes, 3, 8) == expected
+    record_evidence("inputs", {"case": case_name, "token_ids": prefixes, "max_new_tokens": 3})
+    record_evidence("reference", expected)
+    actual = _run_native(directory, tmp_path, prefixes, 3, 8, REDUCED)
+    record_evidence("native", actual)
+    with evidence_stage("compare"):
+        assert actual == expected
 
 
 @pytest.mark.parametrize("case_name", [CASE["name"]])
@@ -151,7 +161,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         expected = _reference(model, prefixes, CASE["max_new_tokens"])
         del model
         record_evidence("reference", expected)
-    actual = _run_native(directory, tmp_path, prefixes, CASE["max_new_tokens"], MANIFEST["max_sequence_length"])
+    actual = _run_native(directory, tmp_path, prefixes, CASE["max_new_tokens"], MANIFEST["max_sequence_length"], MANIFEST)
     record_evidence("native", actual)
     with evidence_stage("compare"):
         assert all(expected)

@@ -66,11 +66,12 @@ def build(request, writer):
 
     if request.task != "text_continuation" or request.backend != "trt" or request.precision != "fp32":
         raise ValueError("CWM requires text_continuation with the TensorRT FP32 profile")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("cwm does not support dynamic_kv_cache")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.dynamic_kv_cache
         or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.mtp_seq_len is not None

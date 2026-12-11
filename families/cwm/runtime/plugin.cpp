@@ -88,9 +88,10 @@ std::vector<float> causal_mask(int64_t count, int64_t window) {
 class Pipeline final : public internal::IModel, public internal::ITextContinuation {
   public:
     explicit Pipeline(const FamilyContext& context) : reader_(context.reader) {
-        if (reader_.info().task != "text_continuation" || context.kv_cache_size_bytes != 0)
-            throw std::invalid_argument(
-                "CWM requires the text_continuation profile without a KV cache");
+        if (context.kv_cache_size_bytes != 0)
+            throw std::invalid_argument("cwm does not support --kv-cache-size");
+        if (reader_.info().task != "text_continuation")
+            throw std::invalid_argument("CWM requires the text_continuation profile");
         const auto config = read_json(reader_);
         hidden_size_ = config.at("hidden_size");
         vocab_size_ = config.at("vocab_size");

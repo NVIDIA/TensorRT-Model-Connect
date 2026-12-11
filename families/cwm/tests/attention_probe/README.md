@@ -5,9 +5,9 @@ grouped-query attention. It takes projected query, key, and value tensors over a
 contiguous active KV prefix, with an explicit starting position for the queries.
 
 The initial verification covers prefill and an offset decode with synthetic
-projected tensors. Model registration, weight loading, rotary embeddings, KV cache
-management, and checkpoint-level generation are pending. The tracked checkpoint
-requires access approval.
+projected tensors. The family E2E tests also compare reduced-checkpoint
+generation through the native SDK. The published checkpoint requires access
+approval.
 
 Architecture references
 
