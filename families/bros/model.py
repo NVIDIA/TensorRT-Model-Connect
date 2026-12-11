@@ -233,11 +233,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("bros does not support dynamic_kv_cache")
     if (
-        request.task != "document_encoding"
+        request.task != "document_tokens_to_token_and_pooled_features"
         or request.precision != "fp32"
         or request.backend != "trt"
     ):
-        raise ValueError("bros requires document_encoding, FP32 and backend=trt")
+        raise ValueError("bros requires document_tokens_to_token_and_pooled_features, FP32 and backend=trt")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),

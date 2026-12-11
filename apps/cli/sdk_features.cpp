@@ -4,11 +4,13 @@
  */
 
 #include "cli/sdk_dispatch.h"
+#include "document_token_input.h"
 #include "trtmc/bundle.h"
 #include "trtmc/features.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <type_traits>
@@ -307,6 +309,27 @@ bool dispatch_sdk_features(const Command& command, const Model& model, std::stri
         detail::write_json(output, value);
         return true;
     };
+    if (task_id == DocumentTokensToTokenAndPooledFeatures::kTask) {
+        command_kind(command, CommandKind::kEncodeDocument, task_id);
+        const auto task = model.task<DocumentTokensToTokenAndPooledFeatures>();
+        const auto options = detail::task_config(command, task.config_fields(), {"--input"});
+        std::ifstream file(require_option(command, "--input"), std::ios::binary | std::ios::ate);
+        const auto size = file.tellg();
+        if (size <= 0 || size > 1024 * 1024)
+            throw std::invalid_argument("document JSON must be nonempty and at most 1 MiB");
+        std::string bytes(static_cast<std::size_t>(size), '\0');
+        if (!file.seekg(0) || !file.read(bytes.data(), size))
+            throw std::invalid_argument("cannot read document JSON");
+        const auto input = app::document_tokens(json::parse(bytes));
+        const auto result = task.run(input.view(), options);
+        const auto rows = result.token_features();
+        const auto pooled = result.pooled_features();
+        return emit({{"task", task_id},
+                     {"token_features", std::vector<float>(rows.values.begin(), rows.values.end())},
+                     {"pooled_features", std::vector<float>(pooled.begin(), pooled.end())},
+                     {"tokens", rows.rows},
+                     {"dim", rows.columns}});
+    }
     if (task_id == TextToTokenFeatures::kTask) {
         command_kind(command, CommandKind::kEncode, task_id);
         return emit(invoke<TextToTokenFeatures>(command, model, {text_source(command)},

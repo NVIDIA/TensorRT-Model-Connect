@@ -37,13 +37,20 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> engine, Config config)
     require_input("bbox", DType::kFloat32, {1, c_.capacity, 4});
     require_input("attention_mask", DType::kFloat32, {1, 1, 1, c_.capacity});
 }
-DocumentEncodingResult Pipeline::encode(const DocumentEncodingRequest& request) {
+internal::DocumentTokenAndPooledFeaturesResult
+Pipeline::run(const internal::DocumentTokensToTokenAndPooledFeaturesRequest& request,
+              internal::ConfigView config) {
+    if (!config.empty())
+        throw internal::ConfigError("bros has no runtime configuration");
     const std::lock_guard lock(execution_);
     if (!engine_->ok())
         throw std::runtime_error("bros engine is unavailable after an execution failure");
     const auto count = request.token_ids.size();
-    if (count < 1 || count > static_cast<std::size_t>(c_.capacity) ||
-        request.boxes.size() != count ||
+    if (count < 1 || count > static_cast<std::size_t>(c_.capacity) || !request.token_ids.data() ||
+        request.boxes.rows != count || request.boxes.columns != 4 || !request.boxes.values.data() ||
+        request.boxes.values.size() != count * 4 ||
+        (!request.attention_mask.empty() && !request.attention_mask.data()) ||
+        (!request.token_type_ids.empty() && !request.token_type_ids.data()) ||
         (!request.attention_mask.empty() && request.attention_mask.size() != count) ||
         (!request.token_type_ids.empty() && request.token_type_ids.size() != count))
         throw std::invalid_argument(
@@ -55,20 +62,20 @@ DocumentEncodingResult Pipeline::encode(const DocumentEncodingRequest& request) 
     bool attended = false;
     for (std::size_t i = 0; i < count; ++i) {
         const auto id = request.token_ids[i];
-        const auto& box = request.boxes[i];
+        const auto* box = request.boxes.values.data() + 4 * i;
         const auto type = request.token_type_ids.empty() ? 0 : request.token_type_ids[i];
         const auto active = request.attention_mask.empty() ? 1 : request.attention_mask[i];
         if (id < 0 || id >= c_.vocab || type < 0 || type >= c_.types ||
             (active != 0 && active != 1))
             throw std::invalid_argument("bros invalid token, segment or attention mask value");
-        if (!std::all_of(box.begin(), box.end(),
+        if (!std::all_of(box, box + 4,
                          [](float x) { return std::isfinite(x) && x >= 0 && x <= 1; }) ||
             box[0] > box[2] || box[1] > box[3])
             throw std::invalid_argument(
                 "bros page boxes must be finite normalized corner rectangles");
         ids_[i] = id;
         segments_[i] = type;
-        std::copy(box.begin(), box.end(), boxes_.begin() + i * 4);
+        std::copy_n(box, 4, boxes_.begin() + i * 4);
         if (active) {
             mask_[i] = 0;
             attended = true;
@@ -91,10 +98,11 @@ DocumentEncodingResult Pipeline::encode(const DocumentEncodingRequest& request) 
             throw std::runtime_error("bros returned nonfinite features");
         return std::vector<float>(values, values + size);
     };
-    DocumentEncodingResult result;
-    result.tokens = static_cast<std::int32_t>(count);
-    result.dim = c_.hidden;
-    result.token_features = read("token_features", {1, c_.capacity, c_.hidden}, count * c_.hidden);
+    internal::DocumentTokenAndPooledFeaturesResult result;
+    result.token_features.rows = count;
+    result.token_features.columns = c_.hidden;
+    result.token_features.values =
+        read("token_features", {1, c_.capacity, c_.hidden}, count * c_.hidden);
     result.pooled_features = read("pooled_features", {1, c_.hidden}, c_.hidden);
     return result;
 }

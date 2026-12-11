@@ -118,3 +118,18 @@ def test_pose_refinement_requests_carry_the_catalog_controls(tmp_path):
     resolved = resolve_task_case("pose_hypothesis_refinement", case, tmp_path)
     assert resolved.operation == "refine_pose"
     assert resolved.request == {"hypothesis_count": 3, "refinement_iterations": 2, "mesh_diameter_meters": 0.18}
+
+
+def test_tokenized_layout_request_preserves_explicit_operands(tmp_path):
+    from trtmc_benchmark.types import BenchmarkError
+
+    task = "document_tokens_to_token_and_pooled_features"
+    fields = {"token_ids": [4], "boxes": [[0.0, 0.25, 0.5, 1.0]], "attention_mask": [1], "token_type_ids": [0]}
+    resolved = resolve_task_case(task, fields, tmp_path)
+    assert resolved.operation == "encode_document_tokens"
+    assert resolved.request == fields
+    empty = {**fields, "attention_mask": [], "token_type_ids": []}
+    assert resolve_task_case(task, empty, tmp_path).request == empty
+    for invalid in ({}, {**fields, "token_ids": [0.5]}, {**fields, "token_type_ids": [True]}):
+        with pytest.raises(BenchmarkError):
+            resolve_task_case(task, invalid, tmp_path)

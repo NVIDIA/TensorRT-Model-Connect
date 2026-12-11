@@ -635,6 +635,25 @@ class ISpectrogramToFrameFeatures {
                                                ConfigView) = 0;
 };
 
+// Token-level page layout. Each input token gets one returned feature row.
+struct DocumentTokensToTokenAndPooledFeaturesRequest {
+    Span<const std::int32_t> token_ids;
+    FloatMatrixView boxes; // Normalized XYXY per token.
+    Span<const std::int32_t> attention_mask, token_type_ids;
+};
+struct DocumentTokenAndPooledFeaturesResult {
+    FloatMatrix token_features;
+    std::vector<float> pooled_features;
+};
+class IDocumentTokensToTokenAndPooledFeatures {
+  public:
+    using TaskInterface = IDocumentTokensToTokenAndPooledFeatures;
+    static constexpr std::string_view kTask = "document_tokens_to_token_and_pooled_features";
+    virtual ~IDocumentTokensToTokenAndPooledFeatures() = default;
+    virtual DocumentTokenAndPooledFeaturesResult
+    run(const DocumentTokensToTokenAndPooledFeaturesRequest&, ConfigView) = 0;
+};
+
 // Ordered caller-supplied document words and original-image pixel boxes.
 // OCR, tokenization and checkpoint coordinate normalization are family-owned.
 struct DocumentWordView {
