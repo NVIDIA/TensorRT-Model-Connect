@@ -465,6 +465,8 @@ def build(request, writer) -> None:
         raise ValueError("RoFormer supports max_batch_size=1, tensor_parallel_size=1, context_parallel_size=1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("roformer does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("roformer does not support max_prefill_tokens")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("RoFormer does not support MTP speculative decoding")
     if any(

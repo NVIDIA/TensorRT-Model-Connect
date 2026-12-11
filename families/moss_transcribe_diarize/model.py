@@ -62,6 +62,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError(f"{MODEL_TYPE} takes audio, not video frames")
     if request.mtp_seq_len is not None:
         raise NotImplementedError(f"{MODEL_TYPE} has no multi-token-prediction head")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("moss_transcribe_diarize does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     config = load_config(model_dir)

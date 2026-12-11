@@ -641,6 +641,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("qwen3_omni does not expose fp32 layer selection")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("qwen3_omni does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("qwen3_omni does not support max_prefill_tokens")
     precision = str(request.precision).lower()
     if precision != "bf16":
         raise ValueError("qwen3_omni supports only the qualified bf16 build")

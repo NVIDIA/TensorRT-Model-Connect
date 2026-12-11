@@ -11,6 +11,8 @@ from .config import ParakeetTDTConfig
 def build(request, writer):
     if request.mtp_seq_len is not None:
         raise NotImplementedError("parakeet_tdt does not support mtp_seq_len")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("parakeet_tdt does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("parakeet_tdt does not support dynamic_kv_cache")
     required = (

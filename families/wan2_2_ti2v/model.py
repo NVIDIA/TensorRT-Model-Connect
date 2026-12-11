@@ -118,6 +118,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("Wan2.2 TI2V does not support fp32_layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Wan2.2 TI2V does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("wan2_2_ti2v does not support max_prefill_tokens")
     if request.precision not in {"bf16", "bfloat16"}:
         raise ValueError("Wan2.2 TI2V requires precision=bf16")
 

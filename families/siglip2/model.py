@@ -370,6 +370,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("siglip2 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("siglip2 does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("siglip2 does not support max_prefill_tokens")
     if request.image_height is not None or request.image_width is not None:
         # NaFlex resizes every image to its own aspect-preserving grid within the
         # patch budget; there is no fixed input size to build for.

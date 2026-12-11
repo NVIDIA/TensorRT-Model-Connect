@@ -38,6 +38,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         or request.video_num_frames is not None
     ):
         raise ValueError("Unsupported shieldgemma2 build option")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("shieldgemma2 does not support max_prefill_tokens")
 
     config = load_config(request.model_dir)
     if request.image_height not in (None, config.preprocess.image_height) or request.image_width not in (

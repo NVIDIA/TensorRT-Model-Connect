@@ -241,6 +241,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError(
             "Nemotron Labs Diffusion does not support MTP speculative decoding"
         )
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("nemotron_labs_diffusion does not support max_prefill_tokens")
     model = _NemotronLabsDiffusionModel()
     config.raw["_model_dir"] = str(model_dir)
     weights = model.load_weights(str(model_dir), config, precision=precision)

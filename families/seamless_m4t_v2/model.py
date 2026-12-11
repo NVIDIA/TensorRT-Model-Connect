@@ -116,6 +116,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("SeamlessM4T v2 supports one fp16 or fp32 text translation")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("seamless_m4t_v2 does not support max_prefill_tokens")
     from transformers import AutoTokenizer, SeamlessM4Tv2Config
     from safetensors import safe_open
 
