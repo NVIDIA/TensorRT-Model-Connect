@@ -1,0 +1,61 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+.selector {
+  margin-bottom: var(--ifm-leading);
+}
+
+.controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: 0.75rem 1rem;
+}
+
+.controls label {
+  display: grid;
+  align-content: start;
+  gap: 0.3rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.controls select,
+.controls input {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--trtmc-border);
+  border-radius: var(--ifm-global-radius);
+  background: var(--ifm-background-surface-color);
+  color: var(--ifm-font-color-base);
+  font: inherit;
+  font-weight: 400;
+  padding: 0.5rem;
+}
+
+.paths {
+  margin: 0.75rem 0;
+  padding: 0.5rem 0.75rem;
+}
+
+.paths summary {
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+
+.paths[open] .controls {
+  margin-top: 0.75rem;
+}
+
+.selector :global(.theme-code-block) button[aria-label][title] {
+  opacity: 1;
+}
+
+.selector :global(.theme-code-block) pre code {
+  display: block;
+  width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding-inline-end: 4.5rem;
+}

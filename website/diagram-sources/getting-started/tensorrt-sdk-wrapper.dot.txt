@@ -1,0 +1,23 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// @title: One Engine API, separate TensorRT builds
+// @description: The Model Connect runtime uses the same Engine API in two deployments. One backend wrapper is built against TensorRT 11.0.1 and links to that runtime. Another is built against TensorRT 11.4 and links to the 11.4 runtime.
+digraph TensorRTWrapper {
+  graph [rankdir=TB, bgcolor="#fbfcfe", pad=0.16, nodesep=0.30, ranksep=0.32];
+  node [shape=box, style="rounded,filled", fontname="Arial", fontsize=17,
+        margin="0.16,0.10", fontcolor="#17212b", penwidth=1.5];
+  edge [color="#54616d", penwidth=1.6, arrowsize=0.7];
+
+  runtime [fillcolor="#ffffff", color="#64748b",
+           label=<<B>Model Connect runtime</B><BR/><FONT POINT-SIZE="16">Engine API</FONT>>];
+  node [fillcolor="#eaf5dc", color="#568021"];
+  wrapper_a [label=<<B>Backend wrapper</B><BR/><FONT POINT-SIZE="16">built for 11.0.1</FONT>>];
+  wrapper_b [label=<<B>Backend wrapper</B><BR/><FONT POINT-SIZE="16">built for 11.4</FONT>>];
+  node [fillcolor="#eff6ff", color="#4673a4"];
+  sdk_a [label=<<B>TensorRT 11.0.1</B><BR/><FONT POINT-SIZE="16">libnvinfer.so</FONT>>];
+  sdk_b [label=<<B>TensorRT 11.4</B><BR/><FONT POINT-SIZE="16">libnvinfer.so</FONT>>];
+
+  runtime -> {wrapper_a wrapper_b};
+  wrapper_a -> sdk_a;
+  wrapper_b -> sdk_b;
+}

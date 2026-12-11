@@ -11,7 +11,7 @@ Identify the first boundary that fails in the [Quick Start](quick-start.md).
 | Python build module unavailable | Active wheel/editable environment | Run `python -m tensorrt_model_connect build --help` in the same shell. |
 | `trtmc` unavailable | Native build/install output and `PATH` | Run `trtmc version` or the explicit built binary. |
 | Hugging Face 401/403/not found | Exact ID/revision, network, authentication | Verify the checkpoint/cache; never substitute a nearby model silently. |
-| CMake cannot find CUDA/TensorRT | Development image and explicit SDK paths | Return to the documented container/toolchain cohort. |
+| CMake cannot find CUDA/TensorRT | CUDA compiler, TensorRT headers and library | Set the paths for [your installed SDK](existing-tensorrt.md) or use the [development container](source-build.md). |
 | Build OOM or disk failure | Requested checkpoint, shape, precision, and cache capacity | Use the exact family manifest/profile or free capacity; retain the first error. |
 | No family matches | Root checkpoint identity metadata | Use a supported exact checkpoint; do not add prefix/fallback matching. |
 | Multiple families match | Shared checkpoint architecture | Choose one of the reported compatible families with `trtmc build MODEL --family FAMILY -o model.bundle`. |
