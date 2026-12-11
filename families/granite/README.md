@@ -1,7 +1,7 @@
 # Granite
 
 This family builds IBM Granite decoders (`ibm-granite/granite-3.1-2b-base` in
-the manifests) for `text_generation`. Granite is a LLaMA-style decoder (RMSNorm,
+the manifests) for `text_continuation`. Granite is a LLaMA-style decoder (RMSNorm,
 grouped-query attention, RoPE, SwiGLU MLP) with four extra multipliers
 (embedding, attention, residual and logits scaling); they are absorbed into the
 weights at load time, so the standard decoder builder is reused. It builds a
@@ -9,6 +9,15 @@ prefill engine (`prefill.plan`, dynamic prompt length) and a single-token
 decode engine (`engine.plan`) with a static KV cache of `max_sequence_length`
 tokens (default 256). Precision is fp32, fp16 or bf16, batch 1, with optional
 tensor parallelism for unquantized builds.
+
+## Public Task
+
+The C11 and C++17 `text_continuation` interfaces accept UTF-8 text or an
+already-tokenized prefix and return the generated suffix and decoded text.
+Text uses the family tokenizer and optional bundled chat template. Token IDs
+are consumed directly. Earlier bundles with the `text_generation` header
+remain loadable. Both paths use the same prefill, cache, sampler and
+tensor-parallel engines.
 
 ## Quantization
 
