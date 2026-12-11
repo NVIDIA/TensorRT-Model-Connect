@@ -14,6 +14,9 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/deimv2-dinov3-x-coco-fp32.json").read_text())
+MIN_IOU = 0.99
+BOX_ATOL = 1.0
+SCORE_ATOL = 0.005
 
 
 def selected(config, case):
@@ -68,6 +71,40 @@ def iou(box, boxes):
     return intersection / np.maximum(area + other - intersection, 1e-12)
 
 
+def _assert_detection_parity(native, boxes, scores, labels, threshold):
+    assert len(native) == len(boxes) and len(boxes) > 0
+    scores = scores.astype(np.float64)
+    candidates = []
+    previous_score = 1.0
+    for entry in native:
+        box = np.asarray(entry["box"], dtype=np.float32)
+        assert np.isfinite(box).all() and threshold < entry["score"] <= previous_score
+        previous_score = entry["score"]
+        admissible = (
+            (labels == entry["class_id"])
+            & (iou(box, boxes) >= MIN_IOU)
+            & (np.abs(boxes - box) <= BOX_ATOL).all(axis=1)
+            & (np.abs(scores - entry["score"]) <= SCORE_ATOL)
+        )
+        candidates.append(np.flatnonzero(admissible))
+
+    owners = {}
+
+    def assign(index, seen):
+        for candidate in candidates[index]:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            owner = owners.get(candidate)
+            if owner is None or assign(owner, seen):
+                owners[candidate] = index
+                return True
+        return False
+
+    for index in range(len(native)):
+        assert assign(index, set()), f"no one-to-one detection match within tolerance for native detection {index}"
+
+
 @pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
@@ -106,25 +143,11 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         expected = processor.post_process_object_detection(outputs, threshold=case["threshold"],
             target_sizes=[(image.height, image.width)])[0]
         boxes, scores, labels = (expected[key].cpu().numpy() for key in ("boxes", "scores", "labels"))
-    record_evidence("thresholds", {"box_iou": 0.99, "box_absolute_error": 1.0, "score_absolute_error": 0.005})
+    record_evidence("thresholds", {"box_iou": MIN_IOU, "box_absolute_error": BOX_ATOL,
+        "score_absolute_error": SCORE_ATOL})
     with evidence_stage("compare"):
         assert actual["height"] == image.height and actual["width"] == image.width
-        assert len(actual["boxes"]) == len(boxes) and len(boxes) > 0
-        used = set()
-        previous_score = 1.0
-        for entry in actual["boxes"]:
-            box = np.asarray(entry["box"], dtype=np.float32)
-            assert np.isfinite(box).all() and case["threshold"] < entry["score"] <= previous_score
-            previous_score = entry["score"]
-            candidates = [index for index in range(len(boxes)) if index not in used and labels[index] == entry["class_id"]]
-            assert candidates
-            overlaps = iou(box, boxes[candidates])
-            match_position = int(np.argmax(overlaps))
-            assert overlaps[match_position] >= 0.99
-            index = candidates[match_position]
-            used.add(index)
-            np.testing.assert_allclose(box, boxes[index], atol=1.0, rtol=0)
-            assert abs(entry["score"] - scores[index]) <= 0.005
+        _assert_detection_parity(actual["boxes"], boxes, scores, labels, case["threshold"])
     record_evidence("native", actual)
     record_evidence("reference", {"boxes": boxes.tolist(), "scores": scores.tolist(), "labels": labels.tolist()})
     source.write_text(json.dumps(dict(data, threshold=1.5)))
