@@ -38,3 +38,11 @@ weight reads (numbers from #2059, TensorRT 11.4):
 compute and launches. The larger FP8 gain on B300 comes from a slower fp16
 engine there (0.434 ms against 0.382 ms on B200), not from weight reads. NVFP4
 also adds dynamic quantize kernels and is lossier than FP8.
+# ViT-MSN classifiers
+
+`ViTMSNForImageClassification` checkpoints use the same ViT encoder and CLS
+classification head. The family reads their layer-norm epsilon, class labels,
+and image normalization from the checkpoint. The pinned
+`Melo1512/vit-msn-small-wbc-classifier-lowlr-500` FP32 case compares all four
+class logits and the class-label order with the Transformers reference.
+Headless `ViTMSNModel` checkpoints are not exposed as classifiers.

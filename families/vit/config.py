@@ -7,8 +7,8 @@ This checkpoint states its geometry fully, which makes it tempting to read
 and trust. Two of the stated values differ from what the other ViTs in this
 repo use, and they are worth very different amounts:
 
-* ``layer_norm_eps`` is **1e-12** here, where CLIP uses 1e-5 and SigLIP and
-  DINOv2 use 1e-6. The value is four to seven orders of magnitude apart, but
+* Original ViT uses ``layer_norm_eps=1e-12``. ViT-MSN, SigLIP, and DINOv2
+  use 1e-6, and CLIP uses 1e-5. The value is four to seven orders of magnitude apart, but
   measured on this checkpoint the *output* barely moves: substituting 1e-6
   shifts the logits by 2.2e-05 and 1e-5 by 2.7e-04, against a correct build's
   own 1.0e-05 of numerical noise. It is read from the file because that is
@@ -62,12 +62,19 @@ def resolve(model_dir: Path, weights: dict) -> dict:
     config = json.loads((model_dir / "config.json").read_text())
 
     architectures = config.get("architectures")
-    if architectures is not None and "ViTForImageClassification" not in architectures:
+    if isinstance(architectures, str):
+        architectures = [architectures]
+    supported = {"ViTForImageClassification", "ViTMSNForImageClassification"}
+    if architectures is not None and not supported.intersection(architectures):
         # ViTModel has no classifier and ViTForMaskedImageModeling has a
         # decoder instead; neither produces class scores.
         raise NotImplementedError(
-            f"vit builds ViTForImageClassification, not {architectures}")
+            f"vit builds ViTForImageClassification or ViTMSNForImageClassification, not {architectures}")
 
+    msn = config.get("model_type") == "vit_msn" or (
+        architectures is not None and "ViTMSNForImageClassification" in architectures
+    )
+    norm_default = 1e-6 if msn else 1e-12
     activation = config.get("hidden_act", _EXPECTED_ACTIVATION)
     if activation != _EXPECTED_ACTIVATION:
         raise NotImplementedError(
@@ -185,7 +192,7 @@ def resolve(model_dir: Path, weights: dict) -> dict:
         # Measured on google/vit-base-patch16-224: 1e-12. Unusual, but worth
         # only 2.2e-05 of logit movement if it were 1e-6 - see the module
         # docstring. Read, not assumed; not load-bearing.
-        "eps": float(config.get("layer_norm_eps", 1e-12)),
+        "eps": float(config.get("layer_norm_eps", norm_default)),
         "prefix": prefix,
         "patch_size": kernel_h,
         "grid": grid,
