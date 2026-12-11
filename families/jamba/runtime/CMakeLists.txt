@@ -29,4 +29,14 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(test_jamba_task_binding PRIVATE trtmc_model_jamba trtmc_core)
   add_test(NAME jamba_task_binding COMMAND test_jamba_task_binding)
   set_tests_properties(jamba_task_binding PROPERTIES LABELS cpu)
+
+  add_library(jamba_test_backend SHARED ../tests/cpp/test_backend.cpp)
+  target_link_libraries(jamba_test_backend PRIVATE trtmc_core)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_dependencies(test_jamba_task_binding jamba_test_backend)
+  add_test(NAME jamba_sdk_admission
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tests/cpp/sdk_admission.py
+      $<TARGET_FILE:trtmc_model_jamba> $<TARGET_FILE:jamba_test_backend> $<TARGET_FILE:test_jamba_sdk_cpp>)
+  set_tests_properties(jamba_sdk_admission PROPERTIES
+    LABELS cpu ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/core/builder")
 endif()

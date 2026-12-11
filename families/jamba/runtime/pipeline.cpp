@@ -49,6 +49,9 @@ std::vector<float> copy_output(const TensorMap& outputs, const std::string& name
     return result;
 }
 
+// Whitespace normalization can collapse arbitrarily many input bytes to one token.
+constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
+
 using internal::ConfigField;
 using internal::ConfigKind;
 
@@ -112,11 +115,13 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
     const auto requested = *config_get<std::int64_t>(options, generation_fields, "max_new_tokens");
     const auto limit = requested > 0 ? requested : 16;
     const auto capacity = config_.max_sequence_length;
-    if (limit > capacity)
+    if (limit >= capacity)
         throw std::invalid_argument("jamba request exceeds the bundle sequence capacity");
     const auto remaining = static_cast<std::size_t>(capacity - limit);
     std::vector<std::int32_t> ids;
     if (const auto* prompt = std::get_if<std::string_view>(&request.prefix)) {
+        if (prompt->size() > kMaxRawPrefixBytes)
+            throw std::invalid_argument("jamba raw prefix exceeds 256 KiB");
         ids = tokenizer_->encode(std::string(*prompt));
     } else {
         const auto tokens = std::get<Span<const std::int32_t>>(request.prefix);

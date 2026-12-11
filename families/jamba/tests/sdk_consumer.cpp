@@ -11,10 +11,10 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
-// Independently load and invoke the model through the C11 interface using token IDs.
-extern "C" int verify_jamba_c(const char* bundle, const char* runtime, trtmc_i32_view prefix,
-                              std::int64_t limit, trtmc_i32_view expected_ids,
-                              trtmc_string_view expected_text);
+// Independently load and invoke the model through the C11 interface.
+extern "C" int verify_jamba_c(const char* bundle, const char* runtime, trtmc_string_view oversized,
+                              trtmc_string_view prompt, trtmc_i32_view prefix, std::int64_t limit,
+                              trtmc_i32_view expected_ids, trtmc_string_view expected_text);
 
 int main(int argc, char** argv) {
     try {
@@ -30,6 +30,7 @@ int main(int argc, char** argv) {
         const auto bytes = data.bytes();
         auto tokenizer = trtmc::jamba::CreateBpeTokenizer(
             reinterpret_cast<const char*>(bytes.data()), bytes.size(), true);
+        const auto oversized = std::string(256 * 1024 - 2, ' ') + u8"\u3000";
         nlohmann::json results = nlohmann::json::array();
         for (const auto& request : requests) {
             const auto limit = request.at("max_new_tokens").get<std::int64_t>();
@@ -38,9 +39,10 @@ int main(int argc, char** argv) {
             const auto ids = result.token_ids();
             const auto text = result.text();
             const auto source = tokenizer->encode(prompt);
-            if (!verify_jamba_c(argv[1], argv[2], {source.data(), source.size()}, limit,
-                                {ids.data(), ids.size()}, {text.data(), text.size()}))
-                throw std::runtime_error("Jamba C token-input result disagrees with C++ raw text");
+            if (!verify_jamba_c(argv[1], argv[2], {oversized.data(), oversized.size()},
+                                {prompt.data(), prompt.size()}, {source.data(), source.size()},
+                                limit, {ids.data(), ids.size()}, {text.data(), text.size()}))
+                throw std::runtime_error("Jamba C11 continuation or input admission failed");
             results.push_back({{"token_ids", std::vector<std::int32_t>(ids.begin(), ids.end())},
                                {"text", std::string(text)},
                                {"source_ids", source}});
@@ -48,6 +50,13 @@ int main(int argc, char** argv) {
         try {
             (void)task.run({std::string("overflow")}, {{"max_new_tokens", std::int64_t{1000000}}});
             throw std::runtime_error("Jamba accepted cache overflow");
+        } catch (const trtmc::Error& error) {
+            if (error.code() != TRTMC_INVALID_ARGUMENT)
+                throw;
+        }
+        try {
+            (void)task.run({oversized});
+            throw std::runtime_error("Jamba accepted an oversized raw prefix");
         } catch (const trtmc::Error& error) {
             if (error.code() != TRTMC_INVALID_ARGUMENT)
                 throw;
