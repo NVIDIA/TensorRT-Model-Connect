@@ -105,6 +105,7 @@ const TASKS = {
   batch_text_to_token_features: ['Batch text token features', 'Natural Language Processing', 'feature-extraction', null],
   batch_image_to_token_and_pooled_features: ['Batch image token and pooled features', 'Computer Vision', 'image-feature-extraction', null],
 
+  class_id_to_image: ['Class ID to image', 'Computer Vision', null, null],
   text_to_image: ['Text to image', 'Computer Vision', 'text-to-image', 'generate-image'],
   text_to_mesh: ['Text to mesh', 'Computer Vision', null, null],
   images_text_to_image_edit: ['Images and text to edited image', 'Multimodal', 'image-text-to-image', 'generate-image'],
