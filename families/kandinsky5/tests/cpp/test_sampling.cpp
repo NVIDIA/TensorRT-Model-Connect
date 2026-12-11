@@ -8,7 +8,7 @@ int main() {
     const float expected[]{1.364992297F, -.3965239753F, .0044985262F, -.5806130553F};
     auto actual = trtmc::kandinsky5::initial_noise(7, 4);
     for (size_t i = 0; i < 4; ++i)
-        if (std::abs(actual[i] - expected[i]) > 2e-7F)
+        if (!(std::abs(actual[i] - expected[i]) <= 2e-7F))
             return 1;
     if (trtmc::kandinsky5::initial_noise(8, 4) == actual)
         return 1;

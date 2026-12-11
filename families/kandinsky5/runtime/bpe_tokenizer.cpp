@@ -315,30 +315,20 @@ inline void scan_all_whitespace(const char*& p, const char* end) {
 }
 
 // Qwen3 regex branch: \s*[\r\n]+
-// Consume any leading whitespace up to the first newline, then consume the
-// contiguous newline run itself, but stop before whitespace that follows the
-// last newline.
+// Greedy whitespace ends at the last newline, including intervening spaces/tabs.
+// Leave any whitespace after that newline for the next regex branch.
 inline void scan_qwen3_newline_chunk(char32_t first_cp, const char*& p, const char* end) {
-    bool saw_newline = is_newline(first_cp);
-    while (p < end) {
-        const char* peek = p;
-        char32_t nc = read_utf8(peek, end);
-        if (!saw_newline) {
-            if (is_newline(nc)) {
-                saw_newline = true;
-                p = peek;
-                continue;
-            }
-            if (is_whitespace(nc)) {
-                p = peek;
-                continue;
-            }
+    const char* last_newline = is_newline(first_cp) ? p : nullptr;
+    const char* scan = p;
+    while (scan < end) {
+        const auto cp = read_utf8(scan, end);
+        if (!is_whitespace(cp))
             break;
-        }
-        if (!is_newline(nc))
-            break;
-        p = peek;
+        if (is_newline(cp))
+            last_newline = scan;
     }
+    if (last_newline)
+        p = last_newline;
 }
 
 inline void scan_bloom_words(const char*& p, const char* end) {
@@ -370,32 +360,45 @@ inline void emit_whitespace_leave_last(const char*& p, const char* end, const ch
 
 // ── Contraction matching ──
 
-inline bool is_two_char_contraction(char c1, char c2) {
+inline bool is_two_char_contraction(char32_t c1, char32_t c2) {
     return (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l');
 }
 
-// Returns length of contraction suffix after apostrophe ('s 't 'm 'd 're 've 'll)
-inline int match_contraction_suffix(const char* p, const char* end) {
+inline char32_t contraction_case(char32_t cp, bool ignore_case) {
+    if (!ignore_case)
+        return cp;
+    if (cp >= 'A' && cp <= 'Z')
+        return cp + ('a' - 'A');
+    // Long s is the only non-ASCII case-fold equivalent in these suffixes.
+    return cp == 0x17F ? 's' : cp;
+}
+
+// Returns the UTF-8 byte length of a contraction suffix after the apostrophe.
+inline int match_contraction_suffix(const char* p, const char* end, bool ignore_case) {
     if (p >= end)
         return 0;
-    char c = *p;
+    const char* next = p;
+    const auto c = contraction_case(read_utf8(next, end), ignore_case);
     if (c == 's' || c == 't' || c == 'm' || c == 'd')
-        return 1;
-    if (p + 1 < end && is_two_char_contraction(c, p[1]))
-        return 2;
+        return static_cast<int>(next - p);
+    if (next < end &&
+        is_two_char_contraction(c, contraction_case(read_utf8(next, end), ignore_case)))
+        return static_cast<int>(next - p);
     return 0;
 }
 
 // ── GPT-2/Qwen3 pre-tokenize dispatch helpers ──
 
-// Handle apostrophe: either contraction or "other" chars run
+// Qwen3 uses case-insensitive contractions, then the optional letter prefix.
 inline bool try_contraction(char32_t cp, const char*& p, const char* end, const char* start,
-                            std::vector<std::string>& result) {
+                            Variant variant, std::vector<std::string>& result) {
     if (cp != '\'')
         return false;
-    int suffix = match_contraction_suffix(p, end);
+    int suffix = match_contraction_suffix(p, end, variant == Variant::kQwen3);
     if (suffix > 0) {
         p += suffix;
+    } else if (variant == Variant::kQwen3) {
+        return false;
     } else {
         scan_others(p, end);
     }
@@ -519,7 +522,7 @@ std::vector<std::string> pre_tokenize(const std::string& text, Variant variant,
         const char* start = p;
         char32_t cp = read_utf8(p, end);
 
-        if (try_contraction(cp, p, end, start, result))
+        if (try_contraction(cp, p, end, start, variant, result))
             continue;
         if (try_prefix_run(cp, p, end, start, variant, result))
             continue;
@@ -659,6 +662,8 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     std::string token_for_id(int32_t id) const override {
+        if (const auto it = mAddedIdToToken.find(id); it != mAddedIdToToken.end())
+            return it->second;
         if (id >= 0 && static_cast<size_t>(id) < mVocab.size()) {
             return mVocab[id];
         }
@@ -866,9 +871,7 @@ class BpeTokenizer final : public ITokenizer {
         for (int32_t id : ids) {
             if (mSpecialIds.count(id))
                 continue;
-            if (id >= 0 && static_cast<size_t>(id) < mVocab.size()) {
-                joined += mVocab[id];
-            }
+            joined += token_for_id(id);
         }
         return joined;
     }
@@ -1130,15 +1133,13 @@ class BpeTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
-
-            if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
-                mVocab.resize(static_cast<size_t>(id) + 1);
-            }
-            if (id >= 0) {
-                mVocab[id] = content;
-                mTokenToId[content] = id;
-            }
+            const auto& raw_id = tok.at("id");
+            const uint64_t vocab_limit = mAddSpecialTokens ? 49408 : 152064;
+            if (!raw_id.is_number_integer() || raw_id.get<uint64_t>() >= vocab_limit)
+                throw std::invalid_argument("invalid added token ID");
+            const auto id = raw_id.get<int32_t>();
+            mAddedIdToToken[id] = content;
+            mTokenToId[content] = id;
 
             if (tok.value("special", false)) {
                 mSpecialTokens[content] = id;
@@ -1177,8 +1178,12 @@ class BpeTokenizer final : public ITokenizer {
     static bool is_clip_split_regex(const std::string& regex) {
         const bool has_boundary_token = regex.find("startoftext") != std::string::npos ||
                                         regex.find("endoftext") != std::string::npos;
-        return has_boundary_token && regex.find("\\p{L}") != std::string::npos &&
-               regex.find("\\p{N}") != std::string::npos;
+        // Both CLIP vocabularies use the same word/number branches. The
+        // published tokenizer can omit the BOS and EOS alternatives.
+        const bool clip_words = regex.find("[\\p{L}]+") != std::string::npos &&
+                                regex.find("[\\p{N}]") != std::string::npos;
+        return clip_words || (has_boundary_token && regex.find("\\p{L}") != std::string::npos &&
+                              regex.find("\\p{N}") != std::string::npos);
     }
 
     static pretok::Variant classify_clip_split(const nlohmann::json& split) {
@@ -1501,6 +1506,7 @@ class BpeTokenizer final : public ITokenizer {
     // ─── Data members ───
 
     std::vector<std::string> mVocab;
+    std::unordered_map<int32_t, std::string> mAddedIdToToken;
     std::unordered_map<std::string, int32_t> mTokenToId;
 
     struct PairHash {
