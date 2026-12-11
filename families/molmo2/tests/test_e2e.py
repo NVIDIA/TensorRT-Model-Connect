@@ -126,6 +126,17 @@ def artifacts(tmp_path_factory):
     return prepare
 
 
+def _prepare_consumers(runtime):
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
+    if (build_dir / "CMakeCache.txt").is_file() and os.access(build_dir, os.W_OK):
+        subprocess.run(
+            ["cmake", "--build", str(build_dir), "--parallel", "8", "--target",
+             "test_molmo2_preprocess", "molmo2_sdk"], check=True, timeout=1800
+        )
+    for name in ("test_molmo2_tokenizer", "test_molmo2_preprocess", "molmo2_qualification", "molmo2_sdk"):
+        native_tool(name)
+
+
 def _prepare_artifacts(tmp_path_factory, outcome, manifest_file):
     manifest = MANIFESTS[manifest_file]
     started = time.monotonic()
@@ -149,6 +160,7 @@ def _prepare_artifacts(tmp_path_factory, outcome, manifest_file):
     reference = os.environ.get("TRTMC_MOLMO2_REFERENCE_RESULTS")
     python = None
     if "TRTMC_MOLMO2_BUNDLE" not in os.environ:
+        _prepare_consumers(runtime)
         if not reference:
             outcome["stage"] = "reference"
             with evidence_stage("reference"):
@@ -174,6 +186,8 @@ def _prepare_artifacts(tmp_path_factory, outcome, manifest_file):
             subprocess.check_output([str(binary), "inspect", str(bundle)], text=True)
         )
         _validate_bundle(inspection, manifest)
+        if "TRTMC_MOLMO2_BUNDLE" in os.environ:
+            _prepare_consumers(runtime)
     outcome["stage"] = "reference"
     if reference:
         reference = Path(reference)
@@ -208,8 +222,21 @@ def _prepare_artifacts(tmp_path_factory, outcome, manifest_file):
         results = {
             case["name"]: case for case in json.loads((reference / "reference.json").read_text())
         }
+        text_oracle = reference / "text-reference.json"
+        if not text_oracle.is_file() and reference_source["source"] == "supplied":
+            # Older supplied image reference directories predate the text oracle.
+            text_oracle = ROOT / "data/text-continuation-reference.json"
+        text_reference = json.loads(text_oracle.read_text())
+        assert (text_reference["hf_id"], text_reference["hf_revision"]) == (manifest["hf_id"], manifest["hf_revision"])
+        assert text_reference["reference_precision"] == "bf16" and text_reference["max_new_tokens"] == 4
+        text_cases = text_reference["cases"]
+        assert [case["chat"] for case in text_cases] == [False, True]
+        expected_text = [{"text": case["text"], "token_ids": case["token_ids"]} for case in text_cases]
+        record_evidence("text_reference", text_cases)
     outcome["stage"] = "native"
     with evidence_stage("native"):
+        text_inputs = root / "text-inputs.json"
+        text_inputs.write_text(json.dumps(text_cases))
         qualifier = native_tool("molmo2_qualification")
         completed = subprocess.run(
             [
@@ -218,6 +245,7 @@ def _prepare_artifacts(tmp_path_factory, outcome, manifest_file):
                 str(runtime),
                 str(reference),
                 str(ROOT / "manifests" / manifest_file),
+                str(text_inputs),
             ],
             check=True,
             capture_output=True,
@@ -233,6 +261,23 @@ def _prepare_artifacts(tmp_path_factory, outcome, manifest_file):
         native = [
             json.loads(line) for line in completed.stdout.splitlines() if line.startswith('[{"')
         ][-1]
+        legacy_text = next(json.loads(line)["text"] for line in completed.stdout.splitlines() if line.startswith('{"text":'))
+        public = subprocess.run(
+            [str(native_tool("molmo2_sdk")), str(bundle), str(runtime), str(reference),
+             str(ROOT / "manifests" / manifest_file), str(text_inputs)],
+            check=True, capture_output=True, text=True, timeout=1800,
+        )
+        sdk = json.loads(public.stdout.strip().splitlines()[-1])
+        assert sdk["text"] == expected_text
+        assert legacy_text == expected_text
+        assert sdk["images"] == [
+            {"token_ids": results[item["name"]]["tokens"], "text": results[item["name"]]["text"]}
+            for item in manifest["testcases"]
+        ]
+        for item in manifest["testcases"]:
+            assert sdk["tested_tasks"] == item["tested_tasks"]
+        (root / "public-results.json").write_text(json.dumps(sdk, indent=2))
+        record_evidence("sdk", sdk)
     outcome["qualification_results"] = {
         "reference_source": reference_source,
         "pairs": [
@@ -312,6 +357,8 @@ def test_upstream_and_native_e2e(case_name, request, tmp_path):
         if "test_image" in case
         else Image.new("RGB", tuple(case["size"]), tuple(case["color"]))
     )
+    if "image_path" in case:
+        np.testing.assert_array_equal(np.asarray(Image.open(ROOT / case["image_path"]).convert("RGB")), np.asarray(expected_image))
     if evidence_enabled():
         try:
             image = tmp_path / "input.png"

@@ -10,5 +10,7 @@ def describe(metadata):
         metadata.model_type == "molmo2"
         and "Molmo2ForConditionalGeneration" in metadata.architectures
     ):
-        return FamilySupport(("vision_language_generation",), "vision_language_generation", "bf16")
+        return FamilySupport(
+            ("images_text_to_text", "vision_language_generation"), "images_text_to_text", "bf16"
+        )
     return None
