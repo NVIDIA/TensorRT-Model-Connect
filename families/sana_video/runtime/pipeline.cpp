@@ -71,6 +71,8 @@ std::vector<std::int64_t> Geometry::latent_shape() const {
 }
 
 Geometry parse_geometry(std::string_view json) {
+    if (json.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("SANA-Video runtime JSON contains a raw NUL byte");
     const auto root = nlohmann::json::parse(json);
     Geometry geometry{size_field(root, "height", 832),
                       size_field(root, "width", 832),

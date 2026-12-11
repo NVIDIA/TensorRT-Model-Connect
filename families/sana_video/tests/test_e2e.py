@@ -105,9 +105,11 @@ def _native(bundle, prompt, latents, case, shape, tmp_path):
         str(case["fps"]),
         str(output),
     ]
-    result = subprocess.run(
-        command, env=env, check=True, capture_output=True, text=True, timeout=7200
-    )
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=7200)
+    if result.returncode or not result.stdout.strip():
+        pytest.fail(
+            f"SANA-Video SDK consumer exited with {result.returncode}: {result.stderr[-4000:]}"
+        )
     assert tuple(int(value) for value in result.stdout.splitlines()[-1].split()) == shape[:3]
     return np.fromfile(output, dtype=np.float32).reshape(shape)
 
@@ -178,11 +180,10 @@ def _verify_selected_case(request):
         if not (getattr(item, "originalname", None) or "").endswith("e2e"):
             continue
         params = getattr(getattr(item, "callspec", None), "params", {})
-        selected = params.get("case_name")
-        if selected is None and isinstance(params.get("case"), dict):
-            selected = params["case"].get("name")
-        if isinstance(selected, str) and selected in expected:
-            pytest.skip("selected testcase is owned by another family")
+        for value in params.values():
+            selected = value.get("name") if isinstance(value, dict) else value
+            if isinstance(selected, str) and selected != UNMATCHED and selected in expected:
+                pytest.skip("selected testcase is owned by another family")
     pytest.fail(f"no collected E2E case matches {', '.join(sorted(expected))}")
 
 
@@ -245,3 +246,16 @@ def test_sana_video_e2e(case_name, tmp_path, request, monkeypatch):
         monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
         reference = _reference(model_dir, prompt_path, latent_path, case, shape)
     _compare(native, reference, tmp_path, case["fps"])
+
+
+def test_selection_accepts_sibling_case_parameter():
+    from types import SimpleNamespace
+
+    config = SimpleNamespace(getoption=lambda _: ["sibling-case"])
+    item = SimpleNamespace(
+        originalname="test_sibling_e2e",
+        callspec=SimpleNamespace(params={"sibling_case": "sibling-case"}),
+    )
+    request = SimpleNamespace(config=config, session=SimpleNamespace(items=[item]))
+    with pytest.raises(pytest.skip.Exception):
+        _verify_selected_case(request)

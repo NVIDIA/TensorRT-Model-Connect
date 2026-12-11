@@ -180,7 +180,11 @@ class Graph:
         centered = self.sub(x, self.mean(x, -1))
         variance = self.mean(self.mul(centered, centered), -1)
         root = self.unary(self.add(variance, epsilon), trt.UnaryOperation.SQRT)
-        normalized = self.div(centered, root)
+        # A large constant row can underflow the scaled epsilon. Its
+        # centered numerator is zero, so use a safe denominator in that case.
+        zero_root = self._binary(root, self.scalar(0.0, root), trt.ElementWiseOperation.EQUAL)
+        divisor = self.network.add_select(zero_root, self.scalar(1.0, root), root).get_output(0)
+        normalized = self.div(centered, divisor)
         rank = len(tensor.shape)
         if weight is not None:
             gamma = self.constant(

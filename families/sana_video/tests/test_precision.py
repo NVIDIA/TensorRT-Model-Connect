@@ -103,3 +103,12 @@ def test_output_modulation_broadcasts_single_timestep_embedding():
 
     result = _forward({"embedding": torch.tensor([[10.0, 20.0]])}, define)
     np.testing.assert_array_equal(result, np.array([[[11, 22], [13, 24]]], dtype=np.float32))
+
+
+def test_layer_norm_large_constant_row_returns_affine_bias():
+    import torch
+
+    values = torch.full((1, 4), 1e20, dtype=torch.bfloat16)
+    bias = np.array([0.5, 1.0, -0.5, 0.0], dtype=np.float32)
+    actual = _forward({"x": values}, lambda g, x: g.layer_norm(x, None, bias, 1e-6), "bf16")
+    np.testing.assert_array_equal(actual, bias[None])

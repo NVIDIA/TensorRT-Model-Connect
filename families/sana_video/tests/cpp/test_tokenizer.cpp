@@ -36,7 +36,7 @@ constexpr auto tokenizer_json = R"json({
       "model": {
         "type":"BPE", "unk_token":"<unk>", "byte_fallback":true, "ignore_merges":false,
         "dropout":null, "fuse_unk":true, "continuing_subword_prefix":null, "end_of_word_suffix":null,
-        "vocab":{"<pad>":0,"<unused>":1,"<bos>":2,"<unk>":3,"a":4,"b":5,"aa":6,"aab":7,"ab":8,"<0xF0>":9},
+        "vocab":{"<pad>":0,"<unused>":1,"<bos>":2,"<unk>":3,"a":4,"b":5,"aa":6,"aab":7,"ab":8,"<0xF0>":9,"<0xE2>":10,"<0x96>":11,"<0x81>":12},
         "merges":[["a","a"],["a","b"],["aa","b"]]
       },
       "normalizer":{"type":"Replace","pattern":{"String":" "},"content":"▁"},
@@ -54,6 +54,9 @@ void check_bpe() {
         throw std::runtime_error("wrong merge priority or stale-pair handling");
     if (tokenizer.encode(u8"🦆🎈a🦆") != std::vector<std::int32_t>{2, 3, 4, 3})
         throw std::runtime_error("partial byte fallback must emit a single fused unknown per span");
+    const std::vector<std::int32_t> spaced{2, 4, 10, 11, 12, 5};
+    if (tokenizer.encode("a b") != spaced || tokenizer.encode("a▁b") != spaced)
+        throw std::runtime_error("normalized space must use marker byte fallback");
     auto expected = std::vector<std::int32_t>(8193, 6);
     expected[0] = 2;
     if (tokenizer.encode(std::string(16384, 'a')) != expected)
@@ -63,6 +66,13 @@ void check_bpe() {
 void check_invalid_configuration() {
     using Json = nlohmann::json;
     using trtmc::sana_video::Tokenizer;
+    try {
+        Tokenizer malformed(std::string(tokenizer_json) + '\0' + "trailing bytes");
+        throw std::runtime_error("Gemma tokenizer accepted trailing bytes after a raw NUL");
+    } catch (const std::invalid_argument& error) {
+        if (std::string_view(error.what()).find("raw NUL") == std::string_view::npos)
+            throw;
+    }
     const auto original = Json::parse(tokenizer_json);
     const auto check = [&](Json bad, std::string_view error_text) {
         try {

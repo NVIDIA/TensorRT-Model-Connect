@@ -128,8 +128,11 @@ def load_configs(root):
             "pad_token_id": 0,
             "bos_token_id": 2,
             "hidden_act": "gelu_pytorch_tanh",
+            "hidden_activation": "gelu_pytorch_tanh",
         },
     )
+    if encoder.get("rope_scaling") is not None:
+        raise ValueError("SANA-Video Gemma encoder does not support RoPE scaling")
     _expect(
         vae,
         {

@@ -120,6 +120,8 @@ std::string normalize_prompt(std::string_view text) {
 }
 
 Tokenizer::Tokenizer(std::string_view json) {
+    if (json.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("Gemma tokenizer JSON contains a raw NUL byte");
     const auto root = nlohmann::json::parse(json);
     const auto& model = root.at("model");
     require_options(model, {{"type", "BPE"},
@@ -190,8 +192,9 @@ void Tokenizer::encode_piece(std::string_view text, std::vector<std::int32_t>& o
     for (std::size_t offset = 0; offset < text.size();) {
         const auto length =
             std::min(utf8_width(static_cast<unsigned char>(text[offset])), text.size() - offset);
-        const auto bytes = text.substr(offset, length);
-        const auto token = vocab_.find(bytes == " " ? "▁" : std::string(bytes));
+        const auto scalar = text.substr(offset, length);
+        const std::string_view bytes = scalar == " " ? "▁" : scalar;
+        const auto token = vocab_.find(std::string(bytes));
         if (token != vocab_.end()) {
             ids.push_back(token->second);
         } else {
