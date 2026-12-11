@@ -43,7 +43,7 @@ def bundle(checkpoint,tmp_path_factory):
     target=tmp_path_factory.mktemp("colmodernvbert")/MANIFEST["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(model_dir=checkpoint,output_path=target,family=MANIFEST["family"],
-            task=MANIFEST["task"],precision=MANIFEST["precision"]))
+            task=MANIFEST["task"],precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
     return target
 
 
@@ -55,8 +55,9 @@ def reference(checkpoint):
 
 
 
-@pytest.mark.parametrize("case",MANIFEST["testcases"],ids=lambda case:case["name"])
-def test_official_checkpoint_e2e(case,request,tmp_path):
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     if not selected(request.config,case):
         pytest.skip("real E2E requires an explicit selection")
     directory=request.getfixturevalue("checkpoint")
@@ -71,7 +72,7 @@ def test_official_checkpoint_e2e(case,request,tmp_path):
     record_evidence("checkpoint",{"model_dir":str(directory),"hf_id":MANIFEST["hf_id"],"hf_revision":MANIFEST["hf_revision"]})
     runtime=Path(os.environ["TRTMC_RUNTIME_ROOT"])
     with evidence_stage("native"):
-        subprocess.run([str(runtime/"test_colmodernvbert_sdk_cpp"),str(target),str(runtime),str(source),str(destination)],check=True,capture_output=True,text=True,timeout=300)
+        subprocess.run([str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_colmodernvbert_sdk_cpp"),str(target),str(runtime),str(source),str(destination)],check=True,capture_output=True,text=True,timeout=300)
         actual=json.loads(destination.read_text())
     with evidence_stage("reference"):
         queries=next(model.embed_text([case["query"]],batch_size=1))

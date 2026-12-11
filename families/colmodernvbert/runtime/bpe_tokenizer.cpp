@@ -662,6 +662,8 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     std::string token_for_id(int32_t id) const override {
+        if (const auto it = mAddedIdToToken.find(id); it != mAddedIdToToken.end())
+            return it->second;
         if (id >= 0 && static_cast<size_t>(id) < mVocab.size()) {
             return mVocab[id];
         }
@@ -733,6 +735,23 @@ class BpeTokenizer final : public ITokenizer {
         while (pos < text.size()) {
             auto [best_id, best_len] = find_longest_added_token(text, pos);
             if (best_id >= 0) {
+                if (mLeftStripTokens.count(best_id) && !segments.empty() &&
+                    segments.back().added_id < 0) {
+                    auto& plain = segments.back().text;
+                    const char* end = plain.data() + plain.size();
+                    const char* last = end;
+                    while (last > plain.data()) {
+                        const char* scalar = last - 1;
+                        while (scalar > plain.data() &&
+                               (static_cast<unsigned char>(*scalar) & 0xc0) == 0x80)
+                            --scalar;
+                        const char* cursor = scalar;
+                        if (!pretok::is_whitespace(read_utf8(cursor, last)))
+                            break;
+                        last = scalar;
+                    }
+                    plain.resize(static_cast<size_t>(last - plain.data()));
+                }
                 segments.push_back({text.substr(pos, best_len), best_id});
                 pos += best_len;
             } else {
@@ -869,9 +888,7 @@ class BpeTokenizer final : public ITokenizer {
         for (int32_t id : ids) {
             if (mSpecialIds.count(id))
                 continue;
-            if (id >= 0 && static_cast<size_t>(id) < mVocab.size()) {
-                joined += mVocab[id];
-            }
+            joined += token_for_id(id);
         }
         return joined;
     }
@@ -1133,16 +1150,16 @@ class BpeTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
+            const auto& raw_id = tok.at("id");
+            const uint64_t vocab_limit = 50368;
+            if (!raw_id.is_number_integer() || raw_id.get<uint64_t>() >= vocab_limit)
+                throw std::invalid_argument("invalid added token ID");
+            const auto id = raw_id.get<int32_t>();
+            mAddedIdToToken[id] = content;
+            mTokenToId[content] = id;
 
-            if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
-                mVocab.resize(static_cast<size_t>(id) + 1);
-            }
-            if (id >= 0) {
-                mVocab[id] = content;
-                mTokenToId[content] = id;
-            }
-
+            if (tok.value("lstrip", false))
+                mLeftStripTokens.insert(id);
             if (tok.value("special", false)) {
                 mSpecialTokens[content] = id;
                 mSpecialIds.insert(id);
@@ -1504,6 +1521,7 @@ class BpeTokenizer final : public ITokenizer {
     // ─── Data members ───
 
     std::vector<std::string> mVocab;
+    std::unordered_map<int32_t, std::string> mAddedIdToToken;
     std::unordered_map<std::string, int32_t> mTokenToId;
 
     struct PairHash {
@@ -1521,6 +1539,7 @@ class BpeTokenizer final : public ITokenizer {
     int32_t mEosId = -1;
 
     // Non-special added tokens: matched before pre-tokenization (longest first)
+    std::unordered_set<int32_t> mLeftStripTokens;
     std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
 
     bool mAddSpecialTokens = false;

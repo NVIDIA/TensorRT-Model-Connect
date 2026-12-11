@@ -28,6 +28,8 @@ std::vector<float> output(const TensorMap& values, const char* name, size_t coun
 } // namespace
 std::vector<int32_t> query_tokens(const ITokenizer& tokenizer, const RuntimeConfig& config,
                                   std::string_view query) {
+    if (query.size() > 16384)
+        throw std::invalid_argument("colmodernvbert query exceeds the 16 KiB input limit");
     for (unsigned char c : query)
         if (c > 127)
             throw std::invalid_argument("colmodernvbert currently accepts ASCII queries");

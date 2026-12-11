@@ -15,7 +15,7 @@ int main() {
     document[0] = .5F;
     document[128 + 1] = .75F;
     document[256] = -.5F;
-    if (std::abs(trtmc::colmodernvbert::maxsim(query, document) - 1.25F) > 1e-6F)
+    if (!(std::abs(trtmc::colmodernvbert::maxsim(query, document) - 1.25F) <= 1e-6F))
         return 1;
     bool rejected = false;
     try {
@@ -32,7 +32,7 @@ int main() {
     if (x.size() != 17 * 3 * 512 * 512)
         return 1;
     for (float value : x)
-        if (std::abs(value - 1.F / 255) > 1e-6F)
+        if (!(std::abs(value - 1.F / 255) <= 1e-6F))
             return 1;
     image.width = 2;
     rejected = false;
