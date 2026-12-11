@@ -76,8 +76,11 @@ internal::TextResult Pipeline::run(const internal::ProteinTextToTextRequest& req
     prompt = first == std::string_view::npos
                  ? std::string_view{}
                  : prompt.substr(first, prompt.find_last_not_of(whitespace) - first + 1);
-    if (prompt.size() > 16384)
-        throw std::invalid_argument("evolla question exceeds the 16 KiB input limit");
+    // ByteLevel symbols never represent more source bytes than their
+    // serialized vocabulary length. Preserve the exact count after BPE.
+    if (!prompt.empty() && (prompt.size() - 1) / tokenizer_->max_token_bytes() >=
+                               static_cast<size_t>(config_.max_initial_tokens))
+        throw std::invalid_argument("evolla initial question exceeds 384 tokens");
     auto ids =
         tokenizer_->encode(config_.prompt_prefix + std::string(prompt) + config_.prompt_suffix);
     if (ids.empty() || ids.size() > 384)
