@@ -110,6 +110,17 @@ def _reference(model_dir, requests, limit):
     return expected
 
 
+def _native_helpers(native_build):
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        command = ["cmake", "--build", str(native_build), "--target", "test_git_task_contract"]
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": command})
+            subprocess.run(command, check=True, timeout=1800)
+    for name in ("git_tokenizer", "test_git_sdk_cpp", "test_git_task_contract"):
+        helper = native_build / name
+        assert helper.is_file() and os.access(helper, os.X_OK), f"missing native executable: {helper}"
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     import numpy as np
@@ -120,14 +131,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "git"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "git_e2e", "git_tokenizer"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
+    _native_helpers(native_build)
     _check_tokenizer(model_dir, native_build, tmp_path)
     first, second = _images()
-    inputs = [(first, ""), (second, ""), (first, case["prefix"]), (first, "")]
+    from PIL import Image
+    fixture = ROOT / case["test_image"]
+    with Image.open(fixture) as saved:
+        np.testing.assert_array_equal(np.asarray(saved.convert("RGB")), first)
+    inputs = [(first, ""), (second, ""), (first, case["test_prompt"]), (first, "")]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
     if not os.environ.get("TRTMC_GIT_MODEL_DIR"):
@@ -146,10 +158,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         "pixels": (image.astype(np.float32) / 255).reshape(-1).tolist(), "max_new_tokens": case["max_new_tokens"]}
         for image, prompt in inputs]))
     with evidence_stage("native"):
-        command = [str(native_build / "git_e2e"), str(bundle), str(runtime), str(requests), str(tmp_path)]
+        capture = [str(native_build / "test_git_task_contract"), str(bundle), str(requests), str(tmp_path)]
+        boundary = subprocess.run(capture, check=True, text=True, capture_output=True, timeout=180)
+        record_evidence("commands", {"argv": capture})
+        source_ids = json.loads(boundary.stdout.strip().splitlines()[-1])
+        command = [str(native_build / "test_git_sdk_cpp"), str(bundle), str(runtime), str(requests)]
         output = subprocess.run(command, check=True, text=True, capture_output=True, timeout=600)
         record_evidence("commands", {"argv": command})
         actual = json.loads(output.stdout.strip().splitlines()[-1])
+        assert len(source_ids) == len(actual)
+        for row, ids in zip(actual, source_ids, strict=True):
+            row["source_ids"] = ids
     record_evidence("native", actual)
     with evidence_stage("compare"):
         assert len(actual) == len(expected)
@@ -159,3 +178,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert reference["token_ids"] and reference["text"].strip()
             assert native == {field: reference[field] for field in ("source_ids", "token_ids", "text")}
         assert actual[0] == actual[-1]
+
+    command = [os.environ["TRTMC_BINARY"], "run", str(bundle), "--runtime-root", str(runtime),
+               "--image", str(fixture), "--prompt", case["test_prompt"],
+               "--max-new-tokens", str(case["max_new_tokens"])]
+    with evidence_stage("cli"):
+        cli = subprocess.run(command, check=True, text=True, capture_output=True, timeout=180)
+        caption = json.loads(cli.stdout.strip().splitlines()[-1])
+        assert caption["text"] == expected[2]["text"] and caption["token_ids"] == expected[2]["token_ids"]
+        record_evidence("commands", {"argv": command})

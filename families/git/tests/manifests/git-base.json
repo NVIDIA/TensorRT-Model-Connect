@@ -4,7 +4,7 @@
   "hf_revision": "1f7fe8444292beb4a259e3a5b6eba440cd5999d4",
   "bundle": "git-base.bundle",
   "family": "git",
-  "task": "vision_language_generation",
+  "task": "images_text_to_text",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "max_sequence_length": 128,
@@ -14,7 +14,8 @@
       "premerge": true,
       "reference_precision": "fp32",
       "max_new_tokens": 32,
-      "prefix": "an image of"
+      "test_image": "data/sign.png",
+      "test_prompt": "an image of"
     }
   ]
 }
