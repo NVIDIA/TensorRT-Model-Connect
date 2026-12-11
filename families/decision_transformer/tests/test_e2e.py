@@ -14,18 +14,33 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 MANIFEST = json.loads((Path(__file__).parent / "manifests/decision-transformer-hopper-fp32.json").read_text())
 
+CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 
-def selected(config, case):
-    names = set()
-    for option in ("--e2e-model", "--e2e-testcase"):
-        for raw in config.getoption(option) or []:
-            names.update(value.strip() for value in raw.split(",") if value.strip())
+def selected(config, case_name):
+    models = {
+        name.strip()
+        for raw in config.getoption("--e2e-model") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
+    cases = {
+        name.strip()
+        for raw in config.getoption("--e2e-testcase") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
     models_file = config.getoption("--e2e-models-file")
     if models_file:
-        names.update(line.strip() for line in Path(models_file).read_text().splitlines()
-                     if line.strip() and not line.lstrip().startswith("#"))
-    return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]})
+        models.update(
+            line.strip()
+            for line in Path(models_file).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+    if not models and not cases:
+        return os.environ.get("TRTMC_E2E") == "1"
+    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"]})) and (
+        not cases or case_name in cases
+    )
 
 
 @pytest.fixture(scope="module")
@@ -59,16 +74,17 @@ def reference(checkpoint):
 def invoke(bundle, data, tmp_path, *, check=True):
     source, destination = tmp_path / "input.json", tmp_path / "output.json"
     source.write_text(json.dumps(data))
-    consumer = Path(os.environ["TRTMC_RUNTIME_ROOT"]) / "test_decision_transformer_sdk_cpp"
+    consumer = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_decision_transformer_sdk_cpp"
     result = subprocess.run([str(consumer), str(bundle), os.environ["TRTMC_RUNTIME_ROOT"],
         str(source), str(destination)], capture_output=True, text=True, check=check, timeout=120)
     return json.loads(destination.read_text()) if check else result
 
 
-@pytest.mark.parametrize("case", MANIFEST["testcases"], ids=lambda case: case["name"])
-def test_official_checkpoint_e2e(case, request, tmp_path):
-    if not selected(request.config, case):
+@pytest.mark.parametrize("case_name", CASES)
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    if not selected(request.config, case_name):
         pytest.skip("real E2E requires an explicit selection")
+    case = CASES[case_name]
     directory = request.getfixturevalue("checkpoint")
     target = request.getfixturevalue("bundle")
     model = request.getfixturevalue("reference")
@@ -106,9 +122,11 @@ def test_official_checkpoint_e2e(case, request, tmp_path):
     record_evidence("reference", {"heads": [list(value.shape) for value in expected]})
     # The public SDK must reject invalid requests before executing an engine.
     invalid = dict(data, timesteps=[1000] * length)
-    assert invoke(target, invalid, tmp_path, check=False).returncode != 0
+    rejected = invoke(target, invalid, tmp_path, check=False)
+    assert rejected.returncode != 0 and "timestep is outside its embedding table" in rejected.stderr
     invalid = dict(data, attention_mask=[0] * length)
-    assert invoke(target, invalid, tmp_path, check=False).returncode != 0
+    rejected = invoke(target, invalid, tmp_path, check=False)
+    assert rejected.returncode != 0 and "requires an unmasked trajectory row" in rejected.stderr
     invalid = dict(data, states=[1e39] + data["states"][1:])
     rejected = invoke(target, invalid, tmp_path, check=False)
     assert rejected.returncode != 0 and "inputs must be finite" in rejected.stderr

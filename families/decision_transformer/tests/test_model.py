@@ -17,7 +17,7 @@ from families.decision_transformer.model import build
     ({"context_parallel_size": 2}, NotImplementedError),
     ({"image_width": 224}, NotImplementedError),
     ({"video_num_frames": 8}, NotImplementedError),
-    ({"max_sequence_length": -1}, ValueError),
+    ({"mtp_seq_len": 2}, NotImplementedError),
 ])
 def test_unimplemented_profiles_are_rejected(tmp_path, change, error):
     request = BuildRequest(model_dir=tmp_path, output_path=tmp_path / "model.bundle",
