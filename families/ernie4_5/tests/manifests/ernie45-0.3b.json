@@ -4,7 +4,7 @@
   "hf_revision": "b565cf6caebdb7a1eadf00100857b1ed5e044f12",
   "bundle": "ernie45-0.3b.bundle",
   "family": "ernie4_5",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "max_sequence_length": 128,
@@ -14,8 +14,8 @@
       "premerge": true,
       "reference_precision": "fp32",
       "max_new_tokens": 16,
-      "prompts": [
-        "The capital of France is",
+      "test_prompt": "The capital of France is",
+      "additional_prompts": [
         "The sum of two and three is"
       ]
     }

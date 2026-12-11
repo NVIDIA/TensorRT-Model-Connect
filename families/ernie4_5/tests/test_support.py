@@ -10,5 +10,6 @@ def test_dense_ernie_owner():
                              model_index={})
     family, support = resolve_family(metadata)
     assert family == "ernie4_5"
-    assert support.default_task == "text_generation"
+    assert support.tasks == ("text_continuation",)
+    assert support.default_task == "text_continuation"
     assert describe(ModelMetadata(config={"model_type": "ernie4_5_moe"}, model_index={})) is None

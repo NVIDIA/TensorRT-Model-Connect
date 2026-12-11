@@ -34,6 +34,32 @@ std::vector<float> copy_output(const TensorMap& outputs, const std::string& name
     return result;
 }
 
+Span<const internal::ConfigField> config_fields() {
+    using namespace internal;
+    static const ConfigField fields[] = {
+        {"max_new_tokens", ConfigKind::I64, ConfigValue{std::int64_t{16}},
+         "Maximum generated tokens; nonpositive selects the default of 16"},
+        {"eos_token_id", ConfigKind::I64, std::nullopt,
+         "Stop after emitting this token; omitted or negative uses checkpoint EOS"},
+        {"top_k", ConfigKind::I64, ConfigValue{std::int64_t{1}}, "Greedy decoding requires 1"},
+        {"repetition_penalty", ConfigKind::F64, ConfigValue{1.0},
+         "Only the neutral value 1 is supported"},
+        {"generation_mode", ConfigKind::String, ConfigValue{std::string_view{"auto"}},
+         "Both auto and raw select greedy causal continuation"},
+        {"use_chat_template", ConfigKind::Bool, ConfigValue{false},
+         "This base checkpoint only accepts raw prompts"},
+        {"temperature", ConfigKind::F64, ConfigValue{1.0},
+         "Nonnegative temperature; greedy argmax is deterministic"},
+        {"top_p", ConfigKind::F64, ConfigValue{1.0},
+         "Nucleus cutoff in [0,1]; top_k=1 fixes the token"},
+        {"min_p", ConfigKind::F64, ConfigValue{0.0},
+         "Probability cutoff in [0,1]; top_k=1 fixes the token"},
+        {"seed", ConfigKind::I64, ConfigValue{std::int64_t{-1}},
+         "Signed 32-bit seed; greedy decoding does not sample"},
+    };
+    return fields;
+}
+
 } // namespace
 
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
@@ -46,26 +72,59 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
         throw std::invalid_argument("ernie4_5 invalid decoder or cache geometry");
 }
 
-TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
-    if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
-        !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
-        request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
-        (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
-        throw std::invalid_argument("ernie4_5 supports raw greedy generation");
-    const auto limit =
-        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
-    auto ids = tokenizer_->encode(prompt);
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, config_fields())};
+}
+
+TextResult Pipeline::run(const internal::TextContinuationRequest& request,
+                         internal::ConfigView options) {
+    using namespace internal;
+    const auto fields = config_fields();
+    validate_config(fields, options);
+    const auto mode = config_get<std::string_view>(options, fields, "generation_mode").value();
+    if ((mode != "auto" && mode != "raw") ||
+        config_get<bool>(options, fields, "use_chat_template").value() ||
+        config_get<std::int64_t>(options, fields, "top_k").value() != 1 ||
+        config_get<double>(options, fields, "repetition_penalty").value() != 1.0)
+        throw ConfigError("ernie4_5 supports only raw greedy decoding");
+    const auto seed = config_get<std::int64_t>(options, fields, "seed").value();
+    if (seed < INT32_MIN || seed > INT32_MAX)
+        throw ConfigError("ernie4_5 seed must fit signed int32");
+    const auto temperature = config_get<double>(options, fields, "temperature").value();
+    const auto top_p = config_get<double>(options, fields, "top_p").value();
+    const auto min_p = config_get<double>(options, fields, "min_p").value();
+    if (!std::isfinite(temperature) || temperature < 0.0 || !(top_p >= 0.0 && top_p <= 1.0) ||
+        !(min_p >= 0.0 && min_p <= 1.0))
+        throw ConfigError("ernie4_5 requires finite nonnegative temperature and cutoffs in [0,1]");
+
+    const auto requested = config_get<std::int64_t>(options, fields, "max_new_tokens").value();
+    const auto limit = requested > 0 ? requested : 16;
+    const auto capacity = config_.max_sequence_length;
+    if (limit > capacity)
+        throw std::invalid_argument("ernie4_5 request exceeds the bundle cache capacity");
+    const auto available = static_cast<std::size_t>(capacity - limit);
+    std::vector<std::int32_t> ids;
+    if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        ids = tokenizer_->encode(std::string(*text));
+    } else {
+        const auto tokens = std::get<Span<const std::int32_t>>(request.prefix);
+        if (tokens.size() > available || (!tokens.empty() && !tokens.data()))
+            throw std::invalid_argument("ernie4_5 invalid token prefix or cache capacity");
+        if (!tokens.empty())
+            ids.assign(tokens.begin(), tokens.end());
+    }
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
-    const auto capacity = config_.max_sequence_length;
-    if (limit > capacity || ids.size() > static_cast<std::size_t>(capacity - limit))
+    if (ids.size() > available)
         throw std::invalid_argument("ernie4_5 request exceeds the bundle cache capacity");
     if (std::any_of(ids.begin(), ids.end(),
                     [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
-        throw std::invalid_argument("ernie4_5 tokenizer emitted invalid token IDs");
-    const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
-    if (eos >= config_.vocab_size)
-        throw std::invalid_argument("ernie4_5 invalid EOS override");
+        throw std::invalid_argument("ernie4_5 token ID is outside the vocabulary");
+    const auto override_eos =
+        config_get<std::int64_t>(options, fields, "eos_token_id").value_or(-1);
+    if (override_eos >= config_.vocab_size)
+        throw ConfigError("ernie4_5 invalid EOS override");
+    const auto eos = override_eos >= 0 ? override_eos : config_.eos_token_id;
     const auto width = config_.kv_width;
     const auto count = static_cast<std::size_t>(capacity) * width;
     std::vector<std::vector<float>> keys(config_.num_layers, std::vector<float>(count));
