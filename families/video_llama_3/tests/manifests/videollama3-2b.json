@@ -1,0 +1,16 @@
+{
+  "name": "videollama3-2b-image-features",
+  "hf_id": "lkhl/VideoLLaMA3-2B-Image-HF",
+  "hf_revision": "8694f8ccf5df92ac306ed46149e1e96cb319d90e",
+  "family": "video_llama_3",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "videollama3-2b-image-features.bundle",
+  "testcases": [
+    {
+      "name": "videollama3-2b-image-features",
+      "premerge": true
+    }
+  ]
+}
