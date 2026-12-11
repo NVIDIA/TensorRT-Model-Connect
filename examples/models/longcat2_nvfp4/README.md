@@ -7,7 +7,7 @@ the gate, up, and down projections with an independent PyTorch implementation
 of FP4 decoding and FP8 scale arithmetic.
 
 Run the source tests with
-`python -m pytest families/_bringup/longcat_flash/tests -q`. To also run the
+`python -m pytest examples/models/longcat2_nvfp4/tests -q`. To also run the
 published-weight tests, set `TRTMC_LONGCAT2_EXPERT_SNAPSHOT` to a directory
 containing the pinned revision's `config.json`,
 `model.safetensors.index.json`, and `model-00001-of-00173.safetensors`.

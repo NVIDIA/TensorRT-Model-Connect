@@ -11,7 +11,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from families._bringup.longcat_flash.nvfp4_expert import (
+from examples.models.longcat2_nvfp4.nvfp4_expert import (
     PROJECTIONS,
     ExpertCheckpoint,
     build_expert,
