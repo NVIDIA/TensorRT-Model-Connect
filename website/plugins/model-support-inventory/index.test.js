@@ -23,6 +23,25 @@ test('structured ranking exposes a local recipe without unsupported CLI or HF cl
   assert.equal(recipe.hfUrl, null);
 });
 
+test('decision recipes show the workload under its owning family', context => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const tasks = ['structured_decision', 'decision_record_to_scored_answers', 'visual_decision_record_to_scored_answers'];
+  for (const family of ['alpha', 'beta']) {
+    const executor = family === 'alpha' ? 'native' : 'python';
+    fs.writeFileSync(path.join(root, 'families', family, 'cli.json'),
+      JSON.stringify({version: 1, commands: [{name: 'decide', executor}]}));
+    for (const task of tasks) addTaskManifest(root, task, family);
+  }
+  const inventory = collectModelSupportInventory(root);
+  for (const task of tasks) {
+    const recipe = inventory.taskRecipes.find(row => row.task === task);
+    assert.deepEqual(recipe.families.map(row => row.cliCommands), [['alpha decide'], []]);
+    const profile = inventory.modelProfiles.find(row => row.family === 'alpha' && row.task === task);
+    assert.deepEqual(profile.cliCommands, ['alpha decide']);
+  }
+});
+
 test('head-score recipes are discovered without hidden or vocabulary claims', () => {
   const root = repository();
   addTaskManifest(root, 'text_to_head_scores');

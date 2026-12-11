@@ -37,7 +37,9 @@ const TASKS = {
   stereo_disparity: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'disparity'],
   structure_prediction: ['Structure prediction', 'Biology', 'protein-folding', null],
   structured_ranking: ['Structured ranking', 'Recommendation', null, null],
-  structured_decision: ['Structured decisions', 'Multimodal', null, 'decide'],
+  structured_decision: ['Structured decisions', 'Multimodal', null, {familyCommand: 'decide'}],
+  decision_record_to_scored_answers: ['Scored answers from a decision record', 'Natural Language Processing', null, {familyCommand: 'decide'}],
+  visual_decision_record_to_scored_answers: ['Scored answers from a visual decision record', 'Multimodal', null, {familyCommand: 'decide'}],
   text_generation: ['Text generation', 'Natural Language Processing', 'text-generation', 'run'],
   text_prompted_segmentation: ['Text-prompted segmentation', 'Computer Vision', 'mask-generation', 'segment'],
   time_series_forecast: ['Time-series forecasting', 'Time Series', 'time-series-forecasting', 'forecast'],
@@ -244,8 +246,15 @@ const TASKS = {
   batch_initial_image_text_to_audio_video: ['Batch initial image and text to audio and video', 'Multimodal', null, null],
 };
 
-function taskCommands(taskName) {
+function taskCommands(taskName, family, repoRoot) {
   const commands = TASKS[taskName][3];
+  if (commands?.familyCommand) {
+    const cli = path.join(repoRoot, 'families', family, 'cli.json');
+    if (!fs.existsSync(cli)) return [];
+    return readJson(cli).commands
+      .filter(command => command.name === commands.familyCommand && command.executor === 'native')
+      .map(command => `${family} ${command.name}`);
+  }
   return commands ? (Array.isArray(commands) ? [...commands] : [commands]) : [];
 }
 
@@ -327,7 +336,7 @@ function profileFromManifest(repoRoot, family, filePath) {
     task: manifest.task,
     tasks: [...tasks],
     taskSlugs: [...tasks].map((name) => name.replaceAll('_', '-')),
-    cliCommands: [...new Set([...tasks].flatMap(taskCommands))].sort(),
+    cliCommands: [...new Set([...tasks].flatMap(name => taskCommands(name, family.name, repoRoot)))].sort(),
     precision: manifest.precision,
     quantization: manifest.quantization || 'none',
     parallelMode,
@@ -340,7 +349,7 @@ function profileFromManifest(repoRoot, family, filePath) {
   };
 }
 
-function taskRecipe(taskName, profiles) {
+function taskRecipe(taskName, profiles, repoRoot) {
   const [label, category, hfSlug] = TASKS[taskName];
   const slug = taskName.replaceAll('_', '-');
   const byFamily = new Map();
@@ -361,7 +370,7 @@ function taskRecipe(taskName, profiles) {
       slug: family.replaceAll('_', '-'),
       recipeCount: familyProfiles.length,
       hfIds: [...new Set(familyProfiles.map((profile) => profile.hfId))].sort(),
-      cliCommands: taskCommands(taskName),
+      cliCommands: taskCommands(taskName, family, repoRoot),
     })).sort((left, right) => left.family.localeCompare(right.family)),
   };
 }
@@ -398,7 +407,7 @@ function collectModelSupportInventory(repoRoot) {
     }
   }
   const taskRecipes = [...profilesByTask.entries()]
-    .map(([task, taskProfiles]) => taskRecipe(task, taskProfiles))
+    .map(([task, taskProfiles]) => taskRecipe(task, taskProfiles, repoRoot))
     .sort((left, right) => left.label.localeCompare(right.label));
 
   return {
