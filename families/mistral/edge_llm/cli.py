@@ -45,7 +45,7 @@ def build(
     model: str,
     output: Path,
     revision: str | None = None,
-    task: str = "text_generation",
+    task: str = "text_continuation",
     precision: str = "fp32",
     backend: str = "trt",
     max_sequence_length: int | None = None,

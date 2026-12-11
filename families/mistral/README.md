@@ -1,11 +1,24 @@
 # Mistral
 
 This family builds Mistral-architecture decoders (`model_type` `mistral`) for
-`text_generation` as two TensorRT engines: a prefill engine (`prefill.plan`,
+`text_continuation` v1.0 as two TensorRT engines: a prefill engine (`prefill.plan`,
 dynamic prompt length) and a single-token decode engine (`engine.plan`), with a
 static KV cache of `max_sequence_length` tokens. Precision is fp32, fp16 or
 bf16, batch 1, no tensor parallelism. The manifests cover
 `mistralai/Mistral-7B-Instruct-v0.1` and `nvidia/Riva-Translate-4B-Instruct-v1.1`.
+
+New bundles use the public C11 and C++17 continuation Task. The builder also
+accepts the legacy `text_generation` identifier. UTF-8 prefixes use the
+original tokenizer. Native and Edge callers can supply already-tokenized
+checkpoint IDs without adding a second BOS. Chat formatting belongs on
+text input. The returned result owns only generated IDs and decoded text.
+
+The native provider retains the 128-token default, cache-boundary stopping,
+seeded sampling, EOS override and optional boxed/final-answer checks. A
+requested template falls back to raw text when the native bundle has no
+recognized template. Positive repetition penalties retain the native scores.
+The optional Edge provider accepts nonempty token prefixes and advertises its
+own supported controls. Its input limit and total capacity both apply. Query a loaded model for its Task schema.
 
 ## Quantization
 

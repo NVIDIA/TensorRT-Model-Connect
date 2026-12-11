@@ -14,6 +14,8 @@
 #include "families/mistral/runtime/inference_state.h"
 #include "families/mistral/runtime/sampler.h"
 #include "families/mistral/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
@@ -31,6 +33,7 @@ struct MistralTextGenConfig {
     int32_t id_bos{0};
     int32_t id_eos{0};
     std::string chat_template_format{};
+    std::string primary_task{"text_generation"};
     std::string token_id_name{"token_id"};
     std::string logits_output_name{"logits"};
     // Required family-owned batched prefill contract.
@@ -40,7 +43,9 @@ struct MistralTextGenConfig {
     int32_t num_layers{0};
 };
 
-class MistralTextGenerationPipeline final : public ITextGeneration {
+class MistralTextGenerationPipeline final : public ITextGeneration,
+                                            public internal::IModel,
+                                            public internal::ITextContinuation {
   public:
     MistralTextGenerationPipeline(std::unique_ptr<ITrtModule> decoder,
                                   std::unique_ptr<MistralInferenceState> state,
@@ -50,6 +55,9 @@ class MistralTextGenerationPipeline final : public ITextGeneration {
                                   std::shared_ptr<void> distributed_owner = nullptr);
 
     // Public API: takes raw text, returns typed result.
+    const char* task() const noexcept override { return config_.primary_task.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
     int32_t default_max_new_tokens() const override { return 128; }
 
@@ -78,6 +86,7 @@ class MistralTextGenerationPipeline final : public ITextGeneration {
         double prefill_ms{0.0};
         double decode_ms{0.0};
     };
+    TextResult continue_ids(const std::vector<int32_t>&, const TextGenerationConfig&);
     TimedGenResult generate_from_ids(const std::vector<int32_t>& input_ids, int32_t max_new_tokens,
                                      const MistralSamplingParams& params,
                                      const TextGenerationConfig& cfg);
