@@ -450,6 +450,16 @@ revision, episode, frame, and tensor shapes.
 - `observation.state.f32`: little-endian float32 joint state
 - `recorded_observation.json`: source and shape metadata
 
+## LeRobot Pi 0 recorded-observation fixtures
+
+The following images are lossless PNG decodings of episode 0, frame 0 from
+[danaaubakirova/koch_test](https://huggingface.co/datasets/danaaubakirova/koch_test/tree/384c413b9c738408b5890ae1adeddca1cc1aed3e),
+distributed under Apache-2.0. The fixture metadata names the source videos,
+state, and instruction.
+
+- `families/pi0/tests/data/koch/camera0.png` — laptop view.
+- `families/pi0/tests/data/koch/camera1.png` — phone view.
+
 ## LeRobot Pi 0.5 recorded-observation fixtures
 
 The LeRobot fixtures below `families/lerobot_pi05/tests/data/` are three recorded LIBERO
