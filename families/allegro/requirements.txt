@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+diffusers==0.39.0
+# Keep base-image pins compatible when pip resolves family requirements standalone.
+huggingface-hub==1.21.0
+ml-dtypes==0.5.4
+numpy>=1.24,<2.5
+safetensors==0.8.0
