@@ -73,7 +73,7 @@ def test_checkpoint_e2e(request, tmp_path, case_name):
         build(BuildRequest(path, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"],
                            max_sequence_length=MANIFEST["max_sequence_length"]))
     image = tmp_path / "native.png"
-    native = [os.environ["TRTMC_BINARY"], "run", str(bundle), "--runtime-root",
+    native = [os.environ["TRTMC_BINARY"], "generate-image", str(bundle), "--runtime-root",
               os.environ["TRTMC_RUNTIME_ROOT"], "--prompt", case["prompt"],
               "--initial-latents-raw", str(initial), "--set", f"num_steps={case['num_steps']}",
               "--output", str(image)]
