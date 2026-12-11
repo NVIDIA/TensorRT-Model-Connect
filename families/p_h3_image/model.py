@@ -155,12 +155,15 @@ def _vae_input(g, cfg):
     latents = g.net.add_input("latents", trt.float32, (256, 24))
     hidden = g.cast(latents, trt.bfloat16)
     weight = g.weights.read("post_quant_conv.weight").reshape(24, 24)
-    # The reference Conv3d rounds the convolution to BF16 before adding the bias.
+    # The reference convolution and 24-wide projection round to BF16 before adding bias.
     hidden = g.add(
         g.mm(hidden, g.const(weight), True),
         g.const(g.weights.read("post_quant_conv.bias").reshape(1, 24)),
     )
-    hidden = g.linear(hidden, "decoder.proj_in")
+    hidden = g.add(
+        g.linear(hidden, "decoder.proj_in", bias=False),
+        g.const(g.weights.read("decoder.proj_in.bias").reshape(1, -1)),
+    )
     registers = g.const(
         g.weights.read("decoder.register_tokens").reshape(cfg["decoder_num_register_tokens"], -1)
     )
