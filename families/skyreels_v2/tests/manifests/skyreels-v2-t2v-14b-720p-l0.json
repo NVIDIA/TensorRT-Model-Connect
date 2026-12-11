@@ -1,0 +1,25 @@
+{
+  "name": "skyreels-v2-t2v-14b-720p-l0",
+  "hf_id": "Skywork/SkyReels-V2-T2V-14B-720P-Diffusers",
+  "hf_revision": "b07940972bf0efad02694755022931e469430e96",
+  "bundle": "skyreels-v2-t2v-14b-720p-l0.bundle",
+  "family": "skyreels_v2",
+  "task": "text_to_video",
+  "backend": "trt",
+  "precision": "bf16",
+  "image_height": 384,
+  "image_width": 672,
+  "video_num_frames": 17,
+  "testcases": [
+    {
+      "name": "skyreels-v2-t2v-14b-720p-l0",
+      "test_type": "diffusion",
+      "premerge": true,
+      "test_prompt": "A glossy red toy train rolls from left to right along a wooden track on a sunny table. Static close-up camera.",
+      "num_inference_steps": 30,
+      "seed": 42
+    }
+  ],
+  "tensor_parallel_size": 1,
+  "context_parallel_size": 1
+}
