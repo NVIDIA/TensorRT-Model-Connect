@@ -1893,6 +1893,40 @@ def test_setup_prepares_only_the_selected_opted_in_family(tmp_path, monkeypatch)
     assert not commands
 
 
+def test_reference_build_packages_use_the_prepared_environment(tmp_path, monkeypatch):
+    tests = _reference_declaration(tmp_path)
+    configuration = tests / "reference-build.json"
+    configuration.write_text(json.dumps({
+        "packages": ["reference-probe==1.0"],
+        "jobs_env": "PROBE_N_WORKERS",
+    }))
+    wheelhouse = tmp_path / "wheels"
+    _reference_wheel(wheelhouse)
+    context = CiContext(tmp_path, {"MODEL": "alpha", "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": str(wheelhouse)})
+    commands = []
+    run = context.run
+
+    def record(command, **kwargs):
+        if list(command[1:3]) == ["-m", "pip"]:
+            commands.append((command, kwargs))
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(context, "run", record)
+    reference.ReferenceEnvironment(context).prepare_selected()
+    base, build = commands
+    assert "--requirement" in base[0]
+    assert "--no-build-isolation" in build[0]
+    assert build[1]["updates"] == {"CUDA_VISIBLE_DEVICES": "", "PROBE_N_WORKERS": "4"}
+    assert reference.prepared_python(tmp_path, "alpha", context.env).is_file()
+
+    configuration.write_text(json.dumps({
+        "packages": ["reference-probe==2.0"],
+        "jobs_env": "PROBE_N_WORKERS",
+    }))
+    with pytest.raises(CiError, match="stale"):
+        reference.prepared_python(tmp_path, "alpha", context.env)
+
+
 @pytest.mark.parametrize("family", ["../alpha", "alpha/beta", "ALPHA", "alpha;true"])
 def test_invalid_family_is_rejected_before_running_commands(tmp_path, family):
     with pytest.raises(CiError, match="Invalid reference family"):

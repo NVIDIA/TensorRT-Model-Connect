@@ -6,6 +6,7 @@
   "hf_revision": "6fb168cec048ca7882d74571313f2ad27584dd24",
   "bundle": "dinat.bundle",
   "precision": "fp32",
+  "reference_environment": "isolated",
   "tensor_parallel_size": 1,
   "testcases": [
     {

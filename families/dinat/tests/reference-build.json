@@ -1,0 +1,4 @@
+{
+  "packages": ["natten==0.15.1"],
+  "jobs_env": "NATTEN_N_WORKERS"
+}

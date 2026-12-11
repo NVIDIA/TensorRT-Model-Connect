@@ -6,12 +6,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import numpy as np
 from PIL import Image
 import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
+from families.dinat.tests.reference_runner import reference_interpreter
 
 ROOT=Path(__file__).parent
 MANIFEST=json.loads((ROOT/"manifests/dinat-tiny-in1k-fp32.json").read_text())
@@ -50,7 +50,8 @@ def bundle(checkpoint,tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def reference():
-    return os.environ.get("TRTMC_DINAT_REFERENCE_PYTHON",sys.executable)
+    assert MANIFEST["reference_environment"] == "isolated"
+    return reference_interpreter()
 
 
 @pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
@@ -60,7 +61,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         pytest.skip("real E2E requires an explicit selection")
     directory=request.getfixturevalue("checkpoint")
     target=request.getfixturevalue("bundle")
-    oracle=request.getfixturevalue("reference")
+    oracle, environment = request.getfixturevalue("reference")
     image=Image.open(ROOT/"fixtures/street.png").convert("RGB")
     if case["mirror"]:
         image=image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
@@ -79,7 +80,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         image.save(reference_image)
         reference_output=tmp_path/"reference.npy"
         subprocess.run([oracle,str(ROOT/"reference.py"),"logits",str(directory),str(reference_output),str(reference_image)],
-            check=True,capture_output=True,text=True,timeout=120)
+            check=True,capture_output=True,text=True,env=environment,timeout=120)
         expected=np.load(reference_output)
     record_evidence("thresholds",{"absolute_logit_error":0.001,"cosine_similarity":0.99999})
     with evidence_stage("compare"):

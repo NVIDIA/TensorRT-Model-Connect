@@ -6,7 +6,8 @@ The production path is one FP32 TensorRT engine with native Pillow-compatible bi
 
 Run the direct E2E with `PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest families/dinat/tests --e2e-model dinat -q`, setting `TRTMC_DINAT_MODEL_DIR`, `TRTMC_RUNTIME_ROOT`, and `TRTMC_BINARY`. The independent reference uses PyTorch 2.5.1, Transformers 4.45.2, and the unmodified NATTEN 0.15.1 CPU operators. Set `TRTMC_DINAT_REFERENCE_PYTHON` to that environment’s Python when the builder uses a newer PyTorch. All logits must match within 0.001, with cosine at least 0.99999. Separate kernel comparisons cover shifted borders and dilations, including the 56×56 dilation-eight stage.
 
-Prepare the optional reference separately from the builder:
+CI prepares the isolated reference before running the tests. To use a
+separately prepared reference interpreter for local tests, run:
 
 ```bash
 python3 -m venv /tmp/dinat-reference

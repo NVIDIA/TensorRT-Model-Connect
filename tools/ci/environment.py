@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import sys
 import sysconfig
+from typing import TypedDict
 
 from .context import CiContext
 from .process import CiError
@@ -66,6 +67,39 @@ def environment_directory(repository: Path, family: str, env: dict[str, str]) ->
     return repository / (env.get("TRTMC_CI_STATE_DIR") or ".ci") / "reference" / family
 
 
+class _NativeReferenceBuild(TypedDict):
+    packages: list[str]
+    jobs_env: str
+
+
+def _native_reference_build(tests: Path) -> _NativeReferenceBuild | None:
+    path = tests / "reference-build.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        packages = data["packages"]
+        jobs_env = data["jobs_env"]
+        if (
+            set(data) != {"packages", "jobs_env"}
+            or not isinstance(packages, list)
+            or not packages
+            or any(
+                not isinstance(package, str)
+                or re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9_.-]*==[A-Za-z0-9][A-Za-z0-9_.+-]*", package
+                ) is None
+                for package in packages
+            )
+            or not isinstance(jobs_env, str)
+            or re.fullmatch(r"[A-Z][A-Z0-9_]*_N_WORKERS", jobs_env) is None
+        ):
+            raise ValueError("expected pinned packages and a worker environment variable")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise CiError(f"Invalid native reference build declaration: {path}") from error
+    return {"packages": packages, "jobs_env": jobs_env}
+
+
 def prepared_python(repository: Path, family: str, env: dict[str, str]) -> Path:
     directory = environment_directory(repository, family, env)
     python = directory / "bin/python"
@@ -82,6 +116,7 @@ def prepared_python(repository: Path, family: str, env: dict[str, str]) -> Path:
     if (
         not isinstance(ready, dict)
         or ready.get("requirements") != current
+        or ready.get("native_build") != _native_reference_build(requirements.parent)
         or not python.is_file()
         or not os.access(python, os.X_OK)
     ):
@@ -116,6 +151,7 @@ class ReferenceEnvironment:
         if not requirements.is_file():
             raise CiError(f"Reference requirements are missing: {requirements}")
         contents = requirements.read_text(encoding="utf-8")
+        native_build = _native_reference_build(tests)
         receipt = directory / "ready.json"
         receipt.unlink(missing_ok=True)
         self.context.run([sys.executable, "-m", "venv", directory])
@@ -133,19 +169,27 @@ class ReferenceEnvironment:
         (site / "trtmc_base_packages.pth").write_text(
             "\n".join(_base_site_packages()) + "\n", encoding="utf-8"
         )
+        pip_environment = ("PYTHONPATH", "PYTHONHOME", "PIP_TARGET", "PIP_PREFIX", "PIP_USER")
+        pip_install = [python, "-m", "pip", "install", "--disable-pip-version-check"]
         self.context.run(
             [
-                python,
-                "-m",
-                "pip",
-                "install",
-                "--disable-pip-version-check",
+                *pip_install,
                 "--requirement",
                 requirements,
             ],
-            unset=("PYTHONPATH", "PYTHONHOME", "PIP_TARGET", "PIP_PREFIX", "PIP_USER"),
+            unset=pip_environment,
         )
-        receipt.write_text(json.dumps({"requirements": contents}) + "\n", encoding="utf-8")
+        if native_build:
+            # These CPU extensions build against packages installed into the reference venv above.
+            self.context.run(
+                [*pip_install, "--no-build-isolation", *native_build["packages"]],
+                updates={"CUDA_VISIBLE_DEVICES": "", native_build["jobs_env"]: "4"},
+                unset=pip_environment,
+            )
+        receipt.write_text(
+            json.dumps({"requirements": contents, "native_build": native_build}) + "\n",
+            encoding="utf-8",
+        )
         print(
             f"Prepared isolated reference interpreter: {prepared_python(self.context.repository, family, self.context.env)}"
         )

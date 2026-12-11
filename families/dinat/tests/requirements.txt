@@ -1,5 +1,8 @@
-# Independent CPU reference environment; install torch before building NATTEN.
+# Independent CPU reference environment. Install PyTorch before building NATTEN.
 torch==2.5.1
 torchvision==0.20.1
 transformers==4.45.2
-natten==0.15.1
+numpy<2
+cmake==3.20.3
+setuptools
+wheel
