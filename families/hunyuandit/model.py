@@ -24,8 +24,18 @@ def _write_engine(root, writer, component, define, precision, verbose):
         weights = ComponentWeights(stack, root, component)
         define(graph, weights)
         config = builder.create_builder_config()
-        config.builder_optimization_level = 1
+        config.builder_optimization_level = 3 if component == "transformer" else 1
         config.clear_flag(trt.BuilderFlag.TF32)
+        if any(-1 in network.get_input(i).shape for i in range(network.num_inputs)):
+            profile = builder.create_optimization_profile()
+            for i in range(network.num_inputs):
+                inp = network.get_input(i)
+                dims = tuple(inp.shape)
+                if -1 in dims:
+                    low = tuple(1 if d == -1 else d for d in dims)
+                    high = tuple(2 if d == -1 else d for d in dims)
+                    profile.set_shape(inp.name, low, high, high)
+            config.add_optimization_profile(profile)
         plan = builder.build_serialized_network(network, config)
         if plan is None:
             raise RuntimeError(f"TensorRT could not build HunyuanDiT's {component} engine")
