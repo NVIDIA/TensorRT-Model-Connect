@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/neomme/reference/adapter.py
+  requirements: families/neomme/requirements.txt
+  precision: fp32
+  options: {max_sequence_length: 512}
+benchmarks:
+  token_score_parity:
+    suite: neomme-260m-fp32-masked-token-parity
+    truncate_tokens: null
+    suite_definition:
+      suite: neomme-260m-fp32-masked-token-parity
+      version: 1
+      source:
+        kind: inline
+        records:
+          - {"id": "neomme-paris", "request": {"prompt": "<doc>Paris is the capital of <mask>."}}
+          - {"id": "neomme-water", "request": {"prompt": "<doc>Water freezes at <mask> degrees Celsius."}}
+          - {"id": "neomme-earth", "request": {"prompt": "<doc>The Earth orbits around the <mask>."}}
+          - {"id": "neomme-ocean", "request": {"prompt": "<doc>The Pacific is the largest <mask> on Earth."}}
+          - {"id": "neomme-two-masks", "request": {"prompt": "<doc>Cats are <mask> and eagles are <mask>."}}
+          - {"id": "neomme-science", "request": {"prompt": "<doc>Photosynthesis converts sunlight into chemical <mask>."}}
+      selection: {method: first, count: 6}
+      smoke_samples: 4
+performance:
+  suite: {from_benchmark: neomme-260m-fp32-masked-token-parity}

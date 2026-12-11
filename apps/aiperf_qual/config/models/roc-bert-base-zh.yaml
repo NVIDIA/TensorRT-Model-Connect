@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/roc_bert/reference/adapter.py
+  requirements: families/roc_bert/requirements.txt
+  precision: fp32
+  options: {max_sequence_length: 512}
+benchmarks:
+  token_score_parity:
+    suite: roc-bert-base-zh-masked-token-parity
+    truncate_tokens: null
+    suite_definition:
+      suite: roc-bert-base-zh-masked-token-parity
+      version: 1
+      source:
+        kind: inline
+        records:
+          - {"id": "rocbert-adversarial", "request": {"prompt": "ba黎系[MASK]国的首都"}}
+          - {"id": "rocbert-capital", "request": {"prompt": "北京是中[MASK]的首都。"}}
+          - {"id": "rocbert-weather", "request": {"prompt": "今天天气真[MASK]，适合去公园散步。"}}
+          - {"id": "rocbert-season", "request": {"prompt": "春天来了，公园里的[MASK]朵盛开了。"}}
+          - {"id": "rocbert-science", "request": {"prompt": "地球绕着[MASK]阳公转。"}}
+          - {"id": "rocbert-two-masks", "request": {"prompt": "水在零[MASK]结冰，在一百度[MASK]腾。"}}
+      selection: {method: first, count: 6}
+      smoke_samples: 4
+performance:
+  suite: {from_benchmark: roc-bert-base-zh-masked-token-parity}

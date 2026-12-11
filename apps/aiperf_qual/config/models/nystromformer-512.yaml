@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/nystromformer/reference/adapter.py
+  requirements: families/nystromformer/requirements.txt
+  precision: fp32
+  options: {max_sequence_length: 510}
+benchmarks:
+  token_score_parity:
+    suite: nystromformer-512-masked-token-parity
+    truncate_tokens: null
+    suite_definition:
+      suite: nystromformer-512-masked-token-parity
+      version: 1
+      source:
+        kind: inline
+        records:
+          - {"id": "nystromformer-capital", "request": {"prompt": "[MASK] is the capital of France."}}
+          - {"id": "nystromformer-water", "request": {"prompt": "Water freezes at [MASK] degrees Celsius and boils at [MASK] degrees."}}
+          - {"id": "nystromformer-science", "request": {"prompt": "The Earth revolves around the [MASK] once every year."}}
+          - {"id": "nystromformer-library", "request": {"prompt": "She borrowed two books from the local [MASK] yesterday."}}
+          - {"id": "nystromformer-music", "request": {"prompt": "A standard guitar has [MASK] strings tuned to different notes."}}
+          - {"id": "nystromformer-ocean", "request": {"prompt": "Whales are the largest mammals living in the [MASK]."}}
+      selection: {method: first, count: 6}
+      smoke_samples: 4
+performance:
+  suite: {from_benchmark: nystromformer-512-masked-token-parity}

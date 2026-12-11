@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/mra/reference/adapter.py
+  requirements: families/mra/requirements.txt
+  precision: fp32
+  mode: eager  # patches mra_cuda_kernel with pure-PyTorch block operators
+benchmarks:
+  token_score_parity:
+    suite: mra-base-512-4-masked-token-parity
+    truncate_tokens: null
+    suite_definition:
+      suite: mra-base-512-4-masked-token-parity
+      version: 1
+      source:
+        kind: inline
+        records:
+          - {"id": "mra-capital", "request": {"prompt": "The capital of France is <mask>."}}
+          - {"id": "mra-water", "request": {"prompt": "Water freezes at <mask> degrees Celsius and boils at <mask> degrees."}}
+          - {"id": "mra-science", "request": {"prompt": "The Earth revolves around the <mask> once every year."}}
+          - {"id": "mra-library", "request": {"prompt": "She borrowed two books from the local <mask> yesterday."}}
+          - {"id": "mra-music", "request": {"prompt": "A standard guitar has <mask> strings tuned to different notes."}}
+          - {"id": "mra-coarse-long", "request": {"prompt": "In classical physics, energy is conserved across every isolated mechanical system while momentum remains constant in the absence of external forces. Scientists studying thermodynamics observed that heat naturally flows from warmer bodies toward cooler surroundings unless mechanical work is applied by an engine or refrigerator. Over the following century, researchers connected microscopic molecular motion with macroscopic temperature and pressure, building statistical mechanics to describe gases, liquids, and crystalline solids across wide ranges of density. Modern astronomy applies those same conservation laws to stars, planets, and interstellar clouds spanning millions of light years, combining optical telescopes with radio interferometers to measure orbital periods and chemical spectra. Meanwhile, oceanographers track deep thermal currents circulating between equatorial basins and polar ice shelves, showing how heat storage moderates regional climates across decades. Geologists examine layered sedimentary basins and volcanic ridges to reconstruct continental drift, mountain uplift, and ancient sea levels over hundreds of millions of years. Together, these disciplines demonstrate that careful measurement, reproducible experiments, and quantitative models allow observers to test competing explanations, refine instrument calibration, and forecast complex behavior across scales ranging from subatomic particles to planetary atmospheres. For this reason, the fundamental unit of energy in the International System is the <mask>, named after James Prescott."}}
+      selection: {method: first, count: 6}
+      smoke_samples: 4
+performance:
+  suite: {from_benchmark: mra-base-512-4-masked-token-parity}
