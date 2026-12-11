@@ -1,7 +1,7 @@
 # Gemma4 Edge-LLM execution
 
 Gemma owns complete-network offload to the Edge-LLM SDK selected when building
-Model Connect. During migration, 0.12.0 is the default; 0.12.1 and 0.11.0 are explicit build choices. The family maps the upstream
+Model Connect. Edge-enabled builds default to 0.12.1; 0.11.0 remains an explicit build choice. The family maps the upstream
 ONNX exporter, native component builders and persistent C++ runtime. The 0.12
 Bolt-E4B DFlash pair uses the release's checkpoint-direct builder instead. No shared
 model selection, cross-compilation or model-time installation is introduced.
@@ -100,7 +100,7 @@ same Python environment does not override that choice. The 0.11 SDK prerequisite
 `tensorrt-edgellm[export]` Python dependencies. Pip tools do not replace the
 C++ headers, archives, plugin and native builders required by this adapter.
 
-To select the patch release, configure with `-DTRTMC_EDGELLM_RELEASE=0.12.1`. The SDK and its
+Configure with `-DTRTMC_ENABLE_EDGELLM=ON` for the default 0.12.1 SDK. The SDK and its
 native plugin must match the installed Model Connect runner. Use a separate
 Python environment with the matching tagged source installation or
 `tensorrt-edgellm[onnx]==0.12.1` wheel and the same TensorRT version. Pass

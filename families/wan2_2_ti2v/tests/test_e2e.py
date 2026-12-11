@@ -229,14 +229,81 @@ def _initial_image(manifest: dict, tmp_path: Path) -> Path:
     from PIL import Image
 
     width, height = int(manifest["image_width"]), int(manifest["image_height"])
-    y = np.linspace(0.0, 1.0, height)[:, None]
-    x = np.linspace(0.0, 1.0, width)[None, :]
-    image = np.empty((height, width, 3))
-    image[..., 0] = 110 + 120 * y
-    image[..., 1] = 170 - 40 * y + 30 * x
-    image[..., 2] = 240 - 150 * y
-    sun = ((x - 0.7) * width) ** 2 + ((y - 0.3) * height) ** 2 < (0.12 * min(width, height)) ** 2
-    image[sun] = (255, 210, 80)
+    y = np.linspace(0.0, 1.0, height, dtype=np.float64)[:, None]
+    x = np.linspace(0.0, 1.0, width, dtype=np.float64)[None, :]
+    horizon = 0.50
+    shore = 0.78 + 0.025 * np.sin(2.0 * np.pi * x + 0.4)
+    sun_x, sun_y = 0.52, 0.42
+    sun_radius = 0.11 * min(width, height)
+
+    # Sunset sky: deep twilight blue at top warming to golden-orange at the horizon.
+    sky_t = np.clip(y / horizon, 0.0, 1.0)
+    sky = np.stack(
+        (
+            38.0 + 212.0 * (sky_t**1.3),
+            66.0 + 114.0 * (sky_t**1.1),
+            128.0 + 30.0 * sky_t - 95.0 * (sky_t**2.0),
+        ),
+        axis=-1,
+    )
+    # Soft sunlit sunset clouds across the upper sky.
+    cloud = (
+        np.exp(-(((y - 0.20) / 0.045) ** 2)) * (0.5 + 0.5 * np.sin(4.5 * np.pi * x + 0.6))
+        + 0.8 * np.exp(-(((y - 0.32) / 0.035) ** 2)) * (0.5 + 0.5 * np.cos(3.5 * np.pi * x))
+    )
+    sky = sky * (1.0 - 0.25 * cloud[..., None]) + np.array([250.0, 185.0, 125.0]) * (
+        0.25 * cloud[..., None]
+    )
+    # Low glowing sun disc and halo above the horizon.
+    sun_dist = np.hypot((x - sun_x) * width, (y - sun_y) * height)
+    halo = np.exp(-((sun_dist / (sun_radius * 2.4)) ** 2))
+    sky = sky + np.array([75.0, 55.0, 20.0]) * halo[..., None]
+    sun_disc = np.clip((sun_radius - sun_dist) / 2.0 + 0.5, 0.0, 1.0)
+    sky = sky * (1.0 - sun_disc[..., None]) + np.array([255.0, 240.0, 165.0]) * sun_disc[..., None]
+
+    # Calm sea: deep slate-teal ocean with a shimmering sun reflection and rolling wave lines.
+    sea_t = np.clip((y - horizon) / np.maximum(shore - horizon, 1e-6), 0.0, 1.0)
+    sea = np.stack(
+        (
+            20.0 + 38.0 * sea_t,
+            58.0 + 52.0 * sea_t,
+            96.0 + 48.0 * sea_t,
+        ),
+        axis=-1,
+    )
+    ripple = 0.55 + 0.45 * np.sin(55.0 * sea_t + 6.0 * np.sin(3.0 * np.pi * x))
+    glint_width = 0.045 + 0.08 * sea_t
+    glint = np.exp(-(((x - sun_x) / glint_width) ** 2)) * (0.85 - 0.35 * sea_t) * ripple
+    sea = sea * (1.0 - 0.85 * glint[..., None]) + np.array([255.0, 205.0, 115.0]) * (
+        0.85 * glint[..., None]
+    )
+    # Visible pale foam wave crests rolling toward the sand.
+    wave_crest = sum(
+        np.exp(-(((sea_t - pos - 0.015 * np.sin(5.0 * np.pi * x + pos * 7.0)) / 0.018) ** 2))
+        for pos in (0.35, 0.62, 0.84)
+    )
+    wave_crest = np.clip(wave_crest, 0.0, 1.0)
+    sea = sea * (1.0 - 0.55 * wave_crest[..., None]) + np.array([235.0, 240.0, 245.0]) * (
+        0.55 * wave_crest[..., None]
+    )
+
+    # Sandy beach: wet dark sand near the waterline warming to dry golden sand below.
+    sand_t = np.clip((y - shore) / np.maximum(1.0 - shore, 1e-6), 0.0, 1.0)
+    sand = np.stack(
+        (
+            135.0 + 75.0 * (sand_t**0.7),
+            108.0 + 68.0 * (sand_t**0.7),
+            80.0 + 52.0 * (sand_t**0.7),
+        ),
+        axis=-1,
+    )
+    # White surf foam edge along the shoreline.
+    foam = np.exp(-(((y - shore) / 0.010) ** 2))
+
+    image = np.where(y[..., None] < horizon, sky, np.where(y[..., None] < shore[..., None], sea, sand))
+    image = image * (1.0 - 0.8 * foam[..., None]) + np.array([245.0, 247.0, 250.0]) * (
+        0.8 * foam[..., None]
+    )
     path = tmp_path / "initial-image.png"
     Image.fromarray(np.clip(image, 0, 255).astype(np.uint8), mode="RGB").save(path)
     record_evidence("inputs", {"initial_image": str(path)})
@@ -618,6 +685,26 @@ def test_i2v_semantic_artifacts_skip_conditioning_frame_zero(
     _write_semantic_artifacts(t2v_case, [actual] * 121, [reference] * 121)
     t2v_meta = json.loads((tmp_path / "t2v-semantic-probe/metadata.json").read_text())
     assert t2v_meta["sampled_frame_indices"] == [0, 24, 48, 72, 96, 120]
+
+
+def test_initial_image_renders_distinct_sky_sun_sea_and_sand(tmp_path: Path) -> None:
+    from PIL import Image
+
+    for name, width, height in (("portrait", 704, 1280), ("l0", 672, 384)):
+        out = tmp_path / name
+        out.mkdir()
+        path = _initial_image({"image_width": width, "image_height": height}, out)
+        rgb = np.asarray(Image.open(path).convert("RGB"), dtype=np.float64)
+        assert rgb.shape == (height, width, 3)
+        # Upper sky is bluish, sun center is bright warm yellow, sea is bluer than sand.
+        sky_top = rgb[int(0.08 * height), width // 2]
+        sun_center = rgb[int(0.42 * height), int(0.52 * width)]
+        sea_mid = rgb[int(0.60 * height), int(0.15 * width)]
+        sand_bot = rgb[int(0.92 * height), width // 2]
+        assert sky_top[2] > sky_top[0]
+        assert sun_center[0] > 230 and sun_center[1] > 210
+        assert sea_mid[2] > sea_mid[0]
+        assert sand_bot[0] > sand_bot[2]
 
 
 def _l0_image_to_video(tmp_path: Path):

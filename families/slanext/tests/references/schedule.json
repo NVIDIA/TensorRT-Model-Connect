@@ -1,0 +1,28 @@
+{
+  "text": "<html><body><table><tr><td></td><td></td></tr><tr><td></td><td></td></tr><tr><td></td><td></td></tr><tr><td></td><td></td></tr></table></body></html>",
+  "token_ids": [
+    5,
+    48,
+    48,
+    6,
+    5,
+    48,
+    48,
+    6,
+    5,
+    48,
+    48,
+    6,
+    5,
+    48,
+    48,
+    6,
+    49
+  ],
+  "structure_score": 0.9999989867210388,
+  "transformers_version": "5.16.1",
+  "precision": "fp32",
+  "hf_id": "PaddlePaddle/SLANeXt_wired_safetensors",
+  "hf_revision": "d97b77b5078951c313807747f77ec07beab07e4e",
+  "input_file": "data/schedule.png"
+}

@@ -52,6 +52,13 @@ struct TextToImageRequest {
     // family initialization; unsupported nonempty replay must be rejected.
     Span<const float> initial_latents{};
 };
+struct EmbeddingToImageRequest {
+    // Borrowed conditioning vectors in the family's declared embedding space.
+    // An empty negative vector selects the family's unconditional behavior.
+    Span<const float> embedding;
+    Span<const float> negative_embedding{};
+    Span<const float> initial_latents{};
+};
 struct ImagesTextToImageEditRequest {
     Span<const ImageView> images;
     std::string_view prompt;
@@ -76,6 +83,14 @@ class ITextToImage {
     static constexpr std::string_view kTask = "text_to_image";
     virtual ~ITextToImage() = default;
     virtual ImageResult run(const TextToImageRequest&, ConfigView) = 0;
+};
+
+class IEmbeddingToImage {
+  public:
+    using TaskInterface = IEmbeddingToImage;
+    static constexpr std::string_view kTask = "embedding_to_image";
+    virtual ~IEmbeddingToImage() = default;
+    virtual ImageResult run(const EmbeddingToImageRequest&, ConfigView) = 0;
 };
 
 class IImagesTextToImageEdit {

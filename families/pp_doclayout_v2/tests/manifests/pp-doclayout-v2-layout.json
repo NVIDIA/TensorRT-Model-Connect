@@ -1,0 +1,21 @@
+{
+  "name": "pp-doclayout-v2-layout",
+  "family": "pp_doclayout_v2",
+  "hf_id": "PaddlePaddle/PP-DocLayoutV2_safetensors",
+  "hf_revision": "880e8971b88938518611c54fc0f59ad57849c9d4",
+  "task": "document_layout",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "pp-doclayout-v2-layout.bundle",
+  "reference_environment": "isolated",
+  "testcases": [
+    {
+      "name": "pp-doclayout-v2-layout-single-column",
+      "premerge": true
+    },
+    {
+      "name": "pp-doclayout-v2-layout-two-column",
+      "premerge": true
+    }
+  ]
+}

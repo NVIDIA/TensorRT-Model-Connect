@@ -1,0 +1,11 @@
+{
+  "name": "hgnet-v2-b4-fp32",
+  "hf_id": "ustc-community/hgnet-v2",
+  "hf_revision": "7ebb5cb34d5a226666fa878c7879a46a9471c8be",
+  "family": "hgnet_v2",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "hgnet-v2-b4.bundle",
+  "testcases": [{"name": "hgnet-v2-b4-spatial-features", "premerge": true}]
+}

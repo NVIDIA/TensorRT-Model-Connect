@@ -25,6 +25,9 @@ class FlashNextRequest:
     verbose: bool
     edge_builder_python: Path | None = None
     edge_ple_residency: str = "resident"
+    mtp_seq_len: int | None = None
+    execution_variant: str | None = None
+    draft_dir: Path | None = None
 
 
 def build_bundle(request: FlashNextRequest) -> None:
@@ -53,7 +56,25 @@ def build(
     verbose=False,
     edge_builder_python=None,
     edge_ple_residency="resident",
+    mtp_seq_len=None,
+    execution_variant=None,
+    companion=(),
 ):
+    draft = None
+    if execution_variant is not None or companion:
+        if (
+            execution_variant != "dflash"
+            or mtp_seq_len is not None
+            or len(companion) != 1
+            or not companion[0].startswith("draft=")
+            or not companion[0][6:]
+        ):
+            raise ValueError(
+                "Flash-Next DFlash2 requires --execution-variant dflash and one --companion draft=LOCAL_DIR"
+            )
+        draft = Path(companion[0][6:]).expanduser().resolve(strict=True)
+        if not draft.is_dir():
+            raise ValueError("Flash-Next draft checkpoint must be a directory")
     local = resolve_model(model, revision)
     resolve_family(load_model_metadata(local), "qwen3_8_flash_next")
     build_bundle(
@@ -67,6 +88,9 @@ def build(
             max_sequence_length=max_sequence_length,
             edge_builder_python=edge_builder_python,
             edge_ple_residency=edge_ple_residency,
+            mtp_seq_len=mtp_seq_len,
+            execution_variant=execution_variant,
+            draft_dir=draft,
             verbose=verbose,
         )
     )

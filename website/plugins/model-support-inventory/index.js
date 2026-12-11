@@ -106,6 +106,7 @@ const TASKS = {
   batch_image_to_token_and_pooled_features: ['Batch image token and pooled features', 'Computer Vision', 'image-feature-extraction', null],
 
   text_to_image: ['Text to image', 'Computer Vision', 'text-to-image', 'generate-image'],
+  embedding_to_image: ['Embedding-conditioned image generation', 'Computer Vision', null, null],
   text_to_mesh: ['Text to mesh', 'Computer Vision', null, null],
   images_text_to_image_edit: ['Images and text to edited image', 'Multimodal', 'image-text-to-image', 'generate-image'],
   masked_image_text_to_image: ['Masked image and text to image', 'Computer Vision', 'image-to-image', 'generate-image'],
@@ -202,6 +203,7 @@ const TASKS = {
   crop_pose_tracking: ['Crop-based pose tracking', 'Robotics', null, null],
   rgbd_initialized_pose_to_tracked_pose: ['RGB-D and initialized pose to tracked pose', 'Robotics', null, null],
   image_state_to_action_chunk: ['Image and state to action chunk', 'Robotics', null, 'control'],
+  trajectory_to_control_predictions: ['Trajectory control predictions', 'Robotics', null, null],
   image_state_action_queue: ['Image and state action queue', 'Robotics', null, null],
   images_state_text_to_action_chunk: ['Images, state and text to action chunk', 'Robotics', null, null],
 

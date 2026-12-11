@@ -29,6 +29,47 @@ void write_bundle(const std::filesystem::path& path, const std::string& mode = "
         out.put(static_cast<char>((static_cast<std::uint64_t>(header.size()) >> shift) & 255));
     out.write(header.data(), static_cast<std::streamsize>(header.size()));
 }
+
+void test_embedding_images(const std::filesystem::path& root) {
+    const auto path = root / "cpp-embedding-image.bundle";
+    write_bundle(path, "embedding_image");
+    trtmc::LoadOptions options;
+    options.runtime_root = root.string();
+    auto model = trtmc::Model::load(path.string(), options);
+    auto task = model.task<trtmc::EmbeddingToImage>();
+    check(task.config_fields().size() == 1, "embedding image config belongs to the provider");
+    const float positive[]{-2, 0.75F}, negative[]{3, -4}, latents[]{0, -0.25F, 0.5F};
+    auto first = task.run({{positive}, {negative}, {latents}}, {{"level", 0.5}});
+    auto second = task.run({{positive}});
+    check(first.pixels()[0] == 0.5F && first.pixels()[1] == -5.25F && first.pixels()[2] == 5.25F &&
+              second.pixels()[0] == 0.25F && second.pixels()[1] == -2 &&
+              second.pixels()[2] == 0.75F,
+          "every embedding coordinate and replay value reaches the provider without shared "
+          "normalization");
+    bool rejected = false;
+    try {
+        (void)task.run({{positive, 1}});
+    } catch (const trtmc::Error& error) {
+        rejected = error.code() == TRTMC_INVALID_ARGUMENT;
+    }
+    check(rejected, "embedding dimensions are validated by the provider");
+    rejected = false;
+    try {
+        (void)task.run({{positive}}, {{"level", "invalid"}});
+    } catch (const trtmc::Error& error) {
+        rejected = error.code() == TRTMC_INVALID_CONFIG;
+    }
+    check(rejected, "embedding Task config retains its declared types");
+    auto retained = [&] {
+        auto local = trtmc::Model::load(path.string(), options);
+        const std::vector<float> conditioning{-2, 0.75F};
+        return local.task<trtmc::EmbeddingToImage>().run(
+            {{conditioning.data(), conditioning.size()}});
+    }();
+    check(retained.pixels()[1] == -2 && retained.pixels()[2] == 0.75F,
+          "embedding image output owns pixels after model and input lifetimes end");
+    std::filesystem::remove(path);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -146,6 +187,7 @@ int main(int argc, char** argv) {
         const auto fields = model.task<trtmc::TextToImage>().config_fields();
         check(fields.size() == 1 && fields[0].default_value->get<double>() == 0.25,
               "image Task config discovery is model-owned");
+        test_embedding_images(argv[1]);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         ++failures;

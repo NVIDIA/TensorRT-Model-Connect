@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "cls_embedding_cosine": 0.99999,
+    "cls_embedding_max_abs": 0.002
+  }
+}

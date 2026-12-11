@@ -4,68 +4,54 @@
  */
 #include "lexical_table.h"
 
-#include "ple_rows.h"
-
+#include <algorithm>
+#include <cstring>
 #include <limits>
 #include <nlohmann/json.hpp>
-#include <random>
 #include <stdexcept>
 
 namespace trtmc::qwen3_8_flash_next {
-namespace fs = std::filesystem;
-LexicalTable::LexicalTable(const BundleReader& bundle) {
-    const auto* section = bundle.find_section("ngram_e4m3.bin");
-    const auto raw = bundle.read_section("ngram_layout.json");
-    const auto count =
-        nlohmann::json::parse(raw.begin(), raw.end()).at("table_rows").get<std::int64_t>();
-    if (!section || count <= 0 ||
-        static_cast<std::uint64_t>(count) > std::numeric_limits<std::uint64_t>::max() / 160 ||
-        section->length != static_cast<std::uint64_t>(count) * 160)
-        throw std::runtime_error("Invalid Flash-Next lexical table section length");
-    bytes_ = section->length;
-    const auto parent = fs::temp_directory_path();
-    if (fs::space(parent).available < bytes_)
-        throw std::runtime_error(
-            "Not enough temporary disk space for the Flash-Next lexical table");
-    std::random_device random;
-    for (int i = 0; i < 8 && directory_.empty(); ++i) {
-        const auto trial = parent / ("trtmc-flash-ngram-" + std::to_string(random()) + "-" +
-                                     std::to_string(random()));
-        if (fs::create_directory(trial))
-            directory_ = trial;
-    }
-    if (directory_.empty())
-        throw std::runtime_error("Cannot allocate a private Flash-Next lexical table directory");
-    try {
-        fs::permissions(directory_, fs::perms::owner_all, fs::perm_options::replace);
-        const auto path = directory_ / "rows.bin";
-        std::ofstream out(path, std::ios::binary);
-        if (!out)
-            throw std::runtime_error("Cannot open the Flash-Next lexical table for extraction");
-        bundle.copy_section("ngram_e4m3.bin", out);
-        out.close();
-        if (!out || fs::file_size(path) != bytes_)
-            throw std::runtime_error("Incomplete Flash-Next lexical table extraction");
-        stream_.open(path, std::ios::binary);
-        if (!stream_)
-            throw std::runtime_error("Cannot open the extracted Flash-Next lexical table");
-    } catch (...) {
-        cleanup();
-        throw;
-    }
+namespace {
+constexpr std::uint64_t row_width = 160;
 }
-LexicalTable::~LexicalTable() {
-    cleanup();
-}
-void LexicalTable::cleanup() noexcept {
-    if (stream_.is_open())
-        stream_.close();
-    std::error_code ignored;
-    if (!directory_.empty())
-        fs::remove_all(directory_, ignored);
+LexicalTable::LexicalTable(const BundleReader& bundle) : bundle_(bundle) {
+    const auto raw = bundle_.read_section("ngram_layout.json");
+    const auto layout = nlohmann::json::parse(raw.begin(), raw.end());
+    const auto total = layout.at("table_rows").get<std::int64_t>();
+    if (total <= 0 ||
+        static_cast<std::uint64_t>(total) > std::numeric_limits<std::uint64_t>::max() / row_width)
+        throw std::runtime_error("Invalid Flash-Next lexical table size");
+    const bool sharded = layout.contains("shard_rows");
+    const auto counts = sharded ? layout.at("shard_rows").get<std::vector<std::int64_t>>()
+                                : std::vector<std::int64_t>{total};
+    std::int64_t end = 0;
+    for (auto count : counts) {
+        if (count <= 0 || count > total - end)
+            throw std::runtime_error("Invalid Flash-Next lexical shard size");
+        auto name = sharded ? "ngram." + std::to_string(names_.size()) + ".e4m3" : "ngram_e4m3.bin";
+        const auto* section = bundle_.find_section(name);
+        if (!section || section->length != static_cast<std::uint64_t>(count) * row_width)
+            throw std::runtime_error("Invalid Flash-Next lexical section: " + name);
+        names_.push_back(std::move(name));
+        ends_.push_back(end += count);
+    }
+    if (end != total)
+        throw std::runtime_error("Incomplete Flash-Next lexical table");
 }
 std::vector<std::uint8_t> LexicalTable::rows(const std::vector<std::int64_t>& ids) {
-    stream_.clear();
-    return read_ple_rows(stream_, 0, bytes_, ids);
+    if (ids.size() % 16 || ids.size() > std::vector<std::uint8_t>().max_size() / row_width)
+        throw std::invalid_argument("Invalid Flash-Next FP8 head-row count");
+    std::vector<std::uint8_t> out(ids.size() * row_width);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const auto id = ids[i];
+        if (id < 0 || id >= ends_.back())
+            throw std::out_of_range("Flash-Next FP8 row outside table");
+        const size_t shard = std::upper_bound(ends_.begin(), ends_.end(), id) - ends_.begin();
+        const auto offset =
+            static_cast<std::uint64_t>(id - (shard ? ends_[shard - 1] : 0)) * row_width;
+        const auto data = bundle_.read_section_range(names_[shard], offset, row_width);
+        std::memcpy(out.data() + i * row_width, data.data(), row_width);
+    }
+    return out;
 }
 } // namespace trtmc::qwen3_8_flash_next

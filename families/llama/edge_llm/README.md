@@ -17,9 +17,8 @@ the family-owned fallback.
 - **Explicit 0.11.0 build** (official revision `95515c2f87fba8982db5a519f9022277667b3cc9`):
   the experimental builder can run in the current Python installation if Edge
   and TensorRT match the SDK; otherwise use the SDK's bundled interpreter.
-- **Default Edge-enabled build: 0.12.0** (official revision `513dcd18291e587c80928911a480761352f3c2d8`):
-  configure MC with `-DTRTMC_ENABLE_EDGELLM=ON` and
-  `-DTRTMC_EDGELLM_RELEASE=0.12.0`. Pass
+- **Default Edge-enabled build: 0.12.1** (official revision `23aa9e4da4a549f15cf0357e0ab1b1d26071132e`):
+  configure MC with `-DTRTMC_ENABLE_EDGELLM=ON`. Pass
   `--edge-builder-python /absolute/path/to/python` to `trtmc llama build`.
   The interpreter needs the release's builder (PyPI or from source),
   Transformers 5.17.0 and matching TensorRT bindings. If omitted, the
@@ -32,13 +31,9 @@ the family-owned fallback.
   on all Llama builds. Native only needs to read the tensors; safetensors
   inputs do not need Torch for this purpose.
 
-- **0.12.1 migration build** (official revision
-  `23aa9e4da4a549f15cf0357e0ab1b1d26071132e`): select
-  `-DTRTMC_EDGELLM_RELEASE=0.12.1` when configuring the Edge-enabled MC
-  build. Use the same family command with the matching 0.12.1 Python
-  builder. MC checks the builder and runtime releases separately; an
-  external SDK with no source revision must still match the bundle's
-  release.
+MC checks the builder and runtime releases separately. An external SDK with
+no source revision must still match the bundle release. Rebuild 0.12.0
+bundles when moving to the default 0.12.1 runner.
 
 All paths require the matching native CMake SDK, not just Python modules.
 The family finds the SDK receipt in the installed MC package or CMake prefix;

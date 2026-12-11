@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -84,9 +85,19 @@ class Artifacts {
                                           "edge_llm/engine/chat_template.jinja"};
         required.insert(required.end(), {"edge_llm/checkpoint/config.json",
                                          "edge_llm/checkpoint/model.safetensors.index.json"});
-        required.insert(required.end(),
-                        {"edge_llm/engine/llm.engine", "edge_llm/engine/config.json",
-                         "edge_llm/engine/multistage_config.json"});
+        required.emplace_back("edge_llm/engine/multistage_config.json");
+        if (marker.at("execution_variant") == "dflash")
+            required.insert(required.end(), {"edge_llm/engine/dflash2_selector.safetensors",
+                                             "edge_llm/checkpoint/draft/model.safetensors",
+                                             "edge_llm/checkpoint/draft/config.json"});
+        if (marker.at("execution_variant") != "autoregressive")
+            required.insert(required.end(), {"edge_llm/engine/spec_base.engine",
+                                             "edge_llm/engine/spec_draft.engine",
+                                             "edge_llm/engine/base_config.json",
+                                             "edge_llm/engine/draft_config.json"});
+        else
+            required.insert(required.end(),
+                            {"edge_llm/engine/llm.engine", "edge_llm/engine/config.json"});
         if (marker.at("task") == IVisionLanguageGeneration::kTask) {
             for (const auto* name : {"visual.engine", "config.json", "processor_config.json",
                                      "preprocessor_config.json"})
@@ -195,9 +206,32 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
     } else if (residency != "resident")
         throw std::invalid_argument("Invalid Flash-Next Edge PLE residency");
 
+#ifdef TRTMC_FLASH_NEXT_EDGE_0121
+    trt_edgellm::rt::DeploymentOptions options{};
+    options.engineDir = artifacts.engine();
+    options.multimodalEngineDir = media;
+    options.checkpointDir = artifacts.checkpoint();
+    options.pleConfig = ple;
+    if (marker.at("execution_variant") != "autoregressive") {
+        const bool external = marker.at("execution_variant") == "dflash";
+        if (external)
+            options.draftCheckpointDir = (fs::path(artifacts.checkpoint()) / "draft").string();
+        trt_edgellm::rt::SpecDecodeDraftingConfig drafting{};
+        const int width = external ? 8 : marker.at("mtp_seq_len").get<int>();
+        drafting.draftingStep = external ? 1 : width - 1;
+        drafting.draftTopK = 1;
+        drafting.verifyTokens = width;
+        options.draftingConfig = drafting;
+    }
+    int device;
+    check_cuda(cudaStreamGetDevice(stream, &device));
+    options.parallelConfig.devices = {device};
+    return std::make_unique<Runtime>(std::move(options), stream);
+#else
     return std::make_unique<Runtime>(
         artifacts.engine(), media, std::unordered_map<std::string, std::string>{}, stream,
         trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint(), std::nullopt, ple);
+#endif
 }
 
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.
@@ -205,8 +239,7 @@ class EngineState {
   public:
     EngineState(const BundleReader& bundle, const nlohmann::json& marker)
         : artifacts_(bundle, marker), plugin_(load_plugin()),
-          runtime_(make_runtime(artifacts_, marker, stream_.get())),
-          capacity_(marker.at("max_sequence_length").get<int>()),
+          runtime_(make_runtime(artifacts_, marker, stream_.get())), budget_(marker),
           input_limit_(marker.at("max_input_length").get<int>()) {}
 
     /// Drain outstanding work before destroying the runtime and its weight buffers.
@@ -234,6 +267,7 @@ class EngineState {
     }
 
     TextResult execute(trt_edgellm::rt::LLMGenerationRequest request) {
+        const int capacity = budget_.select(request);
         const auto requested_budget = request.maxGenerateLength;
         std::lock_guard<std::mutex> lock(mutex_);
         try {
@@ -241,7 +275,12 @@ class EngineState {
             if (!runtime_->handleRequest(request, response, stream_.get()))
                 throw std::runtime_error("Flash-Next Edge generation failed");
             // Actual media expansion plus ORIGINAL budget, even for early EOS.
-            validate_response(response, input_limit_, capacity_, requested_budget);
+            validate_response(response, input_limit_, capacity, requested_budget);
+#ifdef TRTMC_FLASH_NEXT_EDGE_0121
+            if (std::getenv("TRTMC_FLASH_NEXT_SPEC_STATS") && !response.specVerifyCounts.empty())
+                std::clog << "[flash-next-edge] verify_rounds=" << response.specVerifyCounts.front()
+                          << '\n';
+#endif
             check_cuda(cudaStreamSynchronize(stream_.get()));
             return {std::move(response.outputTexts.front()), std::move(response.outputIds.front())};
         } catch (...) {
@@ -257,7 +296,7 @@ class EngineState {
     std::unique_ptr<void, CloseLibrary> plugin_;
     Stream stream_;
     std::unique_ptr<trt_edgellm::rt::LLMInferenceRuntime> runtime_;
-    int capacity_;
+    DecoderBudget budget_;
     int input_limit_;
     std::mutex mutex_;
 };

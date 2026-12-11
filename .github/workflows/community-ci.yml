@@ -620,7 +620,7 @@ jobs:
     timeout-minutes: 90
     cache-mode: read
     env:
-      CPP_BUILD_TIMEOUT: 60m
+      CPP_BUILD_TIMEOUT: 80m
     permissions:
       contents: read
     steps:

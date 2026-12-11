@@ -67,6 +67,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/lance/tests/data/test_img.jpeg`
 - `families/llava_onevision/tests/data/test_img.jpeg`
 - `families/locateanything/tests/data/test_img.jpeg`
+- `families/lw_detr/tests/data/test_img.jpeg`
 - `families/marigold/tests/data/test_img.jpeg`
 - `families/metaclip_2/tests/data/test_img.jpeg`
 - `families/minicpmv4_6/tests/data/test_img.jpeg`
@@ -101,6 +102,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/video_llava/tests/data/test_img.jpeg`
 - `families/videomae/tests/data/test_img.jpeg` (the E2E cuts a 16-frame
   camera pan of 224x224 crops from it)
+- `families/videoprism/tests/data/test_img.jpeg`
 - `families/x_clip/tests/data/test_img.jpeg`
 
 `families/gemma3n/tests/data/test_img_car.jpeg` is a byte-identical copy of
@@ -136,6 +138,15 @@ Byte-identical copies of that PNG are stored at:
 `families/timm_resnet/tests/data/test_img_car.jpeg` is a crop of the same
 photograph (columns 260 to 639, rows 60 to 381, saved again as JPEG) and is
 distributed under the same terms.
+
+## IRS tax-form fixtures
+
+The following fixtures are rasterized first pages of blank forms published by
+the U.S. Internal Revenue Service. The forms are U.S. government works in the
+public domain in the United States.
+
+- `families/donut/tests/data/form-1040.png` — [2023 Form 1040](https://www.irs.gov/pub/irs-prior/f1040--2023.pdf), page 1 at 135 DPI.
+- `families/donut/tests/data/schedule-c.png` — [2023 Schedule C (Form 1040)](https://www.irs.gov/pub/irs-prior/f1040sc--2023.pdf), page 1 at 135 DPI.
 
 ## Project-created image fixtures
 
@@ -226,6 +237,10 @@ distributed under the Apache License 2.0 with the rest of the project:
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qwen4_moe_fp8/tests/data/printed-tensor.png` — synthetic OCR text drawn with
   Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/slanext/tests/data/inventory.png` — synthetic inventory table drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/slanext/tests/data/schedule.png` — synthetic schedule table drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/swin2sr/tests/data/rectangle.png` — synthetic color and edge pattern drawn with Pillow
 - `families/swin2sr/tests/data/square.png` — synthetic landscape pattern drawn with Pillow
 - `families/timm_inception/tests/data/orc_test_img.jpeg` — byte-identical copy of

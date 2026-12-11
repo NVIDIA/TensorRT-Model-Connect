@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""HunyuanDiT's dual-text-conditioned denoiser for one latent image."""
+"""HunyuanDiT's dual-text-conditioned denoiser supporting batch=1 and batched-CFG batch=2."""
 
 from __future__ import annotations
 
@@ -21,34 +21,33 @@ BLOCKS = 40
 
 
 def _heads(g: Graph, x: trt.ITensor, heads: int) -> trt.ITensor:
-    batch, length, width = x.shape
-    return g.transpose(g.reshape(x, (batch, length, heads, width // heads)), (0, 2, 1, 3))
+    _, length, width = x.shape
+    return g.transpose(g.reshape(x, (0, length, heads, width // heads)), (0, 2, 1, 3))
 
 
 def _attend(g: Graph, q: trt.ITensor, k: trt.ITensor, v: trt.ITensor) -> trt.ITensor:
-    batch, heads, length, head_dim = q.shape
-    x = g.explicit_attention(q, k, v)
-    return g.reshape(g.transpose(x, (0, 2, 1, 3)), (batch, length, heads * head_dim))
+    _, heads, length, head_dim = q.shape
+    x = g.fused_attention(q, k, v)
+    return g.reshape(g.transpose(x, (0, 2, 1, 3)), (0, length, heads * head_dim))
 
 
 def _rotary(g: Graph, x: trt.ITensor, cosine: trt.ITensor, sine: trt.ITensor) -> trt.ITensor:
-    batch, heads, length, width = x.shape
+    _, heads, length, width = x.shape
     x32 = g.cast(x, trt.float32)
-    pairs = g.reshape(x32, (batch, heads, length, width // 2, 2))
-    part_shape = (batch, heads, length, width // 2, 1)
-    real = g.slice(pairs, (0, 0, 0, 0, 0), part_shape)
-    imag = g.slice(pairs, (0, 0, 0, 0, 1), part_shape)
-    rotated = g.concat([g.unary(imag, trt.UnaryOperation.NEG), real], len(part_shape) - 1)
-    rotated = g.reshape(rotated, (batch, heads, length, width))
+    pairs = g.reshape(x32, (0, heads, length, width // 2, 2))
+    real = g.gather_index(pairs, 0, 4, keepdims=True)
+    imag = g.gather_index(pairs, 1, 4, keepdims=True)
+    rotated = g.concat([g.unary(imag, trt.UnaryOperation.NEG), real], 4)
+    rotated = g.reshape(rotated, (0, heads, length, width))
     return g.cast(g.add(g.mul(x32, cosine), g.mul(rotated, sine)), x.dtype)
 
 
 def build_denoiser_network(g: Graph, w: ComponentWeights) -> None:
     n = g.network
-    latent = n.add_input("latents", trt.float32, (1, 4, LATENT_SIZE, LATENT_SIZE))
-    bert = n.add_input("bert", trt.float32, (1, BERT_TOKENS, TEXT_WIDTH))
-    t5 = n.add_input("t5", trt.float32, (1, T5_TOKENS, T5_WIDTH))
-    mask = n.add_input("text_mask", trt.int32, (1, BERT_TOKENS + T5_TOKENS, 1))
+    latent = n.add_input("latents", trt.float32, (-1, 4, LATENT_SIZE, LATENT_SIZE))
+    bert = n.add_input("bert", trt.float32, (-1, BERT_TOKENS, TEXT_WIDTH))
+    t5 = n.add_input("t5", trt.float32, (-1, T5_TOKENS, T5_WIDTH))
+    mask = n.add_input("text_mask", trt.int32, (-1, BERT_TOKENS + T5_TOKENS, 1))
     timestep = n.add_input("timestep", trt.int32, (1,))
 
     def linear(x: trt.ITensor, name: str) -> trt.ITensor:
@@ -67,22 +66,26 @@ def build_denoiser_network(g: Graph, w: ComponentWeights) -> None:
     pooled_input = g.add(
         g.concat([mean, t5], 1), g.constant(w[f"{pool}.positional_embedding"][None])
     )
-    pooled_query = g.slice(pooled_input, (0, 0, 0), (1, 1, T5_WIDTH))
+    pooled_query = g.gather_index(pooled_input, 0, 1, keepdims=True)
     q = _heads(g, linear(pooled_query, f"{pool}.q_proj"), 8)
     k = _heads(g, linear(pooled_input, f"{pool}.k_proj"), 8)
     v = _heads(g, linear(pooled_input, f"{pool}.v_proj"), 8)
-    pooled = g.reshape(linear(_attend(g, q, k, v), f"{pool}.c_proj"), (1, TEXT_WIDTH))
+    pool_ctx = g.reshape(g.transpose(g.explicit_attention(q, k, v), (0, 2, 1, 3)), (0, 1, T5_WIDTH))
+    pooled = g.reshape(linear(pool_ctx, f"{pool}.c_proj"), (0, TEXT_WIDTH))
 
     size = timestep_features(np.array([1024, 1024, IMAGE_SIZE, IMAGE_SIZE, 0, 0])).reshape(
         1, 6 * 256
     )
     style = g.constant(w[f"{root}.style_embedder.weight"])
-    extra = embed(g.concat([pooled, g.constant(size), style], 1), f"{root}.extra_embedder")
+    batch_zeros = g.mul(g.gather_index(pooled, 0, 1, keepdims=True), g.scalar(0.0, pooled))
+    size_b = g.add(batch_zeros, g.constant(size))
+    style_b = g.add(batch_zeros, style)
+    extra = embed(g.concat([pooled, size_b, style_b], 1), f"{root}.extra_embedder")
     steps = np.arange(1000, dtype=np.float32).astype(ml_dtypes.bfloat16).astype(np.float32)
     table = g.constant(timestep_features(steps))
     time_features = n.add_gather(table, timestep, 0).get_output(0)
     time = g.add(embed(time_features, f"{root}.timestep_embedder"), extra)
-    time = g.reshape(time, (1, 1, WIDTH))
+    time = g.reshape(time, (0, 1, WIDTH))
     time_gate = g.silu(time)
 
     projected = embed(t5, "text_embedder")
@@ -107,7 +110,7 @@ def build_denoiser_network(g: Graph, w: ComponentWeights) -> None:
     x = g.conv2d(
         g.cast(latent, g.dtype), w["pos_embed.proj.weight"], w["pos_embed.proj.bias"], 0, stride=2
     )
-    x = g.transpose(g.reshape(x, (1, WIDTH, GRID * GRID)), (0, 2, 1))
+    x = g.transpose(g.reshape(x, (0, WIDTH, GRID * GRID)), (0, 2, 1))
     skips = []
     for index in range(BLOCKS):
         name = f"blocks.{index}"
@@ -123,13 +126,13 @@ def build_denoiser_network(g: Graph, w: ComponentWeights) -> None:
         if index < BLOCKS // 2 - 1:
             skips.append(x)
 
-    modulation = linear(time_gate, "norm_out.linear")
-    scale = g.slice(modulation, (0, 0, 0), (1, 1, WIDTH))
-    shift = g.slice(modulation, (0, 0, WIDTH), (1, 1, WIDTH))
+    modulation = g.reshape(linear(time_gate, "norm_out.linear"), (0, 1, 2, WIDTH))
+    scale = g.gather_index(modulation, 0, 2)
+    shift = g.gather_index(modulation, 1, 2)
     x = g.layer_norm(x, 1e-6)
     x = g.add(g.mul(x, g.add(scale, g.scalar(1.0, scale))), shift)
-    x = g.reshape(linear(x, "proj_out"), (1, GRID, GRID, 2, 2, 8))
-    x = g.reshape(g.transpose(x, (0, 5, 1, 3, 2, 4)), (1, 8, LATENT_SIZE, LATENT_SIZE))
-    velocity = g.cast(g.slice(x, (0, 0, 0, 0), (1, 4, LATENT_SIZE, LATENT_SIZE)), trt.float32)
+    x = g.reshape(linear(x, "proj_out"), (0, GRID, GRID, 2, 2, 8))
+    x = g.reshape(g.transpose(x, (0, 5, 1, 3, 2, 4)), (0, 2, 4, LATENT_SIZE, LATENT_SIZE))
+    velocity = g.cast(g.gather_index(x, 0, 1), trt.float32)
     velocity.name = "velocity"
     n.mark_output(velocity)

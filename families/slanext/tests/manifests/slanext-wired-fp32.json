@@ -1,0 +1,28 @@
+{
+  "name": "slanext-wired-fp32",
+  "hf_id": "PaddlePaddle/SLANeXt_wired_safetensors",
+  "hf_revision": "d97b77b5078951c313807747f77ec07beab07e4e",
+  "bundle": "slanext-wired-fp32.bundle",
+  "family": "slanext",
+  "task": "images_text_to_text",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "slanext-wired-inventory",
+      "premerge": true,
+      "prompt": "",
+      "test_image": "data/inventory.png",
+      "table_rows": 3,
+      "table_cells": 9
+    },
+    {
+      "name": "slanext-wired-schedule",
+      "premerge": true,
+      "prompt": "",
+      "test_image": "data/schedule.png",
+      "table_rows": 4,
+      "table_cells": 8
+    }
+  ]
+}

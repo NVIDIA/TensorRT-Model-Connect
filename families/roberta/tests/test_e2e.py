@@ -283,6 +283,9 @@ def _assert_parity(actual, expected, manifest: dict, case: dict, thresholds: dic
         "contract_cosine_threshold", thresholds.get("cls_embedding_cosine", 0.8)
     )
     assert _cosine(actual["values"], expected["values"]) >= max(float(configured), 0.8)
+    if "cls_embedding_max_abs" in thresholds:
+        np.testing.assert_allclose(actual["values"], expected["values"], rtol=0,
+                                   atol=float(thresholds["cls_embedding_max_abs"]))
 
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:

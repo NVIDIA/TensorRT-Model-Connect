@@ -39,6 +39,8 @@ class Pipeline final : public internal::IModel, public internal::ITextToImage {
 
     Encoded encode(const std::string& text);
     std::vector<float> denoise(std::vector<float>& latents, Encoded& text, std::int32_t timestep);
+    std::vector<float> denoise_cfg(std::vector<float>& latents, Encoded& batched_text,
+                                   std::int32_t timestep);
     internal::ImageResult decode(std::vector<float>& latents);
 
     std::unique_ptr<ITokenizer> bert_tokenizer_;
@@ -47,6 +49,7 @@ class Pipeline final : public internal::IModel, public internal::ITextToImage {
     std::unique_ptr<ITrtModule> t5_;
     std::unique_ptr<ITrtModule> transformer_;
     std::unique_ptr<ITrtModule> vae_;
+    bool batched_cfg_{false};
     std::mutex mutex_;
 };
 

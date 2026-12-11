@@ -45,6 +45,8 @@ class Pipeline final : public internal::IModel, public internal::ITextToImage {
     std::vector<float> encode(TokenizedPrompt& prompt);
     std::vector<float> denoise(std::vector<float>& latent, std::vector<float>& embedding,
                                float timestep);
+    std::vector<float> denoise_cfg(std::vector<float>& latent,
+                                   std::vector<float>& batched_embedding, float timestep);
     internal::ImageResult decode(std::vector<float>& latent);
 
     Dimensions dims_;
@@ -55,6 +57,7 @@ class Pipeline final : public internal::IModel, public internal::ITextToImage {
     std::unique_ptr<ITrtModule> encoder_;
     std::unique_ptr<ITrtModule> denoiser_;
     std::unique_ptr<ITrtModule> decoder_;
+    bool batched_cfg_{false};
     std::vector<internal::ConfigField> fields_;
     std::mutex mutex_;
 };

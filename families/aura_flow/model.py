@@ -1,15 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the FP32 AuraFlow text encoder, denoiser and decoder bundle."""
+"""Build the FP32 or BF16 AuraFlow text encoder, denoiser and decoder bundle."""
+
+from __future__ import annotations
 
 from .checkpoint import ComponentWeights, load_checkpoint
 from .geometry import centered_position_indices
 from .tokenizer_asset import validate_tokenizer
 from .weight_shapes import decoder_shapes, denoiser_shapes, encoder_shapes
 
+SUPPORTED_PRECISIONS = ("fp32", "bf16")
 
-def _write_plan(writer, name, verbose, define):
+
+def _write_plan(writer, name, precision, optimization_level, verbose, define):
     import tensorrt as trt
 
     from .graph import Graph
@@ -17,11 +21,21 @@ def _write_plan(writer, name, verbose, define):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    graph = Graph(network)
+    graph = Graph(network, precision)
     define(graph)
     config = builder.create_builder_config()
-    config.builder_optimization_level = 3
+    config.builder_optimization_level = optimization_level
     config.clear_flag(trt.BuilderFlag.TF32)
+    if any(-1 in network.get_input(i).shape for i in range(network.num_inputs)):
+        profile = builder.create_optimization_profile()
+        for i in range(network.num_inputs):
+            inp = network.get_input(i)
+            dims = tuple(inp.shape)
+            if -1 in dims:
+                low = tuple(1 if d == -1 else d for d in dims)
+                high = tuple(2 if d == -1 else d for d in dims)
+                profile.set_shape(inp.name, low, high, high)
+        config.add_optimization_profile(profile)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError(f"TensorRT failed to build the AuraFlow {name} engine")
@@ -30,8 +44,8 @@ def _write_plan(writer, name, verbose, define):
 
 
 def build(request, writer):
-    if (request.task, request.backend, request.precision) != ("text_to_image", "trt", "fp32"):
-        raise ValueError("AuraFlow requires task=text_to_image, backend=trt, precision=fp32")
+    if (request.task, request.backend) != ("text_to_image", "trt") or request.precision not in SUPPORTED_PRECISIONS:
+        raise ValueError("AuraFlow requires task=text_to_image, backend=trt, precision in ('fp32', 'bf16')")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("AuraFlow supports one image per request and one GPU")
     if (
@@ -90,18 +104,19 @@ def build(request, writer):
         "scheduler_shift": checkpoint.scheduler_shift,
     })
     _write_plan(
-        writer, "text_encoder", request.verbose,
+        writer, "text_encoder", request.precision, 1, request.verbose,
         lambda g: build_encoder(g, encoder, checkpoint.encoder, length),
     )
     _write_plan(
-        writer, "transformer", request.verbose,
+        writer, "transformer", request.precision, 3, request.verbose,
         lambda g: build_denoiser(
             g, denoiser, checkpoint.denoiser, height // scale, width // scale,
             length,
         ),
     )
+    # Keep AutoencoderKL VAE decoder in FP32 to preserve pixel fidelity and avoid color banding.
     _write_plan(
-        writer, "vae_decoder", request.verbose,
+        writer, "vae_decoder", "fp32", 1, request.verbose,
         lambda g: build_decoder(g, decoder, checkpoint.decoder, height // scale,
                                 width // scale),
     )

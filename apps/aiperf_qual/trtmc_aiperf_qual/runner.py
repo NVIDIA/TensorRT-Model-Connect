@@ -757,6 +757,16 @@ def _order_timings(environment: Environment, model: Mapping[str, Any], out: Path
                 for problem in judge.measurement_problems(by_suite.get(suite.name) or {}, max_ci)]
     if any("cpu" in stats.get("reference_devices", ()) for by_suite in timings.values() for stats in by_suite.values()):
         problems.append(judge.CPU_REFERENCE_TIMING)
+    candidate_precision = (model.get("reference") or {}).get("perf_precision")
+    for name in ("native_first", "native_second"):
+        for suite in suites:
+            stats = timings[name].get(suite.name) or {}
+            if stats.get("precision_fallback"):
+                problems.append(f"{name} {suite.name}: reference timed at {stats.get('precision')} "
+                                f"(candidate precision failed: {str(stats['precision_fallback'])[:120]})")
+            elif candidate_precision and stats.get("precision") and stats["precision"] != candidate_precision:
+                problems.append(f"{name} {suite.name}: reference timed at {stats['precision']}, "
+                                f"TRTMC runs {candidate_precision}")
     for first, second in (("native_first", "trtmc_second"), ("trtmc_first", "native_second")):
         problems += [f"{first}/{second} {suite.name}: {reason}" for suite in suites
                      if (reason := judge.work_check(timings[first].get(suite.name) or {},

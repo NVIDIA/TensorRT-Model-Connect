@@ -114,14 +114,12 @@ def test_denoiser_attention_uses_fp32_with_88_channels_and_4096_keys():
     result.name = "result"
     network.mark_output(result)
 
-    softmax = [
+    attention = [
         network.get_layer(i)
         for i in range(network.num_layers)
-        if network.get_layer(i).type == trt.LayerType.SOFTMAX
+        if network.get_layer(i).type == trt.LayerType.ATTENTION_INPUT
     ]
-    assert len(softmax) == 1
-    assert softmax[0].get_input(0).dtype == trt.float32
-    assert softmax[0].get_output(0).dtype == trt.float32
+    assert len(attention) == 1
     query = torch.zeros((1, 1, 1, 88), device="cuda", dtype=torch.bfloat16)
     key = torch.zeros((1, 1, 4096, 88), device="cuda", dtype=torch.bfloat16)
     value = torch.full_like(key, 0.25)

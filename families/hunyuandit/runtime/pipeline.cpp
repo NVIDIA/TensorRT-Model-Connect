@@ -46,6 +46,31 @@ void require_tensor(const ITrtModule& module, const char* name, std::vector<int6
         throw std::invalid_argument(std::string("HunyuanDiT engine tensor mismatch: ") + name);
 }
 
+void require_batch_tensor(const ITrtModule& module, const char* name,
+                          std::vector<int64_t> tail_shape, DType type, bool input, bool dynamic) {
+    const bool exists = input ? module.has_input(name) : module.has_output(name);
+    const auto shape = exists ? module.tensor_shape(name) : std::vector<int64_t>{};
+    if (!exists || module.tensor_dtype(name) != type || shape.size() != tail_shape.size() + 1)
+        throw std::invalid_argument(std::string("HunyuanDiT engine tensor mismatch: ") + name);
+    for (std::size_t i = 0; i < tail_shape.size(); ++i) {
+        if (shape[i + 1] != tail_shape[i])
+            throw std::invalid_argument(std::string("HunyuanDiT engine tensor mismatch: ") + name);
+    }
+    if (!dynamic) {
+        if (shape[0] != 1)
+            throw std::invalid_argument(std::string("HunyuanDiT engine tensor mismatch: ") + name);
+        return;
+    }
+    if (input) {
+        const auto min_shape = module.input_profile_shape(name, 0, ProfileShapeSelector::kMin);
+        const auto max_shape = module.input_profile_shape(name, 0, ProfileShapeSelector::kMax);
+        if (min_shape.empty() || max_shape.empty() || min_shape[0] > 1 || max_shape[0] < 2)
+            throw std::invalid_argument(
+                std::string("HunyuanDiT dynamic transformer profile must cover batch [1, 2]: ") +
+                name);
+    }
+}
+
 std::vector<float> run_engine(ITrtModule& module, const TensorMap& inputs, const char* name,
                               std::size_t count) {
     const auto result = module.forward(inputs);
@@ -98,12 +123,17 @@ Pipeline::Pipeline(const ModuleLoader& load, std::unique_ptr<ITokenizer> bert_to
     require_tensor(*t5_, "input_ids", {1, kT5Length}, kInt, true);
     require_tensor(*t5_, "attention_mask", {1, kT5Length}, kInt, true);
     require_tensor(*t5_, "text_embeddings", {1, kT5Length, kT5Width}, kFloat, false);
-    require_tensor(*transformer_, "latents", {1, 4, kLatentSize, kLatentSize}, kFloat, true);
-    require_tensor(*transformer_, "bert", {1, kBertLength, kBertWidth}, kFloat, true);
-    require_tensor(*transformer_, "t5", {1, kT5Length, kT5Width}, kFloat, true);
-    require_tensor(*transformer_, "text_mask", {1, kBertLength + kT5Length, 1}, kInt, true);
+    batched_cfg_ = transformer_->has_input("latents") && transformer_->input_is_dynamic("latents");
+    require_batch_tensor(*transformer_, "latents", {4, kLatentSize, kLatentSize}, kFloat, true,
+                         batched_cfg_);
+    require_batch_tensor(*transformer_, "bert", {kBertLength, kBertWidth}, kFloat, true,
+                         batched_cfg_);
+    require_batch_tensor(*transformer_, "t5", {kT5Length, kT5Width}, kFloat, true, batched_cfg_);
+    require_batch_tensor(*transformer_, "text_mask", {kBertLength + kT5Length, 1}, kInt, true,
+                         batched_cfg_);
     require_tensor(*transformer_, "timestep", {1}, kInt, true);
-    require_tensor(*transformer_, "velocity", {1, 4, kLatentSize, kLatentSize}, kFloat, false);
+    require_batch_tensor(*transformer_, "velocity", {4, kLatentSize, kLatentSize}, kFloat, false,
+                         batched_cfg_);
     require_tensor(*vae_, "latents", {1, 4, kLatentSize, kLatentSize}, kFloat, true);
     require_tensor(*vae_, "image", {1, 3, kImageSize, kImageSize}, kFloat, false);
 }
@@ -133,6 +163,22 @@ std::vector<float> Pipeline::denoise(std::vector<float>& latents, Encoded& text,
                        {"text_mask", {text.mask.data(), {1, kBertLength + kT5Length, 1}, kInt}},
                        {"timestep", {&timestep, {1}, kInt}}},
                       "velocity", kLatentCount);
+}
+
+std::vector<float> Pipeline::denoise_cfg(std::vector<float>& latents, Encoded& batched_text,
+                                         std::int32_t timestep) {
+    std::vector<float> paired_latents;
+    paired_latents.reserve(2 * kLatentCount);
+    paired_latents.insert(paired_latents.end(), latents.begin(), latents.end());
+    paired_latents.insert(paired_latents.end(), latents.begin(), latents.end());
+    return run_engine(
+        *transformer_,
+        {{"latents", {paired_latents.data(), {2, 4, kLatentSize, kLatentSize}, kFloat}},
+         {"bert", {batched_text.bert.data(), {2, kBertLength, kBertWidth}, kFloat}},
+         {"t5", {batched_text.t5.data(), {2, kT5Length, kT5Width}, kFloat}},
+         {"text_mask", {batched_text.mask.data(), {2, kBertLength + kT5Length, 1}, kInt}},
+         {"timestep", {&timestep, {1}, kInt}}},
+        "velocity", 2 * kLatentCount);
 }
 
 internal::ImageResult Pipeline::decode(std::vector<float>& latents) {
@@ -194,16 +240,39 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     std::lock_guard<std::mutex> lock(mutex_);
     auto positive = encode(std::string(request.prompt));
     Encoded negative;
-    if (scale > 1.0)
+    Encoded batched;
+    const bool use_batched_cfg = scale > 1.0 && batched_cfg_;
+    if (scale > 1.0) {
         negative = encode(std::string(negative_text));
+        if (use_batched_cfg) {
+            batched.bert.reserve(positive.bert.size() + negative.bert.size());
+            batched.bert.insert(batched.bert.end(), positive.bert.begin(), positive.bert.end());
+            batched.bert.insert(batched.bert.end(), negative.bert.begin(), negative.bert.end());
+            batched.t5.reserve(positive.t5.size() + negative.t5.size());
+            batched.t5.insert(batched.t5.end(), positive.t5.begin(), positive.t5.end());
+            batched.t5.insert(batched.t5.end(), negative.t5.begin(), negative.t5.end());
+            batched.mask.reserve(positive.mask.size() + negative.mask.size());
+            batched.mask.insert(batched.mask.end(), positive.mask.begin(), positive.mask.end());
+            batched.mask.insert(batched.mask.end(), negative.mask.begin(), negative.mask.end());
+        }
+    }
 
     for (const auto& step : make_schedule(static_cast<std::int32_t>(steps))) {
-        auto velocity = denoise(latents, positive, step.timestep);
-        if (scale > 1.0) {
-            auto baseline = denoise(latents, negative, step.timestep);
-            for (std::size_t i = 0; i < velocity.size(); ++i)
-                velocity[i] =
-                    classifier_free_guidance(baseline[i], velocity[i], static_cast<float>(scale));
+        std::vector<float> velocity;
+        if (use_batched_cfg) {
+            auto paired = denoise_cfg(latents, batched, step.timestep);
+            velocity.resize(kLatentCount);
+            for (std::size_t i = 0; i < kLatentCount; ++i)
+                velocity[i] = classifier_free_guidance(paired[kLatentCount + i], paired[i],
+                                                       static_cast<float>(scale));
+        } else {
+            velocity = denoise(latents, positive, step.timestep);
+            if (scale > 1.0) {
+                auto baseline = denoise(latents, negative, step.timestep);
+                for (std::size_t i = 0; i < velocity.size(); ++i)
+                    velocity[i] = classifier_free_guidance(baseline[i], velocity[i],
+                                                           static_cast<float>(scale));
+            }
         }
         const auto innovation = noise(step_rng);
         for (std::size_t i = 0; i < latents.size(); ++i)
