@@ -4,6 +4,7 @@
 import json
 import os
 import subprocess
+import sys
 import wave
 from pathlib import Path
 
@@ -11,7 +12,6 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
-from tools.ci.environment import prepared_python
 from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
@@ -102,21 +102,30 @@ def test_requested_testcase_has_a_collected_e2e(request):
         assert cases <= collected, f"No collected E2E case for {sorted(cases - collected)}"
 
 
-def _checkpoint():
-    from huggingface_hub import hf_hub_download, snapshot_download
+def _checkpoint(root):
+    from huggingface_hub import snapshot_download
 
-    (tokenizer,) = MANIFEST["hf_dependencies"]
-    hf_hub_download(
-        tokenizer["repo_id"],
-        "tokenizer.model",
-        revision=tokenizer["revision"],
-        local_files_only=True,
-    )
-    return Path(
+    snapshot = Path(
         snapshot_download(
             MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
         )
     )
+    assets = os.environ.get("TRTMC_POCKET_TTS_MODEL_DIR")
+    if assets is None:
+        return snapshot
+
+    (tokenizer,) = MANIFEST["external_files"]
+    name = tokenizer["path"]
+    staged = Path(assets).resolve() / name
+    if not staged.is_file():
+        raise FileNotFoundError(f"Pocket TTS staged tokenizer is missing: {staged}")
+    model = root / "checkpoint"
+    model.mkdir()
+    for item in snapshot.iterdir():
+        if item.name != name:
+            (model / item.name).symlink_to(item.resolve())
+    (model / name).symlink_to(staged)
+    return model
 
 
 def _wav(path, samples):
@@ -140,7 +149,7 @@ def waveform_error(native, reference):
 @pytest.fixture(scope="module")
 def built_bundle(tmp_path_factory):
     root = tmp_path_factory.mktemp("pocket-tts")
-    model = _checkpoint()
+    model = _checkpoint(root)
     bundle = root / MANIFEST["bundle"]
     with evidence_stage("build"):
         build(
@@ -157,6 +166,23 @@ def built_bundle(tmp_path_factory):
     return model, bundle
 
 
+def _run_checked(command, *, env=None):
+    result = subprocess.run(command, env=env, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(
+            f"{Path(command[0]).name} exited with status {result.returncode}\n"
+            f"{result.stdout}{result.stderr}"
+        )
+
+
+def _run_reference(model, prompt_file, reference_file):
+    reference_python = os.environ.get("TRTMC_POCKET_TTS_REFERENCE_PYTHON", sys.executable)
+    _run_checked(
+        [reference_python, ROOT / "reference.py", model, prompt_file, reference_file],
+        env={**os.environ, "HF_HUB_OFFLINE": "1"},
+    )
+
+
 @covers_variant(precision="fp32")
 def test_independent_reference_e2e(case_name, tmp_path, built_bundle):
     model, bundle = built_bundle
@@ -171,33 +197,36 @@ def test_independent_reference_e2e(case_name, tmp_path, built_bundle):
 
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
-    reference_python = os.environ.get("TRTMC_POCKET_TTS_REFERENCE_PYTHON")
-    if reference_python is None:
-        if MANIFEST["reference_environment"] != "isolated":
-            raise ValueError("Pocket TTS requires an isolated MLX Audio environment")
-        reference_python = prepared_python(ROOT.parents[2], FAMILY, dict(os.environ))
-
     with evidence_stage("reference"):
         reference_file = tmp_path / "reference.npy"
-        subprocess.run(
-            [reference_python, ROOT / "reference.py", model, prompt_file, reference_file],
-            env={**os.environ, "HF_HUB_OFFLINE": "1"},
-            check=True,
-        )
+        _run_reference(model, prompt_file, reference_file)
         reference = np.load(reference_file, allow_pickle=False)
     with evidence_stage("native"):
         native_file = tmp_path / "native.f32"
-        subprocess.run(
-            [native_build / "test_pocket_tts_sdk_cpp", bundle, runtime, prompt_file, native_file],
-            check=True,
+        _run_checked(
+            [native_build / "test_pocket_tts_sdk_cpp", bundle, runtime, prompt_file, native_file]
         )
         native = np.fromfile(native_file, dtype="<f4")
         relative_l2 = waveform_error(native, reference)
         native_wav, reference_wav = tmp_path / "native.wav", tmp_path / "reference.wav"
         _wav(native_wav, native)
         _wav(reference_wav, reference)
-        record_evidence("native", {"audio": native_wav, "sample_rate": 24000})
-        record_evidence("reference", {"audio": reference_wav, "sample_rate": 24000})
+        record_evidence(
+            "native",
+            {
+                "text": f"24 kHz mono PCM · {native.size} samples",
+                "audio": native_wav,
+                "sample_rate": 24000,
+            },
+        )
+        record_evidence(
+            "reference",
+            {
+                "text": f"24 kHz mono PCM · {reference.size} samples",
+                "audio": reference_wav,
+                "sample_rate": 24000,
+            },
+        )
         record_evidence(
             "reference_comparison",
             {

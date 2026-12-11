@@ -22,6 +22,7 @@ install(TARGETS trtmc_model_pocket_tts LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDI
 if(TRTMC_BUILD_TESTS)
   add_executable(test_pocket_tts_sdk_cpp ../tests/sdk_consumer.cpp)
   target_link_libraries(test_pocket_tts_sdk_cpp PRIVATE trtmc_c)
+  add_dependencies(trtmc_model_pocket_tts test_pocket_tts_sdk_cpp)
   target_compile_options(test_pocket_tts_sdk_cpp PRIVATE -Wall -Wextra -Wpedantic)
   set_target_properties(test_pocket_tts_sdk_cpp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()

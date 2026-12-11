@@ -2,12 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+from pathlib import Path
+import json
+import sys
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest
 
-from families.pocket_tts.model import _unique_object, build
+from families.pocket_tts.model import _tokenizer_bytes, _unique_object, build
 from .test_e2e import RELATIVE_L2_MAX, waveform_error
 
 
@@ -57,3 +62,89 @@ def test_pcm_metric_rejects_shifted_and_silent_audio():
     assert waveform_error(np.zeros_like(reference), reference) > RELATIVE_L2_MAX
     with pytest.raises(AssertionError):
         waveform_error(reference, reference[:-1])
+
+
+def test_runner_stages_the_pinned_tokenizer(tmp_path, monkeypatch):
+    from tools.community_gpu_ci import family_plan
+    from .test_e2e import _checkpoint, MANIFEST
+
+    plan = family_plan(Path(__file__).resolve().parents[3], "pocket_tts")
+    assert (
+        "tokenizer.model",
+        "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/"
+        "d4fdd22ae8c8e1cb3634e150ebeff1dab2d16df3/tokenizer.model",
+    ) in plan.external_files
+
+    hub_snapshot = tmp_path / "hub"
+    hub_snapshot.mkdir()
+    cfg = {"flow_lm": {"lookup_table": {"tokenizer_path": "hf://original"}}}
+    (hub_snapshot / "config.json").write_text(json.dumps(cfg))
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "tokenizer.model").write_bytes(b"staged tokenizer")
+    output = tmp_path / "output"
+    output.mkdir()
+    monkeypatch.setenv("TRTMC_POCKET_TTS_MODEL_DIR", str(assets))
+
+    def snapshot_download(repo, *, revision, local_files_only):
+        assert (repo, revision) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+        assert local_files_only
+        return hub_snapshot
+
+    def unexpected_download(*args, **kwargs):
+        pytest.fail("staged assets should not need a second Hub repository")
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", unexpected_download)
+    model = _checkpoint(output)
+    assert (model / "tokenizer.model").read_bytes() == b"staged tokenizer"
+    from .reference import _reference_checkpoint
+
+    reference_model = _reference_checkpoint(model, tmp_path / "reference")
+    reference_config = json.loads((reference_model / "config.json").read_text())
+    assert reference_config["flow_lm"]["lookup_table"]["tokenizer_path"] == str(
+        (assets / "tokenizer.model").resolve()
+    )
+    assert json.loads((hub_snapshot / "config.json").read_text()) == cfg
+    assert not (hub_snapshot / "tokenizer.model").exists()
+
+
+def test_malformed_staged_tokenizer_has_no_network_fallback(tmp_path, monkeypatch):
+    (tmp_path / "tokenizer.model").write_bytes(b"not the pinned tokenizer")
+
+    def unexpected_download(*args, **kwargs):
+        pytest.fail("reject altered staged bytes without downloading a replacement")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", unexpected_download)
+    with pytest.raises(ValueError, match="tokenizer is malformed"):
+        _tokenizer_bytes(tmp_path)
+
+
+def test_reference_runs_with_current_environment_offline(tmp_path, monkeypatch):
+    from .test_e2e import _run_reference
+
+    monkeypatch.delenv("TRTMC_POCKET_TTS_REFERENCE_PYTHON", raising=False)
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("subprocess.run", run)
+    prompt, output = tmp_path / "prompt.txt", tmp_path / "reference.npy"
+    _run_reference(tmp_path, prompt, output)
+    [(args, kwargs)] = calls
+    assert args[0][0] == sys.executable
+    assert args[0][2:] == [tmp_path, prompt, output]
+    assert kwargs["env"]["HF_HUB_OFFLINE"] == "1" and kwargs["capture_output"]
+
+
+def test_reference_failure_preserves_child_diagnostics(tmp_path, monkeypatch):
+    from .test_e2e import _run_reference
+
+    def run(*args, **kwargs):
+        return SimpleNamespace(returncode=1, stdout="", stderr="invalid voice conditioning")
+
+    monkeypatch.setattr("subprocess.run", run)
+    with pytest.raises(RuntimeError, match="invalid voice conditioning"):
+        _run_reference(tmp_path, tmp_path / "prompt.txt", tmp_path / "reference.npy")

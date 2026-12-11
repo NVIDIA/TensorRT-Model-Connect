@@ -24,18 +24,27 @@ def _unique_object(pairs):
     return result
 
 
-def _tokenizer_bytes():
-    from huggingface_hub import hf_hub_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
+def _tokenizer_bytes(model_dir):
+    path = model_dir / "tokenizer.model"
+    if not path.is_file():
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.errors import LocalEntryNotFoundError
+
+        arguments = (TOKENIZER_ID, "tokenizer.model")
+        try:
+            path = Path(
+                hf_hub_download(*arguments, revision=TOKENIZER_REVISION, local_files_only=True)
+            )
+        except LocalEntryNotFoundError:
+            path = Path(hf_hub_download(*arguments, revision=TOKENIZER_REVISION))
+    tokenizer = path.read_bytes()
     from sentencepiece import SentencePieceProcessor
 
-    arguments = (TOKENIZER_ID, "tokenizer.model")
     try:
-        path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION, local_files_only=True)
-    except LocalEntryNotFoundError:
-        path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION)
-    tokenizer = Path(path).read_bytes()
-    if SentencePieceProcessor(model_proto=tokenizer).vocab_size() != 4000:
+        processor = SentencePieceProcessor(model_proto=tokenizer)
+    except RuntimeError as error:
+        raise ValueError("Pocket TTS tokenizer is malformed") from error
+    if processor.vocab_size() != 4000:
         raise ValueError("Pocket TTS requires the 4,000-piece English tokenizer")
     return tokenizer
 
@@ -128,7 +137,7 @@ def build(request, writer):
     from .graphs import Backbone, Codec, Flow
     from .weights import load_weights
 
-    tokenizer = _tokenizer_bytes()
+    tokenizer = _tokenizer_bytes(root)
     weights, voice = load_weights(root)
     assets = weights.pop("assets")
     projection = weights["flow"]["flow_lm.input_linear.weight"]
