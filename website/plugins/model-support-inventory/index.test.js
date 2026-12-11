@@ -223,6 +223,27 @@ test('SDK-only Tasks do not invent CLI workloads or taxonomy links', (context) =
   assert.equal(translation.hfUrl, 'https://huggingface.co/tasks/translation');
 });
 
+test('lists both tested Tasks on one codec round-trip profile without changing the primary', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const file = path.join(root, 'families', 'alpha', 'tests', 'manifests', 'small.json');
+  const payload = JSON.parse(fs.readFileSync(file));
+  payload.task = 'audio_to_codec_tokens';
+  payload.testcases = [{name: 'round-trip', tested_tasks: ['codec_tokens_to_audio']}];
+  fs.writeFileSync(file, JSON.stringify(payload));
+  const {modelProfiles: [profile], taskRecipes} = collectModelSupportInventory(root);
+  assert.equal(profile.task, 'audio_to_codec_tokens');
+  assert.deepEqual(profile.tasks, ['audio_to_codec_tokens', 'codec_tokens_to_audio']);
+  assert.deepEqual(profile.cliCommands, ['decode-audio', 'encode-audio']);
+  const decode = taskRecipes.find((recipe) => recipe.task === 'codec_tokens_to_audio');
+  assert.deepEqual(decode.families[0].cliCommands, ['decode-audio']);
+  for (const invalid of [null, 'codec_tokens_to_audio', ['unknown_task'], [false]]) {
+    payload.testcases[0].tested_tasks = invalid;
+    fs.writeFileSync(file, JSON.stringify(payload));
+    assert.throws(() => collectModelSupportInventory(root), /tested_tasks/);
+  }
+});
+
 test('keeps existing detector and structure-prediction manifests supported', (context) => {
   const root = repository();
   context.after(() => fs.rmSync(root, {recursive: true, force: true}));

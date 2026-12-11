@@ -540,6 +540,75 @@ test_history_batch(trtmc_model* model, trtmc_model* restricted, trtmc_result* sc
     return result;
 }
 
+static void test_codec_packets(const char* root, const trtmc_load_options_v1* options) {
+    char path[4096];
+    const int n = snprintf(path, sizeof(path), "%s/audio-c-packet.bundle", root);
+    if (n < 0 || (size_t)n >= sizeof(path) || !write_bundle(path, "audio_to_codec_tokens")) {
+        check(0, "create C codec fixture");
+        return;
+    }
+    trtmc_model *encoder = NULL, *decoder = NULL;
+    trtmc_result *packet = NULL, *wave = NULL;
+    trtmc_error* error = NULL;
+    int passed = 0;
+    if (core->model_load(str(path), options, &encoder, &error) != TRTMC_OK)
+        goto done;
+    const trtmc_audio_to_codec_tokens_api_v1* encode =
+        (const void*)table(encoder, TRTMC_TASK_AUDIO_TO_CODEC_TOKENS);
+    if (!encode || encode->header.major != 1 || encode->header.minor != 0 ||
+        encode->header.byte_size < sizeof(*encode))
+        goto done;
+    float pcm[] = {0.25f, 0.25f, 0.75f};
+    const trtmc_audio_to_codec_tokens_request_v1 input = {{pcm, 3, 1, 24000, 1}};
+    if (encode->run(encoder, &input, NULL, &packet, &error) != TRTMC_OK)
+        goto done;
+    core->model_release(encoder);
+    encoder = NULL;
+    pcm[0] = -1;
+    trtmc_codec_tokens_to_audio_request_v1 request = {0};
+    if (encode->result_view(packet, &request.packet, &error) != TRTMC_OK ||
+        request.packet.audio_frames != 3 || request.packet.codes.codebooks != 1 ||
+        request.packet.codes.frames != 2 || request.packet.codes.tokens.size != 2 ||
+        !request.packet.codes.tokens.data || request.packet.codes.tokens.data[0] != 256 ||
+        request.packet.codes.tokens.data[1] != 768 || !request.packet.codec_id.data ||
+        request.packet.codec_id.size != strlen("fixture-codec-v1") ||
+        memcmp(request.packet.codec_id.data, "fixture-codec-v1", request.packet.codec_id.size) != 0)
+        goto done;
+    if (core->model_load(str(path), options, &decoder, &error) != TRTMC_OK)
+        goto done;
+    const trtmc_codec_tokens_to_audio_api_v1* decode =
+        (const void*)table(decoder, TRTMC_TASK_CODEC_TOKENS_TO_AUDIO);
+    if (!decode || decode->header.major != 1 || decode->header.minor != 0 ||
+        decode->header.byte_size < sizeof(*decode))
+        goto done;
+    trtmc_codec_tokens_to_audio_request_v1 bad = request;
+    bad.packet.codes.tokens.size = 1;
+    if (decode->run(decoder, &bad, NULL, &wave, &error) != TRTMC_INVALID_ARGUMENT || wave)
+        goto done;
+    core->error_release(error);
+    error = NULL;
+    if (decode->run(decoder, &request, NULL, &wave, &error) != TRTMC_OK)
+        goto done;
+    core->result_release(packet);
+    packet = NULL;
+    core->model_release(decoder);
+    decoder = NULL;
+    trtmc_audio_result_view_v1 output = {0};
+    if (decode->result_view(wave, &output, &error) != TRTMC_OK)
+        goto done;
+    passed = output.audio.channels == 1 && output.audio.sample_rate == 24000 &&
+             output.audio.sample_count == 3 && output.audio.samples &&
+             output.audio.samples[0] == 0.25f && output.audio.samples[1] == 0.25f &&
+             output.audio.samples[2] == 0.75f;
+done:
+    check(passed, "C codec packet round trip, rejection recovery and result ownership");
+    core->error_release(error);
+    core->result_release(wave);
+    core->result_release(packet);
+    core->model_release(decoder);
+    core->model_release(encoder);
+}
+
 int main(int argc, char** argv) {
     if (argc != 2 || trtmc_get_api(1, 0, &core) != TRTMC_OK || !core)
         return 2;
@@ -553,6 +622,7 @@ int main(int argc, char** argv) {
     trtmc_load_options_v1 options = {0};
     options.struct_size = sizeof(options);
     options.runtime_root = str(argv[1]);
+    test_codec_packets(argv[1], &options);
     trtmc_error* error = NULL;
     trtmc_model *model = NULL, *restricted = NULL;
     trtmc_status status = core->model_load(str(full), &options, &model, &error);

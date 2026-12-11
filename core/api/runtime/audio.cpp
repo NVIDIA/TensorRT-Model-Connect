@@ -111,6 +111,100 @@ codebook_history(const trtmc_audio_codebook_tokens_view_v1& input) {
             "audio history token count differs from codebook/frame shape");
     return {tokens, input.codebooks, input.frames};
 }
+// The matrix and the original interleaved PCM must fit addressable host spans.
+// Codec-specific token values, padding rules and identity matching belong to the family.
+struct CodecPacketStorage final : ResultStorage {
+    explicit CodecPacketStorage(internal::CodecTokenPacket packet) : value(std::move(packet)) {}
+    internal::CodecTokenPacket value;
+};
+trtmc_status TRTMC_CALL codec_packet_view(const trtmc_result* result,
+                                          trtmc_codec_token_packet_v1* out,
+                                          trtmc_error** error) noexcept {
+    if (out)
+        *out = {};
+    return guarded(error, [&] {
+        require(out != nullptr, "codec packet output is required");
+        const auto& p = require_result<CodecPacketStorage>(result).value;
+        *out = {{{p.tokens.data(), p.tokens.size()}, p.codebooks, p.frames},
+                p.audio_frames,
+                p.sample_rate,
+                p.channels,
+                borrowed_string(p.codec_id)};
+    });
+}
+trtmc_status TRTMC_CALL encode_codec_packet(trtmc_model* model,
+                                            const trtmc_audio_to_codec_tokens_request_v1* input,
+                                            const trtmc_config_view_v1* config, trtmc_result** out,
+                                            trtmc_error** error) noexcept {
+    if (out)
+        *out = nullptr;
+    return guarded(error, [&] {
+        require(input && out &&
+                    reinterpret_cast<std::uintptr_t>(input) %
+                            alignof(trtmc_audio_to_codec_tokens_request_v1) ==
+                        0,
+                "aligned codec encoder request and output are required");
+        const internal::AudioToCodecTokensRequest request{audio_view(input->audio)};
+        const auto& audio = request.audio;
+        require(!audio.samples.empty() &&
+                    reinterpret_cast<std::uintptr_t>(audio.samples.data()) % alignof(float) == 0,
+                "codec input requires nonempty aligned PCM");
+        const ConvertedConfig options(config);
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        auto& family = require_interface<internal::IAudioToCodecTokens>(
+            model, internal::IAudioToCodecTokens::kTask);
+        validate_task_config(model_owner(model),
+                             internal::contract_key<internal::IAudioToCodecTokens>(),
+                             options.view());
+        auto p = family.run(request, options.view());
+        if (p.codebooks == 0 || p.frames == 0 || p.codebooks > UINT64_MAX / p.frames ||
+            p.tokens.size() != p.codebooks * p.frames || p.codec_id.empty() || p.sample_rate == 0 ||
+            (audio.sample_rate && p.sample_rate != *audio.sample_rate) ||
+            p.channels != audio.channels || p.audio_frames != audio.samples.size() / audio.channels)
+            throw ApiFailure{TRTMC_INTERNAL_ERROR,
+                             "family returned inconsistent codec packet metadata"};
+        *out = make_result<CodecPacketStorage>(std::move(p));
+    });
+}
+trtmc_status TRTMC_CALL decode_codec_packet(trtmc_model* model,
+                                            const trtmc_codec_tokens_to_audio_request_v1* input,
+                                            const trtmc_config_view_v1* config, trtmc_result** out,
+                                            trtmc_error** error) noexcept {
+    if (out)
+        *out = nullptr;
+    return guarded(error, [&] {
+        require(input && out &&
+                    reinterpret_cast<std::uintptr_t>(input) %
+                            alignof(trtmc_codec_tokens_to_audio_request_v1) ==
+                        0,
+                "aligned codec decoder request and output are required");
+        const auto& p = input->packet;
+        const auto codes = codebook_history(p.codes);
+        const auto id = string_view(p.codec_id);
+        require(!id.empty() && p.sample_rate > 0 && p.channels > 0 && p.audio_frames > 0 &&
+                    p.audio_frames <= UINT64_MAX / p.channels && codes.codebooks && codes.frames &&
+                    reinterpret_cast<std::uintptr_t>(codes.tokens.data()) % alignof(std::int32_t) ==
+                        0,
+                "codec packet requires valid identity, dimensions, aligned IDs and PCM format");
+        const auto sample_count = checked_size(p.audio_frames * p.channels, sizeof(float));
+        const internal::CodecTokensToAudioRequest request{
+            {codes, p.audio_frames, p.sample_rate, p.channels, id}};
+        const ConvertedConfig options(config);
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        auto& family = require_interface<internal::ICodecTokensToAudio>(
+            model, internal::ICodecTokensToAudio::kTask);
+        validate_task_config(model_owner(model),
+                             internal::contract_key<internal::ICodecTokensToAudio>(),
+                             options.view());
+        auto audio = family.run(request, options.view());
+        if (audio.channels != p.channels || audio.sample_rate != p.sample_rate ||
+            audio.samples.size() != sample_count)
+            throw ApiFailure{TRTMC_INTERNAL_ERROR,
+                             "family returned PCM inconsistent with the codec packet"};
+        *out = make_result<AudioResultStorage>(std::move(audio));
+    });
+}
+
 internal::SemanticAcousticHistoryView
 token_history(const trtmc_semantic_acoustic_history_view_v1& input) {
     return {checked_span(input.semantic_tokens.data, input.semantic_tokens.size),
@@ -738,6 +832,10 @@ const trtmc_audio_to_timed_labels_api_v1 audio_timed_labels_api{
     {1, 0, sizeof(audio_timed_labels_api)}, audio_to_timed_labels_run, timed_labels_result_view};
 const trtmc_speech_to_speech_response_api_v1 response_api{
     {1, 0, sizeof(response_api)}, speech_response_run, audio_result_view};
+const trtmc_audio_to_codec_tokens_api_v1 encode_packet_api{
+    {1, 0, sizeof(encode_packet_api)}, encode_codec_packet, codec_packet_view};
+const trtmc_codec_tokens_to_audio_api_v1 decode_packet_api{
+    {1, 0, sizeof(decode_packet_api)}, decode_codec_packet, audio_result_view};
 const trtmc_audio_codebook_tokens_to_audio_api_v1 codec_audio_api{
     {1, 0, sizeof(codec_audio_api)}, codec_audio_run, audio_result_view};
 const trtmc_batch_speech_transcription_api_v1 batch_transcription_api{
@@ -777,6 +875,8 @@ const TaskBinding bindings[] = {
     {internal::ITextAudioTokenHistoryToAudio::kTask, 1, 0, &history_audio_api.header},
     {internal::ITextToAudio::kTask, 1, 0, &text_audio_api.header},
     {internal::ITextToSpeech::kTask, 1, 0, &text_speech_api.header},
+    {internal::IAudioToCodecTokens::kTask, 1, 0, &encode_packet_api.header},
+    {internal::ICodecTokensToAudio::kTask, 1, 0, &decode_packet_api.header},
     {internal::IAudioCodebookTokensToAudio::kTask, 1, 0, &codec_audio_api.header},
     {internal::ISpeechTranscription::kTask, 1, 0, &transcription_api.header},
     {internal::ISpeechTranslation::kTask, 1, 0, &translation_api.header},
