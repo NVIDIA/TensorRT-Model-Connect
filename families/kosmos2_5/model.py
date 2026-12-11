@@ -66,7 +66,9 @@ def build_engine(weights, cfg, *, verbose=False):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
-    settings.builder_optimization_level = 3
+    # The shallower tactic search preserves FP32 feature parity on the
+    # original and mirrored checkpoint fixtures on ARM and x86 references.
+    settings.builder_optimization_level = 1
     settings.clear_flag(trt.BuilderFlag.TF32)
     settings.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     width, heads, dim = (cfg[k] for k in ("hidden_size", "num_attention_heads", "head_dim"))
@@ -149,14 +151,9 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = multiply(scores, constant(np.full((1, 1, 1, 1), dim**-0.5)))
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
-        # Center values before their weighted sum and restore their mean
-        # afterward. The attention probabilities sum to one.
-        value_mean = network.add_reduce(v, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
-        v = network.add_elementwise(v, value_mean, trt.ElementWiseOperation.SUB).get_output(0)
         context = network.add_matrix_multiply(
             probability.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
         ).get_output(0)
-        context = add(context, value_mean)
         context = shuffle(context, (1, heads, length, dim), (0, 2, 1, 3))
         hidden = add(
             hidden, linear(shuffle(context, (1, length, width)), prefix + ".attention.output")
