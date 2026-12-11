@@ -18,7 +18,12 @@ from families.voice_isolator.tests.checkpoint import resolve_checkpoint
 MANIFEST = json.loads(
     (Path(__file__).parent / "manifests/voice-isolator-v1-offline.json").read_text()
 )
-pytestmark = [pytest.mark.gpu, pytest.mark.trt]
+
+def test_checkpoint_config_has_expected_family_input():
+    assert MANIFEST["checkpoint_config"] == {
+        "safetensors_file": "denoiser.safetensors",
+        "metadata_key": "config",
+    }
 
 
 def pytest_generate_tests(metafunc):
@@ -69,6 +74,8 @@ def fixtures(case):
 
 
 @covers_variant(precision="fp32")
+@pytest.mark.gpu
+@pytest.mark.trt
 def test_checkpoint_e2e(case_name, tmp_path):
     import torch
     from safetensors.torch import load_file
