@@ -106,11 +106,11 @@ LocateAnythingPipeline::LocateAnythingPipeline(
     std::unique_ptr<LocateanythingInferenceState> state, LocateAnythingConfig config,
     LocateAnythingPreprocessConfig vl_preprocess, cudaStream_t stream,
     std::shared_ptr<ITokenizer> tokenizer, std::string model_id_str,
-    std::unique_ptr<ITrtModule> prefill)
-    : text_decoder_(std::move(text_decoder)), prefill_(std::move(prefill)),
-      vision_encoder_(std::move(vision_encoder)), state_(std::move(state)), config_(config),
-      vl_preprocess_(std::move(vl_preprocess)), stream_(stream), tokenizer_(std::move(tokenizer)),
-      model_id_(std::move(model_id_str)) {
+    std::unique_ptr<ITrtModule> prefill, std::string primary_task)
+    : primary_task_(std::move(primary_task)), text_decoder_(std::move(text_decoder)),
+      prefill_(std::move(prefill)), vision_encoder_(std::move(vision_encoder)),
+      state_(std::move(state)), config_(config), vl_preprocess_(std::move(vl_preprocess)),
+      stream_(stream), tokenizer_(std::move(tokenizer)), model_id_(std::move(model_id_str)) {
     validate_pipeline_components(text_decoder_.get(), state_.get(), prefill_.get());
     sync_vision_config(config_, vl_preprocess_);
 }
@@ -121,7 +121,18 @@ TextResult LocateAnythingPipeline::generate(const std::string& prompt,
     if (!tokenizer_)
         throw std::runtime_error("LocateAnythingPipeline: no tokenizer configured");
 
-    auto input_ids = tokenizer_->encode(prompt);
+    std::lock_guard<std::mutex> lock(generation_mutex_);
+    validate_text_size(prompt.size());
+    return continue_tokens(tokenizer_->encode(prompt), cfg);
+}
+
+TextResult LocateAnythingPipeline::continue_tokens(const std::vector<int32_t>& input_ids,
+                                                   const TextGenerationConfig& cfg) {
+    if (!tokenizer_)
+        throw std::runtime_error("LocateAnything needs a tokenizer to decode its result");
+    validate_prefix(input_ids);
+    if (input_ids.empty())
+        return {};
     auto [max_new, eos] = resolve_gen_limits(cfg);
     auto sp = locateanything_sampling_params_from_config(cfg, eos);
     auto output_ids = generate_from_ids(input_ids, max_new, sp);
@@ -296,15 +307,30 @@ bool add_vl_prefill_deepstack_inputs(ITrtModule& prefill, TensorMap& inputs,
     return true;
 }
 
-bool copy_last_prefill_logits(const TensorMap& outputs, int32_t vocab_size,
+std::size_t float_elements(const Tensor& tensor) {
+    if (tensor.dtype != DType::kFloat32 || !tensor.data ||
+        reinterpret_cast<std::uintptr_t>(tensor.data) % alignof(float) || tensor.shape.empty())
+        throw std::runtime_error("LocateAnything expected a nonempty F32 tensor");
+    std::size_t n = 1;
+    for (const auto dim : tensor.shape) {
+        if (dim <= 0 || static_cast<uint64_t>(dim) > PTRDIFF_MAX / sizeof(float) / n)
+            throw std::runtime_error("invalid LocateAnything F32 tensor shape");
+        n *= static_cast<std::size_t>(dim);
+    }
+    return n;
+}
+
+bool copy_last_prefill_logits(const TensorMap& outputs, int32_t vocab_size, int32_t rows,
                               std::vector<float>& logits) {
     const auto logits_it = outputs.find("logits");
     if (logits_it == outputs.end())
         return false;
     const auto size = static_cast<std::size_t>(vocab_size);
-    if (logits_it->second.numel() < size)
-        return false;
-    const auto offset = logits_it->second.numel() - size;
+    const auto n = float_elements(logits_it->second);
+    if (logits_it->second.shape.back() != vocab_size ||
+        (n != size && n != size * static_cast<std::size_t>(rows)))
+        throw std::runtime_error("LocateAnything decoder returned incompatible logits");
+    const auto offset = n - size;
     logits.resize(size);
     std::memcpy(logits.data(), static_cast<const float*>(logits_it->second.data) + offset,
                 size * sizeof(float));
@@ -379,6 +405,8 @@ Tensor make_pixel_values_tensor(const LocateAnythingPreprocessedImage& preproces
     if (pixel_t.shape.empty())
         pixel_t.shape = {static_cast<int64_t>(preprocessed.pixel_values.size())};
     pixel_t.dtype = DType::kFloat32;
+    if (float_elements(pixel_t) != preprocessed.pixel_values.size())
+        throw std::runtime_error("LocateAnything pixel tensor differs from the input grid");
     return pixel_t;
 }
 
@@ -400,7 +428,7 @@ bool copy_float_output(const TensorMap& outputs, const std::string& name,
     if (it == outputs.end())
         return false;
 
-    auto n = it->second.numel();
+    const auto n = float_elements(it->second);
     values.resize(static_cast<std::size_t>(n));
     std::memcpy(values.data(), it->second.data, n * sizeof(float));
     return true;
@@ -417,7 +445,7 @@ void copy_deepstack_outputs(const TensorMap& outputs,
         auto ds_it = outputs.find(name);
         if (ds_it == outputs.end())
             break;
-        auto ds_n = ds_it->second.numel();
+        auto ds_n = float_elements(ds_it->second);
         deepstack_features->emplace_back(static_cast<std::size_t>(ds_n));
         std::memcpy(deepstack_features->back().data(), ds_it->second.data, ds_n * sizeof(float));
     }
@@ -443,9 +471,18 @@ TextResult LocateAnythingPipeline::generate(const std::string& prompt, const flo
     if (!valid || !vision_encoder_)
         return generate(prompt, cfg);
 
-    // Preprocess and encode the image
+    std::lock_guard<std::mutex> lock(generation_mutex_);
+    validate_text_size(prompt.size());
+    const auto ids = tokenizer_->encode(locateanything_format_prompt(prompt, vl_preprocess_));
+    validate_prefix(ids);
     auto decoded = convert_float_to_decoded(image_pixels, image_height, image_width);
     auto preprocessed = locateanything_preprocess_decoded_image(decoded, vl_preprocess_);
+    return ground(ids, preprocessed, cfg);
+}
+
+TextResult LocateAnythingPipeline::ground(const std::vector<int32_t>& input_ids,
+                                          const LocateAnythingPreprocessedImage& preprocessed,
+                                          const TextGenerationConfig& cfg) {
     if (!preprocessed.ok)
         throw std::runtime_error("LocateAnythingPipeline: image preprocessing failed");
 
@@ -457,10 +494,12 @@ TextResult LocateAnythingPipeline::generate(const std::string& prompt, const flo
     int32_t dim = infer_feature_dim(*vision_encoder_, config_.vision_output_dim);
     if (dim <= 0)
         throw std::runtime_error("LocateAnythingPipeline: cannot determine vision feature dim");
-    int32_t nf = static_cast<int32_t>(features.size() / static_cast<std::size_t>(dim));
+    if (features.size() % dim ||
+        features.size() / dim != static_cast<std::size_t>(vl_preprocess_.num_image_pad_tokens))
+        throw std::runtime_error(
+            "LocateAnything vision features do not match the image token grid");
+    const int32_t nf = vl_preprocess_.num_image_pad_tokens;
 
-    // Format prompt, tokenize, generate with vision features
-    auto input_ids = tokenizer_->encode(locateanything_format_prompt(prompt, vl_preprocess_));
     auto [max_new, eos] = resolve_gen_limits(cfg);
     auto sp_vl = locateanything_sampling_params_from_config(cfg, eos);
     auto out =
@@ -478,6 +517,8 @@ LocateAnythingPipeline::GenerationResult
 LocateAnythingPipeline::generate_ids(const std::vector<int32_t>& input_ids,
                                      const TextGenerationConfig& cfg) {
     (void)locateanything_resolve_generation_mode(cfg.text_generation_mode);
+    std::lock_guard<std::mutex> lock(generation_mutex_);
+    validate_prefix(input_ids);
     int32_t max_new = cfg.max_new_tokens;
     int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
     auto sp = locateanything_sampling_params_from_config(cfg, eos);
@@ -584,13 +625,14 @@ bool LocateAnythingPipeline::run_vl_prefill_batched(
         return false;
 
     auto outputs = prefill_->forward(inputs);
-    if (!copy_last_prefill_logits(outputs, config_.vocab_size, logits))
+    if (!copy_last_prefill_logits(outputs, config_.vocab_size, sq, logits))
         return false;
 
     std::vector<const void*> present_k;
     std::vector<const void*> present_v;
     if (!gather_vl_prefill_kv_pointers(*prefill_, config_, present_k, present_v))
         return false;
+    kv_cache->check_prefill_outputs(*prefill_, sq);
     kv_cache->write_prefill_kv(present_k, present_v, sq);
     return true;
 }
@@ -656,13 +698,8 @@ void LocateAnythingPipeline::run_text_step_with_embed(
 
     auto outputs = text_decoder_->forward(inputs);
 
-    auto it = outputs.find("logits");
-    if (it == outputs.end())
-        throw std::runtime_error("LocateAnythingPipeline: no 'logits' output");
-
-    auto n = it->second.numel();
-    logits.resize(static_cast<std::size_t>(n));
-    std::memcpy(logits.data(), it->second.data, n * sizeof(float));
+    if (!copy_last_prefill_logits(outputs, config_.vocab_size, 1, logits))
+        throw std::runtime_error("LocateAnything decoder did not return logits");
 
     state_->advance();
 }

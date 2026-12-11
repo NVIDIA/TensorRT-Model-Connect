@@ -21,7 +21,7 @@ from tensorrt_model_connect import BuildRequest, build
 from families.locateanything.tests.hf_reference import official_reference
 
 FAMILY = "locateanything"
-TASKS = frozenset({"vision_language_generation"})
+TASKS = frozenset({"images_text_to_text"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -116,9 +116,22 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
-def _runtime(manifest: dict) -> tuple[Path, Path]:
-    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
-    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
+def _runtime(manifest: dict) -> tuple[Path, Path, Path]:
+    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT").resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    helper = native_build / "test_locateanything_sdk"
+    targets = [helper.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime_root and (runtime_root / "trtmc").is_file():
+        binary = runtime_root / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1800)
+    for executable in (binary, helper):
+        assert executable.is_file() and os.access(executable, os.X_OK), f"missing executable: {executable}"
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
     import torch
@@ -128,7 +141,7 @@ def _runtime(manifest: dict) -> tuple[Path, Path]:
     assert torch.cuda.device_count() >= required_gpus, (
         f"selected {FAMILY} E2E requires {required_gpus} GPUs, found {torch.cuda.device_count()}"
     )
-    return (binary, runtime_root)
+    return binary, runtime_root, helper
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -395,7 +408,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
-    binary, runtime_root = _runtime(manifest)
+    binary, runtime_root, helper = _runtime(manifest)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
@@ -416,7 +429,25 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             _case_text(case),
             int(case["max_new_tokens"]),
             str(case["reference_precision"]),
+            raw_prefix="The capital of France is" if case_name == "locateanything-3b" else None,
         )
     record_evidence("reference", expected)
     with evidence_stage("compare"):
         _assert_parity(actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name)))
+    with evidence_stage("sdk"):
+        image_fixture = {"image": str(_asset(case["test_image"])),
+                         "prompt": _case_text(case), "max_new_tokens": int(case["max_new_tokens"]),
+                         "token_ids": actual["token_ids"], "text": actual["text"]}
+        fixtures = [image_fixture]
+        if raw := expected.get("raw_continuation"):
+            raw_actual = _run_json(binary, runtime_root, bundle, manifest, case, "run", "--prompt",
+                                   raw["prompt"], "--max-new-tokens", str(raw["max_new_tokens"]))
+            assert raw_actual["token_ids"] == raw["token_ids"]
+            assert raw_actual["text"] == raw["text"]
+            fixtures.append(raw)
+        for i, row in enumerate(fixtures):
+            fixture = tmp_path / f"sdk-{i}.json"
+            fixture.write_text(json.dumps(row), encoding="utf-8")
+            command = [str(helper), str(bundle), str(runtime_root), str(fixture)]
+            subprocess.run(command, check=True, timeout=900)
+            record_evidence("sdk", {"argv": command, "text": row["text"], "token_ids": row["token_ids"]})

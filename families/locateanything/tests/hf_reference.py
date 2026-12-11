@@ -129,7 +129,8 @@ def official_reference(
     prompt: str,
     max_new_tokens: int,
     reference_precision: str,
-) -> dict[str, str]:
+    raw_prefix: str | None = None,
+) -> dict:
     import torch
     from transformers import AutoModel
 
@@ -193,6 +194,29 @@ def official_reference(
     text = text.strip()
     if not text:
         raise RuntimeError("HF LocateAnything reference produced empty text")
+    result = {"text": text}
+    if raw_prefix is not None:
+        raw = tokenizer(raw_prefix, return_tensors="pt")
+        prefix = raw["input_ids"].to("cuda")
+        budget = 4
+        # The released language decoder exposes forward logits directly.
+        generated = prefix
+        suffix = []
+        with torch.inference_mode():
+            for _ in range(budget):
+                logits = model.language_model(
+                    input_ids=generated, attention_mask=torch.ones_like(generated),
+                    use_cache=False, return_dict=True,
+                ).logits
+                token = logits[:, -1].argmax(dim=-1, keepdim=True)
+                suffix.append(int(token.item()))
+                if suffix[-1] == model.language_model.config.eos_token_id:
+                    break
+                generated = torch.cat((generated, token), dim=1)
+        result["raw_continuation"] = {
+            "prompt": raw_prefix, "source_ids": prefix[0].tolist(), "max_new_tokens": budget,
+            "token_ids": suffix, "text": tokenizer.decode(suffix),
+        }
     del model, output, inputs, input_ids, attention_mask, pixel_values, image_grid_hws
     torch.cuda.empty_cache()
-    return {"text": text}
+    return result

@@ -10,6 +10,7 @@ add_library(trtmc_model_locateanything SHARED
   plugin.cpp
   plugin_helpers.cpp
   sampler.cpp
+  task_bindings.cpp
 )
 
 set_source_files_properties(
@@ -62,4 +63,20 @@ if(TRTMC_BUILD_TESTS)
   target_include_directories(test_locateanything_kv_cache SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
   target_compile_options(test_locateanything_kv_cache PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME locateanything_kv_cache COMMAND test_locateanything_kv_cache)
+  set_tests_properties(locateanything_kv_cache PROPERTIES LABELS cpu)
+  set(test_directory "${PROJECT_SOURCE_DIR}/families/locateanything/tests/cpp")
+  add_executable(test_locateanything_task_contract ${test_directory}/test_task_contract.cpp)
+  target_include_directories(test_locateanything_task_contract PRIVATE
+    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_include_directories(test_locateanything_task_contract SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_locateanything_task_contract PRIVATE trtmc_model_locateanything trtmc_core nlohmann_json::nlohmann_json)
+  add_test(NAME test_locateanything_task_contract COMMAND test_locateanything_task_contract)
+  set_tests_properties(test_locateanything_task_contract PROPERTIES LABELS cpu)
+
+  add_executable(test_locateanything_sdk ${test_directory}/sdk_consumer.c ${test_directory}/sdk_consumer.cpp)
+  target_include_directories(test_locateanything_sdk SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
+  target_link_libraries(test_locateanything_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_locateanything_sdk PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" C_STANDARD 11 C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 endif()
