@@ -14,6 +14,7 @@ def test_affine_pixtral_has_a_meaningful_default():
     )
     assert supported.tasks == ("images_text_to_text",)
     assert supported.default_task == "images_text_to_text"
+    assert supported.default_precision == "fp16"
 
 
 def test_other_formats_and_backbones_are_not_claimed():
@@ -27,3 +28,19 @@ def test_other_formats_and_backbones_are_not_claimed():
         )
         is None
     )
+
+
+def test_discovery_declines_quantization_metadata_the_builder_rejects():
+    for quantization in (
+        {"bits": 4, "group_size": 64, "mode": "affine"},
+        "affine",
+        None,
+    ):
+        assert (
+            describe(
+                ModelMetadata(
+                    config={"model_type": "pixtral", "quantization": quantization}, model_index={}
+                )
+            )
+            is None
+        )

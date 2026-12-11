@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import tempfile
 
+from .support import is_published_checkpoint
+
 
 def build(request, writer):
     if request.task != "images_text_to_text":
@@ -34,10 +36,7 @@ def build(request, writer):
     directory = Path(request.model_dir)
     config = json.loads((directory / "config.json").read_text())
     text, vision = config.get("text_config", {}), config.get("vision_config", {})
-    if config.get("model_type") != "pixtral" or config.get("quantization") != {
-        "bits": 4,
-        "group_size": 64,
-    }:
+    if not is_published_checkpoint(config):
         raise ValueError("pixtral_mlx requires the published affine uint4 checkpoint")
     if any(
         text.get(key, default) != default

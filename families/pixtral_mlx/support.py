@@ -9,10 +9,14 @@ _support = family_support(
 )
 
 
+def is_published_checkpoint(config):
+    return config.get("model_type") == "pixtral" and config.get("quantization") == {
+        "bits": 4,
+        "group_size": 64,
+    }
+
+
 def describe(metadata):
-    quantization = metadata.config.get("quantization", {})
-    if not isinstance(quantization, dict) or (
-        quantization.get("bits") != 4 or quantization.get("group_size") != 64
-    ):
+    if not is_published_checkpoint(metadata.config):
         return None
     return _support(metadata)

@@ -91,7 +91,12 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             "hf_revision": MANIFEST["hf_revision"],
         },
     )
-    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    assert (runtime / "libtrtmc_c.so.1").is_file(), runtime
+    loader_paths = [str(runtime)]
+    if inherited := os.environ.get("LD_LIBRARY_PATH"):
+        loader_paths.append(inherited)
+    native_env = {**os.environ, "LD_LIBRARY_PATH": os.pathsep.join(loader_paths)}
     with evidence_stage("native"):
         subprocess.run(
             [
@@ -105,6 +110,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             capture_output=True,
             text=True,
             timeout=300,
+            env=native_env,
         )
     interpreter = os.environ["TRTMC_PIXTRAL_MLX_REFERENCE_PYTHON"]
     environment = dict(os.environ, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
