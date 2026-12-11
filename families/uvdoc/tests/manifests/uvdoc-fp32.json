@@ -6,6 +6,7 @@
   "hf_revision": "bfa6aad03b549c7e2cf89cefd2fb02ba3bef2ae4",
   "bundle": "uvdoc.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "uvdoc-portrait",
