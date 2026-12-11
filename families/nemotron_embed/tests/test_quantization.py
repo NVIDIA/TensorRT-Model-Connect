@@ -308,3 +308,121 @@ def test_tiny_fp8_engine_matches_bf16():
     assert np.isfinite(fp8).all() and abs(np.linalg.norm(fp8) - 1) < 1e-4
     assert float(np.dot(bf16, fp8)) > 0.99
     assert "fp8" in layers or "e4m3" in layers
+
+
+def _tiny_pytorch_fp32_reference(weights, ids_np, mask_np):
+    import torch
+    from transformers.models.ministral3.configuration_ministral3 import Ministral3Config
+    from transformers.models.ministral3.modeling_ministral3 import Ministral3RotaryEmbedding
+
+    cfg = TINY
+    length = len(ids_np)
+    width = cfg["hidden_size"]
+    heads, kv_heads, dim = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
+    rotary = Ministral3RotaryEmbedding(Ministral3Config(**cfg))
+    with torch.no_grad():
+        cos, sin = rotary(torch.empty(1, length, width), torch.arange(length).reshape(1, -1))
+    cos = cos.view(1, 1, length, dim).float()
+    sin = sin.view(1, 1, length, dim).float()
+
+    def rms(x, w):
+        return (
+            x / torch.sqrt((x * x).mean(-1, keepdim=True) + cfg["rms_norm_eps"])
+        ) * torch.tensor(w).float()
+
+    def rope(x):
+        return x * cos + torch.cat((-x[..., dim // 2 :], x[..., : dim // 2]), dim=-1) * sin
+
+    hidden = torch.tensor(weights["language_model.embed_tokens.weight"]).float()[ids_np]
+    mask_bool = torch.tensor(mask_np, dtype=torch.bool).view(1, 1, 1, length)
+    for layer in range(cfg["num_hidden_layers"]):
+        p = f"language_model.layers.{layer}"
+        n1 = rms(hidden, weights[p + ".input_layernorm.weight"])
+        q = rope(
+            (n1 @ torch.tensor(weights[p + ".self_attn.q_proj.weight"]).float().T)
+            .view(1, length, heads, dim)
+            .transpose(1, 2)
+        )
+        k = rope(
+            (n1 @ torch.tensor(weights[p + ".self_attn.k_proj.weight"]).float().T)
+            .view(1, length, kv_heads, dim)
+            .transpose(1, 2)
+        )
+        v = (
+            (n1 @ torch.tensor(weights[p + ".self_attn.v_proj.weight"]).float().T)
+            .view(1, length, kv_heads, dim)
+            .transpose(1, 2)
+        )
+        k_exp = k.repeat_interleave(heads // kv_heads, dim=1)
+        v_exp = v.repeat_interleave(heads // kv_heads, dim=1)
+        scores = (q @ k_exp.transpose(-1, -2)) / (dim**0.5)
+        scores = scores.masked_fill(~mask_bool, float("-inf"))
+        ctx = (torch.softmax(scores, dim=-1) @ v_exp).transpose(1, 2).reshape(length, heads * dim)
+        hidden = hidden + ctx @ torch.tensor(weights[p + ".self_attn.o_proj.weight"]).float().T
+        n2 = rms(hidden, weights[p + ".post_attention_layernorm.weight"])
+        gate = torch.nn.functional.silu(
+            n2 @ torch.tensor(weights[p + ".mlp.gate_proj.weight"]).float().T
+        )
+        up = n2 @ torch.tensor(weights[p + ".mlp.up_proj.weight"]).float().T
+        hidden = hidden + (gate * up) @ torch.tensor(weights[p + ".mlp.down_proj.weight"]).float().T
+    hidden = rms(hidden, weights["language_model.norm.weight"])
+    valid_f = torch.tensor(mask_np, dtype=torch.float32).view(length, 1)
+    mean = (hidden * valid_f).sum(0, keepdim=True) / valid_f.sum()
+    return (mean / torch.linalg.norm(mean)).numpy()[0]
+
+
+def test_tiny_bf16_and_fp8_match_pytorch_across_padding_lengths():
+    pytest.importorskip("transformers")
+    torch = pytest.importorskip("torch")
+    import tensorrt as trt
+
+    from families.nemotron_embed.model import build_engine
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8 engines need an Ada, Hopper or Blackwell GPU")
+
+    length = 16
+    weights = _tiny_weights()
+    scales = Q.gemm_input_scales(TINY, _table(2, 0.02))
+    bf16_engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(
+        build_engine(weights, TINY, length, "bf16", fp8_scales=None)
+    )
+    fp8_engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(
+        build_engine(weights, TINY, length, "bf16", fp8_scales=scales)
+    )
+    bf16_ctx = bf16_engine.create_execution_context()
+    fp8_ctx = fp8_engine.create_execution_context()
+
+    def run(ctx, ids_np, mask_np):
+        ids_t = torch.tensor(ids_np, dtype=torch.int32, device="cuda")
+        msk_t = torch.tensor(mask_np, dtype=torch.int32, device="cuda")
+        out_t = torch.zeros((1, 64), dtype=torch.float32, device="cuda")
+        for name, tensor in (("input_ids", ids_t), ("attention_mask", msk_t), ("embedding", out_t)):
+            ctx.set_tensor_address(name, tensor.data_ptr())
+        stream = torch.cuda.Stream()
+        ctx.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        return out_t[0].cpu().numpy()
+
+    base_ids = np.arange(length, dtype=np.int32) % 64
+    alt_pad_ids = np.array(list(range(12)) + [63, 62, 61, 60], dtype=np.int32)
+    outputs_by_case = {}
+    for label, ids_np, mask_np in (
+        ("valid_1", base_ids, np.array([1] + [0] * 15, dtype=np.int32)),
+        ("valid_12", base_ids, np.array([1] * 12 + [0] * 4, dtype=np.int32)),
+        ("valid_12_altpad", alt_pad_ids, np.array([1] * 12 + [0] * 4, dtype=np.int32)),
+        ("valid_16", base_ids, np.ones(length, dtype=np.int32)),
+    ):
+        ref = _tiny_pytorch_fp32_reference(weights, ids_np, mask_np)
+        bf16_out = run(bf16_ctx, ids_np, mask_np)
+        fp8_out = run(fp8_ctx, ids_np, mask_np)
+        assert float(np.dot(ref, bf16_out)) > 0.999, label
+        assert float(np.dot(ref, fp8_out)) > 0.99, label
+        outputs_by_case[label] = (bf16_out, fp8_out)
+    # Changing padded token IDs must not affect the embedding.
+    np.testing.assert_array_equal(
+        outputs_by_case["valid_12"][0], outputs_by_case["valid_12_altpad"][0]
+    )
+    np.testing.assert_array_equal(
+        outputs_by_case["valid_12"][1], outputs_by_case["valid_12_altpad"][1]
+    )
