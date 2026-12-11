@@ -79,6 +79,7 @@ def bundle(checkpoint, tmp_path_factory):
                 family=MANIFEST["family"],
                 task=MANIFEST["task"],
                 precision=MANIFEST["precision"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             )
         )
     return target
