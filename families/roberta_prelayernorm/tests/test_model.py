@@ -5,7 +5,7 @@
 
 import pytest
 
-from families.roberta_prelayernorm.model import validate_config
+from families.roberta_prelayernorm.model import checkpoint_vocabulary_id, validate_config
 
 
 def configuration():
@@ -31,3 +31,13 @@ def test_profile_cannot_outgrow_position_table(length):
 def test_hidden_geometry_must_match_head_count():
     with pytest.raises(ValueError, match="divisible"):
         validate_config({**configuration(), "num_attention_heads": 3}, 16)
+
+
+
+def test_snapshot_vocabulary_and_local_declaration(tmp_path):
+    revision = "ab" * 20
+    snapshot = tmp_path / "models--publisher--checkpoint" / "snapshots" / revision
+    assert checkpoint_vocabulary_id(snapshot, {}) == f"publisher/checkpoint@{revision}"
+    assert checkpoint_vocabulary_id(tmp_path, {"vocabulary_id": "local-vocab"}) == "local-vocab"
+    with pytest.raises(ValueError, match="pinned Hub snapshot"):
+        checkpoint_vocabulary_id(tmp_path, {})

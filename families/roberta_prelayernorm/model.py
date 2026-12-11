@@ -6,12 +6,11 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
 import tensorrt as trt
-
-from tensorrt_model_connect.provenance import checkpoint_identity
 
 
 def load_weights(directory: Path) -> dict:
@@ -173,6 +172,21 @@ def build_engine(weights: dict, cfg: dict, sequence_length: int, *, verbose=Fals
     return bytes(plan)
 
 
+def checkpoint_vocabulary_id(directory: Path, config: dict) -> str:
+    value = config.get("vocabulary_id")
+    if value is not None:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("roberta_prelayernorm vocabulary_id must be a non-empty string")
+        return value
+    snapshot = directory.resolve()
+    repository = snapshot.parent.parent.name
+    if snapshot.parent.name != "snapshots" or re.fullmatch(r"[0-9a-f]{40}", snapshot.name) is None:
+        raise ValueError("roberta_prelayernorm needs a pinned Hub snapshot or config.json vocabulary_id")
+    namespace = re.fullmatch(r"models--([A-Za-z0-9_.-]+)--([A-Za-z0-9_.-]+)", repository)
+    if namespace is None:
+        raise ValueError("roberta_prelayernorm needs a pinned Hub snapshot or config.json vocabulary_id")
+    return f"{namespace[1]}/{namespace[2]}@{snapshot.name}"
+
 def build(request, writer) -> None:
     if request.task != "masked_text_to_token_scores":
         raise ValueError("roberta_prelayernorm implements masked_text_to_token_scores")
@@ -191,14 +205,7 @@ def build(request, writer) -> None:
     cfg = json.loads((directory / "config.json").read_text())
     sequence_length = request.max_sequence_length or 64
     validate_config(cfg, sequence_length)
-    vocabulary_id = cfg.get("vocabulary_id")
-    if vocabulary_id is None:
-        identity = checkpoint_identity(directory)
-        if identity is None:
-            raise ValueError("roberta_prelayernorm needs a pinned Hub snapshot or config.json vocabulary_id")
-        vocabulary_id = f"{identity['hf_id']}@{identity['revision']}"
-    if not isinstance(vocabulary_id, str) or not vocabulary_id.strip():
-        raise ValueError("roberta_prelayernorm vocabulary_id must be a non-empty string")
+    vocabulary_id = checkpoint_vocabulary_id(directory, cfg)
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
