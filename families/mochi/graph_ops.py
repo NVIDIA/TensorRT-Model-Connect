@@ -1,13 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed TensorRT graph helpers owned by the CogVideoX family.
-
-Every tensor carries an explicit type. ``Graph.dtype`` is the compute precision
-(``fp16``, ``bf16`` or ``fp32``). Normalization statistics, affine scales, SiLU,
-GELU-tanh, T5 attention, GEGLU down-projections and SpatialNorm modulation stay
-in FP32 so FP16/BF16 graphs cannot overflow on large activations or reductions.
-"""
+"""Strongly typed TensorRT graph helpers for Mochi BF16 and FP32 networks."""
 
 from __future__ import annotations
 

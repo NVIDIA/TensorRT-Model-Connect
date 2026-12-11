@@ -132,6 +132,8 @@ def validate_tokenizer(data: dict, vocab_limit: int) -> None:
             if pieces.get(content) != token_id:
                 raise ValueError(f"added token {content!r} id {token_id} disagrees with vocabulary")
         else:
+            if content in pieces:
+                raise ValueError(f"added token {content!r} is already in the vocabulary")
             if token_id != next_extra_id:
                 raise ValueError(
                     f"added token {content!r} id {token_id} is non-contiguous (expected {next_extra_id})"

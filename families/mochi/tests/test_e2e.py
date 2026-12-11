@@ -182,11 +182,13 @@ def _environment(runtime_root: Path) -> dict:
 def _one_payload(args: list[str], runtime_root: Path) -> dict:
     completed = subprocess.run(
         args,
-        check=True,
         capture_output=True,
         text=True,
         env=_environment(runtime_root),
         timeout=3600,
+    )
+    assert completed.returncode == 0, (
+        f"{args[0]} exited with {completed.returncode}\n{completed.stderr}"
     )
     payloads = [line for line in completed.stdout.splitlines() if line.startswith("{")]
     assert len(payloads) == 1, completed.stdout

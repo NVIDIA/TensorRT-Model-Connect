@@ -222,6 +222,8 @@ T5Tokenizer::T5Tokenizer(const char* data, std::size_t size, std::int32_t vocab_
                 require(found != ids_.end() && found->second == id,
                         "added token id disagrees with vocabulary");
             } else {
+                require(ids_.find(content) == ids_.end(),
+                        "added token content already exists in the vocabulary");
                 require(id == next_extra_id,
                         "added tokens above vocabulary size must have contiguous ids");
                 ++next_extra_id;

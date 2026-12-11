@@ -51,8 +51,14 @@ class Pipeline final : public internal::IModel, public internal::ITextToVideo {
         std::vector<float> mask;
     };
 
+    struct TokenizedPrompt {
+        std::vector<std::int32_t> ids;
+        std::vector<float> mask;
+    };
+
     Settings resolve(internal::ConfigView config) const;
-    Conditioning encode(ITrtModule& module, std::string_view prompt) const;
+    TokenizedPrompt tokenize(std::string_view prompt) const;
+    Conditioning encode(ITrtModule& module, TokenizedPrompt prompt) const;
     std::vector<float> denoise(std::vector<float> sample, const Conditioning& positive,
                                const Conditioning& negative, const Settings& settings) const;
     ImageResult decode(std::vector<float>& sample) const;

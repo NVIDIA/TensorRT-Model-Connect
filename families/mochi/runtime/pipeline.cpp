@@ -122,18 +122,22 @@ Pipeline::Settings Pipeline::resolve(internal::ConfigView config) const {
             static_cast<std::uint32_t>(seed), fps};
 }
 
-Pipeline::Conditioning Pipeline::encode(ITrtModule& module, std::string_view prompt) const {
+Pipeline::TokenizedPrompt Pipeline::tokenize(std::string_view prompt) const {
     std::size_t active = 0;
     auto ids = tokenizer_.encode_padded(prompt, kTextLength, active);
     std::vector<float> mask(kTextLength, 0.0F);
     std::fill_n(mask.begin(), active, 1.0F);
+    return {std::move(ids), std::move(mask)};
+}
+
+Pipeline::Conditioning Pipeline::encode(ITrtModule& module, TokenizedPrompt prompt) const {
     const TensorMap inputs{
-        {"input_ids", {ids.data(), {1, kTextLength}, DType::kInt32}},
-        {"text_mask", {mask.data(), {1, kTextLength}, DType::kFloat32}},
+        {"input_ids", {prompt.ids.data(), {1, kTextLength}, DType::kInt32}},
+        {"text_mask", {prompt.mask.data(), {1, kTextLength}, DType::kFloat32}},
     };
     auto embeddings =
         output_values(module.forward(inputs), "text_embeddings", {1, kTextLength, kTextWidth});
-    return {std::move(embeddings), std::move(mask)};
+    return {std::move(embeddings), std::move(prompt.mask)};
 }
 
 std::vector<float> Pipeline::denoise(std::vector<float> sample, const Conditioning& positive,
@@ -218,6 +222,11 @@ internal::VideoResult Pipeline::run(const internal::TextToVideoRequest& request,
                        });
     }
 
+    const auto token_start = std::chrono::steady_clock::now();
+    auto positive_prompt = tokenize(request.prompt);
+    auto negative_prompt =
+        settings.guidance > 1.0F ? tokenize(settings.negative_prompt) : TokenizedPrompt{};
+    const auto token_time = std::chrono::steady_clock::now() - token_start;
     std::lock_guard<std::mutex> lock(mutex_);
     const auto start = std::chrono::steady_clock::now();
     Conditioning positive, negative;
@@ -227,9 +236,9 @@ internal::VideoResult Pipeline::run(const internal::TextToVideoRequest& request,
         check_tensor(*encoder, "text_mask", {1, kTextLength}, DType::kFloat32, true);
         check_tensor(*encoder, "text_embeddings", {1, kTextLength, kTextWidth}, DType::kFloat32,
                      false);
-        positive = encode(*encoder, request.prompt);
-        if (settings.guidance > 1.0F)
-            negative = encode(*encoder, settings.negative_prompt);
+        positive = encode(*encoder, std::move(positive_prompt));
+        if (!negative_prompt.ids.empty())
+            negative = encode(*encoder, std::move(negative_prompt));
     }
     auto latents = denoise(std::move(sample), positive, negative, settings);
     internal::VideoResult result;
@@ -237,8 +246,9 @@ internal::VideoResult Pipeline::run(const internal::TextToVideoRequest& request,
     result.timestamps_seconds.resize(static_cast<std::size_t>(profile_.frames));
     for (std::size_t i = 0; i < result.timestamps_seconds.size(); ++i)
         result.timestamps_seconds[i] = static_cast<double>(i) / settings.fps;
-    result.inference_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    result.inference_ms = std::chrono::duration<double, std::milli>(
+                              token_time + std::chrono::steady_clock::now() - start)
+                              .count();
     return result;
 }
 
