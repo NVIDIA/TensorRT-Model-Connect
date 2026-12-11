@@ -81,7 +81,8 @@ def _attention_values(graph, q, k, v, bias, mask, *, name="umt5"):
         return graph.cast(value, trt.float32)
 
     # UMT5 projects into heads with the training scale already in its weights.
-    # QK, softmax and probability–value reductions use FP32.
+    # Softmax and the wide-logit fallback run in FP32. Keep the BF16
+    # GEMM boundaries in the ordinary path to match the reference.
     scores = graph.matmul(graph.cast(q, trt.float32), graph.cast(k, trt.float32), transpose=True)
     bias = graph.cast(graph.cast(bias, trt.bfloat16), trt.float32)
     full_logits = graph.add(scores, bias)

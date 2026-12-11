@@ -31,23 +31,6 @@ def _selector(values):
     return {item.strip() for value in (values or ()) for item in value.split(",") if item.strip()}
 
 
-def _case_owned_by_selection(item, cases, models):
-    if not hasattr(item, "callspec"):
-        return False
-    case = item.callspec.params.get("case_name")
-    if case not in cases:
-        return False
-    if not models or case in models or item.path.parent.parent.name in models:
-        return True
-    for path in item.path.parent.glob("manifests/*.json"):
-        manifest = json.loads(path.read_text(encoding="utf-8"))
-        if manifest.get("name") in models and any(
-            entry.get("name") == case for entry in manifest.get("testcases", ())
-        ):
-            return True
-    return False
-
-
 def _selected(request):
     config = request.config
     models = _selector(config.getoption("--e2e-model"))
@@ -61,13 +44,17 @@ def _selected(request):
     cases = _selector(config.getoption("--e2e-testcase"))
     if not models and not cases:
         pytest.skip("SkyReels V2 E2E requires explicit selection")
-    if models and models.isdisjoint((FAMILY, MANIFEST_DATA["name"], CASE_NAME)):
+    own_models = {FAMILY, MANIFEST_DATA["name"], CASE_NAME}
+    if models and models.isdisjoint(own_models):
         pytest.skip("another family was selected")
     if cases and CASE_NAME not in cases:
         any_match = any(
-            _case_owned_by_selection(item, cases, models) for item in request.session.items
+            item.callspec.params.get("case_name") in cases
+            for item in request.session.items
+            if (getattr(item, "originalname", None) or "").endswith("e2e")
+            and hasattr(item, "callspec")
         )
-        if not any_match:
+        if (models and models <= own_models) or not any_match:
             pytest.fail(f"no SkyReels V2 E2E testcase matches {sorted(cases)}")
         pytest.skip("another family's testcase was selected")
 
@@ -266,39 +253,30 @@ def test_psnr_rejects_one_corrupt_frame():
         _assert_comparison(_psnr_checks(native, reference))
 
 
-def test_case_selector_skips_when_another_selected_family_owns_the_case(tmp_path):
+def test_case_selector_uses_collected_case_names_for_mixed_models():
     from types import SimpleNamespace
 
-    def request_for(family, model="other"):
+    def request_for(model, collected_case):
         opts = {
-            "--e2e-model": [f"{FAMILY},{model}"],
+            "--e2e-model": [f"{FAMILY},{model}" if model else FAMILY],
             "--e2e-testcase": ["the-selected-case"],
             "--e2e-models-file": None,
         }
         item = SimpleNamespace(
-            path=tmp_path / f"families/{family}/tests/test_e2e.py",
-            callspec=SimpleNamespace(params={"case_name": "the-selected-case"}),
+            originalname="test_official_checkpoint_e2e",
+            callspec=SimpleNamespace(params={"case_name": collected_case})
         )
         return SimpleNamespace(
             config=SimpleNamespace(getoption=opts.get), session=SimpleNamespace(items=[item])
         )
 
-    with pytest.raises(pytest.skip.Exception, match="another family's testcase"):
-        _selected(request_for("other"))
-    manifests = tmp_path / "families/other/tests/manifests"
-    manifests.mkdir(parents=True)
-    (manifests / "other-model.json").write_text(
-        json.dumps(
-            {
-                "name": "other-model",
-                "testcases": [{"name": "the-selected-case"}],
-            }
-        )
-    )
-    with pytest.raises(pytest.skip.Exception, match="another family's testcase"):
-        _selected(request_for("other", "other-model"))
-    with pytest.raises(pytest.fail.Exception, match="no SkyReels V2 E2E testcase"):
-        _selected(request_for("unselected"))
+    for model in ("other", "other-model"):
+        with pytest.raises(pytest.skip.Exception, match="another family's testcase"):
+            _selected(request_for(model, "the-selected-case"))
+    with pytest.raises(pytest.fail.Exception, match="no SkyReels V2 E2E testcase matches"):
+        _selected(request_for("other-model", "unselected"))
+    with pytest.raises(pytest.fail.Exception, match="no SkyReels V2 E2E testcase matches"):
+        _selected(request_for(None, "the-selected-case"))
 
 
 @pytest.mark.parametrize("case_name", [CASE_NAME])

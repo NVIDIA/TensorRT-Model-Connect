@@ -2,7 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 if(NOT TARGET trtmc_byok_tvm_ffi)
-  message(FATAL_ERROR "SkyReels V2 requires the TVM-FFI BYOK bridge")
+  if(DEFINED TRTMC_BUILD_FAMILIES AND NOT "*" IN_LIST TRTMC_BUILD_FAMILIES)
+    message(FATAL_ERROR "SkyReels V2 requires the TVM-FFI BYOK bridge")
+  endif()
+  message(STATUS "Skipping skyreels_v2: its precision operations require TVM-FFI BYOK")
+  add_custom_target(trtmc_model_skyreels_v2
+    COMMAND ${CMAKE_COMMAND} -E echo "SkyReels V2 requires the TVM-FFI BYOK bridge"
+    COMMAND ${CMAKE_COMMAND} -E false
+    VERBATIM)
+  return()
 endif()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 execute_process(
