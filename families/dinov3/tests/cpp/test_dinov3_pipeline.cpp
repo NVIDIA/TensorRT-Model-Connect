@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -41,7 +42,7 @@ class FakeDinov3Module final : public trtmc::ITrtModule {
             input_values.assign(values, values + input->second.numel());
         }
         trtmc::TensorMap outputs{
-            {"last_hidden_state", {hidden_.data(), {1, 3, 2}, trtmc::DType::kFloat32}}};
+            {"last_hidden_state", {hidden_.data(), result_shape, trtmc::DType::kFloat32}}};
         if (include_pooler_)
             outputs.emplace("pooler_output",
                             trtmc::Tensor{pooler_.data(), {1, 2}, trtmc::DType::kFloat32});
@@ -75,6 +76,8 @@ class FakeDinov3Module final : public trtmc::ITrtModule {
     }
     std::vector<int64_t> tensor_shape(const std::string& name) const override {
         require_known_name(name);
+        if (name == "pixel_values")
+            return engine_input_shape;
         return name == "pooler_output" ? std::vector<int64_t>{1, 2} : std::vector<int64_t>{1, 3, 2};
     }
     std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
@@ -109,6 +112,8 @@ class FakeDinov3Module final : public trtmc::ITrtModule {
     void keep_alive(std::shared_ptr<void>) override {}
 
     std::vector<int64_t> input_shape;
+    std::vector<int64_t> engine_input_shape{1, 3, 1, 1};
+    std::vector<int64_t> result_shape{1, 3, 2};
     std::vector<float> input_values;
     trtmc::DType input_dtype{trtmc::DType::kInt8};
     int forward_calls{0};
@@ -211,10 +216,105 @@ void test_pipeline_rejects_invalid_module() {
     check(threw, "DINOv3 null module rejected");
 }
 
+void test_bound_features() {
+    using Role = trtmc::internal::ImageFeatureTokenRole;
+    using Task = trtmc::internal::IImageToTokenAndPooledFeatures;
+    for (const auto layout : {trtmc::Dinov3FeatureLayout{1, 1, 1, Role::Class},
+                              trtmc::Dinov3FeatureLayout{1, 2, 0, Role::GlobalPooled}}) {
+        auto engine = std::make_unique<FakeDinov3Module>();
+        auto* spy = engine.get();
+        auto prep = identity_config();
+        prep.input_image_w = static_cast<int32_t>(layout.grid_columns);
+        spy->engine_input_shape.back() = prep.input_image_w;
+        trtmc::Dinov3ImageFeaturePipeline pipeline(std::move(engine), prep, "", layout);
+        auto bindings = pipeline.task_bindings();
+        check(bindings.size() == 1 && bindings[0].key.id == Task::kTask &&
+                  bindings[0].key.major == 1 && bindings[0].key.minor == 0,
+              "semantic feature binding");
+        auto& task = *static_cast<Task*>(bindings[0].implementation);
+        const std::uint8_t pixels[] = {0, 128, 255};
+        const trtmc::internal::ImageView rgb{
+            pixels, sizeof(pixels), 1, 1, 3, trtmc::internal::ImageFormat::UInt8};
+        auto reject = [&](trtmc::internal::ImageView invalid,
+                          trtmc::internal::ConfigView options = {}) {
+            bool rejected = false;
+            try {
+                (void)task.run({invalid}, options);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            check(rejected && spy->forward_calls == 0, "invalid image must not execute an engine");
+        };
+        auto malformed = rgb;
+        malformed.byte_size--;
+        reject(malformed);
+        malformed = rgb;
+        malformed.channels = 0;
+        reject(malformed);
+        alignas(float) std::uint8_t storage[sizeof(float) * 3 + 1]{};
+        reject({storage + 1, sizeof(float) * 3, 1, 1, 3, trtmc::internal::ImageFormat::Float32});
+        const float bad[] = {0, std::numeric_limits<float>::quiet_NaN(), 1};
+        reject({bad, sizeof(bad), 1, 1, 3, trtmc::internal::ImageFormat::Float32});
+        const trtmc::internal::ConfigEntry unknown{"unused", std::int64_t{1}};
+        reject(rgb, {&unknown, 1});
+        const auto features = task.run({rgb}, {});
+        check(spy->forward_calls == 1 &&
+                  features.tokens.features.values == std::vector<float>({1, 2, 3, 4, 5, 6}) &&
+                  features.tokens.features.rows == 3 && features.tokens.features.columns == 2 &&
+                  features.pooled.values == std::vector<float>({7, 8}),
+              "one evaluation preserves complete separate outputs");
+        const auto& meta = features.tokens.tokens;
+        check(meta.size() == 3 && meta[0].role == layout.global_role &&
+                  features.tokens.grid_columns == layout.grid_columns &&
+                  features.pooled.normalization == "none",
+              "feature roles and pooling normalization");
+        if (layout.global_role == Role::Class) {
+            check(meta[1].role == Role::Register && meta[2].role == Role::Patch &&
+                      meta[2].x_max == 1 && features.pooled.pooling == "class_token",
+                  "ViT class/register ordering");
+        } else {
+            check(meta[1].role == Role::Patch && meta[1].grid_column == 0 &&
+                      meta[1].x_max == 0.5F && meta[2].grid_column == 1 && meta[2].x_min == 0.5F &&
+                      features.pooled.pooling == "global_average",
+                  "ConvNeXt pooled row and rectangular grid");
+        }
+        const float normalized[] = {0, 128 / 255.F, 1};
+        const auto first_input = spy->input_values;
+        const auto repeated = task.run(
+            {{normalized, sizeof(normalized), 1, 1, 3, trtmc::internal::ImageFormat::Float32}}, {});
+        check(spy->input_values == first_input &&
+                  repeated.tokens.features.values == features.tokens.features.values &&
+                  spy->forward_calls == 2,
+              "byte and normalized inputs reach identical features");
+        spy->result_shape = {1, INT32_MAX, 2};
+        bool rejected = false;
+        try {
+            (void)task.run({rgb}, {});
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected, "inconsistent output geometry rejected before accessing feature rows");
+        spy->result_shape = {1, 3, 2};
+        check(task.run({rgb}, {}).pooled.values == features.pooled.values,
+              "valid features after malformed engine output");
+    }
+    auto inconsistent = identity_config();
+    inconsistent.input_image_w = INT32_MAX;
+    bool rejected = false;
+    try {
+        trtmc::Dinov3ImageFeaturePipeline mismatched(
+            std::make_unique<FakeDinov3Module>(), inconsistent, "",
+            trtmc::Dinov3FeatureLayout{1, 1, 1, Role::Class});
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "preprocessing size must match the engine before allocating resampled pixels");
+}
 } // namespace
 
 int main() {
     test_pipeline_returns_both_named_outputs_with_shapes();
+    test_bound_features();
     test_pipeline_requires_pooler_output();
     test_dynamic_engine_uses_runtime_shape_fallback();
     test_image_feature_capability_is_opt_in();

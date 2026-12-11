@@ -4,7 +4,7 @@
   "hf_revision": "10d30274b4d445111e2d5bf75ac93bbd94db274b",
   "bundle": "dinov3-convnext-tiny-pretrain-lvd1689m-fp8.bundle",
   "family": "dinov3",
-  "task": "image_features",
+  "task": "image_to_token_and_pooled_features",
   "precision": "fp16",
   "testcases": [
     {

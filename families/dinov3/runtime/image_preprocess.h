@@ -24,4 +24,7 @@ std::vector<float> preprocess_dinov3_image(const float* image_pixels, int32_t im
                                            int32_t image_width,
                                            const Dinov3PreprocessConfig& config);
 
+std::vector<float> preprocess_dinov3_rgb8(const std::uint8_t* pixels, std::int32_t height,
+                                          std::int32_t width, const Dinov3PreprocessConfig& config);
+
 } // namespace trtmc
