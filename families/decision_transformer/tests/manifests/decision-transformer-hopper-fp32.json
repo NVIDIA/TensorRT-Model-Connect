@@ -5,6 +5,7 @@
   "hf_revision": "8224ec324200b150f10287b8c8c525224e62f319",
   "task": "trajectory_to_control_predictions",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "bundle": "hopper.bundle",
   "context_length": 20,
   "testcases": [
