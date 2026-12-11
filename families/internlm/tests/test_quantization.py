@@ -358,7 +358,7 @@ def test_fp8_build_refusals(tmp_path: Path, overrides, config_extra, error, mess
         model_dir=model_dir,
         output_path=tmp_path / "x.bundle",
         family="internlm",
-        task="text_generation",
+        task="text_continuation",
         **{"precision": "fp16", "quantization": "fp8", **overrides},
     )
     with pytest.raises(error, match=message):

@@ -9,7 +9,7 @@
   ],
   "bundle": "internlm2-1.8b.bundle",
   "family": "internlm",
-  "task": "text_generation",
+  "task": "text_continuation",
   "trust_remote_code": true,
   "precision": "fp16",
   "testcases": [
