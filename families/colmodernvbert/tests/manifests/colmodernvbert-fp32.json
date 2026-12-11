@@ -6,6 +6,7 @@
   "hf_revision": "b2e872d04c5c456ae798598b293b2da153eb4223",
   "bundle": "colmodernvbert.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "colmodernvbert-revenue",
