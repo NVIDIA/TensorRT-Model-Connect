@@ -16,5 +16,13 @@ int main() {
         return 1;
     if (tokenizer->encode(" \t\n") != std::vector<int32_t>{0, 1})
         return 1;
+    const auto clean = trtmc::kandinsky5::clean_prompt(" \tA  Red\n");
+    if (clean != "A Red")
+        return 1;
+    const std::string qwen_json =
+        R"json({"model":{"type":"BPE","vocab":{"A":0,"Ġ":1,"R":2,"e":3,"d":4,"Re":5,"Red":6,"ĠRed":7},"merges":["R e","Re d","Ġ Red"]}})json";
+    auto qwen = trtmc::kandinsky5::CreateBpeTokenizer(qwen_json.data(), qwen_json.size(), false);
+    if (qwen->encode(clean) != std::vector<int32_t>{0, 7})
+        return 1;
     return 0;
 }

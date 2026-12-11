@@ -1559,6 +1559,23 @@ class BpeTokenizer final : public ITokenizer {
 
 } // namespace
 
+std::string clean_prompt(std::string_view prompt) {
+    constexpr std::string_view whitespace = " \t\r\n\v\f";
+    std::string cleaned;
+    bool space_pending = false;
+    for (char character : prompt) {
+        if (whitespace.find(character) != std::string_view::npos) {
+            space_pending = !cleaned.empty();
+            continue;
+        }
+        if (space_pending)
+            cleaned.push_back(' ');
+        space_pending = false;
+        cleaned.push_back(character);
+    }
+    return cleaned;
+}
+
 std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
                                                std::size_t tokenizer_json_size,
                                                bool add_special_tokens) {

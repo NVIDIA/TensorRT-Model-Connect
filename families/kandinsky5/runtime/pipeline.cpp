@@ -80,19 +80,8 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     if (request.prompt.find("<|") != std::string_view::npos)
         throw std::invalid_argument("kandinsky5 does not accept tokenizer control tokens");
     auto encode = [&](std::string_view prompt) {
-        std::string cleaned;
-        bool space_pending = false;
-        for (char character : prompt) {
-            if (std::string_view(" \t\r\n\v\f").find(character) != std::string_view::npos) {
-                space_pending = !cleaned.empty();
-                continue;
-            }
-            if (space_pending)
-                cleaned.push_back(' ');
-            space_pending = false;
-            cleaned.push_back(character);
-        }
-        auto ids = tokenizer_->encode(config_.prompt_prefix + cleaned + config_.prompt_suffix);
+        auto ids = tokenizer_->encode(config_.prompt_prefix + clean_prompt(prompt) +
+                                      config_.prompt_suffix);
         if (ids.size() < 42 || ids.size() > 553)
             throw std::invalid_argument(
                 "kandinsky5 prompt exceeds its 512-token conditioning profile");
