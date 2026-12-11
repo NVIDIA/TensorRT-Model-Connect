@@ -127,27 +127,59 @@ def test_dit_rms_norm_rounds_before_the_affine_weight():
     np.testing.assert_array_equal(result, expected)
 
 
-def test_gemma_uses_exact_gelu_from_pinned_transformers_config():
+def test_gemma_mlp_matches_transformers_bf16_boundaries():
+    import tensorrt as trt
     import torch
-    from torch.nn.functional import gelu
+    from torch.nn.functional import gelu, linear
+    from transformers import GemmaConfig
+    from transformers.models.gemma.modeling_gemma import GemmaMLP
 
     from families.lumina.text_encoder import _mlp
 
-    values = np.array([[[-2.0, -1.0, 1.0, 2.0]]], dtype=np.float32)
-    tensor = torch.tensor(values)
-    expected = gelu(tensor, approximate="none").numpy()
-    assert np.max(np.abs(gelu(tensor, approximate="tanh").numpy() - expected)) > 1e-4
+    values = np.array([[[-2.671875, -2.515625, -2.609375, 2.0]]], dtype=np.float32)
+    inputs = torch.tensor(values, dtype=torch.bfloat16)
+    reference = (
+        GemmaMLP(GemmaConfig(hidden_size=4, intermediate_size=4, hidden_act="gelu"))
+        .to(torch.bfloat16)
+        .eval()
+    )
+    with torch.no_grad():
+        identity = torch.eye(4, dtype=torch.bfloat16)
+        reference.gate_proj.weight.copy_(identity)
+        reference.up_proj.weight.copy_(3 * identity)
+        reference.down_proj.weight.copy_(1.25 * identity)
+        expected = reference(inputs)
+        gate = reference.gate_proj(inputs).float()
+        up = reference.up_proj(inputs)
+        down = reference.down_proj.weight
+        activated = gelu(gate, approximate="none").to(torch.bfloat16)
+        assert torch.any(
+            linear(gelu(gate, approximate="tanh").to(torch.bfloat16) * up, down) != expected
+        )
+        assert torch.any(
+            linear((gelu(gate, approximate="none") * up).to(torch.bfloat16), down) != expected
+        )
+        assert torch.any(
+            linear(activated.float() * up.float(), down.float()).to(torch.bfloat16) != expected
+        )
 
     class Weights:
         def get(self, name, shape):
             assert shape == (4, 4)
-            if name == "mlp.up_proj.weight":
-                return np.diag([-0.5, -1, 1, 0.5]).astype(ml_dtypes.bfloat16)
-            assert name in ("mlp.gate_proj.weight", "mlp.down_proj.weight")
-            return np.eye(4, dtype=np.float32).astype(ml_dtypes.bfloat16)
+            projection = getattr(reference, name.split(".")[1])
+            return projection.weight.detach().float().numpy().astype(ml_dtypes.bfloat16)
 
-    result = _evaluate(lambda g, xs: _mlp(g, xs["x"], Weights(), "mlp", 4), {"x": values})
-    np.testing.assert_allclose(result, expected, atol=2e-6, rtol=0)
+    def build(g, xs):
+        result = _mlp(g, xs["x"], Weights(), "mlp", 4)
+        down_projection = g.network.get_layer(g.network.num_layers - 1)
+        assert down_projection.type == trt.LayerType.MATRIX_MULTIPLY
+        assert down_projection.get_input(0).dtype == trt.bfloat16
+        assert down_projection.get_input(1).dtype == trt.bfloat16
+        assert result.dtype == trt.bfloat16
+        return result
+
+    result = _evaluate(build, {"x": values})
+    np.testing.assert_array_equal(result, expected.float().numpy())
 
 
 def test_vae_attention_uses_fp32_with_one_head_and_16384_keys():

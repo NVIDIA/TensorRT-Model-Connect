@@ -33,12 +33,13 @@ def _heads(g, value, count):
 
 
 def _mlp(g, norm, weights, prefix, intermediate_size):
-    # Widen exact GELU, the gated product and its down projection. The
-    # caller rounds once at the BF16 residual boundary.
-    gate = g.cast(g.project(norm, weights, prefix + ".gate_proj", intermediate_size), trt.float32)
-    up = g.cast(g.project(norm, weights, prefix + ".up_proj", intermediate_size), trt.float32)
-    product = g.mul(g.gelu_erf(gate), up)
-    return g.project(product, weights, prefix + ".down_proj", norm.shape[-1])
+    gate = g.project(norm, weights, prefix + ".gate_proj", intermediate_size)
+    up = g.project(norm, weights, prefix + ".up_proj", intermediate_size)
+    # Transformers rounds the exact GELU output and then the gated product.
+    # Keep those boundaries in BF16 so the down projection uses BF16 weights.
+    activated = g.cast(g.gelu_erf(g.cast(gate, trt.float32)), trt.bfloat16)
+    product = g.mul(g.cast(activated, trt.float32), g.cast(up, trt.float32))
+    return g.project(g.cast(product, trt.bfloat16), weights, prefix + ".down_proj", norm.shape[-1])
 
 
 def build_text_encoder(g, weights):
