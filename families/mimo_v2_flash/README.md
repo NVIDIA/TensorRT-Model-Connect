@@ -39,9 +39,10 @@ groups of four 128-feature blocks before expert selection. The original scale
 tables are separate bundle sections and execution inputs. The graph applies
 each activation and weight block scale after its dot product, then accumulates
 the blocks in order. TensorRT performs these operations in the decoder graph.
-The fixed builder workspace limit is 4 GiB. Building and executing the full model
-require substantial host memory, GPU memory and local storage; plan loading for
-each generated token also reads the full parameter set.
+The builder workspace limit is 4 GiB for dense, embedding and head plans and
+12 GiB for MoE decoder plans. Building and executing the full model require
+substantial host memory, GPU memory and local storage. Plan loading for each
+generated token also reads the full parameter set.
 
 The tests compare the original FP8 checkpoint loader with production dense and
 MoE decoder plans across dynamic lengths, including sinks, routing, repeat calls

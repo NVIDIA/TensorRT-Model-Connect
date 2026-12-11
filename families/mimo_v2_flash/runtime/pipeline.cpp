@@ -81,14 +81,20 @@ Pipeline::Pipeline(BundleReader reader, IBackend& backend, BpeTokenizer tokenize
             const bool unit = legacy_unit && i == 1;
             const auto index = legacy_unit && i > 1 ? i - 1 : i;
             const auto key = unit ? "fp8_unit" : "parameter_" + std::to_string(index);
-            const auto shape = unit ? std::vector<std::int64_t>{1} : shapes[index];
+            const auto shape = entries[i].at("shape").get<std::vector<std::int64_t>>();
+            const auto expected = unit ? std::vector<std::int64_t>{1} : shapes[index];
+            // Each 192-wide key head can restart its 128-row scale blocks.
+            const bool head_scoped_key =
+                !unit && index == 1 && shape == std::vector<std::int64_t>{sliding ? 16 : 8, 32};
+            if (shape != expected && !head_scoped_key)
+                throw std::runtime_error("mimo_v2_flash invalid block scale shape");
             const auto section = name + "." + key + ".f32";
             const auto* info = reader_.find_section(section);
             std::uint64_t size = sizeof(float);
             for (auto dim : shape)
                 size *= dim;
-            if (entries[i].at("name") != key || entries[i].at("shape") != shape ||
-                entries[i].at("section") != section || !info || info->length != size)
+            if (entries[i].at("name") != key || entries[i].at("section") != section || !info ||
+                info->length != size)
                 throw std::runtime_error("mimo_v2_flash invalid block scale section");
         }
     }
