@@ -616,7 +616,11 @@ void WordPieceTokenizer::encode_segment(std::string_view segment, std::size_t ma
         }
 
         piece.clear();
-        if (norm_.lowercase) {
+        if (cp < 0x80) {
+            const char32_t normalized =
+                norm_.lowercase && cp >= 'A' && cp <= 'Z' ? cp + ('a' - 'A') : cp;
+            piece.push_back(static_cast<char>(normalized));
+        } else if (norm_.lowercase) {
             append_lowercased_utf8(cp, norm_.strip_accents, nfd, piece);
         } else if (norm_.strip_accents) {
             decomposed.clear();
