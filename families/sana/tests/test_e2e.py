@@ -60,8 +60,16 @@ def checkpoint():
 def bundle(checkpoint, tmp_path_factory):
     path = tmp_path_factory.mktemp("sana") / MANIFEST["bundle"]
     with evidence_stage("build"):
-        build(BuildRequest(model_dir=checkpoint, output_path=path, family=MANIFEST["family"],
-                           task=MANIFEST["task"], precision=MANIFEST["precision"]))
+        build(
+            BuildRequest(
+                model_dir=checkpoint,
+                output_path=path,
+                family=MANIFEST["family"],
+                task=MANIFEST["task"],
+                precision=MANIFEST["precision"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            )
+        )
     return path
 
 
