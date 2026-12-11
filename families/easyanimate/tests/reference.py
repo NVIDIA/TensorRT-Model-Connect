@@ -19,14 +19,13 @@ def load_pipeline(checkpoint):
     )
     if not reference:
         raise ValueError("EasyAnimate requires the pinned reference checkout")
-    source = Path(reference)
-    actual = subprocess.check_output(
-        ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
-    ).strip()
+    source = Path(reference).resolve()
+    git = ["git", "-c", f"safe.directory={source}", "-C", str(source)]
+    actual = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     if (
         actual != REVISION
         or subprocess.check_output(
-            ["git", "-C", str(source), "status", "--porcelain", "--untracked-files=no"], text=True
+            [*git, "status", "--porcelain", "--untracked-files=no"], text=True
         ).strip()
     ):
         raise ValueError(
