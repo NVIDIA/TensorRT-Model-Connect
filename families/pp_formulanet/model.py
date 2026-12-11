@@ -71,6 +71,7 @@ def resolve(root):
     if (
         processor.get("size") != dict(height=size, width=size)
         or processor.get("resample") != 2
+        or processor.get("rescale_factor", 1 / 255) != 1 / 255
         or processor.get("image_mean") != [0.7931] * 3
         or processor.get("image_std") != [0.1738] * 3
         or processor.get("do_align_long_axis", False)

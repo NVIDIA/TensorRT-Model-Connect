@@ -81,6 +81,7 @@ def test_incompatible_vision_topology_is_rejected(tmp_path, changes):
     "changes",
     [
         {"resample": 3},
+        {"rescale_factor": 1.0},
         {"do_normalize": False},
         {"do_pad": False},
         {"do_crop_margin": False},
