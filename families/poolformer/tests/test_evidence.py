@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU checks for the classification evidence previews."""
+
+import numpy as np
+from PIL import Image
+
+from families.poolformer.tests import test_e2e
+
+
+def test_preview_records_the_input_file_and_both_predictions(tmp_path, monkeypatch):
+    image_path = tmp_path / "clock.png"
+    width, height, pixels = test_e2e._build_test_image(image_path)
+    with Image.open(image_path) as image:
+        assert image.size == (width, height)
+        assert image.tobytes() == pixels
+
+    events = {}
+    monkeypatch.setattr(test_e2e, "record_evidence", events.__setitem__)
+    test_e2e._record_input_preview(image_path)
+    labels = ["wall clock", "stopwatch"]
+    test_e2e._record_prediction_preview("native", np.array([4.0, 1.0]), labels)
+    test_e2e._record_prediction_preview("reference", np.array([1.0, 4.0]), labels)
+
+    assert events["inputs"]["image"] == image_path
+    assert events["inputs"]["prompt"]
+    assert events["native"]["text"] == "wall clock (class 0)"
+    assert events["reference"]["text"] == "stopwatch (class 1)"

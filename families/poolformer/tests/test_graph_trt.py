@@ -69,7 +69,10 @@ def test_tiny_poolformer_matches_transformers_fp32(use_layer_scale: bool) -> Non
                 if param.ndim == 1:
                     param.copy_(torch.randn_like(param) * 0.25)
 
-        weights = {k: v.detach().cpu().numpy().astype(np.float32) for k, v in ref_model.state_dict().items()}
+        weights = {
+            k: v.detach().cpu().numpy().astype(np.float32)
+            for k, v in ref_model.state_dict().items()
+        }
         cfg = config.Config(
             image_size=32,
             resize_shortest_edge=36,

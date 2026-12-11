@@ -53,7 +53,9 @@ def _nonnegative_int(value: object, name: str) -> int:
     return value
 
 
-def _int_tuple(value: object, name: str, count: int, *, allow_zero: bool = False) -> tuple[int, ...]:
+def _int_tuple(
+    value: object, name: str, count: int, *, allow_zero: bool = False
+) -> tuple[int, ...]:
     if not isinstance(value, list) or len(value) != count:
         raise ValueError(f"PoolFormer {name} must be a list of length {count}")
     validator = _nonnegative_int if allow_zero else _positive_int

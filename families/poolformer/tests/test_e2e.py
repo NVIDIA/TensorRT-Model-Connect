@@ -148,8 +148,16 @@ def _build_test_image(path: Path) -> tuple[int, int, bytes]:
     image = Image.fromarray(np.stack([r, g, b], axis=-1), mode="RGB")
     draw = ImageDraw.Draw(image)
     draw.rectangle((90, 60, 390, 300), fill=(225, 195, 155), outline=(40, 30, 20), width=6)
-    draw.ellipse((165, 105, 315, 255), fill=(210, 80, 45), outline=(30, 30, 30), width=5)
-    draw.polygon([(240, 80), (275, 140), (205, 140)], fill=(45, 140, 65))
+    draw.ellipse((148, 88, 332, 272), fill=(247, 239, 221), outline=(38, 33, 28), width=9)
+    for label, location in (
+        ("12", (240, 109)),
+        ("3", (309, 180)),
+        ("6", (240, 251)),
+        ("9", (171, 180)),
+    ):
+        draw.text(location, label, fill=(38, 33, 28), anchor="mm")
+    draw.line(((194, 150), (240, 180), (280, 132)), fill=(38, 33, 28), width=6)
+    draw.ellipse((235, 175, 245, 185), fill=(165, 57, 31))
     image.save(path)
     return width, height, image.tobytes()
 
@@ -203,6 +211,25 @@ def _reference(model_dir: Path, image_path: Path) -> tuple[np.ndarray, list[str]
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = saved_tf32
 
 
+def _record_input_preview(image_path: Path) -> None:
+    record_evidence("inputs", {"prompt": "Classify the RGB image.", "image": image_path})
+
+
+def _record_prediction_preview(
+    role: str, logits: np.ndarray, labels: list[str], *, score_kind: str = "logit"
+) -> dict:
+    top_class = int(logits.argmax())
+    prediction = {
+        "top_class": top_class,
+        "text": f"{labels[top_class]} (class {top_class})",
+        "labels": labels,
+        "score_kind": score_kind,
+        "logits": logits,
+    }
+    record_evidence(role, prediction)
+    return prediction
+
+
 def _record_reference_checks(
     tmp_path: Path, native: dict, reference: dict, max_abs_error: float
 ) -> None:
@@ -213,14 +240,38 @@ def _record_reference_checks(
     np.save(native_path, native["logits"], allow_pickle=False)
     np.save(reference_path, reference["logits"], allow_pickle=False)
     compared = [
-        ("score_shape", "Logit shapes match", int(native["logits"].shape == reference["logits"].shape), "==", 1),
-        ("label_order", "Class labels match", int(native["labels"] == reference["labels"]), "==", 1),
+        (
+            "score_shape",
+            "Logit shapes match",
+            int(native["logits"].shape == reference["logits"].shape),
+            "==",
+            1,
+        ),
+        (
+            "label_order",
+            "Class labels match",
+            int(native["labels"] == reference["labels"]),
+            "==",
+            1,
+        ),
         ("top_class", "Predicted class ID", native["top_class"], "==", reference["top_class"]),
         ("logit_error", "Maximum absolute logit error", max_abs_error, "<=", MAX_LOGIT_ERROR),
     ]
     contracts = [
-        ("finite_native_logits", "Native logit values are finite", int(np.isfinite(native["logits"]).all()), "==", 1),
-        ("finite_reference_logits", "Reference logit values are finite", int(np.isfinite(reference["logits"]).all()), "==", 1),
+        (
+            "finite_native_logits",
+            "Native logit values are finite",
+            int(np.isfinite(native["logits"]).all()),
+            "==",
+            1,
+        ),
+        (
+            "finite_reference_logits",
+            "Reference logit values are finite",
+            int(np.isfinite(reference["logits"]).all()),
+            "==",
+            1,
+        ),
         ("score_kind", "Native scores are logits", int(native["score_kind"] == "logit"), "==", 1),
     ]
     ops = {"==": operator.eq, "<=": operator.le}
@@ -255,11 +306,11 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     binary, runtime_root, build_dir = _environment()
     bundle = tmp_path / manifest["bundle"]
 
-    image_path = tmp_path / "synthetic_480x360.png"
+    image_path = tmp_path / "wall_clock_480x360.png"
     width, height, rgb_bytes = _build_test_image(image_path)
     rgb_file = tmp_path / "synthetic_480x360.rgb"
     rgb_file.write_bytes(rgb_bytes)
-    record_evidence("inputs", {"image": image_path})
+    _record_input_preview(image_path)
 
     with evidence_stage("build"):
         build(
@@ -333,29 +384,18 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         assert cli_payload["score_kind"] == "logit"
         assert c_payload["score_kind"] == "logit"
         assert cpp_payload["score_kind"] == "logit"
-        assert np.allclose(c_logits, cpp_logits, atol=1e-6)
+        assert np.allclose(c_logits, cpp_logits, atol=1e-6, rtol=0)
         assert float(np.max(np.abs(cli_logits - cpp_logits))) <= 1e-5
 
-        native_top = int(cli_logits.argmax())
-        ref_top = int(reference_logits.argmax())
         max_abs_error = float(np.max(np.abs(cli_logits - reference_logits)))
-        native = {
-            "top_class": native_top,
-            "text": f"{native_labels[native_top]} (class {native_top})",
-            "labels": native_labels,
-            "score_kind": cli_payload["score_kind"],
-            "logits": cli_logits,
-        }
-        reference = {
-            "top_class": ref_top,
-            "reference_text": f"{reference_labels[ref_top]} (class {ref_top})",
-            "labels": reference_labels,
-            "logits": reference_logits,
-        }
-        record_evidence("native", native)
-        record_evidence("reference", reference)
+        native = _record_prediction_preview(
+            "native", cli_logits, native_labels, score_kind=cli_payload["score_kind"]
+        )
+        reference = _record_prediction_preview("reference", reference_logits, reference_labels)
         _record_reference_checks(tmp_path, native, reference, max_abs_error)
         assert max_abs_error <= MAX_LOGIT_ERROR, f"max_abs_error={max_abs_error}"
+        native_top, ref_top = native["top_class"], reference["top_class"]
         assert native_top == ref_top
         assert int(c_payload["top_class"]) == ref_top
         assert int(cpp_payload["top_class"]) == ref_top
+        assert c_payload["top_label"] == cpp_payload["top_label"] == reference_labels[ref_top]
