@@ -24,12 +24,15 @@
 // against a recorded generation before being written down.
 
 #include "families/minimax_music3/runtime/tokenizer.h"
+#include "trtmc/internal/audio.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/device_tensor.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -38,6 +41,7 @@ namespace trtmc {
 // The facts the runtime cannot re-derive from the checkpoint. Field names
 // match the keys engines.bundle_config_overrides() writes.
 struct MinimaxMusic3Config {
+    std::string primary_task{"audio_generation"};
     int32_t sampling_rate{44100};
     int32_t output_channels{2};
     float frame_rate_hz{25.0F};
@@ -92,14 +96,21 @@ struct MusicGenerationConfig {
     float temperature{1.0F};
     int32_t seed{-1};
     int32_t num_steps{30};
+    bool legacy_diagnostics{false};
 };
 
-class MinimaxMusic3TextToMusicPipeline final : public IAudioGeneration {
+class MinimaxMusic3TextToMusicPipeline final : public IAudioGeneration,
+                                               public internal::IModel,
+                                               public internal::ITextToAudio {
   public:
     MinimaxMusic3TextToMusicPipeline(MinimaxMusic3Engines engines, MinimaxMusic3Config config,
                                      std::shared_ptr<ITokenizer> tokenizer);
 
     ~MinimaxMusic3TextToMusicPipeline() override;
+    const char* task() const noexcept override { return config_.primary_task.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    internal::AudioResult run(const internal::TextToAudioRequest& request,
+                              internal::ConfigView config) override;
 
     AudioResult generate_audio(const std::string& prompt,
                                const AudioGenerationConfig& cfg = {}) override;
@@ -119,8 +130,8 @@ class MinimaxMusic3TextToMusicPipeline final : public IAudioGeneration {
     };
 
     // Assemble the prompt the checkpoint expects and tokenize it.
-    std::vector<int32_t> tokenize_prompt(const std::string& caption,
-                                         const std::string& lyrics) const;
+    std::vector<int32_t> tokenize_prompt(const std::string& caption, const std::string& lyrics,
+                                         bool legacy_diagnostics) const;
 
     //: What the prompt pass leaves behind, for both guidance branches.
     struct BranchState {
@@ -138,7 +149,8 @@ class MinimaxMusic3TextToMusicPipeline final : public IAudioGeneration {
     static std::vector<int32_t> build_unconditional_ids(const std::vector<int32_t>& prompt_ids);
 
     // Print what the deterministic prompt pass produced, under TRTMC_MM3_DEBUG.
-    void report_prompt_pass(const float* hidden, const float* logits) const;
+    void report_prompt_pass(const float* hidden, const float* logits,
+                            bool legacy_diagnostics) const;
 
     // Store one frame's eight conditioning streams and its eight codes.
     void record_frame(const EmittedFrame& frame, const std::vector<int32_t>& residual,
@@ -261,6 +273,9 @@ class MinimaxMusic3TextToMusicPipeline final : public IAudioGeneration {
 
     MinimaxMusic3Engines engines_;
     MinimaxMusic3Config config_;
+    std::mutex generation_mutex_;
+    AudioResult synthesize(const std::string& lyrics, const AudioGenerationConfig& config,
+                           bool legacy_diagnostics);
     std::shared_ptr<ITokenizer> tokenizer_;
     // Widened copies of the engines' half-width outputs, kept as members so
     // a decode step does not reallocate them.

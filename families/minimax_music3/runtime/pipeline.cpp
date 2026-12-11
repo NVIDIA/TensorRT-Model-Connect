@@ -5,10 +5,12 @@
 
 #include "families/minimax_music3/runtime/pipeline.h"
 
+#include "families/minimax_music3/runtime/geometry.h"
 #include "families/minimax_music3/runtime/prompt_format.h"
 #include "trtmc/internal/config.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -59,6 +61,12 @@ constexpr const char* kVocoderInput = "latents";
 // which use -1e4 rather than -inf so the softmax stays finite.
 constexpr float kMaskedScore = -1.0e4F;
 constexpr const char* kWaveformOutput = "waveform";
+
+void validate_source_size(std::size_t lyrics, std::size_t caption) {
+    constexpr std::size_t max_source_bytes = 4 * 1024 * 1024;
+    if (lyrics > max_source_bytes || caption > max_source_bytes - lyrics)
+        throw internal::ConfigError("MiniMax-Music3 lyric and style text together exceed 4 MiB");
+}
 
 std::string layer_name(const std::string& pattern, int32_t layer) {
     const auto marker = pattern.find("{i}");
@@ -251,6 +259,8 @@ MinimaxMusic3TextToMusicPipeline::~MinimaxMusic3TextToMusicPipeline() = default;
 void MinimaxMusic3TextToMusicPipeline::bind_cache() {
     auto& lm = *engines_.language_model;
     const auto stream = lm.stream();
+    const auto layout = minimax_music3::validate_engines(engines_, config_);
+    cache_rows_ = layout.rows;
     const auto slots = static_cast<std::size_t>(config_.language_model_layers) *
                        static_cast<std::size_t>(kBranches);
     cache_k_.resize(slots);
@@ -260,45 +270,18 @@ void MinimaxMusic3TextToMusicPipeline::bind_cache() {
     hidden_scratch_.resize(static_cast<std::size_t>(kBranches));
     logits_scratch_.resize(static_cast<std::size_t>(kBranches));
 
-    // The engine knows the cache geometry it was compiled for; asking it keeps
-    // this from re-deriving a shape the builder already fixed.
-    for (int32_t layer = 0; layer < config_.language_model_layers; ++layer) {
-        for (int32_t branch = 0; branch < kBranches; ++branch) {
-            const auto index = slot(branch, layer);
-            const auto key = layer_name("cache_k_{i}", layer);
-            const auto value = layer_name("cache_v_{i}", layer);
-            if (!lm.has_input(key) || !lm.has_input(value))
-                throw std::runtime_error("language model engine is missing " + key);
-            const auto shape = lm.tensor_shape(key);
-            // The engine decides the width. A bf16 build carries a bf16 cache, and
-            // a float32 buffer would be twice the size and read as noise.
-            const auto dtype = lm.tensor_dtype(key);
-            // Rank-2 (rows, width) or rank-3 (1, rows, width): divide out the
-            // width so either layout gives the row count.
-            std::int64_t cache_elements = 1;
-            for (const auto extent : shape)
-                cache_elements *= extent;
-            const auto rows =
-                static_cast<int32_t>(cache_elements / std::max(1, config_.language_model_kv_width));
-            if (cache_rows_ == 0)
-                cache_rows_ = rows;
-            cache_k_[index] = DeviceTensor(shape, dtype, stream);
-            cache_v_[index] = DeviceTensor(shape, dtype, stream);
-            present_k_[index] = DeviceTensor(shape, dtype, stream);
-            present_v_[index] = DeviceTensor(shape, dtype, stream);
-
-            // Device memory arrives with whatever was in it. The mask should keep
-            // unwritten slots out of the scores, but zeroing costs one memset per
-            // layer and removes the question.
-            std::size_t elements = 1;
-            for (const auto extent : shape)
-                elements *= static_cast<std::size_t>(extent);
-            const std::vector<char> zeros(elements * dtype_size(dtype), 0);
-            cache_k_[index].copy_from_host(zeros.data());
-            cache_v_[index].copy_from_host(zeros.data());
-            present_k_[index].copy_from_host(zeros.data());
-            present_v_[index].copy_from_host(zeros.data());
-        }
+    const auto allocate_zeroed = [&](const minimax_music3::Shape& shape) {
+        DeviceTensor storage(shape, layout.dtype, stream);
+        if (!storage.ok() ||
+            cudaMemsetAsync(storage.data(), 0, storage.nbytes(), stream) != cudaSuccess)
+            throw std::runtime_error("MiniMax-Music3 could not initialize the decoder cache");
+        return storage;
+    };
+    for (std::size_t index = 0; index < slots; ++index) {
+        cache_k_[index] = allocate_zeroed(layout.cache);
+        cache_v_[index] = allocate_zeroed(layout.cache);
+        present_k_[index] = allocate_zeroed(layout.present);
+        present_v_[index] = allocate_zeroed(layout.present);
     }
     bind_branch(kConditional);
 }
@@ -364,11 +347,11 @@ void MinimaxMusic3TextToMusicPipeline::commit_branch(int32_t branch, int32_t pos
     // A prompt at the token cap plus a full-length generation reaches the last
     // row; one more step would write past the cache the engine was built for.
     if (position < 0 || position >= cache_rows_)
-        throw std::runtime_error("MiniMax-Music3 ran past its key/value cache at position " +
-                                 std::to_string(position) + " of " + std::to_string(cache_rows_) +
-                                 " rows; shorten the prompt or the requested frame count");
-    const auto row_bytes = static_cast<std::size_t>(config_.language_model_kv_width) *
-                           dtype_size(lm.tensor_dtype(layer_name("cache_k_{i}", 0)));
+        throw internal::ConfigError("MiniMax-Music3 ran past its key/value cache at position " +
+                                    std::to_string(position) + " of " +
+                                    std::to_string(cache_rows_) +
+                                    " rows; shorten the prompt or the requested frame count");
+    const auto row_bytes = present_k_.front().nbytes();
     const auto copy_row = [&](DeviceTensor& cache, const DeviceTensor& present) {
         const auto offset = static_cast<std::size_t>(position) * row_bytes;
         const auto status =
@@ -400,20 +383,28 @@ int32_t MinimaxMusic3TextToMusicPipeline::latent_length_for(int32_t frames) cons
     return std::max(1, static_cast<int32_t>(latent));
 }
 
-std::vector<int32_t>
-MinimaxMusic3TextToMusicPipeline::tokenize_prompt(const std::string& caption,
-                                                  const std::string& lyrics) const {
+std::vector<int32_t> MinimaxMusic3TextToMusicPipeline::tokenize_prompt(
+    const std::string& caption, const std::string& lyrics, bool legacy_diagnostics) const {
     // The model is not given raw lyrics. The caption and the lyrics go inside
     // the checkpoint's structure tokens, ending at <|audio_start|> so the first
     // generated token is audio -- see prompt_format, which was checked against
     // the reference over 410 captions and 409 lyric strings.
+    validate_source_size(lyrics.size(), caption.size());
     const auto assembled = minimax_music3::assemble_prompt(caption, lyrics);
-    auto ids = tokenizer_->encode(assembled);
-    if (static_cast<int32_t>(ids.size()) > minimax_music3::kMaxPromptTokens)
+    const auto limit =
+        static_cast<std::size_t>(std::min(cache_rows_, minimax_music3::kMaxPromptTokens));
+    const auto width = tokenizer_->max_input_bytes_per_token();
+    if (width && !assembled.empty() && (assembled.size() - 1) / width >= limit)
+        throw internal::ConfigError("MiniMax-Music3 prompt cannot fit in the decoder token budget");
+
+    auto ids = tokenizer_->encode(assembled, limit);
+    if (ids.size() > static_cast<std::size_t>(minimax_music3::kMaxPromptTokens))
         throw internal::ConfigError("MiniMax-Music3 prompt is longer than the checkpoint's budget");
 
+    if (ids.size() > static_cast<std::size_t>(cache_rows_))
+        throw internal::ConfigError("MiniMax-Music3 prompt exceeds the loaded decoder cache");
     report_stage_count("prompt_tokens", ids.size());
-    if (std::getenv("TRTMC_MM3_DEBUG") != nullptr) {
+    if (legacy_diagnostics && std::getenv("TRTMC_MM3_DEBUG") != nullptr) {
         std::cerr << "[mm3] prompt_ids";
         for (const auto id : ids)
             std::cerr << ' ' << id;
@@ -426,7 +417,8 @@ std::vector<float> MinimaxMusic3TextToMusicPipeline::collect_frame_states(
     const std::vector<int32_t>& prompt_ids, int32_t frames, const MusicGenerationConfig& cfg,
     int32_t& emitted) {
     std::vector<float> frame_hidden;
-    if (const char* injected = std::getenv("TRTMC_MM3_FRAME_HIDDEN")) {
+    if (const char* injected =
+            cfg.legacy_diagnostics ? std::getenv("TRTMC_MM3_FRAME_HIDDEN") : nullptr) {
         // Bisection aid: run the conditioning, the denoiser and the vocoder on
         // frame states produced elsewhere. It separates a fault in how the
         // codes are drawn from a fault in what is done with them.
@@ -444,7 +436,7 @@ std::vector<float> MinimaxMusic3TextToMusicPipeline::collect_frame_states(
         generate_codes(prompt_ids, frames, cfg, frame_hidden, emitted);
     }
     report_stage("frame_hidden", frame_hidden.data(), frame_hidden.size());
-    if (const char* dump = std::getenv("TRTMC_MM3_DUMP")) {
+    if (const char* dump = cfg.legacy_diagnostics ? std::getenv("TRTMC_MM3_DUMP") : nullptr) {
         // Raw float32, frame-major, for diffing against the reference's
         // frame_hiddens without a format in the way.
         std::ofstream out(dump, std::ios::binary);
@@ -497,16 +489,73 @@ void MinimaxMusic3TextToMusicPipeline::append_window(const std::vector<float>& c
                    chunk.begin() + static_cast<std::ptrdiff_t>(end));
 }
 
+namespace {
+const internal::ConfigField music_fields[] = {
+    {"description", internal::ConfigKind::String, std::string_view{},
+     "Optional musical style and arrangement. Lyrics and description share a 4 MiB UTF-8 input "
+     "budget."},
+    {"seed", internal::ConfigKind::I64, int64_t{-1},
+     "Signed int32 seed. Negative values select the fixed autoregressive default; "
+     "diffusion window i uses uint64(seed) + i modulo 2^64."},
+    {"max_new_tokens", internal::ConfigKind::I64, int64_t{0},
+     "Acoustic frame budget. Nonpositive values use the bundle default."},
+};
+
+int32_t music_integer(internal::ConfigView values, std::string_view key) {
+    const auto value = *internal::config_get<int64_t>(values, music_fields, key);
+    if (value < INT32_MIN || value > INT32_MAX)
+        throw internal::ConfigError("MiniMax-Music3 integer control exceeds its supported range");
+    return static_cast<int32_t>(value);
+}
+} // namespace
+
+std::vector<internal::TaskInstance> MinimaxMusic3TextToMusicPipeline::task_bindings() {
+    return {internal::bind<internal::ITextToAudio>(*this, music_fields)};
+}
+
+internal::AudioResult
+MinimaxMusic3TextToMusicPipeline::run(const internal::TextToAudioRequest& request,
+                                      internal::ConfigView values) {
+    internal::validate_config(music_fields, values);
+    const auto caption =
+        *internal::config_get<std::string_view>(values, music_fields, "description");
+    if ((!request.prompt.empty() && !request.prompt.data()) ||
+        (!caption.empty() && !caption.data()))
+        throw std::invalid_argument("MiniMax-Music3 requires valid lyric and caption storage");
+    // Bound the borrowed source before markdown expansion and BPE scratch storage.
+    validate_source_size(request.prompt.size(), caption.size());
+    AudioGenerationConfig cfg;
+    cfg.seed = music_integer(values, "seed");
+    cfg.max_new_tokens = music_integer(values, "max_new_tokens");
+    cfg.description = std::string(caption);
+    const auto start = std::chrono::steady_clock::now();
+    auto audio = synthesize(std::string(request.prompt), cfg, false);
+    internal::AudioResult result;
+    result.sample_rate = static_cast<uint32_t>(audio.sample_rate);
+    result.channels = static_cast<uint32_t>(audio.num_channels);
+    result.samples = std::move(audio.samples);
+    result.inference_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    return result;
+}
+
 AudioResult MinimaxMusic3TextToMusicPipeline::generate_audio(const std::string& prompt,
                                                              const AudioGenerationConfig& cfg) {
+    return synthesize(prompt, cfg, true);
+}
+
+AudioResult MinimaxMusic3TextToMusicPipeline::synthesize(const std::string& prompt,
+                                                         const AudioGenerationConfig& cfg,
+                                                         bool legacy_diagnostics) {
+    std::lock_guard<std::mutex> lock(generation_mutex_);
     if (!tokenizer_)
         throw std::runtime_error("MiniMax-Music3 needs a tokenizer to read its prompt");
 
-    const auto prompt_ids = tokenize_prompt(cfg.description, prompt);
+    const auto prompt_ids = tokenize_prompt(cfg.description, prompt, legacy_diagnostics);
     const int32_t requested = std::min(
         config_.max_frames, cfg.max_new_tokens > 0 ? cfg.max_new_tokens : config_.max_audio_frames);
     const MusicGenerationConfig generation{config_.top_k, config_.temperature, cfg.seed,
-                                           config_.default_inference_steps};
+                                           config_.default_inference_steps, legacy_diagnostics};
 
     int32_t emitted = 0;
     const auto frame_hidden = collect_frame_states(prompt_ids, requested, generation, emitted);
@@ -558,6 +607,9 @@ AudioResult MinimaxMusic3TextToMusicPipeline::generate_audio(const std::string& 
     result.sample_rate = config_.sampling_rate;
     // Interleaved PCM: num_samples counts total scalar samples, not frames.
     result.num_channels = config_.output_channels;
+    if (config_.sampling_rate <= 0 || config_.output_channels <= 0 || samples.size() > INT32_MAX ||
+        samples.empty() || samples.size() % config_.output_channels != 0)
+        throw std::runtime_error("MiniMax-Music3 returned invalid interleaved audio");
     result.num_samples = static_cast<int32_t>(samples.size());
     result.samples = std::move(samples);
     return result;
@@ -568,6 +620,11 @@ const float* MinimaxMusic3TextToMusicPipeline::decode_step(int32_t branch, int32
                                                            const float** hidden_out,
                                                            const float* frame_embed) {
     auto& lm = *engines_.language_model;
+    if (position < 0 || position >= cache_rows_)
+        throw internal::ConfigError("MiniMax-Music3 exceeded the decoder cache row capacity");
+    if (token_id < 0 || token_id >= config_.language_model_vocab_size)
+        throw std::invalid_argument(
+            "MiniMax-Music3 token ID lies outside the language model vocabulary");
     bind_branch(branch);
 
     // The mask is additive, not multiplicative: add_2d_mask_to_4d takes scores
@@ -583,10 +640,7 @@ const float* MinimaxMusic3TextToMusicPipeline::decode_step(int32_t branch, int32
     // Marking [0, position] visible instead -- as an earlier revision did --
     // exposes one unwritten row and hides the current token, so every step
     // attends to zeros and the model never sees what it is decoding.
-    const auto mask_shape = lm.tensor_shape(kAttentionMaskInput);
-    const auto mask_length = static_cast<std::size_t>(mask_shape.back());
-    if (mask_length == 0)
-        throw std::runtime_error("language model engine declares an empty attention mask");
+    const auto mask_length = static_cast<std::size_t>(cache_rows_) + 1;
     std::vector<float> mask(mask_length, kMaskedScore);
     const auto written = std::min<std::size_t>(static_cast<std::size_t>(position), mask_length - 1);
     std::fill(mask.begin(), mask.begin() + static_cast<std::ptrdiff_t>(written), 0.0F);
@@ -612,14 +666,11 @@ const float* MinimaxMusic3TextToMusicPipeline::decode_step(int32_t branch, int32
         Tensor{mask.data(), {1, static_cast<int64_t>(mask_length)}, DType::kFloat32};
 
     auto outputs = lm.forward(inputs);
-    const auto logits = outputs.find(kLogitsOutput);
-    if (logits == outputs.end())
-        throw std::runtime_error("language model engine produced no logits");
-    const auto hidden = outputs.find(kHiddenStatesOutput);
-    if (hidden == outputs.end())
-        throw std::runtime_error("language model engine produced no hidden_state");
+    const auto* hidden = minimax_music3::host_output(outputs, kHiddenStatesOutput,
+                                                     {1, config_.language_model_hidden_size},
+                                                     lm.tensor_dtype(kHiddenStatesOutput));
     auto& scratch = hidden_scratch_[static_cast<std::size_t>(branch)];
-    widen_into(hidden->second, scratch);
+    widen_into(*hidden, scratch);
     *hidden_out = scratch.data();
 
     // Copy the logits out before the next forward reuses the engine's output
@@ -628,7 +679,10 @@ const float* MinimaxMusic3TextToMusicPipeline::decode_step(int32_t branch, int32
     // every draw came from the branch that conditions on the CFG token -- the
     // one with no lyrics in it.
     auto& scores = logits_scratch_[static_cast<std::size_t>(branch)];
-    widen_into(logits->second, scores);
+    widen_into(*minimax_music3::host_output(outputs, kLogitsOutput,
+                                            {1, config_.language_model_vocab_size},
+                                            lm.tensor_dtype(kLogitsOutput)),
+               scores);
 
     commit_branch(branch, position);
     return scores.data();
@@ -661,10 +715,10 @@ void MinimaxMusic3TextToMusicPipeline::sample_residual_codes(const DepthStep& st
                                            DType::kFloat32};
         inputs[kDepthCodesInput] = Tensor{codes.data(), {1, config_.num_codebooks}, DType::kInt32};
         auto outputs = depth.forward(inputs);
-        const auto logits = outputs.find(kLogitsOutput);
-        if (logits == outputs.end())
-            throw std::runtime_error("depth decoder produced no logits");
-        widen_into(logits->second, depth_conditional_);
+        const minimax_music3::Shape logits_shape{1, residual, config_.audio_vocab_size};
+        const auto logits_dtype = depth.tensor_dtype(kLogitsOutput);
+        widen_into(*minimax_music3::host_output(outputs, kLogitsOutput, logits_shape, logits_dtype),
+                   depth_conditional_);
 
         // The depth decoder is guided too, at the same scale as the language
         // model's draw.
@@ -673,10 +727,9 @@ void MinimaxMusic3TextToMusicPipeline::sample_residual_codes(const DepthStep& st
                                                          {1, 1, config_.language_model_hidden_size},
                                                          DType::kFloat32};
         auto unconditional_outputs = depth.forward(unconditional_inputs);
-        const auto unconditional_logits = unconditional_outputs.find(kLogitsOutput);
-        if (unconditional_logits == unconditional_outputs.end())
-            throw std::runtime_error("depth decoder produced no logits");
-        widen_into(unconditional_logits->second, depth_unconditional_);
+        widen_into(*minimax_music3::host_output(unconditional_outputs, kLogitsOutput, logits_shape,
+                                                logits_dtype),
+                   depth_unconditional_);
 
         const auto offset =
             static_cast<std::size_t>(codebook) * static_cast<std::size_t>(config_.audio_vocab_size);
@@ -697,10 +750,13 @@ void MinimaxMusic3TextToMusicPipeline::sample_residual_codes(const DepthStep& st
         // the last one is kept: every earlier pass saw fewer codes, so its
         // states are of a shorter prefix than the frame the encoder wants.
         if (codebook + 1 == residual) {
-            const auto depth = outputs.find(kDepthHiddenOutput);
-            if (depth == outputs.end())
-                throw std::runtime_error("depth decoder produced no depth_hidden");
-            widen_into(depth->second, depth_scratch_);
+            // The TRT backend reuses a named host buffer on every forward. Capture
+            // the most recent depth state before the final frame-embedding pass.
+            widen_into(
+                *minimax_music3::host_output(unconditional_outputs, kDepthHiddenOutput,
+                                             {1, residual, config_.language_model_hidden_size},
+                                             depth.tensor_dtype(kDepthHiddenOutput)),
+                depth_scratch_);
             std::copy(depth_scratch_.begin(), depth_scratch_.end(), depth_hidden_out);
         }
     }
@@ -715,10 +771,10 @@ void MinimaxMusic3TextToMusicPipeline::sample_residual_codes(const DepthStep& st
         final_inputs[kDepthCodesInput] =
             Tensor{codes.data(), {1, config_.num_codebooks}, DType::kInt32};
         auto final_outputs = depth.forward(final_inputs);
-        const auto embed = final_outputs.find(kFrameEmbedOutput);
-        if (embed == final_outputs.end())
-            throw std::runtime_error("depth decoder produced no frame_embed");
-        widen_into(embed->second, frame_embed_);
+        widen_into(*minimax_music3::host_output(final_outputs, kFrameEmbedOutput,
+                                                {1, 1, config_.language_model_hidden_size},
+                                                depth.tensor_dtype(kFrameEmbedOutput)),
+                   frame_embed_);
     }
 
     rng_state = rng();
@@ -749,8 +805,8 @@ MinimaxMusic3TextToMusicPipeline::prime_caches(const std::vector<int32_t>& promp
     return position;
 }
 
-void MinimaxMusic3TextToMusicPipeline::report_prompt_pass(const float* hidden,
-                                                          const float* logits) const {
+void MinimaxMusic3TextToMusicPipeline::report_prompt_pass(const float* hidden, const float* logits,
+                                                          bool legacy_diagnostics) const {
     // The prompt pass is deterministic on both sides, so this is where an
     // engine or a binding is compared against a reference without sampling in
     // the way. It is what located the attention mask fault and the aliased
@@ -759,7 +815,7 @@ void MinimaxMusic3TextToMusicPipeline::report_prompt_pass(const float* hidden,
         return;
 
     const auto width = static_cast<std::size_t>(config_.language_model_hidden_size);
-    if (const char* dump = std::getenv("TRTMC_MM3_PROMPT_DUMP")) {
+    if (const char* dump = legacy_diagnostics ? std::getenv("TRTMC_MM3_PROMPT_DUMP") : nullptr) {
         std::ofstream out(dump, std::ios::binary);
         out.write(reinterpret_cast<const char*>(hidden),
                   static_cast<std::streamsize>(width * sizeof(float)));
@@ -895,7 +951,7 @@ MinimaxMusic3TextToMusicPipeline::generate_codes(const std::vector<int32_t>& pro
     if (conditional == nullptr)
         throw std::runtime_error("MiniMax-Music3 was given an empty prompt");
 
-    report_prompt_pass(frame_hidden, conditional);
+    report_prompt_pass(frame_hidden, conditional, cfg.legacy_diagnostics);
 
     const MusicGenerationConfig draw = sampling_config(cfg);
 
@@ -931,7 +987,8 @@ MinimaxMusic3TextToMusicPipeline::generate_codes(const std::vector<int32_t>& pro
                                     frame_embed_.data());
         ++position;
     }
-    report_semantic_codes(codes, emitted);
+    if (cfg.legacy_diagnostics)
+        report_semantic_codes(codes, emitted);
     report_stage_count("frames_emitted", static_cast<std::size_t>(emitted));
     if (emitted == 0)
         throw std::runtime_error("MiniMax-Music3 emitted no frames");
@@ -962,11 +1019,12 @@ MinimaxMusic3TextToMusicPipeline::encode_condition(const std::vector<float>& fra
     inputs[kConditionInput] =
         Tensor{window.data(), {1, frames, static_cast<int64_t>(width)}, DType::kFloat32};
     auto outputs = encoder.forward(inputs);
-    const auto condition = outputs.find(kConditionOutput);
-    if (condition == outputs.end())
-        throw std::runtime_error("condition encoder produced no condition");
-    const auto count = condition->second.numel();
-    const auto* values = static_cast<const float*>(condition->second.data);
+    const auto* condition = minimax_music3::host_output(
+        outputs, kConditionOutput, {1, config_.chunk_latent_length, config_.condition_dim},
+        DType::kFloat32);
+    const auto count =
+        static_cast<std::size_t>(config_.chunk_latent_length) * config_.condition_dim;
+    const auto* values = static_cast<const float*>(condition->data);
     return std::vector<float>(values, values + count);
 }
 
@@ -1007,11 +1065,9 @@ void MinimaxMusic3TextToMusicPipeline::guide_velocity(ITrtModule& dit, TensorMap
     inputs[kDitConditionInput] =
         Tensor{silent.data(), {1, latent_length, config_.condition_dim}, DType::kFloat32};
     auto outputs = dit.forward(inputs);
-    const auto unconditional = outputs.find(kVelocityOutput);
-    if (unconditional == outputs.end())
-        throw std::runtime_error("diffusion transformer produced no velocity");
-
-    const auto* base = static_cast<const float*>(unconditional->second.data);
+    const auto* velocity = minimax_music3::host_output(
+        outputs, kVelocityOutput, {1, config_.latent_channels, latent_length}, DType::kFloat32);
+    const auto* base = static_cast<const float*>(velocity->data);
     for (std::size_t element = 0; element < guided.size(); ++element)
         guided[element] =
             base[element] + config_.guidance_scale * (guided[element] - base[element]);
@@ -1058,10 +1114,9 @@ std::vector<float> MinimaxMusic3TextToMusicPipeline::denoise_window(
         inputs[kTimestepInput] = Tensor{timestep.data(), {1, 1, 1}, DType::kFloat32};
 
         auto outputs = dit.forward(inputs);
-        const auto velocity = outputs.find(kVelocityOutput);
-        if (velocity == outputs.end())
-            throw std::runtime_error("diffusion transformer produced no velocity");
-        const auto* conditional = static_cast<const float*>(velocity->second.data);
+        const auto* velocity = minimax_music3::host_output(
+            outputs, kVelocityOutput, {1, config_.latent_channels, latent_length}, DType::kFloat32);
+        const auto* conditional = static_cast<const float*>(velocity->data);
         std::vector<float> guided(conditional, conditional + count);
 
         guide_velocity(dit, inputs, condition, latent_length, guided);
@@ -1091,11 +1146,11 @@ MinimaxMusic3TextToMusicPipeline::decode_waveform(const std::vector<float>& late
                                    {1, config_.latent_channels, latent_length},
                                    DType::kFloat32};
     auto outputs = vocoder.forward(inputs);
-    const auto waveform = outputs.find(kWaveformOutput);
-    if (waveform == outputs.end())
-        throw std::runtime_error("vocoder produced no waveform");
-    const auto count = waveform->second.numel();
-    const auto* values = static_cast<const float*>(waveform->second.data);
+    const auto sample_count = std::int64_t{latent_length} * config_.latent_hop_length;
+    const auto* waveform = minimax_music3::host_output(
+        outputs, kWaveformOutput, {1, config_.output_channels, sample_count}, DType::kFloat32);
+    const auto count = static_cast<std::size_t>(sample_count) * config_.output_channels;
+    const auto* values = static_cast<const float*>(waveform->data);
 
     // The engine emits (1, channels, samples); the audio result is
     // interleaved, so the two streams are woven here.

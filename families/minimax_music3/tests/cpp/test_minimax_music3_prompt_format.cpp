@@ -19,6 +19,8 @@
 // =============================================================================
 
 #include "families/minimax_music3/runtime/prompt_format.h"
+#include "families/minimax_music3/runtime/tokenizer.h"
+#include "trtmc/internal/config.h"
 
 #include <iostream>
 #include <string>
@@ -56,6 +58,12 @@ void test_caption_rewrites_special_tags() {
 void test_caption_strips_markdown() {
     check_equal(clean_caption("## Heading"), "Heading", "atx heading");
     check_equal(clean_caption("- item"), "item", "bullet");
+    const std::string long_word(65536, 'a');
+    check_equal(clean_caption("**" + long_word + "**"), long_word, "long emphasized content");
+    const std::string nested(32768, '*');
+    check_equal(clean_caption(nested + long_word + nested), long_word, "nested emphasis");
+    check_equal(normalize_lyrics("[" + long_word + "]"), "[start]\n[" + long_word + "]",
+                "long structure tag");
     check_equal(clean_caption("**bold**"), "bold", "bold");
     check_equal(clean_caption("*italic*"), "italic", "italic");
     check_equal(clean_caption("a\n\n\nb"), "a\nb", "blank runs collapse");
@@ -114,6 +122,27 @@ void test_assembled_prompt_survives_an_empty_caption() {
           "the prompt still ends at <|audio_start|>");
 }
 
+void test_ranked_bpe_and_token_budget() {
+    const std::string json = R"({
+        "model":{"vocab":{"a":0,"b":1,"ab":2,"aba":3,"|":4},"merges":["ab a","a b"]},
+        "added_tokens":[{"content":"|","id":4,"special":false}]
+    })";
+    const auto tokenizer = trtmc::CreateBpeTokenizer(json.data(), json.size());
+    check(tokenizer->max_input_bytes_per_token() == 0, "incomplete vocabulary may drop bytes");
+    // After the first a+b, an ab+a candidate has a better rank. The remaining
+    // a+b occurrences still belong to the current round and must be merged first.
+    const std::vector<int32_t> expected{2, 2, 4, 3};
+    check(tokenizer->encode("abab|aba", 4) == expected, "ranked merge rounds preserve token IDs");
+    bool rejected = false;
+    try {
+        (void)tokenizer->encode("abab|aba", 3);
+    } catch (const trtmc::internal::ConfigError&) {
+        rejected = true;
+    }
+    check(rejected, "token budget is shared across added-token segments");
+    check(tokenizer->encode("abab|aba", 4) == expected, "budget resets each request");
+}
+
 void test_sampling_constants_match_the_reference() {
     using namespace trtmc::minimax_music3;
     // These decide what a draw may land on. An unmasked draw over the whole
@@ -139,6 +168,7 @@ int main() {
     test_assembled_prompt_carries_the_structure();
     test_assembled_prompt_survives_an_empty_caption();
     test_sampling_constants_match_the_reference();
+    test_ranked_bpe_and_token_budget();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " MiniMax-Music3 prompt format test(s) failed\n";
