@@ -21,6 +21,9 @@ def verify_prompt_parity(runner, checkpoint, temporary_directory):
         "<s> P&eacute;rez &copy; and &#x80;",
         "Nested &amp;amp;amp;amp;amp;amp; and &#x110000;",
         "hello <pad> world <extra_id_42> </s>",
+        "hello<pad>world a<extra_id_1>b x</s>",
+        "é™\u0301",
+        "&amp;amp;amp;amp;amp;\n<b>\n&amp;amp;amp;amp;amp;",
         "The white boat is on the water. " * 95,
         "A red rubber ball is rolling from the left side of a light wooden tabletop toward the right.",
         "A white sailboat glides across a calm blue lake with green mountains in the background.",
@@ -46,3 +49,15 @@ def verify_prompt_parity(runner, checkpoint, temporary_directory):
     assert len(native) == len(expected)
     for i, (actual, target) in enumerate(zip(native, expected, strict=True)):
         assert actual == target, f"AnyFlow prompt parity case {i}: {actual!r} != {target!r}"
+
+    malformed = prompt_tables()
+    malformed["characters"].update({"65": "A", "065": "B"})
+    tables.write_text(json.dumps(malformed, ensure_ascii=True), encoding="utf-8")
+    rejected = subprocess.run(
+        [str(runner), str(checkpoint / "tokenizer/spiece.model"), str(tables)],
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert rejected.returncode == 1 and "Invalid AnyFlow prompt code point" in rejected.stderr

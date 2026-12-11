@@ -95,7 +95,7 @@ def _source(path, height, width, fps):
     )
 
 
-def _reference(checkpoint, manifest, case, prompt_file, source):
+def _reference(checkpoint, manifest, case, prompt_file, source, initial_latents=None):
     import numpy as np
     import torch
     from diffusers import AnyFlowPipeline, AutoencoderKLWan
@@ -142,6 +142,7 @@ def _reference(checkpoint, manifest, case, prompt_file, source):
             generator=torch.Generator("cpu").manual_seed(case["seed"]),
             guidance_scale=1.0,
             video=video,
+            latents=initial_latents,
             output_type="np",
         ).frames[0]
         return np.asarray(frames)
@@ -159,6 +160,88 @@ def _save_video(frames, path, fps):
     images[0].save(
         path, save_all=True, append_images=images[1:], duration=round(1000 / fps), loop=0
     )
+
+
+def _check_supplied_latents(command, checkpoint, manifest, case, prompt_file, tmp_path, seeded):
+    import numpy as np
+    import torch
+
+    frames, height, width, _ = seeded.shape
+    layout = (1, 16, (frames - 1) // 4 + 1, height // 8, width // 8)
+    noise = torch.randn(layout, generator=torch.Generator("cpu").manual_seed(case["seed"] + 1))
+    packed = noise.permute(0, 2, 1, 3, 4).contiguous().numpy()
+    supplied = tmp_path / "initial-latents.f32"
+    packed.tofile(supplied)
+    record_evidence("inputs", {"prompt_file": prompt_file, "initial_latents": supplied})
+    native_raw = tmp_path / "supplied-native.f32"
+    command = [*command]
+    command[8] = str(native_raw)
+
+    rejected_file = tmp_path / "rejected-latents.f32"
+    np.zeros(1, dtype=np.float32).tofile(rejected_file)
+    rejected = subprocess.run(
+        [*command, str(rejected_file)], capture_output=True, text=True, timeout=120
+    )
+    assert rejected.returncode != 0 and "initial latent count" in rejected.stderr
+    for invalid in (np.nan, np.inf, -np.inf, np.float32(3.4e38)):
+        bad = packed.copy()
+        bad.flat[0] = invalid
+        bad.tofile(rejected_file)
+        rejected = subprocess.run(
+            [*command, str(rejected_file)], capture_output=True, text=True, timeout=120
+        )
+        assert rejected.returncode != 0 and "within BF16 range" in rejected.stderr
+
+    subprocess.run([*command, str(supplied)], check=True, timeout=3600)
+    native = np.fromfile(native_raw, dtype=np.float32).reshape(seeded.shape)
+    reference = _reference(checkpoint, manifest, case, prompt_file, None, noise)
+    assert reference.shape == native.shape
+    assert np.isfinite(native).all() and np.isfinite(reference).all()
+
+    native_clip = tmp_path / "supplied-native.gif"
+    reference_clip = tmp_path / "supplied-reference.gif"
+    _save_video(native, native_clip, case["fps"])
+    _save_video(reference, reference_clip, case["fps"])
+    record_evidence("native", {"supplied_latents_video": native_clip})
+    record_evidence("reference", {"supplied_latents_video": reference_clip})
+
+    def minimum_psnr(candidate):
+        mse = np.mean((candidate.astype(np.float64) - reference) ** 2, axis=(1, 2, 3))
+        return float(np.min(-10 * np.log10(np.maximum(mse, 1e-12))))
+
+    # Evaluate the original seeded run as the ignored-input negative control
+    # over the same 17 output frames as the supplied-latent reference.
+    threshold = 24.0
+    healthy, ignored = minimum_psnr(native), minimum_psnr(seeded)
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Video from the supplied initial latents",
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": native_clip,
+            "reference": reference_clip,
+            "checks": [
+                {
+                    "name": "supplied_min_frame_psnr",
+                    "scope": "independent_reference",
+                    "actual": healthy,
+                    "operator": ">=",
+                    "expected": threshold,
+                    "passed": healthy >= threshold,
+                },
+                {
+                    "name": "ignored_latents_control_min_frame_psnr",
+                    "scope": "independent_reference",
+                    "actual": ignored,
+                    "operator": "<=",
+                    "expected": threshold,
+                    "passed": ignored <= threshold,
+                },
+            ],
+        },
+    )
+    assert healthy >= threshold and ignored <= threshold, (healthy, ignored)
 
 
 @pytest.mark.e2e
@@ -233,25 +316,24 @@ def test_e2e(case_name, tmp_path, request):
         )
     output = tmp_path / "native.f32"
     with evidence_stage("native"):
-        subprocess.run(
-            [
-                str(runner),
-                str(bundle),
-                str(runtime_root),
-                str(prompt_file),
-                str(source) if source else "-",
-                str(case["seed"]),
-                str(case["num_steps"]),
-                str(case["fps"]),
-                str(output),
-            ],
-            check=True,
-            timeout=3600,
-        )
+        command = [
+            str(runner),
+            str(bundle),
+            str(runtime_root),
+            str(prompt_file),
+            str(source) if source else "-",
+            str(case["seed"]),
+            str(case["num_steps"]),
+            str(case["fps"]),
+            str(output),
+            str(width),
+            str(height),
+            str(frames),
+        ]
+        subprocess.run(command, check=True, timeout=3600)
     native = np.fromfile(output, dtype=np.float32).reshape(frames, height, width, 3)
     with evidence_stage("reference"):
         reference = _reference(checkpoint, manifest, case, prompt_file, source)
-
     assert reference.shape == native.shape
     assert np.isfinite(native).all() and np.isfinite(reference).all()
     assert 0.0 <= native.min() <= native.max() <= 1.0
@@ -290,3 +372,5 @@ def test_e2e(case_name, tmp_path, request):
         },
     )
     assert minimum_psnr >= minimum_required, f"Minimum frame PSNR {minimum_psnr:.2f} dB"
+    if source is None:
+        _check_supplied_latents(command, checkpoint, manifest, case, prompt_file, tmp_path, native)

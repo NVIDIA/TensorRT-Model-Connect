@@ -20,7 +20,10 @@ def _icu_pattern(pattern: str) -> str:
             comment = char != "\n"
             continue
         if escaped:
-            result.append(char)
+            if not in_class and char in ("w", "s"):
+                result[-1] = {"w": r"[\p{L}\p{N}_]", "s": r"[\p{White_Space}\u001c-\u001f]"}[char]
+            else:
+                result.append(char)
             escaped = False
             continue
         if char == "\\":

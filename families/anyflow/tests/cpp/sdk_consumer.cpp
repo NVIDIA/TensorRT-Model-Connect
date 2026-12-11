@@ -18,9 +18,9 @@
 #include <stb_image.h>
 
 int main(int argc, char** argv) {
-    if (argc != 9) {
+    if (argc != 12 && argc != 13) {
         std::cerr << "Usage: anyflow BUNDLE RUNTIME PROMPT_FILE SOURCE_GIF_OR_DASH SEED STEPS FPS "
-                     "RESULT\n";
+                     "RESULT WIDTH HEIGHT FRAMES [INITIAL_LATENTS]\n";
         return 2;
     }
     try {
@@ -38,8 +38,21 @@ int main(int argc, char** argv) {
         options.runtime_root = argv[2];
         auto model = trtmc::Model::load(argv[1], options);
         const auto output = [&]() {
-            if (std::string_view(argv[4]) == "-")
-                return model.task<trtmc::TextToVideo>().run({prompt}, config);
+            if (std::string_view(argv[4]) == "-") {
+                std::vector<float> latents;
+                if (argc == 13) {
+                    std::ifstream raw(argv[12], std::ios::binary | std::ios::ate);
+                    const auto size = raw.tellg();
+                    if (size <= 0 || size % sizeof(float) || size > 16 * 1024 * 1024)
+                        throw std::runtime_error("invalid initial latent file");
+                    latents.resize(static_cast<std::size_t>(size) / sizeof(float));
+                    raw.seekg(0);
+                    if (!raw.read(reinterpret_cast<char*>(latents.data()), size))
+                        throw std::runtime_error("could not read initial latents");
+                }
+                return model.task<trtmc::TextToVideo>().run(
+                    {prompt, {latents.data(), latents.size()}}, config);
+            }
             std::ifstream source_file(argv[4], std::ios::binary);
             const std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(source_file)),
                                                    {});
@@ -73,11 +86,15 @@ int main(int argc, char** argv) {
         std::ofstream stream(argv[8], std::ios::binary);
         const auto frames = output.frames();
         const auto timestamps = output.timestamps_seconds();
-        if (frames.empty() || timestamps.size() != frames.size())
+        const auto width = std::stoul(argv[9]);
+        const auto height = std::stoul(argv[10]);
+        const auto count = std::stoul(argv[11]);
+        if (frames.size() != count || timestamps.size() != count)
             throw std::runtime_error("invalid SDK video result");
         for (std::size_t i = 0; i < frames.size(); ++i) {
             const auto& frame = frames[i];
-            if (!frame.pixels || frame.channels != 3 ||
+            if (!frame.pixels || frame.channels != 3 || frame.width != width ||
+                frame.height != height || frame.pixel_count != width * height * 3 ||
                 timestamps[i] != static_cast<double>(i) / fps)
                 throw std::runtime_error("invalid SDK frame");
             stream.write(reinterpret_cast<const char*>(frame.pixels),

@@ -76,9 +76,10 @@ def test_spatial_attention_uses_float32_scores_at_checkpoint_key_count():
         q = network.add_input("query", trt.float32, q_shape)
         k = network.add_input("key", trt.float32, kv_shape)
         v = network.add_input("value", trt.float32, kv_shape)
-        query = torch.full(q_shape, 20.0, device="cuda")
-        key = torch.full(kv_shape, 20.0, device="cuda")
-        key[:, :, 0, :] += 2.0
+        query = torch.ones(q_shape, device="cuda")
+        key = torch.zeros(kv_shape, device="cuda")
+        key[:, :, :2, 0] = 16384.0
+        key[:, :, 0, 1] = 1.0
         value = torch.ones(kv_shape, device="cuda")
         value[:, :, 0, :] += 1.0
         output = _spatial_attention_fp32(network, q, k, v)
@@ -87,7 +88,7 @@ def test_spatial_attention_uses_float32_scores_at_checkpoint_key_count():
 
     engine, inputs = _engine(trt, build)
     result = _execute(torch, engine, inputs, (1, 1, 1, 384), torch.float32)
-    torch.testing.assert_close(result, torch.full_like(result, 2.0))
+    torch.testing.assert_close(result, torch.full_like(result, 1.0 + 1.0 / (1.0 + np.exp(-1.0))))
 
 
 @pytest.mark.gpu
@@ -137,3 +138,26 @@ def test_query_scale_rounds_at_the_bfloat16_boundary_only():
     engine, inputs = _engine(trt, build)
     result = _execute(torch, engine, inputs, (1, 1), torch.bfloat16)
     assert result.item() == 0.314453125
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("emit_caches", [False, True])
+def test_vae_first_frame_exports_only_needed_caches(emit_caches):
+    import tensorrt as trt
+
+    from families.anyflow.vae_builder import _VaeGraph
+
+    class TestGraph(_VaeGraph):
+        def weights(self, name, shape):
+            return np.ones(shape, dtype=np.float32)
+
+    logger = trt.Logger(trt.Logger.ERROR)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    graph = TestGraph(network, {}, decode_first=True, emit_caches=emit_caches)
+    source = network.add_input("input", trt.float32, (1, 1, 1, 4, 4))
+    decoded = graph.cached_conv(source, "conv", 1, (3, 3, 3))
+    assert tuple(decoded.shape) == (1, 1, 1, 4, 4)
+    assert network.num_outputs == int(emit_caches)
+    if emit_caches:
+        assert network.get_output(0).name == "next_cache_0"

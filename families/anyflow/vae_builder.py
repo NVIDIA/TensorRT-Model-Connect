@@ -27,12 +27,18 @@ def _spatial_attention_fp32(network, q, k, v):
 
 
 class _VaeGraph(_Graph):
-    def __init__(self, network, readers, *, decode_first=None):
+    def __init__(self, network, readers, *, decode_first=None, emit_caches=True):
         super().__init__(network, readers)
         self.decode_first = decode_first
         self.cache_count = 0
+        self.emit_caches = emit_caches
 
     def cached_conv(self, values, name, channels, kernel, *, skip=False):
+        if not self.emit_caches:
+            if skip:
+                return values
+            spatial = tuple((size - 1) // 2 for size in kernel[1:])
+            return self.conv(values, name, channels, kernel, pre=(2, *spatial), post=(0, *spatial))
         _, in_channels, frames, height, width = values.shape
         shape = (1, in_channels, 2, height, width)
         slot = self.cache_count
@@ -269,7 +275,9 @@ def build_vae(
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
     with open_weights(checkpoint, "diffusion_pytorch_model") as readers:
         validate_vae_tensors(readers)
-        graph = _VaeGraph(network, readers, decode_first=decode_first)
+        graph = _VaeGraph(
+            network, readers, decode_first=decode_first, emit_caches=profile.frames > 1
+        )
         if prefix_frames is None:
             output = graph.decode(profile)
             output.name = "decoded_video"

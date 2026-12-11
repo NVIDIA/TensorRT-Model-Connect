@@ -253,7 +253,7 @@ class Pipeline final : public internal::IModel,
 
     internal::VideoResult run(const internal::TextToVideoRequest& request,
                               internal::ConfigView config) override {
-        return generate(request.prompt, nullptr, config);
+        return generate(request.prompt, nullptr, config, request.initial_latents);
     }
 
     internal::VideoResult run(const internal::VideoTextToVideoEditRequest& request,
@@ -381,7 +381,8 @@ class Pipeline final : public internal::IModel,
     }
 
     internal::VideoResult generate(std::string_view prompt, const internal::VideoView* source,
-                                   internal::ConfigView config) {
+                                   internal::ConfigView config,
+                                   Span<const float> initial_latents = {}) {
         const auto start = Clock::now();
         std::lock_guard lock(mutex_);
         const Span<const ConfigField> fields{kFields.data(), kFields.size()};
@@ -395,15 +396,28 @@ class Pipeline final : public internal::IModel,
         if (edit_ != (source != nullptr))
             throw std::invalid_argument("AnyFlow request does not match its bundle task");
 
+        const auto shape = profile_.latent_shape();
+        if (!initial_latents.empty()) {
+            if (initial_latents.size() != elements(shape))
+                throw std::invalid_argument(
+                    "AnyFlow initial latent count does not match the bundle");
+            constexpr float max_bf16 = 0x1.fep127F;
+            if (std::any_of(initial_latents.begin(), initial_latents.end(), [](float value) {
+                    return !std::isfinite(value) || std::abs(value) > max_bf16;
+                }))
+                throw std::invalid_argument(
+                    "AnyFlow initial latents must be finite and within BF16 range");
+        }
         auto context = encode_prompt(prompt);
         auto prefix = source ? encode_prefix(*source) : std::vector<float>{};
-        const auto shape = profile_.latent_shape();
         const auto plane = static_cast<std::size_t>(shape[2] * shape[3]);
         const auto frames = static_cast<std::size_t>(shape[0]);
         const auto frame_values = kLatentChannels * plane;
         const auto prefix_latents = prefix.size() / frame_values;
         std::vector<float> latents(elements(shape));
-        {
+        if (!initial_latents.empty()) {
+            std::copy(initial_latents.begin(), initial_latents.end(), latents.begin());
+        } else {
             std::vector<float> channel_first(latents.size());
             TorchCpuGenerator(static_cast<uint32_t>(seed))
                 .normal(channel_first.data(), channel_first.size());

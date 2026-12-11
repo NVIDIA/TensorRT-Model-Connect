@@ -252,7 +252,7 @@ PromptCleaner::PromptCleaner(std::string_view serialized) : tables_(std::make_un
         uint32_t codepoint = 0;
         const auto result = std::from_chars(key.data(), key.data() + key.size(), codepoint);
         if (result.ec != std::errc{} || result.ptr != key.data() + key.size() ||
-            codepoint > 0x10FFFFU)
+            codepoint > 0x10FFFFU || key != std::to_string(codepoint))
             throw std::runtime_error("Invalid AnyFlow prompt code point");
         tables_->characters.emplace(codepoint, value.get<std::string>());
     }
@@ -276,7 +276,25 @@ std::string PromptCleaner::clean(std::string_view prompt) const {
     if (prompt.size() > 16384 || prompt.find('\0') != std::string_view::npos)
         throw std::invalid_argument("AnyFlow prompt contains a NUL or exceeds 16384 bytes");
     validate_utf8(prompt);
-    const bool fix_entities = prompt.find('<') == std::string_view::npos;
+    std::string cleaned;
+    bool fix_entities = true;
+    while (!prompt.empty()) {
+        const auto newline = prompt.find('\n');
+        const auto size = newline == std::string_view::npos ? prompt.size() : newline + 1;
+        const auto segment = prompt.substr(0, size);
+        // ftfy disables automatic entity decoding from the first HTML segment onward.
+        fix_entities = fix_entities && segment.find('<') == std::string_view::npos;
+        cleaned += clean_segment(segment, fix_entities);
+        if (cleaned.size() > 65536)
+            throw std::invalid_argument("AnyFlow normalized prompt exceeds 65536 bytes");
+        prompt.remove_prefix(size);
+    }
+    const auto unescaped = unescape(cleaned, tables_->html_entities, tables_->controls, false);
+    return collapse_whitespace(
+        unescape(unescaped, tables_->html_entities, tables_->controls, false));
+}
+
+std::string PromptCleaner::clean_segment(std::string_view prompt, bool fix_entities) const {
     std::string text(prompt);
     UErrorCode error = U_ZERO_ERROR;
     const auto* nfc = icu::Normalizer2::getNFCInstance(error);
@@ -323,9 +341,7 @@ std::string PromptCleaner::clean(std::string_view prompt) const {
             if (fix_entities &&
                 unescape(text, tables_->ftfy_entities, tables_->controls, true) != text)
                 continue;
-            const auto unescaped = unescape(text, tables_->html_entities, tables_->controls, false);
-            return collapse_whitespace(
-                unescape(unescaped, tables_->html_entities, tables_->controls, false));
+            return text;
         }
         text = std::move(fixed);
         if (text.size() > 65536)

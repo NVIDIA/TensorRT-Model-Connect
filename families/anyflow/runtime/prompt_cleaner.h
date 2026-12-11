@@ -19,6 +19,7 @@ class PromptCleaner {
     std::string clean(std::string_view prompt) const;
 
   private:
+    std::string clean_segment(std::string_view segment, bool fix_entities) const;
     struct Tables;
     std::unique_ptr<Tables> tables_;
 };
