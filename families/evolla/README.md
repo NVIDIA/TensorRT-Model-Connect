@@ -9,3 +9,5 @@ The language context is at most 512 tokens; the initial formatted question must 
 The checkpoint contains one obsolete absolute-position table. The official rotary protein encoder does not use it; all actual model parameters must load without missing or mismatched weights. Compact eight-head K/V projections are retained and expanded only for attention against the 32 query heads.
 
 Install `requirements.txt` and build with `trtmc build CHECKPOINT --family evolla --task protein_text_to_text --precision fp32 --output model.bundle`. Set `TRTMC_EVOLLA_MODEL_DIR`, `TRTMC_BINARY` and `TRTMC_RUNTIME_ROOT`, then select `pytest families/evolla/tests --e2e-model evolla` for complete native SDK generation against the pinned original Transformers model.
+
+Configure the native build with `TRTMC_BUILD_TESTS=ON` and build `test_evolla_sdk_cpp`, `trtmc_model_evolla`, and `trtmc_backend_trt`. Set `TRTMC_NATIVE_BUILD_DIR` to the directory containing the test executable and `TRTMC_RUNTIME_ROOT` to the directory containing the family and backend libraries.
