@@ -21,14 +21,12 @@ CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 def _selection_decision(models, testcases, name, collected, enabled):
     identities = {MANIFEST["family"], MANIFEST["name"], MANIFEST["hf_id"]}
     model_cases = CASES.keys() if models & identities else models & CASES.keys()
-    if model_cases and testcases - CASES.keys():
-        raise ValueError(
-            f"Requested SLANeXt testcases are unknown: {sorted(testcases - CASES.keys())}"
-        )
+    unknown = testcases - collected.keys()
+    if unknown:
+        raise ValueError(f"Uncollected E2E testcases: {sorted(unknown)}")
     if model_cases and testcases and not model_cases & testcases:
-        raise ValueError(f"SLANeXt model selection excludes testcases: {sorted(testcases)}")
-    if testcases - collected:
-        raise ValueError(f"Uncollected E2E testcases: {sorted(testcases - collected)}")
+        if testcases & CASES.keys() or not all(models & collected[case] for case in testcases):
+            raise ValueError(f"SLANeXt model selection excludes testcases: {sorted(testcases)}")
     return bool(
         (not models or models & (identities | {name}))
         and (not testcases or name in testcases)
@@ -38,6 +36,17 @@ def _selection_decision(models, testcases, name, collected, enabled):
 
 def _names(values):
     return {value.strip() for entries in values for value in entries.split(",") if value.strip()}
+
+
+def _case_model_names(test_path, case_name):
+    names = {case_name, test_path.parent.parent.name}
+    for manifest_path in (test_path.parent / "manifests").glob("*.json"):
+        manifest = json.loads(manifest_path.read_text())
+        if any(case["name"] == case_name for case in manifest.get("testcases", [])):
+            names.update(
+                value for key in ("name", "hf_id") if isinstance(value := manifest.get(key), str)
+            )
+    return names
 
 
 def _selected(request, name):
@@ -51,12 +60,20 @@ def _selected(request, name):
             if line.strip() and not line.lstrip().startswith("#")
         )
     testcases = _names(config.getoption("--e2e-testcase", default=[]) or [])
-    collected = set()
+    collected = {}
     for item in request.session.items:
         params = getattr(item, "callspec", None)
-        if params is not None and item.get_closest_marker("e2e") is not None:
-            collected.add(params.id)
-            collected.update(value for value in params.params.values() if isinstance(value, str))
+        if params is not None and (
+            item.path.stem.endswith("_e2e") or item.get_closest_marker("e2e") is not None
+        ):
+            case_name = params.params.get("case_name")
+            case = params.params.get("case")
+            if not isinstance(case_name, str) and isinstance(case, dict):
+                case_name = case.get("name")
+            if isinstance(case_name, str) and case_name in testcases:
+                collected.setdefault(case_name, set()).update(
+                    _case_model_names(item.path, case_name)
+                )
     return _selection_decision(
         _names(models), testcases, name, collected, os.environ.get("TRTMC_E2E") == "1"
     )
