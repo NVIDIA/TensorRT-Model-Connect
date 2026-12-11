@@ -19,6 +19,7 @@ const TASKS = {
   encoding: ['Encoding', 'Natural Language Processing', 'feature-extraction', 'encode'],
   image_edit: ['Image editing', 'Computer Vision', 'image-to-image', 'generate-image'],
   image_features: ['Image feature extraction', 'Computer Vision', 'image-feature-extraction', 'extract-features'],
+  audio_video_text_embedding: ['Audio, video, and text embeddings', 'Multimodal', 'feature-extraction', 'embed-av'],
   image_generation: ['Image generation', 'Computer Vision', 'text-to-image', 'generate-image'],
   image_generation_batch: ['Batch image generation', 'Computer Vision', 'text-to-image', 'generate-image-batch'],
   monocular_depth: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'depth'],

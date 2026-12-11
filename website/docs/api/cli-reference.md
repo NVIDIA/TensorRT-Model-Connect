@@ -229,3 +229,10 @@ image. The family defines default regions, supported geometry and point labels.
 passes frames in command-line order and returns generated text and token IDs.
 Use `--max-new-tokens` to bound generation. The command accepts the common
 sampling and chat options. Each family declares its supported options and frame profile.
+
+### Audio, video, and text embeddings
+
+`trtmc embed-av BUNDLE --text TEXT` returns the text embedding. Use
+`--audio MONO_WAV --frame FIRST --frame NEXT` for a paired audio/video embedding.
+Frames retain command-line order, and JSON contains `values` and `dim`.
+Families define the supported audio and frame profiles.
