@@ -5,6 +5,7 @@
 
 #include "families/kandinsky22/runtime/sampling.h"
 
+#include <cmath>
 #include <iostream>
 
 int main() {
@@ -17,7 +18,7 @@ int main() {
     for (size_t i = 0; i < 4; ++i) {
         const float value = ddpm_step(samples[i], prediction[i], noise[i], .2162299007F,
                                       .9763424397F, .5880372524F, .2137656957F, .7444160581F);
-        if (std::abs(value - expected[i]) > 3e-7F) {
+        if (!std::isfinite(value) || std::abs(value - expected[i]) > 3e-7F) {
             std::cerr << "DDPM golden mismatch\n";
             return 1;
         }

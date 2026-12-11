@@ -104,6 +104,7 @@ def test_official_checkpoint_e2e(case, request, tmp_path, monkeypatch):
     if case["negative"]:
         data["negative_embedding"] = negative.tolist()
     if case["replay"]:
+        noise = np.zeros_like(noise)
         data["initial_latents"] = noise.reshape(-1).tolist()
     source, destination = tmp_path / "input.json", tmp_path / "output.json"
     source.write_text(json.dumps(data))
@@ -117,10 +118,11 @@ def test_official_checkpoint_e2e(case, request, tmp_path, monkeypatch):
         },
     )
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    consumer = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_kandinsky22_sdk_cpp"
     with evidence_stage("native"):
         subprocess.run(
             [
-                str(runtime / "test_kandinsky22_sdk_cpp"),
+                str(consumer),
                 str(target),
                 str(runtime),
                 str(source),
