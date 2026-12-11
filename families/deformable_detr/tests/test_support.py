@@ -15,7 +15,7 @@ def test_published_checkpoint_resolves_to_this_family(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(config))
     family, support = resolve_family(load_model_metadata(tmp_path))
     assert family == "deformable_detr"
-    assert support.default_task == "object_detection"
+    assert support.default_task == "image_to_boxes"
 
 
 def test_detr_is_not_claimed():

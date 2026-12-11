@@ -4,7 +4,7 @@
   "hf_revision": "83ecd26945199939cb82806f988debdb71e6f43e",
   "bundle": "deformable-detr-r50.bundle",
   "family": "deformable_detr",
-  "task": "object_detection",
+  "task": "image_to_boxes",
   "precision": "fp16",
   "image_height": 800,
   "image_width": 800,
