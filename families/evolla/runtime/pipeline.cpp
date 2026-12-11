@@ -70,8 +70,16 @@ internal::TextResult Pipeline::run(const internal::ProteinTextToTextRequest& req
         if (!control.empty() && request.prompt.find(control) != std::string_view::npos)
             throw std::invalid_argument("evolla questions cannot contain tokenizer control tokens");
     auto protein = encode_protein(request.protein, config_.protein_vocabulary);
-    auto ids = tokenizer_->encode(config_.prompt_prefix + std::string(request.prompt) +
-                                  config_.prompt_suffix);
+    constexpr std::string_view whitespace = " \t\n\r\f\v";
+    auto prompt = request.prompt;
+    const auto first = prompt.find_first_not_of(whitespace);
+    prompt = first == std::string_view::npos
+                 ? std::string_view{}
+                 : prompt.substr(first, prompt.find_last_not_of(whitespace) - first + 1);
+    if (prompt.size() > 16384)
+        throw std::invalid_argument("evolla question exceeds the 16 KiB input limit");
+    auto ids =
+        tokenizer_->encode(config_.prompt_prefix + std::string(prompt) + config_.prompt_suffix);
     if (ids.empty() || ids.size() > 384)
         throw std::invalid_argument("evolla initial question exceeds 384 tokens");
     for (auto id : ids)

@@ -64,6 +64,10 @@ inline ProteinTokens encode_protein(const internal::ProteinSequenceView& input,
         result.ids.push_back(3);
         result.mask.push_back(1);
     }
+    if (result.ids.size() >= 256) {
+        result.ids.resize(255);
+        result.mask.resize(255);
+    }
     result.ids.push_back(2);
     result.mask.push_back(1);
     result.ids.resize(256, 1);
