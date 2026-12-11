@@ -1,0 +1,7 @@
+torch>=2.12
+torchvision>=0.27
+transformers==5.20.2
+onnx>=1.17
+safetensors>=0.5
+# Independent publisher reference.
+sentence-transformers==6.1.0
