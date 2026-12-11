@@ -57,15 +57,14 @@ def initial_noise(seed):
 @pytest.fixture(scope="module")
 def checkpoint():
     explicit = os.environ.get("TRTMC_OVIS_IMAGE_MODEL_DIR")
-    if explicit:
-        return Path(explicit)
     from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-        )
+    pinned = Path(
+        snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True)
     )
+    if explicit and Path(explicit).resolve() != pinned.resolve():
+        raise ValueError("checkpoint override must resolve to the pinned Hugging Face snapshot")
+    return pinned
 
 
 @pytest.fixture(scope="module")
@@ -79,6 +78,7 @@ def bundle(checkpoint, tmp_path_factory):
                 family=MANIFEST["family"],
                 task=MANIFEST["task"],
                 precision=MANIFEST["precision"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             )
         )
     return target
@@ -98,8 +98,9 @@ def reference(checkpoint):
     return pipeline
 
 
-@pytest.mark.parametrize("case", MANIFEST["testcases"], ids=lambda case: case["name"])
-def test_official_checkpoint_e2e(case, request, tmp_path):
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     if not selected(request.config, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
@@ -124,7 +125,7 @@ def test_official_checkpoint_e2e(case, request, tmp_path):
     with evidence_stage("native"):
         subprocess.run(
             [
-                str(runtime / "test_ovis_image_sdk_cpp"),
+                str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_ovis_image_sdk_cpp"),
                 str(target),
                 str(runtime),
                 str(source),

@@ -19,11 +19,13 @@ const std::array<internal::ConfigField, 3> fields{
       "Classifier-free guidance; at most one disables it"},
      {"seed", internal::ConfigKind::I64, int64_t{0},
       "Portable Gaussian initialization seed; replay supplies initial noise directly"}}};
-std::vector<float> output(const TensorMap& values, const char* key, size_t count) {
+std::vector<float> output(const TensorMap& values, const char* key,
+                          const std::vector<int64_t>& expected_shape) {
     const auto found = values.find(key);
     if (found == values.end() || !found->second.data || found->second.dtype != DType::kFloat32 ||
-        found->second.numel() != count)
+        found->second.shape != expected_shape)
         throw std::runtime_error("ovis_image invalid component output");
+    const auto count = found->second.numel();
     const auto* p = static_cast<const float*>(found->second.data);
     std::vector<float> result(p, p + count);
     for (float value : result)
@@ -74,11 +76,16 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     for (unsigned char c : request.prompt)
         if (c > 127)
             throw std::invalid_argument("ovis_image currently accepts ASCII prompts");
-    if (request.prompt.find("<|") != std::string_view::npos)
-        throw std::invalid_argument("ovis_image does not accept tokenizer control tokens");
     auto encode = [&](std::string_view prompt) {
-        auto ids =
-            tokenizer_->encode(config_.prompt_prefix + std::string(prompt) + config_.prompt_suffix);
+        std::string content(prompt);
+        for (std::string_view placeholder : {"<image>", "<video>"}) {
+            size_t position = 0;
+            while ((position = content.find(placeholder, position)) != std::string::npos)
+                content.erase(position, placeholder.size());
+        }
+        if (content.find("<|") != std::string::npos)
+            throw std::invalid_argument("ovis_image does not accept tokenizer control tokens");
+        auto ids = tokenizer_->encode(config_.prompt_prefix + content + config_.prompt_suffix);
         if (ids.size() > 284)
             ids.resize(284);
         std::vector<int32_t> mask(ids.size(), 1);
@@ -86,7 +93,7 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
         mask.resize(284, 0);
         return output(text_->forward({{"input_ids", {ids.data(), {1, 284}, DType::kInt32}},
                                       {"attention_mask", {mask.data(), {1, 284}, DType::kInt32}}}),
-                      "conditioning", 256 * 2048);
+                      "conditioning", {1, 256, 2048});
     };
     auto condition = encode(request.prompt);
     auto negative = guidance > 1 ? encode("") : std::vector<float>();
@@ -109,7 +116,7 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
                     {{"sample", {latents.data(), {1, 16, 64, 64}, DType::kFloat32}},
                      {"conditioning", {embedding.data(), {1, 256, 2048}, DType::kFloat32}},
                      {"timestep", {&time, {1}, DType::kFloat32}}}),
-                "prediction", latents.size());
+                "prediction", {1, 16, 64, 64});
         };
         auto prediction = predict(condition);
         if (guidance > 1) {
@@ -127,7 +134,7 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     result.num_frames = 1;
     result.pixels =
         output(decoder_->forward({{"latents", {latents.data(), {1, 16, 64, 64}, DType::kFloat32}}}),
-               "image", 512 * 512 * 3);
+               "image", {1, 512, 512, 3});
     return result;
 }
 } // namespace trtmc::ovis_image

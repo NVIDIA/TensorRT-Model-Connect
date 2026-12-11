@@ -28,11 +28,15 @@ int main(int argc, char** argv) {
         const auto pixels = result.pixels();
         std::ofstream raw(std::string(argv[4]) + ".f32", std::ios::binary);
         raw.write(reinterpret_cast<const char*>(pixels.data()), pixels.size() * sizeof(float));
-        std::ofstream(argv[4]) << nlohmann::json{
-            {"height", result.height()},
-            {"width", result.width()},
-            {"channels",
-             result.channels()}}.dump();
+        std::ofstream metadata(argv[4]);
+        metadata << nlohmann::json{{"height", result.height()},
+                                   {"width", result.width()},
+                                   {"channels", result.channels()}}
+                        .dump();
+        raw.close();
+        metadata.close();
+        if (!raw || !metadata)
+            throw std::runtime_error("cannot write SDK evidence outputs");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
