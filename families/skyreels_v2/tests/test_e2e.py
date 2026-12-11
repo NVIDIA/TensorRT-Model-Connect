@@ -48,15 +48,18 @@ def _selected(request):
     if models and models.isdisjoint(own_models):
         pytest.skip("another family was selected")
     if cases and CASE_NAME not in cases:
-        any_match = any(
-            item.callspec.params.get("case_name") in cases
-            for item in request.session.items
-            if (getattr(item, "originalname", None) or "").endswith("e2e")
-            and hasattr(item, "callspec")
-        )
-        if (models and models <= own_models) or not any_match:
-            pytest.fail(f"no SkyReels V2 E2E testcase matches {sorted(cases)}")
-        pytest.skip("another family's testcase was selected")
+        families = Path(config.rootpath) / "families"
+        for item in request.session.items:
+            name = getattr(item, "originalname", None) or ""
+            case = getattr(getattr(item, "callspec", None), "params", {}).get("case_name")
+            if case not in cases or not re.fullmatch(r"test_.*e2e", name):
+                continue
+            if not item.path.is_relative_to(families):
+                continue
+            owner = item.path.relative_to(families).parts[0]
+            if not models or models & {owner, case}:
+                pytest.skip("another family's testcase was selected")
+        pytest.fail(f"no SkyReels V2 E2E testcase matches {sorted(cases)}")
 
 
 def _check_tokenizer(model_dir, build_dir, prompt):
@@ -253,10 +256,10 @@ def test_psnr_rejects_one_corrupt_frame():
         _assert_comparison(_psnr_checks(native, reference))
 
 
-def test_case_selector_uses_collected_case_names_for_mixed_models():
+def test_case_selector_uses_collected_case_names_for_mixed_models(tmp_path):
     from types import SimpleNamespace
 
-    def request_for(model, collected_case):
+    def request_for(model, collected_case, owner="other"):
         opts = {
             "--e2e-model": [f"{FAMILY},{model}" if model else FAMILY],
             "--e2e-testcase": ["the-selected-case"],
@@ -264,17 +267,21 @@ def test_case_selector_uses_collected_case_names_for_mixed_models():
         }
         item = SimpleNamespace(
             originalname="test_official_checkpoint_e2e",
-            callspec=SimpleNamespace(params={"case_name": collected_case})
+            path=tmp_path / "families" / owner / "tests" / "test_e2e.py",
+            callspec=SimpleNamespace(params={"case_name": collected_case}),
         )
         return SimpleNamespace(
-            config=SimpleNamespace(getoption=opts.get), session=SimpleNamespace(items=[item])
+            config=SimpleNamespace(getoption=opts.get, rootpath=tmp_path),
+            session=SimpleNamespace(items=[item]),
         )
 
-    for model in ("other", "other-model"):
+    for model in ("other", "the-selected-case"):
         with pytest.raises(pytest.skip.Exception, match="another family's testcase"):
             _selected(request_for(model, "the-selected-case"))
     with pytest.raises(pytest.fail.Exception, match="no SkyReels V2 E2E testcase matches"):
-        _selected(request_for("other-model", "unselected"))
+        _selected(request_for("other", "unselected"))
+    with pytest.raises(pytest.fail.Exception, match="no SkyReels V2 E2E testcase matches"):
+        _selected(request_for("other", "the-selected-case", owner="unselected-family"))
     with pytest.raises(pytest.fail.Exception, match="no SkyReels V2 E2E testcase matches"):
         _selected(request_for(None, "the-selected-case"))
 
