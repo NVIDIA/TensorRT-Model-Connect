@@ -11,13 +11,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 import pytest
 import numpy as np
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "magpie_tts"
-TASKS = frozenset({"audio_generation"})
+TASKS = frozenset({"text_to_speech"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -113,9 +115,22 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
-def _runtime(manifest: dict) -> tuple[Path, Path]:
-    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
-    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
+def _runtime(manifest: dict) -> tuple[Path, Path, Path]:
+    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT").resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    helper = native_build / "magpie_speech_sdk"
+    targets = [helper.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime_root and (runtime_root / "trtmc").is_file():
+        binary = runtime_root / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1800)
+    for executable in (binary, helper):
+        assert executable.is_file() and os.access(executable, os.X_OK), f"missing native executable: {executable}"
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
     import torch
@@ -125,7 +140,7 @@ def _runtime(manifest: dict) -> tuple[Path, Path]:
     assert torch.cuda.device_count() >= required_gpus, (
         f"selected {FAMILY} E2E requires {required_gpus} GPUs, found {torch.cuda.device_count()}"
     )
-    return (binary, runtime_root)
+    return binary, runtime_root, helper
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -157,6 +172,7 @@ def _run_json(
     command: str,
     *arguments: str,
     rank_output_root: Path | None = None,
+    process_evidence: str = "native",
 ) -> dict:
     tp_size = int(manifest["tensor_parallel_size"])
     invocation = [
@@ -193,20 +209,21 @@ def _run_json(
             *invocation,
         ]
     env = os.environ.copy()
-    env["TRTMC_NCCL_RENDEZVOUS"] = str(bundle.with_suffix(".nccl-rendezvous"))
     env["LD_LIBRARY_PATH"] = ":".join(
         (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
     )
-    completed = subprocess.run(
-        invocation,
-        check=True,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=int(case.get("runtime_timeout_s", 3600)),
-    )
+    with tempfile.TemporaryDirectory(dir=bundle.parent) as exchange:
+        env["TRTMC_NCCL_RENDEZVOUS"] = str(Path(exchange) / "group")
+        completed = subprocess.run(
+            invocation,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=int(case.get("runtime_timeout_s", 3600)),
+        )
     record_evidence("commands", {"argv": getattr(completed, "args", None)})
-    record_evidence("native", {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
+    record_evidence(process_evidence, {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
     payloads = []
     for line in completed.stdout.splitlines():
         if tp_size > 1:
@@ -229,6 +246,8 @@ def test_tp_audio_launcher_uses_rank_local_output_and_rank_zero_json(
     monkeypatch, tmp_path: Path
 ) -> None:
     captured = {}
+    evidence = {"native": {"num_samples": 1024}}
+    monkeypatch.setattr(sys.modules[__name__], "record_evidence", evidence.__setitem__)
 
     def fake_run(command, **kwargs):
         captured["command"] = command
@@ -249,7 +268,10 @@ def test_tp_audio_launcher_uses_rank_local_output_and_rank_zero_json(
         "--prompt",
         "hello",
         rank_output_root=output_root,
+        process_evidence="stream_native_process",
     ) == {"rank": 0}
+    assert evidence["native"] == {"num_samples": 1024}
+    assert "stdout" in evidence["stream_native_process"]
     command = captured["command"]
     wrapper = command[command.index("bash") + 2]
     assert str(output_root) in command
@@ -458,6 +480,47 @@ def _native(
     return payload
 
 
+def _public_speech(helper, binary, runtime, bundle, manifest, case, tmp_path, native):
+    import soundfile as sf
+
+    prompt, budget, seed = _case_text(case), int(case["max_new_tokens"]), int(case["seed"])
+    samples, rate = sf.read(native["audio"], dtype="float32")
+    assert samples.ndim == 1 and samples.size and rate == 22050
+    pcm = tmp_path / "sdk-full.f32"
+    samples.tofile(pcm)
+    scenarios = [{"pcm": str(pcm)}]
+    # Keep the original workload in every precision; exercise chunk delivery on one short utterance.
+    if case["name"] == "magpie-tts-357m-tts-probe01" or manifest["tensor_parallel_size"] > 1:
+        streaming_budget = min(budget, 32) if manifest["tensor_parallel_size"] > 1 else budget
+        streamed = tmp_path / "stream.f32"
+        rank_output = tmp_path / "stream-ranks" if manifest["tensor_parallel_size"] > 1 else None
+        output = [] if rank_output else ["--output", str(streamed)]
+        _run_json(binary, runtime, bundle, manifest, case, "generate-audio",
+                  "--prompt", prompt, "--max-new-tokens", str(streaming_budget), "--seed", str(seed),
+                  "--stream", "true", "--chunk-frames", "16", *output, rank_output_root=rank_output,
+                  process_evidence="stream_native_process")
+        if rank_output:
+            streamed = rank_output / "rank_0/native.wav"
+        assert streamed.is_file() and streamed.stat().st_size > 0 and streamed.stat().st_size % 4 == 0
+        scenarios.append({"pcm": str(streamed), "chunk_frames": 16, "max_new_tokens": streaming_budget})
+    for number, scenario in enumerate(scenarios):
+        fixture = tmp_path / f"sdk-{number}.json"
+        fixture.write_text(json.dumps({"prompt": prompt, "max_new_tokens": budget, "seed": seed, **scenario}), encoding="utf-8")
+        for language in ("c11", "cpp17"):
+            cmd = [str(helper), language, str(bundle), str(runtime), str(fixture)]
+            with tempfile.TemporaryDirectory(dir=tmp_path) as exchange:
+                env = os.environ.copy()
+                env["TRTMC_NCCL_RENDEZVOUS"] = str(Path(exchange) / "group")
+                env["LD_LIBRARY_PATH"] = str(runtime) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+                if manifest["tensor_parallel_size"] > 1:
+                    cmd = ["mpirun", "-np", str(manifest["tensor_parallel_size"]),
+                           "-x", "LD_LIBRARY_PATH", "-x", "TRTMC_NCCL_RENDEZVOUS", *cmd]
+                subprocess.run(cmd, env=env, check=True, timeout=1800)
+            record_evidence("sdk", {"client": language, "streaming": "chunk_frames" in scenario,
+                                    "samples": Path(scenario["pcm"]).stat().st_size // 4,
+                                    "sample_rate": rate})
+
+
 def _official_reference(model_dir: Path, manifest: dict, case: dict, tmp_path: Path):
     manifest["task"]
     import fsspec
@@ -536,11 +599,16 @@ def test_audio_contract_helpers_are_strict() -> None:
         "nvidia/nemo-nano-codec-22khz-1.89kbps-21.5fps",
         "openai/whisper-large-v3-turbo",
     }
+    intelligibility = json.loads(
+        (Path(__file__).parents[1] / "reference" / "intelligibility.json").read_text(encoding="utf-8")
+    )
+    assert intelligibility["suite"] == "seedtts-en-200"
+    assert intelligibility["gate"] == {"margin": 2.0, "relative_margin": 0.10}
     for _, manifest, _ in CASES.values():
         assert {
             dependency["repo_id"] for dependency in manifest["hf_dependencies"]
         } == expected_dependencies
-        assert _asr_dependency(manifest)[0] == "openai/whisper-large-v3-turbo"
+        assert _asr_dependency(manifest)[0] == intelligibility["asr_model"]
 
 
 def test_asr_checkpoint_lookup_is_offline_and_fail_closed(monkeypatch) -> None:
@@ -715,13 +783,15 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
-    binary, runtime_root = _runtime(manifest)
+    binary, runtime_root, helper = _runtime(manifest)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
     with evidence_stage("native"):
         actual = _native(binary, runtime_root, bundle, model_dir, manifest, case, tmp_path)
     record_evidence("native", actual)
+    with evidence_stage("sdk"):
+        _public_speech(helper, binary, runtime_root, bundle, manifest, case, tmp_path, actual)
     with evidence_stage("reference"):
         expected = _official_reference(model_dir, manifest, case, tmp_path)
     from families.magpie_tts.tests.reporting import record_audio_views

@@ -44,6 +44,10 @@ void check(bool condition, const std::string& name) {
 // Decoder stand-in with the fixed KV-cache contract that MagpieKvCache::bind_to checks.
 class FakeDecoder final : public trtmc::ITrtModule {
   public:
+    explicit FakeDecoder(int32_t output_rows = 1)
+        : output_rows_(output_rows),
+          present_({output_rows, kKvDim}, trtmc::DType::kFloat32, nullptr) {}
+
     trtmc::TensorMap forward(const trtmc::TensorMap&) override { return {}; }
     trtmc::DeviceTensorMap forward_device(const trtmc::DeviceTensorMap&) override { return {}; }
     void forward_device_async(const trtmc::DeviceTensorMap&) override {}
@@ -59,9 +63,13 @@ class FakeDecoder final : public trtmc::ITrtModule {
     bool has_input(const std::string& name) const override {
         return name == "attention_mask" || name == "position_id";
     }
-    bool has_output(const std::string&) const override { return false; }
+    bool has_output(const std::string& name) const override {
+        return name == "present_k_0" || name == "present_v_0";
+    }
     trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
     std::vector<int64_t> tensor_shape(const std::string& name) const override {
+        if (has_output(name))
+            return {output_rows_, kKvDim};
         if (name == "cache_k_0")
             return {kMaxLength, kKvDim};
         return {};
@@ -71,7 +79,9 @@ class FakeDecoder final : public trtmc::ITrtModule {
         return {};
     }
     int32_t optimization_profile_count() const override { return 1; }
-    void* device_ptr(const std::string&) const override { return nullptr; }
+    void* device_ptr(const std::string& name) const override {
+        return has_output(name) ? const_cast<void*>(present_.data()) : nullptr;
+    }
     void bind_external(const std::string&, void*) override {}
     void bind_external(const std::string&, void*, const std::vector<int64_t>&) override {}
     int32_t input_rank(const std::string& name) const override {
@@ -82,6 +92,11 @@ class FakeDecoder final : public trtmc::ITrtModule {
     void set_timing_label(std::string) override {}
     bool ok() const override { return true; }
     void keep_alive(std::shared_ptr<void>) override {}
+
+  private:
+    // Both read-only K/V test rows have the one-step geometry used by this mask test.
+    int32_t output_rows_;
+    trtmc::DeviceTensor present_;
 };
 
 std::vector<float> host_mask(trtmc::MagpieKvCache& cache) {
@@ -112,6 +127,18 @@ int main() {
     const int32_t mask_len = kMaxLength + 1;
     FakeDecoder decoder;
     trtmc::MagpieKvCache cache(1, kMaxLength, kKvDim, nullptr);
+    // A later stored speaker can make the plan's maximum output larger than the
+    // bound cache even when the selected speaker and the requested rows fit.
+    FakeDecoder larger_source(kMaxLength + 1);
+    cache.bind_to(larger_source);
+    cache.validate_present(larger_source, 1);
+    bool rejected = false;
+    try {
+        cache.validate_present(larger_source, kMaxLength + 1);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected, "requested KV rows must fit the destination cache");
     cache.bind_to(decoder);
 
     float* d_mask = nullptr;

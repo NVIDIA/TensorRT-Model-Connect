@@ -1,13 +1,40 @@
 # MagpieTTS
 
 This family builds `nvidia/magpie_tts_multilingual_357m` (a NeMo `.nemo`
-archive) for `audio_generation`: a text encoder engine (6 layers), an
+archive) for `text_to_speech`: a text encoder engine (6 layers), an
 autoregressive decoder engine (12 layers with KV cache and cross-attention,
 8 codebook tokens per frame) and a NanoCodec engine that turns codes into a
 22 kHz waveform. The native runtime prefills the baked speaker context, then
 runs two decoder passes per frame (conditioned and unconditioned, for
 classifier-free guidance). The manifests build fp32; fp16 is also supported,
 and FP8 on the fp16 build (`quantization=fp8`, see "FP8 quantization").
+
+## Speech Task SDK
+
+The bundle supports `text_to_speech` and `streaming_text_to_speech` v1.0.
+Both accept a UTF-8 transcript, with the language omitted or set to `en`.
+This native profile uses its baked English IPA tokenizer and the first stored
+speaker context. The NeMo checkpoint also supports other languages and speaker
+indices. [Pinned model card](https://huggingface.co/nvidia/magpie_tts_multilingual_357m/blob/34d7e40da85cabc97f92198889b65cea27bc7fd1/README.md)
+
+The complete result owns mono Float32 PCM at 22,050 Hz. The streaming callback
+receives ordered chunks at the same rate. Returning false stops delivery at that
+chunk. In tensor-parallel execution a stopped rank continues the decoder work
+needed by its peers. A subsequent request can reuse the same model. The
+`max_new_tokens` budget counts codec frames. Omitting it selects 128, and an
+explicit nonpositive value selects 512. Both are limited by the remaining
+decoder cache. `seed` selects the native sampler seed and `chunk_frames`
+sets the streaming delivery interval (32 codec frames by default). During a
+distributed load, ranks share their initial sampler seed so an unseeded call
+also produces one consistent sequence.
+
+Existing `audio_generation` bundles retain their original CLI and support
+the two public Tasks. The `trtmc generate-audio` command writes a WAV file
+for ordinary synthesis and raw Float32 PCM for `--stream true`.
+
+The [intelligibility contract](reference/intelligibility.json) selects the
+200 English SeedTTS sentences, the Whisper checkpoint revision, and the
+corpus word error rate gate for qualification.
 
 ## Decoding
 

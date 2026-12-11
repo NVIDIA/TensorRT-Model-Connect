@@ -86,6 +86,7 @@ class MagpieKvCache : public MagpieInferenceState {
     // the prefill outputs directly from the module's own allocations and
     // copies them via write_prefill_kv().
     void bind_cache_inputs(ITrtModule& module);
+    void validate_present(const ITrtModule& module, int32_t rows) const;
 
   private:
     void write_position_input(TensorMap& inputs, int32_t seq_len);

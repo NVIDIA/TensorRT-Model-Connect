@@ -1,0 +1,7 @@
+{
+  "check": "tts_intelligibility",
+  "suite": "seedtts-en-200",
+  "asr_model": "openai/whisper-large-v3-turbo",
+  "asr_revision": "41f01f3fe87f28c78e2fbf8b568835947dd65ed9",
+  "gate": {"margin": 2.0, "relative_margin": 0.10}
+}
