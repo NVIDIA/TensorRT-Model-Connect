@@ -7,6 +7,7 @@
   "companion_hf_id": "google/gemma-3-12b-it",
   "companion_hf_revision": "96b6f1eccf38110c56df3a15bffe176da04bfd80",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "bundle": "joy_echo.bundle",
   "video_thresholds": {
     "max_absolute_error": 0.002,
