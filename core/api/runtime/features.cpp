@@ -500,6 +500,10 @@ convert(const trtmc_image_to_pooled_features_request_v1& input) {
 internal::ImageToEmbeddingRequest convert(const trtmc_image_to_embedding_request_v1& input) {
     return {image_input(input.image)};
 }
+internal::AudioToSpeakerEmbeddingRequest
+convert(const trtmc_audio_to_speaker_embedding_request_v1& input) {
+    return {audio_view(input.audio)};
+}
 
 internal::ImageTextToEmbeddingRequest
 convert(const trtmc_image_text_to_embedding_request_v1& input) {
@@ -794,6 +798,13 @@ const trtmc_image_to_embedding_api_v1 image_to_embedding_api = {
     run<internal::IImageToEmbedding, trtmc_image_to_embedding_request_v1, SemanticEmbeddingStorage>,
     result_view<SemanticEmbeddingStorage, trtmc_semantic_embedding_view_v1>};
 static_assert(offsetof(trtmc_image_to_embedding_api_v1, header) == 0);
+
+const trtmc_audio_to_speaker_embedding_api_v1 audio_to_speaker_embedding_api = {
+    {1, 0, sizeof(trtmc_audio_to_speaker_embedding_api_v1)},
+    run<internal::IAudioToSpeakerEmbedding, trtmc_audio_to_speaker_embedding_request_v1,
+        SemanticEmbeddingStorage>,
+    result_view<SemanticEmbeddingStorage, trtmc_semantic_embedding_view_v1>};
+static_assert(offsetof(trtmc_audio_to_speaker_embedding_api_v1, header) == 0);
 
 const trtmc_image_text_to_embedding_api_v1 image_text_to_embedding_api = {
     {1, 0, sizeof(trtmc_image_text_to_embedding_api_v1)},
@@ -1196,6 +1207,7 @@ const TaskBinding bindings[] = {
     {internal::IImageToSpatialFeatures::kTask, 1, 0, &image_to_spatial_features_api.header},
     {internal::IImageToPooledFeatures::kTask, 1, 0, &image_to_pooled_features_api.header},
     {internal::IImageToEmbedding::kTask, 1, 0, &image_to_embedding_api.header},
+    {internal::IAudioToSpeakerEmbedding::kTask, 1, 0, &audio_to_speaker_embedding_api.header},
     {internal::IImageTextToEmbedding::kTask, 1, 0, &image_text_to_embedding_api.header},
     {internal::IPointsToEmbedding::kTask, 1, 0, &points_to_embedding_api.header},
     {internal::ITextPairToRelevance::kTask, 1, 0, &text_pair_to_relevance_api.header},

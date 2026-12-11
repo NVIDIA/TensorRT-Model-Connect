@@ -338,6 +338,7 @@ stored at:
 
 - `families/granite_speech5/tests/data/maintainer-recording-16k-mono.wav`
 - `families/nemotron3_diarization/tests/data/maintainer-recording-16k-mono.wav`
+- `families/unispeech_sat/tests/data/maintainer-recording-16k-mono.wav`
 - `families/voxtral/tests/data/probe_02_clean_16k_mono_no_resample.wav`
 - `families/xcodec/tests/data/speech_16k_mono.wav`
 
@@ -391,6 +392,7 @@ International license:
 - `families/speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/univnet/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/unispeech/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/unispeech_sat/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_acoustic_tokenizer/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/voxtral/tests/data/librispeech-test-clean-6930-75918-0003.wav`
