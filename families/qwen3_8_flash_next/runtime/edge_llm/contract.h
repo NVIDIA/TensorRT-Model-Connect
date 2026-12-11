@@ -18,22 +18,51 @@
 
 namespace trtmc::qwen3_8_flash_next::edge_llm {
 
+#ifdef TRTMC_FLASH_NEXT_EDGE_0121
+inline constexpr const char* kRelease = "0.12.1";
+inline constexpr const char* kRevision = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+#else
 inline constexpr const char* kRelease = "0.12.0";
 inline constexpr const char* kRevision = "513dcd18291e587c80928911a480761352f3c2d8";
+#endif
 
 /// Refuse mismatched bundles before materializing checkpoint or CUDA resources.
 inline void validate_marker(const nlohmann::json& m, const std::string& family,
                             const std::string& task, const std::string& backend) {
     const auto variant = m.at("execution_variant").get<std::string>();
+    bool supported = variant == "autoregressive";
+#ifdef TRTMC_FLASH_NEXT_EDGE_0121
+    if (variant == "dflash")
+        supported = m.at("max_input_length").get<int>() >= 8;
+    if (variant == "mtp") {
+        const int width = m.at("mtp_seq_len").get<int>();
+        supported = width >= 2 && width <= 16 && width <= m.at("max_input_length").get<int>();
+    }
+#endif
     if (m.at("version") != 1 || family != "qwen3_8_flash_next" || backend != "trt" ||
         (task != ITextGeneration::kTask && task != IVisionLanguageGeneration::kTask) ||
         m.at("task") != task || m.at("edge_release") != kRelease ||
         (!m.at("edge_revision").is_null() && m.at("edge_revision") != kRevision) ||
-        m.at("weight_format") != "prepared_flash_next_nvfp4" || variant != "autoregressive" ||
+        m.at("weight_format") != "prepared_flash_next_nvfp4" || !supported ||
         m.at("max_batch_size") != 1 || !m.at("artifacts").is_array() ||
         m.at("max_input_length").get<int>() <= 0 ||
         m.at("max_sequence_length").get<int>() < m.at("max_input_length").get<int>())
         throw std::runtime_error("Invalid Flash-Next Edge bundle contract");
+}
+
+/// KV slots available for actual prompt and output after the decoder's lookahead.
+inline int generation_capacity(const nlohmann::json& marker) {
+    const int physical = marker.at("max_sequence_length").get<int>();
+#ifdef TRTMC_FLASH_NEXT_EDGE_0121
+    // The 0.12.1 plain strategy clamps both base and draft budgets. The base
+    // verifies the full MTP width; both DFlash2 engines use an eight-token block.
+    const auto& mode = marker.at("execution_variant");
+    const int reserve =
+        mode == "dflash" ? 8 : (mode == "mtp" ? marker.at("mtp_seq_len").get<int>() : 1);
+    return physical - reserve;
+#else
+    return physical;
+#endif
 }
 
 /// Return whether an artifact is a normalized file below one of the two Edge roots.
@@ -53,10 +82,15 @@ inline bool safe_artifact_path(const std::string& name) {
 /// Reject invalid sampling settings and controls with no equivalent Edge request API.
 inline void validate_generation(const TextGenerationConfig& c) {
     if (!std::isfinite(c.temperature) || c.temperature < 0 || !std::isfinite(c.top_p) ||
-        c.top_p <= 0 || c.top_p > 1 || c.top_k < 0 || c.top_k > trt_edgellm::kMaxSamplingTopK)
+        c.top_p <= 0 || c.top_p > 1 || c.top_k < 0 || c.top_k > trt_edgellm::kMaxSamplingTopK ||
+        !std::isfinite(c.repetition_penalty) || c.repetition_penalty <= 0)
         throw std::invalid_argument("Invalid Flash-Next Edge sampling parameters");
-    if (c.min_p != 0 || c.seed < -1 || c.eos_token_id != -1 || c.repetition_penalty != 1 ||
-        !c.lora_adapter_id.empty() || c.stop_on_boxed_answer ||
+#ifndef TRTMC_FLASH_NEXT_EDGE_0121
+    if (c.repetition_penalty != 1)
+        throw std::invalid_argument("Flash-Next Edge repetition penalty requires 0.12.1");
+#endif
+    if (c.min_p != 0 || c.seed < -1 || c.eos_token_id != -1 || !c.lora_adapter_id.empty() ||
+        c.stop_on_boxed_answer ||
         (c.text_generation_mode != "auto" && c.text_generation_mode != "autoregressive") ||
         c.source_language_token_id != -1 || c.forced_bos_token_id != -1 || c.guidance_scale != -1 ||
         c.cfg_scale != -1 || c.num_steps != -1 || c.sde_gamma != -1 || !c.initial_latents.empty() ||
