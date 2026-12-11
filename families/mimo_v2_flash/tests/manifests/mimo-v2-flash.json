@@ -1,0 +1,62 @@
+{
+  "name": "mimo-v2-flash",
+  "hf_id": "XiaomiMiMo/MiMo-V2-Flash",
+  "hf_revision": "8b60b288e8325b7890fcdfe32bbb1d172c591a2d",
+  "hf_dependencies": [
+    {
+      "repo_id": "kernels-community/finegrained-fp8",
+      "revision": "3c8fcc86c0e42b7abe5bcf666d3a3afdce93a0e8"
+    }
+  ],
+  "bundle": "mimo-v2-flash.bundle",
+  "family": "mimo_v2_flash",
+  "task": "text_generation",
+  "precision": "bf16",
+  "trust_remote_code": false,
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 72,
+  "transformers_version": "5.19.0",
+  "testcases": [
+    {
+      "name": "mimo-v2-flash",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompts": [
+        "Hello",
+        "Hi.",
+        "中文",
+        "apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple",
+        "Hello"
+      ],
+      "use_chat_template": [
+        false,
+        true,
+        false,
+        true,
+        false
+      ],
+      "system_prompts": [
+        "",
+        "",
+        "",
+        "",
+        ""
+      ],
+      "max_new_tokens": [
+        1,
+        2,
+        1,
+        1,
+        1
+      ],
+      "enable_thinking": [
+        true,
+        false,
+        true,
+        true,
+        true
+      ],
+      "thinking_limit_prompt_index": 3
+    }
+  ]
+}

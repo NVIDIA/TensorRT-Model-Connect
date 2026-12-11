@@ -34,12 +34,13 @@ _STAGED_FAMILIES_ENV = "TRTMC_GPU_STAGED_FAMILIES"
 
 @dataclass(frozen=True)
 class FamilyPlan:
-    """One family and the exact premerge cases/checkpoints selected for it."""
+    """One family and the cases and assets selected for premerge."""
 
     family: str
     testcases: tuple[str, ...]
     checkpoints: tuple[tuple[str, str | None], ...]
     external_files: tuple[tuple[str, str], ...] = ()
+    hub_dependencies: tuple[tuple[str, str | None], ...] = ()
 
 
 def _family_list(raw: str, label: str) -> tuple[str, ...]:
@@ -92,6 +93,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
 
     cases: list[str] = []
     checkpoints: set[tuple[str, str | None]] = set()
+    hub_dependencies: set[tuple[str, str | None]] = set()
     external_files: dict[str, str] = {}
     manifests = sorted((root / "tests/manifests").glob("*.json"))
     for path in manifests:
@@ -120,6 +122,24 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                     raise ValueError("hf_revision must be a non-empty string when present")
                 checkpoints.add((repo_id, revision))
             if selected_cases:
+                dependencies = manifest.get("hf_dependencies", [])
+                if not isinstance(dependencies, list):
+                    raise ValueError("hf_dependencies must be a list")
+                for dependency in dependencies:
+                    if not isinstance(dependency, dict) or not set(dependency) <= {
+                        "repo_id",
+                        "revision",
+                    }:
+                        raise ValueError("invalid Hugging Face dependency")
+                    repo_id = dependency.get("repo_id")
+                    revision = dependency.get("revision")
+                    if not isinstance(repo_id, str) or not re.fullmatch(
+                        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_id
+                    ):
+                        raise ValueError("invalid Hugging Face dependency repo_id")
+                    if revision is not None and (not isinstance(revision, str) or not revision):
+                        raise ValueError("dependency revision must be a non-empty string when present")
+                    hub_dependencies.add((repo_id, revision))
                 entries = manifest.get("external_files", [])
                 if not isinstance(entries, list):
                     raise ValueError("external_files must be a list")
@@ -162,16 +182,19 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
         testcases=tuple(sorted(cases)),
         checkpoints=tuple(sorted(checkpoints, key=lambda item: (item[0], item[1] or ""))),
         external_files=tuple(sorted(external_files.items())),
+        hub_dependencies=tuple(sorted(hub_dependencies, key=lambda item: (item[0], item[1] or ""))),
     )
 
 
 def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
-    """Resolve and cache each selected Hugging Face revision before offline E2E."""
+    """Cache each selected checkpoint and dependency before offline E2E."""
     from huggingface_hub import HfApi, snapshot_download
 
     api = HfApi()
+    checkpoints = {checkpoint for plan in plans for checkpoint in plan.checkpoints}
+    snapshots = checkpoints | {dependency for plan in plans for dependency in plan.hub_dependencies}
     for repo_id, requested_revision in sorted(
-        {checkpoint for plan in plans for checkpoint in plan.checkpoints},
+        snapshots,
         key=lambda item: (item[0], item[1] or ""),
     ):
         resolved = api.model_info(repo_id, revision=requested_revision).sha
@@ -186,14 +209,17 @@ def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
         )
         if snapshot.name != resolved:
             raise CiError(
-                f"checkpoint revision changed while staging {repo_id}: "
+                f"Hub revision changed while staging {repo_id}: "
                 f"resolved={resolved}, downloaded={snapshot.name}"
             )
-        if not any((snapshot / name).is_file() for name in ("config.json", "model_index.json")):
-            raise CiError(
-                f"staged checkpoint has no config.json or model_index.json: {repo_id}@{resolved}"
-            )
-        print(f"Staged checkpoint {repo_id}@{resolved}")
+        if (repo_id, requested_revision) in checkpoints:
+            if not any((snapshot / name).is_file() for name in ("config.json", "model_index.json")):
+                raise CiError(
+                    f"staged checkpoint has no config.json or model_index.json: {repo_id}@{resolved}"
+                )
+            print(f"Staged checkpoint {repo_id}@{resolved}")
+        else:
+            print(f"Staged Hugging Face dependency {repo_id}@{resolved}")
 
 
 class _HttpsRedirectHandler(urllib.request.HTTPRedirectHandler):

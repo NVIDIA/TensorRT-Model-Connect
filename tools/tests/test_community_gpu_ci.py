@@ -288,6 +288,60 @@ def test_shared_smoke_plans_stage_checkpoint_metadata(
     assert downloaded == snapshots.keys()
 
 
+def test_premerge_stages_hub_dependencies_at_their_declared_revisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkpoint = {"repo_id": "example/model", "revision": "a" * 40}
+    kernel = {"repo_id": "example/kernel", "revision": "b" * 40}
+    _family(
+        tmp_path,
+        "alpha",
+        [
+            {
+                "family": "alpha",
+                "hf_id": checkpoint["repo_id"],
+                "hf_revision": checkpoint["revision"],
+                "hf_dependencies": [kernel, checkpoint, kernel],
+                "testcases": [{"name": "smoke", "premerge": True}],
+            },
+            {
+                "family": "alpha",
+                "hf_dependencies": [{"repo_id": "example/unused", "revision": "c" * 40}],
+                "testcases": [{"name": "nightly", "premerge": False}],
+            },
+        ],
+    )
+    cache = tmp_path / "cache"
+    calls = []
+
+    def download(*, repo_id: str, revision: str, cache_dir: Path) -> str:
+        calls.append((repo_id, revision, cache_dir))
+        snapshot = cache_dir / revision
+        snapshot.mkdir(parents=True)
+        filename = "config.json" if repo_id == checkpoint["repo_id"] else "kernel.py"
+        (snapshot / filename).write_text("{}\n", encoding="utf-8")
+        return str(snapshot)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(
+            HfApi=lambda: SimpleNamespace(
+                model_info=lambda repo_id, revision: SimpleNamespace(sha=revision)
+            ),
+            snapshot_download=download,
+        ),
+    )
+    plan = community_gpu_ci.family_plan(tmp_path, "alpha")
+
+    community_gpu_ci._stage_checkpoints((plan,), cache)
+
+    assert calls == [
+        (kernel["repo_id"], kernel["revision"], cache),
+        (checkpoint["repo_id"], checkpoint["revision"], cache),
+    ]
+
+
 @pytest.mark.parametrize("executor", [None, "python", "native"])
 def test_gpu_run_builds_native_contract_before_family_e2e(
     tmp_path: Path,
