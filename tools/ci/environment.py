@@ -217,9 +217,14 @@ class ReferenceEnvironment:
         # A nested venv does not inherit its parent venv's site-packages.
         # Append them after its own packages to reuse the installed CUDA/Torch
         # stack while reference package overrides stay private to this venv.
-        (site / "trtmc_base_packages.pth").write_text(
-            "\n".join(_base_site_packages()) + "\n", encoding="utf-8"
-        )
+        base_packages = site / "trtmc_base_packages.pth"
+        inherited_paths = "\n".join(_base_site_packages()) + "\n"
+        if native_build:
+            # Build prerequisites, including packages that provide startup
+            # hooks, must install locally even at the same version as the base.
+            base_packages.unlink(missing_ok=True)
+        else:
+            base_packages.write_text(inherited_paths, encoding="utf-8")
         pip_environment = ("PYTHONPATH", "PYTHONHOME", "PIP_TARGET", "PIP_PREFIX", "PIP_USER")
         pip_install = [python, "-m", "pip", "install", "--disable-pip-version-check"]
         self.context.run(
@@ -232,6 +237,7 @@ class ReferenceEnvironment:
         )
         native_provenance = None
         if native_build:
+            base_packages.write_text(inherited_paths, encoding="utf-8")
             # These CPU extensions build against packages installed into the reference venv above.
             self.context.run(
                 [
