@@ -28,6 +28,21 @@ const float* output(const TensorMap& values, const char* name,
         throw std::runtime_error("fun_asr_nano nonfinite engine output");
     return data;
 }
+
+using internal::ConfigField;
+using internal::ConfigKind;
+const ConfigField fields[] = {
+    {"max_output_tokens", ConfigKind::I64, std::int64_t{224}, "Greedy output limit, 1 to 224"},
+    {"beam_size", ConfigKind::I64, std::int64_t{1}, "Greedy decoding requires one beam"},
+    {"length_penalty", ConfigKind::F64, 1.0, "Greedy decoding requires a penalty of 1"},
+    {"punctuation", ConfigKind::Bool, true, "The checkpoint emits punctuation"},
+    {"timestamps", ConfigKind::Bool, false, "Timestamp output is unsupported"},
+    {"max_input_duration_seconds", ConfigKind::F64, 0.0, "Whole-clip input only; must be zero"},
+    {"segment_duration_seconds", ConfigKind::F64, 0.0, "Whole-clip input only; must be zero"},
+    {"segment_min_duration_seconds", ConfigKind::F64, 0.0, "Whole-clip input only; must be zero"},
+    {"segment_overlap_seconds", ConfigKind::F64, 0.0, "Whole-clip input only; must be zero"},
+    {"lcs_merge", ConfigKind::Bool, false, "Segment merging is unsupported"},
+};
 } // namespace
 std::string decode_tokens(const std::vector<std::int32_t>& ids, const Config& config) {
     std::vector<std::uint8_t> bytes;
@@ -77,40 +92,65 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> audio, std::unique_ptr<ITrtModule
         c_.prefixes.size() != 4 || c_.suffix.empty())
         throw std::invalid_argument(
             "fun_asr_nano requires loaded audio/text engines and its tokenizer contract");
-    for (const auto* language : {"", "en", "zh", "ja"})
-        if (c_.prefixes.find(language) == c_.prefixes.end())
-            throw std::invalid_argument("fun_asr_nano missing language prefix");
+    const auto valid_prompt = [this](const std::vector<std::int32_t>& ids) {
+        return ids.size() <= 512 && std::all_of(ids.begin(), ids.end(), [this](std::int32_t id) {
+                   return id >= 0 && static_cast<std::size_t>(id) < c_.tokens.size();
+               });
+    };
+    if (!valid_prompt(c_.suffix))
+        throw std::invalid_argument("fun_asr_nano invalid prompt suffix");
+    for (const auto* language : {"", "en", "zh", "ja"}) {
+        const auto it = c_.prefixes.find(language);
+        if (it == c_.prefixes.end() || !valid_prompt(it->second))
+            throw std::invalid_argument("fun_asr_nano invalid language prefix");
+    }
 }
-TextResult Pipeline::transcribe(const float* samples, std::int32_t count,
-                                const TranscriptionConfig& config) {
-    if (!samples || count < 400 || count > 64000 ||
-        (config.input_sample_rate != 0 && config.input_sample_rate != 16000) ||
-        config.max_output_tokens < 1 || config.max_output_tokens > 224 ||
-        config.task != TranscriptionTask::kTranscribe || config.beam_size != 1 ||
-        config.length_penalty != 1 ||
-        (config.target_language != "" && config.target_language != "en") || !config.punctuation ||
-        config.timestamps || config.max_input_duration_seconds != 0 ||
-        config.segment_duration_seconds != 0 || config.segment_min_duration_seconds != 0 ||
-        config.segment_overlap_seconds != 0 || config.lcs_merge)
-        throw std::invalid_argument("fun_asr_nano supports finite 16 kHz clips of 400..64000 "
-                                    "samples and greedy transcription up to 224 tokens");
-    if (!std::all_of(samples, samples + count, [](float x) { return std::isfinite(x); }))
-        throw std::invalid_argument("fun_asr_nano requires finite samples");
-    auto language = config.source_language;
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::ISpeechTranscription>(*this, fields)};
+}
+
+TextResult Pipeline::run(const internal::SpeechTranscriptionRequest& request,
+                         internal::ConfigView options) {
+    using internal::config_get;
+    internal::validate_config(fields, options);
+    const auto max_tokens = *config_get<std::int64_t>(options, fields, "max_output_tokens");
+    if (max_tokens < 1 || max_tokens > 224 ||
+        *config_get<std::int64_t>(options, fields, "beam_size") != 1 ||
+        *config_get<double>(options, fields, "length_penalty") != 1.0 ||
+        !*config_get<bool>(options, fields, "punctuation") ||
+        *config_get<bool>(options, fields, "timestamps") ||
+        *config_get<double>(options, fields, "max_input_duration_seconds") != 0.0 ||
+        *config_get<double>(options, fields, "segment_duration_seconds") != 0.0 ||
+        *config_get<double>(options, fields, "segment_min_duration_seconds") != 0.0 ||
+        *config_get<double>(options, fields, "segment_overlap_seconds") != 0.0 ||
+        *config_get<bool>(options, fields, "lcs_merge"))
+        throw internal::ConfigError(
+            "fun_asr_nano requires whole-clip greedy transcription up to 224 tokens");
+
+    const auto samples = request.audio.samples;
+    if (request.audio.channels != 1 || request.audio.sample_rate.value_or(16000) != 16000 ||
+        samples.size() < 400 || samples.size() > 64000 || !samples.data() ||
+        reinterpret_cast<std::uintptr_t>(samples.data()) % alignof(float) != 0 ||
+        !std::all_of(samples.begin(), samples.end(), [](float x) { return std::isfinite(x); }))
+        throw std::invalid_argument(
+            "fun_asr_nano needs 400..64000 finite mono PCM samples at 16 kHz");
+    auto language = request.source_language.value_or("en");
     if (language == "auto")
         language = "";
-    if (language == "english" || language == "英文")
+    else if (language == "english" || language == "英文")
         language = "en";
-    if (language == "chinese" || language == "中文")
+    else if (language == "chinese" || language == "中文")
         language = "zh";
-    if (language == "japanese" || language == "日文")
+    else if (language == "japanese" || language == "日文")
         language = "ja";
-    const auto prefix = c_.prefixes.find(language);
-    if (prefix == c_.prefixes.end())
+    else if (!language.empty() && language != "en" && language != "zh" && language != "ja")
         throw std::invalid_argument(
             "fun_asr_nano supports automatic, zh, en and ja language prompts");
-    auto features = compute_lfr_features(samples, count, c_.fbank);
+    const auto& prefix = c_.prefixes.at(std::string(language));
+    auto features = compute_lfr_features(samples.data(), samples.size(), c_.fbank);
     const auto frames = features.size() / 560;
+    if (frames < 1 || frames > 67 || features.size() != frames * 560)
+        throw std::runtime_error("fun_asr_nano frontend returned invalid LFR dimensions");
     std::vector<float> valid(67, 0);
     std::fill_n(valid.begin(), frames, 1.F);
     features.resize(67 * 560, 0);
@@ -119,18 +159,18 @@ TextResult Pipeline::transcribe(const float* samples, std::int32_t count,
                          {"input_features_mask", tensor(valid.data(), {1, 67}, DType::kFloat32)}});
     const auto* data = output(encoded, "audio_embeddings", {1, 67, 1024});
     std::vector<float> embeddings(data, data + 67 * 1024);
-    std::vector<std::int32_t> sequence = prefix->second;
+    std::vector<std::int32_t> sequence = prefix;
     const auto audio_start = sequence.size();
     sequence.insert(sequence.end(), frames, 151646);
     sequence.insert(sequence.end(), c_.suffix.begin(), c_.suffix.end());
-    if (sequence.size() + config.max_output_tokens > 512)
+    if (sequence.size() > static_cast<std::size_t>(512 - max_tokens))
         throw std::invalid_argument("fun_asr_nano prompt exceeds text capacity");
     std::vector<std::int32_t> ids(512, 0), indices(512, -1), last(1);
     for (std::size_t i = 0; i < frames; ++i)
         indices[audio_start + i] = static_cast<std::int32_t>(i);
     std::vector<float> mask(512 * 512, -std::numeric_limits<float>::max());
     TextResult result;
-    for (int step = 0; step < config.max_output_tokens; ++step) {
+    for (int step = 0; step < max_tokens; ++step) {
         std::copy(sequence.begin(), sequence.end(), ids.begin());
         last[0] = static_cast<std::int32_t>(sequence.size() - 1);
         std::fill(mask.begin(), mask.end(), -std::numeric_limits<float>::max());
