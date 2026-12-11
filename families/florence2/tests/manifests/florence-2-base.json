@@ -12,7 +12,11 @@
     {
       "name": "florence-2-base-caption",
       "premerge": false,
-      "test_images": ["data/street.jpeg", "data/person.jpg"]
+      "test_images": ["data/street.jpeg", "data/person.jpg"],
+      "expected_text": {
+        "street.jpeg": "A white electric car parked on the side of a road.",
+        "person.jpg": "A man kicking a soccer ball on top of a field."
+      }
     }
   ]
 }
