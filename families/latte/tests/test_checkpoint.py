@@ -93,3 +93,32 @@ def test_weight_index_selects_only_its_shards(tmp_path):
     with ExitStack() as stack:
         weights = Weights(stack, directory, {"weight": (1,)})
         assert weights["weight"].tolist() == [7]
+
+
+def test_weight_index_precedence_matches_component_loader(tmp_path):
+    import json
+    from contextlib import ExitStack
+
+    import numpy as np
+    from safetensors.numpy import save_file
+
+    from families.latte.checkpoint import Weights
+
+    cases = (
+        ("transformer", "diffusion_pytorch_model", 7),
+        ("vae", "diffusion_pytorch_model", 7),
+        ("text_encoder", "model", 9),
+    )
+    for component, prefix, expected in cases:
+        directory = tmp_path / component
+        directory.mkdir()
+        direct = f"{prefix}.safetensors"
+        shard = f"{prefix}-00001-of-00001.safetensors"
+        save_file({"weight": np.array([9], dtype=np.float32)}, directory / direct)
+        save_file({"weight": np.array([7], dtype=np.float32)}, directory / shard)
+        (directory / f"{direct}.index.json").write_text(
+            json.dumps({"weight_map": {"weight": shard}}), encoding="utf-8"
+        )
+        with ExitStack() as stack:
+            weights = Weights(stack, directory, {"weight": (1,)})
+            assert weights["weight"].tolist() == [expected], component

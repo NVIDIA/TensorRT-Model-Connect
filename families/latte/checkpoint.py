@@ -149,16 +149,15 @@ def validate_checkpoint(root: Path) -> None:
 
 
 def _default_weight_paths(directory: Path) -> list[Path]:
-    filename = (
-        "model.safetensors"
-        if directory.name == "text_encoder"
-        else "diffusion_pytorch_model.safetensors"
-    )
+    is_text_encoder = directory.name == "text_encoder"
+    filename = "model.safetensors" if is_text_encoder else "diffusion_pytorch_model.safetensors"
     weights = directory / filename
-    if weights.is_file():
-        return [weights]
     index = directory / f"{filename}.index.json"
-    if not index.is_file():
+    has_index = index.is_file()
+    # Transformers prefers the single file. Diffusers prefers the index.
+    if weights.is_file() and (is_text_encoder or not has_index):
+        return [weights]
+    if not has_index:
         raise FileNotFoundError(f"{directory.name}: expected {weights.name} or {index.name}")
 
     mapping = read_config(index).get("weight_map")
