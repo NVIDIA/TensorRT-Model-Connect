@@ -11,6 +11,7 @@
 #include "trtmc/action.hpp"
 #include "trtmc/audio.hpp"
 #include "trtmc/control.hpp"
+#include "trtmc/decision.hpp"
 #include "trtmc/features.hpp"
 #include "trtmc/language.hpp"
 #include "trtmc/numeric.hpp"
@@ -2128,6 +2129,102 @@ trtmc::ImageInput sdk_image_view(const Image& image) {
     return {{image.pixels.data(), image.pixels.size()},
             static_cast<std::uint32_t>(image.height),
             static_cast<std::uint32_t>(image.width)};
+}
+
+bool has_decision_media(const Json& request) {
+    for (const auto* name : {"image_paths", "video_frame_paths"}) {
+        if (request.contains(name) && !request.at(name).is_array())
+            throw std::invalid_argument(std::string(name) + " must be an array");
+    }
+    return (request.contains("image_paths") && !request.at("image_paths").empty()) ||
+           (request.contains("video_frame_paths") && !request.at("video_frame_paths").empty());
+}
+std::string decision_task(const Json& request) {
+    return std::string(has_decision_media(request)
+                           ? trtmc::VisualDecisionRecordToScoredAnswers::kTask
+                           : trtmc::DecisionRecordToScoredAnswers::kTask);
+}
+Json decision_observation(const trtmc::ScoredAnswersResult& result) {
+    Json scores = Json::array();
+    std::size_t option_count = 0;
+    for (const auto& row : result.scores()) {
+        Json ids = Json::array(), logits = Json::array(), probabilities = Json::array();
+        for (std::uint64_t i = 0; i < row.option_ids.size; ++i) {
+            const auto id = row.option_ids.data[i];
+            ids.push_back(std::string(id.data, id.size));
+            logits.push_back(row.logits.data[i]);
+            probabilities.push_back(row.probabilities.data[i]);
+        }
+        option_count += row.option_ids.size;
+        scores.push_back({{"question_id", std::string(row.question_id.data, row.question_id.size)},
+                          {"option_ids", std::move(ids)},
+                          {"logits", std::move(logits)},
+                          {"probabilities", std::move(probabilities)}});
+    }
+    return {{"questions", scores.size()},
+            {"options", option_count},
+            {"input_tokens", result.input_tokens()},
+            {"scores", std::move(scores)},
+            {"response", Json::parse(result.document())}};
+}
+struct DecisionImages {
+    std::vector<Image> images;
+    std::vector<std::vector<Image>> clips;
+    trtmc::VisualDecisionRecordRequest request(std::string_view document) const {
+        trtmc::VisualDecisionRecordRequest input{document, {}, {}};
+        for (const auto& image : images)
+            input.images.push_back(sdk_image_view(image));
+        for (const auto& clip : clips) {
+            auto& video = input.videos.emplace_back();
+            for (const auto& image : clip)
+                video.frames.push_back(sdk_image_view(image));
+        }
+        return input;
+    }
+};
+Json run_sdk_decide(const trtmc::Model& model, const Json& request, const Timing& timing,
+                    const std::string& selected) {
+    const auto document = request.at("document").get<std::string>();
+    if (selected != decision_task(request))
+        throw std::invalid_argument("decision Task selection disagrees with its media operands");
+    const auto config_for = [&](const auto& task) {
+        return sdk_config(request, task.config_fields(),
+                          {"document", "image_paths", "video_frame_paths"});
+    };
+    if (selected == trtmc::DecisionRecordToScoredAnswers::kTask) {
+        const auto task = model.task<trtmc::DecisionRecordToScoredAnswers>();
+        const auto config = config_for(task);
+        return measure(timing, [&] { return task.run({document}, config); }, decision_observation);
+    }
+    const auto task = model.task<trtmc::VisualDecisionRecordToScoredAnswers>();
+    const auto config = config_for(task);
+    const auto paths = request.value("image_paths", std::vector<std::string>{});
+    const auto clips = request.value("video_frame_paths", std::vector<std::vector<std::string>>{});
+    auto load = [&] {
+        DecisionImages data;
+        for (const auto& path : paths)
+            data.images.push_back(read_image(path));
+        for (const auto& clip : clips) {
+            if (clip.empty())
+                throw std::invalid_argument("decision video requires ordered frames");
+            auto& images = data.clips.emplace_back();
+            for (const auto& frame : clip)
+                images.push_back(read_image(frame));
+        }
+        return data;
+    };
+    if (!timing.asset_loading_included) {
+        const auto assets = load();
+        const auto input = assets.request(document);
+        return measure(timing, [&] { return task.run(input, config); }, decision_observation);
+    }
+    return measure(
+        timing,
+        [&] {
+            const auto assets = load();
+            return task.run(assets.request(document), config);
+        },
+        decision_observation);
 }
 
 template <class T>
@@ -5541,11 +5638,12 @@ struct Session {
     std::string runtime_root;
     double load_ms{0};
     bool generate_with_optional_image{false};
+    bool decide_from_inputs{false};
     std::optional<trtmc::Model> model;
     std::unique_ptr<trtmc::ITask> task;
 };
 
-Session open_session(const Json& request) {
+Session open_session(const Json& request, bool serving) {
     if (request.at("schema_version").get<int>() != 2)
         throw std::invalid_argument("unsupported worker request schema");
     const std::string bundle = request.at("bundle").get<std::string>();
@@ -5591,8 +5689,15 @@ Session open_session(const Json& request) {
             session.generate_with_optional_image = operation == "generate" &&
                                                    primary == trtmc::ImagesTextToText::kTask &&
                                                    model.supports<trtmc::TextContinuation>();
-            if (operation == "encode" && primary == trtmc::TextToEmbedding::kTask &&
-                model.supports<trtmc::TextToPooledFeatures>())
+            session.decide_from_inputs = operation == "decide";
+            if (session.decide_from_inputs) {
+                selected = decision_task(operation_request);
+                if (serving && operation_request.empty() &&
+                    !model.supports<trtmc::DecisionRecordToScoredAnswers>() &&
+                    model.supports<trtmc::VisualDecisionRecordToScoredAnswers>())
+                    selected = trtmc::VisualDecisionRecordToScoredAnswers::kTask;
+            } else if (operation == "encode" && primary == trtmc::TextToEmbedding::kTask &&
+                       model.supports<trtmc::TextToPooledFeatures>())
                 selected = trtmc::TextToPooledFeatures::kTask;
             else if (session.generate_with_optional_image &&
                      !operation_request.contains("image_path"))
@@ -5682,7 +5787,11 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
                                                                 : trtmc::TextContinuation::kTask)
                     : std::string_view(selected);
             measured = run_generate(model, operation_request, timing, std::string(generation_task));
-        } else if (operation == "translate")
+        } else if (operation == "decide")
+            measured = run_sdk_decide(model, operation_request, timing,
+                                      session.decide_from_inputs ? decision_task(operation_request)
+                                                                 : selected);
+        else if (operation == "translate")
             measured = run_translate(model, operation_request, timing, selected);
         else if (operation == "geometry")
             measured = run_geometry(model, operation_request, timing, selected);
@@ -5820,7 +5929,7 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
 }
 
 Json execute(const Json& request, const std::string& output_path) {
-    const Session session = open_session(request);
+    const Session session = open_session(request, false);
     Json operation_request = request.at("request");
     inject_artifact_paths(session.operation, operation_request, output_path);
     const Timing timing = parse_timing(request.at("measurement"));
@@ -5891,7 +6000,7 @@ int serve(const Arguments& arguments) {
     const Json startup = read_json(arguments.request_path);
     std::optional<Session> loaded;
     try {
-        loaded.emplace(open_session(startup));
+        loaded.emplace(open_session(startup, true));
     } catch (const std::exception& error) {
         emit({{"event", "failed"}, {"error", error.what()}});
         return 1;
