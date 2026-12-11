@@ -41,7 +41,7 @@ class HunyuanBuildRequest:
 
 
 def build(
-    *, model: str, output: Path, revision: str | None = None, task: str = "text_generation",
+    *, model: str, output: Path, revision: str | None = None, task: str = "text_continuation",
     precision: str = "fp32", backend: str = "trt", max_sequence_length: int | None = None,
     quantization: str | None = None, verbose: bool = False, tensor_parallel_size: int = 1,
     edge_builder_python: Path | None = None,

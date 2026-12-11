@@ -15,12 +15,15 @@
 #include "families/hunyuan/runtime/sampler.h"
 #include "families/hunyuan/runtime/tokenizer.h"
 #include "trtmc/internal/config.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,6 +34,7 @@ class HunyuanKvCache;
 
 struct HunyuanTextGenConfig {
     int32_t vocab_size{0};
+    std::string primary_task{"text_continuation"};
     int32_t id_bos{0};
     int32_t id_eos{0};
     std::vector<int32_t> eos_token_ids;
@@ -62,7 +66,9 @@ inline void hunyuan_validate_native_capacity(std::size_t prompt_tokens, int32_t 
         throw internal::ConfigError("Hunyuan request exceeds the native KV cache capacity");
 }
 
-class HunyuanTextGenerationPipeline final : public ITextGeneration {
+class HunyuanTextGenerationPipeline final : public ITextGeneration,
+                                            public internal::IModel,
+                                            public internal::ITextContinuation {
   public:
     HunyuanTextGenerationPipeline(std::unique_ptr<ITrtModule> decoder,
                                   std::unique_ptr<HunyuanInferenceState> state,
@@ -72,6 +78,9 @@ class HunyuanTextGenerationPipeline final : public ITextGeneration {
                                   std::shared_ptr<void> distributed_owner = nullptr);
 
     // Public API: takes raw text, returns typed result.
+    const char* task() const noexcept override { return config_.primary_task.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
     int32_t default_max_new_tokens() const override { return 128; }
 
@@ -95,6 +104,8 @@ class HunyuanTextGenerationPipeline final : public ITextGeneration {
     double last_setup_ms_{0.0};
 
     // Internal: generate from token IDs with sampling parameters and timing.
+    std::mutex generation_mutex_;
+    TextResult continue_ids(const std::vector<int32_t>&, const TextGenerationConfig&);
     struct TimedGenResult {
         std::vector<int32_t> token_ids;
         double prefill_ms{0.0};
