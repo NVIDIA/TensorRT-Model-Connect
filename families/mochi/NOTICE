@@ -1,0 +1,14 @@
+Mochi 1 Preview
+
+Copyright 2024 Genmo, Inc.
+
+The Mochi model and its source implementation are licensed under Apache-2.0.
+https://github.com/genmoai/mochi
+
+The family follows the Apache-2.0 Diffusers reference implementation, version
+0.39.0, for the Mochi transformer, VAE and sampling pipeline.
+https://github.com/huggingface/diffusers/tree/v0.39.0
+
+The checkpoint contains Google's T5 v1.1 XXL encoder and tokenizer.
+Copyright Google LLC. Licensed under Apache-2.0.
+https://huggingface.co/google/t5-v1_1-xxl
