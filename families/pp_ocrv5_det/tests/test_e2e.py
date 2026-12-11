@@ -32,10 +32,14 @@ def selected(config, case):
 @pytest.fixture(scope="module")
 def checkpoint():
     explicit = os.environ.get("TRTMC_PP_OCRV5_DET_MODEL_DIR")
-    if explicit:
-        return Path(explicit)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True))
+
+    pinned = Path(
+        snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True)
+    )
+    if explicit and Path(explicit).resolve() != pinned.resolve():
+        raise ValueError("checkpoint override must resolve to the pinned Hugging Face snapshot")
+    return pinned
 
 
 @pytest.fixture(scope="module")
@@ -59,8 +63,9 @@ def reference(checkpoint):
     return model, processor
 
 
-@pytest.mark.parametrize("case", MANIFEST["testcases"], ids=lambda case: case["name"])
-def test_official_checkpoint_e2e(case, request, tmp_path):
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     if not selected(request.config, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
@@ -78,7 +83,7 @@ def test_official_checkpoint_e2e(case, request, tmp_path):
     source, destination = tmp_path / "input.json", tmp_path / "output.json"
     source.write_text(json.dumps(data))
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    command = [str(runtime / "test_pp_ocrv5_det_sdk_cpp"), str(target), str(runtime),
+    command = [str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_pp_ocrv5_det_sdk_cpp"), str(target), str(runtime),
         str(source), str(destination)]
     with evidence_stage("native"):
         subprocess.run(command, capture_output=True, text=True, check=True, timeout=120)
