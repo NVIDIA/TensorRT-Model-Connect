@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 import wave
 
 import numpy as np
@@ -55,14 +56,15 @@ def selected_case(request, case_name):
         eligible &= cases
     if case_name not in eligible:
         if not eligible:
-            collected = {
-                item.callspec.params.get("case_name")
-                for item in request.session.items
-                if getattr(item, "callspec", None)
+            found_elsewhere = any(
+                getattr(item, "callspec", None)
                 and fnmatchcase(getattr(item, "originalname", "") or "", "test_*e2e")
                 and item.path != Path(__file__)
-            }
-            if models or not cases & collected:
+                and (other_case := item.callspec.params.get("case_name")) in cases
+                and (not models or models & {item.path.parent.parent.name, other_case})
+                for item in request.session.items
+            )
+            if not found_elsewhere:
                 pytest.fail(f"requested E2E selection matches no {FAMILY} testcase")
         pytest.skip("selected a different testcase")
     return CASES[case_name]
@@ -271,3 +273,28 @@ def test_waveform_metrics_detect_scale_shift_and_invalid_shapes():
         _errors(samples[:-1], samples)
     with pytest.raises(AssertionError):
         _errors(np.full_like(samples, np.inf), samples)
+
+
+@pytest.mark.parametrize(
+    ("models", "testcase", "exception"),
+    [
+        ([FAMILY, "seggpt"], "seggpt-case", pytest.skip.Exception),
+        ([FAMILY, "seggpt-case"], "seggpt-case", pytest.skip.Exception),
+        ([FAMILY], "seggpt-case", pytest.fail.Exception),
+        ([FAMILY, "other"], "seggpt-case", pytest.fail.Exception),
+        ([FAMILY, "seggpt"], "missing-case", pytest.fail.Exception),
+    ],
+)
+def test_mixed_family_testcase_selection(models, testcase, exception):
+    cases = {"--e2e-model": models, "--e2e-testcase": [testcase]}
+    other = SimpleNamespace(
+        path=ROOT.parents[1] / "seggpt/tests/test_e2e.py",
+        originalname="test_e2e",
+        callspec=SimpleNamespace(params={"case_name": "seggpt-case"}),
+    )
+    request = SimpleNamespace(
+        config=SimpleNamespace(getoption=cases.get),
+        session=SimpleNamespace(items=[other]),
+    )
+    with pytest.raises(exception):
+        selected_case.__wrapped__(request, next(iter(CASES)))
