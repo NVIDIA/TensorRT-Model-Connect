@@ -421,6 +421,15 @@ test('maps video-language generation to its ordered-frame command', () => {
   assert.deepEqual(profile.cliCommands, ['describe-video']);
 });
 
+test('audio diffusion recipes expose the diffusion audio command', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'audio_diffusion_generation');
+  const recipe = collectModelSupportInventory(root).taskRecipes.find(row => row.task === 'audio_diffusion_generation');
+  assert.equal(recipe.label, 'Audio diffusion generation');
+  assert.deepEqual(recipe.families[0].cliCommands, ['generate-audio-diffusion']);
+});
+
 test('audio-video text embeddings expose their paired-media command', (context) => {
   const root = repository();
   context.after(() => fs.rmSync(root, {recursive: true, force: true}));

@@ -355,6 +355,19 @@ ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
 height, width, and format. Frame limits, preprocessing, prompting, and model
 execution belong to the family.
 
+## Audio diffusion generation
+
+`IAudioDiffusionGeneration::generate_audio(prompt, config)` returns `AudioResult`
+with interleaved floating-point PCM samples, sample rate, channel count, and total
+scalar sample count. `AudioDiffusionConfig` carries `num_steps`,
+`duration_seconds`, `guidance_scale`, `seed`, `negative_prompt`, and optional
+`initial_latents`. Zero steps or duration and guidance minus one select family
+defaults. When the family generates the initial latents, seed minus one uses
+fresh entropy and nonnegative values make generation reproducible. Supplied
+initial latents take precedence over the seed and allow identical diffusion
+inputs across implementations. Families validate duration, sampling, and
+latent tensor profiles.
+
 ### Audio, video, and text embedding Task
 
 `IAudioVideoTextEmbedding` exposes `embed_text(text)` and

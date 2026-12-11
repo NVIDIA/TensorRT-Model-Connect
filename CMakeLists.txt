@@ -784,6 +784,19 @@ if(TRTMC_BUILD_TESTS)
   add_dependencies(test_conditional_forecast_cli trtmc_api_test_backend trtmc_conditional_forecast_fixture)
   add_test(NAME conditional_forecast_cli COMMAND test_conditional_forecast_cli "${_trtmc_api_test_runtime_root}")
 
+  add_library(trtmc_audio_diffusion_fixture SHARED apps/cli/tests/audio_diffusion_family.cpp)
+  target_include_directories(trtmc_audio_diffusion_fixture PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_link_libraries(trtmc_audio_diffusion_fixture PRIVATE trtmc_core)
+  set_target_properties(trtmc_audio_diffusion_fixture PROPERTIES
+    OUTPUT_NAME trtmc_model_audio_diffusion_fixture
+    LIBRARY_OUTPUT_DIRECTORY "${_trtmc_api_test_runtime_root}"
+    BUILD_RPATH "\$ORIGIN/../..")
+  add_executable(test_audio_diffusion_cli apps/cli/tests/test_audio_diffusion_cli.cpp)
+  target_link_libraries(test_audio_diffusion_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_audio_diffusion_cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_dependencies(test_audio_diffusion_cli trtmc_api_test_backend trtmc_audio_diffusion_fixture)
+  add_test(NAME audio_diffusion_cli COMMAND test_audio_diffusion_cli "${_trtmc_api_test_runtime_root}")
+
   add_executable(test_c_api core/api/tests/test_c_api.c)
   target_link_libraries(test_c_api PRIVATE trtmc_c)
   target_compile_options(test_c_api PRIVATE -Wall -Wextra -Wpedantic -Werror)

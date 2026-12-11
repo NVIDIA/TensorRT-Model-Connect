@@ -110,7 +110,7 @@ Common load options are:
 | Classification and features | `classify --image PATH`, `classify-video --frame PATH` (repeat for each frame), `extract-features --image PATH` |
 | Stereo and geometry | `disparity --left PATH --right PATH`, `geometry --image PATH --output DIR` |
 | Segmentation | `segment --image PATH`, `segment-prompted --image PATH` with text or point prompt, `video-segment --frame PATH --prompt TEXT` |
-| Audio | `extract-audio-features --input WAV`, `generate-audio --prompt TEXT --output PATH`, `speak --input WAV --output WAV`, `speech-session --input WAV` |
+| Audio | `extract-audio-features --input WAV`, `generate-audio-diffusion --prompt TEXT --output PATH`, `generate-audio --prompt TEXT --output PATH`, `speak --input WAV --output WAV`, `speech-session --input WAV` |
 | Audio codecs | `encode-audio --input WAV --output CODES.json [--num-codebooks N]`, `decode-audio --input CODES.json --output WAV` |
 | Transcription | `transcribe --input WAV`, repeatable-input `transcribe-batch`, or `transcribe-streaming --input WAV` |
 | Image and video generation | `generate-image`, `generate-image-batch`, or `generate-video`, each with the command-specific prompt/output options |
@@ -229,6 +229,19 @@ image. The family defines default regions, supported geometry and point labels.
 passes frames in command-line order and returns generated text and token IDs.
 Use `--max-new-tokens` to bound generation. The command accepts the common
 sampling and chat options. Each family declares its supported options and frame profile.
+
+### Audio diffusion generation
+
+`trtmc generate-audio-diffusion MODEL.bundle --prompt TEXT --output AUDIO.wav`
+invokes the audio-diffusion Task. Controls are `--negative-prompt TEXT`,
+`--num-steps N`, `--guidance-scale X`, `--duration-seconds X`, and `--seed N`.
+Zero steps or duration and guidance minus one select family defaults. When the
+family generates its initial latents, seed minus one uses fresh entropy and
+nonnegative seeds make those latents reproducible. `--initial-latents-raw FILE`
+supplies a finite float32 latent tensor in the family's declared layout and takes
+precedence over the seed. The family validates supported profiles before running.
+Output is interleaved float32 PCM WAV and the JSON response includes
+`sample_rate`, `num_channels`, and total scalar `num_samples`.
 
 ### Audio, video, and text embeddings
 
