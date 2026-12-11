@@ -209,7 +209,8 @@ def test_checkpoint_native_and_reference_e2e(case_name: str, tmp_path: Path) -> 
     if os.environ.get("TRTMC_DIFFUSION_GEMMA_BUNDLE"):
         bundle = _path("TRTMC_DIFFUSION_GEMMA_BUNDLE")
     else:
-        bundle = artifacts / manifest["bundle"]
+        # The compiled engines are test inputs. Publish the reports and comparison data.
+        bundle = tmp_path / manifest["bundle"]
         with evidence_stage("build"):
             build(BuildRequest(
                 model_dir=checkpoint, output_path=bundle, family=manifest["family"],
@@ -218,7 +219,8 @@ def test_checkpoint_native_and_reference_e2e(case_name: str, tmp_path: Path) -> 
                 tensor_parallel_size=manifest["tensor_parallel_size"],
             ))
     record_evidence("bundle", {
-        "path": str(bundle), "reused": bool(os.environ.get("TRTMC_DIFFUSION_GEMMA_BUNDLE")),
+        "path": str(bundle), "size_bytes": bundle.stat().st_size,
+        "reused": bool(os.environ.get("TRTMC_DIFFUSION_GEMMA_BUNDLE")),
     })
     environment = os.environ.copy()
     environment["LD_LIBRARY_PATH"] = str(runtime_root) + ":" + environment.get("LD_LIBRARY_PATH", "")
