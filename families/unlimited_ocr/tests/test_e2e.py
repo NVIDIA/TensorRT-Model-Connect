@@ -72,7 +72,7 @@ def test_official_checkpoint_e2e(request, tmp_path, case_name):
     case = CASES[case_name]
     checkpoint = Path(snapshot_download(
         MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
-        allow_patterns=["*.json", "chat_template.jinja", "*.safetensors"],
+        allow_patterns=["*.json", "chat_template.jinja", "model-*-of-*.safetensors"],
     ))
     assert checkpoint.name == MANIFEST["hf_revision"]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
