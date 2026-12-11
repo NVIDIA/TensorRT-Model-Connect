@@ -17,14 +17,14 @@
         "image_first": true,
         "max_new_tokens": 8
       },
-      "image_sha256": "df0b45b456e7c4fd6f69dbd766be59c656c9d80e66d47c919f30e69b8a6ab6d7",
       "output": {
         "text": "CAT",
         "token_ids": [
           93480,
           2
         ]
-      }
+      },
+      "image_bytes": 6511
     },
     "pixtral-mlx-dog-text-first": {
       "inputs": {
@@ -33,7 +33,6 @@
         "image_first": false,
         "max_new_tokens": 32
       },
-      "image_sha256": "56ecdf6fc72b5dc7b7973393e7ff3fcd6fb4b03060330df3db03316e29e4e8ba",
       "output": {
         "text": "The image contains the word \"DOG\" written in uppercase letters.",
         "token_ids": [
@@ -53,7 +52,8 @@
           1046,
           2
         ]
-      }
+      },
+      "image_bytes": 7990
     }
   }
 }

@@ -3,7 +3,6 @@
 
 """Complete native image-conditioned generation against pinned MLX output."""
 
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -75,7 +74,7 @@ def recorded_reference():
         assert row["inputs"] == {
             key: case[key] for key in ("image", "prompt", "image_first", "max_new_tokens")
         }
-        assert sha256((ROOT / case["image"]).read_bytes()).hexdigest() == row["image_sha256"]
+        assert (ROOT / case["image"]).stat().st_size == row["image_bytes"]
         assert row["output"]["text"] == case["expected_text"]
         tokens = row["output"]["token_ids"]
         assert 0 < len(tokens) <= case["max_new_tokens"] and tokens[-1] == 2

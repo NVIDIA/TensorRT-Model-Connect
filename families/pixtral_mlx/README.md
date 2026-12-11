@@ -10,7 +10,7 @@ The checkpoint tests compare complete generated token IDs and text with
 `tests/fixtures/reference.json` on two document fixtures, including both part
 orders. The reference was recorded with the pinned checkpoint, MLX CUDA 0.32.4,
 and MLX-VLM 0.7.12 on an ARM GH200. Each recorded result identifies the exact
-prompt, fixture digest, and generation limit. The published MLX CUDA wheels
+prompt, fixture path and byte count, and generation limit. The published MLX CUDA wheels
 lack kernels for the SM103 device in GB300 premerge.
 
 Set `TRTMC_PIXTRAL_MLX_MODEL_DIR`, `TRTMC_BINARY`, and `TRTMC_RUNTIME_ROOT`, then
