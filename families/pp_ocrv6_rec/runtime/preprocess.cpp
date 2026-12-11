@@ -53,7 +53,7 @@ std::vector<float> preprocess(const internal::ImageView& image) {
                     dy * ((1 - dx) * pixel(y0 + 1, x0, c) + dx * pixel(y0 + 1, x0 + 1, c));
                 if (bytes)
                     value = std::nearbyint(value);
-                result[(channel * 48 + y) * 320 + x] = value * (2.0F / 255.0F) - 1;
+                result[(channel * 48 + y) * 320 + x] = (value / 255.0F) * 2.0F - 1.0F;
             }
         }
     }
