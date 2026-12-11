@@ -40,6 +40,7 @@ class FamilyPlan:
     testcases: tuple[str, ...]
     checkpoints: tuple[tuple[str, str | None], ...]
     external_files: tuple[tuple[str, str], ...] = ()
+    dependencies: tuple[tuple[str, str | None], ...] = ()
 
 
 def _family_list(raw: str, label: str) -> tuple[str, ...]:
@@ -92,6 +93,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
 
     cases: list[str] = []
     checkpoints: set[tuple[str, str | None]] = set()
+    dependency_snapshots: set[tuple[str, str | None]] = set()
     external_files: dict[str, str] = {}
     manifests = sorted((root / "tests/manifests").glob("*.json"))
     for path in manifests:
@@ -134,7 +136,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                         not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None
                     ):
                         raise ValueError("hf_dependency revision must be an immutable commit")
-                    checkpoints.add((repo_id, revision))
+                    dependency_snapshots.add((repo_id, revision))
                 entries = manifest.get("external_files", [])
                 if not isinstance(entries, list):
                     raise ValueError("external_files must be a list")
@@ -177,6 +179,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
         testcases=tuple(sorted(cases)),
         checkpoints=tuple(sorted(checkpoints, key=lambda item: (item[0], item[1] or ""))),
         external_files=tuple(sorted(external_files.items())),
+        dependencies=tuple(sorted(dependency_snapshots, key=lambda item: (item[0], item[1] or ""))),
     )
 
 
@@ -185,9 +188,10 @@ def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
     from huggingface_hub import HfApi, snapshot_download
 
     api = HfApi()
+    checkpoints = {snapshot for plan in plans for snapshot in plan.checkpoints}
+    dependencies = {snapshot for plan in plans for snapshot in plan.dependencies}
     for repo_id, requested_revision in sorted(
-        {checkpoint for plan in plans for checkpoint in plan.checkpoints},
-        key=lambda item: (item[0], item[1] or ""),
+        checkpoints | dependencies, key=lambda item: (item[0], item[1] or "")
     ):
         resolved = api.model_info(repo_id, revision=requested_revision).sha
         if not isinstance(resolved, str) or not re.fullmatch(r"[0-9a-f]{40}", resolved):
@@ -204,11 +208,15 @@ def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
                 f"checkpoint revision changed while staging {repo_id}: "
                 f"resolved={resolved}, downloaded={snapshot.name}"
             )
-        if not any((snapshot / name).is_file() for name in ("config.json", "model_index.json")):
+        is_checkpoint = (repo_id, requested_revision) in checkpoints
+        if is_checkpoint and not any(
+            (snapshot / name).is_file() for name in ("config.json", "model_index.json")
+        ):
             raise CiError(
                 f"staged checkpoint has no config.json or model_index.json: {repo_id}@{resolved}"
             )
-        print(f"Staged checkpoint {repo_id}@{resolved}")
+        kind = "checkpoint" if is_checkpoint else "dependency"
+        print(f"Staged {kind} {repo_id}@{resolved}")
 
 
 class _HttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
