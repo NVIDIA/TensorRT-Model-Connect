@@ -26,6 +26,9 @@ int main() {
         return 1;
     if (trtmc::kandinsky5::clean_prompt("&notit; &#128; &#0; &noentity;") != "¬it; € � &noentity;")
         return 1;
+    if (trtmc::kandinsky5::clean_prompt("\x1c"
+                                        "A \x1c  B\x1f") != "A \x1c B")
+        return 1;
     if (tokenizer->encode(entities) != tokenizer->encode("A & Red"))
         return 1;
     const std::string qwen_json =

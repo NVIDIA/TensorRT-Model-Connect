@@ -1644,19 +1644,29 @@ std::string clean_prompt(std::string_view prompt) {
     const char* end = cursor + decoded.size();
     std::string cleaned;
     bool space_pending = false;
+    std::size_t trimmed_size = 0;
     const auto& whitespace = prompt_tables::kWhitespace;
     while (cursor < end) {
         const char* start = cursor;
         const auto cp = read_utf8(cursor, end);
-        if (std::binary_search(std::begin(whitespace), std::end(whitespace), cp)) {
-            space_pending = !cleaned.empty();
+        const bool strip_space =
+            std::binary_search(std::begin(whitespace), std::end(whitespace), cp);
+        if (strip_space && cleaned.empty())
+            continue;
+        // Python's strip also recognizes the four information separators.
+        // The reference regex leaves those separators intact inside the text.
+        if (strip_space && !(cp >= 0x1C && cp <= 0x1F)) {
+            space_pending = true;
             continue;
         }
         if (space_pending)
             cleaned.push_back(' ');
         cleaned.append(start, cursor);
         space_pending = false;
+        if (!strip_space)
+            trimmed_size = cleaned.size();
     }
+    cleaned.resize(trimmed_size);
     return cleaned;
 }
 
