@@ -53,12 +53,34 @@ void check_portrait_resize() {
     }
 }
 
+void check_float_quantization() {
+    using namespace trtmc::poolformer;
+    constexpr int size = 16;
+    const PreprocessConfig config{size, size, {0.0F, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F}};
+    const std::vector<float> half(size * size * 3, 0.5F);
+    const std::vector<std::uint8_t> byte127(size * size * 3, 127);
+    require(preprocess_image_f32(half.data(), size, size, config) ==
+                preprocess_image_u8(byte127.data(), size, size, config),
+            "float32 half-intensity must truncate to byte 127");
+
+    std::vector<float> floats(size * size * 3);
+    std::vector<std::uint8_t> bytes(size * size * 3);
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<std::uint8_t>(i / 3);
+        floats[i] = static_cast<float>(bytes[i]) / 255.0F;
+    }
+    require(preprocess_image_f32(floats.data(), size, size, config) ==
+                preprocess_image_u8(bytes.data(), size, size, config),
+            "float32 conversion changed a byte-grid value");
+}
+
 } // namespace
 
 int main() {
     using namespace trtmc::poolformer;
 
     check_portrait_resize();
+    check_float_quantization();
 
     // Aspect-preserving shortest-edge resize math matches PoolFormerImageProcessor.
     const auto sq = resized_dimensions(224, 224, 248);

@@ -73,13 +73,11 @@ def _selected_cases(config) -> tuple[list[str], bool]:
             selected.append(name)
     if not selected:
         owned_models = {FAMILY, *CASES, *(manifest["name"] for _, manifest, _ in CASES.values())}
-        only_family_paths = all(
+        only_family_paths = bool(config.args) and all(
             Path(arg.split("::", 1)[0]).resolve().is_relative_to(TEST_ROOT.parent)
             for arg in config.args
         )
-        if (model_filters and model_filters <= owned_models) or (
-            not model_filters and only_family_paths
-        ):
+        if only_family_paths or (model_filters and model_filters <= owned_models):
             raise pytest.UsageError("The explicit PoolFormer E2E selectors matched no case")
     return (sorted(selected), True)
 

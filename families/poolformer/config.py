@@ -11,6 +11,8 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
+from .support import matches_checkpoint
+
 
 _FLOAT32_MAX = float.fromhex("0x1.fffffep+127")
 _INT32_MAX = 2**31 - 1
@@ -75,6 +77,28 @@ def _float32(value: object, name: str) -> float:
     return rounded
 
 
+def _finite_number(value: object, name: str) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"PoolFormer {name} requires a numeric value")
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise ValueError(f"PoolFormer {name} must be finite") from error
+    if not math.isfinite(number):
+        raise ValueError(f"PoolFormer {name} must be finite")
+    return number
+
+
+def _runtime_text(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"PoolFormer {name} must be a string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError(f"PoolFormer {name} must be valid UTF-8") from error
+    return value
+
+
 def _stats(processor: dict, key: str) -> list[float]:
     values = processor.get(key)
     if not isinstance(values, list) or len(values) != 3:
@@ -82,12 +106,12 @@ def _stats(processor: dict, key: str) -> list[float]:
     return [_float32(value, key) for value in values]
 
 
-def _size_value(value: object, name: str) -> int:
+def _size_value(value: object, name: str, *, shortest_edge: bool = False) -> int:
     if isinstance(value, dict):
-        if value.keys() == {"shortest_edge"}:
+        if shortest_edge and value.keys() == {"shortest_edge"}:
             return _positive_int(value["shortest_edge"], name)
         if value.keys() != {"height", "width"}:
-            raise ValueError(f"PoolFormer {name} requires shortest_edge or height and width")
+            raise ValueError(f"PoolFormer {name} has unsupported dimension keys")
         height = _positive_int(value["height"], f"{name}.height")
         width = _positive_int(value["width"], f"{name}.width")
         if height != width:
@@ -116,14 +140,14 @@ def _preprocessing(processor: dict) -> tuple[int, int, list[float], list[float]]
             raise ValueError(f"PoolFormer preprocessing requires {operation}")
     if _positive_int(processor.get("resample", 3), "resample") != 3:
         raise ValueError("PoolFormer preprocessing requires bicubic resize (resample=3)")
-    rescale = processor.get("rescale_factor", _DEFAULT_RESCALE_FACTOR)
-    if type(rescale) not in (int, float) or not math.isclose(
-        float(rescale), _DEFAULT_RESCALE_FACTOR, rel_tol=1e-9, abs_tol=0.0
-    ):
+    rescale = _finite_number(
+        processor.get("rescale_factor", _DEFAULT_RESCALE_FACTOR), "rescale_factor"
+    )
+    if not math.isclose(rescale, _DEFAULT_RESCALE_FACTOR, rel_tol=1e-9, abs_tol=0.0):
         raise ValueError("PoolFormer preprocessing requires rescale_factor 1/255")
 
     raw_size = processor.get("size", 224)
-    size = _size_value(raw_size, "size")
+    size = _size_value(raw_size, "size", shortest_edge=True)
     crop_size = (
         _size_value(processor["crop_size"], "crop_size") if "crop_size" in processor else 224
     )
@@ -136,10 +160,8 @@ def _preprocessing(processor: dict) -> tuple[int, int, list[float], list[float]]
             raise ValueError("PoolFormer requires shortest_edge size when crop_pct is null")
         resize_shortest_edge = size
     else:
-        if type(crop_pct_raw) not in (int, float):
-            raise ValueError("PoolFormer crop_pct must be numeric or null")
-        crop_pct = float(crop_pct_raw)
-        if not math.isfinite(crop_pct) or crop_pct <= 0.0 or crop_pct > 1.0:
+        crop_pct = _finite_number(crop_pct_raw, "crop_pct")
+        if not 0.0 < crop_pct <= 1.0:
             raise ValueError("PoolFormer crop_pct must lie in (0, 1]")
         resize_shortest_edge = _scaled_dimension(size / crop_pct, "resize shortest edge")
     if resize_shortest_edge < crop_size:
@@ -165,7 +187,7 @@ def _labels(metadata: dict) -> list[str]:
         raise ValueError("PoolFormer requires consecutive class indices with nonempty labels")
     if _positive_int(metadata.get("num_labels", len(labels)), "num_labels") != len(labels):
         raise ValueError("PoolFormer num_labels disagrees with id2label")
-    return labels
+    return [_runtime_text(label, f"id2label[{index}]") for index, label in enumerate(labels)]
 
 
 def _unique_object(pairs):
@@ -206,9 +228,7 @@ def _validate_spatial_geometry(
 def resolve(model_dir: Path) -> Config:
     metadata = _read_json(model_dir / "config.json")
     processor = _read_json(model_dir / "preprocessor_config.json")
-    if metadata.get("model_type") != "poolformer" or metadata.get("architectures") != [
-        "PoolFormerForImageClassification"
-    ]:
+    if not matches_checkpoint(metadata):
         raise ValueError("PoolFormer requires a PoolFormerForImageClassification checkpoint")
     if metadata.get("hidden_act", "gelu") != "gelu":
         raise ValueError("PoolFormer requires exact GELU activation")
@@ -231,10 +251,7 @@ def resolve(model_dir: Path) -> Config:
     if pool_size % 2 != 1:
         raise ValueError("PoolFormer requires an odd pool_size for same-padding AvgPool2d")
 
-    mlp_ratio_raw = metadata.get("mlp_ratio", 4.0)
-    if type(mlp_ratio_raw) not in (int, float) or not math.isfinite(float(mlp_ratio_raw)):
-        raise ValueError("PoolFormer mlp_ratio must be a finite positive number")
-    mlp_ratio = float(mlp_ratio_raw)
+    mlp_ratio = _finite_number(metadata.get("mlp_ratio", 4.0), "mlp_ratio")
     if mlp_ratio <= 0.0:
         raise ValueError("PoolFormer mlp_ratio must be positive")
     for stage, width in enumerate(hidden_sizes):
@@ -247,9 +264,7 @@ def resolve(model_dir: Path) -> Config:
     image_size, resize_shortest_edge, mean, std = _preprocessing(processor)
     _validate_spatial_geometry(image_size, patch_sizes, strides, paddings)
 
-    vocabulary_id = metadata.get("vocabulary_id", "")
-    if not isinstance(vocabulary_id, str):
-        raise ValueError("PoolFormer vocabulary_id must be a string")
+    vocabulary_id = _runtime_text(metadata.get("vocabulary_id", ""), "vocabulary_id")
 
     return Config(
         image_size=image_size,

@@ -14,11 +14,17 @@ _describe_classifier = family_support(
 )
 
 
+def matches_checkpoint(config: dict) -> bool:
+    name = "PoolFormerForImageClassification"
+    singular = config.get("architecture")
+    return (
+        config.get("model_type") == "poolformer"
+        and config.get("architectures") == [name]
+        and (not isinstance(singular, str) or singular == name)
+    )
+
+
 def describe(metadata: ModelMetadata):
-    if (
-        metadata.model_type == "poolformer"
-        and metadata.config.get("architectures") == ["PoolFormerForImageClassification"]
-        and metadata.architectures == ("PoolFormerForImageClassification",)
-    ):
+    if matches_checkpoint(metadata.config):
         return _describe_classifier(metadata)
     return None

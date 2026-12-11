@@ -62,3 +62,10 @@ def test_json_consumer_failure_includes_stderr(tmp_path, returncode):
     )
     with pytest.raises(AssertionError, match="specific consumer failure"):
         test_e2e._run_json([sys.executable, "-c", script], tmp_path, 10)
+
+
+def test_scoped_e2e_rejects_an_unknown_model():
+    options = {"--e2e-model": ["missing-model"]}
+    config = SimpleNamespace(args=[str(test_e2e.TEST_ROOT)], getoption=options.get)
+    with pytest.raises(pytest.UsageError, match="matched no case"):
+        test_e2e._selected_cases(config)

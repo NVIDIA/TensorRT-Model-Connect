@@ -87,7 +87,7 @@ std::uint8_t convolve_rgb_channel(const std::uint8_t* row, const Span& span) {
 }
 
 std::uint8_t to_byte(float value) {
-    return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
+    return static_cast<std::uint8_t>(std::clamp(value, 0.0F, 1.0F) * 255.0F);
 }
 
 void resize_horizontal_u8(const std::uint8_t* input_row, const std::vector<Span>& horizontal,
