@@ -743,9 +743,13 @@ int dispatch_run(const Command& command, ITask& task, std::ostream& output) {
     }
     if (!has_option(command, "--image")) {
         auto& interface = require_interface<ITextGeneration>(task);
-        config.max_new_tokens =
-            int_option(command, "--max-new-tokens", interface.default_max_new_tokens(), 1);
-        write_json(output, text_json(interface.generate(prompt, config)));
+        if (has_option(command, "--max-new-tokens")) {
+            config.max_new_tokens = int_option(command, "--max-new-tokens", 1, 1);
+            write_json(output, text_json(interface.generate(prompt, config)));
+        } else {
+            config.max_new_tokens = interface.default_max_new_tokens();
+            write_json(output, text_json(interface.generate_with_default_limit(prompt, config)));
+        }
         return EXIT_SUCCESS;
     }
     const io::LoadedImage image = read_image(require_option(command, "--image"));

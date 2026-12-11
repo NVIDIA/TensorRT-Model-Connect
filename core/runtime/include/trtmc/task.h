@@ -631,6 +631,14 @@ class ITextGenerationDefaults {
     virtual std::int32_t default_max_new_tokens() const = 0;
 };
 
+// Optional for families whose default generation budget depends on the prompt.
+class ITextGenerationRequestDefaults {
+  public:
+    virtual ~ITextGenerationRequestDefaults() = default;
+    virtual TextResult generate_with_default_limit(const std::string& prompt,
+                                                   TextGenerationConfig config) = 0;
+};
+
 class ITextGeneration : public virtual ITask {
   public:
     static constexpr const char* kTask = "text_generation";
@@ -646,6 +654,11 @@ class ITextGeneration : public virtual ITask {
         const auto* defaults = dynamic_cast<const ITextGenerationDefaults*>(this);
         config.max_new_tokens =
             defaults ? defaults->default_max_new_tokens() : default_max_new_tokens();
+        return generate_with_default_limit(prompt, std::move(config));
+    }
+    TextResult generate_with_default_limit(const std::string& prompt, TextGenerationConfig config) {
+        if (auto* defaults = dynamic_cast<ITextGenerationRequestDefaults*>(this))
+            return defaults->generate_with_default_limit(prompt, std::move(config));
         return generate(prompt, config);
     }
     TextResult generate(const std::string& prompt) {
