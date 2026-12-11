@@ -87,6 +87,7 @@ const TASKS = {
   spatial_features_to_class_scores: ['Spatial feature class scores', 'Computer Vision', null, null],
   image_to_pooled_features: ['Pooled image features', 'Computer Vision', 'image-feature-extraction', 'extract-features'],
   image_to_embedding: ['Image embedding', 'Computer Vision', 'image-feature-extraction', 'embed'],
+  audio_to_speaker_embedding: ['Speaker embedding', 'Audio', null, null],
   image_text_to_embedding: ['Image and text embedding', 'Multimodal', null, 'embed'],
   document_words_to_token_features: ['Document words to token features', 'Multimodal', null, null],
   points_to_embedding: ['Point-cloud embedding', 'Computer Vision', null, null],
