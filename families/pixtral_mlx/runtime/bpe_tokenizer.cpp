@@ -15,6 +15,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/utf8.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -315,30 +316,20 @@ inline void scan_all_whitespace(const char*& p, const char* end) {
 }
 
 // Qwen3 regex branch: \s*[\r\n]+
-// Consume any leading whitespace up to the first newline, then consume the
-// contiguous newline run itself, but stop before whitespace that follows the
-// last newline.
+// Greedy whitespace ends at the last newline, including intervening spaces/tabs.
+// Leave any whitespace after that newline for the next regex branch.
 inline void scan_qwen3_newline_chunk(char32_t first_cp, const char*& p, const char* end) {
-    bool saw_newline = is_newline(first_cp);
-    while (p < end) {
-        const char* peek = p;
-        char32_t nc = read_utf8(peek, end);
-        if (!saw_newline) {
-            if (is_newline(nc)) {
-                saw_newline = true;
-                p = peek;
-                continue;
-            }
-            if (is_whitespace(nc)) {
-                p = peek;
-                continue;
-            }
+    const char* last_newline = is_newline(first_cp) ? p : nullptr;
+    const char* scan = p;
+    while (scan < end) {
+        const auto cp = read_utf8(scan, end);
+        if (!is_whitespace(cp))
             break;
-        }
-        if (!is_newline(nc))
-            break;
-        p = peek;
+        if (is_newline(cp))
+            last_newline = scan;
     }
+    if (last_newline)
+        p = last_newline;
 }
 
 inline void scan_bloom_words(const char*& p, const char* end) {
@@ -370,32 +361,45 @@ inline void emit_whitespace_leave_last(const char*& p, const char* end, const ch
 
 // ── Contraction matching ──
 
-inline bool is_two_char_contraction(char c1, char c2) {
+inline bool is_two_char_contraction(char32_t c1, char32_t c2) {
     return (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l');
 }
 
-// Returns length of contraction suffix after apostrophe ('s 't 'm 'd 're 've 'll)
-inline int match_contraction_suffix(const char* p, const char* end) {
+inline char32_t contraction_case(char32_t cp, bool ignore_case) {
+    if (!ignore_case)
+        return cp;
+    if (cp >= 'A' && cp <= 'Z')
+        return cp + ('a' - 'A');
+    // Long s is the only non-ASCII case-fold equivalent in these suffixes.
+    return cp == 0x17F ? 's' : cp;
+}
+
+// Returns the UTF-8 byte length of a contraction suffix after the apostrophe.
+inline int match_contraction_suffix(const char* p, const char* end, bool ignore_case) {
     if (p >= end)
         return 0;
-    char c = *p;
+    const char* next = p;
+    const auto c = contraction_case(read_utf8(next, end), ignore_case);
     if (c == 's' || c == 't' || c == 'm' || c == 'd')
-        return 1;
-    if (p + 1 < end && is_two_char_contraction(c, p[1]))
-        return 2;
+        return static_cast<int>(next - p);
+    if (next < end &&
+        is_two_char_contraction(c, contraction_case(read_utf8(next, end), ignore_case)))
+        return static_cast<int>(next - p);
     return 0;
 }
 
 // ── GPT-2/Qwen3 pre-tokenize dispatch helpers ──
 
-// Handle apostrophe: either contraction or "other" chars run
+// Qwen3 uses case-insensitive contractions, then the optional letter prefix.
 inline bool try_contraction(char32_t cp, const char*& p, const char* end, const char* start,
-                            std::vector<std::string>& result) {
+                            Variant variant, std::vector<std::string>& result) {
     if (cp != '\'')
         return false;
-    int suffix = match_contraction_suffix(p, end);
+    int suffix = match_contraction_suffix(p, end, variant == Variant::kQwen3);
     if (suffix > 0) {
         p += suffix;
+    } else if (variant == Variant::kQwen3) {
+        return false;
     } else {
         scan_others(p, end);
     }
@@ -517,7 +521,7 @@ std::vector<std::string> pre_tokenize(const std::string& text, Variant variant,
         const char* start = p;
         char32_t cp = read_utf8(p, end);
 
-        if (try_contraction(cp, p, end, start, result))
+        if (try_contraction(cp, p, end, start, variant, result))
             continue;
         if (try_prefix_run(cp, p, end, start, variant, result))
             continue;
@@ -1005,7 +1009,18 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        return result;
+        std::string decoded;
+        decoded.reserve(result.size());
+        for (size_t index = 0; index < result.size();) {
+            const size_t start = index;
+            UChar32 scalar;
+            U8_NEXT(result.data(), index, result.size(), scalar);
+            if (scalar < 0)
+                decoded += "\xef\xbf\xbd";
+            else
+                decoded.append(result, start, index - start);
+        }
+        return decoded;
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.
