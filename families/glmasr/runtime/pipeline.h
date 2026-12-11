@@ -23,6 +23,8 @@
 #include "families/glmasr/runtime/kv_cache.h"
 #include "families/glmasr/runtime/plugin_helpers.h"
 #include "families/glmasr/runtime/tokenizer.h"
+#include "trtmc/internal/audio.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/device_tensor.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
@@ -30,6 +32,7 @@
 #include <cstdint>
 #include <cuda_runtime_api.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -42,7 +45,7 @@ struct GlmAsrRunStats {
     int32_t encoder_launches{0};
 };
 
-class GlmAsrPipeline final : public ITranscription {
+class GlmAsrPipeline final : public internal::IModel, public internal::ISpeechTranscription {
   public:
     GlmAsrPipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
                    std::unique_ptr<GlmAsrInferenceState> state, GlmAsrConfig config,
@@ -52,12 +55,19 @@ class GlmAsrPipeline final : public ITranscription {
 
     ~GlmAsrPipeline() override;
 
-    TextResult transcribe(const float* audio_samples, int32_t num_samples,
-                          const TranscriptionConfig& config = {}) override;
+    const char* task() const noexcept override {
+        return internal::ISpeechTranscription::kTask.data();
+    }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::SpeechTranscriptionRequest&, internal::ConfigView) override;
 
     const GlmAsrRunStats& run_stats() const { return stats_; }
 
   private:
+    TextResult transcribe(const float*, int32_t num_samples, int32_t input_sample_rate,
+                          int32_t max_output_tokens);
+    std::mutex run_mutex_;
+    std::uint64_t debug_step_index_{0};
     // Run the encoder over one padded mel chunk and return [max_audio_embeddings, size].
     std::vector<float> run_audio_encoder(const std::vector<float>& mel);
 
