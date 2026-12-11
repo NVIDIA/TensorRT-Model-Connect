@@ -6,6 +6,7 @@
   "hf_revision": "ca9a046b9106bd7a7c23de020f1b950f42554ad1",
   "bundle": "evolla.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "evolla-insulin",
