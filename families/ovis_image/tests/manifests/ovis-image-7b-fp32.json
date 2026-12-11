@@ -6,6 +6,7 @@
   "hf_revision": "41be1c5821a92c970d63d7eb595a2fd3fe32b22e",
   "bundle": "ovis-image.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "ovis-image-unguided",
