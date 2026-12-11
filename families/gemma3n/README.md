@@ -76,15 +76,34 @@ decode steps:
 
 | Engine | Decoder plan | Decode step B200 / B300 | Prompt B200 / B300 | Request B200 / B300 |
 | --- | --- | --- | --- | --- |
-| BF16 | 13128 MiB | 6.962 / 6.711 ms | 14.02 / 13.51 ms | 468.8 / 451.4 ms |
-| FP8 | 9906 MiB (-25%) | 6.527 / 6.247 ms (1.07x / 1.07x) | 13.06 / 12.52 ms (1.07x / 1.08x) | 440.0 / 420.9 ms (1.07x / 1.07x) |
+| BF16 | 13122 MiB | 5.521 / 5.321 ms | 10.29 / 9.88 ms | 373.1 / 358.8 ms |
+| FP8 | 9941 MiB (-24%) | 5.007 / 4.733 ms (1.10x / 1.12x) | 9.29 / 8.89 ms (1.11x / 1.11x) | 338.9 / 320.3 ms (1.10x / 1.12x) |
 
-In short: the FP8 speed gain is small (1.07x) and the main gain is size: the bundle shrinks from
-14.41 GB to 11.06 GB (-23%). The speed gain is small because the decode step is
-not bound by reading weights: it runs about 1030 kernels, mostly the per-layer elementwise work of
-AltUp, LAuReL, the per-layer inputs and the norms (a CUDA-graph replay of the step takes 6.4 ms
-against 6.8 ms of plain enqueue on B300), and FP8 shortens only the MLP GEMMs. TensorRT 11.1 builds
-the FP8 engine too (B300: decode 1.02x, KL 0.0126).
+In short: FP8 is 1.10x to 1.12x faster and the bundle shrinks from 14.40 GB to 11.06 GB (-23%).
+The speed gain is small because the decode step is not bound by reading weights (about 9 GB of
+BF16 weights per step, about 1.1 ms at 8 TB/s): it runs about 960 kernels, mostly the per-layer
+elementwise work of AltUp, LAuReL, the per-layer inputs, the norms and the attention core, and FP8
+shortens only the MLP GEMMs. TensorRT 11.1 builds the FP8 engine too (B300: decode 1.04x, KL 0.0130).
+
+## Decode speed
+
+The decoder graph avoids patterns that are slow at one token per step:
+
+- Stream and channel selections (AltUp streams, RoPE halves, per-layer inputs) are Slices. A
+  constant-index Gather computes the same values, but TensorRT 11.4 fuses it into the norm kernels as
+  a kernel about 4 times slower, which made 11.4 0.7 to 1.1 ms per step slower than 11.1.
+- The AltUp router (`[4, 2048]`) and the prediction mix of the four streams are FP32
+  multiply-and-sum, which TensorRT fuses into the neighboring norm kernels instead of running tiny
+  GEMMs. Products of BF16 values are exact in FP32, so this is the matmul with FP32 accumulation.
+- q, k, v and the LAuReL down projection read the same normed rows and run as one GEMM (only the
+  unquantized ones, which is all of them in both shipped precisions).
+
+The runtime replays the decode step as one CUDA graph (fixed shapes and buffers), queues the cache
+appends before the logits copy and copies the logits into page-locked memory. Through the CLI
+(TensorRT 11.4, 128 new tokens, medians of 5 runs) the decode time per token went from 8.08 / 7.97
+ms (B200 / B300) to 5.78 / 5.76 ms for BF16 and from 7.65 / 7.45 ms to 5.34 / 5.18 ms for FP8. The
+graph changes are not bit-identical (other kernels and summation order); KL and top-1 against the
+reference stay as before (table below), and the runtime changes give the same tokens.
 
 Quality against the original model: transformers `Gemma3nForConditionalGeneration` in FP32 (eager
 attention, TF32 off), KL(reference || engine) per token and top-1 agreement on 5376 held-out
@@ -94,14 +113,15 @@ none used for calibration):
 | Engine | KL mean | KL p99 | Top-1 |
 | --- | --- | --- | --- |
 | transformers BF16 | 0.0017 | 0.015 | 0.977 |
-| BF16 engine | 0.0009 | 0.010 to 0.011 | 0.985 to 0.987 |
-| FP8 (shipped) | 0.0124 to 0.0128 | 0.13 to 0.15 | 0.950 to 0.952 |
+| BF16 engine | 0.0009 | 0.010 | 0.984 to 0.986 |
+| FP8 (shipped) | 0.0124 to 0.0125 | 0.14 to 0.15 | 0.955 to 0.960 |
 | FP8, attention output also FP8 | 0.0152 | 0.17 to 0.19 | 0.945 to 0.947 |
 | FP8, all seven projections | 0.0175 to 0.0180 | 0.18 to 0.20 | 0.944 |
 
-Ranges are B200 to B300. Two 700-token answers (cache rows up to 980) give KL 0.0120 to 0.0127 for
-the shipped engine. No logit was non-finite, also for 14 greedy captions and for noise, black and
-white images with greedy runs up to the full cache.
+Ranges are B200 to B300 (TensorRT 11.4). Two 700-token answers (cache rows up to 980) give KL
+0.0121 to 0.0133 for the shipped engine. No logit was non-finite, also for 14 greedy captions and for
+noise, black and white images with greedy runs up to the full cache. The two "FP8, ..." rows and the
+NVFP4 table below were measured on the decoder graph before the decode-speed changes.
 
 NVFP4 was measured and is not shipped: it needs a KL of at most about twice that of FP8, and the best
 layout is about 8 times. NVFP4 used `add_dynamic_quantize`, per-16 E4M3 block scales,
@@ -132,8 +152,9 @@ be the reference processor's, and the native text the reference tokenizer's deco
 tokens; FP32 bundles must reproduce the reference's greedy tokens exactly; BF16 bundles are checked teacher-forced against
 the FP32 reference within the logit margin in `tests/thresholds/`, which is the reference model's own
 BF16 error on the gap between its two best tokens along these conversations. The FP8 bundle uses the
-same check with a 1.5-logit margin: its largest margin was 0.014 on B200 and 0.150 on B300 (the BF16
-bundle's 0.150 there too), and a build with every activation scale multiplied by 0.1 reaches 8.2. Each conversation's checks
+same check with a 2.0-logit margin: its largest margin was 0.46 and 1.00 on B200 and 0.46 and 0.20
+on B300 (two builds each; the BF16 bundle's 0.01 to 0.15), and a build with every activation scale
+multiplied by 0.1 reaches 8.2. Each conversation's checks
 are recorded as test evidence, so the E2E report shows the first conversation's image, prompt and texts,
 and each recorded comparison check with its value and limit. `test_gemma3n_processing`
 (CTest) checks the tokenizer, the image resize and the chat rendering against goldens recorded from

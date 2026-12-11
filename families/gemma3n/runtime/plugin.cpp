@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -99,6 +100,11 @@ class Pipeline final : public IModel, public IImagesTextToText {
         decode_ = std::move(modules.decode);
         prefill_->set_timing_label("gemma3n prefill");
         decode_->set_timing_label("gemma3n decode");
+        // The decode profile has fixed shapes and fixed buffers (inputs are
+        // uploaded into module-owned storage, caches are bound once), so one
+        // captured CUDA graph replays every step. It removes the host launch
+        // cost of the step's ~1000 kernels.
+        decode_->enable_cuda_graph();
         dtype_ = prefill_->tensor_dtype("media_features");
         if (dtype_ != vision_->tensor_dtype("image_features"))
             throw std::invalid_argument("gemma3n vision and decoder precisions differ");
@@ -112,6 +118,19 @@ class Pipeline final : public IModel, public IImagesTextToText {
                 prefill_->bind_external(name, caches_.back().data());
                 decode_->bind_external(name, caches_.back().data());
             }
+        // The logits buffer is page-locked once, so each step's copy is a direct
+        // DMA and no 1 MB buffer is allocated per token. A pageable buffer
+        // still works if the registration is refused.
+        logits_.resize(std::size_t(vocab_));
+        logits_pinned_ = cudaHostRegister(logits_.data(), logits_.size() * sizeof(float),
+                                          cudaHostRegisterDefault) == cudaSuccess;
+        if (!logits_pinned_)
+            (void)cudaGetLastError();
+    }
+
+    ~Pipeline() override {
+        if (logits_pinned_)
+            (void)cudaHostUnregister(logits_.data());
     }
 
     const char* task() const noexcept override { return IImagesTextToText::kTask.data(); }
@@ -146,18 +165,18 @@ class Pipeline final : public IModel, public IImagesTextToText {
         std::vector<int32_t> filled(ids.size());
         for (std::size_t i = 0; i < ids.size(); ++i)
             filled[i] = ids[i] == image_token_ ? 1 : 0;
-        auto logits = step(*prefill_, ids, 0, media, filled);
+        const std::vector<float>* logits = &step(*prefill_, ids, 0, media, filled);
         result.prefill_ms = elapsed_ms(prefill);
         const auto decode = Clock::now();
+        const std::vector<uint8_t> none(std::size_t(hidden_) * element_size(dtype_));
         for (int32_t produced = 0;;) {
-            const auto token = sampler.next(logits);
+            const auto token = sampler.next(*logits);
             result.token_ids.push_back(token);
             ++produced;
             if (std::find(eos_.begin(), eos_.end(), token) != eos_.end() ||
                 produced == generation.max_new_tokens)
                 break;
-            const std::vector<uint8_t> none(std::size_t(hidden_) * element_size(dtype_));
-            logits = step(*decode_, {token}, length + produced - 1, none, {0});
+            logits = &step(*decode_, {token}, length + produced - 1, none, {0});
         }
         result.decode_ms = elapsed_ms(decode);
         result.text = tokenizer_.decode(result.token_ids);
@@ -176,6 +195,8 @@ class Pipeline final : public IModel, public IImagesTextToText {
     // Contexts are destroyed before the cache storage they are bound to.
     std::vector<DeviceTensor> caches_;
     std::unique_ptr<ITrtModule> vision_, prefill_, decode_;
+    std::vector<float> logits_;
+    bool logits_pinned_{false};
     std::mutex mutex_;
 
     // Encoder soft tokens for every image placeholder row, zero elsewhere.
@@ -211,8 +232,11 @@ class Pipeline final : public IModel, public IImagesTextToText {
         return rows;
     }
 
-    std::vector<float> step(ITrtModule& module, const std::vector<int32_t>& ids, int32_t offset,
-                            const std::vector<uint8_t>& media, std::vector<int32_t> media_mask) {
+    // Runs one engine call, appends its K/V rows to the caches and returns the
+    // last row's logits (valid until the next call).
+    const std::vector<float>& step(ITrtModule& module, const std::vector<int32_t>& ids,
+                                   int32_t offset, const std::vector<uint8_t>& media,
+                                   std::vector<int32_t> media_mask) {
         const auto count = static_cast<int32_t>(ids.size());
         const auto keys = capacity_ + count;
         if (media_mask.size() != ids.size())
@@ -235,10 +259,8 @@ class Pipeline final : public IModel, public IImagesTextToText {
             {"media_mask", {media_mask.data(), {count}, DType::kInt32}},
         };
         module.forward_async(input);
-        std::vector<float> logits(static_cast<std::size_t>(vocab_));
-        cuda_check(cudaMemcpyAsync(logits.data(), module.device_ptr("logits"),
-                                   logits.size() * sizeof(float), cudaMemcpyDeviceToHost,
-                                   module.stream()));
+        // Queue the cache appends before the logits copy, so they are enqueued
+        // while the engine still runs.
         const auto row = std::size_t(kv_width_) * element_size(dtype_);
         for (std::size_t c = 0; c < cache_layers_.size(); ++c)
             for (int kind = 0; kind < 2; ++kind) {
@@ -250,10 +272,20 @@ class Pipeline final : public IModel, public IImagesTextToText {
                     module.device_ptr(name), std::size_t(count) * row, cudaMemcpyDeviceToDevice,
                     module.stream()));
             }
+        cuda_check(cudaMemcpyAsync(logits_.data(), module.device_ptr("logits"),
+                                   logits_.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                                   module.stream()));
         module.sync();
-        if (!std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); }))
+        // Exponent bits all set means infinity or NaN; this loop vectorizes.
+        uint32_t non_finite = 0;
+        for (const float value : logits_) {
+            uint32_t bits;
+            std::memcpy(&bits, &value, sizeof(bits));
+            non_finite |= static_cast<uint32_t>((bits & 0x7f800000U) == 0x7f800000U);
+        }
+        if (non_finite != 0)
             throw std::runtime_error("gemma3n decoder produced non-finite logits");
-        return logits;
+        return logits_;
     }
 };
 
