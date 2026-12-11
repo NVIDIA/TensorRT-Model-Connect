@@ -113,11 +113,8 @@ def write_predictor_expert(checkpoint, writer, expert):
             out.write(memoryview(np.asarray(scales, dtype="<f4")).cast("B"))
 
 
-def write_predictor_layers(checkpoint, writer, config, chunk, capacity):
-    """Build the checkpoint's single MTP layer and its separate stack-exit mixer."""
-    from .native_decoder import _write_plan, write_layer_plan
-    from .residual import collapse_residual
-
+def validate_predictor_topology(config):
+    """Reject unsupported embedded predictors before writing target stages."""
     mtp = config.get("mtp", {})
     if (
         mtp.get("num_hidden_layers") != 1
@@ -127,8 +124,15 @@ def write_predictor_layers(checkpoint, writer, config, chunk, capacity):
         or mtp.get("rope_theta") != config["rope_parameters"]["rope_theta"]
     ):
         raise ValueError("Expected a single embedded Flash-Next MTP layer with shared embeddings")
+
+
+def write_predictor_layers(checkpoint, writer, config, chunk, capacity):
+    """Build the checkpoint's single MTP layer and its separate stack-exit mixer."""
+    from .native_decoder import _write_plan, write_layer_plan
+    from .residual import collapse_residual
+
     eps = config["rms_norm_eps"]
-    layer_cfg = dict(config, layer_types=mtp["layer_types"], ple_layer_ids=[])
+    layer_cfg = dict(config, layer_types=config["mtp"]["layer_types"], ple_layer_ids=[])
     write_layer_plan(checkpoint, writer, layer_cfg, 0, chunk, capacity, predictor=True)
 
     def project(n, rows):

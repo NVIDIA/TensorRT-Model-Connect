@@ -186,6 +186,10 @@ def write_language_decoder(
         raise ValueError(
             "Flash-Next MTP verification needs room for the confirmed token and proposals"
         )
+    if mtp_steps:
+        from .native_mtp import validate_predictor_topology
+
+        validate_predictor_topology(config)
     if draft_dir is not None:
         import json
         from .native_dflash2 import DFlash2Config, load_draft_weights, write_draft_stages

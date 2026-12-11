@@ -15,6 +15,7 @@
 #include "trtmc/internal/model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cuda_fp16.h>
 #include <limits>
@@ -437,6 +438,8 @@ class NativeMediaTask final : public ITextGeneration,
         const auto pos = prompt_positions(types, images, videos, 2, input_limit_);
         std::vector<std::uint16_t> logits;
         decoder_.reset();
+        const bool use_mtp = budget > 1 && decoder_.mtp_steps();
+        const bool use_dflash = budget > 1 && decoder_.has_dflash();
         MtpSession mtp(decoder_);
         DFlashSession external(decoder_);
         std::size_t gi = 0, row = 0;
@@ -459,13 +462,12 @@ class NativeMediaTask final : public ITextGeneration,
             NativeDecoder::Feedback capture;
             const std::vector<Position> chunk_pos(pos.prompt.begin() + off,
                                                   pos.prompt.begin() + last);
-            logits = decoder_.forward({ids.begin() + off, ids.begin() + last}, chunk_pos, mask,
-                                      pixels, last == ids.size(),
-                                      (decoder_.mtp_steps() || decoder_.has_dflash()) ? &capture
-                                                                                      : nullptr);
-            if (decoder_.mtp_steps())
+            logits =
+                decoder_.forward({ids.begin() + off, ids.begin() + last}, chunk_pos, mask, pixels,
+                                 last == ids.size(), (use_mtp || use_dflash) ? &capture : nullptr);
+            if (use_mtp)
                 mtp.observe(capture, chunk_pos);
-            else if (decoder_.has_dflash())
+            else if (use_dflash)
                 external.observe(capture);
             off = last;
         }
@@ -491,7 +493,12 @@ class NativeMediaTask final : public ITextGeneration,
             for (const int32_t id : seen) {
                 if (id >= 0 && static_cast<std::size_t>(id) < scores.size()) {
                     float& value = scores[id];
-                    value = value < 0 ? value * c.repetition_penalty : value / c.repetition_penalty;
+                    const double penalty = c.repetition_penalty;
+                    const double adjusted = value < 0 ? value * penalty : value / penalty;
+                    if (std::abs(adjusted) > std::numeric_limits<float>::max())
+                        throw std::invalid_argument(
+                            "Flash-Next repetition penalty exceeds logit range");
+                    value = static_cast<float>(adjusted);
                 }
             }
             const auto token =
@@ -500,11 +507,11 @@ class NativeMediaTask final : public ITextGeneration,
                 seen.insert(token.token_id);
             return token;
         };
-        if (decoder_.mtp_steps()) {
+        if (use_mtp) {
             answer = mtp.generate(logits, budget, pos.next, select);
             return {tokenizer_.decode(answer), std::move(answer)};
         }
-        if (decoder_.has_dflash()) {
+        if (use_dflash) {
             answer = external.generate(logits, budget, pos.next, select);
             return {tokenizer_.decode(answer), std::move(answer)};
         }
