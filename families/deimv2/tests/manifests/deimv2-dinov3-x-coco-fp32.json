@@ -6,6 +6,7 @@
   "hf_revision": "e045db5ceced93eabce064f06a7dd0005393181e",
   "bundle": "deimv2.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "deimv2-street",
