@@ -6,6 +6,7 @@
   "hf_revision": "5d70e40732ac0efac98524c51a7fa9c82707f1e5",
   "bundle": "cogview3-plus.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "cogview3-unguided",
