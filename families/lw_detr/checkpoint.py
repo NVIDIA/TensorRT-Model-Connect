@@ -140,10 +140,18 @@ def _nonnegative_int(mapping, name, default=None, *, upper=2**31 - 1):
     return value
 
 
+def _is_bounded_number(value, *, limit: float) -> bool:
+    if type(value) is int:
+        return -limit <= value <= limit
+    if type(value) is float:
+        return math.isfinite(value) and -limit <= value <= limit
+    return False
+
+
 def _positive_float(mapping, name, default=None):
     value = mapping[name] if name in mapping else default
     limit = float(np.finfo(np.float32).max)
-    if type(value) not in (int, float) or not math.isfinite(value) or not 0.0 < value <= limit:
+    if not _is_bounded_number(value, limit=limit) or value <= 0.0:
         raise ValueError(f"LW-DETR requires a positive finite float {name}")
     stored = float(np.float32(value))
     if not math.isfinite(stored) or stored <= 0.0:
@@ -157,12 +165,7 @@ def _normalization(mapping, name, default):
     if (
         not isinstance(values, list)
         or len(values) != 3
-        or any(
-            type(value) not in (int, float)
-            or not math.isfinite(value)
-            or not -limit <= value <= limit
-            for value in values
-        )
+        or any(not _is_bounded_number(value, limit=limit) for value in values)
         or (name == "image_std" and any(value <= 0 for value in values))
     ):
         raise ValueError(f"Invalid LW-DETR {name}")
@@ -240,9 +243,12 @@ def _parse_backbone(raw_backbone: dict | None) -> BackboneConfig:
         raise ValueError("LW-DETR backbone hidden_size must be divisible by num_attention_heads")
 
     mlp_ratio = raw_backbone["mlp_ratio"] if "mlp_ratio" in raw_backbone else 4
-    if type(mlp_ratio) not in (int, float) or not math.isfinite(mlp_ratio) or mlp_ratio <= 0:
-        raise ValueError("LW-DETR backbone mlp_ratio must be positive")
-    mlp_dim = int(hidden_size * mlp_ratio)
+    if not _is_bounded_number(mlp_ratio, limit=float(MAX_FFN_DIM)) or mlp_ratio <= 0:
+        raise ValueError("LW-DETR backbone mlp_ratio must be positive and within bounds")
+    raw_mlp_dim = hidden_size * mlp_ratio
+    if not math.isfinite(raw_mlp_dim) or not 1.0 <= raw_mlp_dim < float(MAX_FFN_DIM + 1):
+        raise ValueError("LW-DETR backbone MLP hidden dimension out of supported range")
+    mlp_dim = int(raw_mlp_dim)
     if not 1 <= mlp_dim <= MAX_FFN_DIM:
         raise ValueError("LW-DETR backbone MLP hidden dimension out of supported range")
 
@@ -325,8 +331,7 @@ def _parse_preprocessing(model_dir: Path, backbone: BackboneConfig):
         )
         or type(resample) is not int
         or resample != 2
-        or type(rescale_factor) not in (int, float)
-        or not math.isfinite(rescale_factor)
+        or not _is_bounded_number(rescale_factor, limit=1.0)
         or abs(rescale_factor - (1.0 / 255.0)) > 1e-12
         or processor.get("pad_size") is not None
     ):
@@ -376,6 +381,8 @@ def read_config(model_dir: Path) -> ModelConfig:
     cross_heads = _positive_int(config, "decoder_cross_attention_heads", 16)
     if d_model % 4 != 0 or d_model % self_heads != 0 or d_model % cross_heads != 0:
         raise ValueError("Invalid LW-DETR d_model or decoder attention head dimensions")
+    if "head_dim" in config and _positive_int(config, "head_dim") != d_model // self_heads:
+        raise ValueError("LW-DETR head_dim must match d_model // decoder_self_attention_heads")
 
     raw_scales = config.get("projector_scale_factors", [])
     if (
@@ -383,9 +390,7 @@ def read_config(model_dir: Path) -> ModelConfig:
         or not raw_scales
         or len(raw_scales) > MAX_SCALE_FACTORS
         or any(
-            type(s) not in (int, float)
-            or not math.isfinite(s)
-            or float(s) not in SUPPORTED_SCALE_FACTORS
+            type(s) not in (int, float) or s not in SUPPORTED_SCALE_FACTORS
             for s in raw_scales
         )
     ):
@@ -400,21 +405,32 @@ def read_config(model_dir: Path) -> ModelConfig:
             raise ValueError("LW-DETR projector_out_channels must match d_model")
     if "projector_in_channels" in config:
         in_channels = config["projector_in_channels"]
-        if not isinstance(in_channels, list) or in_channels != [d_model] * len(scale_factors):
+        if (
+            not isinstance(in_channels, list)
+            or not all(type(ch) is int for ch in in_channels)
+            or in_channels != [d_model] * len(scale_factors)
+        ):
             raise ValueError("LW-DETR projector_in_channels must match [d_model] * num_levels")
 
     raw_hidden_expansion = config["hidden_expansion"] if "hidden_expansion" in config else 0.5
     if (
-        type(raw_hidden_expansion) not in (int, float)
-        or not math.isfinite(raw_hidden_expansion)
+        not _is_bounded_number(raw_hidden_expansion, limit=float(MAX_D_MODEL))
         or raw_hidden_expansion <= 0.0
     ):
         raise ValueError("LW-DETR requires a positive finite float hidden_expansion")
-    c2f_hidden_channels = int(d_model * raw_hidden_expansion)
-    if c2f_hidden_channels < 1:
-        raise ValueError("LW-DETR C2F hidden channel count must be positive")
+    raw_c2f_hidden = d_model * raw_hidden_expansion
+    if not math.isfinite(raw_c2f_hidden) or not 1.0 <= raw_c2f_hidden < float(MAX_D_MODEL + 1):
+        raise ValueError("LW-DETR C2F hidden channel count out of supported range")
+    c2f_hidden_channels = int(raw_c2f_hidden)
+    if not 1 <= c2f_hidden_channels <= MAX_D_MODEL:
+        raise ValueError("LW-DETR C2F hidden channel count out of supported range")
     hidden_expansion = _positive_float(config, "hidden_expansion", 0.5)
     c2f_num_blocks = _nonnegative_int(config, "c2f_num_blocks", 3, upper=MAX_C2F_BLOCKS)
+    projector_bottleneck_params = (
+        len(scale_factors) * c2f_num_blocks * 18 * c2f_hidden_channels * c2f_hidden_channels
+    )
+    if projector_bottleneck_params > 256_000_000:
+        raise ValueError("LW-DETR projector bottleneck parameter count exceeds supported budget")
     batch_norm_eps = _positive_float(config, "batch_norm_eps", 1e-5)
 
     activation_function = (
@@ -482,9 +498,14 @@ def read_config(model_dir: Path) -> ModelConfig:
             f"({MAX_ENCODER_TOKENS})"
         )
     valid_encoder_tokens = count_valid_encoder_proposals(model_cfg.spatial_shapes)
-    if model_cfg.num_queries > valid_encoder_tokens:
+    if valid_encoder_tokens != total_encoder_tokens:
         raise ValueError(
-            f"LW-DETR num_queries ({model_cfg.num_queries}) exceeds valid encoder anchor count "
-            f"({valid_encoder_tokens})"
+            f"LW-DETR feature grid {model_cfg.spatial_shapes} contains invalid border anchors "
+            f"({valid_encoder_tokens}/{total_encoder_tokens} valid)"
+        )
+    if model_cfg.num_queries > total_encoder_tokens:
+        raise ValueError(
+            f"LW-DETR num_queries ({model_cfg.num_queries}) exceeds encoder anchor count "
+            f"({total_encoder_tokens})"
         )
     return model_cfg

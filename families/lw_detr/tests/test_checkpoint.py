@@ -100,8 +100,10 @@ def test_read_config_multiscale_spatial_shapes(tmp_path):
     raw["projector_scale_factors"] = [0.5, 1.0, 2.0]
     raw["projector_in_channels"] = [256, 256, 256]
     raw["num_feature_levels"] = 3
-    cfg = read_config(_write_dir(tmp_path, cfg=raw))
-    assert cfg.spatial_shapes == ((20, 20), (40, 40), (80, 80))
+    proc = _base_processor()
+    proc["size"] = {"height": 384, "width": 384}
+    cfg = read_config(_write_dir(tmp_path, cfg=raw, proc=proc))
+    assert cfg.spatial_shapes == ((12, 12), (24, 24), (48, 48))
 
 
 def test_read_config_rejects_duplicate_keys_and_nul(tmp_path):
@@ -140,25 +142,41 @@ def test_read_config_rejects_bad_dimensions_and_normalization(tmp_path):
     with pytest.raises(ValueError, match="disagree"):
         read_config(_write_dir(tmp_path, cfg=raw))
 
-    # num_queries exceeding valid encoder anchor count
+    # num_queries exceeding encoder anchor count on all-valid 40x40 grid (1600 anchors)
     raw = _base_config()
-    raw["num_queries"] = 2000
-    with pytest.raises(ValueError, match="exceeds valid encoder anchor count"):
+    raw["num_queries"] = 1601
+    with pytest.raises(ValueError, match="exceeds encoder anchor count"):
         read_config(_write_dir(tmp_path, cfg=raw))
 
-    # num_queries exceeding TensorRT TopK K limit (3840) even on an 80x80 grid (6084 valid anchors)
+    # Grids with invalid border anchors (e.g. 832x832 -> 52x52 where 0.5/52 < 0.01) are rejected
+    # to maintain exact reference equivalence with Transformers 5.2.0
     raw = _base_config()
-    raw["projector_scale_factors"] = [2.0]
-    raw["projector_in_channels"] = [256]
+    raw["num_queries"] = 1
+    proc = _base_processor()
+    proc["size"] = {"height": 832, "width": 832}
+    with pytest.raises(ValueError, match="invalid border anchors"):
+        read_config(_write_dir(tmp_path, cfg=raw, proc=proc))
+
+    # num_queries exceeding TensorRT TopK K limit (3840)
+    raw = _base_config()
     raw["num_queries"] = 3841
     with pytest.raises(ValueError, match="positive integer num_queries"):
         read_config(_write_dir(tmp_path, cfg=raw))
 
-    # Invalid border anchors on an 80x80 grid: 78*78=6084 valid vs 6400 total; 64x64 patch grid with
-    # 1.0 scale on 1024x1024 has 62*62=3844 valid vs 4096 total. Check 80x80 valid count directly:
-    from families.lw_detr.checkpoint import count_valid_encoder_proposals
-
-    assert count_valid_encoder_proposals(((80, 80),)) == 78 * 78
+    # Oversized numeric metadata rejected via ValueError instead of OverflowError
+    for mutator in (
+        lambda cfg, proc: cfg.__setitem__("hidden_expansion", 1e308),
+        lambda cfg, proc: cfg["backbone_config"].__setitem__("mlp_ratio", 1e308),
+        lambda cfg, proc: cfg.__setitem__("batch_norm_eps", 10**400),
+        lambda cfg, proc: cfg.__setitem__("projector_scale_factors", [10**400]),
+        lambda cfg, proc: proc.__setitem__("image_mean", [10**400, 0.456, 0.406]),
+        lambda cfg, proc: proc.__setitem__("rescale_factor", 10**400),
+    ):
+        raw = _base_config()
+        proc = _base_processor()
+        mutator(raw, proc)
+        with pytest.raises(ValueError):
+            read_config(_write_dir(tmp_path, cfg=raw, proc=proc))
 
     # Oversized topology counts rejected before stage_names or weight table allocation
     raw = _base_config()
@@ -181,6 +199,27 @@ def test_read_config_rejects_bad_dimensions_and_normalization(tmp_path):
     proc["size"] = {"height": 4096, "width": 4096}
     with pytest.raises(ValueError, match="encoder token count"):
         read_config(_write_dir(tmp_path, cfg=raw, proc=proc))
+
+    # Float projector_in_channels and unsupported head_dim override must be rejected
+    raw = _base_config()
+    raw["projector_in_channels"] = [256.0]
+    with pytest.raises(ValueError, match="projector_in_channels"):
+        read_config(_write_dir(tmp_path, cfg=raw))
+
+    raw = _base_config()
+    raw["head_dim"] = 64
+    with pytest.raises(ValueError, match="head_dim"):
+        read_config(_write_dir(tmp_path, cfg=raw))
+
+    # Aggregate C2F bottleneck parameter budget rejected even when individual fields fit caps
+    raw = _base_config()
+    raw["d_model"] = 2048
+    raw["projector_in_channels"] = [2048]
+    raw["projector_out_channels"] = 2048
+    raw["hidden_expansion"] = 1.0
+    raw["c2f_num_blocks"] = 16
+    with pytest.raises(ValueError, match="projector bottleneck parameter count"):
+        read_config(_write_dir(tmp_path, cfg=raw))
 
     # Original JSON float64 hidden_expansion derives exact c2f_hidden_channels (20 * 0.35 == 7)
     raw = _base_config()

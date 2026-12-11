@@ -422,16 +422,14 @@ class Graph:
         source_flatten = self.concat(flat_levels, axis=1) if len(flat_levels) > 1 else flat_levels[0]
 
         proposals_np, valid_np = build_encoder_proposals(config.spatial_shapes)
-        if np.all(valid_np):
-            obj_query_emb = source_flatten
-            proposals_t = self.constant(proposals_np)
-        else:
-            valid_f32 = self.constant(valid_np.astype(np.float32))
-            obj_query_emb = self.elt(source_flatten, valid_f32, E.PROD)
-            proposals_t = self.constant(proposals_np)
+        if not np.all(valid_np):
+            raise ValueError(
+                f"LW-DETR feature grid {config.spatial_shapes} contains invalid border anchors"
+            )
+        proposals_t = self.constant(proposals_np)
 
         # Two-stage proposal selection (group 0 at inference)
-        group_query = self.linear(obj_query_emb, "model.enc_output.0", config.d_model)
+        group_query = self.linear(source_flatten, "model.enc_output.0", config.d_model)
         group_query = self.layer_norm(group_query, "model.enc_output_norm.0", 1e-5)
         enc_class = self.linear(group_query, "model.enc_out_class_embed.0", config.num_classes)
         enc_delta = self.mlp_head(
@@ -441,12 +439,6 @@ class Graph:
         max_scores = self.network.add_reduce(
             enc_class, trt.ReduceOperation.MAX, 1 << 2, keep_dims=False
         ).get_output(0)
-        if not np.all(valid_np):
-            valid_2d = self.constant(valid_np[:, :, 0], dtype=np.bool_)
-            neg_limit = self.constant(
-                np.full(valid_np[:, :, 0].shape, -np.finfo(np.float32).max, dtype=np.float32)
-            )
-            max_scores = self.network.add_select(valid_2d, max_scores, neg_limit).get_output(0)
         topk = self.network.add_topk(max_scores, trt.TopKOperation.MAX, config.num_queries, 1 << 1)
         topk_indices = self.shuffle(topk.get_output(1), reshape=(config.num_queries,))
         topk_coords = self.network.add_gather(enc_coord, topk_indices, 1).get_output(0)

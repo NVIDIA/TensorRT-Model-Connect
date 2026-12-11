@@ -58,6 +58,8 @@ def test_rejects_wrong_architecture_or_unsupported_options():
         lambda c: c.__setitem__("use_timm_backbone", True),
         lambda c: c.__setitem__("backbone", "resnet50"),
         lambda c: c.__setitem__("projector_scale_factors", [0.25]),
+        lambda c: c.__setitem__("projector_scale_factors", [10**400]),
+        lambda c: c.__setitem__("projector_scale_factors", [True]),
         lambda c: c.__setitem__("activation_function", "mish"),
         lambda c: c.__setitem__("activation_function", ["silu"]),
         lambda c: c.__setitem__("decoder_activation_function", "tanh"),

@@ -20,13 +20,6 @@ def _is_int(value):
     return type(value) is int
 
 
-def _is_number(value):
-    return type(value) in (int, float) and value == value and value not in (
-        float("inf"),
-        float("-inf"),
-    )
-
-
 def _supports_backbone_config(backbone):
     if not isinstance(backbone, dict):
         return False
@@ -73,7 +66,10 @@ def supports_config(config):
     if (
         not isinstance(scale_factors, list)
         or not scale_factors
-        or not all(_is_number(scale) and float(scale) in SUPPORTED_SCALE_FACTORS for scale in scale_factors)
+        or not all(
+            type(scale) in (int, float) and scale in SUPPORTED_SCALE_FACTORS
+            for scale in scale_factors
+        )
     ):
         return False
 

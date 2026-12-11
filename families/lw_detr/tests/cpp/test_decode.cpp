@@ -139,25 +139,51 @@ void test_decode_boxes_basics_and_out_of_unit_centers() {
 }
 
 void test_decode_boxes_top_k_and_tie_break() {
-    // 150 passing scores (queries=50, classes=3): verify bounded top-K heap keeps exact top 100
-    // and breaks ties at the cutoff by smaller flat index.
+    // 150 passing scores (queries=50, classes=3): assign each query q unique coordinates
+    // (x_min = q, x_max = q + 2 for width=100) and distinct top-3 classes, then assert the
+    // complete 100-entry (query, class, score) order including cutoff ties.
     constexpr std::int32_t kQueries = 50;
     constexpr std::int32_t kClasses = 3;
     std::vector<float> logits(static_cast<std::size_t>(kQueries * kClasses), 2.F);
-    // Boost indices 5, 100, 149 strictly above 2.F so they must occupy ranks 0..2
-    logits[149] = 4.F;
-    logits[5] = 3.5F;
-    logits[100] = 3.F;
-    std::vector<float> boxes(static_cast<std::size_t>(kQueries * 4), 0.5F);
+    logits[149] = 4.F; // query 49, class 2
+    logits[4] = 3.5F;  // query 1, class 1
+    logits[99] = 3.F;  // query 33, class 0
+
+    std::vector<float> boxes(static_cast<std::size_t>(kQueries * 4), 0.F);
+    for (std::int32_t q = 0; q < kQueries; ++q) {
+        const auto base = static_cast<std::size_t>(q) * 4U;
+        boxes[base + 0U] = (static_cast<float>(q) + 1.F) / 100.F;
+        boxes[base + 1U] = 0.5F;
+        boxes[base + 2U] = 0.02F;
+        boxes[base + 3U] = 0.02F;
+    }
+
     const auto decoded = trtmc::lw_detr::decode_boxes(as_span(logits), as_span(boxes), kQueries,
                                                       kClasses, 100, 100, 0.5F, 100);
     require(decoded.size() == 100, "top_k caps dense passing detections at 100");
-    require(decoded[0].class_id == 149 % kClasses, "rank 0 matches highest logit");
-    require(decoded[1].class_id == 5 % kClasses, "rank 1 matches second logit");
-    require(decoded[2].class_id == 100 % kClasses, "rank 2 matches third logit");
-    // Remaining 97 slots are tied at logit=2.F: smallest indices 0..97 excluding 5 -> last is 97
-    require(decoded[3].class_id == 0, "first tie keeps index 0");
-    require(decoded[99].class_id == 97 % kClasses, "cutoff tie keeps smallest index 97");
+
+    std::vector<std::size_t> expected_indices{149, 4, 99};
+    for (std::size_t idx = 0; expected_indices.size() < 100; ++idx) {
+        if (idx == 149 || idx == 4 || idx == 99)
+            continue;
+        expected_indices.push_back(idx);
+    }
+    require(expected_indices.back() == 97, "cutoff tie ends at flat index 97");
+
+    for (std::size_t rank = 0; rank < expected_indices.size(); ++rank) {
+        const std::size_t flat = expected_indices[rank];
+        const auto expected_query = static_cast<std::int32_t>(flat / kClasses);
+        const auto expected_class = static_cast<std::int32_t>(flat % kClasses);
+        const double logit = static_cast<double>(logits[flat]);
+        const float expected_score = static_cast<float>(1.0 / (1.0 + std::exp(-logit)));
+        require(decoded[rank].class_id == expected_class, "rank class_id matches expected order");
+        require(std::fabs(decoded[rank].x_min - static_cast<float>(expected_query)) < 1e-4F,
+                "rank query x_min matches expected query identity");
+        require(std::fabs(decoded[rank].x_max - static_cast<float>(expected_query + 2)) < 1e-4F,
+                "rank query x_max matches expected query identity");
+        require(std::fabs(decoded[rank].score - expected_score) < 1e-6F,
+                "rank score matches expected sigmoid");
+    }
 }
 
 void test_decode_boxes_rejects_invalid_inputs() {
@@ -204,6 +230,9 @@ void test_preprocess_and_pipeline_contract() {
     require(std::fabs(resized[0] - 1.F) < 1e-4F, "resized top-left R");
     require(std::fabs(resized[16] - (-0.5F)) < 1e-4F, "resized top-left G");
     require(std::fabs(resized[32] - 0.F) < 1e-4F, "resized top-left B");
+    // Interior bilinear pixel (row=0, col=1): src x = 0.25 -> R=0.75 (norm 0.5), G=0.25 (norm 0.0)
+    require(std::fabs(resized[1] - 0.5F) < 1e-4F, "resized interior (0,1) bilinear R");
+    require(std::fabs(resized[17] - 0.F) < 1e-4F, "resized interior (0,1) bilinear G");
     require(std::fabs(resized[15] - 1.F) < 1e-4F, "resized bottom-right R");
     require(std::fabs(resized[31] - 1.5F) < 1e-4F, "resized bottom-right G");
     require(std::fabs(resized[47] - 1.F) < 1e-4F, "resized bottom-right B");
