@@ -393,6 +393,7 @@ International license:
 - `families/univnet/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/unispeech/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/unispeech_sat/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/vibevoice_acoustic_tokenizer/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/voxtral/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/wav2vec2_bert/tests/data/librispeech-test-clean-6930-75918-0003.wav`
@@ -456,6 +457,16 @@ revision, episode, frame, and tensor shapes.
 - `observation.images.top.png`: decoded RGB frame
 - `observation.state.f32`: little-endian float32 joint state
 - `recorded_observation.json`: source and shape metadata
+
+## LeRobot Pi 0 recorded-observation fixtures
+
+The following images are lossless PNG decodings of episode 0, frame 0 from
+[danaaubakirova/koch_test](https://huggingface.co/datasets/danaaubakirova/koch_test/tree/384c413b9c738408b5890ae1adeddca1cc1aed3e),
+distributed under Apache-2.0. The fixture metadata names the source videos,
+state, and instruction.
+
+- `families/pi0/tests/data/koch/camera0.png` — laptop view.
+- `families/pi0/tests/data/koch/camera1.png` — phone view.
 
 ## LeRobot Pi 0.5 recorded-observation fixtures
 

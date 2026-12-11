@@ -29,6 +29,18 @@ struct AudioResult {
     double inference_ms{0};
 };
 
+struct AudioToAudioRequest {
+    // Nonempty finite PCM with an explicit sample rate.
+    AudioView audio;
+};
+class IAudioToAudio {
+  public:
+    using TaskInterface = IAudioToAudio;
+    static constexpr std::string_view kTask = "audio_to_audio";
+    virtual ~IAudioToAudio() = default;
+    virtual AudioResult run(const AudioToAudioRequest&, ConfigView) = 0;
+};
+
 struct TextToAudioRequest {
     std::string_view prompt;
 };

@@ -8,6 +8,7 @@ const path = require('path');
 
 const TASKS = {
   audio_codec: ['Audio codec', 'Audio', null, ['encode-audio', 'decode-audio']],
+  audio_to_audio: ['Audio to audio', 'Audio', 'audio-to-audio', null],
   audio_features: ['Audio frame features', 'Audio', null, 'extract-audio-features'],
   multi_vector_retrieval: ['Multi-vector retrieval', 'Multimodal', 'feature-extraction', 'retrieve-embeddings'],
   video_language_generation: ['Video-language generation', 'Multimodal', 'video-text-to-text', 'describe-video'],
@@ -247,7 +248,10 @@ const TASKS = {
   batch_initial_image_text_to_audio_video: ['Batch initial image and text to audio and video', 'Multimodal', null, null],
 };
 
-function taskCommands(taskName) {
+function taskCommands(taskName, videoNumFrames) {
+  if (taskName === 'image_generation' && Number.isInteger(videoNumFrames) && videoNumFrames > 1) {
+    return ['generate-video'];
+  }
   const commands = TASKS[taskName][3];
   return commands ? (Array.isArray(commands) ? [...commands] : [commands]) : [];
 }
@@ -330,7 +334,9 @@ function profileFromManifest(repoRoot, family, filePath) {
     task: manifest.task,
     tasks: [...tasks],
     taskSlugs: [...tasks].map((name) => name.replaceAll('_', '-')),
-    cliCommands: [...new Set([...tasks].flatMap(taskCommands))].sort(),
+    cliCommands: [...new Set([...tasks]
+      .flatMap((name) => taskCommands(name, manifest.video_num_frames)))].sort(),
+    ...(Number.isInteger(manifest.video_num_frames) ? {videoNumFrames: manifest.video_num_frames} : {}),
     precision: manifest.precision,
     quantization: manifest.quantization || 'none',
     parallelMode,
@@ -364,7 +370,8 @@ function taskRecipe(taskName, profiles) {
       slug: family.replaceAll('_', '-'),
       recipeCount: familyProfiles.length,
       hfIds: [...new Set(familyProfiles.map((profile) => profile.hfId))].sort(),
-      cliCommands: taskCommands(taskName),
+      cliCommands: [...new Set(familyProfiles
+        .flatMap((profile) => taskCommands(taskName, profile.videoNumFrames)))],
     })).sort((left, right) => left.family.localeCompare(right.family)),
   };
 }

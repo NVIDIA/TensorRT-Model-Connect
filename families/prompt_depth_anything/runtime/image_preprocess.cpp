@@ -169,10 +169,33 @@ preprocess_prompt_depth_anything_image(const float* pixels, std::int32_t height,
         width > std::numeric_limits<std::int32_t>::max() / 3)
         throw std::invalid_argument("prompt_depth_anything supports non-empty square RGB images");
     validate_preprocess_config(config);
-    const auto resized = resize_pillow(pixels, height, width, config.input_image_h,
-                                       config.input_image_w, PromptDepthAnythingResample::kBicubic);
     const auto plane = static_cast<std::size_t>(config.input_image_h) * config.input_image_w;
     std::vector<float> output(3 * plane);
+    if (height == config.input_image_h && width == config.input_image_w) {
+        // At identity resolution Pillow's bicubic filter has unit weight at distance 0 and zero at
+        // integer offsets, so it reduces exactly to uint8 quantization followed by normalization.
+        const float inv_std[3] = {
+            1.0F / config.image_std[0],
+            1.0F / config.image_std[1],
+            1.0F / config.image_std[2],
+        };
+        const float mean[3] = {config.image_mean[0], config.image_mean[1], config.image_mean[2]};
+        for (std::size_t index = 0; index < plane; ++index) {
+            for (std::size_t channel = 0; channel < 3; ++channel) {
+                const float value = pixels[index * 3 + channel];
+                if (!std::isfinite(value))
+                    throw std::invalid_argument(
+                        "prompt_depth_anything source pixels must be finite");
+                const float quantized =
+                    static_cast<float>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F)) /
+                    255.0F;
+                output[channel * plane + index] = (quantized - mean[channel]) * inv_std[channel];
+            }
+        }
+        return output;
+    }
+    const auto resized = resize_pillow(pixels, height, width, config.input_image_h,
+                                       config.input_image_w, PromptDepthAnythingResample::kBicubic);
     for (std::size_t index = 0; index < plane; ++index)
         for (std::size_t channel = 0; channel < 3; ++channel)
             output[channel * plane + index] =
@@ -186,6 +209,9 @@ std::vector<float> resize_prompt_depth(const float* input, std::int32_t source_h
                                        std::int32_t width) {
     if (!input || source_h <= 0 || source_w <= 0 || height <= 0 || width <= 0)
         throw std::invalid_argument("prompt_depth_anything requires non-empty depth maps");
+    const auto out_size = static_cast<std::size_t>(height) * width;
+    if (source_h == height && source_w == width)
+        return std::vector<float>(input, input + out_size);
     // PyTorch floating bicubic uses a=-0.75 and half-pixel coordinates.
     // Edge taps clamp independently; coefficients are not renormalized.
     const auto cubic = [](float x) {
@@ -195,27 +221,52 @@ std::vector<float> resize_prompt_depth(const float* input, std::int32_t source_h
             return ((a + 2.0F) * x - (a + 3.0F)) * x * x + 1.0F;
         return ((a * x - 5.0F * a) * x + 8.0F * a) * x - 4.0F * a;
     };
-    std::vector<float> output(static_cast<std::size_t>(height) * width);
-    for (std::int32_t y = 0; y < height; ++y) {
-        const float py =
-            static_cast<float>(static_cast<double>(source_h) / height * (y + 0.5) - 0.5);
-        const auto iy = static_cast<std::int32_t>(std::floor(py));
-        for (std::int32_t x = 0; x < width; ++x) {
-            const float px =
-                static_cast<float>(static_cast<double>(source_w) / width * (x + 0.5) - 0.5);
-            const auto ix = static_cast<std::int32_t>(std::floor(px));
-            float value = 0.0F;
-            for (std::int32_t dy = -1; dy <= 2; ++dy) {
-                float row = 0.0F;
-                const auto yy = std::clamp(iy + dy, 0, source_h - 1);
-                for (std::int32_t dx = -1; dx <= 2; ++dx) {
-                    const auto xx = std::clamp(ix + dx, 0, source_w - 1);
-                    row +=
-                        input[static_cast<std::size_t>(yy) * source_w + xx] * cubic(px - (ix + dx));
-                }
-                value += row * cubic(py - (iy + dy));
+    struct Tap4 {
+        std::int32_t idx[4];
+        float w[4];
+    };
+    const auto build_taps = [&](std::int32_t src_n, std::int32_t dst_n) {
+        std::vector<Tap4> taps(static_cast<std::size_t>(dst_n));
+        for (std::int32_t i = 0; i < dst_n; ++i) {
+            const float p =
+                static_cast<float>(static_cast<double>(src_n) / dst_n * (i + 0.5) - 0.5);
+            const auto base = static_cast<std::int32_t>(std::floor(p));
+            for (std::int32_t d = -1; d <= 2; ++d) {
+                taps[static_cast<std::size_t>(i)].idx[d + 1] = std::clamp(base + d, 0, src_n - 1);
+                taps[static_cast<std::size_t>(i)].w[d + 1] =
+                    cubic(p - static_cast<float>(base + d));
             }
-            output[static_cast<std::size_t>(y) * width + x] = value;
+        }
+        return taps;
+    };
+    const auto x_taps = build_taps(source_w, width);
+    const auto y_taps = build_taps(source_h, height);
+    std::vector<std::uint8_t> needed_row(static_cast<std::size_t>(source_h), 0);
+    for (const auto& ty : y_taps)
+        for (int k = 0; k < 4; ++k)
+            needed_row[static_cast<std::size_t>(ty.idx[k])] = 1;
+    std::vector<float> horizontal(static_cast<std::size_t>(source_h) * width);
+    for (std::int32_t sy = 0; sy < source_h; ++sy) {
+        if (!needed_row[static_cast<std::size_t>(sy)])
+            continue;
+        const float* src_row = input + static_cast<std::size_t>(sy) * source_w;
+        float* dst_row = horizontal.data() + static_cast<std::size_t>(sy) * width;
+        for (std::int32_t x = 0; x < width; ++x) {
+            const auto& tx = x_taps[static_cast<std::size_t>(x)];
+            dst_row[x] = src_row[tx.idx[0]] * tx.w[0] + src_row[tx.idx[1]] * tx.w[1] +
+                         src_row[tx.idx[2]] * tx.w[2] + src_row[tx.idx[3]] * tx.w[3];
+        }
+    }
+    std::vector<float> output(out_size);
+    for (std::int32_t y = 0; y < height; ++y) {
+        const auto& ty = y_taps[static_cast<std::size_t>(y)];
+        const float* r0 = horizontal.data() + static_cast<std::size_t>(ty.idx[0]) * width;
+        const float* r1 = horizontal.data() + static_cast<std::size_t>(ty.idx[1]) * width;
+        const float* r2 = horizontal.data() + static_cast<std::size_t>(ty.idx[2]) * width;
+        const float* r3 = horizontal.data() + static_cast<std::size_t>(ty.idx[3]) * width;
+        float* out_row = output.data() + static_cast<std::size_t>(y) * width;
+        for (std::int32_t x = 0; x < width; ++x) {
+            out_row[x] = r0[x] * ty.w[0] + r1[x] * ty.w[1] + r2[x] * ty.w[2] + r3[x] * ty.w[3];
         }
     }
     return output;

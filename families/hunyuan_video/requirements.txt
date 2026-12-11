@@ -1,0 +1,8 @@
+numpy>=2.0
+safetensors>=0.4
+ml_dtypes>=0.5
+torch==2.12.0
+transformers==4.46.1
+diffusers==0.32.0
+accelerate>=1.1,<2
+ftfy==6.3.1

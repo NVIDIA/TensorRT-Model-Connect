@@ -74,6 +74,23 @@ function addTaskManifest(root, task, family = 'alpha') {
   );
 }
 
+test('multiframe image-generation profiles advertise the video command', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'image_generation', 'alpha');
+  addTaskManifest(root, 'image_generation', 'beta');
+  const file = path.join(root, 'families/beta/tests/manifests/image_generation.json');
+  const payload = JSON.parse(fs.readFileSync(file));
+  payload.video_num_frames = 5;
+  fs.writeFileSync(file, JSON.stringify(payload));
+  const inventory = collectModelSupportInventory(root);
+  const profile = inventory.modelProfiles.find((row) => row.family === 'beta');
+  assert.deepEqual(profile.cliCommands, ['generate-video']);
+  const recipe = inventory.taskRecipes.find((row) => row.task === 'image_generation');
+  assert.deepEqual(recipe.families.find((row) => row.family === 'alpha').cliCommands, ['generate-image']);
+  assert.deepEqual(recipe.families.find((row) => row.family === 'beta').cliCommands, ['generate-video']);
+});
+
 test('family testcase Tasks share one physical profile without mixing Task commands', (context) => {
   const root = repository();
   context.after(() => fs.rmSync(root, {recursive: true, force: true}));
@@ -216,6 +233,16 @@ test('keeps existing detector and structure-prediction manifests supported', (co
     .cliCommands, ['detect']);
   assert.deepEqual(inventory.modelProfiles.find((profile) => profile.task === 'structure_prediction')
     .cliCommands, []);
+});
+
+test('PCM conversion recipes link the audio taxonomy and have no CLI commands', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'audio_to_audio');
+  const recipe = collectModelSupportInventory(root).taskRecipes
+    .find((item) => item.task === 'audio_to_audio');
+  assert.equal(recipe.hfUrl, 'https://huggingface.co/tasks/audio-to-audio');
+  assert.deepEqual(recipe.families[0].cliCommands, []);
 });
 
 test('document layout recipes use the implemented layout command', (context) => {
