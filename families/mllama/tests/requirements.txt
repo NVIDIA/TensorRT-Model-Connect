@@ -1,0 +1,7 @@
+# Isolated E2E reference environment (tests/reference.py). transformers 4.54.1
+# is the last release whose Mllama vision encoder passes the projector the
+# input of each intermediate layer, as Meta's reference does; 4.55 and later
+# pass the output. The checkout keeps transformers 5.2 for the unit tests.
+transformers==4.54.1
+huggingface_hub==0.36.0
+tokenizers>=0.21,<0.22

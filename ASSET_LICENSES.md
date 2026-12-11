@@ -76,6 +76,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/molmo2/tests/data/test_img.jpeg`
 - `families/omdet_turbo/tests/data/test_img.jpeg`
 - `families/oneformer/tests/data/test_img.jpeg`
+- `families/mllama/tests/data/test_img.jpeg`
 - `families/paligemma/tests/data/test_img.jpeg`
 - `families/phi4_multimodal/tests/data/test_img.jpeg`
 - `families/owlvit/tests/data/test_img.jpeg`

@@ -1,0 +1,22 @@
+{
+  "name": "llama-3.2-11b-vision-instruct-bf16",
+  "hf_id": "meta-llama/Llama-3.2-11B-Vision-Instruct",
+  "hf_revision": "9eb2daaa8597bf192a8b0e73f848f3a102794df5",
+  "bundle": "llama-3.2-11b-vision-instruct-bf16.bundle",
+  "family": "mllama",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "max_sequence_length": 2048,
+  "reference_environment": "isolated",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "testcases": [
+    {
+      "name": "llama-3.2-11b-vision-instruct-bf16",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "reference_backend": "hf_transformers",
+      "oracle": "teacher_forced_near_tie"
+    }
+  ]
+}
