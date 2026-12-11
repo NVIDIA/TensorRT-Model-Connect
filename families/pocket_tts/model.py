@@ -24,20 +24,7 @@ def _unique_object(pairs):
     return result
 
 
-def _tokenizer_bytes(model_dir):
-    from huggingface_hub import hf_hub_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
-
-    arguments = (TOKENIZER_ID, "tokenizer.model")
-    try:
-        path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION, local_files_only=True)
-    except LocalEntryNotFoundError:
-        path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION)
-    tokenizer = Path(path).read_bytes()
-    local = model_dir / "tokenizer.model"
-    if local.is_file() and local.read_bytes() != tokenizer:
-        raise ValueError("Pocket TTS local file does not match the pinned tokenizer")
-
+def _validate_tokenizer(tokenizer):
     from sentencepiece import SentencePieceProcessor
 
     try:
@@ -46,6 +33,27 @@ def _tokenizer_bytes(model_dir):
         raise ValueError("Pocket TTS tokenizer is malformed") from error
     if processor.vocab_size() != 4000:
         raise ValueError("Pocket TTS requires the 4,000-piece English tokenizer")
+
+
+def _tokenizer_bytes(model_dir):
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    local = model_dir / "tokenizer.model"
+    local_bytes = local.read_bytes() if local.is_file() else None
+    if local_bytes is not None:
+        _validate_tokenizer(local_bytes)
+
+    arguments = (TOKENIZER_ID, "tokenizer.model")
+    try:
+        path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION, local_files_only=True)
+    except LocalEntryNotFoundError:
+        path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION)
+    tokenizer = Path(path).read_bytes()
+    if local_bytes is None:
+        _validate_tokenizer(tokenizer)
+    elif local_bytes != tokenizer:
+        raise ValueError("Pocket TTS local file does not match the pinned tokenizer")
     return tokenizer
 
 

@@ -129,6 +129,24 @@ def test_malformed_staged_tokenizer_has_no_network_fallback(tmp_path, monkeypatc
         _tokenizer_bytes(tmp_path)
 
 
+def test_malformed_local_tokenizer_rejects_before_cache_miss(tmp_path, monkeypatch):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    (tmp_path / "tokenizer.model").write_bytes(b"malformed local tokenizer")
+    calls = []
+
+    def download(*args, **kwargs):
+        calls.append(kwargs)
+        if kwargs.get("local_files_only"):
+            raise LocalEntryNotFoundError("simulated empty cache")
+        pytest.fail("malformed local input must be rejected before a network fallback")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    with pytest.raises(ValueError, match="tokenizer is malformed"):
+        _tokenizer_bytes(tmp_path)
+    assert calls == []
+
+
 def test_reference_runs_with_current_environment_offline(tmp_path, monkeypatch):
     from .test_e2e import _run_reference
 
