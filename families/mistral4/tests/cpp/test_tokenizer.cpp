@@ -19,13 +19,19 @@ int main(int argc, char** argv) {
         nlohmann::json cases;
         std::ifstream(argv[2]) >> cases;
         for (const auto& item : cases) {
-            auto ids = tokenizer->encode(item.at("text").get<std::string>());
-            if (ids != item.at("ids").get<std::vector<int32_t>>()) {
-                std::cerr << "Token mismatch for " << item.at("text") << ": " << nlohmann::json(ids)
-                          << '\n';
-                return 1;
+            const auto ids = item.at("ids").get<std::vector<int32_t>>();
+            if (item.contains("text")) {
+                const auto text = item.at("text").get<std::string>();
+                const auto encoded = tokenizer->encode(text);
+                if (encoded != ids) {
+                    std::cerr << "Token mismatch for " << text << ": " << nlohmann::json(encoded)
+                              << '\n';
+                    return 1;
+                }
             }
-            if (tokenizer->decode(ids) != item.at("text").get<std::string>())
+            const auto expected = item.contains("decoded") ? item.at("decoded").get<std::string>()
+                                                           : item.at("text").get<std::string>();
+            if (tokenizer->decode(ids) != expected)
                 return 1;
         }
         return 0;

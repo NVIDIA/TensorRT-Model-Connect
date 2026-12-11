@@ -23,6 +23,37 @@
 namespace trtmc::mistral4 {
 namespace {
 
+// Replaces malformed UTF-8 with U+FFFD, as String::from_utf8_lossy.
+std::string utf8_lossy(std::string_view bytes) {
+    std::string out;
+    out.reserve(bytes.size());
+    for (std::size_t i = 0; i < bytes.size();) {
+        const auto lead = static_cast<unsigned char>(bytes[i]);
+        const std::size_t length = lead < 0x80                    ? 1
+                                   : lead >= 0xC2 && lead <= 0xDF ? 2
+                                   : lead >= 0xE0 && lead <= 0xEF ? 3
+                                   : lead >= 0xF0 && lead <= 0xF4 ? 4
+                                                                  : 0;
+        std::size_t valid = length == 0 ? 0 : 1;
+        for (std::size_t j = 1; valid == j && j < length && i + j < bytes.size(); ++j) {
+            const auto byte = static_cast<unsigned char>(bytes[i + j]);
+            bool ok = byte >= 0x80 && byte <= 0xBF;
+            if (j == 1)
+                ok = ok && !(lead == 0xE0 && byte < 0xA0) && !(lead == 0xED && byte >= 0xA0) &&
+                     !(lead == 0xF0 && byte < 0x90) && !(lead == 0xF4 && byte >= 0x90);
+            valid += ok ? 1 : 0;
+        }
+        if (length != 0 && valid == length) {
+            out.append(bytes.substr(i, length));
+            i += length;
+        } else {
+            out += "\xEF\xBF\xBD";
+            i += std::max<std::size_t>(valid, 1);
+        }
+    }
+    return out;
+}
+
 // ─── UTF-8 helpers ───
 
 // Decode one UTF-8 codepoint from s starting at pos, advance pos.
@@ -787,16 +818,15 @@ class BpeTokenizer final : public ITokenizer {
     };
 
     std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos) const {
-        int32_t best_id = -1;
-        size_t best_len = 0;
-        for (const auto& [content, id] : mAddedTokenPatterns) {
-            if (pos + content.size() <= text.size() && content.size() > best_len &&
-                text.compare(pos, content.size(), content) == 0) {
-                best_id = id;
-                best_len = content.size();
+        const auto candidates = mAddedTokenPatterns.find(text[pos]);
+        if (candidates != mAddedTokenPatterns.end()) {
+            for (const auto& [content, id] : candidates->second) {
+                if (content.size() <= text.size() - pos &&
+                    text.compare(pos, content.size(), content) == 0)
+                    return {id, content.size()};
             }
         }
-        return {best_id, best_len};
+        return {-1, 0};
     }
 
     std::vector<Segment> split_added_tokens(const std::string& text) const {
@@ -1085,7 +1115,7 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        return result;
+        return utf8_lossy(result);
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.
@@ -1229,11 +1259,15 @@ class BpeTokenizer final : public ITokenizer {
             // matching during encode, matching HuggingFace's AddedToken behavior.
             // The special flag only controls decode filtering (mSpecialIds) and
             // post_processor BOS/EOS insertion.
-            mAddedTokenPatterns.push_back({content, id});
+            if (!content.empty() && id >= 0)
+                mAddedTokenPatterns[content.front()].emplace_back(std::move(content), id);
         }
-        // Sort by length descending for longest-match-first
-        std::sort(mAddedTokenPatterns.begin(), mAddedTokenPatterns.end(),
-                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        for (auto& entry : mAddedTokenPatterns) {
+            auto& patterns = entry.second;
+            std::stable_sort(patterns.begin(), patterns.end(), [](const auto& a, const auto& b) {
+                return a.first.size() > b.first.size();
+            });
+        }
     }
 
     // Parse digit group size from regex pattern like \p{N}{1,3} → 3.
@@ -1598,8 +1632,8 @@ class BpeTokenizer final : public ITokenizer {
     std::unordered_set<int32_t> mSpecialIds; // O(1) lookup in decode()
     int32_t mEosId = -1;
 
-    // Non-special added tokens: matched before pre-tokenization (longest first)
-    std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
+    // Added tokens grouped by first byte and matched longest first.
+    std::unordered_map<char, std::vector<std::pair<std::string, int32_t>>> mAddedTokenPatterns;
 
     bool mAddSpecialTokens = false;
     bool mUsePreTokenizer = true;

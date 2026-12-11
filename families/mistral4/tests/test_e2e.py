@@ -16,24 +16,33 @@ MANIFEST = json.loads((ROOT / "manifests/mistral4-reap-89e-fp32.json").read_text
 
 
 def selected(config, case):
-    names = set()
-    for option in ("--e2e-model", "--e2e-testcase"):
-        for raw in config.getoption(option) or []:
-            names.update(x.strip() for x in raw.split(",") if x.strip())
+    models = {
+        value.strip()
+        for raw in config.getoption("--e2e-model") or []
+        for value in raw.split(",")
+        if value.strip()
+    }
+    cases = {
+        value.strip()
+        for raw in config.getoption("--e2e-testcase") or []
+        for value in raw.split(",")
+        if value.strip()
+    }
     models_file = config.getoption("--e2e-models-file")
     if models_file:
-        names.update(
-            x.strip()
-            for x in Path(models_file).read_text().splitlines()
-            if x.strip() and not x.lstrip().startswith("#")
+        models.update(
+            line.strip()
+            for line in Path(models_file).read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
         )
-    return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]}
+    if not models and not cases:
+        return os.environ.get("TRTMC_E2E") == "1"
+    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"], case["name"]})) and (
+        not cases or case["name"] in cases
     )
 
 
-@pytest.fixture(scope="module")
-def checkpoint():
+def checkpoint_directory():
     explicit = os.environ.get("TRTMC_MISTRAL4_MODEL_DIR")
     if explicit:
         return Path(explicit)
@@ -44,6 +53,11 @@ def checkpoint():
             MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
         )
     )
+
+
+@pytest.fixture(scope="module")
+def checkpoint():
+    return checkpoint_directory()
 
 
 @pytest.fixture(scope="module")
