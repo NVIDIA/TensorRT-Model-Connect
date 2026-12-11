@@ -39,7 +39,7 @@ Weight key mapping:
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 import sys
 from pathlib import Path
@@ -103,6 +103,15 @@ if TYPE_CHECKING:
     from tensorrt_model_connect.bundle_writer import BundleWriter
 
 
+class _PlanWriter(trt.IStreamWriter):
+    def __init__(self, output: BinaryIO) -> None:
+        super().__init__()
+        self.output = output
+
+    def write(self, data: bytes) -> int:
+        return self.output.write(data)
+
+
 class _DeepSeekV2Model:
     def get_bundle_config_overrides(self, config: ModelConfig) -> dict:
         """Inject head_dim into bundle config.json for C++ runtime.
@@ -143,6 +152,12 @@ class _DeepSeekV2Model:
 
         # MLA-specific dimensions from config
         raw = config.raw
+        projection_storage = "bf16" if config.model_type == "glm4_moe_lite" else "fp32"
+
+        def transpose(array: np.ndarray, name: str) -> np.ndarray:
+            # The BF16 decoder uses FP16-backed projection constants and an FP32 router.
+            return _transpose_2d(array, name, "fp32" if name == "router" else projection_storage)
+
         qk_nope_head_dim = raw.get("qk_nope_head_dim", 128)
         qk_rope_head_dim = raw.get("qk_rope_head_dim", 64)
         v_head_dim = raw.get("v_head_dim", 128)
@@ -193,24 +208,24 @@ class _DeepSeekV2Model:
             if q_lora_rank is not None and q_lora_rank > 0:
                 # V2 full: Q goes through LoRA compression
                 q_a_raw = _load_tensor(readers, f"{hf_prefix}.self_attn.q_a_proj.weight")
-                weights[f"{prefix}.w_q_a"] = _transpose_2d(q_a_raw, "q_a_proj")
+                weights[f"{prefix}.w_q_a"] = transpose(q_a_raw, "q_a_proj")
                 del q_a_raw
 
                 q_a_norm = _load_tensor(readers, f"{hf_prefix}.self_attn.q_a_layernorm.weight")
                 weights[f"{prefix}.q_a_norm"] = q_a_norm.astype(np.float32)
 
                 q_b_raw = _load_tensor(readers, f"{hf_prefix}.self_attn.q_b_proj.weight")
-                weights[f"{prefix}.w_q_b"] = _transpose_2d(q_b_raw, "q_b_proj")
+                weights[f"{prefix}.w_q_b"] = transpose(q_b_raw, "q_b_proj")
                 del q_b_raw
             else:
                 # V2-Lite: direct Q projection
                 q_raw = _load_tensor(readers, f"{hf_prefix}.self_attn.q_proj.weight")
-                weights[f"{prefix}.w_q"] = _transpose_2d(q_raw, "q_proj")
+                weights[f"{prefix}.w_q"] = transpose(q_raw, "q_proj")
                 del q_raw
 
             # KV-A projection with MQA (kv_lora_rank + qk_rope_head_dim, hidden)
             kv_a_raw = _load_tensor(readers, f"{hf_prefix}.self_attn.kv_a_proj_with_mqa.weight")
-            weights[f"{prefix}.w_kv_a"] = _transpose_2d(kv_a_raw, "kv_a_proj")
+            weights[f"{prefix}.w_kv_a"] = transpose(kv_a_raw, "kv_a_proj")
             del kv_a_raw
 
             # KV-A LayerNorm on the latent (kv_lora_rank dims)
@@ -220,12 +235,12 @@ class _DeepSeekV2Model:
             # KV-B projection: decompresses latent to per-head K_nope and V
             # Shape: [num_heads * (qk_nope_head_dim + v_head_dim), kv_lora_rank]
             kv_b_raw = _load_tensor(readers, f"{hf_prefix}.self_attn.kv_b_proj.weight")
-            weights[f"{prefix}.w_kv_b"] = _transpose_2d(kv_b_raw, "kv_b_proj")
+            weights[f"{prefix}.w_kv_b"] = transpose(kv_b_raw, "kv_b_proj")
             del kv_b_raw
 
             # Output projection: [hidden, num_heads * v_head_dim]
             o_raw = _load_tensor(readers, f"{hf_prefix}.self_attn.o_proj.weight")
-            weights[f"{prefix}.w_o"] = _transpose_2d(o_raw, "o_proj")
+            weights[f"{prefix}.w_o"] = transpose(o_raw, "o_proj")
             del o_raw
 
             # --- MLP weights (dense or MoE depending on layer) ---
@@ -237,7 +252,7 @@ class _DeepSeekV2Model:
             if is_moe_layer:
                 # Router weight
                 router_raw = _load_tensor(readers, f"{hf_prefix}.mlp.gate.weight")
-                weights[f"{prefix}.router"] = _transpose_2d(router_raw, "router")
+                weights[f"{prefix}.router"] = transpose(router_raw, "router")
                 del router_raw
                 correction_bias_key = f"{hf_prefix}.mlp.gate.e_score_correction_bias"
                 if _has_tensor(readers, correction_bias_key):
@@ -265,11 +280,11 @@ class _DeepSeekV2Model:
                     up_raw = _load_tensor(readers, f"{exp_hf}.up_proj.weight")
                     down_raw = _load_tensor(readers, f"{exp_hf}.down_proj.weight")
 
-                    weights[f"{prefix}.expert.{e}.w_gate"] = _transpose_2d(
+                    weights[f"{prefix}.expert.{e}.w_gate"] = transpose(
                         gate_raw, f"expert_{e}_gate"
                     )
-                    weights[f"{prefix}.expert.{e}.w_up"] = _transpose_2d(up_raw, f"expert_{e}_up")
-                    weights[f"{prefix}.expert.{e}.w_down"] = _transpose_2d(
+                    weights[f"{prefix}.expert.{e}.w_up"] = transpose(up_raw, f"expert_{e}_up")
+                    weights[f"{prefix}.expert.{e}.w_down"] = transpose(
                         down_raw, f"expert_{e}_down"
                     )
                     del gate_raw, up_raw, down_raw
@@ -280,9 +295,9 @@ class _DeepSeekV2Model:
                 s_up_raw = _load_tensor(readers, f"{shared_hf}.up_proj.weight")
                 s_down_raw = _load_tensor(readers, f"{shared_hf}.down_proj.weight")
 
-                weights[f"{prefix}.shared.w_gate"] = _transpose_2d(s_gate_raw, "shared_gate")
-                weights[f"{prefix}.shared.w_up"] = _transpose_2d(s_up_raw, "shared_up")
-                weights[f"{prefix}.shared.w_down"] = _transpose_2d(s_down_raw, "shared_down")
+                weights[f"{prefix}.shared.w_gate"] = transpose(s_gate_raw, "shared_gate")
+                weights[f"{prefix}.shared.w_up"] = transpose(s_up_raw, "shared_up")
+                weights[f"{prefix}.shared.w_down"] = transpose(s_down_raw, "shared_down")
                 del s_gate_raw, s_up_raw, s_down_raw
             else:
                 # Dense MLP
@@ -290,9 +305,9 @@ class _DeepSeekV2Model:
                 up_raw = _load_tensor(readers, f"{hf_prefix}.mlp.up_proj.weight")
                 down_raw = _load_tensor(readers, f"{hf_prefix}.mlp.down_proj.weight")
 
-                weights[f"{prefix}.w_gate"] = _transpose_2d(gate_raw, "gate_proj")
-                weights[f"{prefix}.w_up"] = _transpose_2d(up_raw, "up_proj")
-                weights[f"{prefix}.w_down"] = _transpose_2d(down_raw, "down_proj")
+                weights[f"{prefix}.w_gate"] = transpose(gate_raw, "gate_proj")
+                weights[f"{prefix}.w_up"] = transpose(up_raw, "up_proj")
+                weights[f"{prefix}.w_down"] = transpose(down_raw, "down_proj")
                 del gate_raw, up_raw, down_raw
 
         # Final norm
@@ -305,9 +320,9 @@ class _DeepSeekV2Model:
         # LM head
         lm_head_key = "lm_head.weight"
         if _has_tensor(readers, lm_head_key):
-            weights["w_out"] = _transpose_2d(_load_tensor(readers, lm_head_key), "lm_head")
+            weights["w_out"] = transpose(_load_tensor(readers, lm_head_key), "lm_head")
         else:
-            weights["w_out"] = _transpose_2d(embedding.copy(), "embedding_tied")
+            weights["w_out"] = transpose(embedding.copy(), "embedding_tied")
 
         # Store metadata for engine builder
         weights["_attention_size"] = attention_size  # type: ignore[assignment]
@@ -343,9 +358,12 @@ class _DeepSeekV2Model:
         verbose: bool = False,
         debug_layer_outputs: bool = False,
         parallel_config=None,
-    ) -> bytes:
+        plan_output: BinaryIO | None = None,
+    ) -> bytes | None:
         parallel = normalize_parallel_config(parallel_config)
         if parallel.enabled:
+            if plan_output is not None:
+                raise ValueError("TensorRT weight streaming requires one rank")
             parallel.validate()
             from .tp_builder import build_deepseek_v2_tp_engine
 
@@ -415,6 +433,8 @@ class _DeepSeekV2Model:
         trt_config.builder_optimization_level = 1
         keep_fp16_attention_mask = _keep_fp16_attention_mask(trt_config)
         configure_fp8_build(trt_config, quant_ctx)
+        if plan_output is not None:
+            trt_config.set_flag(trt.BuilderFlag.WEIGHT_STREAMING)
 
         if precision == "fp16":
             work_np_dtype = np.float16
@@ -660,6 +680,14 @@ class _DeepSeekV2Model:
                 file=sys.stderr,
             )
 
+        if plan_output is not None:
+            # TensorRT retains its constant buffers. Release the loader's arrays
+            # before optimization and serialize directly to the bundle section.
+            weights.clear()
+            writer = _PlanWriter(plan_output)
+            if not builder.build_serialized_network_to_stream(network, trt_config, writer):
+                raise RuntimeError("TensorRT streaming engine build failed")
+            return None
         plan = builder.build_serialized_network(network, trt_config)
         if plan is None:
             raise RuntimeError("TensorRT engine build failed")
@@ -1368,12 +1396,14 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "text_generation":
-        raise ValueError("deepseek_v2 supports only task=text_generation")
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
-    if str(config.model_type).lower() not in {"deepseek_v2", "deepseek_v3"}:
+    glm = config.model_type == "glm4_moe_lite"
+    if not glm and str(config.model_type).lower() not in {"deepseek_v2", "deepseek_v3"}:
         raise ValueError(f"DeepSeek-V2 does not support model_type={config.model_type!r}")
+    task = "text_continuation" if glm else "text_generation"
+    if request.task != task:
+        raise ValueError(f"{config.model_type} supports only task={task}")
     precision = str(request.precision).lower()
     if precision not in {"fp32", "fp16", "bf16"}:
         raise ValueError("DeepSeek-V2 precision must be fp32, fp16, or bf16")
@@ -1403,6 +1433,16 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         tp_size=_positive_int(request.tensor_parallel_size, "tensor_parallel_size")
     )
     parallel.validate()
+    if glm:
+        if precision != "bf16" or parallel.enabled:
+            raise ValueError("GLM-4.7-Flash requires BF16 and one TensorRT rank")
+        if (
+            config.raw.get("rope_scaling")
+            or not config.raw.get("rope_interleave", True)
+            or config.raw.get("attention_bias")
+            or config.raw.get("topk_method") != "noaux_tc"
+        ):
+            raise ValueError("Unsupported GLM-4.7-Flash attention or router configuration")
     config.raw["_model_dir"] = str(model_dir)
     config.raw["_resolved_build_precision"] = precision
     config.raw["_parallel_build_enabled"] = parallel.enabled
@@ -1412,7 +1452,14 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         quant_ctx = quantize_deepseek_v2_experts(model_dir, request.quantization, config)
     weights = model.load_weights(str(model_dir), config, quant_ctx=quant_ctx)
     writer.set_header(family="deepseek_v2", task=request.task, backend=request.backend)
-    if parallel.enabled:
+    if glm:
+        with writer.open_section("engine.plan") as section:
+            model.build_engine(
+                config, weights, max_sequence_length, precision=precision,
+                verbose=bool(request.verbose), plan_output=section,
+            )
+        layout = "single"
+    elif parallel.enabled:
         for rank in range(parallel.tp_size):
             plan = model.build_engine(
                 config,
