@@ -6,6 +6,7 @@
   "hf_revision": "5f462e4403fc37b72ec6004e806c71805db22387",
   "bundle": "consistency.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "consistency-seeded-class",
