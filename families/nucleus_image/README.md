@@ -11,3 +11,5 @@ The profile produces one 512×512 RGB image on one GPU. It accepts ASCII prompts
 Configure `num_steps` from 1–1000 (default 50), finite nonnegative `guidance_scale` (default 4; at most one disables guidance), and a UInt32 `seed`. Empty negative text is fixed. Replay supplies 65536 finite NCHW values `[1,16,64,64]`; seeded initialization uses the family’s SplitMix64/Box-Muller stream. Quantization, dynamic KV caching and image conditioning are unsupported.
 
 Install `requirements.txt`, then run `trtmc build CHECKPOINT --family nucleus_image --task text_to_image --precision fp32 --output model.bundle`. Set `TRTMC_NUCLEUS_IMAGE_MODEL_DIR`, `TRTMC_BINARY` and `TRTMC_RUNTIME_ROOT` and select `pytest families/nucleus_image/tests --e2e-model nucleus_image` for complete pinned Diffusers image comparisons, including guided replay.
+
+Build the native target `test_nucleus_image_sdk_cpp` with `TRTMC_BUILD_TESTS=ON`. Set `TRTMC_NATIVE_BUILD_DIR` to the directory containing that executable and `TRTMC_RUNTIME_ROOT` to the runtime library directory.

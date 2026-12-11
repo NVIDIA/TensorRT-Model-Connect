@@ -62,6 +62,7 @@ def build(request, writer):
         or scheduler.config.use_dynamic_shifting
         or scheduler.config.shift != 1
         or scheduler.config.get("stochastic_sampling", False)
+        or scheduler.config.get("invert_sigmas", False)
     ):
         raise NotImplementedError("nucleus_image requires the published unit-shift Euler scheduler")
     marker = "PROMPT_PLACEHOLDER"
