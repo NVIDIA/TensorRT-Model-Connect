@@ -27,7 +27,10 @@ class EmbeddingGraph(torch.nn.Module):
         positions = torch.arange(ids.shape[1], device=ids.device)
         words = self.language.embed_tokens(ids)
         images = image_features.index_select(1, positions.clamp(max=1023))
-        hidden = torch.where((ids == 257152).unsqueeze(-1), images, words)
+        # Only document prefixes have more than 1024 tokens. A literal marker
+        # in a text-only query retains its original word embedding.
+        document_prefix = (positions[-1] >= 1024) & (positions < 1024)
+        hidden = torch.where(((ids == 257152) & document_prefix).unsqueeze(-1), images, words)
         # Every input is a single, unpadded prefix. The official PaliGemma
         # prefill mask is bidirectional for all prefix token_type_ids == 0.
         mask = torch.zeros((1, 1, ids.shape[1], ids.shape[1]), device=hidden.device)

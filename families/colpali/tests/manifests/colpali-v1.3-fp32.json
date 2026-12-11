@@ -6,7 +6,6 @@
   "hf_revision": "133a9eb02947310513f52f8f0d39d622e0eab8dc",
   "bundle": "colpali.bundle",
   "precision": "fp32",
-  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "colpali-revenue",
@@ -16,7 +15,7 @@
     },
     {
       "name": "colpali-landmarks",
-      "query": "Where is the library on the map?",
+      "query": "Where is the library in <image>?",
       "fixture": "map.png",
       "premerge": true
     }

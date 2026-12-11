@@ -24,9 +24,13 @@ int main(int argc, char** argv) {
         trtmc::ImageInput image({pixels.data(), pixels.size()}, input.at("height").get<uint32_t>(),
                                 input.at("width").get<uint32_t>());
         auto result = task.run({input.at("query").get<std::string>(), image});
-        std::ofstream(argv[4]) << nlohmann::json{{"score", result.score()},
-                                                 {"kind", static_cast<uint32_t>(result.kind())}}
-                                      .dump();
+        std::ofstream output;
+        output.exceptions(std::ios::failbit | std::ios::badbit);
+        output.open(argv[4]);
+        output << nlohmann::json{{"score", result.score()},
+                                 {"kind", static_cast<uint32_t>(result.kind())}}
+                      .dump();
+        output.close();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

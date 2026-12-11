@@ -15,18 +15,33 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 ROOT=Path(__file__).parent
 MANIFEST=json.loads((ROOT/"manifests/colpali-v1.3-fp32.json").read_text())
 
+CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 
-def selected(config, case):
-    names = set()
-    for option in ("--e2e-model", "--e2e-testcase"):
-        for raw in config.getoption(option) or []:
-            names.update(value.strip() for value in raw.split(",") if value.strip())
+def selected(config, case_name):
+    models = {
+        name.strip()
+        for raw in config.getoption("--e2e-model") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
+    cases = {
+        name.strip()
+        for raw in config.getoption("--e2e-testcase") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
     models_file = config.getoption("--e2e-models-file")
     if models_file:
-        names.update(line.strip() for line in Path(models_file).read_text().splitlines()
-                     if line.strip() and not line.lstrip().startswith("#"))
-    return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]})
+        models.update(
+            line.strip()
+            for line in Path(models_file).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+    if not models and not cases:
+        return os.environ.get("TRTMC_E2E") == "1"
+    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"]})) and (
+        not cases or case_name in cases
+    )
 
 
 @pytest.fixture(scope="module")
@@ -55,13 +70,15 @@ def reference(checkpoint):
     torch.backends.cudnn.allow_tf32=False
     model=ColPaliForRetrieval.from_pretrained(checkpoint,local_files_only=True,dtype=torch.float32,attn_implementation="eager").cuda().eval()
     processor=ColPaliProcessor.from_pretrained(checkpoint,local_files_only=True)
+    processor.query_prefix = "Query: "
     return model,processor
 
 
-@pytest.mark.parametrize("case",MANIFEST["testcases"],ids=lambda case:case["name"])
-def test_official_checkpoint_e2e(case,request,tmp_path):
-    if not selected(request.config,case):
+@pytest.mark.parametrize("case_name", CASES)
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    if not selected(request.config, case_name):
         pytest.skip("real E2E requires an explicit selection")
+    case = CASES[case_name]
     directory=request.getfixturevalue("checkpoint")
     target=request.getfixturevalue("bundle")
     model,processor=request.getfixturevalue("reference")
@@ -74,7 +91,7 @@ def test_official_checkpoint_e2e(case,request,tmp_path):
     record_evidence("checkpoint",{"model_dir":str(directory),"hf_id":MANIFEST["hf_id"],"hf_revision":MANIFEST["hf_revision"]})
     runtime=Path(os.environ["TRTMC_RUNTIME_ROOT"])
     with evidence_stage("native"):
-        subprocess.run([str(runtime/"test_colpali_sdk_cpp"),str(target),str(runtime),str(source),str(destination)],check=True,capture_output=True,text=True,timeout=300)
+        subprocess.run([str(Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_colpali_sdk_cpp"),str(target),str(runtime),str(source),str(destination)],check=True,capture_output=True,text=True,timeout=300)
         actual=json.loads(destination.read_text())
     import torch
     with evidence_stage("reference"),torch.inference_mode():

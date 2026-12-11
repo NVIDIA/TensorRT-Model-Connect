@@ -26,6 +26,10 @@ std::vector<float> output(const TensorMap& values, const char* name, size_t coun
 } // namespace
 std::vector<int32_t> query_tokens(const ITokenizer& tokenizer, const RuntimeConfig& config,
                                   std::string_view query) {
+    // The published tokenizer represents at most 31 characters per token.
+    constexpr size_t kMaxTokenChars = 31;
+    if (query.size() > kMaxTokenChars * static_cast<size_t>(config.max_query_length))
+        throw std::invalid_argument("colpali query exceeds the input byte limit");
     for (unsigned char c : query)
         if (c > 127)
             throw std::invalid_argument("colpali currently accepts ASCII queries");

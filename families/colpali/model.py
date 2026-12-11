@@ -42,6 +42,10 @@ def build(request, writer):
         raise NotImplementedError("colpali requires the published 448-pixel PaliGemma profile")
     document = processor.process_images(Image.new("RGB", (448, 448)), return_tensors="pt")
     document_ids = document.input_ids[0].tolist()
+    if document_ids[:1024] != [vlm.image_token_id] * 1024:
+        raise ValueError("colpali requires the published 1024-token image prefix")
+    if max(map(len, processor.tokenizer.get_vocab())) > 31:
+        raise ValueError("colpali tokenizer exceeds the published token character limit")
     writer.set_header(family="colpali", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="colpali-") as temporary:
         root = Path(temporary)
@@ -55,5 +59,5 @@ def build(request, writer):
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json("runtime.json", {"document_ids": document_ids, "image_size": 448,
         "feature_dim": 128, "hidden_size": 2048, "image_tokens": 1024, "max_query_length": 50,
-        "query_prefix": processor.tokenizer.bos_token + processor.query_prefix,
+        "query_prefix": processor.tokenizer.bos_token + "Query: ",
         "query_suffix": processor.query_augmentation_token * 10 + "\n"})
