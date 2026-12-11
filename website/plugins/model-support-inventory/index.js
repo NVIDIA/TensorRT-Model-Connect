@@ -119,6 +119,7 @@ const TASKS = {
   speech_transcription: ['Speech transcription', 'Audio', 'automatic-speech-recognition', 'transcribe'],
   speech_translation: ['Speech translation', 'Audio', null, 'transcribe'],
   audio_language_identification: ['Audio language identification', 'Audio', 'audio-classification', null],
+  audio_to_frame_features: ['Audio frame features', 'Audio', null, null],
   audio_to_class_scores: ['Audio to class scores', 'Audio', 'audio-classification', 'classify'],
   audio_to_timed_labels: ['Audio to timed labels', 'Audio', 'voice-activity-detection', null],
   spectrogram_to_audio: ['Spectrogram to audio', 'Audio', null, null],
