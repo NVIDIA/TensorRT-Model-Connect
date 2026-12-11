@@ -258,6 +258,9 @@ distributed under the Apache License 2.0 with the rest of the project:
   `printed_tall.png` — printed text lines written by the checked-in
   `families/trocr/tests/data/generate.py` with Pillow's built-in default font,
   Aileron Regular (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/unlimited_ocr/tests/data/printed_total.png`, `printed_receipt.png`
+  and `printed_tall.png` — byte-identical copies of the corresponding
+  `families/trocr/tests/data/` fixtures (CC0 1.0 Universal).
 - `families/vitpose/tests/data/person.png` — a 480 x 640 photograph-style image
   of a person in a yoga pose, generated for the ViTPose E2E with
   `black-forest-labs/FLUX.2-klein-4B` (Apache-2.0) at revision
