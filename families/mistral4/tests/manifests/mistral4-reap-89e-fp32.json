@@ -6,6 +6,7 @@
   "hf_revision": "bc897c4fd30103fb06b5e51cc2dfea0da5c30f3e",
   "bundle": "mistral4.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "mistral4-capital",
