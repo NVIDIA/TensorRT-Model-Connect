@@ -6,6 +6,7 @@
   "hf_revision": "70fdbfacd820136a27419653734ddc48550cfb66",
   "bundle": "pixio-vith16-fp32.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "pixio-vith16-fp32-gradient",
