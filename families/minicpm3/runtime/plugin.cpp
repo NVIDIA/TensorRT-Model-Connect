@@ -14,6 +14,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     namespace minicpm3 = trtmc::minicpm3;
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("minicpm3 does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("minicpm3 requires a text_continuation bundle");
     auto section = [&](const char* name) {
         const auto* found = context.reader.find_section(name);
         if (!found || found->length == 0)

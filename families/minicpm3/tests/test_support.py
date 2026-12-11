@@ -10,5 +10,5 @@ def test_minicpm3_owner():
                              model_index={})
     family, support = resolve_family(metadata)
     assert family == "minicpm3"
-    assert support.default_task == "text_generation"
+    assert support.default_task == "text_continuation"
     assert describe(ModelMetadata(config={"model_type": "minicpm"}, model_index={})) is None
