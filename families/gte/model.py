@@ -17,6 +17,7 @@ build without it would still produce an embedding of the right shape.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -48,7 +49,13 @@ def _open_checkpoint(model_dir: Path) -> dict:
     path = Path(model_dir) / "model.safetensors"
     if not path.is_file():
         raise FileNotFoundError(f"missing gte checkpoint: {path}")
-    return load_file(str(path))
+    weights = load_file(str(path))
+    if "new.embeddings.word_embeddings.weight" in weights:
+        if "embeddings.word_embeddings.weight" in weights:
+            raise ValueError("gte checkpoint contains two encoder roots")
+        weights = {key.removeprefix("new."): value for key, value in weights.items()
+                   if key.startswith("new.")}
+    return weights
 
 
 def _require_weights(weights: dict) -> None:
@@ -97,10 +104,12 @@ def build_engine(weights, cfg, *, seq_len, precision="fp32", verbose=False,
     hidden = network.add_gather(
         g.add_constant(network, table.shape, table, dtype=work_np), input_ids, 0).get_output(0)
 
-    # No token type embedding: type_vocab_size is 0, so the reference's
-    # token-type branch never runs and the word embedding goes straight into
-    # the norm. Adding a row-0 shift the way a BERT-shaped encoder does
-    # would move every feature by a constant this checkpoint does not carry.
+    # Multilingual GTE adds token-type row zero; the English v1.5 checkpoint
+    # has no token-type table. Preserve that distinction before normalization.
+    if cfg.get("type_vocab_size", 0):
+        table = np.asarray(weights["embeddings.token_type_embeddings.weight"], dtype=work_np)
+        hidden = g.add_sum(network, hidden, g.add_constant(network, (1, cfg["hidden_size"]),
+                                                          table[:1], dtype=work_np))
     hidden = g.add_layer_norm(network, hidden, weights["embeddings.LayerNorm.weight"],
                               weights["embeddings.LayerNorm.bias"], cfg["eps"])
 
@@ -119,7 +128,8 @@ def build_engine(weights, cfg, *, seq_len, precision="fp32", verbose=False,
         g.add_constant(network, (1, 1, 1, 1), np.full((1,), _MASK_FLOOR)))
 
     cos_table, sin_table = rope.tables(seq_len, head_dim, cfg["rope_theta"],
-                                       cfg["rope_scaling_factor"])
+                                       cfg["rope_scaling_factor"],
+                                       linear_factor=cfg.get("rope_linear_factor", 1.0))
     shape = (1, 1, seq_len, head_dim)
     cos = g.add_constant(network, shape, cos_table.reshape(shape), dtype=work_np)
     sin = g.add_constant(network, shape, sin_table.reshape(shape), dtype=work_np)
@@ -191,6 +201,7 @@ def build(request, writer) -> None:
         raise ValueError("gte needs room for at least [CLS] and [SEP]")
 
     model_dir = Path(request.model_dir)
+    normalize = _normalize_embedding(model_dir)
     weights = _open_checkpoint(model_dir)
     _require_weights(weights)
     cfg = config_module.resolve(model_dir, weights)
@@ -222,5 +233,27 @@ def build(request, writer) -> None:
             "max_sequence_length": seq_len,
             "hidden_size": cfg["hidden_size"],
             "pad_token_id": cfg["pad_token_id"],
+            **({"normalize": True} if normalize else {}),
         },
     )
+
+
+def _normalize_embedding(model_dir: Path) -> bool:
+    """Read the published Sentence Transformers pooling/normalization contract."""
+    modules = model_dir / "modules.json"
+    if not modules.is_file():
+        config_path = model_dir / "config.json"
+        config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+        if config.get("model_type") == "gte":
+            raise FileNotFoundError("multilingual gte requires modules.json to define normalization")
+        return False
+    entries = json.loads(modules.read_text())
+    types = [entry["type"].rsplit(".", 1)[-1] for entry in entries]
+    if types not in (["Transformer", "Pooling"], ["Transformer", "Pooling", "Normalize"]):
+        raise NotImplementedError("gte requires CLS pooling with optional L2 normalization")
+    pooling = json.loads((model_dir / "1_Pooling/config.json").read_text())
+    if not pooling.get("pooling_mode_cls_token") or any(
+        value for key, value in pooling.items() if key.startswith("pooling_mode_") and key != "pooling_mode_cls_token"
+    ):
+        raise NotImplementedError("gte supports only published CLS pooling")
+    return types[-1] == "Normalize"
