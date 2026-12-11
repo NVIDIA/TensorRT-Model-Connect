@@ -176,6 +176,10 @@ class Graph:
         """LayerNorm over the last axis with FP32 statistics and affine transform."""
         target = tensor.dtype if output_dtype is None else output_dtype
         x = self.cast(tensor, trt.float32)
+        axis = 1 << (len(x.shape) - 1)
+        minimum = self.network.add_reduce(x, trt.ReduceOperation.MIN, axis, True).get_output(0)
+        maximum = self.network.add_reduce(x, trt.ReduceOperation.MAX, axis, True).get_output(0)
+        constant_row = self._binary(minimum, maximum, trt.ElementWiseOperation.EQUAL)
         x, epsilon = self.normalization_scale(x, eps)
         centered = self.sub(x, self.mean(x, -1))
         variance = self.mean(self.mul(centered, centered), -1)
@@ -185,6 +189,11 @@ class Graph:
         zero_root = self._binary(root, self.scalar(0.0, root), trt.ElementWiseOperation.EQUAL)
         divisor = self.network.add_select(zero_root, self.scalar(1.0, root), root).get_output(0)
         normalized = self.div(centered, divisor)
+        # Enforce the exact constant-row result before the affine transform.
+        # A fused mean/subtract can leave a rounded residual on these rows.
+        normalized = self.network.add_select(
+            constant_row, self.scalar(0.0, normalized), normalized
+        ).get_output(0)
         rank = len(tensor.shape)
         if weight is not None:
             gamma = self.constant(
