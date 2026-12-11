@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
@@ -129,16 +130,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(model_dir))[0] == "bitnet"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    helper_build = ["cmake", "--build", str(native_build), "--target", "bitnet_tokenizer", "bitnet_e2e"]
+    helper_build = ["cmake", "--build", str(native_build), "--target", "bitnet_tokenizer", "test_bitnet_sdk_c", "test_bitnet_sdk_cpp"]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
     binary = Path(os.environ["TRTMC_BINARY"])
     assert (runtime / "libtrtmc_model_bitnet.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer = native_build / "bitnet_e2e"
+    consumer = native_build / "test_bitnet_sdk_cpp"
     assert consumer.is_file()
-    prompts = [*case["prompts"], case["prompts"][0]]
+    prompts = [case["test_prompt"], *case["additional_prompts"], case["test_prompt"]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     checkpoint = {"model_dir": str(model_dir), "source": "local_override"}
     if not os.environ.get("TRTMC_BITNET_MODEL_DIR"):
@@ -156,9 +157,24 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         build(BuildRequest(model_dir, bundle, MANIFEST["family"], MANIFEST["task"],
                            MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
                            tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
+    # Verify the actual bundled tokenizer's source IDs before both SDK input forms.
+    with bundle.open("rb") as stream:
+        assert stream.read(8) == b"BUNDLE\x01\x00"
+        header = json.loads(stream.read(struct.unpack("<Q", stream.read(8))[0]))
+        section = header["sections"]["tokenizer.json"]
+        stream.seek(section["offset"], 1)
+        tokenizer = tmp_path / "bundled-tokenizer.json"
+        tokenizer.write_bytes(stream.read(section["length"]))
+        assert tokenizer.stat().st_size == section["length"]
+    texts = tmp_path / "texts.json"
+    texts.write_text(json.dumps(prompts, ensure_ascii=False))
+    tokenized = subprocess.run([str(native_build / "bitnet_tokenizer"), str(tokenizer), str(texts)],
+                               capture_output=True, text=True, check=True, timeout=120)
+    source_ids = json.loads(tokenized.stdout)
+    assert source_ids == [item["source_ids"] for item in expected]
     requests = tmp_path / "requests.json"
-    requests.write_text(json.dumps([{"prompt": text, "max_new_tokens": case["max_new_tokens"]}
-                                   for text in prompts]))
+    requests.write_text(json.dumps([{"prompt": text, "source_ids": ids, "max_new_tokens": case["max_new_tokens"]}
+                                   for text, ids in zip(prompts, source_ids, strict=True)]))
     with evidence_stage("native"):
         command = [str(consumer), str(bundle), str(runtime), str(requests)]
         result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=600)
@@ -171,6 +187,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert reference["token_ids"] and reference["text"].strip()
             assert native == reference
         assert actual[0] == actual[-1]
+    with evidence_stage("sdk_c"):
+        for index in (0, 2):
+            command = [str(native_build / "test_bitnet_sdk_c"), str(bundle), str(runtime),
+                       prompts[index], str(case["max_new_tokens"])]
+            result = subprocess.run(command, check=True, capture_output=True, timeout=180)
+            ids, text = result.stdout.split(b"\n", 1)
+            assert [int(token) for token in ids.split()] == expected[index]["token_ids"]
+            assert text.decode("utf-8") == expected[index]["text"]
+            record_evidence("commands", {"argv": command})
     # Also exercise application dispatch through the ordinary native CLI.
     command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),
                "--prompt", prompts[0], "--max-new-tokens", str(case["max_new_tokens"])]
@@ -196,7 +221,7 @@ if __name__ == "__main__":
 
     check_cached_decoder()
     _check_native_tokenizer(model_dir, native_build, work)
-    prompts = [*case["prompts"], case["prompts"][0]]
+    prompts = [case["test_prompt"], *case["additional_prompts"], case["test_prompt"]]
     expected = _reference(model_dir, prompts, case["max_new_tokens"])
     (work / "reference.json").write_text(json.dumps(expected))
     (work / "environment.json").write_text(
