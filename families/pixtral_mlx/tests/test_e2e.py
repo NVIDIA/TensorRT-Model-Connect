@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import pytest
 from tensorrt_model_connect import BuildRequest, build
+from tools.ci.environment import prepared_python
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
@@ -112,8 +113,12 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             timeout=300,
             env=native_env,
         )
-    interpreter = os.environ["TRTMC_PIXTRAL_MLX_REFERENCE_PYTHON"]
+    interpreter = os.environ.get("TRTMC_PIXTRAL_MLX_REFERENCE_PYTHON")
     environment = dict(os.environ, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
+    if not interpreter:
+        interpreter = prepared_python(ROOT.parents[2], MANIFEST["family"], environment)
+        environment.pop("PYTHONPATH", None)
+        environment.pop("PYTHONHOME", None)
     if environment.get("TRTMC_PIXTRAL_MLX_REFERENCE_LIBRARY_PATH"):
         environment["LD_LIBRARY_PATH"] = environment["TRTMC_PIXTRAL_MLX_REFERENCE_LIBRARY_PATH"]
     with evidence_stage("reference"):
