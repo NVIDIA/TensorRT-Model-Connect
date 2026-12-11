@@ -130,10 +130,12 @@ def _query_weights(directory):
     from safetensors import safe_open
 
     section = directory / "query_0_VSPLADEStaticEmbedding" / "model.safetensors"
-    with safe_open(section, framework="pt", device="cpu") as source:
+    with safe_open(section, framework="numpy") as source:
         if "weight" not in source.keys() or source.get_slice("weight").get_dtype() != "F32":
             raise ValueError("V-SPLADE query lookup requires float32 weights")
-        values = source.get_tensor("weight").numpy()
+        if tuple(source.get_slice("weight").get_shape()) != (VOCABULARY,):
+            raise ValueError("Invalid V-SPLADE query lookup shape")
+        values = source.get_tensor("weight")
     if (
         values.dtype != np.float32
         or values.shape != (VOCABULARY,)

@@ -112,6 +112,16 @@ struct Tokenizer::Impl {
     std::int32_t cls_token_id = 0;
     std::int32_t sep_token_id = 2;
 
+    std::string normalize_nfc(std::string_view text) const {
+        UErrorCode status = U_ZERO_ERROR;
+        const auto unicode = icu::UnicodeString::fromUTF8(
+            icu::StringPiece(text.data(), static_cast<std::int32_t>(text.size())));
+        const auto normalized = utf8(nfc->normalize(unicode, status));
+        if (U_FAILURE(status))
+            throw std::runtime_error("ModernVBERT NFC normalization failed");
+        return normalized;
+    }
+
     explicit Impl(std::string_view serialized) {
         const auto doc = parse_object(serialized);
         if (doc.at("version") != "1.0") {
@@ -180,7 +190,7 @@ struct Tokenizer::Impl {
         if (!specials.is_array() || specials.size() > 256) {
             throw std::invalid_argument("modernvbert tokenizer supports up to 256 added tokens");
         }
-        std::unordered_set<std::string> seen_added;
+        std::unordered_set<std::string> seen_added, normalized_keys;
         auto next_added_id = static_cast<std::int32_t>(entries.size());
         for (const auto& item : specials) {
             if (!item.is_object() || !item.at("special").is_boolean() ||
@@ -206,6 +216,10 @@ struct Tokenizer::Impl {
             AddedToken parsed{content, id, item.at("lstrip").get<bool>(),
                               item.at("rstrip").get<bool>(), item.at("normalized").get<bool>()};
             if (parsed.normalized) {
+                parsed.content = normalize_nfc(content);
+                if (!normalized_keys.insert(parsed.content).second)
+                    throw std::invalid_argument("ModernVBERT added tokens share an NFC match key");
+                max_token_bytes = std::max(max_token_bytes, parsed.content.size());
                 normalized_added.push_back(std::move(parsed));
             } else {
                 non_normalized_added.push_back(std::move(parsed));
@@ -553,13 +567,7 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t m
     // Match Hugging Face tokenizers AddedVocabulary order: extract non-normalized added tokens
     // first, then normalized added tokens on remaining spans, then ByteLevel BPE on ordinary text.
     Impl::split_added_tokens(text, impl_->non_normalized_added, result, [&](std::string_view span) {
-        UErrorCode status = U_ZERO_ERROR;
-        const auto unicode = icu::UnicodeString::fromUTF8(
-            icu::StringPiece(span.data(), static_cast<std::int32_t>(span.size())));
-        const auto normalized = utf8(impl_->nfc->normalize(unicode, status));
-        if (U_FAILURE(status)) {
-            throw std::runtime_error("ModernVBERT NFC normalization failed");
-        }
+        const auto normalized = impl_->normalize_nfc(span);
         Impl::split_added_tokens(
             normalized, impl_->normalized_added, result,
             [&](std::string_view ordinary) { impl_->encode_ordinary(ordinary, result); });

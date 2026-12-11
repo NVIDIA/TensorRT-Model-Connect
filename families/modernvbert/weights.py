@@ -3,6 +3,9 @@
 
 """V-SPLADE checkpoint tensor names and exact shape requirements."""
 
+import ml_dtypes
+import numpy as np
+
 VISION = "encoder.encoder.model.vision_model"
 TEXT = "encoder.encoder.model.text_model"
 CONNECTOR = "encoder.encoder.model.connector.modality_projection.proj"
@@ -76,9 +79,14 @@ def _validate(source, shapes):
 
 def bf16_weights(directory, vision, text):
     from safetensors import safe_open
-    import torch
 
     shapes = _shapes(vision, text)
-    with safe_open(directory / "model.safetensors", framework="pt", device="cpu") as source:
+    with safe_open(directory / "model.safetensors", framework="numpy") as source:
         _validate(source, shapes)
-        return {name: source.get_tensor(name).view(torch.uint16).numpy() for name in shapes}
+        weights = {}
+        for name in shapes:
+            tensor = source.get_tensor(name)
+            if tensor.dtype != np.dtype(ml_dtypes.bfloat16):
+                raise ValueError(f"Unexpected V-SPLADE BF16 array dtype for {name}: {tensor.dtype}")
+            weights[name] = tensor.view(np.uint16)
+        return weights

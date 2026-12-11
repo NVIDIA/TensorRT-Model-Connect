@@ -48,3 +48,21 @@ def test_query_lookup_rejects_negative_weights_before_build(tmp_path):
     save_file({"weight": weights}, root / "model.safetensors")
     with pytest.raises(ValueError, match="Invalid V-SPLADE query lookup table"):
         _query_weights(tmp_path)
+
+
+def test_build_reads_bf16_bits_and_query_table_without_torch(tmp_path, monkeypatch):
+    import sys
+
+    from families.modernvbert import weights
+
+    # Include values which must retain their BF16 bits, including negative zero.
+    tensor = torch.tensor([1.5, -0.0, -3.25], dtype=torch.bfloat16)
+    expected = tensor.view(torch.uint16).numpy()
+    save_file({"probe": tensor}, tmp_path / "model.safetensors")
+    query = tmp_path / "query_0_VSPLADEStaticEmbedding"
+    query.mkdir()
+    save_file({"weight": torch.ones(VOCABULARY, dtype=torch.float32)}, query / "model.safetensors")
+    monkeypatch.setattr(weights, "_shapes", lambda *_: {"probe": (3,)})
+    monkeypatch.setitem(sys.modules, "torch", None)
+    np.testing.assert_array_equal(weights.bf16_weights(tmp_path, {}, {})["probe"], expected)
+    assert np.all(np.frombuffer(_query_weights(tmp_path), "<f4") == 1)

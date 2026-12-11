@@ -20,6 +20,9 @@ MANIFEST = json.loads(
 )
 
 
+DOCUMENT_COSINE_MIN = 0.998
+DOCUMENT_RELATIVE_L2_MAX = 0.05
+
 CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 
 
@@ -96,12 +99,17 @@ def host_check():
     return build_dir / name
 
 
+def _run_native(command, *, timeout, input=None):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, input=input)
+    assert result.returncode == 0, (
+        f"{command[0]} returned {result.returncode}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    return result
+
+
 def _host_json(binary, model_dir, **data):
-    result = subprocess.run(
+    result = _run_native(
         [str(binary)],
-        check=True,
-        capture_output=True,
-        text=True,
         timeout=60,
         input=json.dumps({"tokenizer": str(model_dir / "tokenizer.json"), **data}),
     )
@@ -142,7 +150,7 @@ def _run_json(bundle, task, options):
         task,
         *options,
     ]
-    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
+    result = _run_native(command, timeout=300)
     payloads = []
     for line in result.stdout.splitlines():
         start = line.find("{")
@@ -151,7 +159,10 @@ def _run_json(bundle, task, options):
                 payloads.append(json.loads(line[start:]))
             except json.JSONDecodeError:
                 continue
-    assert len(payloads) == 1, f"Expected one V-SPLADE result, got {len(payloads)}"
+    assert len(payloads) == 1, (
+        f"Expected one V-SPLADE result, got {len(payloads)}\n"
+        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
     return payloads[0]
 
 
@@ -204,8 +215,8 @@ def test_e2e(case_name, checkpoint, host_check, tmp_path):
                 norm = np.linalg.norm(reference)
                 wrong_relative_l2 = np.linalg.norm(wrong_pooling - reference) / norm
                 wrong_cosine = wrong_pooling @ reference / (np.linalg.norm(wrong_pooling) * norm)
-                assert wrong_relative_l2 > 0.12
-                assert wrong_cosine < 0.99
+                assert wrong_relative_l2 > DOCUMENT_RELATIVE_L2_MAX
+                assert wrong_cosine < DOCUMENT_COSINE_MIN
     else:
         query = mode == "query"
         text = "records records office" if query else "Send signed forms to the records office."
@@ -249,13 +260,13 @@ def test_e2e(case_name, checkpoint, host_check, tmp_path):
             )
         ]
     else:
-        # PyTorch CPU BF16 vs FP32, one input per document mode: cosine >= 0.99974,
-        # relative L2 <= 0.02289. Mean pooling on the image gave 0.58342 and 0.98406.
+        # Native BF16 on GB300 versus FP32: cosine >= 0.99980 and
+        # relative L2 <= 0.01976 across the three document requests.
         cosine = float(native @ reference / (np.linalg.norm(native) * np.linalg.norm(reference)))
         relative_l2 = float(np.linalg.norm(native - reference) / np.linalg.norm(reference))
         metrics = [
-            ("cosine", "Cosine similarity", cosine, ">=", 0.99),
-            ("relative_l2", "Relative L2 error", relative_l2, "<=", 0.12),
+            ("cosine", "Cosine similarity", cosine, ">=", DOCUMENT_COSINE_MIN),
+            ("relative_l2", "Relative L2 error", relative_l2, "<=", DOCUMENT_RELATIVE_L2_MAX),
         ]
     native_path, reference_path = tmp_path / "native.npy", tmp_path / "reference.npy"
     np.save(native_path, native)
