@@ -1,0 +1,16 @@
+{
+  "name": "c-radio-vith16",
+  "hf_id": "nvidia/C-RADIO",
+  "hf_revision": "c3ab05bfe0a70819f9af060dfb0424d12eaf03a4",
+  "bundle": "c-radio-vith16.bundle",
+  "family": "radio",
+  "task": "image_to_token_and_pooled_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "c-radio-vith16",
+      "premerge": true
+    }
+  ]
+}
