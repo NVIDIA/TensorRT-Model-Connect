@@ -42,7 +42,7 @@ def bundle(checkpoint, tmp_path_factory):
     target = tmp_path_factory.mktemp("sew") / MANIFEST["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(model_dir=checkpoint, output_path=target, family=MANIFEST["family"],
-            task=MANIFEST["task"], precision=MANIFEST["precision"]))
+            task=MANIFEST["task"], precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
     return target
 
 
