@@ -31,7 +31,11 @@ int main(int argc, char** argv) {
             sample.swap(next);
             results.push_back(sample);
         }
-        std::ofstream(argv[2]) << nlohmann::json{{"values", results}}.dump();
+        std::ofstream output(argv[2]);
+        output << nlohmann::json{{"values", results}}.dump();
+        output.close();
+        if (!output)
+            throw std::runtime_error(std::string("cannot write scheduler results to ") + argv[2]);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

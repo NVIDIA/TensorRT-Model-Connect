@@ -35,6 +35,12 @@ class NoiseStream {
     }
     uint64_t state_;
 };
+inline bool has_unique_initial_timestep(const std::vector<float>& timesteps) {
+    // Diffusers starts at the second match when the initial timestep occurs twice.
+    return !timesteps.empty() &&
+           std::count(timesteps.begin(), timesteps.end(), timesteps.front()) == 1;
+}
+
 struct UniPCFlowState {
     std::vector<float> sigmas;
     std::vector<float> timesteps;

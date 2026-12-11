@@ -15,18 +15,23 @@ transformer execute through five strongly typed TensorRT engines. Padding
 features, first-frame masks, two-frame latent positions, and VAE normalization
 follow the original pipeline.
 
-Configuration accepts `num_steps` (1–1000, default 50), `guidance_scale`
+Configuration accepts `num_steps` (1–1000, default 50, with a unique initial
+timestep), `guidance_scale`
 (nonnegative, default 2.5), and `seed` (uint32, default zero). Guidance above one
 uses the empty negative prompt. A portable SplitMix64/Box–Muller stream supplies
 initial noise. Optional replay requires finite NCTHW float values of shape
 `[1,16,2,28,28]`. Instructions support printable ASCII and whitespace, excluding
-HTML entities and tokenizer control syntax.
+HTML entities and tokenizer control syntax, and are limited to 16,384 bytes.
 
 The full SDK tests compare the final edited image with the unmodified
 Diffusers/SDNQ pipeline, generating all five reference frames. Gates are maximum
 pixel error 0.002, mean absolute error 0.001, and PSNR at least 45 dB. Set
-`TRTMC_CHRONO_SDNQ_MODEL_DIR`, `TRTMC_BINARY`, and `TRTMC_RUNTIME_ROOT` for native
-validation. Install `tests/requirements.txt` in a separate reference environment
+`TRTMC_CHRONO_SDNQ_MODEL_DIR` to the checkpoint directory and
+`TRTMC_RUNTIME_ROOT` to the directory containing the runtime libraries. Configure
+CMake with `-DTRTMC_BUILD_TESTS=ON`, build `test_chrono_sdnq_sdk_cpp`, and set
+`TRTMC_NATIVE_BUILD_DIR` to that CMake build directory. The SDK target also
+builds `test_chrono_sdnq_scheduler` for the independent scheduler comparison.
+Install `tests/requirements.txt` in a separate reference environment
 and set `TRTMC_CHRONO_SDNQ_REFERENCE_PYTHON` to its interpreter. The pinned
 Transformers version preserves the published shared UMT5 embedding; the oracle
 verifies the loaded table against the checkpoint before inference.

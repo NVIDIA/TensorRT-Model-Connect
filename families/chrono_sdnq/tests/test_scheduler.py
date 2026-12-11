@@ -14,9 +14,9 @@ def test_native_predictor_and_corrector_match_original_unipc(count, tmp_path):
     import torch
     from diffusers import UniPCMultistepScheduler
 
-    root = os.environ.get("TRTMC_RUNTIME_ROOT")
+    root = os.environ.get("TRTMC_NATIVE_BUILD_DIR") or os.environ.get("TRTMC_RUNTIME_ROOT")
     if not root:
-        pytest.skip("native scheduler comparison requires TRTMC_RUNTIME_ROOT")
+        pytest.skip("set TRTMC_NATIVE_BUILD_DIR or TRTMC_RUNTIME_ROOT for the scheduler comparison")
     scheduler = UniPCMultistepScheduler(
         solver_order=2,
         solver_type="bh2",

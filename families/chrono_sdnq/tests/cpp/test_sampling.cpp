@@ -12,5 +12,10 @@ int main() {
     actual.insert(actual.end(), tail.begin(), tail.end());
     if (actual != expected)
         throw std::runtime_error("initial noise must be a continuous stream");
+    using trtmc::chrono_sdnq::has_unique_initial_timestep;
+    if (!has_unique_initial_timestep({999}) || !has_unique_initial_timestep({999, 998, 998}) ||
+        has_unique_initial_timestep({999, 999, 998}))
+        throw std::runtime_error(
+            "only duplicate initial timesteps make reference startup ambiguous");
     return 0;
 }

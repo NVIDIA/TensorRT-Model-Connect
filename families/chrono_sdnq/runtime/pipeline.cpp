@@ -12,7 +12,8 @@
 namespace trtmc::chrono_sdnq {
 namespace {
 const std::array<internal::ConfigField, 3> fields{{
-    {"num_steps", internal::ConfigKind::I64, int64_t{50}, "UniPC steps, 1 through 1000"},
+    {"num_steps", internal::ConfigKind::I64, int64_t{50},
+     "UniPC steps, 1 through 1000 with a unique initial timestep"},
     {"guidance_scale", internal::ConfigKind::F64, 2.5,
      "Classifier-free guidance; at most one disables it"},
     {"seed", internal::ConfigKind::I64, int64_t{0}, "Portable initial Gaussian noise seed"},
@@ -30,6 +31,8 @@ std::vector<float> output(const TensorMap& values, const char* name, size_t coun
     return result;
 }
 std::string clean(std::string_view text) {
+    if (text.size() > 16 * 1024)
+        throw std::invalid_argument("chrono_sdnq prompt exceeds 16384 bytes");
     std::string result;
     bool whitespace = false;
     for (unsigned char c : text) {
@@ -91,6 +94,9 @@ internal::ImageResult Pipeline::run(const internal::ImagesTextToImageEditRequest
     if (steps < 1 || steps > 1000 || seed < 0 || seed > std::numeric_limits<uint32_t>::max() ||
         !std::isfinite(guidance) || guidance < 0 || guidance > std::numeric_limits<float>::max())
         throw internal::ConfigError("chrono_sdnq invalid steps, seed or guidance");
+    const auto& schedule = config_.schedules[steps];
+    if (!has_unique_initial_timestep(schedule.time))
+        throw internal::ConfigError("chrono_sdnq num_steps produces a duplicate initial timestep");
     const auto prompt = clean(request.prompt);
     if (request.images.size() != 1)
         throw std::invalid_argument("chrono_sdnq requires one source image");
@@ -159,8 +165,8 @@ internal::ImageResult Pipeline::run(const internal::ImagesTextToImageEditRequest
     engine.reset();
     engine = load("denoiser.plan");
     UniPCFlowState scheduler;
-    scheduler.sigmas = config_.schedules[steps].sigma;
-    scheduler.timesteps = config_.schedules[steps].time;
+    scheduler.sigmas = schedule.sigma;
+    scheduler.timesteps = schedule.time;
     std::vector<float> next(count);
     for (size_t step = 0; step < static_cast<size_t>(steps); ++step) {
         float time = scheduler.timesteps[step];
