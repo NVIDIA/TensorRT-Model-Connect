@@ -1,11 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run the public C++ Task with a real WAV and compare Transformers generation."""
+"""Run the public C++ Task with a real WAV and compare Transformers generation.
+
+The BF16 bundle must reproduce the Transformers BF16 greedy tokens exactly. The
+FP8 bundle (``quantization`` in its manifest) must give the expected answer;
+Transformers, forced through the native tokens, must rank each of them within
+``near_tie_logit_tolerance`` of its top logit; and the bundle's decoder,
+teacher-forced along the Transformers answer to ``teacher_forced_prompt``, must
+stay within ``teacher_forced_kl_mean`` (``thresholds/<case>.json``).
+"""
 
 import json
 import os
 import re
+import struct
 import subprocess
 import wave
 from pathlib import Path
@@ -18,8 +27,8 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "qwen2_audio"
 TEST_ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((TEST_ROOT / "manifests/qwen2-audio-7b-instruct.json").read_text(encoding="utf-8"))
-CASES = {case["name"]: (None, MANIFEST, case) for case in MANIFEST["testcases"]}
+MANIFESTS = [json.loads(path.read_text(encoding="utf-8")) for path in sorted((TEST_ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (None, manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def _csv_values(values) -> set[str]:
@@ -99,33 +108,152 @@ def _run_json(command):
     return json.loads(process.stdout)
 
 
-def _reference(model_dir, wav, prompt, token_limit):
+def _read_wav(wav):
+    with wave.open(str(wav)) as reader:
+        assert (reader.getnchannels(), reader.getsampwidth(), reader.getframerate()) == (1, 2, 16000)
+        return np.frombuffer(reader.readframes(reader.getnframes()), dtype="<i2").astype(np.float32) / 32768
+
+
+def _reference(model_dir, wav, prompt, token_limit, case=None, forced=None):
+    """Transformers BF16 greedy text and ids, and for FP8 cases the reference data.
+
+    With ``forced`` ids the result has their logit gaps (top logit minus the
+    logit of each forced token, the model forced through the preceding ones).
+    A case with ``teacher_forced_prompt`` also gets the greedy answer to it, its
+    log-probabilities and the decoder input rows (audio rows included), for
+    ``_engine_kl``.
+    """
     import torch
     from transformers import AutoProcessor, Qwen2AudioForConditionalGeneration
 
-    with wave.open(str(wav)) as reader:
-        assert (reader.getnchannels(), reader.getsampwidth(), reader.getframerate()) == (1, 2, 16000)
-        waveform = np.frombuffer(reader.readframes(reader.getnframes()), dtype="<i2").astype(np.float32) / 32768
+    waveform = _read_wav(wav)
     processor = AutoProcessor.from_pretrained(model_dir, local_files_only=True)
-    messages = [{"role": "user", "content": [
-        {"type": "audio", "audio": wav.name}, {"type": "text", "text": prompt},
-    ]}]
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    inputs = processor(text=text, audio=[waveform], sampling_rate=16000, return_tensors="pt").to("cuda")
     model = Qwen2AudioForConditionalGeneration.from_pretrained(
         model_dir, dtype=torch.bfloat16, local_files_only=True, attn_implementation="eager",
     ).eval().to("cuda")
-    with torch.inference_mode():
-        generated = model.generate(**inputs, do_sample=False, repetition_penalty=1.0, max_new_tokens=token_limit)
-    reference_ids = generated[0, inputs["input_ids"].shape[1]:].tolist()
     stops = model.generation_config.eos_token_id
     stops = stops if isinstance(stops, list) else [stops]
-    if reference_ids and reference_ids[-1] in stops:
-        reference_ids.pop()
-    reference_text = processor.tokenizer.decode(reference_ids, skip_special_tokens=True)
-    del generated, inputs, model
-    torch.cuda.empty_cache()
-    return reference_text, reference_ids
+
+    def inputs_for(text_prompt):
+        messages = [{"role": "user", "content": [
+            {"type": "audio", "audio": wav.name}, {"type": "text", "text": text_prompt},
+        ]}]
+        text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        return processor(text=text, audio=[waveform], sampling_rate=16000, return_tensors="pt").to("cuda")
+
+    def answer(inputs, limit):
+        generated = model.generate(**inputs, do_sample=False, repetition_penalty=1.0, max_new_tokens=limit)
+        ids = generated[0, inputs["input_ids"].shape[1]:].tolist()
+        if ids and ids[-1] in stops:
+            ids.pop()
+        return ids
+
+    captured = {}
+    language_model = getattr(getattr(model, "model", model), "language_model", None) or model.language_model
+    hook = language_model.register_forward_pre_hook(
+        lambda module, args, kwargs: captured.update(rows=kwargs.get("inputs_embeds")), with_kwargs=True)
+
+    def forced_logits(inputs, tokens):
+        length = inputs["input_ids"].shape[1]
+        sequence = torch.cat([inputs["input_ids"], torch.tensor([tokens], device="cuda")], 1)
+        batch = {**inputs, "input_ids": sequence, "attention_mask": torch.ones_like(sequence)}
+        return model(**batch).logits[0, length - 1 : length - 1 + len(tokens)].float()
+
+    try:
+        with torch.inference_mode():
+            inputs = inputs_for(prompt)
+            reference_ids = answer(inputs, token_limit)
+            result = {"ids": reference_ids, "text": processor.tokenizer.decode(reference_ids, skip_special_tokens=True)}
+            if forced:
+                logits = forced_logits(inputs, forced)
+                chosen = logits.gather(1, torch.tensor(forced, device="cuda")[:, None])[:, 0]
+                result["gaps"] = (logits.max(-1).values - chosen).tolist()
+            if case and case.get("teacher_forced_prompt"):
+                inputs = inputs_for(case["teacher_forced_prompt"])
+                tokens = answer(inputs, case["teacher_forced_tokens"])
+                logits = forced_logits(inputs, tokens)
+                result["teacher_forced"] = {
+                    "rows": captured["rows"][0].float().cpu(),
+                    "prompt_rows": inputs["input_ids"].shape[1],
+                    "log_probs": torch.log_softmax(logits, -1).cpu(),
+                }
+    finally:
+        hook.remove()
+        model = None
+        torch.cuda.empty_cache()
+    return result
+
+
+def _read_section(bundle, name):
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _engine_kl(bundle, reference):
+    """Mean KL(Transformers BF16 || decoder engine) along the teacher-forced answer.
+
+    The bundle's decoder runs like the native runtime (prompt in chunks on
+    profile 0, one row per step on profile 1, new rows copied behind the cache)
+    on the Transformers decoder input rows, so only the language model is compared.
+    """
+    import tensorrt as trt
+    import torch
+
+    config = json.loads(_read_section(bundle, "runtime.json"))
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(_read_section(bundle, "decoder.plan"))
+    stream = torch.cuda.Stream()
+    contexts = []
+    for profile in (0, 1):
+        context = engine.create_execution_context()
+        context.set_optimization_profile_async(profile, stream.cuda_stream)
+        contexts.append(context)
+    capacity, width, chunk = config["max_cache_length"], config["kv_width"], config["prefill_max_rows"]
+    caches = {f"cache_{kind}_{layer}": torch.zeros(capacity, width, dtype=torch.bfloat16, device="cuda")
+              for layer in range(config["num_hidden_layers"]) for kind in ("k", "v")}
+    position = 0
+
+    def step(rows):
+        nonlocal position
+        count = rows.shape[0]
+        context = contexts[0 if count > 1 else 1]
+        keys = torch.arange(capacity, device="cuda")[None]
+        queries = torch.arange(position, position + count, device="cuda")[:, None]
+        tensors = {"inputs_embeds": rows.to(torch.bfloat16).contiguous(),
+                   "position_id": torch.arange(position, position + count, dtype=torch.int32, device="cuda"),
+                   "attention_mask": (keys <= queries).to(torch.int32), **caches}
+        for name, tensor in tensors.items():
+            context.set_input_shape(name, tuple(tensor.shape))
+            context.set_tensor_address(name, tensor.data_ptr())
+        outputs = {}
+        for index in range(engine.num_io_tensors):
+            name = engine.get_tensor_name(index)
+            if engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
+                dtype = torch.float32 if name == "logits" else torch.bfloat16
+                outputs[name] = torch.empty(tuple(context.get_tensor_shape(name)), dtype=dtype, device="cuda")
+                context.set_tensor_address(name, outputs[name].data_ptr())
+        stream.wait_stream(torch.cuda.current_stream())
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        for name in caches:
+            caches[name][position : position + count] = outputs[name.replace("cache_", "present_")]
+        position += count
+        return torch.log_softmax(outputs["logits"].reshape(-1).float(), -1)
+
+    rows = reference["rows"].cuda()
+    prompt = reference["prompt_rows"]
+    for start in range(0, prompt, chunk):
+        log_probs = [step(rows[start : min(start + chunk, prompt)])]
+    for index in range(prompt, prompt + reference["log_probs"].shape[0] - 1):
+        log_probs.append(step(rows[index : index + 1]))
+    actual = torch.stack(log_probs)
+    expected = reference["log_probs"].cuda()
+    assert torch.isfinite(actual).all()
+    return float((expected.exp() * (expected - actual)).sum(-1).mean())
 
 
 @pytest.fixture(scope="module")
@@ -138,6 +266,7 @@ def _bundle(bundle_dir, manifest, model_dir):
     if not bundle.is_file():
         build(BuildRequest(model_dir=model_dir, output_path=bundle, family=FAMILY,
                            task=manifest["task"], precision=manifest["precision"],
+                           quantization=manifest.get("quantization"),
                            max_sequence_length=manifest["max_sequence_length"],
                            tensor_parallel_size=manifest["tensor_parallel_size"]))
     return bundle
@@ -159,30 +288,52 @@ def test_e2e(case_name, request, tmp_path, bundle_dir):
     native = _run_json([str(consumer), str(bundle), str(runtime), str(wav), prompt, str(limit)])
     native_text, native_ids = native["text"], native["token_ids"]
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
-    reference_text, reference_ids = _reference(model_dir, wav, prompt, limit)
+    quantized = manifest.get("quantization") not in (None, "none")
+    reference = _reference(model_dir, wav, prompt, limit, case, forced=native_ids if quantized else None)
+    reference_text, reference_ids = reference["text"], reference["ids"]
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
     expected_matches = native_text.strip().casefold().rstrip(".") == case["expected_answer"]
     native_path = tmp_path / "native.json"
     reference_path = tmp_path / "reference.json"
     native_path.write_text(json.dumps(native), encoding="utf-8")
     reference_path.write_text(json.dumps({"text": reference_text, "token_ids": reference_ids}), encoding="utf-8")
-    checks = [
-        ("tokens_equal", "Generated tokens match", "independent_reference", native_ids == reference_ids),
-        ("text_equal", "Decoded text matches", "independent_reference", native_text == reference_text),
-        ("answer_matches", "Answer matches the recording", "contract", expected_matches),
-    ]
+    scope = "independent_reference"
+    if quantized:
+        thresholds = json.loads((TEST_ROOT / "thresholds" / f"{case_name}.json").read_text())["threshold_overrides"]
+        gaps = reference["gaps"]
+        largest_gap = max(gaps) if gaps else float("inf")
+        kl = _engine_kl(bundle, reference["teacher_forced"])
+        record_evidence("teacher_forced", {"kl_mean": kl, "gaps": gaps})
+        checks = [
+            ("answer_matches", "Answer matches the recording", "contract", int(expected_matches), "==", 1),
+            ("largest_gap", "Largest BF16 logit gap of a native token", scope, largest_gap, "<=",
+             thresholds["near_tie_logit_tolerance"]),
+            ("teacher_forced_kl", "Decoder KL to BF16 on a teacher-forced answer", scope, kl, "<=",
+             thresholds["teacher_forced_kl_mean"]),
+        ]
+    else:
+        checks = [
+            ("tokens_equal", "Generated tokens match", scope, int(native_ids == reference_ids), "==", 1),
+            ("text_equal", "Decoded text matches", scope, int(native_text == reference_text), "==", 1),
+            ("answer_matches", "Answer matches the recording", "contract", int(expected_matches), "==", 1),
+        ]
     record_evidence("reference_comparison", {
         "label": "Answer from the original WAV",
-        "scope": "independent_reference",
+        "scope": scope,
         "enforced": True,
         "native": native_path,
         "reference": reference_path,
         "checks": [
-            {"name": name, "label": label, "scope": scope, "actual": int(passed),
-             "operator": "==", "expected": 1, "passed": passed}
-            for name, label, scope, passed in checks
+            {"name": name, "label": label, "scope": check_scope, "actual": actual,
+             "operator": operator, "expected": expected,
+             "passed": actual == expected if operator == "==" else actual <= expected}
+            for name, label, check_scope, actual, operator, expected in checks
         ],
     })
-    assert native_ids == reference_ids
-    assert native_text == reference_text
-    assert expected_matches
+    if quantized:
+        assert gaps and largest_gap <= thresholds["near_tie_logit_tolerance"], {"gaps": gaps}
+        assert kl <= thresholds["teacher_forced_kl_mean"], {"teacher_forced_kl_mean": kl}
+    else:
+        assert native_ids == reference_ids
+        assert native_text == reference_text
+    assert expected_matches, {"native": native_text, "expected": case["expected_answer"]}

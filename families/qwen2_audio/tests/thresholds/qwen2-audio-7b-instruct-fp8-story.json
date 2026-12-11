@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "near_tie_logit_tolerance": 4.0,
+    "teacher_forced_kl_mean": 0.04
+  }
+}
