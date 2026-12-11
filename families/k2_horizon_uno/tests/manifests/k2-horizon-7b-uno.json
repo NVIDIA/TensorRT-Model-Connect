@@ -10,7 +10,7 @@
   ],
   "bundle": "k2-horizon-7b-uno.bundle",
   "family": "k2_horizon_uno",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "bf16",
   "max_sequence_length": 256,
   "tensor_parallel_size": 1,
@@ -23,8 +23,7 @@
       "max_new_tokens": 26,
       "temperature": 0.0,
       "top_k": 1,
-      "generation_mode": "linear_spec_lora",
-      "block_length": 8,
+      "inputs": {"generation_mode": "linear_spec_lora", "block_length": 8},
       "use_chat_template": true,
       "enable_thinking": true,
       "expected_prompt_token_ids": [
@@ -48,8 +47,7 @@
       "max_new_tokens": 26,
       "temperature": 0.0,
       "top_k": 1,
-      "generation_mode": "ar",
-      "block_length": 1,
+      "inputs": {"generation_mode": "ar", "block_length": 1},
       "use_chat_template": true,
       "enable_thinking": true,
       "expected_prompt_token_ids": [

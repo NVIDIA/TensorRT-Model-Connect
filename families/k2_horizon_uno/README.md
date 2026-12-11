@@ -1,6 +1,11 @@
 # K2-Horizon-7B-Uno
 
-This family builds `IFM/K2-Horizon-7B-Uno` for `text_generation`: the
+C11 and C++17 callers can pass raw UTF-8, the published single-user high-reasoning
+chat template, or pretokenized IDs. Token-ID input must already include any
+prompt framing. The result contains the complete generated suffix and decoded
+text. The original `text_generation` bundles and native interface remain usable.
+
+This family builds `IFM/K2-Horizon-7B-Uno` for `text_continuation` v1.0: the
 K2-Horizon-7B base (bf16) plus the Uno conditional LoRA adapter, as one dynamic
 TensorRT engine that takes 1 to 8 rows per call and a per-row `lora_mask`. Rows
 with mask 1 apply the adapter (draft rows); rows with mask 0 run the base model
