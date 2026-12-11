@@ -1,8 +1,10 @@
 # InstructBLIP Flan-T5 XL
 
 This family implements `Salesforce/instructblip-flan-t5-xl` revision
-`bf9bd58cb3bb06e88c03b80f9cc346b90094bc6d` through the native
-`IVisionLanguageGeneration` Task.
+`bf9bd58cb3bb06e88c03b80f9cc346b90094bc6d` through the public
+`images_text_to_text` v1.0 Task. Pass one user message with an RGB image and
+its text instruction. The result owns the generated text and target token IDs.
+Rebuild older `vision_language_generation` bundles for this Task.
 
 The encoder plan owns the vision transformer, instruction-conditioned
 Q-Former, language projection, T5 encoder, and decoder cross-attention keys
@@ -21,9 +23,11 @@ image framing are outside this profile.
 Install `requirements.txt` and `tests/requirements.txt`. Transformers 4.52.4
 preserves this checkpoint's distinct embedding and output matrices; the
 reference uses unmodified upstream models with eager FP32 attention. Build
-`trtmc_backend_trt`, `trtmc_model_instructblip`, and `instructblip_e2e`, set `TRTMC_RUNTIME_ROOT` to
-the native build directory, and set `TRTMC_INSTRUCTBLIP_MODEL_DIR` to the pinned
-local checkpoint.
+the `trtmc_backend_trt`, `trtmc_model_instructblip`, `instructblip_e2e` and
+`trtmc` targets. Set `TRTMC_RUNTIME_ROOT` to the runtime directory and
+`TRTMC_INSTRUCTBLIP_MODEL_DIR` to the pinned local checkpoint. If the test
+executables are staged separately, set `TRTMC_NATIVE_BUILD_DIR` to their
+build directory. Set `TRTMC_BINARY` to use an existing CLI executable.
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m tools.model_ci validate

@@ -6,8 +6,9 @@
 
 #include "families/instructblip/runtime/image_preprocess.h"
 #include "families/instructblip/runtime/tokenizer.h"
+#include "trtmc/internal/language.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <mutex>
 
@@ -28,17 +29,16 @@ class ImageTrace {
                                             std::vector<float>&) = 0;
 };
 
-class Pipeline final : public IVisionLanguageGeneration,
-                       public IVisionLanguageGenerationDefaults,
+class Pipeline final : public internal::IModel,
+                       public internal::IImagesTextToText,
                        public ImageTrace {
   public:
     Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
              std::unique_ptr<ITokenizer> text, std::unique_ptr<ITokenizer> instruction,
              Config config);
-    TextResult generate(const std::string& prompt, const float* image_pixels,
-                        std::int32_t image_height, std::int32_t image_width,
-                        const TextGenerationConfig& request) override;
-    std::int32_t default_vision_max_new_tokens() const noexcept override;
+    const char* task() const noexcept override { return internal::IImagesTextToText::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::ImagesTextToTextRequest&, internal::ConfigView) override;
     TextResult generate_with_pixels(const std::string&, const float*, std::int32_t, std::int32_t,
                                     const TextGenerationConfig&, std::vector<float>&) override;
 
