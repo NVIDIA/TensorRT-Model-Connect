@@ -429,11 +429,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("dfine does not support dynamic_kv_cache")
     if (
-        request.task != "object_detection"
+        request.task != "image_to_boxes"
         or request.backend not in {"trt", "trt_rtx"}
         or request.precision != "fp32"
     ):
-        raise ValueError("dfine supports FP32 object_detection on TensorRT")
+        raise ValueError("dfine supports FP32 image_to_boxes on TensorRT")
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1

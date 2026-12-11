@@ -53,10 +53,10 @@ def checkpoint():
     )
 
 
-def fixtures():
+def fixtures(case):
     from PIL import Image
 
-    image = Image.open(Path(__file__).parent / "data/test_img.jpeg").convert("RGB")
+    image = Image.open(Path(__file__).parent / case["test_image"]).convert("RGB")
     images = [
         np.asarray(image).copy(),
         np.asarray(image.resize((379, 721), Image.Resampling.BILINEAR)).copy(),
@@ -190,11 +190,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(root))[0] == "dfine"
     assert (runtime / "libtrtmc_model_dfine.so").is_file()
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    helper_build = ["cmake", "--build", str(native_build), "--target", "dfine_preprocess", "dfine_e2e"]
+    helper_build = [
+        "cmake", "--build", str(native_build), "--target",
+        "dfine_preprocess", "dfine_e2e", "dfine_sdk_c",
+    ]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
-    images = fixtures()
+    images = fixtures(case)
     check_preprocessing(RTDetrImageProcessor.from_pretrained(root), images, native_build, tmp_path)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
@@ -267,6 +270,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert (item["height"], item["width"]) == image.shape[:2]
         compare_detections(item["boxes"], wanted, case)
     assert actual[0] == actual[-1]
+    first = requests[0]
+    with evidence_stage("sdk_c"):
+        command = [
+            str(native_build / "dfine_sdk_c"), str(bundle), str(runtime), first["file"],
+            str(first["height"]), str(first["width"]),
+        ]
+        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
+        from_c = json.loads(result.stdout.strip().splitlines()[-1])
+        assert (from_c["height"], from_c["width"]) == images[0].shape[:2]
+        compare_detections(from_c["boxes"], expected[0], case)
+        record_evidence("commands", {"argv": command})
     image_file = tmp_path / "input.png"
     Image.fromarray(images[0]).save(image_file)
     with evidence_stage("cli"):
