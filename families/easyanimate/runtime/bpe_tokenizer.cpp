@@ -376,17 +376,15 @@ inline int match_contraction_suffix(const char* p, const char* end) {
 
 // ── GPT-2/Qwen3 pre-tokenize dispatch helpers ──
 
-// Handle apostrophe: either contraction or "other" chars run
+// Handle contractions before the optional prefix and punctuation rules.
 inline bool try_contraction(char32_t cp, const char*& p, const char* end, const char* start,
                             std::vector<std::string>& result) {
     if (cp != '\'')
         return false;
-    int suffix = match_contraction_suffix(p, end);
-    if (suffix > 0) {
-        p += suffix;
-    } else {
-        scan_others(p, end);
-    }
+    const int suffix = match_contraction_suffix(p, end);
+    if (suffix == 0)
+        return false;
+    p += suffix;
     result.emplace_back(start, p);
     return true;
 }
