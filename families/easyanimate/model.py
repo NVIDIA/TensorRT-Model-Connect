@@ -3,6 +3,7 @@
 
 """Build the complete pinned EasyAnimate generation profile."""
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
@@ -66,8 +67,9 @@ def build(request, writer):
     if (
         not isinstance(pipeline.scheduler, FlowMatchEulerDiscreteScheduler)
         or not pipeline.scheduler.config.use_dynamic_shifting
+        or pipeline.scheduler.config.get("stochastic_sampling", False)
     ):
-        raise NotImplementedError("easyanimate requires dynamically shifted flow Euler sampling")
+        raise NotImplementedError("easyanimate requires deterministic dynamically shifted flow Euler sampling")
     marker = "PROMPT_PLACEHOLDER"
     messages = [{"role": "user", "content": [{"type": "text", "text": marker}]}]
     template = pipeline.tokenizer.apply_chat_template(
@@ -76,6 +78,7 @@ def build(request, writer):
     if template.count(marker) != 1:
         raise ValueError("easyanimate prompt template is malformed")
     prefix, suffix = template.split(marker)
+    writer.record_build(replace(request, image_height=256, image_width=256, video_num_frames=9))
     writer.set_header(family="easyanimate", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="easyanimate-") as temporary:
         root = Path(temporary)

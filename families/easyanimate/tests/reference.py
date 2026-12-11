@@ -9,11 +9,17 @@ from pathlib import Path
 import subprocess
 import sys
 
-REVISION = "c2a70d17daa1549a22129d0cd0e02053ecccd75c"
+SOURCE = json.loads(Path(__file__).with_name("reference-source.json").read_text(encoding="utf-8"))
+REVISION = SOURCE["revision"]
 
 
 def load_pipeline(checkpoint):
-    source = Path(os.environ["TRTMC_EASYANIMATE_REFERENCE_ROOT"])
+    reference = os.environ.get("TRTMC_REFERENCE_SOURCE_DIR") or os.environ.get(
+        "TRTMC_EASYANIMATE_REFERENCE_ROOT"
+    )
+    if not reference:
+        raise ValueError("EasyAnimate requires the pinned reference checkout")
+    source = Path(reference)
     actual = subprocess.check_output(
         ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
     ).strip()

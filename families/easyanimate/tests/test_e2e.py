@@ -18,19 +18,29 @@ MANIFEST = json.loads((ROOT / "manifests/easyanimate-v51-12b-fp32.json").read_te
 
 
 def selected(config, case):
-    names = set()
-    for option in ("--e2e-model", "--e2e-testcase"):
-        for raw in config.getoption(option) or []:
-            names.update(value.strip() for value in raw.split(",") if value.strip())
+    models = {
+        value.strip()
+        for raw in config.getoption("--e2e-model") or []
+        for value in raw.split(",")
+        if value.strip()
+    }
+    cases = {
+        value.strip()
+        for raw in config.getoption("--e2e-testcase") or []
+        for value in raw.split(",")
+        if value.strip()
+    }
     models_file = config.getoption("--e2e-models-file")
     if models_file:
-        names.update(
+        models.update(
             line.strip()
-            for line in Path(models_file).read_text().splitlines()
+            for line in Path(models_file).read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         )
-    return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]}
+    if not models and not cases:
+        return os.environ.get("TRTMC_E2E") == "1"
+    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"], case["name"]})) and (
+        not cases or case["name"] in cases
     )
 
 

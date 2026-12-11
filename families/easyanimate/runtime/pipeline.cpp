@@ -90,6 +90,17 @@ internal::VideoResult Pipeline::run(const internal::TextToVideoRequest& request,
     }
     if (request.prompt.find("<|") != std::string_view::npos)
         throw std::invalid_argument("easyanimate does not accept tokenizer control tokens");
+    std::vector<float> latents;
+    if (request.initial_latents.empty())
+        latents = initial_noise(static_cast<uint64_t>(seed), 16 * 3 * 32 * 32);
+    else {
+        if (request.initial_latents.size() != 16 * 3 * 32 * 32)
+            throw std::invalid_argument("easyanimate replay requires NCHW [1,16,3,32,32]");
+        latents.assign(request.initial_latents.begin(), request.initial_latents.end());
+        for (float value : latents)
+            if (!std::isfinite(value))
+                throw std::invalid_argument("easyanimate replay values must be finite");
+    }
     auto encode = [&](std::string_view prompt) {
         auto ids =
             tokenizer_->encode(config_.prompt_prefix + std::string(prompt) + config_.prompt_suffix);
@@ -104,17 +115,6 @@ internal::VideoResult Pipeline::run(const internal::TextToVideoRequest& request,
     };
     auto condition = encode(request.prompt);
     auto negative = guidance > 1 ? encode("") : std::vector<float>();
-    std::vector<float> latents;
-    if (request.initial_latents.empty())
-        latents = initial_noise(static_cast<uint64_t>(seed), 16 * 3 * 32 * 32);
-    else {
-        if (request.initial_latents.size() != 16 * 3 * 32 * 32)
-            throw std::invalid_argument("easyanimate replay requires NCHW [1,16,3,32,32]");
-        latents.assign(request.initial_latents.begin(), request.initial_latents.end());
-        for (float value : latents)
-            if (!std::isfinite(value))
-                throw std::invalid_argument("easyanimate replay values must be finite");
-    }
     for (const auto& step : config_.schedules[steps]) {
         float time = step.time;
         auto predict = [&](std::vector<float>& embedding) {

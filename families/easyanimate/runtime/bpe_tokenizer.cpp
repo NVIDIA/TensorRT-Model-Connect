@@ -314,30 +314,15 @@ inline void scan_all_whitespace(const char*& p, const char* end) {
     }
 }
 
-// Qwen3 regex branch: \s*[\r\n]+
-// Consume any leading whitespace up to the first newline, then consume the
-// contiguous newline run itself, but stop before whitespace that follows the
-// last newline.
-inline void scan_qwen3_newline_chunk(char32_t first_cp, const char*& p, const char* end) {
-    bool saw_newline = is_newline(first_cp);
-    while (p < end) {
-        const char* peek = p;
-        char32_t nc = read_utf8(peek, end);
-        if (!saw_newline) {
-            if (is_newline(nc)) {
-                saw_newline = true;
-                p = peek;
-                continue;
-            }
-            if (is_whitespace(nc)) {
-                p = peek;
-                continue;
-            }
+// Qwen3's \s*[\r\n]+ consumes whitespace through the last newline in the run.
+inline void scan_qwen3_newline_chunk(const char*& p, const char* end) {
+    const char* scan = p;
+    while (scan < end) {
+        const auto cp = read_utf8(scan, end);
+        if (!is_whitespace(cp))
             break;
-        }
-        if (!is_newline(nc))
-            break;
-        p = peek;
+        if (is_newline(cp))
+            p = scan;
     }
 }
 
@@ -378,10 +363,13 @@ inline bool is_two_char_contraction(char c1, char c2) {
 inline int match_contraction_suffix(const char* p, const char* end) {
     if (p >= end)
         return 0;
-    char c = *p;
+    auto ascii_lower = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+    };
+    const char c = ascii_lower(*p);
     if (c == 's' || c == 't' || c == 'm' || c == 'd')
         return 1;
-    if (p + 1 < end && is_two_char_contraction(c, p[1]))
+    if (p + 1 < end && is_two_char_contraction(c, ascii_lower(p[1])))
         return 2;
     return 0;
 }
@@ -473,7 +461,7 @@ inline bool try_whitespace_run(char32_t cp, const char*& p, const char* end, con
 
     // Qwen3: \s*[\r\n]+ — newline sequences take priority
     if (variant == Variant::kQwen3 && has_newline_in_ws(cp, p, end)) {
-        scan_qwen3_newline_chunk(cp, p, end);
+        scan_qwen3_newline_chunk(p, end);
         result.emplace_back(start, p);
         return true;
     }
@@ -1082,9 +1070,14 @@ class BpeTokenizer final : public ITokenizer {
         return s == "<|endoftext|>" || s == "</s>" || s == "<|end_of_text|>";
     }
 
+    static constexpr std::size_t kTextVocabularySize = 152064;
+
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab_obj = j["model"]["vocab"];
-        size_t vocab_size = vocab_obj.size();
+        const size_t vocab_size = vocab_obj.size();
+        if (vocab_size > kTextVocabularySize)
+            throw std::runtime_error(
+                "easyanimate tokenizer vocabulary exceeds the Qwen2-VL embedding table");
         mVocab.resize(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
@@ -1132,8 +1125,12 @@ class BpeTokenizer final : public ITokenizer {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
-            std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
+            std::string content = tok.at("content").get<std::string>();
+            const auto& token_id = tok.at("id");
+            if (!token_id.is_number_integer() || token_id.get<uint64_t>() >= kTextVocabularySize)
+                throw std::runtime_error(
+                    "easyanimate added token id is outside the Qwen2-VL embedding table");
+            const auto id = token_id.get<int32_t>();
 
             if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
                 mVocab.resize(static_cast<size_t>(id) + 1);
