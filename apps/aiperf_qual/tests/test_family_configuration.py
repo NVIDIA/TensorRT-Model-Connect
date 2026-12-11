@@ -265,3 +265,23 @@ def test_batch4a_nonmlm_profiles_resolve_supported_reference_adapters():
         assert resolved["reference"]["backend"] == "reference"
         assert resolved["reference"]["adapter"] == adapter
         assert resolved["absolute"][0]["metric"] == metric
+
+
+def test_batch5_vision_features_and_auraflow_bf16_resolve_supported_adapters():
+    from trtmc_aiperf_qual import models, selection
+
+    env = Environment({"repo": str(REPOSITORY)})
+    catalog = {p.name: p for p in selection.catalog(REPOSITORY)}
+    cases = (
+        ("auraflow-v03-768-bf16", "families/aura_flow/reference/adapter.py", "family_parity"),
+        ("hiera-tiny-224", "families/hiera/reference/adapter.py", "vector_parity"),
+        ("glpn-kitti-fp32", "families/glpn/reference/adapter.py", "family_parity"),
+        ("sam-hq-base-image-features", "families/sam_hq/reference/adapter.py", "family_parity"),
+        ("superpoint-dense-grayscale", "families/superpoint/reference/adapter.py", "family_parity"),
+    )
+    for name, adapter, metric in cases:
+        assert catalog[name].excluded is None, f"{name} unexpectedly excluded: {catalog[name].excluded}"
+        resolved = models.resolve_model(name, env)
+        assert resolved["reference"]["backend"] == "reference"
+        assert resolved["reference"]["adapter"] == adapter
+        assert resolved["absolute"][0]["metric"] == metric
