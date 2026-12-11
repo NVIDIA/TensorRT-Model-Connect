@@ -83,7 +83,7 @@ std::vector<float> preprocess(const internal::ImageView& image) {
                 for (size_t index = 0; index < filter.indices.size(); ++index)
                     value += intermediate[(filter.indices[index] * resized_width + x) * 3 + c] *
                              filter.weights[index];
-                result[(c * 48 + y) * 320 + x] = value * (2.0F / 255.0F) - 1;
+                result[(c * 48 + y) * 320 + x] = (value / 255.0F) * 2.0F - 1.0F;
             }
     return result;
 }
