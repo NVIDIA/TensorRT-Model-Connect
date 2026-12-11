@@ -110,7 +110,7 @@ Unknown family names fail configuration. Omitting the option or setting it to
 ## Optional Edge-LLM SDK
 
 Edge is off by default. Set `-DTRTMC_ENABLE_EDGELLM=ON` to select the
-0.12.0 C++ SDK. To build against 0.11.0 instead, also pass
+0.12.1 C++ SDK. To build against 0.11.0 instead, also pass
 `-DTRTMC_EDGELLM_RELEASE=0.11.0` in a separate build directory. Keep the 0.12 Python
 builder in a separate environment: its Transformers requirement is different
 from Model Connect's shared pin. This option provisions the native SDK; it
@@ -131,33 +131,37 @@ This compiler selection does not qualify a model on that GPU.
 
 ## Optional Edge-LLM Python tools
 
-The `edgellm` extra installs the 0.12.0 **base** package in the Model Connect
+The `edgellm` extra installs the 0.12.1 **base** package in the Model Connect
 environment. It does not install the builder dependencies or C++ SDK and does
 not select a family backend. If you have already installed Model Connect, add
 the base tools without rebuilding its native runtime:
 
 ```bash
-python -m pip install 'tensorrt-edgellm==0.12.0'
+python -m pip install 'tensorrt-edgellm==0.12.1'
 python -c 'from importlib.metadata import version; print(version("tensorrt-edgellm"))'
 ```
 
 For an editable source installation, `python -m pip install -e '.[edgellm]'`
-also builds Model Connect's native targets. Prepare the native build prerequisites
-for the selected families first (all families by default).
+also builds Model Connect's native wheel, which requires the complete set of
+family DSOs. To build only selected native families, use CMake directly as below.
 
 Install the builder in a separate environment. Match its TensorRT Python
 version to the native SDK; for example:
 
 ```bash
 python3 -m venv "$HOME/.venvs/edge012"
-"$HOME/.venvs/edge012/bin/python" -m pip install 'tensorrt==11.4.0.106' 'tensorrt-edgellm[builder]==0.12.0'
+"$HOME/.venvs/edge012/bin/python" -m pip install 'tensorrt==11.5.0.63' 'tensorrt-edgellm[builder]==0.12.1'
 ```
 
-Alternatively, install `.[builder]` from the official 0.12.0 source checkout
-in that environment. The builder requires Transformers 5.17.0; Model Connect
-uses 5.2.0. Do not override either pin. Select the builder using the owning
-family's documented option. The wheel does not replace the native CUDA,
-TensorRT, or Edge SDK requirements.
+Alternatively, install `.[builder]` from the official 0.12.1 source checkout
+in that environment. Use `[builder,onnx]` there when the family uses ONNX
+export. The builder requires Transformers 5.17.0; Model Connect
+uses 5.2.0. Do not override either pin. For example, on the Nemotron-H
+family command pass `--edge-builder-python "$HOME/.venvs/edge012/bin/python"`.
+Without the builder environment, this family warns and tries native TensorRT.
+Use `trtmc inspect model.bundle` and check for its `edge_llm.json` section
+to verify that the bundle actually uses Edge. Installing the Python wheel
+does not replace the native CUDA, TensorRT, or Edge SDK requirements.
 
 ## 1. Select the GPU and start the container
 
@@ -201,7 +205,8 @@ Run the remaining commands inside the container.
 ## 2. Build the native runtime
 
 ```bash
-python -m pip install --no-deps -e . -C py-only=true
+# Use the checkout's Python CLI with this CMake build.
+export PYTHONPATH="$PWD/core/builder:$PWD/apps/benchmark:$PWD/apps/server/python:$PWD/apps/perf_serving:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 TRTMC_BUILD_DIR="build-sm${TRTMC_SM}"
 
@@ -226,8 +231,12 @@ The command above builds the Qwen family. If you configured with
 specific family selection, replace it with the corresponding selected targets,
 such as `trtmc_model_qwen2_5_omni` for `-DTRTMC_BUILD_FAMILIES=qwen2_5_omni`.
 
-To run the optional text server from this build, install its Python control
-plane dependencies with `python -m pip install -e '.[serve]' -C py-only=true`.
+To run the optional text server from the checkout, install the dependencies
+declared by the `serve` extra without rebuilding the native runtime:
+
+```bash
+python -c 'import tomllib; print(*tomllib.load(open("pyproject.toml", "rb"))["project"]["optional-dependencies"]["serve"], sep="\n")' | python -m pip install -r /dev/stdin
+```
 
 TensorRT-RTX is an explicit optional build. When its SDK is installed, enable
 only its backend DSO with the exact include and library directories:

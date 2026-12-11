@@ -97,8 +97,7 @@ and do not imply that CI executes the paired cases.
 
 ### Qwen3.6 / Qwen3.8 Edge-LLM execution
 
-Use `trtmc qwen3_8 build MODEL -o model.bundle`. Edge-enabled builds use the 0.12.0 SDK by default;
-to select 0.12.1 during migration, configure with `-DTRTMC_EDGELLM_RELEASE=0.12.1`. The family-owned
+Use `trtmc qwen3_8 build MODEL -o model.bundle`. Edge-enabled builds use the 0.12.1 SDK by default. Its family-owned
 routes include original and prepared dense 27B checkpoints. Use the
 [family CLI](../extend/family-cli.md) to select a companion explicitly:
 `--execution-variant dspark|dflash|dflash_tree|domino|domino_tree` and
@@ -257,8 +256,8 @@ family's options. `trtmc qwen3_5 build --help` works offline without
 a checkpoint or GPU imports. This uses the existing
 [family CLI protocol](../extend/family-cli.md), not an extension to the shared parser.
 
-During migration, Edge-enabled builds default to 0.12.0. To select 0.12.1,
-configure a fresh build with `-DTRTMC_EDGELLM_RELEASE=0.12.1`, then build and
+Enable the default 0.12.1 SDK in a fresh build with
+`-DTRTMC_ENABLE_EDGELLM=ON`, then build and
 install the SDK and matching Model Connect runner. Use `--precision fp16` and
 `--edge-builder-python /absolute/path/to/python` to select matching wheel- or
 source-installed Edge tools. The interpreter does not replace the native SDK;
@@ -330,9 +329,9 @@ DFlash companions, greedy DDTree, or the documented embedded NVFP4 MTP recipe.
 Visual bundles map the existing image and video Task interfaces directly to
 Edge preprocessing and runtime APIs. Shared model selection remains unchanged.
 
-To use 0.12.1 during migration, configure `-DTRTMC_ENABLE_EDGELLM=ON` and
-`-DTRTMC_EDGELLM_RELEASE=0.12.1` on the target and install matching Python
-tools from PyPI or source. The current default remains 0.12.0. A documented JetSpec pair uses
+For the default 0.12.1 SDK, configure `-DTRTMC_ENABLE_EDGELLM=ON`
+on the target and install matching Python tools from PyPI or source.
+A documented JetSpec pair uses
 `--execution-variant jetspec --companion draft=PATH`; a DFlash draft is not
 interchangeable with a JetSpec draft.
 

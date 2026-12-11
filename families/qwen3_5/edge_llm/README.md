@@ -3,9 +3,9 @@
 This family owns Edge selection, checkpoint admission, build arguments, bundles,
 runtime orchestration and validation. Model-specific dispatch does not change
 shared Model Connect code.
-Edge-enabled builds default to 0.12.0 during migration. For 0.12.1, follow the
+For the default Edge SDK, **0.12.1**, follow the
 [SDK build and install instructions](../../../cmake/edge_llm/README.md) in a
-fresh directory with `-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.12.1`.
+fresh directory with `-DTRTMC_ENABLE_EDGELLM=ON`.
 Build and install before running the family command. Use a matched Model Connect
 installation or a standalone frontend and runner with that installed SDK prefix.
 A packaged Model Connect runner uses its packaged SDK, not a different release

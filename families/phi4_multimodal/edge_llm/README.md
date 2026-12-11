@@ -9,8 +9,7 @@ installations, `CMAKE_PREFIX_PATH` selects the SDK as usual.
 
 ## Edge 0.12: original checkpoint
 
-Configure MC with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.0 SDK, or
-select `TRTMC_EDGELLM_RELEASE=0.12.1` during migration. Each compiled runtime
+Configure MC with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.1 SDK. Each compiled runtime
 checks its own SDK patch; rebuild Edge bundles when changing patches.
 The native C++ SDK must match the worker's GPU architecture, CUDA and TensorRT.
 The Python builder can come from the official wheel or a source installation.

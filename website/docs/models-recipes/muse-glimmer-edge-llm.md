@@ -8,9 +8,8 @@ The `muse_glimmer` family owns Edge selection, ONNX commands, paired execution
 and native TensorRT fallback. Build on the target device. Both paths preserve
 the prepared checkpoint's NVFP4/MXFP8 recipe and the requested draft.
 
-During the patch migration, Edge-enabled builds default to 0.12.0. Select
-`-DTRTMC_EDGELLM_RELEASE=0.12.1` for the patch release and rebuild the bundle
-with the matching runner. For the earlier text offload, select
+Enable Edge to use the default 0.12.1 SDK. Rebuild bundles from older releases
+for the matching runner. For the earlier text offload, select
 `-DTRTMC_EDGELLM_RELEASE=0.11.0` and use a compatible SM120 SDK.
 For 0.12, also set
 `-DTRTMC_EDGELLM_ONNX=ON -DTRTMC_EDGELLM_ALL_KERNELS=ON`: ONNX tools alone
