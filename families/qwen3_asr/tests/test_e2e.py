@@ -29,6 +29,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "qwen3_asr"
 TASKS = frozenset({"speech_transcription"})
@@ -295,6 +296,7 @@ def test_word_error_rate_ignores_case_and_edge_punctuation() -> None:
 
 def test_e2e(tmp_path: Path, case_name: str) -> None:
     manifest_path, manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     assert manifest_path.is_file()
     binary, runtime_root, native_build = _runtime()
     model_dir = _model_dir(manifest)
@@ -302,14 +304,19 @@ def test_e2e(tmp_path: Path, case_name: str) -> None:
     _build(model_dir, bundle, manifest)
     assert bundle.is_file(), f"{FAMILY} bundle was not produced: {bundle}"
 
-    audio, rate = _read_wav(_asset(case["test_input_audio"]))
+    audio_path = _asset(case["test_input_audio"])
+    record_evidence("inputs", {"audio": audio_path})
+    audio, rate = _read_wav(audio_path)
     native = _native_cli(binary, runtime_root, bundle, case)
+    record_evidence("native", native)
     sdk = _sdk(native_build, runtime_root, bundle, case, audio, rate, tmp_path)
+    record_evidence("sdk_transcripts", sdk)
     for language, result in sdk.items():
         assert result["text"] == native["text"], f"{language} SDK transcript differs from the CLI"
         assert result["token_ids"] == native["token_ids"], f"{language} SDK token ids differ"
 
     reference = _official_reference(model_dir, case, audio)
+    record_evidence("reference", reference)
     assert reference["text"].strip(), "the reference produced an empty transcript"
     agree = 0
     for mine, theirs in zip(native["token_ids"], reference["token_ids"]):
@@ -317,6 +324,7 @@ def test_e2e(tmp_path: Path, case_name: str) -> None:
             break
         agree += 1
     error = _word_error_rate(reference["text"], native["text"])
+    record_evidence("metrics", {"word_error_rate": error, "matching_leading_token_ids": agree})
     print(
         f"{case_name}: {len(native['token_ids'])} native / {len(reference['token_ids'])} reference "
         f"tokens, {agree} leading ids agree, WER {error:.4f}, prefill {native.get('prefill_ms')} ms, "

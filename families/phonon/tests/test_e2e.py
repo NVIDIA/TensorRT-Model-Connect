@@ -8,13 +8,14 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import wave
 
 import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tools.ci.environment import prepared_python
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence, record_reference_comparison
 from .engine_probe import execute, section
 from .validation import assert_complete_eos
 
@@ -93,6 +94,8 @@ def _waveform(path):
 def test_direct_e2e(case_name, tmp_path):
     manifest, case = CASES[case_name]
     record_evidence("manifest", manifest)
+    record_evidence("inputs", {"manifest": manifest, "case": case, "text": case["inputs"]["text"],
+                               "language": "en", "temperature": 0})
     model_dir = _checkpoint(manifest)
     binary = Path(os.environ["TRTMC_BINARY"]).resolve()
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
@@ -144,6 +147,19 @@ def test_direct_e2e(case_name, tmp_path):
             check=True,
         )
         ref = np.load(reference)
+        expected = ref["pcm"].reshape(-1)
+        reference_audio = {"mode": "official Phonon", "sample_rate": 24000, "waveform": expected}
+        if evidence_enabled():
+            preview = tmp_path / "reference-preview.wav"
+            try:
+                with wave.open(str(preview), "wb") as stream:
+                    stream.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+                    stream.writeframes(np.rint(np.clip(expected, -1, 1) * 32767).astype("<i2").tobytes())
+            except (OSError, wave.Error) as exc:
+                record_evidence("reference_audio_preview_error", str(exc))
+            else:
+                reference_audio["audio_preview_pcm16"] = preview
+        record_evidence("reference", reference_audio)
     with evidence_stage("engine_comparison"):
         first = execute(section(bundle, "backbone.plan"), {"embeddings": ref["embeddings"]})
         for name in ("condition", "eos"):
@@ -186,7 +202,9 @@ def test_direct_e2e(case_name, tmp_path):
         )
         result = json.loads(native.stdout)
         record_evidence("native_result", result)
-        actual, expected = _waveform(audio), ref["pcm"].reshape(-1)
+        actual = _waveform(audio)
+        record_evidence("native", {"audio": audio, "sample_rate": result["sample_rate"],
+                                   "num_samples": result["num_samples"]})
         assert actual.shape == expected.shape
         assert np.isfinite(actual).all() and np.max(np.abs(actual)) > 0.01
         assert result["num_samples"] == actual.size and result["sample_rate"] == 24000
@@ -197,6 +215,14 @@ def test_direct_e2e(case_name, tmp_path):
         record_evidence("native_waveform", audio)
         assert rmse <= limits["waveform_rmse"]
         assert correlation >= limits["waveform_correlation"]
+        record_reference_comparison(
+            "Generated waveform", {"waveform": actual}, {"waveform": expected},
+            [{"name": "waveform_rmse", "scope": "independent_reference", "actual": rmse,
+              "operator": "<=", "expected": limits["waveform_rmse"], "passed": True},
+             {"name": "waveform_correlation", "scope": "independent_reference",
+              "actual": correlation, "operator": ">=", "expected": limits["waveform_correlation"],
+              "passed": True}],
+        )
         # The selected reference must terminate through EOS, rather than its frame cap.
         first_eos = assert_complete_eos(
             ref["eos_trace"],

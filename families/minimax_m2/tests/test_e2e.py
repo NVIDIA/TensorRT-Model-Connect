@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
-from tools.e2e_evidence import record_evidence
+from tools.e2e_evidence import evidence_enabled, record_evidence, record_reference_comparison
 from .reference import Reference
 
 FAMILY = "minimax_m2"
@@ -68,6 +68,7 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
     from huggingface_hub import snapshot_download
 
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+    record_evidence("inputs", {"manifest": MANIFEST, "case": case, "prompt": case["prompt"]})
     assert case["max_new_tokens"] == 1
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     # Build both consumers before the bundle so the case can run directly from a fresh build tree.
@@ -114,6 +115,7 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
         )
     tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
     token_ids = tokenizer.encode(case["prompt"])
+    record_evidence("inputs", {"token_ids": token_ids})
     native = artifacts / "native"
     with (artifacts / "native.log").open("w") as stream:
         subprocess.run(
@@ -133,6 +135,8 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
     expected = Reference(directory).logits(token_ids, artifacts / "reference")
     expected.tofile(artifacts / "reference/logits.f32")
     actual = np.fromfile(native / "logits.f32", dtype=np.float32)
+    record_evidence("native", {"operation": "prefill logits", "logits": actual})
+    record_evidence("reference", {"operation": "prefill logits", "logits": expected})
     assert actual.shape == expected.shape == (200064,)
     assert np.isfinite(actual).all() and np.isfinite(expected).all()
     maximum = float(np.max(np.abs(actual - expected)))
@@ -148,6 +152,11 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
     )
     assert maximum <= case["max_abs_logits"]
     assert int(actual.argmax()) == next_token
+    record_reference_comparison(
+        "Next-token logits", {"logits": actual}, {"logits": expected},
+        [{"name": "max_abs_logits", "scope": "independent_reference", "actual": maximum,
+          "operator": "<=", "expected": case["max_abs_logits"], "passed": True}],
+    )
     completed = subprocess.run(
         [str(sdk_binary), str(bundle), str(runtime), case["prompt"]],
         check=True,
@@ -161,6 +170,17 @@ def test_checkpoint_native_and_reference_e2e(case_name, request, tmp_path):
     eos = generation["eos_token_id"]
     eos = eos if isinstance(eos, list) else [eos]
     expected_ids = [] if next_token in eos else [next_token]
+    if evidence_enabled():
+        answer = {"operation": "SDK generation", **results[0]}
+        try:
+            answer["text"] = bytes.fromhex(results[0]["text_hex"]).decode()
+        except (KeyError, TypeError, ValueError):
+            pass  # The original SDK assertion below checks the exact encoding.
+        record_evidence("native", answer)
+        record_evidence("reference", {
+            "operation": "decode reference argmax", "token_ids": expected_ids,
+            "text": tokenizer.decode(expected_ids, skip_special_tokens=True),
+        })
     assert results[0]["token_ids"] == expected_ids
     assert bytes.fromhex(results[0]["text_hex"]).decode() == tokenizer.decode(
         expected_ids, skip_special_tokens=True

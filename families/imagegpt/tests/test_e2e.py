@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_allclose_comparison, record_evidence
 
 FAMILY = "imagegpt"
 TASKS = frozenset({"image_to_token_features"})
@@ -22,6 +23,7 @@ MANIFEST = json.loads((Path(__file__).parent / "manifests/imagegpt-small.json").
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select imagegpt with an explicit E2E selector")
+    record_evidence("inputs", {"manifest": MANIFEST})
     import torch
     from PIL import Image
     from transformers import ImageGPTImageProcessor, ImageGPTModel
@@ -54,6 +56,10 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         image = Image.fromarray(source)
         path = tmp_path / f"input-{index}.png"
         image.save(path)
+        record_evidence("inputs", {"image": path, "sample_index": index})
+        record_evidence("native", None)
+        record_evidence("reference", None)
+        record_evidence("views", [])
         result = subprocess.run(
             [
                 str(binary),
@@ -72,14 +78,22 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=180,
         )
         actual = json.loads(result.stdout)
+        record_evidence("native", {
+            "features": actual.get("last_hidden_state"), "shape": actual.get("last_hidden_state_shape"),
+            "grid_shape": actual.get("grid_shape"),
+        })
         with torch.inference_mode():
             expected = reference(
                 **processor(images=image, return_tensors="pt"), use_cache=False
             ).last_hidden_state.numpy()[0]
+        record_evidence("reference", {"features": expected})
         assert actual["last_hidden_state_shape"] == [1, *expected.shape] == [1, 1024, 512]
         values = np.asarray(actual["last_hidden_state"], dtype=np.float32).reshape(expected.shape)
         assert np.isfinite(values).all()
         np.testing.assert_allclose(values, expected, atol=0.001, rtol=0.0001)
+        record_allclose_comparison(
+            f"Token features for image {index}", values, expected, atol=0.001, rtol=0.0001
+        )
         assert actual["grid_shape"] == [32, 32]
         assert len(actual["tokens"]) == 1024
         for slot, token in enumerate(actual["tokens"]):

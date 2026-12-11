@@ -11,7 +11,7 @@ import subprocess
 import numpy as np
 import pytest
 
-from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_allclose_comparison, record_evidence
 
 FAMILY = "superpoint"
 TASKS = frozenset({"image_to_spatial_features"})
@@ -23,6 +23,47 @@ MANIFEST = json.loads(
 def pytest_generate_tests(metafunc):
     if "case_name" in metafunc.fixturenames:
         metafunc.parametrize("case_name", [MANIFEST["testcases"][0]["name"]])
+
+
+def _record_native(sample, result):
+    if not evidence_enabled():
+        return
+    try:
+        score_map, descriptors = result["maps"]
+        if (score_map["name"], descriptors["name"]) == ("score_map", "descriptors"):
+            result = {
+                **result,
+                "maps": [{k: v for k, v in item.items() if k != "values"} for item in result["maps"]],
+                "scores": np.asarray(score_map["values"], dtype=np.float32).reshape(score_map["shape"]),
+                "descriptors": np.asarray(descriptors["values"], dtype=np.float32).reshape(descriptors["shape"]),
+            }
+    except (KeyError, TypeError, ValueError, OverflowError):
+        # Keep the raw response when malformed map metadata cannot describe its values.
+        pass
+    payload = result if isinstance(result, dict) else {"response": result}
+    record_evidence("native", {**payload, "sample": sample})
+
+
+def _compare_maps(sample, actual, image_size, heatmap, dense):
+    record_evidence("reference", {
+        "sample": sample, "processed_image_height": image_size[1], "processed_image_width": image_size[0],
+        "maps": [{"name": name, "shape": list(values.shape), "stride_y": stride, "stride_x": stride}
+                 for name, values, stride in (("score_map", heatmap, 1), ("descriptors", dense, 8))],
+        "scores": heatmap, "descriptors": dense,
+    })
+    assert (actual["processed_image_height"], actual["processed_image_width"]) == (480, 640)
+    assert [m["name"] for m in actual["maps"]] == ["score_map", "descriptors"]
+    for data, expected, stride in zip(actual["maps"], (heatmap, dense), (1, 8)):
+        assert data["shape"] == list(expected.shape)
+        assert data["stride_y"] == data["stride_x"] == stride
+        predicted = np.asarray(data["values"], dtype=np.float32).reshape(expected.shape)
+        np.testing.assert_allclose(
+            predicted,
+            expected,
+            atol=0.001,
+            rtol=0.0001,
+        )
+        record_allclose_comparison(f"{sample} {data['name']}", predicted, expected, atol=0.001, rtol=0.0001)
 
 
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
@@ -100,6 +141,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             gray = image.convert("L").resize((640, 480), Image.Resampling.BILINEAR)
         image_path = tmp_path / (source.stem + ".png")
         gray.convert("RGB").save(image_path)
+        record_evidence("inputs", {"sample": sample, "image": image_path})
+        record_evidence("native", None)
+        record_evidence("reference", None)
         proc = subprocess.run(
             [
                 str(binary),
@@ -118,6 +162,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=180,
         )
         actual = json.loads(proc.stdout)
+        _record_native(sample, actual)
         inputs = torch.from_numpy(np.asarray(gray, dtype=np.float32)[None, None] / 255.0)
         with torch.inference_mode():
             encoded = model.encoder(inputs)[0]
@@ -130,19 +175,4 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 p=2,
                 dim=1,
             )[0].numpy()
-        assert (actual["processed_image_height"], actual["processed_image_width"]) == (480, 640)
-        assert [m["name"] for m in actual["maps"]] == ["score_map", "descriptors"]
-        for data, expected, stride in zip(actual["maps"], (heatmap, dense), (1, 8)):
-            assert data["shape"] == list(expected.shape)
-            assert data["stride_y"] == data["stride_x"] == stride
-            predicted = np.asarray(data["values"], dtype=np.float32).reshape(expected.shape)
-            if evidence_enabled():
-                comparison = tmp_path / f"{source.stem}-{data['name']}.npz"
-                np.savez_compressed(comparison, native=predicted, reference=expected)
-                record_evidence("comparison", comparison)
-            np.testing.assert_allclose(
-                predicted,
-                expected,
-                atol=0.001,
-                rtol=0.0001,
-            )
+        _compare_maps(sample, actual, gray.size, heatmap, dense)

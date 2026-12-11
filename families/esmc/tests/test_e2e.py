@@ -51,6 +51,7 @@ from pathlib import Path
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "esmc"
 TASKS = frozenset({"masked_text_to_token_scores"})
@@ -320,6 +321,7 @@ def _check_logits(native, reference, precision: str) -> tuple[float, float]:
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     model_dir = _model_dir(manifest)
     binary, runtime_root = _runtime()
     bundle = tmp_path / manifest["bundle"]
@@ -341,6 +343,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     # The tokenizer is gated before the logits are. ESMC's tokenizer is a
     # 33-entry BPE with no merges, and the family reproduces its rules in C++;
     # an error there would otherwise surface only as a value mismatch.
+    record_evidence("native", payload)
     expected_ids = _reference_ids(model_dir, prompt)
     positions = payload["positions"]
     assert payload["score_kind"] == "logit"
@@ -370,6 +373,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         model_dir, expected_ids, int(manifest["max_sequence_length"])
     )
     reference = [reference_rows[index] for index in masked]
+    record_evidence("reference", {"logits": reference, "masked_positions": masked})
     assert columns == len(reference[0])
 
     _check_logits(native, reference, manifest["precision"])

@@ -231,7 +231,18 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     for thinking in (default, not default):
         request_case = {**case, "enable_thinking": thinking}
         mode = "thinking" if thinking else "direct"
+        record_evidence("native", None)
+        record_evidence("inputs", {"manifest": manifest, "case": request_case})
+        record_evidence("reference", {
+            "mode": "contract_only",
+            "oracle": "Public output channel and expected terms for this thinking mode",
+        })
+        record_evidence("thresholds", {
+            "max_new_tokens": case["max_new_tokens"], "expected_terms": case["expected_terms"],
+            "required_channel": "assistant to=user",
+        })
         with evidence_stage(f"native-{mode}"):
             payload = _run_native(binary, runtime_root, bundle, request_case)
+        record_evidence("native", {**payload, "enable_thinking": thinking})
         with evidence_stage(f"compare-{mode}"):
             _assert_correctness(payload, request_case, tokenizer)

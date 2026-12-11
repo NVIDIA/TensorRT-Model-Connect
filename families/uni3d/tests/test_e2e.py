@@ -210,6 +210,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     assert points.shape == (int(case["num_points"]), INPUT_DIM)
     points_path = tmp_path / "points.f32"
     points.tofile(points_path)
+    record_evidence("inputs", {"points": points})
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         # Only the upstream checkpoint is published, so the builder's ONNX input is exported here.
@@ -217,7 +218,9 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         _build(tmp_path / "model", bundle, manifest)
     with evidence_stage("native"):
         actual = _native(qualification, runtime_root, bundle, points_path, tmp_path / "native", case)
+    record_evidence("native", actual)
     with evidence_stage("reference"):
         expected = run_reference(model_dir, points).astype(np.float64)
+    record_evidence("reference", {"embedding": expected})
     with evidence_stage("compare"):
         _assert_parity(actual, expected, record_evidence("thresholds", _thresholds(case_name)))
