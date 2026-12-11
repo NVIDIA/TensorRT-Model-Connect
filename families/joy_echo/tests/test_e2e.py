@@ -54,13 +54,13 @@ def checkpoint_directory(staging):
             MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
         )
     )
-    gemma = Path(
-        snapshot_download(
-            MANIFEST["companion_hf_id"],
-            revision=MANIFEST["companion_hf_revision"],
-            local_files_only=True,
-        )
-    )
+    (gemma_dependency,) = MANIFEST["hf_dependencies"]
+    if gemma_dependency != {
+        "repo_id": MANIFEST["companion_hf_id"],
+        "revision": MANIFEST["companion_hf_revision"],
+    }:
+        raise ValueError("Joy Echo CI must stage the same pinned Gemma companion")
+    gemma = Path(snapshot_download(**gemma_dependency, local_files_only=True))
     for entry in base.iterdir():
         if entry.name != "gemma":
             (staging / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
