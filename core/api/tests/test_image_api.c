@@ -228,20 +228,6 @@ int main(int argc, char** argv) {
     core->model_release(model);
     model = NULL;
     {
-        trtmc_text_to_image_request_v1 input = {string("participate"), {NULL, 0}};
-        result = NULL;
-        check(write_bundle(bundle, "worker"), "worker fixture bundle");
-        check(success(core->model_load(string(bundle), &options, &model, &error), &error),
-              "worker fixture load");
-        check(success(generate->run(model, &input, NULL, &result, &error), &error) &&
-                  success(generate->result_view(result, &view, &error), &error) &&
-                  view.pixel_count == 0 && !view.pixels && view.height == 0 && view.width == 0 &&
-                  view.channels == 3,
-              "C caller observes explicit non-output participant completion");
-        core->result_release(result);
-        core->model_release(model);
-    }
-    {
         trtmc_model* class_model = NULL;
         const trtmc_class_id_to_image_api_v1* generate_class;
         const float latents[] = {0, -0.25F, 0.5F};
@@ -300,6 +286,20 @@ int main(int argc, char** argv) {
               "C class image result keeps its model and pixels alive");
         core->result_release(result);
         result = NULL;
+    }
+    {
+        trtmc_text_to_image_request_v1 input = {string("participate"), {NULL, 0}};
+        result = NULL;
+        check(write_bundle(bundle, "worker"), "worker fixture bundle");
+        check(success(core->model_load(string(bundle), &options, &model, &error), &error),
+              "worker fixture load");
+        check(success(generate->run(model, &input, NULL, &result, &error), &error) &&
+                  success(generate->result_view(result, &view, &error), &error) &&
+                  view.pixel_count == 0 && !view.pixels && view.height == 0 && view.width == 0 &&
+                  view.channels == 3,
+              "C caller observes explicit non-output participant completion");
+        core->result_release(result);
+        core->model_release(model);
     }
     core->model_release(single);
     remove(bundle);

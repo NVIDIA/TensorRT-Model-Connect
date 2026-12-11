@@ -89,28 +89,6 @@ trtmc_status TRTMC_CALL image_result_view(const trtmc_result* result,
     });
 }
 
-trtmc_status TRTMC_CALL generate_class_image(trtmc_model* model,
-                                             const trtmc_class_id_to_image_request_v1* request,
-                                             const trtmc_config_view_v1* config, trtmc_result** out,
-                                             trtmc_error** error) noexcept {
-    if (out)
-        *out = nullptr;
-    return guarded(error, [&] {
-        require(request != nullptr && out != nullptr,
-                "class image request or result output is null");
-        const internal::ClassIdToImageRequest input{
-            request->class_id,
-            checked_span(request->initial_latents.data, request->initial_latents.size)};
-        const ConvertedConfig options(config);
-        std::lock_guard<std::mutex> lock(model_mutex(model));
-        auto& family =
-            require_interface<internal::IClassIdToImage>(model, internal::IClassIdToImage::kTask);
-        validate_task_config(model_owner(model),
-                             internal::contract_key<internal::IClassIdToImage>(), options.view());
-        *out = make_result<ImageStorage>(family.run(input, options.view()));
-    });
-}
-
 trtmc_status TRTMC_CALL generate_image(trtmc_model* model,
                                        const trtmc_text_to_image_request_v1* request,
                                        const trtmc_config_view_v1* config, trtmc_result** out,
@@ -183,6 +161,28 @@ trtmc_status TRTMC_CALL edit_masked_image(
         validate_task_config(model_owner(model),
                              internal::contract_key<internal::IMaskedImageTextToImage>(),
                              options.view());
+        *out = make_result<ImageStorage>(family.run(input, options.view()));
+    });
+}
+
+trtmc_status TRTMC_CALL generate_class_image(trtmc_model* model,
+                                             const trtmc_class_id_to_image_request_v1* request,
+                                             const trtmc_config_view_v1* config, trtmc_result** out,
+                                             trtmc_error** error) noexcept {
+    if (out)
+        *out = nullptr;
+    return guarded(error, [&] {
+        require(request != nullptr && out != nullptr,
+                "class image request or result output is null");
+        const internal::ClassIdToImageRequest input{
+            request->class_id,
+            checked_span(request->initial_latents.data, request->initial_latents.size)};
+        const ConvertedConfig options(config);
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        auto& family =
+            require_interface<internal::IClassIdToImage>(model, internal::IClassIdToImage::kTask);
+        validate_task_config(model_owner(model),
+                             internal::contract_key<internal::IClassIdToImage>(), options.view());
         *out = make_result<ImageStorage>(family.run(input, options.view()));
     });
 }

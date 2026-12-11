@@ -10,6 +10,7 @@
 #include <iostream>
 
 namespace {
+void test_class_images(const std::filesystem::path& root);
 int failures = 0;
 void check(bool condition, const char* message) {
     if (!condition) {
@@ -29,70 +30,6 @@ void write_bundle(const std::filesystem::path& path, const std::string& mode = "
         out.put(static_cast<char>((static_cast<std::uint64_t>(header.size()) >> shift) & 255));
     out.write(header.data(), static_cast<std::streamsize>(header.size()));
 }
-
-void test_class_images(const std::filesystem::path& root) {
-    const auto path = root / "cpp-class-image.bundle";
-    write_bundle(path, "class_image");
-    trtmc::LoadOptions options;
-    options.runtime_root = root.string();
-    auto model = trtmc::Model::load(path.string(), options);
-    auto task = model.task<trtmc::ClassIdToImage>();
-    check(task.config_fields().size() == 1, "class image config comes from its provider");
-    const float latents[]{0, -0.25F, 0.5F};
-    auto first = task.run({17, {latents}}, {{"level", 0.5}});
-    auto second = task.run({255});
-    check(first.height() == 1 && first.width() == 1 && first.channels() == 3 &&
-              first.pixels()[0] == 0.5F && first.pixels()[1] == 17.F / 255 - 0.25F &&
-              first.pixels()[2] == 0.625F && second.pixels()[1] == 1,
-          "class ordinal, replay and config cross the public contract without losing result "
-          "snapshots");
-    for (const auto id : {std::uint64_t{256}, std::numeric_limits<std::uint64_t>::max()}) {
-        bool rejected = false;
-        try {
-            (void)task.run({id});
-        } catch (const trtmc::Error& error) {
-            rejected = error.code() == TRTMC_INVALID_ARGUMENT;
-        }
-        check(rejected, "provider owns class bounds and receives the full uint64 ordinal");
-    }
-    bool rejected = false;
-    try {
-        (void)task.run({7}, {{"level", "invalid"}});
-    } catch (const trtmc::Error& error) {
-        rejected = error.code() == TRTMC_INVALID_CONFIG;
-    }
-    check(rejected, "class image configuration keeps its declared type");
-    for (const bool wrong_length : {true, false}) {
-        const float invalid[]{0, std::numeric_limits<float>::quiet_NaN(), 1};
-        rejected = false;
-        try {
-            (void)task.run({7, wrong_length ? trtmc::Span<const float>{latents, 2}
-                                            : trtmc::Span<const float>{invalid}});
-        } catch (const trtmc::Error& error) {
-            rejected = error.code() == TRTMC_INVALID_ARGUMENT;
-        }
-        check(rejected, "provider validates latent geometry and finite values");
-    }
-    auto retained = [&] {
-        auto local = trtmc::Model::load(path.string(), options);
-        const std::vector<float> replay{0, -0.25F, 0.5F};
-        return local.task<trtmc::ClassIdToImage>().run({3, {replay.data(), replay.size()}});
-    }();
-    check(retained.pixels()[2] == 0.625F,
-          "class image result owns data after all caller inputs leave scope");
-    for (const auto* mode : {"class_image_bad_empty", "class_image_bad_shape"}) {
-        write_bundle(path, mode);
-        auto bad = trtmc::Model::load(path.string(), options);
-        rejected = false;
-        try {
-            (void)bad.task<trtmc::ClassIdToImage>().run({3});
-        } catch (const trtmc::Error& error) {
-            rejected = error.code() == TRTMC_INTERNAL_ERROR;
-        }
-        check(rejected, "malformed class image provider output is rejected");
-    }
-    std::filesystem::remove(path);
-}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -100,6 +37,7 @@ int main(int argc, char** argv) {
         return 2;
     const auto path = std::filesystem::path(argv[1]) / "cpp-image.bundle";
     try {
+        test_class_images(argv[1]);
         write_bundle(path);
         trtmc::LoadOptions options;
         options.runtime_root = argv[1];
@@ -210,7 +148,6 @@ int main(int argc, char** argv) {
         const auto fields = model.task<trtmc::TextToImage>().config_fields();
         check(fields.size() == 1 && fields[0].default_value->get<double>() == 0.25,
               "image Task config discovery is model-owned");
-        test_class_images(argv[1]);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         ++failures;
@@ -219,3 +156,69 @@ int main(int argc, char** argv) {
     std::cerr << (failures ? "SOME FAILED\n" : "ALL PASSED\n");
     return failures ? 1 : 0;
 }
+
+namespace {
+void test_class_images(const std::filesystem::path& root) {
+    const auto path = root / "cpp-class-image.bundle";
+    write_bundle(path, "class_image");
+    trtmc::LoadOptions options;
+    options.runtime_root = root.string();
+    auto model = trtmc::Model::load(path.string(), options);
+    auto task = model.task<trtmc::ClassIdToImage>();
+    check(task.config_fields().size() == 1, "class image config comes from its provider");
+    const float latents[]{0, -0.25F, 0.5F};
+    auto first = task.run({17, {latents}}, {{"level", 0.5}});
+    auto second = task.run({255});
+    check(first.height() == 1 && first.width() == 1 && first.channels() == 3 &&
+              first.pixels()[0] == 0.5F && first.pixels()[1] == 17.F / 255 - 0.25F &&
+              first.pixels()[2] == 0.625F && second.pixels()[1] == 1,
+          "class ordinal, replay and config cross the public contract without losing result "
+          "snapshots");
+    for (const auto id : {std::uint64_t{256}, std::numeric_limits<std::uint64_t>::max()}) {
+        bool rejected = false;
+        try {
+            (void)task.run({id});
+        } catch (const trtmc::Error& error) {
+            rejected = error.code() == TRTMC_INVALID_ARGUMENT;
+        }
+        check(rejected, "provider owns class bounds and receives the full uint64 ordinal");
+    }
+    bool rejected = false;
+    try {
+        (void)task.run({7}, {{"level", "invalid"}});
+    } catch (const trtmc::Error& error) {
+        rejected = error.code() == TRTMC_INVALID_CONFIG;
+    }
+    check(rejected, "class image configuration keeps its declared type");
+    for (const bool wrong_length : {true, false}) {
+        const float invalid[]{0, std::numeric_limits<float>::quiet_NaN(), 1};
+        rejected = false;
+        try {
+            (void)task.run({7, wrong_length ? trtmc::Span<const float>{latents, 2}
+                                            : trtmc::Span<const float>{invalid}});
+        } catch (const trtmc::Error& error) {
+            rejected = error.code() == TRTMC_INVALID_ARGUMENT;
+        }
+        check(rejected, "provider validates latent geometry and finite values");
+    }
+    auto retained = [&] {
+        auto local = trtmc::Model::load(path.string(), options);
+        const std::vector<float> replay{0, -0.25F, 0.5F};
+        return local.task<trtmc::ClassIdToImage>().run({3, {replay.data(), replay.size()}});
+    }();
+    check(retained.pixels()[2] == 0.625F,
+          "class image result owns data after all caller inputs leave scope");
+    for (const auto* mode : {"class_image_bad_empty", "class_image_bad_shape"}) {
+        write_bundle(path, mode);
+        auto bad = trtmc::Model::load(path.string(), options);
+        rejected = false;
+        try {
+            (void)bad.task<trtmc::ClassIdToImage>().run({3});
+        } catch (const trtmc::Error& error) {
+            rejected = error.code() == TRTMC_INTERNAL_ERROR;
+        }
+        check(rejected, "malformed class image provider output is rejected");
+    }
+    std::filesystem::remove(path);
+}
+} // namespace

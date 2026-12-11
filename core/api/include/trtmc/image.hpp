@@ -112,43 +112,6 @@ void validate_image_table(const trtmc_api_header* table) {
 }
 } // namespace detail
 
-class ClassIdToImage {
-  public:
-    static constexpr std::string_view kTask = TRTMC_TASK_CLASS_ID_TO_IMAGE;
-    static constexpr std::uint32_t kMajor = 1, kMinor = 0;
-    static void validate_table(const trtmc_api_header* table) {
-        detail::validate_image_table<trtmc_class_id_to_image_api_v1>(table);
-    }
-    std::vector<ConfigField> config_fields() const {
-        return detail::config_fields(state_, kTask, kMajor, kMinor);
-    }
-    ImageGenerationResult run(const ClassIdToImageRequest& request,
-                              const Config& config = {}) const {
-        auto entries = config.c_entries();
-        auto options = entries.view();
-        const trtmc_class_id_to_image_request_v1 input{
-            request.class_id, {request.initial_latents.data(), request.initial_latents.size()}};
-        trtmc_result* raw = nullptr;
-        trtmc_error* error = nullptr;
-        auto status = api_->run(state_->handle, &input, &options, &raw, &error);
-        ImageGenerationResult result(state_, raw);
-        detail::check(state_->api, status, error);
-        error = nullptr;
-        status = api_->result_view(raw, &result.view_, &error);
-        detail::check(state_->api, status, error);
-        return result;
-    }
-
-  private:
-    friend class Model;
-    ClassIdToImage(std::shared_ptr<detail::ModelState> state,
-                   const trtmc_api_header* table) noexcept
-        : state_(std::move(state)),
-          api_(reinterpret_cast<const trtmc_class_id_to_image_api_v1*>(table)) {}
-    std::shared_ptr<detail::ModelState> state_;
-    const trtmc_class_id_to_image_api_v1* api_;
-};
-
 class TextToImage {
   public:
     static constexpr std::string_view kTask = TRTMC_TASK_TEXT_TO_IMAGE;
@@ -267,6 +230,43 @@ class MaskedImageTextToImage {
           api_(reinterpret_cast<const trtmc_masked_image_text_to_image_api_v1*>(table)) {}
     std::shared_ptr<detail::ModelState> state_;
     const trtmc_masked_image_text_to_image_api_v1* api_;
+};
+
+class ClassIdToImage {
+  public:
+    static constexpr std::string_view kTask = TRTMC_TASK_CLASS_ID_TO_IMAGE;
+    static constexpr std::uint32_t kMajor = 1, kMinor = 0;
+    static void validate_table(const trtmc_api_header* table) {
+        detail::validate_image_table<trtmc_class_id_to_image_api_v1>(table);
+    }
+    std::vector<ConfigField> config_fields() const {
+        return detail::config_fields(state_, kTask, kMajor, kMinor);
+    }
+    ImageGenerationResult run(const ClassIdToImageRequest& request,
+                              const Config& config = {}) const {
+        auto entries = config.c_entries();
+        auto options = entries.view();
+        const trtmc_class_id_to_image_request_v1 input{
+            request.class_id, {request.initial_latents.data(), request.initial_latents.size()}};
+        trtmc_result* raw = nullptr;
+        trtmc_error* error = nullptr;
+        auto status = api_->run(state_->handle, &input, &options, &raw, &error);
+        ImageGenerationResult result(state_, raw);
+        detail::check(state_->api, status, error);
+        error = nullptr;
+        status = api_->result_view(raw, &result.view_, &error);
+        detail::check(state_->api, status, error);
+        return result;
+    }
+
+  private:
+    friend class Model;
+    ClassIdToImage(std::shared_ptr<detail::ModelState> state,
+                   const trtmc_api_header* table) noexcept
+        : state_(std::move(state)),
+          api_(reinterpret_cast<const trtmc_class_id_to_image_api_v1*>(table)) {}
+    std::shared_ptr<detail::ModelState> state_;
+    const trtmc_class_id_to_image_api_v1* api_;
 };
 
 class ImageBatchResult {
