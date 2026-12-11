@@ -76,6 +76,8 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
                 "family": "alpha",
                 "hf_id": "example/alpha",
                 "hf_revision": "a" * 40,
+                "companion_hf_id": "example/encoder",
+                "companion_hf_revision": "b" * 40,
                 "testcases": [
                     {"name": "alpha-smoke", "premerge": True},
                     {"name": "alpha-nightly", "premerge": False},
@@ -92,7 +94,7 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
 
     assert plan.family == "alpha"
     assert plan.testcases == ("alpha-local", "alpha-smoke")
-    assert plan.checkpoints == (("example/alpha", "a" * 40),)
+    assert plan.checkpoints == (("example/alpha", "a" * 40), ("example/encoder", "b" * 40))
 
 
 @pytest.mark.parametrize(
@@ -196,7 +198,7 @@ def test_runtime_root_preserves_only_selected_family_cli(tmp_path: Path, state: 
     assert not (runtime / "libtrtmc_cli_beta.so").exists()
 
 
-@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json"])
+@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json", "modular_model_index.json"])
 def test_checkpoint_staging_verifies_the_resolved_revision(
     metadata_name: str,
     tmp_path: Path,
@@ -246,7 +248,7 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
         community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
 
 
-@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json"])
+@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json", "modular_model_index.json"])
 def test_shared_smoke_plans_stage_checkpoint_metadata(
     metadata_name: str,
     tmp_path: Path,

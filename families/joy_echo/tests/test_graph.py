@@ -51,6 +51,7 @@ def test_static_sinc_filter_preserves_original_edges_and_depthwise_groups(up, ch
     torch.testing.assert_close(graph(samples), original(samples), atol=0, rtol=0)
 
 
+@pytest.mark.gpu
 def test_left_padding_shift_preserves_source_stable_register_placement():
     torch.manual_seed(627)
     container = LTX2TextConnectors(
@@ -81,6 +82,7 @@ def test_left_padding_shift_preserves_source_stable_register_placement():
         assert torch.equal(actual_mask, expected_mask)
 
 
+@pytest.mark.gpu
 def test_frozen_rotary_and_time_graph_preserves_complete_joint_block():
     torch.manual_seed(626)
     original = LTX2VideoTransformer3DModel(
@@ -135,5 +137,6 @@ def test_frozen_rotary_and_time_graph_preserves_complete_joint_block():
                 return_dict=False,
             )
             actual = graph(video, audio, video_context, audio_context, mask, sigma)
-        for observed, gold in zip(actual, expected):
+        assert len(actual) == len(expected) == 2
+        for observed, gold in zip(actual, expected, strict=True):
             torch.testing.assert_close(observed, gold, atol=1e-5, rtol=1e-5)

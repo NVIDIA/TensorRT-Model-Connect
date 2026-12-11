@@ -81,7 +81,7 @@ def load_component(directory, component, cls, *, device="cpu"):
             )
         for target, name in mapping.items():
             raw = source.get_tensor(name)
-            if raw.shape != expected[target].shape or not torch.is_floating_point(raw):
+            if raw.shape != expected[target].shape or raw.dtype != torch.bfloat16:
                 raise ValueError("joy_echo incompatible component weight: " + name)
             if not torch.isfinite(raw).all():
                 raise ValueError("joy_echo nonfinite weight: " + name)

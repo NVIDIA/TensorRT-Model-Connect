@@ -619,20 +619,19 @@ class BpeTokenizer final : public ITokenizer {
 
     std::vector<int32_t> encode(const std::string& text) const override {
         std::vector<int32_t> result;
-        if (text.empty())
-            return result;
 
         if (mAddSpecialTokens) {
             for (int32_t bos_id : mPostBosIds)
                 result.push_back(bos_id);
         }
 
-        auto segments = split_added_tokens(text);
-        for (const auto& seg : segments) {
-            if (seg.added_id >= 0)
-                result.push_back(seg.added_id);
-            else
-                encode_segment(seg.text, result);
+        if (!text.empty()) {
+            for (const auto& seg : split_added_tokens(text)) {
+                if (seg.added_id >= 0)
+                    result.push_back(seg.added_id);
+                else
+                    encode_segment(seg.text, result);
+            }
         }
 
         if (mAddSpecialTokens) {
@@ -655,6 +654,8 @@ class BpeTokenizer final : public ITokenizer {
         }
         return byte_decode(joined);
     }
+
+    bool is_special(int32_t id) const override { return mSpecialIds.count(id) != 0; }
 
     int32_t id_for_token(std::string_view token) const override {
         auto it = mTokenToId.find(std::string(token));
@@ -711,16 +712,15 @@ class BpeTokenizer final : public ITokenizer {
     };
 
     std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos) const {
-        int32_t best_id = -1;
-        size_t best_len = 0;
-        for (const auto& [content, id] : mAddedTokenPatterns) {
-            if (pos + content.size() <= text.size() && content.size() > best_len &&
-                text.compare(pos, content.size(), content) == 0) {
-                best_id = id;
-                best_len = content.size();
+        const auto candidates = mAddedTokenPatterns.find(text[pos]);
+        if (candidates != mAddedTokenPatterns.end()) {
+            for (const auto& [content, id] : candidates->second) {
+                if (content.size() <= text.size() - pos &&
+                    text.compare(pos, content.size(), content) == 0)
+                    return {id, content.size()};
             }
         }
-        return {best_id, best_len};
+        return {-1, 0};
     }
 
     std::vector<Segment> split_added_tokens(const std::string& text) const {
@@ -1082,9 +1082,14 @@ class BpeTokenizer final : public ITokenizer {
         return s == "<|endoftext|>" || s == "</s>" || s == "<|end_of_text|>";
     }
 
+    static constexpr std::size_t kGemmaVocabularySize = 262208;
+
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab_obj = j["model"]["vocab"];
-        size_t vocab_size = vocab_obj.size();
+        const size_t vocab_size = vocab_obj.size();
+        if (vocab_size > kGemmaVocabularySize)
+            throw std::runtime_error(
+                "joy_echo tokenizer vocabulary exceeds the Gemma embedding table");
         mVocab.resize(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
@@ -1132,8 +1137,12 @@ class BpeTokenizer final : public ITokenizer {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
-            std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
+            std::string content = tok.at("content").get<std::string>();
+            const auto& token_id = tok.at("id");
+            if (!token_id.is_number_integer() || token_id.get<uint64_t>() >= kGemmaVocabularySize)
+                throw std::runtime_error(
+                    "joy_echo added token id is outside the Gemma embedding table");
+            const auto id = token_id.get<int32_t>();
 
             if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
                 mVocab.resize(static_cast<size_t>(id) + 1);
@@ -1153,11 +1162,15 @@ class BpeTokenizer final : public ITokenizer {
             // matching during encode, matching HuggingFace's AddedToken behavior.
             // The special flag only controls decode filtering (mSpecialIds) and
             // post_processor BOS/EOS insertion.
-            mAddedTokenPatterns.push_back({content, id});
+            if (!content.empty() && id >= 0)
+                mAddedTokenPatterns[content.front()].emplace_back(std::move(content), id);
         }
-        // Sort by length descending for longest-match-first
-        std::sort(mAddedTokenPatterns.begin(), mAddedTokenPatterns.end(),
-                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        for (auto& entry : mAddedTokenPatterns) {
+            auto& patterns = entry.second;
+            std::stable_sort(patterns.begin(), patterns.end(), [](const auto& a, const auto& b) {
+                return a.first.size() > b.first.size();
+            });
+        }
     }
 
     // Parse digit group size from regex pattern like \p{N}{1,3} → 3.
@@ -1520,8 +1533,8 @@ class BpeTokenizer final : public ITokenizer {
     std::unordered_set<int32_t> mSpecialIds; // O(1) lookup in decode()
     int32_t mEosId = -1;
 
-    // Non-special added tokens: matched before pre-tokenization (longest first)
-    std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
+    // Added tokens grouped by first byte and matched longest first.
+    std::unordered_map<char, std::vector<std::pair<std::string, int32_t>>> mAddedTokenPatterns;
 
     bool mAddSpecialTokens = false;
     bool mUsePreTokenizer = true;

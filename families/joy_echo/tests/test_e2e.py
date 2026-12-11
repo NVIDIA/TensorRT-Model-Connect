@@ -14,6 +14,7 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/joy-echo15-dmd-fp32.json").read_text())
+REFERENCE = json.loads((ROOT / "reference-source.json").read_text())
 
 
 def selected(config, case):
@@ -33,14 +34,63 @@ def selected(config, case):
     )
 
 
-@pytest.fixture(scope="module")
-def checkpoint():
+def checkpoint_directory(staging):
     explicit = os.environ.get("TRTMC_JOY_ECHO_MODEL_DIR")
     if explicit:
-        return Path(explicit)
-    pytest.fail(
-        "Set TRTMC_JOY_ECHO_MODEL_DIR to the pinned Echo release with its pinned Gemma companion under gemma/"
+        directory = Path(explicit).resolve()
+        if (
+            not (directory / "modular_model_index.json").is_file()
+            or not (directory / "gemma" / "config.json").is_file()
+        ):
+            raise ValueError(
+                "TRTMC_JOY_ECHO_MODEL_DIR requires the Echo release and its gemma companion"
+            )
+        return directory
+
+    from huggingface_hub import snapshot_download
+
+    base = Path(
+        snapshot_download(
+            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
     )
+    gemma = Path(
+        snapshot_download(
+            MANIFEST["companion_hf_id"],
+            revision=MANIFEST["companion_hf_revision"],
+            local_files_only=True,
+        )
+    )
+    for entry in base.iterdir():
+        if entry.name != "gemma":
+            (staging / entry.name).symlink_to(entry, target_is_directory=entry.is_dir())
+    (staging / "gemma").symlink_to(gemma, target_is_directory=True)
+    return staging
+
+
+def reference_directory():
+    value = os.environ.get("TRTMC_REFERENCE_SOURCE_DIR")
+    if not value:
+        raise ValueError("set TRTMC_REFERENCE_SOURCE_DIR to the pinned Joy Echo checkout")
+    source = Path(value).resolve()
+    git = ["git", "-c", "safe.directory=" + str(source), "-C", str(source)]
+    revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    modifications = subprocess.check_output(
+        [*git, "status", "--porcelain", "--untracked-files=no"], text=True
+    ).strip()
+    if revision != REFERENCE["revision"] or modifications:
+        raise ValueError("Joy Echo requires the unmodified publisher reference revision")
+    return source
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    return checkpoint_directory(tmp_path_factory.mktemp("joy_echo_checkpoint"))
+
+
+@pytest.fixture(scope="module")
+def reference_source():
+    return reference_directory()
 
 
 @pytest.fixture(scope="module")
@@ -66,13 +116,8 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     if not selected(request.config, case):
         pytest.skip("real E2E requires explicit selection")
     directory = request.getfixturevalue("checkpoint")
+    source = request.getfixturevalue("reference_source")
     target = request.getfixturevalue("bundle")
-    source = Path(os.environ["TRTMC_REFERENCE_SOURCE_DIR"])
-    revision = subprocess.check_output(
-        ["git", "-c", "safe.directory=" + str(source), "-C", str(source), "rev-parse", "HEAD"],
-        text=True,
-    ).strip()
-    assert revision == json.loads((ROOT / "reference-source.json").read_text())["revision"]
     inputs = tmp_path / "input.json"
     inputs.write_text(json.dumps({key: case[key] for key in ("prompt", "seed")}))
     native, reference = tmp_path / "native.json", tmp_path / "reference.npz"
@@ -86,12 +131,16 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             "hf_revision": MANIFEST["hf_revision"],
             "companion_hf_id": MANIFEST["companion_hf_id"],
             "companion_hf_revision": MANIFEST["companion_hf_revision"],
+            "reference_revision": REFERENCE["revision"],
         },
     )
     with evidence_stage("native"):
         subprocess.run(
             [
-                str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_joy_echo_sdk_cpp"),
+                str(
+                    Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime)
+                    / "test_joy_echo_sdk_cpp"
+                ),
                 str(target),
                 str(runtime),
                 str(inputs),
@@ -175,4 +224,4 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         )
         assert snr >= MANIFEST["audio_thresholds"]["minimum_snr_db"]
     record_evidence("native", {"output": str(native)})
-    record_evidence("reference", {"output": str(reference), "source_revision": revision})
+    record_evidence("reference", {"output": str(reference), "source_revision": REFERENCE["revision"]})

@@ -53,8 +53,6 @@ def build(request, writer):
     from . import graph
     from .weights import load_component, load_text
 
-    torch.set_float32_matmul_precision("highest")
-    torch.backends.cudnn.allow_tf32 = False
     tokenizer = AutoTokenizer.from_pretrained(directory / "gemma", local_files_only=True)
     if tokenizer.bos_token_id != 2 or tokenizer.pad_token_id != 0:
         raise ValueError("joy_echo requires the published Gemma tokenizer")

@@ -7,16 +7,22 @@ from pathlib import Path
 import subprocess
 import pytest
 
+from families.joy_echo.tests.test_e2e import checkpoint_directory
+
 
 def test_native_caption_tokenizer_matches_published_gemma(tmp_path):
-    directory = os.environ.get("TRTMC_JOY_ECHO_MODEL_DIR")
-    runtime = os.environ.get("TRTMC_RUNTIME_ROOT")
-    if not directory or not runtime:
-        pytest.skip("requires the checkpoint and native tokenizer checker")
+    runtime = os.environ.get("TRTMC_NATIVE_BUILD_DIR") or os.environ.get("TRTMC_RUNTIME_ROOT")
+    if not runtime:
+        pytest.skip("set TRTMC_NATIVE_BUILD_DIR or TRTMC_RUNTIME_ROOT")
+    staging = tmp_path / "checkpoint"
+    staging.mkdir()
+    directory = checkpoint_directory(staging)
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(Path(directory) / "gemma", local_files_only=True)
     samples = [
+        "",
+        "1 < 2 and 5 > 4",
         "What is the capital of France?",
         "Write a Python function returning the nth Fibonacci number.",
         "fooBar HTTPServer123 can't I've isn't",
@@ -28,7 +34,7 @@ def test_native_caption_tokenizer_matches_published_gemma(tmp_path):
         "print('Hello, World!')",
     ]
     source = tmp_path / "tokenizer.json"
-    source.write_text(tokenizer.backend_tokenizer.to_str())
+    source.write_text(tokenizer.backend_tokenizer.to_str(), encoding="utf-8")
     cases = tmp_path / "cases.json"
     cases.write_text(
         json.dumps(

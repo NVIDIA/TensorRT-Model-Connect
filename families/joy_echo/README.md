@@ -7,7 +7,8 @@ This family builds `jdopensource/JoyAI-Echo` revision
 under `gemma/` in the model directory. The component configuration directories
 and `modular_model_index.json` also come from the pinned Echo release.
 
-The `text_to_audio_video` Task takes one nonempty ASCII caption and returns
+The `text_to_audio_video` Task takes a nonempty printable ASCII caption and
+accepts tabs, line feeds, carriage returns, and ordinary angle brackets. It returns
 nine 256×256 RGB frames at 25 fps with synchronized interleaved stereo audio
 at 48 kHz. The first video frame and first audio sample have timestamp zero.
 The published causal audio decoder emits 15,840 samples per channel; the
@@ -33,7 +34,10 @@ The two full native SDK tests compare all frames and audio samples with the
 unchanged published source pipeline at revision
 `463bfcf7db336b948ee9d56b378134891abf0a5d`. Set
 `TRTMC_REFERENCE_SOURCE_DIR` to that checkout and `TRTMC_JOY_ECHO_MODEL_DIR`
-to the checkpoint directory. The reference changes only the random-number
+to the checkpoint directory. Run
+`python -m pytest families/joy_echo/tests/test_e2e.py --e2e-model joy_echo`
+with the SDK test executable available under `TRTMC_NATIVE_BUILD_DIR` or
+`TRTMC_RUNTIME_ROOT`. The reference changes only the random-number
 provider to replay the documented stream, checking every draw's shape and
 dtype. Video gates require maximum error 0.002, mean absolute error 0.001 and
 PSNR ≥45 dB. Audio gates require maximum error 0.002 and SNR ≥45 dB, with exact

@@ -12,9 +12,10 @@ import os
 import re
 import sys
 import shutil
+import subprocess
 import tempfile
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -119,6 +120,18 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                 if revision is not None and (not isinstance(revision, str) or not revision):
                     raise ValueError("hf_revision must be a non-empty string when present")
                 checkpoints.add((repo_id, revision))
+            if selected_cases and (
+                "companion_hf_id" in manifest or "companion_hf_revision" in manifest
+            ):
+                companion_id = manifest.get("companion_hf_id")
+                companion_revision = manifest.get("companion_hf_revision")
+                if not isinstance(companion_id, str) or not companion_id:
+                    raise ValueError("companion_hf_id must be a non-empty string")
+                if not isinstance(companion_revision, str) or not re.fullmatch(
+                    r"[0-9a-f]{40}", companion_revision
+                ):
+                    raise ValueError("companion_hf_revision must name an immutable revision")
+                checkpoints.add((companion_id, companion_revision))
             if selected_cases:
                 entries = manifest.get("external_files", [])
                 if not isinstance(entries, list):
@@ -189,9 +202,12 @@ def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
                 f"checkpoint revision changed while staging {repo_id}: "
                 f"resolved={resolved}, downloaded={snapshot.name}"
             )
-        if not any((snapshot / name).is_file() for name in ("config.json", "model_index.json")):
+        if not any(
+            (snapshot / name).is_file()
+            for name in ("config.json", "model_index.json", "modular_model_index.json")
+        ):
             raise CiError(
-                f"staged checkpoint has no config.json or model_index.json: {repo_id}@{resolved}"
+                f"staged checkpoint has no config.json or model_index.json or modular_model_index.json: {repo_id}@{resolved}"
             )
         print(f"Staged checkpoint {repo_id}@{resolved}")
 
@@ -236,6 +252,55 @@ def _stage_external_files(plan: FamilyPlan, parent: Path) -> dict[str, str]:
         shutil.rmtree(root)
         raise
     return {f"TRTMC_{plan.family.upper()}_MODEL_DIR": str(root)}
+
+
+def _stage_reference_source(repository: Path, plan: FamilyPlan, parent: Path) -> dict[str, str]:
+    declaration = repository / "families" / plan.family / "tests/reference-source.json"
+    if not declaration.is_file():
+        return {}
+    source = json.loads(declaration.read_text(encoding="utf-8"))
+    if (
+        not isinstance(source, dict)
+        or set(source) != {"repository", "revision"}
+        or not isinstance(source["repository"], str)
+        or not isinstance(source["revision"], str)
+        or not re.fullmatch(r"[0-9a-f]{40}", source["revision"])
+    ):
+        raise CiError(f"invalid reference source declaration for {plan.family}")
+    name = unquote(source["repository"])
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name) or any(
+        part in {".", ".."} for part in name.split("/")
+    ):
+        raise CiError(f"invalid reference source repository for {plan.family}")
+    parent.mkdir(parents=True, exist_ok=True)
+    checkout = Path(tempfile.mkdtemp(prefix=f"{plan.family}-", dir=parent))
+    git = ["git", "-C", str(checkout)]
+    try:
+        subprocess.run([*git, "init", "--quiet"], check=True, timeout=60)
+        subprocess.run(
+            [
+                *git,
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--depth=1",
+                f"https://github.com/{name}.git",
+                source["revision"],
+            ],
+            check=True,
+            timeout=120,
+        )
+        subprocess.run(
+            [*git, "checkout", "--quiet", "--detach", "FETCH_HEAD"], check=True, timeout=60
+        )
+        revision = subprocess.check_output(
+            [*git, "rev-parse", "HEAD"], text=True, timeout=60
+        ).strip()
+        if revision != source["revision"]:
+            raise CiError(f"reference source revision disagrees for {plan.family}")
+    except subprocess.SubprocessError as error:
+        raise CiError(f"could not stage the pinned reference source for {plan.family}") from error
+    return {"TRTMC_REFERENCE_SOURCE_DIR": str(checkout)}
 
 
 def _install_family_requirements(context: CiContext, plans: tuple[FamilyPlan, ...]) -> None:
@@ -434,9 +499,13 @@ def run(repository: Path, env: dict[str, str]) -> None:
             if staged is None:
                 _stage_checkpoints((plan,), Path(checkpoint_env["HF_HOME"]) / "hub")
             external_env = _stage_external_files(plan, build.parent / "trtmc-community-external")
+            reference_env = _stage_reference_source(
+                repository, plan, build.parent / "trtmc-community-reference"
+            )
             runtime_env = {
                 **checkpoint_env,
                 **external_env,
+                **reference_env,
                 "CMAKE_CUDA_ARCHITECTURES": build_env["CMAKE_CUDA_ARCHITECTURES"],
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
