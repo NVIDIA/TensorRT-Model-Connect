@@ -19,6 +19,7 @@ from pathlib import Path
 EOS = "</s>"
 PAD = "<pad>"
 METASPACE = "\u2581"
+MAX_PIECE_BYTES = 256
 
 
 def validate_tokenizer(data: dict, vocab_limit: int) -> None:
@@ -78,6 +79,8 @@ def validate_tokenizer(data: dict, vocab_limit: int) -> None:
         piece, score = entry
         if not isinstance(piece, str) or not piece:
             raise ValueError(f"vocabulary piece at index {index} must be a non-empty string")
+        if len(piece.encode("utf-8")) > MAX_PIECE_BYTES:
+            raise ValueError(f"vocabulary piece exceeds {MAX_PIECE_BYTES} UTF-8 bytes")
         if (
             isinstance(score, bool)
             or not isinstance(score, (int, float))
@@ -106,6 +109,8 @@ def validate_tokenizer(data: dict, vocab_limit: int) -> None:
         token_id = token.get("id")
         if not isinstance(content, str) or not content:
             raise ValueError(f"added token content must be non-empty, got {content!r}")
+        if len(content.encode("utf-8")) > MAX_PIECE_BYTES:
+            raise ValueError(f"added token exceeds {MAX_PIECE_BYTES} UTF-8 bytes")
         if content in seen_added:
             raise ValueError(f"duplicate added token {content!r}")
         seen_added.add(content)
@@ -141,6 +146,10 @@ def tokenizer_json(model_dir: Path, vocab_limit: int) -> bytes:
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(Path(model_dir) / "tokenizer", local_files_only=True)
+    if tokenizer.split_special_tokens:
+        raise ValueError("Latte native tokenizer requires split_special_tokens=False")
+    if tokenizer.pad_token_id != 0:
+        raise ValueError("Latte native tokenizer requires pad_token_id=0")
     if getattr(tokenizer, "padding_side", "right") != "right":
         raise ValueError(
             f"Latte native tokenizer requires padding_side='right', "

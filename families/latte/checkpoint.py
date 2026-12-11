@@ -148,6 +148,36 @@ def validate_checkpoint(root: Path) -> None:
         )
 
 
+def _default_weight_paths(directory: Path) -> list[Path]:
+    filename = (
+        "model.safetensors"
+        if directory.name == "text_encoder"
+        else "diffusion_pytorch_model.safetensors"
+    )
+    weights = directory / filename
+    if weights.is_file():
+        return [weights]
+    index = directory / f"{filename}.index.json"
+    if not index.is_file():
+        raise FileNotFoundError(f"{directory.name}: expected {weights.name} or {index.name}")
+
+    mapping = read_config(index).get("weight_map")
+    if not isinstance(mapping, dict) or not mapping:
+        raise ValueError(f"{index.name}: missing or empty weight_map")
+    shard_names = set()
+    for shard in mapping.values():
+        if (
+            not isinstance(shard, str)
+            or not shard.endswith(".safetensors")
+            or "/" in shard
+            or "\\" in shard
+            or "\x00" in shard
+        ):
+            raise ValueError(f"{index.name}: invalid safetensors shard {shard!r}")
+        shard_names.add(shard)
+    return [directory / shard for shard in sorted(shard_names)]
+
+
 class Weights:
     """Use safetensors' validated lazy views to check shapes before reading data."""
 
@@ -155,10 +185,7 @@ class Weights:
         from safetensors import safe_open
 
         self.readers = {}
-        paths = sorted(directory.glob("*.safetensors"))
-        if not paths:
-            raise FileNotFoundError(f"no safetensors files in {directory.name}")
-        for path in paths:
+        for path in _default_weight_paths(directory):
             reader = stack.enter_context(safe_open(path, framework="np"))
             for name in reader.keys():
                 if name in self.readers:

@@ -19,7 +19,8 @@ namespace {
 using nlohmann::json;
 
 constexpr std::string_view kMetaspace = "\xe2\x96\x81"; // U+2581
-constexpr double kUnknownPenalty = 10.0;                // tokenizers Unigram K_UNK_PENALTY
+constexpr std::size_t kMaxPieceBytes = 256; // Must match MAX_PIECE_BYTES in tokenizer_asset.py.
+constexpr double kUnknownPenalty = 10.0;    // tokenizers Unigram K_UNK_PENALTY
 constexpr std::size_t kMaxPromptBytes = 1024 * 1024; // 1 MiB prompt ceiling (bounds Viterbi work)
 
 void require(bool condition, const char* message) {
@@ -203,6 +204,7 @@ T5Tokenizer::T5Tokenizer(const char* data, std::size_t size, std::int32_t vocab_
         const auto piece = entry[0].get<std::string>();
         const double score = entry[1].get<double>();
         require(!piece.empty(), "the vocabulary has an empty piece");
+        require(piece.size() <= kMaxPieceBytes, "vocabulary piece exceeds 256 UTF-8 bytes");
         require(std::isfinite(score), "vocabulary score must be finite");
         const auto id = static_cast<std::int32_t>(index);
         require(ids_.emplace(piece, id).second, "the vocabulary has a duplicate piece");
@@ -236,6 +238,7 @@ T5Tokenizer::T5Tokenizer(const char* data, std::size_t size, std::int32_t vocab_
             require(token.contains("id"), "added token missing id");
             const auto content = token.at("content").get<std::string>();
             require(!content.empty(), "an added token is empty");
+            require(content.size() <= kMaxPieceBytes, "added token exceeds 256 UTF-8 bytes");
             require(seen_added.insert(content).second, "duplicate added token");
             const std::int32_t id =
                 require_i32(token.at("id"), "added token id out of range", 0, max_id - 1);
@@ -388,21 +391,18 @@ std::vector<std::int32_t> T5Tokenizer::encode_limited(std::string_view text,
     std::vector<std::int32_t> ids;
     std::size_t segment = 0;
     std::size_t position = 0;
-    // Match added tokens leftmost-longest; stop scanning once the token budget is full.
-    while (position < text.size() && ids.size() < limit) {
-        const AddedToken* match = nullptr;
-        std::size_t match_start = position;
-        std::size_t match_end = position;
+    const auto longest_raw_match = [&](std::size_t start) -> const AddedToken* {
+        const AddedToken* longest = nullptr;
         for (const auto& token : added_) {
-            if (text.compare(position, token.content.size(), token.content) == 0 &&
-                (!token.single_word ||
-                 word_boundary(text, position, position + token.content.size())) &&
-                (match == nullptr || token.content.size() > match->content.size())) {
-                match = &token;
-                match_start = position;
-                match_end = position + token.content.size();
-            }
+            if ((longest == nullptr || token.content.size() > longest->content.size()) &&
+                text.compare(start, token.content.size(), token.content) == 0)
+                longest = &token;
         }
+        return longest;
+    };
+    // Tokenizers selects leftmost-longest raw matches before checking word boundaries.
+    while (position < text.size() && ids.size() < limit) {
+        const auto* match = longest_raw_match(position);
         if (match == nullptr) {
             char32_t code = 0;
             const std::size_t width = utf8_length(text, position, code);
@@ -416,6 +416,12 @@ std::vector<std::int32_t> T5Tokenizer::encode_limited(std::string_view text,
                     break;
             }
             position += width;
+            continue;
+        }
+        std::size_t match_start = position;
+        std::size_t match_end = position + match->content.size();
+        if (match->single_word && !word_boundary(text, match_start, match_end)) {
+            position = match_end;
             continue;
         }
         if (match->lstrip) {
@@ -434,16 +440,9 @@ std::vector<std::int32_t> T5Tokenizer::encode_limited(std::string_view text,
             while (match_end < text.size()) {
                 // Preserve a later literal added token that starts with whitespace (matches
                 // tokenizers).
-                bool starts_added = false;
-                for (const auto& candidate : added_) {
-                    if (text.compare(match_end, candidate.content.size(), candidate.content) == 0 &&
-                        (!candidate.single_word ||
-                         word_boundary(text, match_end, match_end + candidate.content.size()))) {
-                        starts_added = true;
-                        break;
-                    }
-                }
-                if (starts_added)
+                const auto* next = longest_raw_match(match_end);
+                if (next && (!next->single_word ||
+                             word_boundary(text, match_end, match_end + next->content.size())))
                     break;
                 char32_t code = 0;
                 const std::size_t width = utf8_length(text, match_end, code);
