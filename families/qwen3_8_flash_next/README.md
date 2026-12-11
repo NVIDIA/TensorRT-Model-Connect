@@ -84,10 +84,15 @@ wording keeps the same images, video frames, and exact species labels. See
 [issue #2841](https://github.com/NVIDIA/TensorRT-Model-Connect/issues/2841)
 for the reference and native comparisons.
 
-An earlier resident Edge run matched all three original references. Row-cached
-Edge missed the second species name in the original video. The native and
-official checkpoint comparisons do not qualify either Edge mode on the
-revised requests.
+On a GB300, the resident Edge 0.12.1 bundles passed all three revised
+requests with ordinary decoding, embedded MTP (length 4), and DFlash2 chain
+decoding. The speculative runtimes reported verification rounds for every
+request. The native TensorRT fallback passed the same three requests on SM80
+in each of those modes. These are results for the pinned checkpoints, not a
+performance comparison or a claim about other platforms.
+
+The row-cached Edge mode was not qualified by those runs. It missed the
+second species name in an earlier test with the original video prompt.
 
 The native lexical-stage check exercises the production packed-table graph
 against an independent E4M3FN reference with one and three token rows.

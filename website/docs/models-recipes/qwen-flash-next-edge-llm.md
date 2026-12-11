@@ -38,12 +38,10 @@ context does not increase this visual limit. If provider-sized media would
 exceed it, the runtime reports the limit rather than silently resizing or
 dropping content.
 
-On the earlier 0.12.0 integration, a resident Edge run matched the text, image, and ordered-video
-references. The latest native run matched text and image, but answered
-“red panda, panda” instead of “red panda, giant panda” for the video. An
-earlier native run matched all three. Row-cached Edge also missed the last
-animal’s full name. Both routes remain executable; neither is qualified for
-ordered video.
-
-An ordinary run or a passing predictor-component check is not evidence of
-full speculative text, image, or video quality.
+The full-checkpoint tests used three requests: text, a still image, and an
+ordered video. With the resident table on GB300, Edge 0.12.1 matched all three
+references in ordinary, MTP4, and DFlash2 chain decoding. The native fallback
+also matched them on SM80. Each speculative run verified proposals for all
+three requests. These checks do not qualify row-cached Edge execution, other
+platforms, or performance. See the [family validation scope](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/qwen3_8_flash_next/README.md#validation-scope)
+for the earlier row-cached video failure.
