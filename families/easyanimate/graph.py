@@ -76,11 +76,41 @@ class DenoisingGraph(torch.nn.Module):
         ]
 
 
+class GroupNorm(torch.nn.Module):
+    """Export the decoder's FP32 group mean and variance explicitly."""
+
+    def __init__(self, original):
+        super().__init__()
+        self.num_groups = original.num_groups
+        self.epsilon = original.eps
+        self.weight = original.weight
+        self.bias = original.bias
+
+    def forward(self, hidden):
+        groups = hidden.reshape(hidden.shape[0], self.num_groups, -1)
+        centered = groups - groups.mean(-1, keepdim=True)
+        normalized = centered * torch.rsqrt(centered.square().mean(-1, keepdim=True) + self.epsilon)
+        normalized = normalized.reshape(hidden.shape)
+        if self.weight is None:
+            return normalized
+        affine_shape = (1, -1, *((1,) * (hidden.ndim - 2)))
+        return normalized * self.weight.view(affine_shape) + self.bias.view(affine_shape)
+
+
+def lower_group_norms(module):
+    for name, child in list(module.named_children()):
+        if isinstance(child, torch.nn.GroupNorm):
+            setattr(module, name, GroupNorm(child))
+        else:
+            lower_group_norms(child)
+
+
 class DecodeGraph(torch.nn.Module):
     def __init__(self, model):
         super().__init__()
         self.model = model
         self.scale = model.config.scaling_factor
+        lower_group_norms(model)
 
     def forward(self, latents):
         video = self.model.decode(latents / self.scale, return_dict=False)[0]
