@@ -323,10 +323,19 @@ def _materialize_checkpoint_config(
 ) -> Path:
     source = snapshot / safetensors_file
     resolved_source = source.resolve()
+    snapshot_root = snapshot.resolve()
+    blob_root = snapshot_root.parent.parent / "blobs"
     try:
-        resolved_source.relative_to(snapshot.resolve())
+        resolved_source.relative_to(snapshot_root)
     except ValueError as error:
-        raise CiError("checkpoint config source is outside the pinned snapshot") from error
+        try:
+            if not source.is_symlink() or blob_root.is_symlink():
+                raise ValueError
+            resolved_source.relative_to(blob_root.resolve())
+        except ValueError:
+            raise CiError(
+                "checkpoint config source is outside the pinned snapshot cache"
+            ) from error
     try:
         with resolved_source.open("rb") as stream:
             prefix = stream.read(8)
@@ -352,9 +361,19 @@ def _materialize_checkpoint_config(
     overlay = Path(tempfile.mkdtemp(prefix=f"{identity}-", dir=overlay_root))
     for item in snapshot.rglob("*"):
         if item.is_file():
+            resolved_item = item.resolve()
+            try:
+                resolved_item.relative_to(snapshot_root)
+            except ValueError as error:
+                try:
+                    if not item.is_symlink() or blob_root.is_symlink():
+                        raise ValueError
+                    resolved_item.relative_to(blob_root.resolve())
+                except ValueError:
+                    raise CiError("checkpoint file is outside the pinned snapshot cache") from error
             target = overlay / item.relative_to(snapshot)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.symlink_to(item.resolve())
+            target.symlink_to(resolved_item)
     (overlay / "config.json").write_text(json.dumps(config, sort_keys=True), encoding="utf-8")
     return overlay
 
