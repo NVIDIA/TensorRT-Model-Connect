@@ -149,9 +149,14 @@ def build_engine(weights, cfg, *, verbose=False):
         scores = multiply(scores, constant(np.full((1, 1, 1, 1), dim**-0.5)))
         probability = network.add_softmax(scores)
         probability.axes = 1 << 3
+        # Center values before their weighted sum and restore their mean
+        # afterward. The attention probabilities sum to one.
+        value_mean = network.add_reduce(v, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
+        v = network.add_elementwise(v, value_mean, trt.ElementWiseOperation.SUB).get_output(0)
         context = network.add_matrix_multiply(
             probability.get_output(0), trt.MatrixOperation.NONE, v, trt.MatrixOperation.NONE
         ).get_output(0)
+        context = add(context, value_mean)
         context = shuffle(context, (1, heads, length, dim), (0, 2, 1, 3))
         hidden = add(
             hidden, linear(shuffle(context, (1, length, width)), prefix + ".attention.output")
