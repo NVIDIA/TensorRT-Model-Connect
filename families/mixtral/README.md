@@ -2,13 +2,25 @@
 
 This family builds Mixtral sparse mixture-of-experts decoders
 (`ggml-org/stories15M_MOE` in the manifests, `Mixtral-8x7B-Instruct-v0.1` for
-the quantized builds) for `text_generation`: grouped-query attention with RoPE,
+the quantized builds) for `text_continuation`: grouped-query attention with RoPE,
 RMSNorm, and a routed SwiGLU MoE block (8 experts, top-2 routing with
 renormalized softmax weights). Every expert runs for every token and the
-experts the router did not select get a routing weight of 0. Unquantized builds
-use one engine with a prefill profile and a one-token decode profile; quantized
-builds feed one token per step. Precision is fp32, fp16 or bf16, batch 1, with
+experts the router did not select get a routing weight of 0. Single-device unquantized builds
+use a prefill profile and a one-token decode profile. Distributed builds use
+one single-profile engine per rank. Quantized builds also feed one token per
+step. Precision is fp32, fp16 or bf16, batch 1, with
 optional tensor parallelism for unquantized builds.
+
+The public C11 and C++17 SDKs accept raw UTF-8 or an already-tokenized prefix.
+Both return the generated suffix, decoded text and phase timings. Each call
+starts from fresh cache state. A bundle with a recognized chat template can
+format a single user string. A checkpoint without a recognized template uses
+raw text. Positive repetition penalties are accepted for compatibility and
+the native sampler retains its original token scores. It supports temperature, top-k,
+top-p, min-p, a seed and an EOS override. It can also stop when the decoded
+suffix contains a complete boxed answer or a nonempty final-answer marker.
+Generation stops at EOS, its budget or the KV cache boundary. Rebuild older
+`text_generation` bundles for the new Task.
 
 ## Quantization
 

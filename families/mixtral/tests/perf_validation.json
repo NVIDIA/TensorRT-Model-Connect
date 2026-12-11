@@ -3,7 +3,7 @@
     {
       "model": "ggml-org/stories15M_MOE",
       "family": "mixtral",
-      "task": "text_generation",
+      "task": "text_continuation",
       "label": "A4-decode-moe",
       "benchmark": {
         "label": "CPU argmax",

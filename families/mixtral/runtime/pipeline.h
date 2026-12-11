@@ -14,6 +14,8 @@
 #include "families/mixtral/runtime/inference_state.h"
 #include "families/mixtral/runtime/sampler.h"
 #include "families/mixtral/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
@@ -40,7 +42,8 @@ struct MixtralTextGenConfig {
     int32_t num_layers{0};
 };
 
-class MixtralTextGenerationPipeline final : public ITextGeneration {
+class MixtralTextGenerationPipeline final : public internal::IModel,
+                                            public internal::ITextContinuation {
   public:
     MixtralTextGenerationPipeline(std::unique_ptr<ITrtModule> decoder,
                                   std::unique_ptr<MixtralInferenceState> state,
@@ -49,9 +52,9 @@ class MixtralTextGenerationPipeline final : public ITextGeneration {
                                   std::unique_ptr<ITrtModule> prefill,
                                   std::shared_ptr<void> distributed_owner = nullptr);
 
-    // Public API: takes raw text, returns typed result.
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
-    int32_t default_max_new_tokens() const override { return 128; }
+    const char* task() const noexcept override { return internal::ITextContinuation::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
 
     // Token-ID-based generation (for unit tests and internal callers).
     struct GenerationResult {

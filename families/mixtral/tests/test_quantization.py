@@ -217,7 +217,7 @@ def _request(**overrides) -> SimpleNamespace:
         video_num_frames=None,
         max_batch_size=1,
         context_parallel_size=1,
-        task="text_generation",
+        task="text_continuation",
         tensor_parallel_size=1,
         quantization="fp8",
         fp32_layers=(),
