@@ -1089,7 +1089,8 @@ class BpeTokenizer final : public ITokenizer {
         auto& vocab_obj = j["model"]["vocab"];
         size_t vocab_size = vocab_obj.size();
         if (vocab_size > kEncoderVocabularySize)
-            throw std::runtime_error("Invalid tokenizer.json: model.vocab exceeds encoder vocabulary");
+            throw std::runtime_error(
+                "Invalid tokenizer.json: model.vocab exceeds encoder vocabulary");
         mVocab.resize(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
@@ -1144,10 +1145,12 @@ class BpeTokenizer final : public ITokenizer {
             const auto& token_id = tok.at("id");
             if (!text.is_string() || text.get_ref<const std::string&>().empty() ||
                 !token_id.is_number_integer())
-                throw std::runtime_error("Invalid tokenizer.json: added token requires content and an integer ID");
+                throw std::runtime_error(
+                    "Invalid tokenizer.json: added token requires content and an integer ID");
             const auto index = token_id.get<uint64_t>();
             if (index >= kEncoderVocabularySize)
-                throw std::runtime_error("Invalid tokenizer.json: added token ID exceeds encoder vocabulary");
+                throw std::runtime_error(
+                    "Invalid tokenizer.json: added token ID exceeds encoder vocabulary");
             const auto& content = text.get_ref<const std::string&>();
             const auto id = static_cast<int32_t>(index);
 

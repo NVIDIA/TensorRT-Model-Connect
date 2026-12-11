@@ -6,7 +6,6 @@
   "hf_revision": "ac84fc8e1cabb9802e3f4763ca4e5c6a287693ab",
   "bundle": "sana-1024-fp32.bundle",
   "precision": "fp32",
-  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "sana-1024-unguided",

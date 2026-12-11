@@ -17,20 +17,32 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/sana-1600m-1024-fp32.json").read_text())
 
+CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 
-def selected(config, case):
-    models = {name.strip() for raw in config.getoption("--e2e-model") or []
-              for name in raw.split(",") if name.strip()}
-    cases = {name.strip() for raw in config.getoption("--e2e-testcase") or []
-             for name in raw.split(",") if name.strip()}
+def selected(config, case_name):
+    models = {
+        name.strip()
+        for raw in config.getoption("--e2e-model") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
+    cases = {
+        name.strip()
+        for raw in config.getoption("--e2e-testcase") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
     models_file = config.getoption("--e2e-models-file")
     if models_file:
-        models.update(line.strip() for line in Path(models_file).read_text().splitlines()
-                      if line.strip() and not line.lstrip().startswith("#"))
+        models.update(
+            line.strip()
+            for line in Path(models_file).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
     if not models and not cases:
         return os.environ.get("TRTMC_E2E") == "1"
     return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"]})) and (
-        not cases or case["name"] in cases
+        not cases or case_name in cases
     )
 
 
@@ -67,10 +79,11 @@ def reference(checkpoint):
     return pipeline
 
 
-@pytest.mark.parametrize("case", MANIFEST["testcases"], ids=lambda case: case["name"])
-def test_official_checkpoint_e2e(case, request, tmp_path):
-    if not selected(request.config, case):
+@pytest.mark.parametrize("case_name", CASES)
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    if not selected(request.config, case_name):
         pytest.skip("real E2E requires an explicit selection")
+    case = CASES[case_name]
     directory = request.getfixturevalue("checkpoint")
     target = request.getfixturevalue("bundle")
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
