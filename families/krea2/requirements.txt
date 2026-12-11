@@ -1,0 +1,6 @@
+accelerate==1.14.0
+diffusers==0.43.0
+huggingface-hub>=1.32,<2
+transformers==5.22.2
+onnx>=1.18
+onnxscript>=0.3
