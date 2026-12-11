@@ -11,6 +11,7 @@ COLLECTED = {
     INVENTORY: {"slanext"},
     SCHEDULE: {"slanext"},
     "external-case": {"external-family"},
+    "unrelated-case": {"unrelated-family"},
 }
 
 
@@ -43,28 +44,23 @@ def test_selects_slanext_alongside_another_family():
     "case_params", [{"case_name": "external-case"}, {"case": {"name": "external-case"}}]
 )
 def test_selection_counts_unmarked_e2e_case_names_only(monkeypatch, tmp_path, case_params):
-    import json
+    from pathlib import Path
     from types import SimpleNamespace
 
     from families.slanext.tests.test_e2e import _selected
 
     monkeypatch.delenv("TRTMC_E2E", raising=False)
     tests = tmp_path / "external-family" / "tests"
-    manifests = tests / "manifests"
-    manifests.mkdir(parents=True)
-    (manifests / "external.json").write_text(
-        json.dumps(
-            {
-                "name": "external-checkpoint",
-                "hf_id": "org/model",
-                "testcases": [{"name": "external-case"}],
-            }
-        )
-    )
+
+    def forbid_manifest_read(self, pattern):
+        raise AssertionError(f"Unexpected sibling file access: {self / pattern}")
+
+    monkeypatch.setattr(Path, "glob", forbid_manifest_read)
     item = SimpleNamespace(
         path=tests / "test_e2e.py",
         callspec=SimpleNamespace(
-            id="external-case-fp16", params={**case_params, "precision": "fp16"}
+            id="external-case-fp16",
+            params={**case_params, "precision": "fp16", "manifest": {"hf_id": "org/model"}},
         ),
         get_closest_marker=lambda _: None,
     )
@@ -79,6 +75,16 @@ def test_selection_counts_unmarked_e2e_case_names_only(monkeypatch, tmp_path, ca
     selectors["--e2e-model"] = ["slanext,org/model"]
     assert not _selected(request, INVENTORY)
 
+    unrelated_item = SimpleNamespace(
+        path=tmp_path / "unrelated-family" / "tests" / "test_e2e.py",
+        callspec=SimpleNamespace(params={"case_name": "unrelated-case"}),
+    )
+    request.session.items.append(unrelated_item)
+    selectors["--e2e-testcase"] = ["unrelated-case"]
+    with pytest.raises(ValueError, match="unrelated-case"):
+        _selected(request, INVENTORY)
+    request.session.items.pop()
+
     selectors["--e2e-testcase"] = ["fp16"]
     item.get_closest_marker = lambda _: object()
     with pytest.raises(ValueError, match="fp16"):
@@ -90,3 +96,8 @@ def test_unselected_family_does_not_mask_empty_model_case_intersection():
         _selection_decision(
             {"slanext", "unrelated-family"}, {"external-case"}, INVENTORY, COLLECTED, False
         )
+
+
+def test_selected_model_cannot_silently_drop_a_second_requested_case():
+    with pytest.raises(ValueError, match="external-case"):
+        _selection_decision({"slanext"}, {INVENTORY, "external-case"}, INVENTORY, COLLECTED, False)

@@ -20,13 +20,17 @@ CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 
 def _selection_decision(models, testcases, name, collected, enabled):
     identities = {MANIFEST["family"], MANIFEST["name"], MANIFEST["hf_id"]}
-    model_cases = CASES.keys() if models & identities else models & CASES.keys()
     unknown = testcases - collected.keys()
     if unknown:
         raise ValueError(f"Uncollected E2E testcases: {sorted(unknown)}")
-    if model_cases and testcases and not model_cases & testcases:
-        if testcases & CASES.keys() or not all(models & collected[case] for case in testcases):
-            raise ValueError(f"SLANeXt model selection excludes testcases: {sorted(testcases)}")
+    if models and testcases:
+        known_models = identities | CASES.keys() | set().union(*collected.values())
+        # Legacy items may omit foreign manifest aliases from their collection metadata.
+        unresolved_models = models - known_models
+        for case in sorted(testcases):
+            owners = identities | {case} if case in CASES else collected[case]
+            if not models & owners and (case in CASES or not unresolved_models):
+                raise ValueError(f"E2E model selection excludes testcase: {case}")
     return bool(
         (not models or models & (identities | {name}))
         and (not testcases or name in testcases)
@@ -38,14 +42,13 @@ def _names(values):
     return {value.strip() for entries in values for value in entries.split(",") if value.strip()}
 
 
-def _case_model_names(test_path, case_name):
+def _case_model_names(test_path, case_name, manifest):
     names = {case_name, test_path.parent.parent.name}
-    for manifest_path in (test_path.parent / "manifests").glob("*.json"):
-        manifest = json.loads(manifest_path.read_text())
-        if any(case["name"] == case_name for case in manifest.get("testcases", [])):
-            names.update(
-                value for key in ("name", "hf_id") if isinstance(value := manifest.get(key), str)
-            )
+    if isinstance(manifest, dict):
+        for key in ("name", "hf_id"):
+            value = manifest.get(key)
+            if isinstance(value, str):
+                names.add(value)
     return names
 
 
@@ -61,7 +64,7 @@ def _selected(request, name):
         )
     testcases = _names(config.getoption("--e2e-testcase", default=[]) or [])
     collected = {}
-    for item in request.session.items:
+    for item in request.session.items if testcases else ():
         params = getattr(item, "callspec", None)
         if params is not None and (
             item.path.stem.endswith("_e2e") or item.get_closest_marker("e2e") is not None
@@ -70,9 +73,9 @@ def _selected(request, name):
             case = params.params.get("case")
             if not isinstance(case_name, str) and isinstance(case, dict):
                 case_name = case.get("name")
-            if isinstance(case_name, str) and case_name in testcases:
+            if isinstance(case_name, str):
                 collected.setdefault(case_name, set()).update(
-                    _case_model_names(item.path, case_name)
+                    _case_model_names(item.path, case_name, params.params.get("manifest"))
                 )
     return _selection_decision(
         _names(models), testcases, name, collected, os.environ.get("TRTMC_E2E") == "1"
