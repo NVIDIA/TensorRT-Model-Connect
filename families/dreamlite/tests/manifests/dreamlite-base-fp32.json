@@ -6,6 +6,7 @@
   "hf_revision": "a9a0f151ffd99d3c37f3fd0472f5e8f1b31215aa",
   "bundle": "dreamlite.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "dreamlite-bowl",
