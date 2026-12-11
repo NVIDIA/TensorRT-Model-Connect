@@ -16,7 +16,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITokeniz
     : encoder_(std::move(encoder)), tokenizer_(std::move(tokenizer)), config_(config) {
     if (!encoder_ || !encoder_->ok() || !tokenizer_)
         throw std::runtime_error("roberta_prelayernorm requires an engine and tokenizer");
-    if (config.sequence_length < 2 || config.vocab_size <= 0 || config.vocabulary_id.empty())
+    if (config.sequence_length < 2 || config.vocab_size <= 0)
         throw std::invalid_argument("invalid roberta_prelayernorm runtime geometry");
     for (const auto id :
          {config.pad_token_id, config.bos_token_id, config.eos_token_id, config.mask_token_id})

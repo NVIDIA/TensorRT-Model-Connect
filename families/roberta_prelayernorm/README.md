@@ -13,8 +13,9 @@ caller-supplied padding IDs are rejected before inference. Token-ID requests
 include their own special-token framing. Text requests use the checkpoint's
 byte-level BPE tokenizer and add its beginning and ending tokens.
 
-The runtime reports a SHA-256 vocabulary identifier derived from the tokenizer's
-token-to-ID mapping. The original checkpoint requires PyTorch 2.10 or newer and
+The runtime reports the checkpoint's optional `vocabulary_id` from
+`config.json`. An empty ID indicates an unidentified vocabulary. The original
+checkpoint requires PyTorch 2.10 or newer and
 is read with `torch.load(weights_only=True)` on the CPU. A local
 `model.safetensors` file is also accepted. Weights, tokenizer
 assets, plans, and validation outputs are supplied or generated separately;

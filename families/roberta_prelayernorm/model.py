@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -197,8 +196,9 @@ def build(request, writer) -> None:
     token_json["model"].setdefault("type", "BPE")
     if token_json["model"]["type"] != "BPE":
         raise ValueError("roberta_prelayernorm requires its byte-level BPE tokenizer")
-    vocabulary = json.dumps(tokenizer.get_vocab(), sort_keys=True, separators=(",", ":"))
-    vocabulary_id = "sha256:" + hashlib.sha256(vocabulary.encode("utf-8")).hexdigest()
+    vocabulary_id = cfg.get("vocabulary_id", "")
+    if not isinstance(vocabulary_id, str):
+        raise ValueError("roberta_prelayernorm vocabulary_id must be a string")
     writer.set_header(family="roberta_prelayernorm", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", build_engine(load_weights(directory), cfg, sequence_length,
                                                verbose=bool(request.verbose)))
