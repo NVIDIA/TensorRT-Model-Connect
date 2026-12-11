@@ -156,9 +156,13 @@ TiledImage tile_image(Span<const float> rgb, int32_t height, int32_t width) {
     constexpr int32_t longest_edge = 2048;
     constexpr int32_t view_size = 512;
     constexpr int32_t max_input_edge = 32768;
-    if (height <= 0 || width <= 0 || height > max_input_edge || width > max_input_edge ||
-        rgb.size() != static_cast<std::size_t>(height) * width * 3U)
+    if (height <= 0 || width <= 0 || height > max_input_edge || width > max_input_edge)
         throw std::invalid_argument("Invalid V-SPLADE image dimensions");
+    const auto area = static_cast<std::size_t>(height) * width;
+    if (area > kMaxDecodedPixels)
+        throw std::invalid_argument("V-SPLADE image exceeds the decoded pixel limit");
+    if (rgb.size() != area * 3U)
+        throw std::invalid_argument("V-SPLADE RGB buffer size does not match image dimensions");
     if (std::any_of(rgb.begin(), rgb.end(), [](float value) { return !std::isfinite(value); }))
         throw std::invalid_argument("V-SPLADE image pixels must be finite");
     int32_t resized_h, resized_w;

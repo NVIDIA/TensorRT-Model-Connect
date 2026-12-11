@@ -166,6 +166,13 @@ def _run_json(bundle, task, options):
     return payloads[0]
 
 
+def _check_cli_image_limit(bundle, tmp_path):
+    oversized = tmp_path / "oversized-page.png"
+    Image.new("1", (8193, 4096), 1).save(oversized)
+    with pytest.raises(AssertionError, match="exceeds the decoded pixel limit"):
+        _run_json(bundle, "image_to_embedding", ["--image", str(oversized)])
+
+
 def _page(path, portrait):
     image = Image.new("RGB", (754, 2300) if portrait else (512, 640), "white")
     draw = ImageDraw.Draw(image)
@@ -197,6 +204,8 @@ def test_e2e(case_name, checkpoint, host_check, tmp_path):
     mode = case["mode"]
     inputs = {}
     if mode in {"image", "caption"}:
+        if mode == "image":
+            _check_cli_image_limit(bundle, tmp_path)
         path = _page(tmp_path / "records-page.png", portrait=mode == "caption")
         inputs["image"] = path
         caption = "Archive services" if mode == "caption" else ""

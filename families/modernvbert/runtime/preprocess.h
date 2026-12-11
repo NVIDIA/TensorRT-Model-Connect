@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace trtmc::modernvbert {
+inline constexpr std::size_t kMaxDecodedPixels = 32U * 1024U * 1024U;
 struct TiledImage {
     int32_t rows{0}, columns{0};
     std::vector<std::vector<float>> views;

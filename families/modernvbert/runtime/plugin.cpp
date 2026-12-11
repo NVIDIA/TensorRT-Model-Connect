@@ -69,6 +69,11 @@ void check_output(const ITrtModule& plan, const char* name, const std::vector<in
         throw std::runtime_error(std::string("V-SPLADE plan output mismatch: ") + name);
 }
 
+void check_request_text(std::string_view text) {
+    if (text.size() > kMaxRequestTextBytes)
+        throw std::invalid_argument("V-SPLADE text exceeds the request byte limit");
+}
+
 TiledImage prepare(const internal::ImageView& image) {
     if (!image.data || image.format != internal::ImageFormat::Float32 || image.channels != 3 ||
         image.height == 0 || image.width == 0 || image.height > 32768 || image.width > 32768)
@@ -113,6 +118,7 @@ class Pipeline final : public internal::IModel,
     internal::SemanticEmbeddingResult run(const internal::TextToEmbeddingRequest& request,
                                           internal::ConfigView config) override {
         internal::validate_config({}, config);
+        check_request_text(request.text);
         auto ids = tokenizer_.encode(request.text, length_);
         switch (request.role) {
         case internal::EmbeddingRole::Query: {
@@ -140,6 +146,7 @@ class Pipeline final : public internal::IModel,
   private:
     internal::SemanticEmbeddingResult encode_image(const internal::ImageView& image,
                                                    std::string_view text) {
+        check_request_text(text);
         auto tiled = prepare(image);
         std::string prompt = "User:" + image_prompt(tiled.rows, tiled.columns, kImageSequence);
         prompt.append(text);

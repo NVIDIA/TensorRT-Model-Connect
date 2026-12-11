@@ -26,3 +26,7 @@ follow the checkpoint's Idefics3 processor configuration.
 
 Validation compares the public Task results against PyTorch and the pinned
 checkpoint, covering image, joint, text document and query requests.
+
+Image inputs are limited to 32 Mi pixels before tiling. Text requests, including
+image captions, are limited to 1 MiB of UTF-8 before tokenization. Both limits
+apply to native Task calls.

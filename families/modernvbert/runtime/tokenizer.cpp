@@ -547,7 +547,7 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t m
     if (max_tokens < 2) {
         throw std::invalid_argument("modernvbert max_tokens must be at least 2");
     }
-    if (text.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+    if (text.size() > kMaxTokenizerInputBytes) {
         throw std::invalid_argument("modernvbert text exceeds maximum byte length");
     }
 

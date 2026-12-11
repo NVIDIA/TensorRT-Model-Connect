@@ -27,6 +27,24 @@ void expect_rejected(const std::string& serialized, std::string_view expected) {
     throw std::runtime_error("ModernVBERT accepted an invalid tokenizer document");
 }
 
+void check_request_limits(const trtmc::modernvbert::Tokenizer& tokenizer) {
+    using namespace trtmc::modernvbert;
+    try {
+        (void)tile_image({}, 8193, 4096);
+        throw std::runtime_error("The image pixel limit was not enforced");
+    } catch (const std::invalid_argument& error) {
+        if (std::string_view(error.what()).find("decoded pixel limit") == std::string_view::npos)
+            throw;
+    }
+    try {
+        (void)tokenizer.encode(std::string(kMaxTokenizerInputBytes + 1, 'a'), 1536);
+        throw std::runtime_error("The tokenizer input byte limit was not enforced");
+    } catch (const std::invalid_argument& error) {
+        if (std::string_view(error.what()).find("maximum byte length") == std::string_view::npos)
+            throw;
+    }
+}
+
 void check_tokenizer_validation(const std::string& tokenizer_json) {
     expect_rejected(tokenizer_json + std::string(1, '\0') + "trailing text", "raw NUL");
     auto doc = trtmc::modernvbert::parse_object(tokenizer_json);
@@ -73,6 +91,7 @@ int main() {
     const Tokenizer tokenizer(tokenizer_json);
     if (input.value("check_invalid_inputs", false)) {
         check_tokenizer_validation(tokenizer_json);
+        check_request_limits(tokenizer);
         std::cout << "true\n";
         return 0;
     }

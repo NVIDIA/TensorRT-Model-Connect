@@ -13,6 +13,10 @@
 
 namespace trtmc::modernvbert {
 
+inline constexpr std::size_t kMaxRequestTextBytes = 1024U * 1024U;
+// Leave enough space for the largest image prompt that the family generates.
+inline constexpr std::size_t kMaxTokenizerInputBytes = kMaxRequestTextBytes + 16U * 1024U;
+
 class Tokenizer {
   public:
     explicit Tokenizer(std::string_view serialized_json);

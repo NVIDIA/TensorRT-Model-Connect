@@ -233,6 +233,10 @@ def build(request, writer):
     writer.add_bytes("tokenizer.json", tokenizer)
     writer.add_bytes("query_lookup.bin", query_lookup)
     writer.add_json(
+        "image_input_limits.json",
+        {"max_decoded_pixels": 32 * 1024 * 1024, "max_decode_bytes": 512 * 1024 * 1024},
+    )
+    writer.add_json(
         "runtime.json",
         {
             "sequence_length": length,
