@@ -179,12 +179,14 @@ def _run_json(command: list[str], runtime_root: Path, timeout: int) -> dict:
     )
     completed = subprocess.run(
         command,
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
         env=env,
         timeout=timeout,
     )
+    diagnostic = f"stdout: {completed.stdout[-1000:]}\nstderr: {completed.stderr[-1000:]}"
+    assert completed.returncode == 0, f"consumer failed ({completed.returncode}): {diagnostic}"
     payloads = []
     for line in completed.stdout.splitlines():
         start = line.find("{")
@@ -193,7 +195,7 @@ def _run_json(command: list[str], runtime_root: Path, timeout: int) -> dict:
                 payloads.append(json.loads(line[start:]))
             except json.JSONDecodeError:
                 pass
-    assert payloads, f"command returned no JSON: {completed.stdout[-1000:]}"
+    assert payloads, f"consumer returned no JSON: {diagnostic}"
     return payloads[-1]
 
 

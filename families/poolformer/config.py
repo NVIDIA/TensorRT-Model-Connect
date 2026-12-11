@@ -13,6 +13,7 @@ from pathlib import Path
 
 
 _FLOAT32_MAX = float.fromhex("0x1.fffffep+127")
+_INT32_MAX = 2**31 - 1
 _DEFAULT_RESCALE_FACTOR = 1.0 / 255.0
 _DEFAULT_GROUP_NORM_EPS = 1e-5
 
@@ -42,14 +43,14 @@ class Config:
 
 
 def _positive_int(value: object, name: str) -> int:
-    if type(value) is not int or value < 1:
-        raise ValueError(f"PoolFormer requires a positive integer {name}")
+    if type(value) is not int or not 1 <= value <= _INT32_MAX:
+        raise ValueError(f"PoolFormer requires a positive int32 {name}")
     return value
 
 
 def _nonnegative_int(value: object, name: str) -> int:
-    if type(value) is not int or value < 0:
-        raise ValueError(f"PoolFormer requires a non-negative integer {name}")
+    if type(value) is not int or not 0 <= value <= _INT32_MAX:
+        raise ValueError(f"PoolFormer requires a non-negative int32 {name}")
     return value
 
 
@@ -83,12 +84,22 @@ def _stats(processor: dict, key: str) -> list[float]:
 
 def _size_value(value: object, name: str) -> int:
     if isinstance(value, dict):
-        if "shortest_edge" in value:
+        if value.keys() == {"shortest_edge"}:
             return _positive_int(value["shortest_edge"], name)
-        if value.get("height") != value.get("width"):
+        if value.keys() != {"height", "width"}:
+            raise ValueError(f"PoolFormer {name} requires shortest_edge or height and width")
+        height = _positive_int(value["height"], f"{name}.height")
+        width = _positive_int(value["width"], f"{name}.width")
+        if height != width:
             raise ValueError(f"PoolFormer requires square {name}")
-        return _positive_int(value.get("height"), name)
+        return height
     return _positive_int(value, name)
+
+
+def _scaled_dimension(value: float, name: str) -> int:
+    if not 1 <= value < _INT32_MAX + 1:
+        raise ValueError(f"PoolFormer {name} must fit a positive int32")
+    return int(value)
 
 
 def _preprocessing(processor: dict) -> tuple[int, int, list[float], list[float]]:
@@ -103,7 +114,7 @@ def _preprocessing(processor: dict) -> tuple[int, int, list[float], list[float]]
     ):
         if processor.get(flag, True) is not True:
             raise ValueError(f"PoolFormer preprocessing requires {operation}")
-    if processor.get("resample", 3) != 3:
+    if _positive_int(processor.get("resample", 3), "resample") != 3:
         raise ValueError("PoolFormer preprocessing requires bicubic resize (resample=3)")
     rescale = processor.get("rescale_factor", _DEFAULT_RESCALE_FACTOR)
     if type(rescale) not in (int, float) or not math.isclose(
@@ -130,7 +141,7 @@ def _preprocessing(processor: dict) -> tuple[int, int, list[float], list[float]]
         crop_pct = float(crop_pct_raw)
         if not math.isfinite(crop_pct) or crop_pct <= 0.0 or crop_pct > 1.0:
             raise ValueError("PoolFormer crop_pct must lie in (0, 1]")
-        resize_shortest_edge = int(size / crop_pct)
+        resize_shortest_edge = _scaled_dimension(size / crop_pct, "resize shortest edge")
     if resize_shortest_edge < crop_size:
         raise ValueError("PoolFormer resize shortest edge must cover the center crop")
 
@@ -152,7 +163,7 @@ def _labels(metadata: dict) -> list[str]:
     labels = [mapping.get(str(index)) for index in range(len(mapping))]
     if any(not isinstance(label, str) or not label for label in labels):
         raise ValueError("PoolFormer requires consecutive class indices with nonempty labels")
-    if metadata.get("num_labels", len(labels)) != len(labels):
+    if _positive_int(metadata.get("num_labels", len(labels)), "num_labels") != len(labels):
         raise ValueError("PoolFormer num_labels disagrees with id2label")
     return labels
 
@@ -211,7 +222,9 @@ def resolve(model_dir: Path) -> Config:
     patch_sizes = _int_tuple(metadata.get("patch_sizes"), "patch_sizes", num_blocks)
     strides = _int_tuple(metadata.get("strides"), "strides", num_blocks)
     paddings = _int_tuple(metadata.get("padding"), "padding", num_blocks, allow_zero=True)
-    if "num_hidden_layers" in metadata and metadata["num_hidden_layers"] != sum(depths):
+    if _positive_int(metadata.get("num_hidden_layers", sum(depths)), "num_hidden_layers") != sum(
+        depths
+    ):
         raise ValueError("PoolFormer num_hidden_layers must equal sum(depths)")
 
     pool_size = _positive_int(metadata.get("pool_size", 3), "pool_size")
@@ -225,8 +238,7 @@ def resolve(model_dir: Path) -> Config:
     if mlp_ratio <= 0.0:
         raise ValueError("PoolFormer mlp_ratio must be positive")
     for stage, width in enumerate(hidden_sizes):
-        if int(width * mlp_ratio) < 1:
-            raise ValueError(f"PoolFormer stage {stage} intermediate_size must be positive")
+        _scaled_dimension(width * mlp_ratio, f"stage {stage} intermediate_size")
 
     use_layer_scale = metadata.get("use_layer_scale", True)
     if not isinstance(use_layer_scale, bool):

@@ -53,3 +53,12 @@ def test_offline_checkpoint_requires_only_the_builder_files(tmp_path, monkeypatc
     (tmp_path / "model.safetensors").unlink()
     with pytest.raises(AssertionError, match=r"model\.safetensors"):
         test_e2e._model_dir(manifest)
+
+
+@pytest.mark.parametrize("returncode", [0, 2])
+def test_json_consumer_failure_includes_stderr(tmp_path, returncode):
+    script = (
+        f"import sys; print('specific consumer failure', file=sys.stderr); sys.exit({returncode})"
+    )
+    with pytest.raises(AssertionError, match="specific consumer failure"):
+        test_e2e._run_json([sys.executable, "-c", script], tmp_path, 10)
