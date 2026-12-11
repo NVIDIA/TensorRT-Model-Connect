@@ -17,14 +17,14 @@ namespace {
 
 constexpr int32_t kHeadDim = 128;
 
-void validate_int32_scalar_input(ITrtModule& module, const std::string& name) {
+void validate_int32_scalar_input(const ITrtModule& module, const std::string& name) {
     if (!module.has_input(name) || module.tensor_dtype(name) != DType::kInt32 ||
         module.tensor_shape(name) != std::vector<int64_t>{1}) {
         throw std::runtime_error("K2-Horizon native KV input '" + name + "' must be int32 [1]");
     }
 }
 
-void validate_cache_pair(ITrtModule& module, const std::string& cache_name,
+void validate_cache_pair(const ITrtModule& module, const std::string& cache_name,
                          const std::string& present_name,
                          const std::vector<int64_t>& expected_shape) {
     if (!module.has_input(cache_name) || !module.has_output(present_name)) {
@@ -44,7 +44,7 @@ void validate_cache_pair(ITrtModule& module, const std::string& cache_name,
 
 // position_id carries one position per token of the step, so it is rank 1 and
 // dynamic under a multi-token prefill profile.
-void validate_int32_vector_input(ITrtModule& module, const std::string& name) {
+void validate_int32_vector_input(const ITrtModule& module, const std::string& name) {
     if (!module.has_input(name) || module.tensor_dtype(name) != DType::kInt32 ||
         module.tensor_shape(name).size() != 1) {
         throw std::runtime_error("K2-Horizon native KV input '" + name + "' must be int32 [S]");
@@ -125,16 +125,17 @@ K2HorizonKvCache::K2HorizonKvCache(int32_t num_layers, int32_t max_length, int32
     reset();
 }
 
-void K2HorizonKvCache::validate_engine_contract(ITrtModule& module) const {
-    validate_int32_vector_input(module, names_.position_id);
-    validate_int32_scalar_input(module, names_.cache_write_indices);
-    validate_int32_scalar_input(module, names_.key_value_lengths);
+void K2HorizonKvCache::validate_engine_contract(const ITrtModule& module,
+                                                const K2HorizonKvCacheNames& names,
+                                                int32_t kv_heads, int32_t capacity) {
+    validate_int32_vector_input(module, names.position_id);
+    validate_int32_scalar_input(module, names.cache_write_indices);
+    validate_int32_scalar_input(module, names.key_value_lengths);
 
-    const std::vector<int64_t> expected_shape{1, num_kv_heads_, max_length_, kHeadDim};
-    for (int32_t layer = 0; layer < num_layers_; ++layer) {
-        const auto index = static_cast<std::size_t>(layer);
-        validate_cache_pair(module, names_.cache_k[index], names_.present_k[index], expected_shape);
-        validate_cache_pair(module, names_.cache_v[index], names_.present_v[index], expected_shape);
+    const std::vector<int64_t> expected_shape{1, kv_heads, capacity, kHeadDim};
+    for (std::size_t index = 0; index < names.cache_k.size(); ++index) {
+        validate_cache_pair(module, names.cache_k[index], names.present_k[index], expected_shape);
+        validate_cache_pair(module, names.cache_v[index], names.present_v[index], expected_shape);
     }
 }
 
@@ -156,7 +157,7 @@ void K2HorizonKvCache::bind_cache_aliases(ITrtModule& module) {
 void K2HorizonKvCache::bind_to(ITrtModule& module) {
     if (!ok())
         throw std::runtime_error("K2-Horizon native KV cache allocation is incomplete");
-    validate_engine_contract(module);
+    validate_engine_contract(module, names_, num_kv_heads_, max_length_);
     bind_cache_aliases(module);
     bound_ = true;
 }

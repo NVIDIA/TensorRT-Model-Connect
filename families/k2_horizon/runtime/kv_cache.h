@@ -44,8 +44,11 @@ class K2HorizonKvCache : public K2HorizonInferenceState {
     std::size_t device_memory_bytes() const override;
     bool ok() const override;
 
+    static void validate_engine_contract(const ITrtModule& module,
+                                         const K2HorizonKvCacheNames& names, int32_t kv_heads,
+                                         int32_t capacity);
+
   private:
-    void validate_engine_contract(ITrtModule& module) const;
     void bind_cache_aliases(ITrtModule& module);
 
     std::vector<DeviceTensor> cache_k_;
