@@ -19,7 +19,8 @@ class ImageFixture final : public IModel,
                            public ITextToImage,
                            public IImagesTextToImageEdit,
                            public IMaskedImageTextToImage,
-                           public IBatchTextToImage {
+                           public IBatchTextToImage,
+                           public IClassIdToImage {
   public:
     explicit ImageFixture(std::string mode) : mode_(std::move(mode)) {}
     const char* task() const noexcept override { return mode_.c_str(); }
@@ -28,6 +29,8 @@ class ImageFixture final : public IModel,
             return {bind<IEmbeddingToImage>(*this, fields_for(IEmbeddingToImage::kTask))};
         if (mode_ == "single_only")
             return {bind<ITextToImage>(*this, fields_for(ITextToImage::kTask))};
+        if (mode_.find("class_image") == 0)
+            return {bind<IClassIdToImage>(*this, fields_for(IClassIdToImage::kTask))};
         return {bind<ITextToImage>(*this, fields_for(ITextToImage::kTask)),
                 bind<IImagesTextToImageEdit>(*this, fields_for(IImagesTextToImageEdit::kTask)),
                 bind<IMaskedImageTextToImage>(*this, fields_for(IMaskedImageTextToImage::kTask)),
@@ -126,6 +129,19 @@ class ImageFixture final : public IModel,
             }
         }
         return results; // The native-batch marker differs from single run.
+    }
+
+    ImageResult run(const ClassIdToImageRequest& input, ConfigView config) override {
+        const auto level = parse(IClassIdToImage::kTask, config);
+        if (input.class_id > 255)
+            throw std::invalid_argument("fixture class vocabulary has 256 entries");
+        if (mode_ == "class_image_bad_empty")
+            return {};
+        auto result = replay(image(level, static_cast<float>(input.class_id) / 255.0F, 0.125F),
+                             input.initial_latents);
+        if (mode_ == "class_image_bad_shape")
+            result.pixels.pop_back();
+        return result;
     }
 
   private:
