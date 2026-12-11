@@ -374,6 +374,8 @@ class UnigramTokenizer final : public ITokenizer {
         return it != mTokenToId.end() ? it->second : -1;
     }
 
+    std::int32_t eos_id() const noexcept override { return mEosId; }
+
     std::string token_for_id(int32_t id) const override {
         if (id >= 0 && static_cast<size_t>(id) < mIdToToken.size()) {
             return mIdToToken[id];
@@ -448,8 +450,8 @@ class UnigramTokenizer final : public ITokenizer {
 
         for (size_t i = 0; i < vocab.size(); ++i) {
             auto& entry = vocab[i];
-            std::string token = entry[0].get<std::string>();
-            float score = entry[1].get<float>();
+            std::string token = entry.at(0).get<std::string>();
+            float score = entry.at(1).get<float>();
 
             mIdToToken[i] = token;
             mTokenToId[token] = static_cast<int32_t>(i);
@@ -530,13 +532,12 @@ class UnigramTokenizer final : public ITokenizer {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
-            int32_t tok_id = tok.value("id", -1);
-            std::string content = tok.value("content", "");
-            if (tok_id >= 0 && !content.empty()) {
-                if (static_cast<size_t>(tok_id) >= mIdToToken.size()) {
-                    mIdToToken.resize(static_cast<size_t>(tok_id) + 1);
-                    mScores.resize(static_cast<size_t>(tok_id) + 1, 0.0f);
-                }
+            const auto& id = tok.at("id");
+            if (!id.is_number_integer() || id.get<uint64_t>() >= mIdToToken.size())
+                throw std::runtime_error("added token id is outside the text embedding vocabulary");
+            const auto tok_id = id.get<int32_t>();
+            const auto content = tok.at("content").get<std::string>();
+            if (!content.empty()) {
                 mIdToToken[tok_id] = content;
                 mTokenToId[content] = tok_id;
             }

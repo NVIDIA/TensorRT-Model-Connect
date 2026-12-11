@@ -8,6 +8,7 @@
 #include "families/longcat_audio_dit/runtime/sampling.h"
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -39,6 +40,8 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> text, std::unique_ptr<ITrtModule>
         config_.max_text_length != 512 || config_.schedules.size() != 1001)
         throw std::invalid_argument(
             "longcat_audio_dit requires three engines and the published audio profile");
+    if (config_.eos_token_id < 0 || tokenizer_->eos_id() != config_.eos_token_id)
+        throw std::invalid_argument("longcat_audio_dit tokenizer and bundle disagree on EOS");
     for (size_t count = 1; count < config_.schedules.size(); ++count) {
         const auto& schedule = config_.schedules[count];
         if (schedule.time.size() != count || schedule.delta.size() != count)
@@ -76,6 +79,7 @@ internal::AudioResult Pipeline::run(const internal::TextToAudioRequest& request,
         ids.back() = config_.eos_token_id;
     }
     const auto length = static_cast<int64_t>(ids.size());
+    const auto start = std::chrono::steady_clock::now();
     auto condition =
         output(text_->forward({{"input_ids", {ids.data(), {1, length}, DType::kInt32}}}),
                "conditioning", ids.size() * 768);
@@ -110,6 +114,8 @@ internal::AudioResult Pipeline::run(const internal::TextToAudioRequest& request,
             throw std::runtime_error("longcat_audio_dit waveform is nonfinite");
     result.sample_rate = 24000;
     result.channels = 1;
+    result.inference_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     return result;
 }
 } // namespace trtmc::longcat_audio_dit

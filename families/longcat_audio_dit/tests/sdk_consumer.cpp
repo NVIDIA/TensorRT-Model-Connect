@@ -24,12 +24,16 @@ int main(int argc, char** argv) {
                                 {"seed", input.at("seed").get<int64_t>()}});
         const auto samples = result.samples();
         std::ofstream raw(std::string(argv[4]) + ".f32", std::ios::binary);
+        raw.exceptions(std::ios::badbit | std::ios::failbit);
         raw.write(reinterpret_cast<const char*>(samples.data()), samples.size() * sizeof(float));
-        std::ofstream(argv[4]) << nlohmann::json{
-            {"sample_rate", result.sample_rate()},
-            {"channels", result.channels()},
-            {"frames",
-             result.frame_count()}}.dump();
+        raw.close();
+        std::ofstream metadata(argv[4]);
+        metadata.exceptions(std::ios::badbit | std::ios::failbit);
+        metadata << nlohmann::json{{"sample_rate", result.sample_rate()},
+                                   {"channels", result.channels()},
+                                   {"frames", result.frame_count()}}
+                        .dump();
+        metadata.close();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
