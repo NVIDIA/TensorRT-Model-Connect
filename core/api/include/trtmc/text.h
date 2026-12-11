@@ -141,6 +141,30 @@ typedef struct {
                                                trtmc_text_result_view_v1*, trtmc_error**);
 } trtmc_batch_text_continuation_api_v1;
 
+/* Borrowed sequence and optional aligned structural alphabet. The family owns
+ * accepted symbols, encodings, length limits, alignment and absent-structure
+ * behavior. No tokenizer or biological interpretation lives in shared code. */
+typedef struct {
+    trtmc_string_view amino_acids;
+    uint32_t has_structure;               /* Exactly zero or one. */
+    trtmc_string_view structure_encoding; /* Read only when present, then nonempty. */
+    trtmc_string_view structure_tokens;   /* Read only when present. */
+} trtmc_protein_sequence_v1;
+typedef struct {
+    trtmc_protein_sequence_v1 protein;
+    trtmc_string_view prompt;
+} trtmc_protein_text_to_text_request_v1;
+
+#define TRTMC_TASK_PROTEIN_TEXT_TO_TEXT "protein_text_to_text"
+
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_protein_text_to_text_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_text_result_view_v1*,
+                                          trtmc_error**);
+} trtmc_protein_text_to_text_api_v1;
+
 #ifdef __cplusplus
 }
 #endif

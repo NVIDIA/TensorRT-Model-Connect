@@ -1,0 +1,30 @@
+{
+  "name": "evolla-10b-fp32",
+  "family": "evolla",
+  "task": "protein_text_to_text",
+  "hf_id": "westlake-repl/Evolla-10B-hf",
+  "hf_revision": "ca9a046b9106bd7a7c23de020f1b950f42554ad1",
+  "bundle": "evolla.bundle",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "evolla-insulin",
+      "amino_acids": "MALWMRLLPLLALLALWGPDPAAAFVNQHLCGSHLVEALYLVCGERGFFYTPKTRREAEDLQVGQVELGGGPGAGSLQPLALEGSLQKRGIVEQCCTSICSLYQLENYCN",
+      "prompt": "What is the function of this protein?",
+      "max_new_tokens": 48,
+      "structure": false,
+      "expected_text": "This protein, which is a member of the insulin family, plays a pivotal role in regulating blood glucose levels within the organism. Its primary function is to decrease blood glucose concentration by facilitating the uptake of glucose into cells. This action is crucial for",
+      "premerge": true
+    },
+    {
+      "name": "evolla-lysozyme",
+      "amino_acids": "KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL",
+      "prompt": "What activity is associated with this protein?",
+      "max_new_tokens": 48,
+      "structure": true,
+      "expected_text": "This protein is associated with a multifaceted activity profile, primarily centered around its role in the immune defense of the organism it is found in. Its key activities include:\n\n1. **Bacteriolytic Function**: The protein exhibits bacter",
+      "premerge": true
+    }
+  ]
+}

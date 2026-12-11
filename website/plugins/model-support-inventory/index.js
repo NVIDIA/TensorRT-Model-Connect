@@ -138,6 +138,7 @@ const TASKS = {
   tool_speech_dialogue: ['Speech dialogue with tools', 'Audio', null, null],
 
   images_text_to_text: ['Images and text to text', 'Multimodal', 'image-text-to-text', 'run'],
+  protein_text_to_text: ['Protein and text to text', 'Biology', null, null],
   video_text_to_text: ['Video and text to text', 'Multimodal', 'video-text-to-text', null],
   image_video_text_to_text: ['Image, video and text to text', 'Multimodal', null, null],
   audio_text_to_text: ['Audio and text to text', 'Multimodal', 'audio-text-to-text', null],
