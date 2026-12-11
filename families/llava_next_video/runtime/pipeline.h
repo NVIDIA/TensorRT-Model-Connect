@@ -4,8 +4,9 @@
  */
 #pragma once
 #include "families/llava_next_video/runtime/tokenizer.h"
+#include "trtmc/internal/language.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <mutex>
 namespace trtmc::llava_next_video {
@@ -14,11 +15,13 @@ struct Config {
     bool indexed_video_positions{true};
     std::vector<float> mean, standard_deviation;
 };
-class Pipeline final : public IVideoLanguageGeneration {
+class Pipeline final : public internal::IModel, public internal::IVideoTextToText {
   public:
     Pipeline(std::unique_ptr<ITrtModule>, std::unique_ptr<ITrtModule>, Tokenizer, Config);
-    TextResult generate_video(const std::string&, Span<const VideoFrameView>,
-                              const TextGenerationConfig& = {}) override;
+    const char* task() const noexcept override { return internal::IVideoTextToText::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::VideoTextToTextRequest& request,
+                   internal::ConfigView config) override;
 
   private:
     std::mutex generation_mutex_;
