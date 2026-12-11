@@ -141,7 +141,7 @@ def test_flux2_klein_pipeline_resolves_to_flux(tmp_path: Path) -> None:
     family, support = resolve_family(load_model_metadata(tmp_path))
 
     assert family == "flux"
-    assert support.default_task == "image_generation"
+    assert support.default_task == "text_to_image"
 
 
 def test_load_weights_records_model_index_for_the_distilled_check(tmp_path: Path) -> None:

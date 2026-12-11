@@ -5,6 +5,7 @@
 
 #pragma once
 #include "families/flux/runtime/flux_diffusion_types.h"
+#include "plan_sections.h"
 #include "plugin_helpers.h"
 #include "preprocessor_weights_helpers.h"
 
@@ -25,7 +26,7 @@ struct DiffusionParts {
 };
 
 DiffusionParts load_diffusion_parts(IBackend* backend, const BundleReader& bundle,
-                                    const std::string& json,
+                                    const std::string& json, const flux::PlanSections& plans,
                                     const ModuleCreateOptions& options = {},
                                     const std::string& denoiser_section_name = "denoiser.plan",
                                     const ModuleCreateOptions* denoiser_options = nullptr);

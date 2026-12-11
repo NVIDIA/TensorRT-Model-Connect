@@ -132,5 +132,5 @@ def test_cp4_manifest_uses_direct_parallel_fields() -> None:
     assert manifest["family"] == "flux"
     assert manifest["tensor_parallel_size"] == 1
     assert manifest["context_parallel_size"] == 4
-    assert manifest["task"] == "image_generation"
+    assert manifest["task"] == "text_to_image"
     assert [case["name"] for case in manifest["testcases"]] == [manifest["name"]]

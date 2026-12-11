@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -206,19 +207,21 @@ class _FluxModel:
                 raise NotImplementedError(
                     "FLUX Ulysses context parallelism is supported for FLUX.1 only"
                 )
-            return self._build_flux2_components(
-                model_dir,
-                config,
-                weights,
-                tc=tc,
-                verbose=verbose,
-                fp8_scales=fp8_scales,
-                nvfp4_checkpoint=nvfp4_checkpoint,
-                precision=precision,
-                build_timing=build_timing,
-                parallel_config=parallel_config,
-                max_batch_size=max_batch_size,
-            )
+            with tempfile.TemporaryDirectory(prefix="flux-plans-") as spill_dir:
+                return self._build_flux2_components(
+                    model_dir,
+                    config,
+                    weights,
+                    tc=tc,
+                    spill_dir=spill_dir,
+                    verbose=verbose,
+                    fp8_scales=fp8_scales,
+                    nvfp4_checkpoint=nvfp4_checkpoint,
+                    precision=precision,
+                    build_timing=build_timing,
+                    parallel_config=parallel_config,
+                    max_batch_size=max_batch_size,
+                )
 
         return self._build_flux1_components(
             model_dir,
@@ -510,6 +513,7 @@ class _FluxModel:
         weights: WeightDict,
         *,
         tc: dict,
+        spill_dir: str,
         precision: str = "fp32",
         verbose: bool = False,
         fp8_scales: dict | None = None,
@@ -534,7 +538,6 @@ class _FluxModel:
         from .flux2_dit_builder import build_flux2_dit_engine, load_flux2_dit_weights
         from .quantization import load_flux2_dit_weights_nvfp4
         from .flux2_dit_tp_builder import build_flux2_dit_engine as build_flux2_dit_tp_engine
-        from .flux_vae_builder import build_flux_vae_decoder_engine
         from .parallel import normalize_parallel_config
 
         parallel = normalize_parallel_config(parallel_config)
@@ -631,7 +634,6 @@ class _FluxModel:
 
         import gc
         import os
-        import tempfile
 
         dit_plan = None
         _dit_tmp = None
@@ -660,9 +662,10 @@ class _FluxModel:
                         fp8_scales=fp8_scales,
                         parallel_config=parallel.for_rank(rank),
                     )
-                    rank_tmp = tempfile.NamedTemporaryFile(suffix=f".rank{rank}.plan", delete=False)
-                    rank_tmp.write(rank_plan)
-                    rank_tmp.close()
+                    with tempfile.NamedTemporaryFile(
+                        dir=spill_dir, suffix=f".rank{rank}.plan", delete=False
+                    ) as rank_tmp:
+                        rank_tmp.write(rank_plan)
                     _dit_rank_tmps[rank] = rank_tmp.name
                     rank_plan = None  # type: ignore[assignment]
                     gc.collect()
@@ -687,9 +690,8 @@ class _FluxModel:
         # Spill the large DiT plan before building the remaining components so
         # only one TensorRT component build holds plan bytes at a time.
         if not parallel.enabled:
-            _dit_tmp = tempfile.NamedTemporaryFile(suffix=".plan", delete=False)
-            _dit_tmp.write(dit_plan)
-            _dit_tmp.close()
+            with tempfile.NamedTemporaryFile(dir=spill_dir, suffix=".plan", delete=False) as _dit_tmp:
+                _dit_tmp.write(dit_plan)
             dit_plan = None  # type: ignore[assignment]
         gc.collect()
 
@@ -734,9 +736,8 @@ class _FluxModel:
                 )
             text_encoders.append((te_spec["kind"], mistral_plan))
 
-            _te_tmp = tempfile.NamedTemporaryFile(suffix=".plan", delete=False)
-            _te_tmp.write(text_encoders[0][1])  # write plan bytes
-            _te_tmp.close()
+            with tempfile.NamedTemporaryFile(dir=spill_dir, suffix=".plan", delete=False) as _te_tmp:
+                _te_tmp.write(text_encoders[0][1])
             text_encoders[0] = (text_encoders[0][0], None)  # release bytes
             mistral_weights = None  # type: ignore[assignment]
             mistral_plan = None  # type: ignore[assignment]
@@ -745,6 +746,8 @@ class _FluxModel:
         # 3. VAE decoder (32 latent ch → 3ch image at 8x upsampling)
         # Use identity scaling (1.0/0.0) since BN denorm is handled in C++ runtime
         t0 = time.perf_counter()
+        from .flux_vae_builder import build_flux_vae_decoder_engine
+
         vae_plan = build_flux_vae_decoder_engine(
             vae_dir,
             latent_channels=vae_latent_channels,
@@ -1116,6 +1119,24 @@ def _clip_tokenizer_bytes(directory: Path) -> bytes:
     return tokenizer.backend_tokenizer.to_str().encode("utf-8")
 
 
+_PLAN_PART_BYTES = 64 * 1024 * 1024
+_MAX_PLAN_PARTS = 4096
+
+
+def _write_plan(
+    writer: BundleWriter, name: str, plan: bytes | memoryview, part_lengths: dict[str, int] | None
+) -> None:
+    if part_lengths is not None:
+        data = memoryview(plan).cast("B")
+        if _PLAN_PART_BYTES < len(data) <= _PLAN_PART_BYTES * _MAX_PLAN_PARTS:
+            # The bundle writer releases one staged section after copying it to the final output.
+            for index, start in enumerate(range(0, len(data), _PLAN_PART_BYTES)):
+                writer.add_bytes(f"{name}.part.{index}", data[start:start + _PLAN_PART_BYTES])
+            part_lengths[name] = len(data)
+            return
+    writer.add_bytes(name, plan)
+
+
 def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one FLUX image-generation bundle."""
     if request.mtp_seq_len is not None:
@@ -1129,9 +1150,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.video_num_frames is not None:
         raise NotImplementedError("flux does not support video_num_frames")
 
-    if request.task not in {"image_generation", "image_generation_batch"}:
-        raise ValueError("flux supports image_generation and image_generation_batch")
-    if (request.task == "image_generation_batch") != (request.max_batch_size > 1):
+    if request.task not in {"text_to_image", "batch_text_to_image", "image_generation", "image_generation_batch"}:
+        raise ValueError("unsupported FLUX image generation Task")
+    if (request.task in {"batch_text_to_image", "image_generation_batch"}) != (request.max_batch_size > 1):
         raise ValueError(
             "FLUX task=image_generation_batch requires max_batch_size>1; "
             "task=image_generation requires max_batch_size=1"
@@ -1160,6 +1181,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     model = _FluxModel()
     weights = model.load_weights(str(model_dir), config)
     is_flux2 = _is_flux2(weights.get("_transformer_config", {}))
+    if request.task == "batch_text_to_image" and is_flux2:
+        raise ValueError("FLUX.2 builds a fixed single-image denoiser; use text_to_image with max_batch_size=1")
     nvfp4_checkpoint = None
     if request.quantization in {None, "none"}:
         fp8_scales = None
@@ -1190,8 +1213,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     )
 
     writer.set_header(family="flux", task=request.task, backend=request.backend)
+    part_lengths = {} if is_flux2 and request.task == "text_to_image" and not parallel.distributed else None
     for index, (_name, plan) in enumerate(components["text_encoders"]):
-        writer.add_bytes(f"text_encoder.{index}.plan", plan)
+        _write_plan(writer, f"text_encoder.{index}.plan", plan, part_lengths)
     if parallel.cp_enabled:
         writer.add_bytes("denoiser.cp.plan", components["denoiser"])
     elif parallel.enabled:
@@ -1199,8 +1223,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         for rank in range(parallel.tp_size):
             writer.add_bytes(f"denoiser.rank{rank}.plan", plans[rank])
     else:
-        writer.add_bytes("denoiser.plan", components["denoiser"])
-    writer.add_bytes("vae.plan", components["vae_decoder"])
+        _write_plan(writer, "denoiser.plan", components["denoiser"], part_lengths)
+    _write_plan(writer, "vae.plan", components["vae_decoder"], part_lengths)
     writer.add_bytes("preprocessor.weights", components["preprocessor_weights"])
 
     tokenizer_suffix = [] if is_flux2 else [1]
@@ -1223,6 +1247,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             "tokenizer_suffix_ids": tokenizer_suffix,
         }
     )
+    if part_lengths:
+        runtime["plan_chunks_v1"] = {"part_bytes": _PLAN_PART_BYTES, "lengths": part_lengths}
     writer.add_json("runtime.json", runtime)
 
 
