@@ -560,9 +560,27 @@ int main(int argc, char** argv) {
             },
             TRTMC_INTERNAL_ERROR,
             "nonempty point masks cannot omit their required learned quality");
-        check(model.tasks().size() == 15 && model.supports<trtmc::ImagesToKeypointMatches>() &&
+        check(model.tasks().size() == 16 && model.supports<trtmc::ImageToRelativeDepth>() &&
+                  model.supports<trtmc::ImagesToKeypointMatches>() &&
                   model.supports<trtmc::ImageMaskExemplarToSemanticSegmentation>(),
-              "all fifteen perception contracts are explicitly advertised by fixture");
+              "all sixteen perception contracts are explicitly advertised by fixture");
+        auto depth = trtmc::Model::load(full.string(), options)
+                         .task<trtmc::ImageToRelativeDepth>()
+                         .run({image});
+        check(depth.view().depth.count == 6 && depth.view().depth.rows == 2 &&
+                  depth.view().depth.columns == 3 && depth.view().depth.data[5] == -4.25F,
+              "relative depth preserves signed scores and outlives the model");
+        for (const auto* mode : {"misaligned_depth", "nonfinite_depth", "truncated_depth"}) {
+            const auto file = root / (std::string(mode) + ".bundle");
+            bundle(file, mode);
+            rejects(
+                [&] {
+                    trtmc::Model::load(file.string(), options)
+                        .task<trtmc::ImageToRelativeDepth>()
+                        .run({image});
+                },
+                TRTMC_INTERNAL_ERROR, "invalid family relative depth map");
+        }
         masks_and_geometry(model, image);
         required_mask_outputs(root, options, image);
         pose(model);

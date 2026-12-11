@@ -40,6 +40,17 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE
 )
 
 if(TRTMC_BUILD_TESTS)
+  foreach(language IN ITEMS c cpp)
+    add_executable(test_dpt_sdk_${language}
+      ${PROJECT_SOURCE_DIR}/families/dpt/tests/sdk_consumer.${language}
+    )
+    target_link_libraries(test_dpt_sdk_${language} PRIVATE trtmc_c)
+    set_target_properties(test_dpt_sdk_${language} PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+  endforeach()
+  add_dependencies(trtmc_model_dpt test_dpt_sdk_c test_dpt_sdk_cpp)
+
   add_executable(test_dpt_image_ops
     ${PROJECT_SOURCE_DIR}/families/dpt/tests/cpp/test_image_ops.cpp
     image_ops.cpp
@@ -78,4 +89,5 @@ if(TRTMC_BUILD_TESTS)
     NAME dpt_pipeline
     COMMAND test_dpt_pipeline
   )
+  set_tests_properties(dpt_image_ops dpt_pipeline PROPERTIES LABELS "cpu")
 endif()

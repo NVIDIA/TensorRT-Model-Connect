@@ -260,6 +260,16 @@ migration preserves its existing workload and tests; a newly introduced
 application workload is a separate frontend change. See
 [Add a Model Family](../extend/add-model-family.md) for the family-only checklist.
 
+### Monocular relative depth
+
+A bundle that advertises `image_to_relative_depth` v1.0 accepts one contiguous
+RGB image. The public C table `trtmc_image_to_relative_depth_api_v1` and C++
+`model.task<trtmc::ImageToRelativeDepth>()` expose the same operation. The result
+owns a row-major float32 matrix with the original image height and width. Larger scores
+indicate nearer points within that image. Scale and offset are uncalibrated, and
+finite scores may be negative. Keep the result alive while reading the matrix. The `depth` CLI command and benchmark operation
+return the same raster, height and width.
+
 ### Existing object-detection bundles
 
 Bundles whose header task is `object_detection` expose the existing

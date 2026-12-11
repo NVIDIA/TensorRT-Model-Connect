@@ -503,6 +503,8 @@ tasks:
   monocular_depth:
     absolute: [depth_parity]
     performance: {output_grader: parity_numeric}
+  image_to_relative_depth:
+    performance: {output_grader: parity_numeric}
   points_to_semantic_segmentation:  # the family's reference prepares the checkpoint (reference.prepare)
     absolute: [s3dis_area5]
     performance: {output_grader: parity_labels}

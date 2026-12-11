@@ -154,6 +154,7 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "video_to_token_features": ("encode_video", 10, 100),
     "text_prediction_positions_to_token_scores": ("masked_positions", 10, 100),
     "masked_text_to_token_scores": ("token_scores", 50, 500),
+    "image_to_relative_depth": ("depth", 50, 500),
     "monocular_depth": ("depth", 50, 500),
     "points_to_semantic_segmentation": ("segment_points", 50, 500),
     "points_to_embedding": ("embed_points", 10, 100),
@@ -239,7 +240,7 @@ def resolve_task_case(
             "text_summarization", "text_translation", "images_text_to_text", "series_to_point_forecast",
             "series_to_quantile_forecast", "series_to_point_and_quantile_forecast",
             "series_to_regression_distribution", "series_to_regression_values", "image_to_metric_geometry",
-            "image_to_boxes", "molecular_document_to_structure",
+            "image_to_relative_depth", "image_to_boxes", "molecular_document_to_structure",
             "image_state_action_queue",
             "text_to_audio", "text_to_speech", "streaming_text_to_speech",
             "speech_to_speech_response", "speech_transcription", "speech_translation",
@@ -389,7 +390,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         if not isinstance(prompt, str) or not prompt:
             raise BenchmarkError("masked token scores require a prompt or text")
         return {"prompt": prompt}
-    if task == "monocular_depth":
+    if task in {"monocular_depth", "image_to_relative_depth"}:
         return {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image")}
     if task == "images_state_text_to_action_chunk":
         return _recorded_frame_request(case, root)

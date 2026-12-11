@@ -3,7 +3,7 @@
 This family builds the Transformers DPT-Hybrid depth model
 (`DPTForDepthEstimation` with `is_hybrid: true`, as in
 [`Intel/dpt-hybrid-midas`](https://huggingface.co/Intel/dpt-hybrid-midas)) as one
-TensorRT engine for the `monocular_depth` task. A BiT ResNet stem and three
+TensorRT engine for the `image_to_relative_depth` task. A BiT ResNet stem and three
 bottleneck stages feed a ViT-B/16 encoder; the DPT neck fuses BiT stages 1-2
 with two ViT layers, and the head predicts relative inverse depth (MiDaS units,
 larger is nearer) for every pixel of the input image.
@@ -21,13 +21,19 @@ Accuracy). Batch is 1. The checkpoint ships only `pytorch_model.bin`, so the
 build needs torch 2.10 or later (earlier versions can run code from a crafted file
 even with `weights_only=True`); it is read with `weights_only=True`.
 
+Public C11 and C++17 callers select `image_to_relative_depth` v1.0. It takes one
+interleaved RGB image (UInt8 in [0, 255] or Float32 in [0, 1]) and returns
+an owned [H, W] map on the original image grid. Larger MiDaS scores indicate nearer points.
+The task has no per-request configuration, batching or streaming. Rebuild
+bundles whose primary task is `monocular_depth` before using this runtime.
+
 ## Image pipeline
 
 The family reproduces the checkpoint's `DPTImageProcessor` and
 `post_process_depth_estimation` in C++:
 
-- The input (RGB float32 in `[0, 1]`) is taken back to its 8-bit samples and
-  resized to 384x384 with Pillow 13's bilinear filter (fixed-point, two passes,
+- Float32 RGB input is rounded back to 8-bit samples. UInt8 RGB input already
+  contains those samples. Both are resized to 384x384 with Pillow 13's bilinear filter (fixed-point, two passes,
   the vertical pass first when the height shrinks more than twice as much as the
   width), then rescaled by 1/255 and normalized with mean and std 0.5. On the
   test image, in landscape and portrait orientation, the engine input is
@@ -120,9 +126,10 @@ against 4.5e-4 for fp16. No build gave a non-finite value.
 ## Tests
 
 ```sh
-cmake --build build --target test_dpt_image_ops test_dpt_pipeline
+cmake --build build --target trtmc trtmc_backend_trt trtmc_model_dpt test_dpt_image_ops test_dpt_pipeline
 ctest --test-dir build --output-on-failure -R '^dpt_'
-PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest families/dpt/tests --e2e-model dpt -q
+TRTMC_BINARY="$PWD/build/trtmc" TRTMC_RUNTIME_ROOT="$PWD/build" TRTMC_NATIVE_BUILD_DIR="$PWD/build" \
+  PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest families/dpt/tests --e2e-model dpt -q
 ```
 
 `test_dpt_image_ops` checks the resize against Pillow byte for byte, the whole
@@ -130,7 +137,12 @@ preprocessing against `DPTImageProcessor` bit for bit, and the bicubic resize
 against torch, with goldens from `tests/cpp/generate_image_ops_goldens.py`.
 `test_dpt_pipeline` checks, with a stand-in engine, that the runtime refuses a
 malformed `runtime.json`, an engine whose inputs or outputs differ from it, and
-a non-finite depth map. `tests/test_support.py` covers identity, the default
+a non-finite depth map. The checkpoint E2E also runs both standalone SDK consumers.
+The C11 consumer sends UInt8 RGB, and the C++17 consumer sends normalized Float32
+RGB. The C11 consumer releases its model handle before reading the result. The
+C++17 result retains its model after the caller’s model wrapper goes out of scope.
+Both compare the full raster against the same official reference and thresholds as the CLI.
+`tests/test_support.py` covers identity, the default
 task, the resolved geometry, every refused configuration value and the E2E case
 selection. `tests/test_graph.py` checks on the GPU that the attention scales Q
 before the score product, and runs it in fp16 on scores whose unscaled product
