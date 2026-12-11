@@ -85,6 +85,11 @@ def build(request, writer):
         raise ValueError("CWM requires a CwmForCausalLM checkpoint")
     config = CwmConfig.from_dict(raw)
     config._attn_implementation = "eager"
+    rope_type = (config.rope_parameters or {}).get("rope_type", "default")
+    if rope_type in {"dynamic", "longrope"}:
+        raise NotImplementedError("CWM requires sequence-independent rotary embeddings")
+    if config.mlp_bias or getattr(config, "attention_bias", False):
+        raise NotImplementedError("CWM requires bias-free decoder projections")
     length = request.max_sequence_length or 64
     if not 2 <= length <= min(512, config.max_position_embeddings):
         raise ValueError("CWM requires 2 to 512 context tokens within checkpoint limits")

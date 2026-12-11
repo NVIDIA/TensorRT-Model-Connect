@@ -22,8 +22,11 @@ int main(int argc, char** argv) {
         auto result = model.task<trtmc::TextContinuation>().run(
             request, {{"max_new_tokens", input.at("max_new_tokens").get<int64_t>()}});
         const auto ids = result.token_ids();
-        std::ofstream(argv[4])
-            << nlohmann::json(std::vector<int32_t>(ids.begin(), ids.end())).dump();
+        std::ofstream output(argv[4]);
+        output << nlohmann::json(std::vector<int32_t>(ids.begin(), ids.end())).dump();
+        output.close();
+        if (!output)
+            throw std::runtime_error("cannot write CWM response");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
