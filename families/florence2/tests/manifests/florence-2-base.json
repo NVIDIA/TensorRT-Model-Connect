@@ -1,0 +1,18 @@
+{
+  "name": "florence-2-base",
+  "hf_id": "microsoft/Florence-2-base",
+  "hf_revision": "5ca5edf5bd017b9919c05d08aebef5e4c7ac3bac",
+  "bundle": "florence-2-base.bundle",
+  "family": "florence2",
+  "task": "images_text_to_text",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 32,
+  "testcases": [
+    {
+      "name": "florence-2-base-caption",
+      "premerge": false,
+      "test_images": ["data/street.jpeg", "data/person.jpg"]
+    }
+  ]
+}
