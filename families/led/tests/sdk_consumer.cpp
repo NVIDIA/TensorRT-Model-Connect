@@ -6,6 +6,7 @@
 #include "families/led/runtime/tokenizer.h"
 #include "trtmc/trtmc.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -26,7 +27,19 @@ int main(int argc, char** argv) {
         trtmc::LoadOptions options;
         options.runtime_root = argv[2];
         auto task = trtmc::Model::load(argv[1], options).task<trtmc::ConditionalTextGeneration>();
-        auto data = trtmc::Bundle::open(argv[1]).read_section("tokenizer.json");
+        auto bundle = trtmc::Bundle::open(argv[1]);
+        const auto runtime_section = bundle.read_section("runtime.json");
+        const auto runtime_bytes = runtime_section.bytes();
+        const auto runtime = nlohmann::json::parse(runtime_bytes.begin(), runtime_bytes.end());
+        const auto fields = task.config_fields();
+        const auto budget = std::find_if(fields.begin(), fields.end(), [](const auto& field) {
+            return field.name == "max_new_tokens";
+        });
+        if (budget == fields.end() || !budget->default_value ||
+            budget->default_value->get<std::int64_t>() !=
+                std::min(16, runtime.at("max_decode_length").get<int>()))
+            throw std::runtime_error("LED SDK default disagrees with the decoder profile");
+        auto data = bundle.read_section("tokenizer.json");
         const auto bytes = data.bytes();
         auto tokenizer = trtmc::led::CreateBpeTokenizer(reinterpret_cast<const char*>(bytes.data()),
                                                         bytes.size(), true);
@@ -50,6 +63,15 @@ int main(int argc, char** argv) {
             throw std::runtime_error("LED accepted cache overflow");
         } catch (const trtmc::Error& error) {
             if (error.code() != TRTMC_INVALID_CONFIG)
+                throw;
+        }
+        try {
+            const auto source_length = runtime.at("max_source_length").get<std::size_t>();
+            // The checkpoint's <mask> consumes leading whitespace during tokenization.
+            (void)task.run({std::string(128 * source_length, ' ') + "<mask>"});
+            throw std::runtime_error("LED accepted an oversized raw source");
+        } catch (const trtmc::Error& error) {
+            if (error.code() != TRTMC_INVALID_ARGUMENT)
                 throw;
         }
         const auto& first = requests.at(0);
