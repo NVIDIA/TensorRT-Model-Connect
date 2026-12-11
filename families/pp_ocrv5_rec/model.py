@@ -34,9 +34,9 @@ def build(request, writer):
     if (processor["size"] != {"height": 48, "width": 320}
             or processor["pad_size"] != {"height": 48, "width": 320}
             or processor.get("resample", 2) != 2
-            or processor.get("image_mean") != [0.5] * 3
-            or processor.get("image_std") != [0.5] * 3
-            or not math.isclose(processor.get("rescale_factor", 0.0), 1 / 255)
+            or processor.get("image_mean", [0.5] * 3) != [0.5] * 3
+            or processor.get("image_std", [0.5] * 3) != [0.5] * 3
+            or not math.isclose(processor.get("rescale_factor", 1 / 255), 1 / 255)
             or any(processor.get(key) is not True for key in
                    ("do_resize", "do_rescale", "do_convert_rgb", "do_normalize", "do_pad"))):
         raise NotImplementedError("pp_ocrv5_rec requires the published image preprocessing")
