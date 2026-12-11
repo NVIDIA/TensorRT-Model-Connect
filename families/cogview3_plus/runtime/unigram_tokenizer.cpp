@@ -312,7 +312,9 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
             ids.push_back(unk_id);
             break;
         }
-        ids.push_back(best[pos].token_id);
+        const int32_t id = best[pos].token_id;
+        if (id != unk_id || ids.empty() || ids.back() != unk_id)
+            ids.push_back(id);
         pos = best[pos].prev_pos;
     }
 
