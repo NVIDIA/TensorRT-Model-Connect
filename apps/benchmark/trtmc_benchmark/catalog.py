@@ -13,7 +13,7 @@ from typing import Any, Iterable, Mapping
 
 from tensorrt_model_connect import family_cli
 
-from .task_adapters import default_operation, resolve_task_case, supported_tasks
+from .task_adapters import ExternalRecordCase, default_operation, resolve_task_case, supported_tasks
 from .types import BenchmarkError, MeasurementSpec, ModelDescriptor, ResolvedCase
 
 
@@ -319,15 +319,17 @@ def resolve_case(
     selected_task: str | None = None,
     overrides: Mapping[str, Any] | None = None,
     bundle_only: bool = False,
+    external_request: Mapping[str, Any] | None = None,
 ) -> ResolvedCase:
     """The testcase as a benchmark case. ``bundle_only`` (preparing or listing bundles, which need no request):
     a testcase that is not a request trtmc-bench can build still resolves, with ``request_error`` set."""
     testcase = _select_testcase(model, case_name)
     task = selected_task_for_case(model, case_name, selected_task=selected_task)
+    request_case = ExternalRecordCase(testcase, external_request) if external_request is not None else testcase
     try:
         resolution = resolve_task_case(
             task,
-            testcase,
+            request_case,
             model.manifest_path.parent.parent,
             operation=operation,
         )
@@ -378,7 +380,14 @@ def resolve_case(
         sources=sources,
         selected_task=resolution.task if explicit_task or resolution.task != model.task else None,
     )
-    return apply_overrides(resolved, overrides or {})
+    values = request_case.worker_overrides(resolved.request) if isinstance(request_case, ExternalRecordCase) else {}
+    resolved = apply_overrides(resolved, overrides or {})
+    if values:
+        resolved = resolved.with_values(
+            request={**resolved.request, **values},
+            sources={**resolved.sources, **{name: "external record" for name in values}},
+        )
+    return resolved
 
 
 def selected_task_for_case(

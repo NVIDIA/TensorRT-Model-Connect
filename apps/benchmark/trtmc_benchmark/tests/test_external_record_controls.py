@@ -1,0 +1,244 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from array import array
+import json
+
+import pytest
+
+from trtmc_benchmark.catalog import ManifestCatalog, resolve_case
+from trtmc_benchmark.cli import main
+
+
+def resolve_records(tmp_path, capsys, task, cases, records, *options, managed=False):
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/model.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(json.dumps({
+        "name": "model", "family": "example", "task": task, "bundle": "model.bundle",
+        "precision": "fp32", "testcases": cases,
+    }))
+    data = tmp_path / "records.json"
+    data.write_text(json.dumps([{"request": item} for item in records]))
+    args = ["run", "--model", "model", "--manifest-root", str(root),
+            "--data", str(data), "--dry-run", *options]
+    for case in cases:
+        args.extend(["--case", case["name"]])
+    if managed:
+        checkpoint = tmp_path / "checkpoint"
+        checkpoint.mkdir()
+        (checkpoint / "config.json").write_text('{"model_type":"example"}')
+        args.extend(["--model-dir", str(checkpoint), "--bundle-cache", str(tmp_path / "cache")])
+    else:
+        bundle = tmp_path / "model.bundle"
+        bundle.touch()
+        args.extend(["--no-build", "--bundle", str(bundle)])
+    assert main(args) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_multiple_cases_keep_managed_bundle_selection(tmp_path, capsys):
+    cases = [{"name": name, "prompt": "template"} for name in ("first", "second")]
+    resolved = resolve_records(tmp_path, capsys, "text_continuation", cases,
+                               [{"prompt": "record"}], managed=True)
+    assert len(resolved) == 2
+    assert all(c["bundle_is_explicit"] is False for c in resolved)
+    assert all(c["request"]["prompt"] == "record" for c in resolved)
+
+
+def test_batch_image_records_select_the_actual_prompt_array(tmp_path, capsys):
+    cases = [{"name": "batch", "inputs": {"batch_prompts": ["template"]}}]
+    resolved = resolve_records(tmp_path, capsys, "image_generation_batch", cases,
+                               [{"prompt": ["new", "second"]}, {"batch_prompts": ["third"]}])
+    assert [c["request"]["prompt"] for c in resolved] == [["new", "second"], ["third"]]
+    assert [c["request"]["batch_size"] for c in resolved] == [2, 1]
+    assert all("batch_prompts" not in c["request"] for c in resolved)
+
+
+def test_translation_record_alias_and_canonical_field_override_cli_equally(tmp_path, capsys):
+    cases = [{"name": "translation", "test_prompt": "template", "source_language": "eng_Latn",
+              "target_language": "fra_Latn"}]
+    resolved = resolve_records(tmp_path, capsys, "text_translation", cases,
+                               [{"prompt": "one"}, {"source_text": "two"}],
+                               "--set", 'request.source_text="cli"', "--sweep", "measurement.warmup=0,2")
+    assert [c["request"]["source_text"] for c in resolved] == ["one", "two", "one", "two"]
+    assert all("prompt" not in c["request"] for c in resolved)
+    assert all(c["sources"]["source_text"].startswith("data file ") for c in resolved)
+
+
+def test_recorded_frame_accepts_native_noise_without_requiring_a_noise_file(tmp_path, capsys):
+    frame = tmp_path / "frame"
+    frame.mkdir()
+    (frame / "image.png").touch()
+    (frame / "observation.json").write_text(json.dumps({"state": [1.0], "task": "pick up the bowl"}))
+    noise = tmp_path / "default.f32"
+    with noise.open("wb") as out:
+        array("f", [1, -1]).tofile(out)
+    cases = [{"name": "control", "inputs": {"frame": str(frame), "noise": str(noise)}}]
+    resolved = resolve_records(tmp_path, capsys, "images_state_text_to_action_chunk", cases,
+                               [{"noise": [0.25, -2.0]}, {"noise": []}, {"noise": str(noise)}, {},
+                                {"noise": [1e40, -1e40]}])
+    assert [c["request"]["noise"] for c in resolved] == [
+        [0.25, -2.0], [], [1.0, -1.0], [1.0, -1.0], [1e40, -1e40],
+    ]
+    assert all(c["request"]["state"] == [1.0] for c in resolved)
+    with pytest.raises(SystemExit):
+        resolve_records(tmp_path, capsys, "images_state_text_to_action_chunk", cases, [{"noise": [True]}])
+    assert "noise must contain numbers" in capsys.readouterr().err
+
+
+def test_semantic_batch_alias_wins_over_cli(tmp_path, capsys):
+    cases = [{"name": "batch", "inputs": {"batch_prompts": ["template"]}}]
+    results = resolve_records(tmp_path, capsys, "batch_text_to_image", cases,
+                              [{"batch_prompts": ["first"]}, {"prompt": ["second"]}],
+                              "--set", 'request.prompt=["cli"]')
+    assert [case["request"]["prompt"] for case in results] == [["first"], ["second"]]
+    assert all(case["sources"]["prompt"].startswith("data file ") for case in results)
+
+
+def test_image_video_accepts_an_optional_record_prompt(tmp_path, capsys):
+    cases = [{"name": "video", "initial_image": True}]
+    records = [{"test_prompt": "waves"}, {"source_text": "sun"}, {"prompt": ""}, {}]
+    results = resolve_records(tmp_path, capsys, "initial_image_text_to_video", cases, records)
+    assert [case["request"]["prompt"] for case in results] == ["waves", "sun", "", ""]
+    assert all(case["sources"]["prompt"].startswith("data file ") for case in results[:3])
+
+
+def test_decision_record_retains_resolved_image_and_frame_paths(tmp_path):
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/model.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({
+        "name": "model", "family": "example", "task": "structured_decision",
+        "bundle": "model.bundle", "precision": "fp32",
+        "testcases": [{"name": "first", "inputs": {"document": "{}"}}],
+    }))
+    assets = manifest.parent.parent / "assets"
+    assets.mkdir()
+    for name in ("img.png", "frame.png"):
+        (assets / name).touch()
+    model = ManifestCatalog(root).resolve("model")
+    case = resolve_case(model, tmp_path / "model.bundle", case_name="first",
+                        external_request={"image_paths": ["assets/img.png"],
+                                          "video_frame_paths": [["assets/frame.png"]]})
+    assert case.request["image_paths"] == [str(assets / "img.png")]
+    assert case.request["video_frame_paths"] == [[str(assets / "frame.png")]]
+    assert case.sources["image_paths"] == case.sources["video_frame_paths"] == "external record"
+
+
+@pytest.mark.parametrize("task", ["batch_speech_transcription", "batch_speech_translation",
+                                  "mixed_batch_speech_to_text"])
+def test_batch_speech_record_uses_prepared_items(tmp_path, capsys, task):
+    wav = tmp_path / "sample.wav"
+    wav.touch()
+    options = {"kind": "translation", "target_language": "de"} if task == "mixed_batch_speech_to_text" else {}
+    records = [{"items": [{"audio": str(wav), "config": {"seed": 7}, **options}]}]
+    cases = [{"name": "batch", "inputs": {"items": [{"audio": "unused.wav"}]}}]
+    case, = resolve_records(tmp_path, capsys, task, cases, records, "--set", "request.items=[]")
+    assert case["request"]["items"] == [{"audio_path": str(wav), "config": {"seed": 7}, **options}]
+    assert case["sources"]["items"].startswith("data file ")
+
+
+def test_recorded_frame_protects_only_fields_derived_from_the_record(tmp_path, capsys):
+    for name in ("original", "external"):
+        frame = tmp_path / name
+        frame.mkdir()
+        (frame / "camera.png").touch()
+        (frame / "observation.json").write_text(json.dumps({"state": [2.0], "task": name}))
+    cases = [{"name": "act", "inputs": {"frame": str(tmp_path / "original")}}]
+    records = [{"frame": str(tmp_path / "external")}, {"cameras": {"front": "camera.png"}}]
+    first, second = resolve_records(tmp_path, capsys, "images_state_text_to_action_chunk", cases, records,
+                                    "--set", 'request.prompt="cli"', "--set", "request.state=[0]")
+    assert first["request"]["prompt"] == "external"
+    assert first["request"]["state"] == [2.0]
+    assert first["request"]["images"] == [{"name": "observation.images.camera",
+                                           "image_path": str(tmp_path / "external/camera.png")}]
+    assert all(first["sources"][key].startswith("data file ") for key in ("images", "state", "prompt"))
+    assert second["request"]["images"] == [{"name": "front", "image_path": str(tmp_path / "original/camera.png")}]
+    assert second["sources"]["images"].startswith("data file ")
+    assert second["request"]["prompt"] == "cli" and second["request"]["state"] == [0]
+    assert all("frame" not in row["request"] and "cameras" not in row["request"] for row in (first, second))
+
+
+@pytest.mark.parametrize(("task", "template", "record", "expected"), [
+    ("reranking", {"query": "template", "documents": ["old"]},
+     {"prompt": "row", "documents": [11, 12]}, {"query": "row", "documents": ["11", "12"]}),
+    ("series_to_point_forecast", {"past_values": [0.0]},
+     {"past_values": ["1.25", "2.5"], "observed_mask": ["1", "0"]},
+     {"past_values": [1.25, 2.5], "observed_mask": [1.0, 0.0]}),
+    ("image_generation_batch", {"batch_prompts": ["one"], "batch_seeds": [3]},
+     {"batch_seeds": [5]}, {"seeds": [5]}),
+])
+def test_native_record_fields_retain_their_normalized_values(tmp_path, capsys, task, template, record, expected):
+    result, = resolve_records(tmp_path, capsys, task, [{"name": "case", "inputs": template}], [record])
+    assert all(result["request"][name] == value for name, value in expected.items())
+    assert all(result["sources"][name].startswith("data file ") for name in expected)
+    assert not (record.keys() - expected.keys()) & result["request"].keys()
+
+
+@pytest.mark.parametrize(("task", "aliases"), [
+    ("robot_control", {"image": "image_path", "state": "state_path"}),
+    ("stereo_disparity", {"left_image": "left_image_path", "right_image": "right_image_path"}),
+])
+def test_external_asset_pairs_keep_only_resolved_worker_paths(tmp_path, capsys, task, aliases):
+    row = {}
+    for operand in aliases:
+        path = tmp_path / operand
+        path.touch()
+        row[operand] = str(path)
+    case, = resolve_records(tmp_path, capsys, task,
+                            [{"name": "case", "inputs": dict.fromkeys(aliases, "unused")}], [row])
+    assert case["request"] == {target: row[operand] for operand, target in aliases.items()}
+    assert all(case["sources"][name].startswith("data file ") for name in aliases.values())
+
+
+@pytest.mark.parametrize(("task", "template", "record", "expected"), [
+    ("text_generation", {"test_prompt": "hi"},
+     {"generation_mode": "autoregressive", "threshold": "0.7", "num_inference_steps": 5},
+     {"text_generation_mode": "autoregressive", "confidence_threshold": 0.7, "num_steps": 5}),
+    ("image_generation", {"test_prompt": "hi", "num_inference_steps": 9},
+     {"num_sampling_steps": 5}, {"num_steps": 5}),
+    ("initial_image_text_to_video", {"num_inference_steps": 9}, {"num_sampling_steps": 6}, {"num_steps": 6}),
+    ("text_entity_pair_to_relation_scores", {"examples": [{"text": "A B", "subject": "A", "object": "B"}]},
+     {"examples": [{"text": "Ada met Li", "subject": "Ada", "object": "Li"}]},
+     {"prompt": "Ada met Li", "subject_span": [0, 3], "object_span": [8, 10]}),
+])
+def test_record_aliases_take_precedence_on_canonical_worker_fields(tmp_path, capsys, task, template, record, expected):
+    options = [arg for key in expected for arg in ("--set", f"request.{key}=null")]
+    result, = resolve_records(tmp_path, capsys, task, [{"name": "case", **template}], [record], *options)
+    assert all(result["request"][key] == value for key, value in expected.items())
+    assert all(result["sources"][key].startswith("data file ") for key in expected)
+    assert not (record.keys() - expected.keys()) & result["request"].keys()
+
+
+@pytest.mark.parametrize("task", ["speech_to_speech", "speech_to_speech_response"])
+def test_record_speech_limit_uses_the_worker_field(tmp_path, capsys, task):
+    audio = tmp_path / "input.wav"
+    audio.touch()
+    cases = [{"name": "speech", "speech_test_max_frames": 4, "inputs": {"audio": str(audio)}}]
+    result, = resolve_records(tmp_path, capsys, task, cases, [{"speech_test_max_frames": 12}],
+                              "--set", "request.max_new_tokens=1")
+    assert result["request"]["max_new_tokens"] == 12
+    assert result["sources"]["max_new_tokens"].startswith("data file ")
+    assert "speech_test_max_frames" not in result["request"]
+
+
+@pytest.mark.parametrize("examples", [[], [None], ["invalid"], {}, None])
+def test_explicit_invalid_relation_examples_cannot_fall_back_to_template(tmp_path, capsys, examples):
+    cases = [{"name": "relation", "text": "A B", "subject": "A", "object": "B"}]
+    task = "text_entity_pair_to_relation_scores"
+    ordinary, = resolve_records(tmp_path, capsys, task, cases, [{}])
+    assert ordinary["request"] == {"prompt": "A B", "subject_span": [0, 1], "object_span": [2, 3]}
+    with pytest.raises(SystemExit):
+        resolve_records(tmp_path, capsys, task, cases, [{"examples": examples}])
+    assert "examples" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("spelling", ["num_steps", "num_inference_steps", "num_sampling_steps"])
+def test_explicit_video_steps_reach_worker_before_cli_or_sweep(tmp_path, capsys, spelling):
+    cases = [{"name": "video", "num_inference_steps": 9}]
+    records = [{spelling: count} for count in (-1, 0, 4)] + [{}]
+    runs = resolve_records(tmp_path, capsys, "initial_image_text_to_video", cases, records,
+                           "--set", "request.num_steps=15", "--sweep", "request.num_steps=3,8")
+    assert [r["request"]["num_steps"] for r in runs] == [-1, 0, 4, 3, -1, 0, 4, 8]
+    assert all(runs[i]["sources"]["num_steps"].startswith("data file ") for i in (0, 1, 2, 4, 5, 6))

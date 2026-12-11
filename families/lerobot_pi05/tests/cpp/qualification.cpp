@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -144,8 +145,9 @@ int main(int argc, char** argv) {
                                                       camera.height, camera.width)});
         }
         trtmc::Config config;
+        std::vector<float> noise;
         if (!noise_path.empty()) {
-            const auto noise = read_floats(noise_path);
+            noise = read_floats(noise_path);
             config.add("noise", std::vector<double>(noise.begin(), noise.end()));
         } else if (seed >= 0) {
             config.add("seed", seed);
@@ -167,12 +169,12 @@ int main(int argc, char** argv) {
         if (check_rejections) {
             const auto attempt = [&](const char* label, const std::vector<trtmc::NamedImage>& cams,
                                      const std::vector<float>& values,
-                                     const std::string& instruction) {
+                                     const std::string& instruction, const trtmc::Config& options) {
                 std::string code = "ok", message;
                 try {
                     (void)task.run(
                         {{{cams.data(), cams.size()}, {values.data(), values.size()}, instruction}},
-                        config);
+                        options);
                 } catch (const trtmc::Error& error) {
                     code = std::to_string(static_cast<int>(error.code()));
                     message = error.what();
@@ -187,14 +189,21 @@ int main(int argc, char** argv) {
             unknown.back().name = "observation.images.not_a_camera";
             const std::vector<trtmc::NamedImage> missing(images.begin(), images.end() - 1);
             const std::vector<float> short_state(state.begin(), state.end() - 1);
-            attempt("unknown_camera", unknown, state, text);
-            attempt("missing_camera", missing, state, text);
-            attempt("short_state", images, short_state, text);
-            attempt("empty_text", images, state, "");
+            attempt("unknown_camera", unknown, state, text, config);
+            attempt("missing_camera", missing, state, text, config);
+            attempt("short_state", images, short_state, text, config);
+            attempt("empty_text", images, state, "", config);
             std::vector<float> small(3 * 8 * 8, 0.5F);
             auto resized = images;
             resized.back().image = trtmc::ImageInput({small.data(), small.size()}, 8, 8);
-            attempt("wrong_image_size", resized, state, text);
+            attempt("wrong_image_size", resized, state, text, config);
+            if (!noise.empty()) {
+                std::vector<double> values(noise.size(), 0.);
+                values.front() = std::numeric_limits<double>::max();
+                trtmc::Config out_of_range;
+                out_of_range.add("noise", std::move(values));
+                attempt("noise_range", images, state, text, out_of_range);
+            }
         }
         const auto matrix = last.actions();
         std::ofstream out(output, std::ios::binary);

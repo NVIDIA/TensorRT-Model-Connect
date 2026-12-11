@@ -644,6 +644,335 @@ def test_pose_replay_requires_explicit_crop_query_and_input_geometry(latent_asse
     del batch["query_poses_path"]
     with pytest.raises(BenchmarkError, match="query_poses_path"):
         resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
+    for invalid in (False, 1, "true"):
+        batch["pose_independent"] = invalid
+        with pytest.raises(BenchmarkError):
+            resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
+    batch["pose_independent"] = True
+    for task, case in (
+        ("pose_hypotheses_crops_to_refined_poses", initial),
+        ("crop_pose_tracking", {"initialization": initial, "updates": [{"crop_batches": [batch]}]}),
+    ):
+        fixed = resolve_task_case(task, case, latent_assets).request
+        entry = (fixed["updates"][0] if "updates" in fixed else fixed)["crop_batches"][0]
+        assert entry["pose_independent"] is True and "query_poses_path" not in entry
+    batch["query_poses_path"] = "condition.f32"
+    with pytest.raises(BenchmarkError, match="query_poses_path"):
+        resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
+
+
+@pytest.mark.parametrize("task,operation", [
+    ("pose_hypotheses_crops_to_refined_poses", "refine_pose"), ("crop_pose_tracking", "track_pose"),
+])
+def test_external_pose_records_complete_a_testcase_without_rendered_assets(
+    task: str, operation: str, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/pose.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({
+        "name": "pose", "family": "example", "task": task, "bundle": "pose.bundle",
+        "precision": "fp32", "testcases": [{"name": "external-crops"}],
+    }))
+    bundle = tmp_path / "pose.bundle"
+    bundle.touch()
+    args = ["run", "--model", "pose", "--manifest-root", str(root), "--bundle", str(bundle),
+            "--no-build", "--dry-run"]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)[0]["request_error"]
+    asset = tmp_path / "crop.f32"
+    asset.touch()
+    batch = {"stage": "refinement", "iteration": 0, "shape": [1, 1, 1, 6], "pose_independent": True,
+             "rendered_path": asset.name, "observed_path": asset.name}
+    records = []
+    for name in ("first", "second"):
+        poses = tmp_path / f"{name}.f32"
+        poses.touch()
+        initial = {"candidate_poses_path": poses.name, "hypothesis_count": 1, "mesh_diameter_meters": 1.0,
+                   "crop_batches": [batch]}
+        request = ({"initialization": initial, "updates": [{"crop_batches": [batch]}]}
+                   if operation == "track_pose" else initial)
+        records.append({"name": name, "request": request})
+    data = tmp_path / "requests.json"
+    data.write_text(json.dumps(records))
+    assert main([*args, "--data", str(data), "--sweep", "measurement.warmup=0,2"]) == 0
+    cases = json.loads(capsys.readouterr().out)
+    assert [c["name"].split("/")[-1] for c in cases] == ["first", "second"] * 2
+    assert [c["measurement"]["warmup"] for c in cases] == [0, 0, 2, 2]
+    for case in cases:
+        assert case["operation"] == operation and case["measurement"]["iterations"] == 5
+        assert "request_error" not in case and case["testcase"] == "external-crops"
+        payload = case["request"].get("initialization", case["request"])
+        assert payload["candidate_poses_path"] == str(tmp_path / (case["name"].split("/")[-1] + ".f32"))
+        assert payload["crop_batches"][0]["rendered_path"] == str(asset)
+
+    data.write_text(json.dumps([records[0], {"name": "incomplete", "request": {}}]))
+    with pytest.raises(SystemExit):
+        main([*args, "--data", str(data)])
+    assert "requires" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main([*args, "--data", str(data), "--operation", "generate"])
+    assert "cannot run operation" in capsys.readouterr().err
+
+    if operation == "refine_pose":
+        available = json.loads(manifest.read_text())
+        complete = dict(records[0]["request"])
+        complete["candidate_poses_path"] = str(tmp_path / "first.f32")
+        complete["crop_batches"] = [{**batch, "rendered_path": str(asset), "observed_path": str(asset)}]
+        available["testcases"][0]["inputs"] = complete
+        manifest.write_text(json.dumps(available))
+        assert main(args) == 0
+        original = json.loads(capsys.readouterr().out)[0]
+        data.write_text(json.dumps({"mesh_diameter_meters": 2.0}))
+        assert main([*args, "--data", str(data)]) == 0
+        merged = json.loads(capsys.readouterr().out)[0]
+        assert merged["request"] == {**original["request"], "mesh_diameter_meters": 2.0}
+        assert original["measurement"] == merged["measurement"]
+
+
+
+@pytest.mark.parametrize("task,initial_inputs,field,values", [
+    ("structured_decision", {"max_state_tokens": 9}, "document", ['{"x":1}', '{"x":2}']),
+    ("series_to_point_forecast", {"frequency": 1}, "past_values", [[1, 2], [3, 4]]),
+    ("batch_series_to_point_forecast", {}, "items", [[{"past_values": [1, 2]}], [{"past_values": [3]}]]),
+])
+def test_external_records_supply_nested_task_inputs(task, initial_inputs, field, values, tmp_path, capsys):
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({
+        "name": "external", "family": "example", "task": task, "bundle": "model.bundle",
+        "precision": "fp32", "testcases": [{"name": "no-payload", "inputs": initial_inputs}],
+    }))
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    data = tmp_path / "records.json"
+    records = []
+    for index, value in enumerate(values):
+        request = {field: value}
+        if task == "structured_decision" and index:
+            request["max_state_tokens"] = 12
+        if task == "series_to_point_forecast" and index:
+            request["config"] = {"prediction_length": 2}
+        records.append({"name": f"example-{index}", "request": request})
+    data.write_text(json.dumps(records))
+    args = ["run", "--model", "external", "--manifest-root", str(root), "--bundle", str(bundle),
+            "--data", str(data), "--no-build", "--dry-run"]
+    assert main(args) == 0
+    cases = json.loads(capsys.readouterr().out)
+    assert [c["request"][field] for c in cases] == values
+    assert all("request_error" not in c for c in cases)
+    if task == "structured_decision":
+        assert [c["request"]["max_state_tokens"] for c in cases] == [9, 12]
+    if task == "series_to_point_forecast":
+        assert cases[1]["request"]["config"] == {"prediction_length": 2}
+        assert all(c["request"]["frequency"] == 1 for c in cases)
+    data.write_text(json.dumps([records[0], {"name": "absent", "request": {}}]))
+    with pytest.raises(SystemExit):
+        main(args)
+    assert "requires" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("task, asset_key", [
+    ("text_prediction_positions_to_token_scores", None),
+    ("images_text_to_text", "image_path"),
+    ("audio_text_to_text", "audio_path"),
+])
+def test_external_token_and_media_payloads_use_real_task_adapters(task, asset_key, tmp_path, capsys):
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    testcase = {"name": "from-data"}
+    if asset_key:
+        testcase["prompt"] = "Describe the input."
+    record = {"name": "external", "family": "example", "task": task, "bundle": "model.bundle",
+              "precision": "fp32", "testcases": [testcase]}
+    manifest.write_text(json.dumps(record))
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    records = []
+    for index in (0, 1):
+        if asset_key:
+            asset = tmp_path / f"asset-{index}"
+            asset.write_bytes(b"fixture")
+            request = {asset_key: str(asset)}
+        else:
+            request = {"token_ids": [10 + index, 20], "attention_mask": [1, 1],
+                       "segment_ids": [0, 0], "prediction_positions": [index]}
+            if index:
+                request["blocked_attention"] = [1, 0]
+        records.append({"name": str(index), "request": request})
+    data = tmp_path / "records.json"
+    data.write_text(json.dumps(records))
+    args = ["run", "--model", "external", "--manifest-root", str(root), "--bundle", str(bundle),
+            "--data", str(data), "--no-build", "--dry-run"]
+    assert main(args) == 0
+    resolved = json.loads(capsys.readouterr().out)
+    assert len(resolved) == len(records)
+    for example, case in zip(records, resolved):
+        for key, value in example["request"].items():
+            assert case["request"][key] == value
+    # Existing outer-level manifest fields still work without a data file.
+    testcase.update(records[-1]["request"])
+    manifest.write_text(json.dumps(record))
+    assert main([x for x in args if x not in ("--data", str(data))]) == 0
+    direct = json.loads(capsys.readouterr().out)[0]["request"]
+    assert all(direct[k] == value for k, value in records[-1]["request"].items())
+
+
+@pytest.mark.parametrize("task,original,canonical", [
+    ("images_text_to_text", "test_image", "image_path"),
+    ("audio_text_to_text", "test_input_audio", "audio_path"),
+])
+def test_external_canonical_media_replaces_legacy_template_asset(task, original, canonical, tmp_path, capsys):
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    available = tmp_path / "present"
+    available.touch()
+    missing = tmp_path / "absent"
+    data = tmp_path / "records.json"
+    args = ["run", "--model", "external", "--manifest-root", str(root), "--bundle", str(bundle),
+            "--data", str(data), "--no-build", "--dry-run"]
+
+    def stage(template, external):
+        manifest.write_text(json.dumps({
+            "name": "external", "family": "example", "task": task, "bundle": "model.bundle",
+            "precision": "fp32", "testcases": [{"name": "media", "prompt": "Describe.", original: str(template)}],
+        }))
+        data.write_text(json.dumps([{"request": {canonical: str(external)}}]))
+
+    stage(missing, available)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)[0]["request"][canonical] == str(available)
+    stage(available, missing)
+    with pytest.raises(SystemExit):
+        main(args)
+    message = capsys.readouterr().err
+    assert "requires an audio input" in message or f"asset does not exist: {missing}" in message
+
+
+def test_external_language_controls_override_legacy_adapter_defaults(tmp_path, capsys):
+    root = tmp_path / "catalog"
+    manifest = root / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"name": "external", "family": "example", "task": "text_generation",
+                                    "bundle": "model.bundle", "precision": "fp32",
+                                    "testcases": [{"name": "generate", "prompt": "Hello."}]}))
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    data = tmp_path / "data.json"
+    controls = {"max_new_tokens": 3, "top_k": 4, "seed": 17, "top_p": 0.91}
+    data.write_text(json.dumps([{"request": controls}]))
+    assert main(["run", "--model", "external", "--manifest-root", str(root), "--bundle", str(bundle),
+                 "--data", str(data), "--no-build", "--dry-run", "--sweep", "measurement.warmup=0,2"]) == 0
+    cases = json.loads(capsys.readouterr().out)
+    assert [c["measurement"]["warmup"] for c in cases] == [0, 2]
+    assert all(c["request"][k] == value for c in cases for k, value in controls.items())
+
+
+@pytest.mark.parametrize("bad", [None, 4, "12", [True], [1.25]])
+def test_masked_token_records_require_integer_arrays(bad, tmp_path):
+    request = {"token_ids": [1, 2], "attention_mask": [1, 1], "segment_ids": [0, 0],
+               "prediction_positions": [0], "blocked_attention": [0, 1]}
+    for field in request:
+        with pytest.raises(BenchmarkError, match=field):
+            resolve_task_case("text_prediction_positions_to_token_scores",
+                              {"name": "malformed", "inputs": {**request, field: bad}}, tmp_path)
+
+
+@pytest.mark.parametrize("task,template,record,expected", [
+    ("image_generation", {"test_prompt": "old"}, {"prompt": "new"}, {"prompt": "new"}),
+    ("text_to_image", {"prompt": "old"}, {"test_prompt": "new"}, {"prompt": "new"}),
+    ("monocular_depth", {"test_image": "missing"}, {"image_path": "@new"}, {"image_path": "@new"}),
+    ("image_to_boxes", {"test_image": "missing"}, {"image": "@new"}, {"image_path": "@new"}),
+    ("structured_decision", {"inputs": {"document_path": "missing"}}, {"document": "{}"}, {"document": "{}"}),
+    ("structured_decision", {"inputs": {"document": "old"}}, {"document_path": "@doc"}, {"document": "{}"}),
+    ("text_to_head_scores", {"prompt_file": "missing"}, {"token_ids": [1, 2]}, {"token_ids": [1, 2]}),
+    ("text_to_head_scores", {"inputs": {"token_ids": [1, 2]}}, {"prompt": "new"}, {"prompt": "new"}),
+    ("stereo_images_to_disparity", {"inputs": {"left_image": "missing", "right_image": "@other"}},
+     {"left_image_path": "@new"}, {"left_image_path": "@new", "right_image_path": "@other"}),
+    ("image_trimap_to_alpha", {"test_image": "missing", "inputs": {"trimap": "@other"}},
+     {"image_path": "@new"}, {"image_path": "@new", "trimap_path": "@other"}),
+    ("text_to_head_scores", {"prompt": "old"}, {"prompt": "new", "token_ids": [1]}, None),
+    ("monocular_depth", {"test_image": "@other"}, {"image_path": "@new", "image": "@other"}, None),
+    ("structured_decision", {"inputs": {"document": "old"}}, {"document": "{}", "document_path": "@doc"}, None),
+    ("text_to_image", {"prompt": "old"}, {"prompt": "new", "test_prompt": "also new"}, None),
+])
+def test_external_record_selects_each_input_independently(task, template, record, expected, tmp_path, capsys):
+    files = {}
+    for name in ("new", "other", "doc"):
+        path = tmp_path / name
+        path.write_text("{}" if name == "doc" else "asset")
+        files["@" + name] = str(path)
+
+    def assets(obj):
+        if isinstance(obj, dict):
+            return {k: assets(v) for k, v in obj.items()}
+        return files.get(obj, obj) if isinstance(obj, str) else obj
+
+    manifest = tmp_path / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"name": "external", "family": "example", "task": task,
+        "precision": "fp32", "bundle": "model.bundle", "testcases": [{"name": "case", **assets(template)}]}))
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    data = tmp_path / "records.json"
+    data.write_text(json.dumps([{"request": assets(record)}]))
+    args = ["run", "--model", "external", "--manifest-root", str(tmp_path),
+            "--bundle", str(bundle), "--no-build", "--dry-run", "--data", str(data)]
+    if expected is None:
+        with pytest.raises(SystemExit):
+            main(args)
+        assert "trtmc-bench: error:" in capsys.readouterr().err
+    else:
+        assert main(args) == 0
+        case = json.loads(capsys.readouterr().out)[0]
+        request = case["request"]
+        for key, value in assets(expected).items():
+            assert request[key] == value
+        # The worker sees resolved operands and receives no leftover manifest aliases.
+        assert not (set(record) - set(expected)) & set(request)
+
+
+@pytest.mark.parametrize("record", [
+    {"prompt": "record"}, {"test_prompt": "record"},
+    {"prompt_repeat": {"text": "record", "count": 1}},
+])
+def test_external_prompt_spelling_has_the_same_precedence_over_cli_overrides(record, tmp_path, capsys):
+    manifest = tmp_path / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"name": "external", "family": "example", "task": "text_to_image",
+                                    "precision": "fp32", "bundle": "model.bundle",
+                                    "testcases": [{"name": "case", "prompt": "template"}]}))
+    bundle = tmp_path / "model.bundle"
+    bundle.touch()
+    data = tmp_path / "records.json"
+    data.write_text(json.dumps([{"request": record}]))
+    assert main(["run", "--model", "external", "--manifest-root", str(tmp_path), "--bundle", str(bundle),
+                 "--data", str(data), "--no-build", "--dry-run", "--set", 'request.prompt="cli"',
+                 "--sweep", "measurement.warmup=0,2"]) == 0
+    cases = json.loads(capsys.readouterr().out)
+    assert [c["request"]["prompt"] for c in cases] == ["record", "record"]
+    assert [c["measurement"]["warmup"] for c in cases] == [0, 2]
+    assert all("prompt_repeat" not in c["request"] and "test_prompt" not in c["request"] for c in cases)
+
+
+@pytest.mark.parametrize("spelling", ["image_path", "image"])
+def test_resolve_case_retains_normalized_record_asset_for_each_spelling(spelling, tmp_path):
+    manifest = tmp_path / "example/tests/manifests/external.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({"name": "external", "family": "example", "task": "monocular_depth",
+                                    "precision": "fp32", "bundle": "model.bundle",
+                                    "testcases": [{"name": "case", "test_image": "missing"}]}))
+    asset = manifest.parent.parent / "actual.png"
+    asset.touch()
+    model = ManifestCatalog(tmp_path).resolve("external")
+    case = resolve_case(model, tmp_path / "model.bundle", external_request={spelling: asset.name})
+    assert case.request == {"image_path": str(asset)}
+    assert case.sources["image_path"] == "external record"
 
 
 def test_tracking_and_pose_rates_count_actual_output_units() -> None:
