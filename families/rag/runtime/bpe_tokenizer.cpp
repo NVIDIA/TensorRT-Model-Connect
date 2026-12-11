@@ -15,6 +15,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/utf8.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -733,6 +734,23 @@ class BpeTokenizer final : public ITokenizer {
         while (pos < text.size()) {
             auto [best_id, best_len] = find_longest_added_token(text, pos);
             if (best_id >= 0) {
+                if (mLeftStripTokens.count(best_id) && !segments.empty() &&
+                    segments.back().added_id < 0) {
+                    auto& plain = segments.back().text;
+                    const char* end = plain.data() + plain.size();
+                    const char* last = end;
+                    while (last > plain.data()) {
+                        const char* scalar = last - 1;
+                        while (scalar > plain.data() &&
+                               (static_cast<unsigned char>(*scalar) & 0xc0) == 0x80)
+                            --scalar;
+                        const char* cursor = scalar;
+                        if (!pretok::is_whitespace(read_utf8(cursor, last)))
+                            break;
+                        last = scalar;
+                    }
+                    plain.resize(static_cast<size_t>(last - plain.data()));
+                }
                 segments.push_back({text.substr(pos, best_len), best_id});
                 pos += best_len;
             } else {
@@ -847,18 +865,62 @@ class BpeTokenizer final : public ITokenizer {
             words = pretok::pre_tokenize(text, mPreTokenizerVariant, mPreTokenizerDigitGroup);
         }
 
-        for (const auto& word : words) {
-            auto chars = byte_encode(word);
-            if (!chars.empty() && !mEndOfWordSuffix.empty()) {
-                chars.back() += mEndOfWordSuffix;
-            }
-            auto tokens = apply_merges(std::move(chars));
-            for (const auto& token : tokens) {
-                auto it = mTokenToId.find(token);
-                if (it != mTokenToId.end()) {
-                    result.push_back(it->second);
+        for (const auto& word : words)
+            encode_byte_word(word, result);
+    }
+
+    void encode_byte_word(std::string_view word, std::vector<int32_t>& result) const {
+        if (word.empty())
+            return;
+
+        // Byte-level symbols and every merged token are contiguous spans in
+        // the same encoded word. Store only their boundaries during BPE.
+        const auto& tables = byte_tables();
+        std::string encoded;
+        encoded.reserve(word.size());
+        std::vector<size_t> boundaries;
+        boundaries.reserve(word.size() + 1);
+        for (unsigned char byte : word) {
+            boundaries.push_back(encoded.size());
+            encoded += tables.byte_to_utf8[byte];
+        }
+        encoded += mEndOfWordSuffix;
+        boundaries.push_back(encoded.size());
+
+        const auto token = [&](size_t index) {
+            return std::string_view(encoded).substr(boundaries[index],
+                                                    boundaries[index + 1] - boundaries[index]);
+        };
+        while (boundaries.size() > 2) {
+            int best_rank = INT_MAX;
+            std::string_view left, right;
+            for (size_t index = 0; index + 2 < boundaries.size(); ++index) {
+                const auto first = token(index);
+                const auto second = token(index + 1);
+                const auto rule = mMergeRank.find({std::string(first), std::string(second)});
+                if (rule != mMergeRank.end() && rule->second < best_rank) {
+                    best_rank = rule->second;
+                    left = first;
+                    right = second;
                 }
             }
+            if (best_rank == INT_MAX)
+                break;
+            size_t kept = 0;
+            for (size_t index = 0; index + 1 < boundaries.size(); ++index) {
+                const bool match = index + 2 < boundaries.size() && token(index) == left &&
+                                   token(index + 1) == right;
+                boundaries[kept++] = boundaries[index];
+                if (match)
+                    ++index;
+            }
+            boundaries[kept] = boundaries.back();
+            boundaries.resize(kept + 1);
+        }
+        for (size_t index = 0; index + 1 < boundaries.size(); ++index) {
+            const auto it = mTokenToId.find(std::string(token(index)));
+            if (it != mTokenToId.end())
+                result.push_back(it->second);
         }
     }
 
@@ -983,16 +1045,6 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Byte-level encoding ───
 
-    static std::vector<std::string> byte_encode(const std::string& text) {
-        const auto& tables = byte_tables();
-        std::vector<std::string> result;
-        result.reserve(text.size());
-        for (unsigned char byte : text) {
-            result.push_back(tables.byte_to_utf8[byte]);
-        }
-        return result;
-    }
-
     static std::string byte_decode(const std::string& text) {
         const auto& tables = byte_tables();
         std::string result;
@@ -1009,7 +1061,18 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        return result;
+        std::string decoded;
+        decoded.reserve(result.size());
+        for (size_t index = 0; index < result.size();) {
+            const size_t start = index;
+            UChar32 scalar;
+            U8_NEXT(result.data(), index, result.size(), scalar);
+            if (scalar < 0)
+                decoded += "\xef\xbf\xbd";
+            else
+                decoded.append(result, start, index - start);
+        }
+        return decoded;
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.
@@ -1143,6 +1206,8 @@ class BpeTokenizer final : public ITokenizer {
                 mTokenToId[content] = id;
             }
 
+            if (tok.value("lstrip", false))
+                mLeftStripTokens.insert(id);
             if (tok.value("special", false)) {
                 mSpecialTokens[content] = id;
                 mSpecialIds.insert(id);
@@ -1521,6 +1586,7 @@ class BpeTokenizer final : public ITokenizer {
     int32_t mEosId = -1;
 
     // Non-special added tokens: matched before pre-tokenization (longest first)
+    std::unordered_set<int32_t> mLeftStripTokens;
     std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
 
     bool mAddSpecialTokens = false;

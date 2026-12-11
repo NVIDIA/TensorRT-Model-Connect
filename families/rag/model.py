@@ -7,6 +7,10 @@ import json
 from pathlib import Path
 import tempfile
 
+from tensorrt_model_connect.model_support import ModelMetadata
+
+from .support import describe
+
 
 def build(request, writer):
     if request.task != "context_question_answering":
@@ -20,7 +24,7 @@ def build(request, writer):
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
     ):
-        raise NotImplementedError("rag builds one image on one GPU")
+        raise NotImplementedError("rag builds for one question and context on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
         raise NotImplementedError("rag builds unquantized FP32")
     if (
@@ -34,7 +38,7 @@ def build(request, writer):
         raise NotImplementedError("rag builds a 300-token combined source profile")
     directory = Path(request.model_dir)
     original = json.loads((directory / "config.json").read_text())
-    if original.get("architectures") != ["RagSequenceForGeneration"]:
+    if describe(ModelMetadata(config=original, model_index={})) is None:
         raise ValueError("rag requires RagSequenceForGeneration")
     import torch
     from transformers import RagConfig, RagSequenceForGeneration, RagTokenizer
