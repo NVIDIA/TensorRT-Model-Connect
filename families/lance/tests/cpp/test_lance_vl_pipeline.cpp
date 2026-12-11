@@ -126,6 +126,8 @@ class CountingTextModule final : public trtmc::ITrtModule {
     }
     trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
     std::vector<int64_t> tensor_shape(const std::string& name) const override {
+        if (name == "present_k_0" || name == "present_v_0")
+            return prefill_ ? present_k_.shape() : std::vector<int64_t>{1, 4};
         if (name == "cache_k_0" || name == "cache_v_0")
             return {8, 4};
         return {};

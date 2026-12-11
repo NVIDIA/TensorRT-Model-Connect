@@ -16,7 +16,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "lance"
-TASKS = frozenset({"vision_language_generation"})
+TASKS = frozenset({"images_text_to_text"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -111,9 +111,22 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
-def _runtime(manifest: dict) -> tuple[Path, Path]:
-    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
-    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
+def _runtime(manifest: dict) -> tuple[Path, Path, Path]:
+    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT").resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    helper = native_build / "test_lance_sdk"
+    targets = [helper.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime_root and (runtime_root / "trtmc").is_file():
+        binary = runtime_root / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1800)
+    for executable in (binary, helper):
+        assert executable.is_file() and os.access(executable, os.X_OK), f"missing executable: {executable}"
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
     import torch
@@ -123,7 +136,7 @@ def _runtime(manifest: dict) -> tuple[Path, Path]:
     assert torch.cuda.device_count() >= required_gpus, (
         f"selected {FAMILY} E2E requires {required_gpus} GPUs, found {torch.cuda.device_count()}"
     )
-    return (binary, runtime_root)
+    return binary, runtime_root, helper
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -349,7 +362,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
-    binary, runtime_root = _runtime(manifest)
+    binary, runtime_root, helper = _runtime(manifest)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
@@ -368,3 +381,23 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("reference", expected)
     with evidence_stage("compare"):
         _assert_parity(actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name)))
+
+    with evidence_stage("sdk"):
+        row = {"prompt": _case_text(case), "max_new_tokens": case["max_new_tokens"],
+               "image": str(_asset(case["test_image"])), "token_ids": actual["token_ids"], "text": actual["text"]}
+        fixture = tmp_path / "sdk-image.json"
+        fixture.write_text(json.dumps(row), encoding="utf-8")
+        subprocess.run([str(helper), str(bundle), str(runtime_root), str(fixture)], check=True, timeout=900)
+
+        from tokenizers import Tokenizer
+
+        prefix = "The capital of France is"
+        raw = _run_json(binary, runtime_root, bundle, manifest, case, "run", "--prompt", prefix,
+                        "--max-new-tokens", "4", "--temperature", "1", "--top-k", "1")
+        tokenizer = Tokenizer.from_file(str(model_dir / "Lance_3B" / "tokenizer.json"))
+        ids = tokenizer.encode(prefix, add_special_tokens=False).ids
+        assert raw["token_ids"] and ids
+        fixture = tmp_path / "sdk-text.json"
+        fixture.write_text(json.dumps({"prompt": prefix, "source_ids": ids, "max_new_tokens": 4,
+                                       "token_ids": raw["token_ids"], "text": raw["text"]}), encoding="utf-8")
+        subprocess.run([str(helper), str(bundle), str(runtime_root), str(fixture)], check=True, timeout=900)

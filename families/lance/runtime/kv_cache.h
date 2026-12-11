@@ -43,6 +43,10 @@ class LanceKvCache : public LanceInferenceState {
     LanceKvCache(int32_t num_layers, int32_t max_length, int32_t kv_dim, cudaStream_t stream,
                  DType cache_dtype = DType::kFloat32, LanceKvCacheNames names = {});
 
+    // Validate the rows the backend can write or the pipeline can copy.
+    static void validate_present(const ITrtModule& module, const LanceKvCacheNames& names,
+                                 int32_t columns, DType dtype, int32_t min_rows, int32_t max_rows);
+    void check_prefill_outputs(const ITrtModule& module, int32_t count) const;
     // --- LanceInferenceState overrides ---
     void reset() override;
     void bind_to(ITrtModule& module) override;

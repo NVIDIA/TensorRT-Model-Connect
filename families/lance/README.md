@@ -7,6 +7,10 @@ decoder with QKV bias and per-head QK-norm. The bundle holds a vision engine
 and decoder prefill and decode engines. The generation expert weights of the
 checkpoint are not used.
 
+## Public Tasks
+
+The C11 and C++17 `images_text_to_text` Task accepts a single user message containing an RGB image followed by its text instruction. The family applies the published image prompt, projects the visual features, and returns the generated suffix and token IDs. `text_continuation` uses the same decoder and accepts raw UTF-8 or tokenizer IDs. Existing `vision_language_generation` bundles remain loadable.
+
 ## Quantization
 
 `quantization=fp8` (with `precision=bf16`) quantizes the original checkpoint at

@@ -78,7 +78,7 @@ static bool normalize_to_chw(const std::vector<unsigned char>& resized, int targ
 // Load strategies
 // ---------------------------------------------------------------------------
 
-static LoadedImage load_resize_normalize(const runtime::adapters::io::DecodedImage& image,
+static LoadedImage load_resize_normalize(const LanceRgbView& image,
                                          const LancePreprocessConfig& config) {
     LoadedImage loaded;
 
@@ -110,7 +110,7 @@ static LoadedImage load_resize_normalize(const runtime::adapters::io::DecodedIma
 }
 
 // Center-crop to square, then resize + normalize.
-static LoadedImage load_crop_resize_normalize(const runtime::adapters::io::DecodedImage& image,
+static LoadedImage load_crop_resize_normalize(const LanceRgbView& image,
                                               const LancePreprocessConfig& config) {
     LoadedImage loaded;
 
@@ -152,9 +152,8 @@ static LoadedImage load_crop_resize_normalize(const runtime::adapters::io::Decod
 }
 
 // Aspect-ratio-preserving resize + zero-pad to square, then normalize.
-static LoadedImage
-load_aspect_preserve_resize_normalize(const runtime::adapters::io::DecodedImage& image,
-                                      const LancePreprocessConfig& config) {
+static LoadedImage load_aspect_preserve_resize_normalize(const LanceRgbView& image,
+                                                         const LancePreprocessConfig& config) {
     LoadedImage loaded;
 
     if (image.empty()) {
@@ -205,9 +204,8 @@ load_aspect_preserve_resize_normalize(const runtime::adapters::io::DecodedImage&
 
 // Aspect-ratio-preserving resize + center-pad with mean color, then normalize.
 // Matches PIL ImageOps.pad(image, (size, size), color=mean*255).
-static LoadedImage
-load_pad_center_resize_normalize(const runtime::adapters::io::DecodedImage& image,
-                                 const LancePreprocessConfig& config) {
+static LoadedImage load_pad_center_resize_normalize(const LanceRgbView& image,
+                                                    const LancePreprocessConfig& config) {
     LoadedImage loaded;
 
     if (image.empty()) {
@@ -366,8 +364,7 @@ static LancePreprocessedImage preprocess_patchify_chw(const LoadedImage& loaded,
 // Dispatcher
 // ---------------------------------------------------------------------------
 
-using LoadImageFn = LoadedImage (*)(const runtime::adapters::io::DecodedImage& image,
-                                    const LancePreprocessConfig& config);
+using LoadImageFn = LoadedImage (*)(const LanceRgbView& image, const LancePreprocessConfig& config);
 
 using PreprocessImageFn = LancePreprocessedImage (*)(const LoadedImage& loaded,
                                                      const LancePreprocessConfig& config);
@@ -394,9 +391,9 @@ static PreprocessDispatch resolve_preprocess_dispatch(const std::string& preproc
     return {load_resize_normalize, preprocess_merge_group_chw, warn_unknown};
 }
 
-static LancePreprocessedImage
-run_preprocess_dispatch(const runtime::adapters::io::DecodedImage& image,
-                        const LancePreprocessConfig& config, const PreprocessDispatch& dispatch) {
+static LancePreprocessedImage run_preprocess_dispatch(const LanceRgbView& image,
+                                                      const LancePreprocessConfig& config,
+                                                      const PreprocessDispatch& dispatch) {
     LoadedImage loaded = dispatch.load_fn(image, config);
     if (!loaded.ok) {
         return LancePreprocessedImage{};
@@ -407,6 +404,15 @@ run_preprocess_dispatch(const runtime::adapters::io::DecodedImage& image,
 LancePreprocessedImage
 lance_preprocess_decoded_image(const runtime::adapters::io::DecodedImage& image,
                                const LancePreprocessConfig& config) {
+    if (image.empty() || image.channels != 3 || image.width > INT32_MAX / 3 ||
+        static_cast<uint64_t>(image.height) * image.width * 3 != image.pixels.size())
+        return {};
+    return lance_preprocess_rgb(
+        {{image.pixels.data(), image.pixels.size()}, image.width, image.height}, config);
+}
+
+LancePreprocessedImage lance_preprocess_rgb(const LanceRgbView& image,
+                                            const LancePreprocessConfig& config) {
     const auto dispatch = resolve_preprocess_dispatch(config.preprocessor_type);
     if (dispatch.warn_unknown_type) {
         std::cerr << "[trtmc] WARNING: Unknown preprocessor_type \"" << config.preprocessor_type
@@ -512,6 +518,10 @@ int32_t require_preprocess_int(const nlohmann::json& document, const char* key) 
     const auto& value = require_preprocess_member(document, key);
     if (!value.is_number_integer() && !value.is_number_unsigned())
         throw std::runtime_error(std::string("runtime.json '") + key + "' must be an integer");
+    if ((value.is_number_unsigned() && value.get<uint64_t>() > INT32_MAX) ||
+        (!value.is_number_unsigned() &&
+         (value.get<int64_t>() < INT32_MIN || value.get<int64_t>() > INT32_MAX)))
+        throw std::runtime_error(std::string("Lance preprocessing integer exceeds int32: ") + key);
     return value.get<int32_t>();
 }
 

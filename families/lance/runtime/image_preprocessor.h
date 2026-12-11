@@ -6,6 +6,7 @@
 #pragma once
 
 #include "families/lance/runtime/decoded_image.h"
+#include "trtmc/runtime/span.h"
 
 #include <array>
 #include <cstdint>
@@ -70,6 +71,16 @@ LanceMropePositions lance_build_mrope_positions(const std::vector<int32_t>& inpu
 LancePreprocessedImage
 lance_preprocess_decoded_image(const runtime::adapters::io::DecodedImage& image,
                                const LancePreprocessConfig& config);
+
+struct LanceRgbView {
+    Span<const std::uint8_t> pixels;
+    std::int32_t width;
+    std::int32_t height;
+    bool empty() const { return pixels.empty() || width <= 0 || height <= 0; }
+};
+
+LancePreprocessedImage lance_preprocess_rgb(const LanceRgbView& image,
+                                            const LancePreprocessConfig& config);
 
 // Format a VL prompt with image pad tokens from the template.
 // Replaces {image_pads} and {prompt} in vl_prompt_template.
