@@ -5,6 +5,7 @@
 
 #include "families/llava/runtime/pipeline.h"
 
+#include "families/llava/runtime/image_preprocess_seam.h"
 #include "families/llava/runtime/image_preprocessor.h"
 #include "families/llava/runtime/rope_regime.h"
 #include "families/llava/runtime/tensor_names.h"
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace trtmc {
@@ -38,6 +40,55 @@ void sync_vision_config(LlavaConfig& config, const LlavaPreprocessConfig& prepro
         config.vision_output_dim = preprocess.vision_output_dim;
 }
 
+using internal::ConfigKind;
+const internal::ConfigField fields[] = {
+    {"max_new_tokens", ConfigKind::I64, std::int64_t{128},
+     "Token budget. Nonpositive values select 128."},
+    {"temperature", ConfigKind::F64, 1.0, "Nonnegative sampling temperature."},
+    {"top_k", ConfigKind::I64, std::int64_t{1},
+     "Top-k cutoff; nonpositive values leave the vocabulary unrestricted when sampling."},
+    {"top_p", ConfigKind::F64, 1.0, "Nucleus cutoff. Zero selects greedy decoding."},
+    {"min_p", ConfigKind::F64, 0.0, "Minimum relative token probability."},
+    {"seed", ConfigKind::I64, std::int64_t{-1},
+     "Sampling seed. Negative values select the native default."},
+    {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
+     "Override the checkpoint stop IDs. Negative selects the checkpoint list."},
+    {"repetition_penalty", ConfigKind::F64, 1.0,
+     "Only the neutral repetition penalty is supported."},
+};
+
+TextGenerationConfig generation_options(internal::ConfigView cfg, int32_t vocabulary,
+                                        int32_t capacity) {
+    internal::validate_config(fields, cfg);
+    const auto integer = [&](std::string_view name) {
+        const auto value = *internal::config_get<std::int64_t>(cfg, fields, name);
+        if (value < INT32_MIN || value > INT32_MAX)
+            throw internal::ConfigError(std::string(name) + " must fit a signed 32-bit integer");
+        return static_cast<std::int32_t>(value);
+    };
+    const auto number = [&](std::string_view name, double maximum) {
+        const auto value = *internal::config_get<double>(cfg, fields, name);
+        if (!std::isfinite(value) || value < 0.0 || value > maximum)
+            throw internal::ConfigError(std::string(name) + " is outside the supported range");
+        const auto converted = static_cast<float>(value);
+        if (value > 0.0 && converted == 0.0F)
+            throw internal::ConfigError(std::string(name) + " is too small for the native sampler");
+        return converted;
+    };
+    TextGenerationConfig options;
+    const auto requested = integer("max_new_tokens");
+    options.max_new_tokens = requested > 0 ? requested : 128;
+    options.eos_token_id = integer("eos_token_id");
+    options.top_k = integer("top_k");
+    options.seed = integer("seed");
+    options.temperature = number("temperature", std::numeric_limits<float>::max());
+    options.top_p = number("top_p", 1.0);
+    options.min_p = number("min_p", 1.0);
+    if (options.eos_token_id >= vocabulary || options.max_new_tokens > capacity ||
+        *internal::config_get<double>(cfg, fields, "repetition_penalty") != 1.0)
+        throw internal::ConfigError("unsupported LLaVA token budget, EOS, or repetition penalty");
+    return options;
+}
 } // namespace
 
 LlavaPipeline::LlavaPipeline(std::unique_ptr<ITrtModule> text_decoder,
@@ -54,15 +105,41 @@ LlavaPipeline::LlavaPipeline(std::unique_ptr<ITrtModule> text_decoder,
     sync_vision_config(config_, vl_preprocess_);
 }
 
-TextResult LlavaPipeline::generate(const std::string& prompt, const TextGenerationConfig& cfg) {
+std::vector<internal::TaskInstance> LlavaPipeline::task_bindings() {
+    return {internal::bind<internal::IImagesTextToText>(*this, fields),
+            internal::bind<internal::ITextContinuation>(*this, fields)};
+}
+
+TextResult LlavaPipeline::run(const internal::TextContinuationRequest& request,
+                              internal::ConfigView options) {
     if (!tokenizer_)
         throw std::runtime_error("LlavaPipeline: no tokenizer configured");
-
-    auto input_ids = tokenizer_->encode(prompt);
+    const auto cfg = generation_options(options, config_.vocab_size, config_.prefill_max_length);
     auto [max_new, eos] = resolve_gen_limits(cfg);
+    std::vector<std::int32_t> input_ids;
+    if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("LLaVA text storage is missing");
+        input_ids = tokenizer_->encode(std::string(*text));
+    } else {
+        const auto span = std::get<Span<const std::int32_t>>(request.prefix);
+        if (span.size() > static_cast<std::size_t>(config_.prefill_max_length - max_new))
+            throw internal::ConfigError("LLaVA prefix and output exceed the bundle context");
+        if (!span.empty()) {
+            if (!span.data() ||
+                reinterpret_cast<std::uintptr_t>(span.data()) % alignof(std::int32_t))
+                throw std::invalid_argument("LLaVA token prefix requires aligned storage");
+            input_ids.assign(span.begin(), span.end());
+        }
+    }
+    if (std::any_of(input_ids.begin(), input_ids.end(),
+                    [&](auto id) { return id < 0 || id >= config_.vocab_size; }))
+        throw std::invalid_argument("LLaVA token ID is outside the checkpoint vocabulary");
     if (static_cast<int64_t>(input_ids.size()) + max_new > config_.prefill_max_length)
         throw internal::ConfigError(
             "LLaVA prompt plus generated tokens exceeds the bundle context");
+    if (input_ids.empty())
+        return TextResult{tokenizer_->decode({}), {}};
     auto sp = llava_sampling_params_from_config(cfg, eos);
     if (cfg.eos_token_id < 0)
         sp.additional_eos_token_ids = config_.eos_token_ids;
@@ -245,15 +322,30 @@ void add_rope_regime_input(const ITrtModule& module, TensorMap& inputs, int32_t&
         inputs["rope_long_factor"] = Tensor{&rope_long_factor, {1}, DType::kInt32};
 }
 
+std::size_t float_elements(const Tensor& tensor) {
+    if (!tensor.data || tensor.dtype != DType::kFloat32 || tensor.shape.empty() ||
+        reinterpret_cast<std::uintptr_t>(tensor.data) % alignof(float))
+        throw std::runtime_error("LLaVA engine returned invalid FP32 tensor storage");
+    std::size_t count = 1;
+    for (const auto dimension : tensor.shape) {
+        if (dimension <= 0 || static_cast<std::uint64_t>(dimension) >
+                                  std::numeric_limits<std::size_t>::max() / sizeof(float) / count)
+            throw std::runtime_error("LLaVA engine returned an invalid tensor shape");
+        count *= static_cast<std::size_t>(dimension);
+    }
+    return count;
+}
+
 bool copy_last_prefill_logits(const TensorMap& outputs, int32_t vocab_size,
                               std::vector<float>& logits) {
     const auto logits_it = outputs.find("logits");
     if (logits_it == outputs.end())
         return false;
     const auto size = static_cast<std::size_t>(vocab_size);
-    if (logits_it->second.numel() < size)
-        return false;
-    const auto offset = logits_it->second.numel() - size;
+    const auto count = float_elements(logits_it->second);
+    if (logits_it->second.shape.back() != vocab_size || count < size)
+        throw std::runtime_error("LLaVA prefill logits do not match the checkpoint vocabulary");
+    const auto offset = count - size;
     logits.resize(size);
     std::memcpy(logits.data(), static_cast<const float*>(logits_it->second.data) + offset,
                 size * sizeof(float));
@@ -369,7 +461,7 @@ bool copy_float_output(const TensorMap& outputs, const std::string& name,
     if (it == outputs.end())
         return false;
 
-    auto n = it->second.numel();
+    const auto n = float_elements(it->second);
     values.resize(static_cast<std::size_t>(n));
     std::memcpy(values.data(), it->second.data, n * sizeof(float));
     return true;
@@ -386,7 +478,7 @@ void copy_deepstack_outputs(const TensorMap& outputs,
         auto ds_it = outputs.find(name);
         if (ds_it == outputs.end())
             break;
-        auto ds_n = ds_it->second.numel();
+        const auto ds_n = float_elements(ds_it->second);
         deepstack_features->emplace_back(static_cast<std::size_t>(ds_n));
         std::memcpy(deepstack_features->back().data(), ds_it->second.data, ds_n * sizeof(float));
     }
@@ -401,18 +493,56 @@ LlavaPipeline::resolve_gen_limits(const TextGenerationConfig& cfg) const {
     return {max_new, eos};
 }
 
-TextResult LlavaPipeline::generate(const std::string& prompt, const float* image_pixels,
-                                   int32_t image_height, int32_t image_width,
-                                   const TextGenerationConfig& cfg) {
-    if (!tokenizer_)
-        throw std::runtime_error("LlavaPipeline: no tokenizer configured");
+TextResult LlavaPipeline::run(const internal::ImagesTextToTextRequest& request,
+                              internal::ConfigView options) {
+    if (!tokenizer_ || !vision_encoder_)
+        throw std::runtime_error("LLaVA vision encoder and tokenizer are required");
+    if (!request.tools.empty() || request.messages.size() != 1 || !request.messages.data() ||
+        request.messages[0].role != internal::MessageRole::User)
+        throw std::invalid_argument("LLaVA requires one user message with an image and question");
+    const auto parts = request.messages[0].parts;
+    if (parts.size() != 2 || !parts.data())
+        throw std::invalid_argument("LLaVA requires one image followed by its question");
+    const auto* image = std::get_if<internal::ImageView>(&parts[0]);
+    const auto* text = std::get_if<internal::TextPartView>(&parts[1]);
+    if (!image || !text || (!text->text.empty() && !text->text.data()) || !image->data ||
+        !image->height || !image->width || image->height > INT32_MAX || image->width > INT32_MAX ||
+        image->channels != 3 ||
+        image->height > std::numeric_limits<std::size_t>::max() / image->width / 3 / sizeof(float))
+        throw std::invalid_argument("LLaVA requires packed RGB storage and a text question");
+    const auto cfg = generation_options(options, config_.vocab_size, config_.prefill_max_length);
+    const auto prompt = std::string(text->text);
+    // The checkpoint fixes the image grid, so validate the formatted prefix before either engine.
+    auto input_ids = tokenizer_->encode(
+        llava_format_prompt(prompt, vl_preprocess_, vl_preprocess_.num_image_pad_tokens));
+    const auto [max_new, eos] = resolve_gen_limits(cfg);
+    if (input_ids.size() > static_cast<std::size_t>(config_.prefill_max_length - max_new))
+        throw internal::ConfigError("LLaVA image prefix and output exceed the bundle context");
+    if (std::any_of(input_ids.begin(), input_ids.end(),
+                    [&](auto id) { return id < 0 || id >= config_.vocab_size; }))
+        throw std::invalid_argument("LLaVA tokenizer emitted an ID outside the vocabulary");
 
-    bool valid = image_pixels && image_height > 0 && image_width > 0;
-    if (!valid || !vision_encoder_)
-        throw std::invalid_argument("LLaVA requires a nonempty image and a vision encoder");
-
-    // Preprocess and encode the image
-    auto decoded = convert_float_to_decoded(image_pixels, image_height, image_width);
+    const auto count = static_cast<std::size_t>(image->height) * image->width * 3;
+    const auto height = static_cast<std::int32_t>(image->height);
+    const auto width = static_cast<std::int32_t>(image->width);
+    LlavaClipConfig geometry;
+    geometry.input_image_h = geometry.input_image_w = vl_preprocess_.fixed_image_size;
+    (void)compute_llava_resize_shape(height, width, geometry);
+    runtime::adapters::io::DecodedImage decoded;
+    if (image->format == internal::ImageFormat::Float32) {
+        if (image->byte_size != count * sizeof(float) ||
+            reinterpret_cast<std::uintptr_t>(image->data) % alignof(float))
+            throw std::invalid_argument("LLaVA requires aligned normalized RGB floats");
+        decoded = convert_float_to_decoded(static_cast<const float*>(image->data), height, width);
+    } else if (image->format == internal::ImageFormat::UInt8 && image->byte_size == count) {
+        const auto* pixels = static_cast<const std::uint8_t*>(image->data);
+        decoded.width = width;
+        decoded.height = height;
+        decoded.channels = 3;
+        decoded.pixels.assign(pixels, pixels + count);
+    } else {
+        throw std::invalid_argument("LLaVA image storage does not match its RGB format");
+    }
     auto preprocessed = llava_preprocess_decoded_image(decoded, vl_preprocess_);
     if (!preprocessed.ok)
         throw std::runtime_error("LlavaPipeline: image preprocessing failed");
@@ -425,21 +555,17 @@ TextResult LlavaPipeline::generate(const std::string& prompt, const float* image
     int32_t dim = infer_feature_dim(*vision_encoder_, config_.vision_output_dim);
     if (dim <= 0)
         throw std::runtime_error("LlavaPipeline: cannot determine vision feature dim");
-    int32_t nf = static_cast<int32_t>(features.size() / static_cast<std::size_t>(dim));
+    if (features.size() % static_cast<std::size_t>(dim) != 0 ||
+        features.size() / static_cast<std::size_t>(dim) > INT32_MAX)
+        throw std::runtime_error("invalid LLaVA image feature shape");
+    const int32_t nf = static_cast<int32_t>(features.size() / static_cast<std::size_t>(dim));
 
     // Format prompt, tokenize, generate with vision features
     if (!preprocessed.hd_token_rows.empty() &&
         static_cast<std::size_t>(nf) != preprocessed.hd_token_rows.size())
         throw std::runtime_error("LlavaPipeline: image feature count mismatch");
-    auto input_ids = tokenizer_->encode(llava_format_prompt(prompt, vl_preprocess_, nf));
-    auto [max_new, eos] = resolve_gen_limits(cfg);
-    if (config_.prefill_max_length > 0 &&
-        static_cast<int64_t>(input_ids.size()) + std::max(max_new, 0) > config_.prefill_max_length)
-        throw internal::ConfigError(
-            "LlavaPipeline: the prompt (" + std::to_string(input_ids.size()) + " tokens with " +
-            std::to_string(nf) + " image tokens) plus " + std::to_string(max_new) +
-            " new tokens exceeds the bundle context of " +
-            std::to_string(config_.prefill_max_length) + " tokens");
+    if (nf != vl_preprocess_.num_image_pad_tokens)
+        throw std::runtime_error("LLaVA visual output does not match the checkpoint patch grid");
     auto sp_vl = llava_sampling_params_from_config(cfg, eos);
     if (cfg.eos_token_id < 0)
         sp_vl.additional_eos_token_ids = config_.eos_token_ids;
@@ -677,7 +803,9 @@ void LlavaPipeline::run_text_step_with_embed(int32_t token_id, const float* inpu
     if (it == outputs.end())
         throw std::runtime_error("LlavaPipeline: no 'logits' output");
 
-    auto n = it->second.numel();
+    const auto n = float_elements(it->second);
+    if (n != static_cast<std::size_t>(config_.vocab_size))
+        throw std::runtime_error("LLaVA decoder logits do not match the checkpoint vocabulary");
     logits.resize(static_cast<std::size_t>(n));
     std::memcpy(logits.data(), it->second.data, n * sizeof(float));
 

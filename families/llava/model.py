@@ -9,8 +9,8 @@ from .config import ModelConfig
 
 
 def build(request, writer):
-    if request.task != "vision_language_generation" or request.backend != "trt":
-        raise ValueError("LLaVA requires vision_language_generation with the TensorRT backend")
+    if request.task != "images_text_to_text" or request.backend != "trt":
+        raise ValueError("LLaVA requires images_text_to_text with the TensorRT backend")
     quantization = request.quantization or "none"
     if request.precision != "fp16":
         raise ValueError("LLaVA currently supports FP16")
