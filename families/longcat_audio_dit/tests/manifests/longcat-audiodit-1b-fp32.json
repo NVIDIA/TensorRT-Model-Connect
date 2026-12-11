@@ -6,6 +6,7 @@
   "hf_revision": "f4c063ea37f262ba5e6129ebd80095a6d6a9de4d",
   "bundle": "longcat-audio.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "longcat-audio-unguided",
