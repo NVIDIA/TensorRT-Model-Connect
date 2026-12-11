@@ -83,7 +83,12 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     with evidence_stage("build"):
         build(
             BuildRequest(
-                checkpoint, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"]
+                checkpoint,
+                bundle,
+                MANIFEST["family"],
+                MANIFEST["task"],
+                MANIFEST["precision"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             )
         )
 
