@@ -18,6 +18,7 @@ Build `trtmc`, `trtmc_backend_trt`, `trtmc_model_pixio`, and
 manifest's pinned checkpoint, run:
 
 ```bash
+ctest --test-dir /path/to/build -R '^pixio_image_preprocess$' --output-on-failure
 PYTHONPATH=core/builder:apps/benchmark:. \
 TRTMC_BINARY=/path/to/build/trtmc \
 TRTMC_RUNTIME_ROOT=/path/to/build \

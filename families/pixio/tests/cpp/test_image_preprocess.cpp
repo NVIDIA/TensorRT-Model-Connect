@@ -22,7 +22,7 @@ void check(bool condition, const char* name) {
 }
 
 void check_close(float actual, float expected, float tolerance, const char* name) {
-    if (std::fabs(actual - expected) > tolerance) {
+    if (!(std::fabs(actual - expected) <= tolerance)) {
         std::cerr << "FAIL: " << name << " actual=" << actual << " expected=" << expected << '\n';
         ++g_failures;
     }
@@ -49,13 +49,12 @@ std::vector<float> half_and_half(std::int32_t height, std::int32_t width, float 
 }
 
 void test_a_wide_image_is_squashed_not_cropped() {
-    // Pixio squashes the whole image onto the square: no aspect-ratio rule and
-    // no crop. A 64x256 source is four times wider than tall, and the colour
-    // boundary must stay in the middle of the output. Scaling the short edge
-    // and cropping would throw away
-    // three quarters of the width.
+    // A black band in the outer quarter survives full-image resizing.
+    // Resizing the short edge and center cropping would discard the band.
     const auto config = base_config(32);
-    const auto pixels = half_and_half(64, 256, 0.0F, 1.0F);
+    std::vector<float> pixels(64U * 256U * 3U, 1.0F);
+    for (std::size_t y = 0; y < 64; ++y)
+        std::fill_n(pixels.begin() + y * 256 * 3, 48 * 3, 0.0F);
     const auto out = trtmc::preprocess_pixio_image(pixels.data(), 64, 256, config);
     check(out.size() == 3U * 32U * 32U, "output is CHW at the configured size");
 
@@ -65,7 +64,7 @@ void test_a_wide_image_is_squashed_not_cropped() {
     // mean 0.5, std 0.5: a 0.0 pixel becomes -1 and a 1.0 pixel becomes +1.
     check_close(at(0, 16, 2), -1.0F, 1e-3F, "the left edge survives the squash");
     check_close(at(0, 16, 29), 1.0F, 1e-3F, "the right edge survives the squash");
-    check(at(0, 16, 14) < 0.0F && at(0, 16, 17) > 0.0F, "the boundary stays at the centre");
+    check(at(0, 16, 4) < 0.0F && at(0, 16, 7) > 0.0F, "the boundary stays off-center");
 }
 
 void test_bilinear_and_bicubic_are_different_filters() {
