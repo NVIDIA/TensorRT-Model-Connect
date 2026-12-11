@@ -55,7 +55,8 @@ bool rejects_before_loading(bool negative) {
         },
         tokenizer("new"), {64, 64, 1});
     const std::string oversized(1024 * 1024 + 1, 'x');
-    const trtmc::internal::TextToVideoRequest request{negative ? "a" : oversized, {}};
+    const trtmc::internal::TextToVideoRequest request{
+        negative ? std::string_view("a") : std::string_view(oversized), {}};
     const trtmc::internal::ConfigEntry entry{"negative_prompt", std::string_view(oversized)};
     try {
         (void)pipeline.run(request, negative ? trtmc::internal::ConfigView(&entry, 1)
