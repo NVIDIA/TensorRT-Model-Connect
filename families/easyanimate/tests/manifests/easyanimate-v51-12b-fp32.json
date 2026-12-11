@@ -6,6 +6,7 @@
   "hf_revision": "024eaaeba65e24f4223f60c11558227545f3f9b6",
   "bundle": "easyanimate.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "easyanimate-chinese-kite",
