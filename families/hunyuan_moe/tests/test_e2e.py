@@ -236,9 +236,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("native"):
         command = [str(native_build / "hunyuan_moe_e2e"), str(bundle), str(runtime), str(inputs)]
         # Prefix replay reads the full checkpoint-scale plan set for every token.
-        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=7200)
-        actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
+        result = subprocess.run(command, capture_output=True, text=True, timeout=7200)
+        assert result.returncode == 0, (
+            f"Hunyuan native consumer exited with {result.returncode}:\n{result.stderr}"
+        )
+        actual = json.loads(result.stdout.strip().splitlines()[-1])
     assert actual == expected
     with evidence_stage("cli"):
         command = [
@@ -256,8 +259,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             "--use-chat-template",
             "false",
         ]
-        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=1200)
+        record_evidence("commands", dict(argv=command))
+        result = subprocess.run(command, capture_output=True, text=True, timeout=1200)
+        assert result.returncode == 0, (
+            f"Hunyuan CLI exited with {result.returncode}:\n{result.stderr}"
+        )
         cli = json.loads(result.stdout.strip().splitlines()[-1])
         assert cli["text"] == expected[0]["text"] and cli["token_ids"] == expected[0]["token_ids"]
-        record_evidence("commands", dict(argv=command))
     record_evidence("native", actual)
