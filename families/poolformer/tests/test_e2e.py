@@ -21,6 +21,7 @@ FAMILY = "poolformer"
 TASKS = frozenset({"image_to_class_scores"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
+CHECKPOINT_FILES = ("config.json", "preprocessor_config.json", "model.safetensors")
 
 # Non-square 480x360 RGB image, 1,000 ImageNet logits. True FP32 native runs
 # match Transformers within ~1e-5; 2e-3 guards against preprocessing or graph bugs.
@@ -108,20 +109,29 @@ def _required_path(value: str | None, label: str) -> Path:
 
 
 def _model_dir(manifest: dict) -> Path:
-    explicit = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    override = f"TRTMC_{FAMILY.upper()}_MODEL_DIR"
+    explicit = os.environ.get(override)
     if explicit:
-        return _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
-    from huggingface_hub import snapshot_download
+        model_dir = _required_path(explicit, override)
+    else:
+        from huggingface_hub import snapshot_download
 
-    try:
-        snapshot = snapshot_download(
-            repo_id=manifest["hf_id"], revision=manifest.get("hf_revision"), local_files_only=True
-        )
-    except Exception as error:
-        raise AssertionError(
-            f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}"
-        ) from error
-    return Path(snapshot)
+        try:
+            model_dir = Path(
+                snapshot_download(
+                    repo_id=manifest["hf_id"],
+                    revision=manifest["hf_revision"],
+                    allow_patterns=list(CHECKPOINT_FILES),
+                    local_files_only=True,
+                )
+            )
+        except Exception as error:
+            raise AssertionError(
+                f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}"
+            ) from error
+    missing = [name for name in CHECKPOINT_FILES if not (model_dir / name).is_file()]
+    assert not missing, f"selected {FAMILY} E2E snapshot is missing {', '.join(missing)}"
+    return model_dir
 
 
 def _environment() -> tuple[Path, Path, Path]:

@@ -3,7 +3,11 @@
 
 """CPU checks for the classification evidence previews."""
 
+import sys
+from types import SimpleNamespace
+
 import numpy as np
+import pytest
 from PIL import Image
 
 from families.poolformer.tests import test_e2e
@@ -27,3 +31,25 @@ def test_preview_records_the_input_file_and_both_predictions(tmp_path, monkeypat
     assert events["inputs"]["prompt"]
     assert events["native"]["text"] == "wall clock (class 0)"
     assert events["reference"]["text"] == "stopwatch (class 1)"
+
+
+def test_offline_checkpoint_requires_only_the_builder_files(tmp_path, monkeypatch):
+    names = {"config.json", "preprocessor_config.json", "model.safetensors"}
+    for name in names:
+        (tmp_path / name).touch()
+
+    def snapshot_download(**options):
+        assert options["local_files_only"] is True
+        assert set(options.get("allow_patterns", ())) == names
+        return str(tmp_path)
+
+    monkeypatch.delenv("TRTMC_POOLFORMER_MODEL_DIR", raising=False)
+    monkeypatch.setitem(
+        sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=snapshot_download)
+    )
+    _, manifest, _ = test_e2e.CASES["poolformer-s12"]
+    assert test_e2e._model_dir(manifest) == tmp_path
+
+    (tmp_path / "model.safetensors").unlink()
+    with pytest.raises(AssertionError, match=r"model\.safetensors"):
+        test_e2e._model_dir(manifest)
