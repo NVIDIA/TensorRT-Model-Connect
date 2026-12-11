@@ -325,7 +325,7 @@ class _DeepSeekV2Model:
         weights["_shared_intermediate_size"] = shared_intermediate  # type: ignore[assignment]
         weights["_norm_topk_prob"] = raw.get("norm_topk_prob", False)  # type: ignore[assignment]
         weights["_routed_scaling_factor"] = raw.get("routed_scaling_factor", 1.0)  # type: ignore[assignment]
-        weights["_scoring_func"] = raw.get("scoring_func", "softmax")  # type: ignore[assignment]
+        weights["_scoring_func"] = moe_routing.scoring_func_for_config(raw)  # type: ignore[assignment]
         weights["_topk_method"] = raw.get("topk_method", "greedy")  # type: ignore[assignment]
         weights["_n_group"] = raw.get("n_group", 1)  # type: ignore[assignment]
         weights["_topk_group"] = raw.get("topk_group", 1)  # type: ignore[assignment]
