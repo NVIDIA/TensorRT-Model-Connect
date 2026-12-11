@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import json
 import os
 import shutil
@@ -257,38 +258,36 @@ def _resolve_cases(
                 **_overrides(case_spec),
                 **cli_overrides,
             }
-            base = resolve_case(
-                model,
-                bundle,
+            resolve = partial(
+                resolve_case, model, bundle,
                 case_name=str(testcase) if testcase is not None else None,
-                operation=operation,
-                selected_task=selected_task,
-                overrides=overrides,
-                # Preparing or listing bundles needs no request: a testcase trtmc-bench cannot build into one
-                # (a family test that prepares its own inputs) still names its bundle.
-                bundle_only=bool(arguments.dry_run or arguments.prepare_only),
-            ).with_values(
-                name=display, runtime_root=runtime_root, bundle_is_explicit=explicit is not None
+                operation=operation, selected_task=selected_task, overrides=overrides,
             )
+            # An external record may provide assets absent from the family testcase.
+            base = resolve(bundle_only=bool(data_requests or arguments.dry_run or arguments.prepare_only))
+            metadata = dict(name=display, runtime_root=runtime_root, bundle_is_explicit=explicit is not None)
             sweeps = _merge_sweeps(case_spec.get("sweep", {}), cli_sweeps)
-            swept = expand_sweeps(base, sweeps)
+            swept = expand_sweeps(base.with_values(**metadata), sweeps)
             if not data_requests:
                 resolved.extend(swept)
                 continue
-            for swept_case in swept:
-                for data_name, request in data_requests:
-                    merged = {**swept_case.request, **request}
-                    sources = {
-                        **swept_case.sources,
-                        **{name: f"data file {data_path}" for name in request},
-                    }
-                    resolved.append(
-                        swept_case.with_values(
-                            name=f"{swept_case.name}/{data_name}",
-                            request=merged,
-                            sources=sources,
-                        )
+            by_record = []
+            for data_name, request in data_requests:
+                supplied = resolve(external_request=request)
+                cases_for_record = expand_sweeps(supplied.with_values(**metadata), sweeps)
+                record_fields = {key: supplied.request[key] for key, origin in supplied.sources.items()
+                            if origin == "external record"}
+                by_record.append([
+                    case.with_values(
+                        name=f"{case.name}/{data_name}",
+                        request={**case.request, **record_fields},
+                        sources={**case.sources, **{key: f"data file {data_path}" for key in record_fields}},
                     )
+                    for case in cases_for_record
+                ])
+            # Keep the catalog order: sweep point first, then external record.
+            for same_sweep in zip(*by_record, strict=True):
+                resolved.extend(same_sweep)
     if selected_names and arguments.config:
         missing = selected_names - matched_names
         if missing:

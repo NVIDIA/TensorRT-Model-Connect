@@ -30,7 +30,8 @@ void validate_module(const ITrtModule* module, const char* label,
                                  " engine tensor contract mismatch");
 }
 
-bool finite_values(const std::vector<float>& values) {
+template <class Values>
+bool finite_values(const Values& values) {
     return std::all_of(values.begin(), values.end(),
                        [](float value) { return std::isfinite(value); });
 }
@@ -112,25 +113,29 @@ void apply_delta(float* pose, const float* translation, const float* rotation,
     pose[11] += translation[2] * scale;
 }
 
-const Tensor& require_output(const TensorMap& outputs, const char* name, std::size_t values) {
+const float* require_output(const TensorMap& outputs, const char* name,
+                            const std::vector<std::int64_t>& shape) {
     const auto it = outputs.find(name);
     if (it == outputs.end() || it->second.data == nullptr || it->second.dtype != DType::kFloat32 ||
-        it->second.numel() != values)
+        it->second.shape != shape ||
+        reinterpret_cast<std::uintptr_t>(it->second.data) % alignof(float))
         throw std::runtime_error(std::string("FoundationPose engine returned invalid ") + name);
-    return it->second;
+    return static_cast<const float*>(it->second.data);
 }
 
 } // namespace
 
-FoundationPosePipeline::FoundationPosePipeline(std::unique_ptr<ITrtModule> refiner,
-                                               std::unique_ptr<ITrtModule> scorer,
-                                               int32_t crop_height, int32_t crop_width,
-                                               int32_t channels, int32_t max_refiner_batch,
-                                               int32_t max_hypotheses,
-                                               int32_t max_refinement_iterations)
+FoundationPosePipeline::FoundationPosePipeline(
+    std::unique_ptr<ITrtModule> refiner, std::unique_ptr<ITrtModule> scorer, int32_t crop_height,
+    int32_t crop_width, int32_t channels, int32_t max_refiner_batch, int32_t max_hypotheses,
+    int32_t max_refinement_iterations, std::string primary)
     : refiner_(std::move(refiner)), scorer_(std::move(scorer)), crop_height_(crop_height),
       crop_width_(crop_width), channels_(channels), max_refiner_batch_(max_refiner_batch),
-      max_hypotheses_(max_hypotheses), max_refinement_iterations_(max_refinement_iterations) {
+      max_hypotheses_(max_hypotheses), max_refinement_iterations_(max_refinement_iterations),
+      primary_(std::move(primary)) {
+    if (primary_ != IPoseHypothesisRefinement::kTask &&
+        primary_ != internal::IPoseHypothesesCropsToRefinedPoses::kTask)
+        throw std::invalid_argument("unsupported FoundationPose bundle Task");
     validate_module(refiner_.get(), "refiner", "output2");
     validate_module(scorer_.get(), "scorer");
     if (crop_height_ <= 0 || crop_width_ <= 0 || channels_ != 6 || max_refiner_batch_ <= 0 ||
@@ -138,27 +143,125 @@ FoundationPosePipeline::FoundationPosePipeline(std::unique_ptr<ITrtModule> refin
         throw std::runtime_error("FoundationPose: invalid bundle contract dimensions");
 }
 
-PoseCropBatch FoundationPosePipeline::request_crops(const PoseEstimationRequest& request,
-                                                    const std::vector<float>& poses,
-                                                    PoseCropStage stage, int32_t iteration) const {
+namespace {
+const internal::ConfigField controls[] = {
+    {"refinement_iterations", internal::ConfigKind::I64, std::nullopt,
+     "Number of refinement callbacks, default 1"},
+    {"score_hypotheses", internal::ConfigKind::Bool, std::nullopt,
+     "Invoke the scorer, default true; multiple hypotheses require scoring"},
+    {"update_tracking_state", internal::ConfigKind::Bool, std::nullopt,
+     "Track only: commit the selected pose, default true"},
+    {"mesh_diameter_meters", internal::ConfigKind::F64, std::nullopt,
+     "Track only: optional per-call diameter overriding the initialized object diameter"},
+};
+}
+std::vector<internal::TaskInstance> FoundationPosePipeline::task_bindings() {
+    return {internal::bind<internal::IPoseHypothesesCropsToRefinedPoses>(*this, {controls, 2}),
+            internal::bind<internal::ICropPoseTracking>(*this, controls)};
+}
+FoundationPosePipeline::Settings FoundationPosePipeline::settings(internal::ConfigView config,
+                                                                  Settings value,
+                                                                  bool tracking_update) const {
+    const Span<const internal::ConfigField> fields{controls, tracking_update ? 4U : 2U};
+    internal::validate_config(fields, config);
+    if (const auto n =
+            internal::config_get<std::int64_t>(config, fields, "refinement_iterations")) {
+        if (*n < 1 || *n > max_refinement_iterations_)
+            throw internal::ConfigError(
+                "FoundationPose refinement_iterations exceeds the bundle profile");
+        value.iterations = static_cast<int32_t>(*n);
+    }
+    if (const auto score = internal::config_get<bool>(config, fields, "score_hypotheses"))
+        value.score = *score;
+    if (tracking_update) {
+        if (const auto update = internal::config_get<bool>(config, fields, "update_tracking_state"))
+            value.update = *update;
+        if (const auto d = internal::config_get<double>(config, fields, "mesh_diameter_meters")) {
+            if (!(*d > 0 && *d <= std::numeric_limits<float>::max()) || static_cast<float>(*d) == 0)
+                throw internal::ConfigError(
+                    "FoundationPose tracking diameter must be positive and representable as FP32");
+            value.diameter = static_cast<float>(*d);
+        }
+    }
+    return value;
+}
+internal::PoseCropBatch FoundationPosePipeline::request_crops(const Run& request,
+                                                              const std::vector<float>& poses,
+                                                              internal::CropStage stage,
+                                                              int32_t iteration) const {
     if (!request.crop_provider)
         throw std::invalid_argument("FoundationPose crop provider is required");
     auto crops = request.crop_provider(poses, stage, iteration);
     const auto count =
         static_cast<std::size_t>(request.num_hypotheses) * crop_height_ * crop_width_ * channels_;
-    if (crops.num_hypotheses != request.num_hypotheses || crops.height != crop_height_ ||
-        crops.width != crop_width_ || crops.channels != channels_ ||
-        crops.rendered_features.size() != count || crops.observed_features.size() != count)
-        throw std::invalid_argument("FoundationPose crop provider returned an invalid shape");
-    if (!finite_values(crops.rendered_features) || !finite_values(crops.observed_features))
+    if (crops.count != static_cast<std::uint64_t>(request.num_hypotheses) ||
+        crops.height != static_cast<std::uint32_t>(crop_height_) ||
+        crops.width != static_cast<std::uint32_t>(crop_width_) ||
+        crops.channels != static_cast<std::uint32_t>(channels_) || crops.rendered.size() != count ||
+        crops.observed.size() != count || !crops.rendered.data() || !crops.observed.data() ||
+        reinterpret_cast<std::uintptr_t>(crops.rendered.data()) % alignof(float) ||
+        reinterpret_cast<std::uintptr_t>(crops.observed.data()) % alignof(float))
+        throw std::invalid_argument("FoundationPose crop provider returned invalid NHWC storage");
+    if (!finite_values(crops.rendered) || !finite_values(crops.observed))
         throw std::invalid_argument("FoundationPose crop features must be finite");
     return crops;
 }
-
 PoseEstimationResult
-FoundationPosePipeline::estimate_pose_hypotheses(const PoseEstimationRequest& request) {
-    auto poses = initial_poses(request);
-    validate_request(request, poses);
+FoundationPosePipeline::semantic(const internal::PoseHypothesesCropsToRefinedPosesRequest& input,
+                                 const Settings& cfg) {
+    if (!input.crops || input.candidates.count == 0 ||
+        input.candidates.count > static_cast<std::uint64_t>(max_hypotheses_))
+        throw std::invalid_argument(
+            "FoundationPose requires an in-profile candidate set and a per-call crop provider");
+    Run request{static_cast<int32_t>(input.candidates.count), input.mesh_diameter_meters,
+                cfg.iterations, cfg.score,
+                [&](const std::vector<float>& poses, internal::CropStage stage, int32_t iteration) {
+                    return input.crops({{{poses.data(), poses.size()}, input.candidates.count},
+                                        stage,
+                                        static_cast<uint64_t>(iteration)});
+                }};
+    return execute(request, input.candidates.values);
+}
+PoseEstimationResult
+FoundationPosePipeline::run(const internal::PoseHypothesesCropsToRefinedPosesRequest& input,
+                            internal::ConfigView config) {
+    const std::lock_guard<std::recursive_mutex> lock(execution_);
+    return semantic(input, settings(config, {}));
+}
+PoseEstimationResult
+FoundationPosePipeline::estimate_pose_hypotheses(const PoseEstimationRequest& input) {
+    const std::lock_guard<std::recursive_mutex> lock(execution_);
+    const auto& poses = initial_poses(input);
+    if (!input.crop_provider)
+        throw std::invalid_argument("FoundationPose crop provider is required");
+    Run request{input.num_hypotheses, input.mesh_diameter, input.refinement_iterations,
+                input.score_hypotheses,
+                [&](const std::vector<float>& current, internal::CropStage stage, int32_t iter) {
+                    auto lease = std::make_shared<PoseCropBatch>(input.crop_provider(
+                        current,
+                        stage == internal::CropStage::Refinement ? PoseCropStage::kRefinement
+                                                                 : PoseCropStage::kScoring,
+                        iter));
+                    return internal::PoseCropBatch{
+                        {lease->rendered_features.data(), lease->rendered_features.size()},
+                        {lease->observed_features.data(), lease->observed_features.size()},
+                        static_cast<std::uint64_t>(lease->num_hypotheses),
+                        static_cast<std::uint32_t>(lease->height),
+                        static_cast<std::uint32_t>(lease->width),
+                        static_cast<std::uint32_t>(lease->channels),
+                        lease};
+                }};
+    auto result = execute(request, {poses.data(), poses.size()});
+    if (input.update_tracking_state) {
+        const auto begin =
+            result.refined_poses.begin() + static_cast<std::size_t>(result.best_index) * 16;
+        tracked_pose_.assign(begin, begin + 16);
+    }
+    return result;
+}
+PoseEstimationResult FoundationPosePipeline::execute(const Run& request, Span<const float> input) {
+    validate_request(request, input);
+    std::vector<float> poses(input.begin(), input.end());
     PoseEstimationResult result;
     result.num_hypotheses = request.num_hypotheses;
     result.refinement_ms = refine_poses(request, poses);
@@ -169,14 +272,10 @@ FoundationPosePipeline::estimate_pose_hypotheses(const PoseEstimationRequest& re
     result.refined_poses = std::move(poses);
     validate_result(result);
     result.all_poses_rigid = true;
-    if (request.update_tracking_state) {
-        const auto begin = result.refined_poses.begin() + result.best_index * 16;
-        tracked_pose_.assign(begin, begin + 16);
-    }
     return result;
 }
 
-std::vector<float>
+const std::vector<float>&
 FoundationPosePipeline::initial_poses(const PoseEstimationRequest& request) const {
     if (request.use_tracked_pose) {
         require_argument(request.num_hypotheses == 1,
@@ -189,13 +288,14 @@ FoundationPosePipeline::initial_poses(const PoseEstimationRequest& request) cons
     return request.candidate_poses;
 }
 
-void FoundationPosePipeline::validate_request(const PoseEstimationRequest& request,
-                                              const std::vector<float>& poses) const {
+void FoundationPosePipeline::validate_request(const Run& request, Span<const float> poses) const {
     require_argument(request.num_hypotheses > 0,
                      "FoundationPose hypothesis count must be positive");
     require_argument(request.num_hypotheses <= max_hypotheses_,
                      "FoundationPose hypothesis count exceeds the bundle limit");
-    require_argument(poses.size() == static_cast<std::size_t>(request.num_hypotheses) * 16,
+    require_argument(poses.data() &&
+                         reinterpret_cast<std::uintptr_t>(poses.data()) % alignof(float) == 0 &&
+                         poses.size() == static_cast<std::size_t>(request.num_hypotheses) * 16,
                      "FoundationPose candidate pose shape is invalid");
     require_argument(std::isfinite(request.mesh_diameter),
                      "FoundationPose mesh diameter must be finite");
@@ -211,28 +311,25 @@ void FoundationPosePipeline::validate_request(const PoseEstimationRequest& reque
                      "FoundationPose multi-hypothesis requests require scoring");
 }
 
-double FoundationPosePipeline::refine_poses(const PoseEstimationRequest& request,
-                                            std::vector<float>& poses) {
+double FoundationPosePipeline::refine_poses(const Run& request, std::vector<float>& poses) {
     double elapsed_ms = 0.0;
     for (int32_t iteration = 0; iteration < request.refinement_iterations; ++iteration) {
-        auto crops = request_crops(request, poses, PoseCropStage::kRefinement, iteration);
+        auto crops = request_crops(request, poses, internal::CropStage::Refinement, iteration);
         const auto begin = std::chrono::steady_clock::now();
         const auto values_per_crop =
             static_cast<std::size_t>(crop_height_) * crop_width_ * channels_;
         for (int32_t offset = 0; offset < request.num_hypotheses; offset += max_refiner_batch_) {
             const int32_t batch = std::min(max_refiner_batch_, request.num_hypotheses - offset);
             const auto value_offset = static_cast<std::size_t>(offset) * values_per_crop;
-            Tensor rendered{crops.rendered_features.data() + value_offset,
+            Tensor rendered{const_cast<float*>(crops.rendered.data()) + value_offset,
                             {batch, crop_height_, crop_width_, channels_},
                             DType::kFloat32};
-            Tensor observed{crops.observed_features.data() + value_offset,
+            Tensor observed{const_cast<float*>(crops.observed.data()) + value_offset,
                             {batch, crop_height_, crop_width_, channels_},
                             DType::kFloat32};
             const auto outputs = refiner_->forward({{"input1", rendered}, {"input2", observed}});
-            const auto& translation = require_output(outputs, "output1", batch * 3U);
-            const auto& rotation = require_output(outputs, "output2", batch * 3U);
-            const auto* translations = static_cast<const float*>(translation.data);
-            const auto* rotations = static_cast<const float*>(rotation.data);
+            const auto* translations = require_output(outputs, "output1", {batch, 3});
+            const auto* rotations = require_output(outputs, "output2", {batch, 3});
             for (int32_t local = 0; local < batch; ++local)
                 apply_delta(poses.data() + static_cast<std::size_t>(offset + local) * 16,
                             translations + local * 3, rotations + local * 3, request.mesh_diameter);
@@ -244,23 +341,21 @@ double FoundationPosePipeline::refine_poses(const PoseEstimationRequest& request
     return elapsed_ms;
 }
 
-void FoundationPosePipeline::score_poses(const PoseEstimationRequest& request,
-                                         const std::vector<float>& poses,
+void FoundationPosePipeline::score_poses(const Run& request, const std::vector<float>& poses,
                                          PoseEstimationResult& result) {
     auto crops =
-        request_crops(request, poses, PoseCropStage::kScoring, request.refinement_iterations);
-    Tensor rendered{crops.rendered_features.data(),
+        request_crops(request, poses, internal::CropStage::Scoring, request.refinement_iterations);
+    Tensor rendered{const_cast<float*>(crops.rendered.data()),
                     {request.num_hypotheses, crop_height_, crop_width_, channels_},
                     DType::kFloat32};
-    Tensor observed{crops.observed_features.data(),
+    Tensor observed{const_cast<float*>(crops.observed.data()),
                     {request.num_hypotheses, crop_height_, crop_width_, channels_},
                     DType::kFloat32};
     const auto begin = std::chrono::steady_clock::now();
     const auto outputs = scorer_->forward({{"input1", rendered}, {"input2", observed}});
     result.scoring_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-    const auto& scores = require_output(outputs, "output1", request.num_hypotheses);
-    const auto* score_values = static_cast<const float*>(scores.data);
+    const auto* score_values = require_output(outputs, "output1", {1, request.num_hypotheses});
     result.scores.assign(score_values, score_values + request.num_hypotheses);
     require_runtime(finite_values(result.scores),
                     "FoundationPose scorer returned non-finite logits");
@@ -276,9 +371,55 @@ void FoundationPosePipeline::validate_result(const PoseEstimationResult& result)
 }
 
 void FoundationPosePipeline::reset_pose_tracking() {
+    const std::lock_guard<std::recursive_mutex> lock(execution_);
     tracked_pose_.clear();
     refiner_->reset_execution_context();
     scorer_->reset_execution_context();
+}
+
+class FoundationPosePipeline::Session final : public internal::ICropPoseSession {
+  public:
+    Session(FoundationPosePipeline& owner, Settings defaults)
+        : owner_(owner), defaults_(std::move(defaults)) {}
+    PoseEstimationResult initialize(const internal::PoseHypothesesCropsToRefinedPosesRequest& input,
+                                    internal::ConfigView options) override {
+        const std::lock_guard<std::recursive_mutex> lock(owner_.execution_);
+        auto result = owner_.semantic(input, owner_.settings(options, defaults_));
+        remember(result);
+        diameter_ = input.mesh_diameter_meters;
+        return result;
+    }
+    PoseEstimationResult track(const internal::PoseCropProvider& crops,
+                               internal::ConfigView options) override {
+        const std::lock_guard<std::recursive_mutex> lock(owner_.execution_);
+        if (pose_.empty())
+            throw std::invalid_argument("FoundationPose tracking session is uninitialized");
+        auto cfg = owner_.settings(options, defaults_, true);
+        auto result = owner_.semantic(
+            {{{pose_.data(), pose_.size()}, 1}, cfg.diameter.value_or(diameter_), crops}, cfg);
+        if (cfg.update)
+            remember(result);
+        return result;
+    }
+    void reset() override {
+        const std::lock_guard<std::recursive_mutex> lock(owner_.execution_);
+        pose_.clear();
+        diameter_ = 0;
+    }
+
+  private:
+    void remember(const PoseEstimationResult& result) {
+        auto pos = result.refined_poses.begin() + static_cast<std::size_t>(result.best_index) * 16;
+        pose_.assign(pos, pos + 16);
+    }
+    FoundationPosePipeline& owner_;
+    Settings defaults_;
+    std::vector<float> pose_;
+    float diameter_{0};
+};
+std::unique_ptr<internal::ICropPoseSession>
+FoundationPosePipeline::create_crop_pose_session(internal::ConfigView config) {
+    return std::make_unique<Session>(*this, settings(config, {}));
 }
 
 } // namespace trtmc

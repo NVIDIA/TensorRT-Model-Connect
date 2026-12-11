@@ -43,6 +43,17 @@ if(TRTMC_BUILD_TESTS)
   )
   target_compile_options(foundationpose_qualification PRIVATE -Wall -Wextra -Wpedantic)
 
+  add_executable(foundationpose_sdk_checkpoint
+    ${PROJECT_SOURCE_DIR}/families/foundationpose/tests/cpp/checkpoint.c
+    ${PROJECT_SOURCE_DIR}/families/foundationpose/tests/cpp/checkpoint.cpp
+  )
+  target_link_libraries(foundationpose_sdk_checkpoint PRIVATE trtmc_c)
+  set_target_properties(foundationpose_sdk_checkpoint PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  target_compile_options(foundationpose_sdk_checkpoint PRIVATE -Wall -Wextra -Wpedantic)
+  add_dependencies(foundationpose_qualification foundationpose_sdk_checkpoint)
+
   add_executable(test_foundationpose_pipeline
     ${PROJECT_SOURCE_DIR}/families/foundationpose/tests/cpp/test_pipeline.cpp
   )
@@ -58,5 +69,6 @@ if(TRTMC_BUILD_TESTS)
   )
   add_dependencies(test_foundationpose_pipeline foundationpose_qualification)
   target_compile_options(test_foundationpose_pipeline PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME foundationpose_pipeline COMMAND test_foundationpose_pipeline)
+  add_test(NAME test_foundationpose_pipeline COMMAND test_foundationpose_pipeline)
+  set_tests_properties(test_foundationpose_pipeline PROPERTIES LABELS cpu)
 endif()
