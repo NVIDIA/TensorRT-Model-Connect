@@ -35,7 +35,8 @@ encoder through the `encoding` Task only, returning its final CLS features.
 The original unprefixed `pytorch_model.bin` requires PyTorch 2.10 or newer.
 Install it separately before building a bundle from the original checkpoint.
 The equivalent safetensors checkpoint does not require PyTorch for weight loading.
-The pinned E2E cases use an FP32, 64-token profile validated on B200. They cover
+The validated B200 profile uses FP32, up to 64 tokens, and one input per batch.
+The pinned E2E cases cover
 plain and Unicode text and check cosine similarity and absolute error against
 `Data2VecTextModel`.
 
