@@ -206,17 +206,19 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     from families.deplot.tests.graph_check import check_graph
 
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
+    binary = Path(os.environ.get("TRTMC_BINARY", native_build / "trtmc")).resolve()
+    assert binary.is_file(), f"build trtmc or set TRTMC_BINARY to the CLI executable: {binary}"
     assert case["reference_precision"] == "fp32"
     check_graph()
     root, checkpoint_evidence = _checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
-    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
-    helper_build = ["cmake", "--build", str(native_build), "--target", "deplot_e2e", "deplot_preprocess"]
+    helper_build = ["cmake", "--build", str(native_build), "--target", "test_deplot_sdk_cpp", "deplot_preprocess"]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)
-    consumer = native_build / "deplot_e2e"
+    consumer = native_build / "test_deplot_sdk_cpp"
     assert consumer.is_file() and (native_build / "deplot_preprocess").is_file()
     images = _charts(case)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
@@ -262,3 +264,17 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("compare"):
         assert actual == expected
         assert actual[0] == actual[-1]
+
+    # The ordinary CLI and benchmark use the first, repository-generated sales chart.
+    from PIL import Image
+    fixture = ROOT / case["test_image"]
+    with Image.open(fixture) as chart:
+        assert chart.convert("RGB").tobytes() == images[0].tobytes()
+    command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),
+               "--image", str(fixture), "--prompt", case["test_prompt"],
+               "--max-new-tokens", str(case["max_new_tokens"])]
+    with evidence_stage("cli"):
+        cli = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
+        output = json.loads(cli.stdout.strip().splitlines()[-1])
+        assert output["token_ids"] == expected[0]["token_ids"] and output["text"] == expected[0]["text"]
+        record_evidence("commands", {"argv": command})

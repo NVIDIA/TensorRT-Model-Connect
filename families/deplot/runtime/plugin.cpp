@@ -10,6 +10,8 @@
 #include <stdexcept>
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::IImagesTextToText::kTask)
+        throw std::invalid_argument("deplot requires an images_text_to_text bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("deplot does not support --kv-cache-size");
     const auto value = nlohmann::json::parse(context.reader.read_section("runtime.json"));
