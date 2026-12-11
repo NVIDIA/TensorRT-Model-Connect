@@ -6,6 +6,7 @@
   "hf_revision": "59c469d2772d927ffe55f3543c4d3bd556fd46a4",
   "bundle": "visualcloze.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "red-square",
