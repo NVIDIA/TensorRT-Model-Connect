@@ -3,4 +3,4 @@ transformers==5.19.0
 safetensors>=0.8
 numpy>=2.0
 ml_dtypes>=0.5
-accelerate>=1.0
+accelerate>=1.15.0

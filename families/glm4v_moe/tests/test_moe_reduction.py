@@ -3,17 +3,24 @@
 """Eight active experts retain the original grouped backend's FP32 reduction."""
 
 import sys
-import tensorrt as trt
-import torch
 
-from transformers.models.glm4v_moe.configuration_glm4v_moe import Glm4vMoeTextConfig as Config
-from transformers.models.glm4v_moe.modeling_glm4v_moe import Glm4vMoeTextMoE as MoE
-from families.glm4v_moe.text import moe
-from families.glm4v_moe.graph import Graph
-from families.glm4v_moe.tests.math_check import execute, numpy
+import pytest
+
+pytestmark = [pytest.mark.gpu, pytest.mark.trt]
 
 
 def test_grouped_expert_reduction_stays_fp32():
+    trt = pytest.importorskip("tensorrt")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    from transformers.models.glm4v_moe.configuration_glm4v_moe import Glm4vMoeTextConfig as Config
+    from transformers.models.glm4v_moe.modeling_glm4v_moe import Glm4vMoeTextMoE as MoE
+
+    from families.glm4v_moe.graph import Graph
+    from families.glm4v_moe.tests.math_check import execute, numpy
+    from families.glm4v_moe.text import moe
+
     torch.set_num_threads(8)
     torch.backends.cuda.matmul.allow_tf32 = False
     c = dict(

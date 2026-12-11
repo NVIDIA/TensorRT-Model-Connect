@@ -176,6 +176,31 @@ def check_inputs(root, native_build, tmp_path, processor, images):
         )
     for i, ids in enumerate(decode_ids):
         assert actual["decoded"][i] == processor.tokenizer.decode(ids, skip_special_tokens=True)
+    rejected = tmp_path / "invalid-tokenizer-inputs.json"
+    for placeholder in ("<|image|>", "<|video|>"):
+        rejected.write_text(
+            json.dumps(
+                {
+                    "prompts": [],
+                    "decode": [],
+                    "templates": [
+                        dict(
+                            prompt="Describe the image.",
+                            system_prompt=placeholder,
+                            enable_thinking=False,
+                        )
+                    ],
+                }
+            )
+        )
+        result = subprocess.run(
+            [str(native_build / "glm4v_moe_tokenizer"), str(tokenizer_file), str(rejected)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 1
+        assert "inserts its one-image prefix automatically" in result.stderr
     rng = np.random.default_rng(405)
     for i, image in enumerate(images[:2] + [rng.integers(0, 256, (224, 224, 3), dtype=np.uint8)]):
         source, destination = tmp_path / f"pre-input-{i}.f32", tmp_path / f"pre-output-{i}.f32"
@@ -296,7 +321,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_glm4v_moe.so").is_file()
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", str(runtime)))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "glm4v_moe_tokenizer", "glm4v_moe_preprocess", "glm4v_moe_e2e"]
+    helper_build = [
+        "cmake",
+        "--build",
+        str(native_build),
+        "--target",
+        "glm4v_moe_tokenizer",
+        "glm4v_moe_preprocess",
+        "glm4v_moe_e2e",
+    ]
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
         subprocess.run(helper_build, check=True, timeout=1800)

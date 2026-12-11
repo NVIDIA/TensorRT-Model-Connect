@@ -143,8 +143,11 @@ std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
 
 std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt, bool chat,
                                                    const std::string& system, bool thinking) const {
-    if (prompt.find("<|image|>") != std::string::npos ||
-        prompt.find("<|video|>") != std::string::npos)
+    const auto contains_media_placeholder = [](const std::string& text) {
+        return text.find("<|image|>") != std::string::npos ||
+               text.find("<|video|>") != std::string::npos;
+    };
+    if (contains_media_placeholder(prompt) || contains_media_placeholder(system))
         throw std::invalid_argument("glm4v_moe inserts its one-image prefix automatically");
     if (!chat && !system.empty())
         throw std::invalid_argument("glm4v_moe system prompt requires chat templating");

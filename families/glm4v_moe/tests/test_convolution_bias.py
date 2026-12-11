@@ -2,15 +2,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """Convolutions round before bias; biased linear projections retain fused bias."""
 
-import tensorrt as trt
-import torch
-from torch.nn import functional as F
+import pytest
 
-from families.glm4v_moe.graph import Graph
-from families.glm4v_moe.tests.math_check import execute, numpy
+pytestmark = [pytest.mark.gpu, pytest.mark.trt]
 
 
 def test_convolution_and_linear_bias_have_distinct_bf16_boundaries():
+    trt = pytest.importorskip("tensorrt")
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    from torch.nn import functional as F
+
+    from families.glm4v_moe.graph import Graph
+    from families.glm4v_moe.tests.math_check import execute, numpy
+
     logger = trt.Logger(trt.Logger.ERROR)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -25,9 +31,7 @@ def test_convolution_and_linear_bias_have_distinct_bf16_boundaries():
         inputs[name] = torch.ones(shape, dtype=torch.bfloat16)
         w = weight.reshape(1, 1, *kernel)
         weights[name + ".weight"], weights[name + ".bias"] = numpy(w), numpy(bias)
-        expected[name] = getattr(F, name + "d")(
-            inputs[name].cuda(), w, bias, stride=kernel
-        ).cpu()
+        expected[name] = getattr(F, name + "d")(inputs[name].cuda(), w, bias, stride=kernel).cpu()
         assert torch.equal(expected[name], torch.ones_like(expected[name]))
     inputs["linear"] = torch.ones((1, 16, 2), dtype=torch.bfloat16)
     expected["linear"] = F.linear(inputs["linear"].cuda(), weight, bias).cpu()
