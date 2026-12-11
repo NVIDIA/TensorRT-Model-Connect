@@ -31,6 +31,10 @@ def build(request, writer):
             or config["encoder_layers"] <= 0 or config["decoder_method"] != "default"):
         raise NotImplementedError("deimv2 implements the checkpoint's hybrid sum-fusion encoder")
     if (processor["size"] != {"height": 640, "width": 640} or processor["do_pad"]
+            or not processor.get("do_resize", True)
+            or processor.get("resample", 2) != 2
+            or not processor.get("do_rescale", True)
+            or processor.get("rescale_factor", 1 / 255) != 1 / 255
             or processor["image_mean"] != [0.485, 0.456, 0.406]
             or processor["image_std"] != [0.229, 0.224, 0.225] or not processor["do_normalize"]):
         raise NotImplementedError("deimv2 requires its published image preprocessing")
