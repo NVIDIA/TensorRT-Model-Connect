@@ -31,10 +31,14 @@ def selected(config, case):
 @pytest.fixture(scope="module")
 def checkpoint():
     explicit = os.environ.get("TRTMC_SEW_MODEL_DIR")
-    if explicit:
-        return Path(explicit)
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True))
+
+    pinned = Path(
+        snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True)
+    )
+    if explicit and Path(explicit).resolve() != pinned.resolve():
+        raise ValueError("checkpoint override must resolve to the pinned Hugging Face snapshot")
+    return pinned
 
 
 @pytest.fixture(scope="module")
