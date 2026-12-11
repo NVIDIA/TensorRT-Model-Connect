@@ -6,6 +6,7 @@
   "hf_revision": "c0158b5b20858d1fc02088db7ed4d805a296498b",
   "bundle": "kandinsky5.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "kandinsky5-bowl",
