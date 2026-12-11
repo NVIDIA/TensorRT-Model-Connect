@@ -210,3 +210,40 @@ def test_openpi_and_isaac_groot_profiles_resolve_live_reference_qualification():
     assert "gripper_component" not in groot["absolute"][0]["gate"]
     assert groot["absolute"][0]["suite_definition"]["source"]["module"] == "families/lerobot_groot/reference/isaac_inputs.py"
     assert groot["performance"]["suite"]["source"]["module"] == "families/lerobot_groot/reference/isaac_inputs.py"
+
+
+def test_batch3_text_to_image_profiles_resolve_without_unstated_defaults():
+    from trtmc_aiperf_qual import models, selection
+
+    env = Environment({"repo": str(REPOSITORY)})
+    catalog = {p.name: p for p in selection.catalog(REPOSITORY)}
+    cases = (
+        ("auraflow-v03-768", "families/aura_flow/reference/adapter.py", "fp32",
+         "families/aura_flow/reference/inputs.py"),
+        ("cogview4-6b", "families/cogview4/reference/adapter.py", "bf16",
+         "families/cogview4/reference/inputs.py"),
+        ("glm-image", "families/glm_image/reference/adapter.py", "bf16",
+         "families/glm_image/reference/inputs.py"),
+        ("hunyuandit-distilled-1024", "families/hunyuandit/reference/adapter.py", "bf16",
+         "families/hunyuandit/reference/inputs.py"),
+        ("dit-xl-2-256-fp32", "families/dit/reference/adapter.py", "fp32",
+         "families/dit/reference/inputs.py"),
+        ("dit-xl-2-256-fp16", "families/dit/reference/adapter.py", "fp32",
+         "families/dit/reference/inputs.py"),
+        ("dit-xl-2-256-bf16", "families/dit/reference/adapter.py", "fp32",
+         "families/dit/reference/inputs.py"),
+    )
+    for name, adapter, precision, module in cases:
+        assert catalog[name].excluded is None, f"{name} unexpectedly excluded: {catalog[name].excluded}"
+        resolved = models.resolve_model(name, env)
+        assert resolved["reference"]["adapter"] == adapter
+        assert resolved["reference"]["precision"] == precision
+        if name in ("glm-image", "hunyuandit-distilled-1024"):
+            assert [check["entry"] for check in resolved["supplementary"]] == ["vbench-objects"]
+            assert resolved["supplementary"][0]["metric"] == "clip_t"
+        else:
+            assert resolved["supplementary"] == []
+        assert resolved["absolute"][0]["metric"] == "family_parity"
+        assert resolved["absolute"][0]["gate"]["keep_artifacts"] is True
+        assert resolved["absolute"][0]["suite_definition"]["source"]["module"] == module
+        assert resolved["performance"]["suite"]["source"]["module"] == module
