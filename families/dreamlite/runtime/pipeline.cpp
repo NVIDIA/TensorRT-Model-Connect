@@ -73,16 +73,16 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     for (unsigned char c : request.prompt)
         if (c > 127)
             throw std::invalid_argument("dreamlite currently accepts ASCII prompts");
+    if (request.prompt.size() > 16384)
+        throw std::invalid_argument("dreamlite prompt exceeds the 16 KiB input limit");
     if (request.prompt.find("<|") != std::string_view::npos)
         throw std::invalid_argument("dreamlite does not accept tokenizer control tokens");
     if (!request.initial_latents.empty())
         throw std::invalid_argument(
             "dreamlite uses seeded generation and does not support initial-latent replay");
     auto encode = [&](std::string_view prompt) {
-        auto ids =
-            tokenizer_->encode(config_.prompt_prefix + std::string(prompt) + config_.prompt_suffix);
-        if (ids.size() > 234)
-            ids.resize(234);
+        auto ids = tokenizer_->encode(
+            config_.prompt_prefix + std::string(prompt) + config_.prompt_suffix, 234);
         if (ids.size() < 35)
             throw std::invalid_argument("dreamlite prompt template is too short");
         return output(

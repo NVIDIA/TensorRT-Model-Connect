@@ -56,6 +56,7 @@ def build(request, writer):
     if (
         not isinstance(pipeline.scheduler, FlowMatchEulerDiscreteScheduler)
         or not pipeline.scheduler.config.use_dynamic_shifting
+        or pipeline.scheduler.config.num_train_timesteps != 1000
     ):
         raise NotImplementedError("dreamlite requires dynamic-shift flow Euler sampling")
     if pipeline.prompt_template_encode_generate.count("{}") != 1:
