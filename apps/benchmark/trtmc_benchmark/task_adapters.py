@@ -96,6 +96,7 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "video_text_to_text": ("generate", 1, 10),
     "document_layout": ("analyze_layout", 10, 100),
     "document_encoding": ("encode_document_tokens", 10, 100),
+    "document_tokens_to_token_and_pooled_features": ("encode_document_tokens", 10, 100),
     "audio_video_text_to_text": ("generate", 1, 10),
     "speech_session": ("speech_session", 1, 5),
     "audio_codec": ("codec_audio", 10, 100),
@@ -243,7 +244,7 @@ def resolve_task_case(
             "image_state_action_queue",
             "text_to_audio", "text_to_speech", "streaming_text_to_speech",
             "speech_to_speech_response", "speech_transcription", "speech_translation",
-            "streaming_speech_transcription",
+            "streaming_speech_transcription", "document_tokens_to_token_and_pooled_features",
         }:
             raise BenchmarkError("family Config requires a semantic Task benchmark")
         if not isinstance(testcase["config"], Mapping):
@@ -670,10 +671,10 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         if codebooks is not _MISSING:
             req["num_codebooks"] = int(codebooks)
         return req
-    if task == "document_encoding":
+    if task in {"document_encoding", "document_tokens_to_token_and_pooled_features"}:
         token_ids = _explicit(case, "token_ids")
         boxes = _explicit(case, "boxes")
-        if token_ids is _MISSING and boxes is _MISSING:
+        if task == "document_encoding" and token_ids is _MISSING and boxes is _MISSING:
             return {
                 "token_ids": [101, 7592, 102],
                 "boxes": [[0.0, 0.0, 0.0, 0.0], [0.1, 0.1, 0.3, 0.2], [0.0, 0.0, 0.0, 0.0]],
@@ -682,12 +683,20 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             raise BenchmarkError("document_encoding requires nonempty token_ids")
         if not isinstance(boxes, list) or len(boxes) != len(token_ids):
             raise BenchmarkError("document_encoding boxes must match token_ids length")
+        semantic = task == "document_tokens_to_token_and_pooled_features"
+        if semantic and (
+            not all(type(v) is int and -(2**31) <= v < 2**31 for v in token_ids)
+            or not all(isinstance(box, list) and len(box) == 4 for box in boxes)
+        ):
+            raise BenchmarkError("document layout requires int32 token IDs and four coordinates per box")
         req = {"token_ids": [int(v) for v in token_ids], "boxes": [list(b) for b in boxes]}
         for key in ("attention_mask", "token_type_ids"):
             val = _explicit(case, key)
             if val is not _MISSING:
-                if not isinstance(val, list) or len(val) != len(token_ids):
+                if not isinstance(val, list) or (len(val) != len(token_ids) and not (semantic and not val)):
                     raise BenchmarkError(f"document_encoding {key} must match token_ids length")
+                if semantic and not all(type(v) is int and -(2**31) <= v < 2**31 for v in val):
+                    raise BenchmarkError(f"document layout {key} requires int32 values")
                 req[key] = [int(v) for v in val]
         return req
     if task == "video_classification":

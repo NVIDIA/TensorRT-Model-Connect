@@ -6,6 +6,7 @@
 #include "audio_observation.h"
 #include "cli/io.h"
 #include "config.h"
+#include "document_token_input.h"
 #include "task_runtime.h"
 #include "text_generation_config.h"
 #include "trtmc/action.hpp"
@@ -2171,6 +2172,34 @@ void check_batch_size(const Json& request, std::size_t count) {
         (!value.is_number_unsigned() && value.get<std::int64_t>() < 0) ||
         value.get<std::uint64_t>() != count)
         throw std::invalid_argument("batch_size must equal the actual request count");
+}
+
+Json run_document_layout_tokens(const trtmc::Model& model, const Json& request,
+                                const Timing& timing, const std::string& selected) {
+    const auto task =
+        task_for_operation<trtmc::DocumentTokensToTokenAndPooledFeatures>(model, selected);
+    const auto config =
+        sdk_config(request, task.config_fields(),
+                   {"token_ids", "boxes", "attention_mask", "token_type_ids", "_artifact_prefix"});
+    const auto input = trtmc::app::document_tokens(request);
+    for (int i = 0; i < timing.warmup; ++i)
+        (void)task.run(input.view(), config);
+    std::optional<trtmc::DocumentTokenAndPooledFeaturesResult> last;
+    Json observations = Json::array();
+    for (int i = 0; i < timing.iterations; ++i) {
+        last.reset();
+        const auto started = Clock::now();
+        last.emplace(task.run(input.view(), config));
+        observations.push_back(
+            {{"runtime_e2e_wall_ms", elapsed_ms(started)}, {"encoded_documents", 1}});
+    }
+    const auto rows = last->token_features();
+    return {{"observations", std::move(observations)},
+            {"output_summary",
+             {{"encoded_documents", 1},
+              {"values", json_values(rows.values)},
+              {"pooled_features", json_values(last->pooled_features())},
+              {"shape", {rows.rows, rows.columns}}}}};
 }
 
 Json run_encode_document(const trtmc::Model& model, const Json& request, const Timing& timing,
@@ -5623,6 +5652,8 @@ Session open_session(const Json& request) {
                 selected = trtmc::AudioCodebookTokensToAudio::kTask;
             else if (operation == "encode_spectrogram")
                 selected = trtmc::SpectrogramToFrameFeatures::kTask;
+            else if (operation == "encode_document_tokens")
+                selected = trtmc::DocumentTokensToTokenAndPooledFeatures::kTask;
             else if (operation == "encode_document")
                 selected = trtmc::DocumentWordsToTokenFeatures::kTask;
             else if (operation == "encode_video")
@@ -5705,6 +5736,8 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             measured = run_disparity(model, operation_request, timing, selected);
         else if (operation == "classify")
             measured = run_classify(model, operation_request, timing, selected);
+        else if (operation == "encode_document_tokens")
+            measured = run_document_layout_tokens(model, operation_request, timing, selected);
         else if (operation == "encode_document")
             measured = run_encode_document(model, operation_request, timing, selected);
         else if (operation == "encode_video")
