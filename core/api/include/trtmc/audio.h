@@ -39,6 +39,8 @@ typedef struct {
 #define TRTMC_TASK_SPECTROGRAM_TO_AUDIO "spectrogram_to_audio"
 #define TRTMC_TASK_TEXT_AUDIO_TOKEN_HISTORY_TO_AUDIO "text_audio_token_history_to_audio"
 #define TRTMC_TASK_AUDIO_CODEBOOK_TOKENS_TO_AUDIO "audio_codebook_tokens_to_audio"
+#define TRTMC_TASK_AUDIO_TO_CODEC_TOKENS "audio_to_codec_tokens"
+#define TRTMC_TASK_CODEC_TOKENS_TO_AUDIO "codec_tokens_to_audio"
 #define TRTMC_TASK_BATCH_TEXT_AUDIO_TOKEN_HISTORY_TO_AUDIO "batch_text_audio_token_history_to_audio"
 #define TRTMC_TASK_TEXT_TO_SPEECH "text_to_speech"
 #define TRTMC_TASK_SPEECH_TRANSCRIPTION "speech_transcription"
@@ -90,6 +92,36 @@ typedef struct {
     trtmc_i32_view tokens;
     uint64_t codebooks, frames;
 } trtmc_audio_codebook_tokens_view_v1;
+/* Codec packet tokens are codebook-major. audio_frames is the number of original
+ * PCM frames per channel before padding. The codec_id identifies the compatible
+ * codebooks/profile. These views borrow a live result or caller-owned storage. */
+typedef struct {
+    trtmc_audio_codebook_tokens_view_v1 codes;
+    uint64_t audio_frames;
+    uint32_t sample_rate, channels;
+    trtmc_string_view codec_id;
+} trtmc_codec_token_packet_v1;
+typedef struct {
+    trtmc_audio_view_v1 audio;
+} trtmc_audio_to_codec_tokens_request_v1;
+typedef struct {
+    trtmc_codec_token_packet_v1 packet;
+} trtmc_codec_tokens_to_audio_request_v1;
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_audio_to_codec_tokens_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_codec_token_packet_v1*,
+                                          trtmc_error**);
+} trtmc_audio_to_codec_tokens_api_v1;
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_codec_tokens_to_audio_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_audio_result_view_v1*,
+                                          trtmc_error**);
+} trtmc_codec_tokens_to_audio_api_v1;
+
 /* Nonempty contiguous [codebook, frame] codec tokens, borrowed through run.
  * The family owns vocabulary, frame profile and codebook interpretation. */
 typedef struct {

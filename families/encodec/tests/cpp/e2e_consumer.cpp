@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "sdk_consumer.h"
 #include "trtmc/runtime/family_loader.h"
 
 #include <fstream>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <trtmc/audio.h>
 
 int main(int argc, char** argv) {
     try {
@@ -18,7 +20,9 @@ int main(int argc, char** argv) {
         const auto requests = nlohmann::json::parse(file);
         auto loaded = trtmc::load_task(argv[1], argv[2]);
         auto* task = dynamic_cast<trtmc::IAudioCodec*>(loaded.get());
-        if (!task || std::string(task->task()) != "audio_codec")
+        if (!task || (std::string(task->task()) != "audio_codec" &&
+                      std::string(task->task()) != "audio_to_codec_tokens" &&
+                      std::string(task->task()) != "codec_tokens_to_audio"))
             throw std::runtime_error("EnCodec does not expose IAudioCodec");
         nlohmann::json results = nlohmann::json::array();
         std::vector<float> first;
@@ -135,6 +139,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("EnCodec accepted invalid codebook metadata");
             recovered();
         }
+        check_encodec_sdk(argv[1], argv[2], requests, results);
+        for (auto& item : results)
+            item["tested_tasks"] = {TRTMC_TASK_CODEC_TOKENS_TO_AUDIO};
         std::cout << results.dump() << '\n';
         return 0;
     } catch (const std::exception& error) {

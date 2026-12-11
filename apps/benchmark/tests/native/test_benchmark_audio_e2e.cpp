@@ -153,6 +153,102 @@ void audio_artifacts(const std::string& worker, const std::filesystem::path& roo
     std::filesystem::remove(wav);
     std::filesystem::remove(directory);
 }
+void codec_round_trip(const std::string& worker, const std::filesystem::path& root) {
+    const auto directory = root / "benchmark_codec_round_trip";
+    std::filesystem::create_directories(directory);
+    const auto model = directory / "codec.bundle";
+    bundle(model, "audio_to_codec_tokens");
+    // Three stereo PCM frames require two hops. The decoder must drop the final padding frame.
+    const auto wav = directory / "input.wav";
+    const std::vector<float> input{0.25F, -0.5F, 0.0F, 0.125F, 0.75F, 0.5F};
+    const std::vector<float> expected{0.25F, -0.5F, 0.25F, -0.5F, 0.75F, 0.5F};
+    trtmc::cli::io::write_wav_interleaved({input.data(), input.size()}, 8000, 2, wav.string());
+    for (bool timed_load : {false, true}) {
+        const std::string name = timed_load ? "load" : "cached";
+        const auto request_path = directory / (name + ".request.json");
+        const auto result_path = directory / (name + ".json");
+        Json request = {
+            {"schema_version", 2},
+            {"case_name", name},
+            {"bundle", model.string()},
+            {"runtime_root", root.string()},
+            {"operation", "codec_audio"},
+            {"request", {{"audio_path", wav.string()}}},
+            {"measurement",
+             {{"warmup", 1}, {"iterations", 2}, {"asset_loading_included", timed_load}}}};
+        if (!timed_load) {
+            request["selected_task"] = "audio_to_codec_tokens";
+            request["request"]["num_codebooks"] = 2;
+        }
+        std::ofstream(request_path) << request;
+        const auto command = quote(worker) + " --request " + quote(request_path.string()) +
+                             " --output " + quote(result_path.string());
+        if (std::system(command.c_str()) != 0) {
+            check(false, "codec benchmark worker failed");
+            continue;
+        }
+        std::ifstream file(result_path);
+        Json result;
+        file >> result;
+        check(result.at("status") == "completed" && result.at("observations").size() == 2 &&
+                  result.at("selected_task") == "audio_to_codec_tokens" &&
+                  !result.at("observation_serialization_included").get<bool>(),
+              "codec benchmark selection or timing changed");
+        for (size_t i = 0; i < 2; ++i) {
+            const auto& observation = result.at("observations").at(i);
+            check(observation.at("codec_id") == "fixture-codec-v1" &&
+                      observation.at("decoder_task") == "codec_tokens_to_audio" &&
+                      observation.at("frames") == 2 && observation.at("codebooks") == 2 &&
+                      observation.at("audio_frames") == 3,
+                  "codec packet identity or shape changed");
+            check(observation.at("input_frames") == 3 && observation.at("input_channels") == 2 &&
+                      observation.at("output_frames") == 3 && observation.at("num_channels") == 2 &&
+                      observation.at("input_samples") == 6 &&
+                      observation.at("output_samples") == 6 &&
+                      observation.at("sample_rate") == 8000 &&
+                      observation.at("input_audio_seconds") == 3.0 / 8000 &&
+                      observation.at("output_audio_seconds") == 3.0 / 8000,
+                  "codec sample count, channel layout or audio duration changed");
+            check(!observation.contains("inference_ms") &&
+                      observation.contains("runtime_e2e_wall_ms"),
+                  "decoder-only time must not stand in for the round trip");
+            const auto artifact = observation.at("audio_artifact").get<std::string>();
+            check(artifact == name + ".audio." + std::to_string(i + 1) + ".wav",
+                  "codec artifact per measured call");
+            const auto audio =
+                trtmc::cli::io::read_wav_interleaved((directory / artifact).string());
+            check(audio.channels == 2 && audio.sample_rate == 8000 && audio.samples == expected,
+                  "decoded WAV does not contain the interleaved round-trip output");
+        }
+        check(result.at("output_summary").at("audio_artifact") ==
+                  result.at("observations").back().at("audio_artifact"),
+              "codec summary lost its decoded artifact");
+        if (!timed_load) {
+            const auto bad_request = directory / "invalid-request.json";
+            const auto bad_result = directory / "invalid-result.json";
+            const auto rejected = [&](const char* reason) {
+                std::ofstream(bad_request) << request;
+                const auto bad_command = quote(worker) + " --request " +
+                                         quote(bad_request.string()) + " --output " +
+                                         quote(bad_result.string());
+                check(std::system(bad_command.c_str()) != 0,
+                      "invalid codec benchmark request succeeded");
+                std::ifstream input(bad_result);
+                Json failure;
+                input >> failure;
+                check(failure.at("status") == "failed" &&
+                          failure.at("error").get<std::string>().find(reason) != std::string::npos,
+                      "invalid codec request reported an unrelated error");
+            };
+            request["request"]["num_codebooks"] = 1;
+            rejected("codebook");
+            request["request"].erase("num_codebooks");
+            request["selected_task"] = "codec_tokens_to_audio";
+            rejected("operation cannot execute selected Task");
+        }
+    }
+}
+
 void dialogue_artifacts(const std::string& worker, const std::filesystem::path& root) {
     const auto directory = root / "benchmark_dialogue_artifacts";
     std::filesystem::create_directories(directory);
@@ -673,6 +769,7 @@ int main(int argc, char** argv) {
             truncated << "RIFF";
         }
         run(false);
+        codec_round_trip(argv[1], root);
         dialogue_artifacts(argv[1], root);
         std::cout << (failures ? "FAILED\n" : "ALL PASSED\n");
         return failures ? 1 : 0;
