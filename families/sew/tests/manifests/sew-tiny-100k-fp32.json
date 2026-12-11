@@ -6,6 +6,7 @@
   "hf_revision": "085f3cbb05d02db02b7b4d575d4c9bb9d7689df9",
   "bundle": "sew.bundle",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "sew-chirp",
