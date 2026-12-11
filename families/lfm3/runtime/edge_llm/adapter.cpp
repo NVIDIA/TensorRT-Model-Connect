@@ -5,6 +5,9 @@
 #include "families/lfm3/runtime/edge_llm/adapter.h"
 
 #include "families/lfm3/runtime/edge_llm/request.h"
+#include "families/lfm3/runtime/task_config.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 
 #include <NvInferRuntime.h>
 #include <algorithm>
@@ -192,7 +195,7 @@ std::unique_ptr<trt_edgellm::rt::LLMInferenceRuntime> make_runtime(const Artifac
 }
 
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.
-class EdgeTask final : public ITextGeneration {
+class EdgeTask final : public internal::IModel, public internal::ITextContinuation {
   public:
     EdgeTask(const BundleReader& bundle, const nlohmann::json& marker)
         : artifacts_(bundle, marker), plugin_(load_plugin()),
@@ -200,14 +203,19 @@ class EdgeTask final : public ITextGeneration {
           capacity_(marker.at("max_sequence_length").get<int>()),
           input_limit_(marker.at("max_input_length").get<int>()) {}
 
-    std::int32_t default_max_new_tokens() const override { return 128; }
+    const char* task() const noexcept override { return internal::ITextContinuation::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::ITextContinuation>(*this, generation_fields)};
+    }
 
     /// Drain work from failed requests before destroying the runtime and its weight buffers.
     ~EdgeTask() override { cudaStreamSynchronize(stream_.get()); }
 
     /// Invoke Edge once; failures propagate without attempting native inference.
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override {
-        auto request = make_request(prompt, config, default_max_new_tokens());
+    TextResult run(const internal::TextContinuationRequest& input,
+                   internal::ConfigView options) override {
+        const auto config = generation_config(options, generation_fields, false);
+        auto request = make_request(input.prefix, config, input_limit_);
         std::lock_guard<std::mutex> lock(mutex_);
         const auto counts = runtime_->countPromptTokens(request);
         if (counts.size() != 1)

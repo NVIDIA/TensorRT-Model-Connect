@@ -2,8 +2,7 @@
 
 This family implements the native TensorRT graph and runtime for
 `LiquidAI/LFM3-1.7B`, pinned in the E2E manifest to revision
-`ac2586a34f1a1c03329dbdcdefabd8b6478ddaa7`. Actual TensorRT checkpoint parity
-and GPU qualification are still required before treating this family as validated.
+`ac2586a34f1a1c03329dbdcdefabd8b6478ddaa7`.
 
 The initial scope is one request on one GPU, FP16 or BF16, with a fixed cache.
 Prefill processes each token in order to update convolution and attention state
@@ -13,7 +12,7 @@ checkpoint's thinking toggle. Nonempty system prompts, quantized checkpoints,
 tensor parallelism, dynamic caches, batching and speculative decoding are rejected.
 
 Use the public Python `BuildRequest` with `family="lfm3"`,
-`task="text_generation"`, and `precision="bf16"` or `"fp16"`. Build and runtime
+`task="text_continuation"`, and `precision="bf16"` or `"fp16"`. Build and runtime
 interfaces follow the repository's public Task API. The native family DSO is
 `libtrtmc_model_lfm3.so`. Rebuild both the bundle and this DSO when changing
 family topology or runtime metadata.
@@ -23,8 +22,9 @@ greedy token-ID comparison to the pinned official reference. CPU tests exercise
 configuration, safetensors mapping and graph helpers; they do not prove device
 execution or checkpoint parity. E2E requires `TRTMC_NATIVE_BUILD_DIR` and runs
 the native tokenizer checkpoint executable against the downloaded revision's
-`tokenizer.json` before building an engine. All 36 fixtures must pass; missing
-assets or a skipped executable fail E2E. For standalone execution, set
+`tokenizer.json` before building an engine. A writable CMake tree refreshes the
+tokenizer and SDK consumers. A prebuilt tree must supply both executables.
+All 36 tokenizer fixtures must pass. For standalone execution, set
 `TRTMC_LFM3_TOKENIZER_JSON` to that tokenizer asset.
 
 Repository source retains its Apache-2.0 notices. Model weights are distributed
@@ -45,6 +45,17 @@ python families/lfm3/tools/generate_unicode_data.py \
 The categories
 match the pinned tokenizer regex for every Unicode scalar. The notice is installed
 with this family.
+
+## Public generation API
+
+New bundles expose `text_continuation` v1.0 through the C11 and C++17 SDKs.
+Rebuild earlier `text_generation` bundles. Supply raw UTF-8 text or a nonempty
+prefix of checkpoint token IDs. Single-user chat templating and the thinking
+prefix apply to text input. Pretokenized callers supply the already-rendered
+prefix. Each request starts with fresh convolution and attention state, and
+the result owns only generated token IDs and decoded text. The native sampler
+supports repetition penalty, top-k, top-p, min-p, temperature and a seed.
+Query the loaded bundle for its configuration fields.
 
 ## Optional Edge build
 

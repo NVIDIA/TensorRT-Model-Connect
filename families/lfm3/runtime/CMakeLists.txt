@@ -46,6 +46,18 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../UNICODE_LICENSE.txt
 )
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_lfm3_sdk_cpp ../tests/sdk_consumer.cpp ../tests/cpp/check_c_continuation.c)
+  target_link_libraries(test_lfm3_sdk_cpp PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_lfm3_sdk_cpp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_dependencies(trtmc_model_lfm3 test_lfm3_sdk_cpp)
+  add_executable(test_lfm3_task_contract ../tests/cpp/test_lfm3_runtime.cpp ../tests/cpp/host_buffers.cpp)
+  target_compile_definitions(test_lfm3_task_contract PRIVATE TRTMC_LFM3_HOST_BUFFER_TEST)
+  target_include_directories(test_lfm3_task_contract PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_lfm3_task_contract PRIVATE trtmc_model_lfm3 trtmc_core ${TRTMC_CUDART_LIBRARY})
+  set_target_properties(test_lfm3_task_contract PROPERTIES ENABLE_EXPORTS ON)
+  add_test(NAME lfm3_task_contract COMMAND test_lfm3_task_contract)
+  set_tests_properties(lfm3_task_contract PROPERTIES LABELS cpu)
+
   foreach(test_name IN ITEMS
       test_lfm3_byte_level_decoder
       test_lfm3_chat_template
