@@ -3,7 +3,6 @@
 
 
 from pathlib import Path
-import json
 import sys
 from types import SimpleNamespace
 
@@ -66,7 +65,9 @@ def test_pcm_metric_rejects_shifted_and_silent_audio():
 
 def test_runner_stages_the_pinned_tokenizer(tmp_path, monkeypatch):
     from tools.community_gpu_ci import family_plan
-    from .test_e2e import _checkpoint, MANIFEST
+    from huggingface_hub import hf_hub_download
+    from families.pocket_tts.support import TOKENIZER_ID, TOKENIZER_REVISION
+    from .test_e2e import _staged_tokenizer_cache
 
     plan = family_plan(Path(__file__).resolve().parents[3], "pocket_tts")
     assert (
@@ -75,47 +76,55 @@ def test_runner_stages_the_pinned_tokenizer(tmp_path, monkeypatch):
         "d4fdd22ae8c8e1cb3634e150ebeff1dab2d16df3/tokenizer.model",
     ) in plan.external_files
 
-    hub_snapshot = tmp_path / "hub"
-    hub_snapshot.mkdir()
-    cfg = {"flow_lm": {"lookup_table": {"tokenizer_path": "hf://original"}}}
-    (hub_snapshot / "config.json").write_text(json.dumps(cfg))
     assets = tmp_path / "assets"
     assets.mkdir()
-    (assets / "tokenizer.model").write_bytes(b"staged tokenizer")
-    output = tmp_path / "output"
-    output.mkdir()
+    staged = assets / "tokenizer.model"
+    staged.write_bytes(b"staged tokenizer")
     monkeypatch.setenv("TRTMC_POCKET_TTS_MODEL_DIR", str(assets))
-
-    def snapshot_download(repo, *, revision, local_files_only):
-        assert (repo, revision) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
-        assert local_files_only
-        return hub_snapshot
-
-    def unexpected_download(*args, **kwargs):
-        pytest.fail("staged assets should not need a second Hub repository")
-
-    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
-    monkeypatch.setattr("huggingface_hub.hf_hub_download", unexpected_download)
-    model = _checkpoint(output)
-    assert (model / "tokenizer.model").read_bytes() == b"staged tokenizer"
-    from .reference import _reference_checkpoint
-
-    reference_model = _reference_checkpoint(model, tmp_path / "reference")
-    reference_config = json.loads((reference_model / "config.json").read_text())
-    assert reference_config["flow_lm"]["lookup_table"]["tokenizer_path"] == str(
-        (assets / "tokenizer.model").resolve()
+    cache = _staged_tokenizer_cache(tmp_path)
+    result = hf_hub_download(
+        TOKENIZER_ID,
+        "tokenizer.model",
+        revision=TOKENIZER_REVISION,
+        cache_dir=cache,
+        local_files_only=True,
     )
-    assert json.loads((hub_snapshot / "config.json").read_text()) == cfg
-    assert not (hub_snapshot / "tokenizer.model").exists()
+    assert Path(result).read_bytes() == staged.read_bytes()
+
+
+def test_well_formed_local_tokenizer_must_match_pinned_bytes(tmp_path, monkeypatch):
+    local = tmp_path / "tokenizer.model"
+    local.write_bytes(b"different 4000-piece tokenizer")
+    pinned = tmp_path / "pinned.model"
+    pinned.write_bytes(b"pinned tokenizer")
+
+    def download(repo, name, *, revision, local_files_only):
+        from families.pocket_tts.support import TOKENIZER_ID, TOKENIZER_REVISION
+
+        assert (repo, name, revision) == (TOKENIZER_ID, "tokenizer.model", TOKENIZER_REVISION)
+        assert local_files_only
+        return str(pinned)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    monkeypatch.setattr(
+        "sentencepiece.SentencePieceProcessor",
+        lambda **kwargs: SimpleNamespace(vocab_size=lambda: 4000),
+    )
+    with pytest.raises(ValueError, match="does not match the pinned tokenizer"):
+        _tokenizer_bytes(tmp_path)
+    local.write_bytes(pinned.read_bytes())
+    assert _tokenizer_bytes(tmp_path) == pinned.read_bytes()
 
 
 def test_malformed_staged_tokenizer_has_no_network_fallback(tmp_path, monkeypatch):
-    (tmp_path / "tokenizer.model").write_bytes(b"not the pinned tokenizer")
+    pinned = tmp_path / "pinned.model"
+    pinned.write_bytes(b"malformed tokenizer")
 
-    def unexpected_download(*args, **kwargs):
-        pytest.fail("reject altered staged bytes without downloading a replacement")
+    def download(repo, name, *, revision, local_files_only):
+        assert local_files_only
+        return str(pinned)
 
-    monkeypatch.setattr("huggingface_hub.hf_hub_download", unexpected_download)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
     with pytest.raises(ValueError, match="tokenizer is malformed"):
         _tokenizer_bytes(tmp_path)
 
@@ -132,11 +141,12 @@ def test_reference_runs_with_current_environment_offline(tmp_path, monkeypatch):
 
     monkeypatch.setattr("subprocess.run", run)
     prompt, output = tmp_path / "prompt.txt", tmp_path / "reference.npy"
-    _run_reference(tmp_path, prompt, output)
+    _run_reference(tmp_path, prompt, output, tmp_path / "tokenizer-hub")
     [(args, kwargs)] = calls
     assert args[0][0] == sys.executable
     assert args[0][2:] == [tmp_path, prompt, output]
     assert kwargs["env"]["HF_HUB_OFFLINE"] == "1" and kwargs["capture_output"]
+    assert kwargs["env"]["HF_HUB_CACHE"] == str(tmp_path / "tokenizer-hub")
 
 
 def test_reference_failure_preserves_child_diagnostics(tmp_path, monkeypatch):

@@ -12,6 +12,8 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+
+from ..support import TOKENIZER_ID, TOKENIZER_REVISION
 from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
@@ -102,30 +104,39 @@ def test_requested_testcase_has_a_collected_e2e(request):
         assert cases <= collected, f"No collected E2E case for {sorted(cases - collected)}"
 
 
-def _checkpoint(root):
+def _checkpoint():
     from huggingface_hub import snapshot_download
 
-    snapshot = Path(
+    return Path(
         snapshot_download(
             MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
         )
     )
+
+
+def _staged_tokenizer_cache(root):
     assets = os.environ.get("TRTMC_POCKET_TTS_MODEL_DIR")
     if assets is None:
-        return snapshot
+        return None
 
     (tokenizer,) = MANIFEST["external_files"]
     name = tokenizer["path"]
+    expected_url = (
+        f"https://huggingface.co/{TOKENIZER_ID}/resolve/{TOKENIZER_REVISION}/tokenizer.model"
+    )
+    if name != "tokenizer.model" or tokenizer["url"] != expected_url:
+        raise ValueError("Pocket TTS external_files must stage the pinned tokenizer")
     staged = Path(assets).resolve() / name
     if not staged.is_file():
         raise FileNotFoundError(f"Pocket TTS staged tokenizer is missing: {staged}")
-    model = root / "checkpoint"
-    model.mkdir()
-    for item in snapshot.iterdir():
-        if item.name != name:
-            (model / item.name).symlink_to(item.resolve())
-    (model / name).symlink_to(staged)
-    return model
+    # Both consumers address the same pinned revision through the Hub's local cache.
+    cache = root / "tokenizer-hub"
+    snapshot = (
+        cache / f"models--{TOKENIZER_ID.replace('/', '--')}" / "snapshots" / TOKENIZER_REVISION
+    )
+    snapshot.mkdir(parents=True)
+    (snapshot / name).symlink_to(staged)
+    return cache
 
 
 def _wav(path, samples):
@@ -149,9 +160,14 @@ def waveform_error(native, reference):
 @pytest.fixture(scope="module")
 def built_bundle(tmp_path_factory):
     root = tmp_path_factory.mktemp("pocket-tts")
-    model = _checkpoint(root)
+    from huggingface_hub import constants
+
+    model = _checkpoint()
+    tokenizer_cache = _staged_tokenizer_cache(root)
     bundle = root / MANIFEST["bundle"]
-    with evidence_stage("build"):
+    with evidence_stage("build"), pytest.MonkeyPatch.context() as patch:
+        if tokenizer_cache is not None:
+            patch.setattr(constants, "HF_HUB_CACHE", str(tokenizer_cache))
         build(
             BuildRequest(
                 model_dir=model,
@@ -163,7 +179,7 @@ def built_bundle(tmp_path_factory):
                 tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             )
         )
-    return model, bundle
+    return model, bundle, tokenizer_cache
 
 
 def _run_checked(command, *, env=None):
@@ -175,17 +191,20 @@ def _run_checked(command, *, env=None):
         )
 
 
-def _run_reference(model, prompt_file, reference_file):
+def _run_reference(model, prompt_file, reference_file, tokenizer_cache=None):
     reference_python = os.environ.get("TRTMC_POCKET_TTS_REFERENCE_PYTHON", sys.executable)
+    env = {**os.environ, "HF_HUB_OFFLINE": "1"}
+    if tokenizer_cache is not None:
+        env["HF_HUB_CACHE"] = str(tokenizer_cache)
     _run_checked(
         [reference_python, ROOT / "reference.py", model, prompt_file, reference_file],
-        env={**os.environ, "HF_HUB_OFFLINE": "1"},
+        env=env,
     )
 
 
 @covers_variant(precision="fp32")
 def test_independent_reference_e2e(case_name, tmp_path, built_bundle):
-    model, bundle = built_bundle
+    model, bundle, tokenizer_cache = built_bundle
     text = CASES[case_name]["inputs"]["text"]
     prompt_file = tmp_path / "prompt.txt"
     prompt_file.write_text(text, encoding="utf-8")
@@ -199,7 +218,7 @@ def test_independent_reference_e2e(case_name, tmp_path, built_bundle):
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
     with evidence_stage("reference"):
         reference_file = tmp_path / "reference.npy"
-        _run_reference(model, prompt_file, reference_file)
+        _run_reference(model, prompt_file, reference_file, tokenizer_cache)
         reference = np.load(reference_file, allow_pickle=False)
     with evidence_stage("native"):
         native_file = tmp_path / "native.f32"
