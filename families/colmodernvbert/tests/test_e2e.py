@@ -70,9 +70,19 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     source.write_text(json.dumps({"pixels_file":str(pixels),"height":image.height,"width":image.width,"query":case["query"]}))
     record_evidence("inputs",{"manifest":MANIFEST,"case":case})
     record_evidence("checkpoint",{"model_dir":str(directory),"hf_id":MANIFEST["hf_id"],"hf_revision":MANIFEST["hf_revision"]})
-    runtime=Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    assert (runtime / "libtrtmc_model_colmodernvbert.so").is_file(), runtime
+    native = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime)
+    loader_paths = [str(runtime)]
+    if inherited := os.environ.get("LD_LIBRARY_PATH"):
+        loader_paths.append(inherited)
+    native_env = {**os.environ, "LD_LIBRARY_PATH": os.pathsep.join(loader_paths)}
     with evidence_stage("native"):
-        subprocess.run([str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_colmodernvbert_sdk_cpp"),str(target),str(runtime),str(source),str(destination)],check=True,capture_output=True,text=True,timeout=300)
+        subprocess.run(
+            [str(native / "test_colmodernvbert_sdk_cpp"), str(target), str(runtime),
+             str(source), str(destination)],
+            check=True, capture_output=True, text=True, timeout=300, env=native_env,
+        )
         actual=json.loads(destination.read_text())
     with evidence_stage("reference"):
         queries=next(model.embed_text([case["query"]],batch_size=1))
