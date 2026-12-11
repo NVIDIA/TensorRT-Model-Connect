@@ -139,6 +139,10 @@ def build_engine(weights, cfg, *, verbose=False):
             )
             for name in ("query", "key", "value")
         ]
+        # Center keys across patches to remove the common score offset before
+        # the dot product. Softmax is invariant to this offset for each query.
+        key_mean = network.add_reduce(k, trt.ReduceOperation.AVG, 1 << 2, True).get_output(0)
+        k = network.add_elementwise(k, key_mean, trt.ElementWiseOperation.SUB).get_output(0)
         scores = network.add_matrix_multiply(
             q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
