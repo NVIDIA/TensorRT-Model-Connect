@@ -1,12 +1,21 @@
 # Marian
 
 This family builds Marian (OPUS-MT) translation checkpoints (`model_type`
-`marian`) for `text_generation` as two TensorRT engines: the encoder and a
+`marian`) for `conditional_text_generation` as two TensorRT engines: the encoder and a
 one-token decoder step with a static KV cache. The CLI default precision is
-fp32; the manifest builds `Helsinki-NLP/opus-mt-en-ru` in fp16 with
-`max_sequence_length` 256 (tensor parallel size 1 and 4). Batch size is 1.
+fp32. The `Helsinki-NLP/opus-mt-en-ru` manifests use fp16 on one GPU
+and fp32 on four tensor-parallel ranks. Both use batch size 1 and
+`max_sequence_length` 256.
 `--quantization fp8` builds the FP8 variant described below; the default stays
 unquantized.
+
+The public C11 and C++17 `conditional_text_generation` v1.0 Task takes raw
+source text or encoder token IDs and returns generated target text and token
+IDs. Both source forms use the fixed encoder prefix, truncating longer inputs
+to the bundle's source capacity. The checkpoint determines the translation direction. The default target
+limit is 128 tokens, and `eos_token_id` may override the target stop token.
+The decoder selects argmax and stops at EOS, the target limit or the fixed
+cache capacity. Rebuild older `text_generation` bundles to use this runtime.
 
 ## FP8 quantization
 
