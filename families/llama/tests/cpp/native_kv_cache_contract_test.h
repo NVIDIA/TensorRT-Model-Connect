@@ -41,7 +41,7 @@ struct NativeKvTrace {
     std::vector<NativeKvCall> calls;
 };
 
-class NativeKvModuleStub final : public ITrtModule {
+class NativeKvModuleStub : public ITrtModule {
   public:
     NativeKvModuleStub(cudaStream_t stream, int32_t layers, int32_t capacity, int32_t kv_heads,
                        int32_t head_dim, DType dtype, bool native = true,
@@ -114,8 +114,8 @@ class NativeKvModuleStub final : public ITrtModule {
     bool cuda_graph_active() const override { return false; }
     bool cuda_graph_captured() const override { return false; }
     int32_t profile_idx() const override { return 0; }
-    std::vector<TensorInfo> input_info() const override { return {}; }
-    std::vector<TensorInfo> output_info() const override { return {}; }
+    std::vector<TensorInfo> input_info() const override { return tensor_info(true); }
+    std::vector<TensorInfo> output_info() const override { return tensor_info(false); }
     bool has_input(const std::string& name) const override { return has(name, true); }
     bool has_output(const std::string& name) const override { return has(name, false); }
     DType tensor_dtype(const std::string& name) const override { return tensors_.at(name).dtype; }
@@ -184,6 +184,14 @@ class NativeKvModuleStub final : public ITrtModule {
         DType dtype;
         bool input;
     };
+    std::vector<TensorInfo> tensor_info(bool input) const {
+        std::vector<TensorInfo> result;
+        for (const auto& [name, value] : tensors_) {
+            if (value.input == input)
+                result.push_back({name, value.shape, value.dtype, input});
+        }
+        return result;
+    }
     void add(std::string name, std::vector<int64_t> shape, DType dtype, bool input) {
         tensors_.emplace(std::move(name), Entry{std::move(shape), dtype, input});
     }

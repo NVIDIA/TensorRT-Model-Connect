@@ -37,7 +37,7 @@ bool valid_native_cache_shape(const std::vector<int64_t>& shape, int32_t max_len
         return false;
     if (shape[1] <= 0 || shape[3] <= 0)
         return false;
-    return shape[1] * shape[3] == kv_dim;
+    return shape[1] <= kv_dim && shape[3] <= kv_dim && shape[1] * shape[3] == kv_dim;
 }
 
 void validate_native_cache_pair(ITrtModule& module, const std::string& cache_name,
@@ -76,12 +76,74 @@ bool all_tensors_ok(const std::vector<DeviceTensor>& tensors) {
 
 } // namespace
 
+void validate_llama_kv_plan(const ITrtModule& module, const LlamaKvPlanLayout& layout,
+                            int32_t query_rows) {
+    if (layout.layers <= 0 || layout.capacity <= 0 || layout.capacity > INT32_MAX / 2 ||
+        layout.heads <= 0 || layout.head_dim <= 0 || query_rows <= 0 ||
+        query_rows > layout.capacity || int64_t{layout.heads} * layout.head_dim > INT32_MAX)
+        throw std::runtime_error("invalid Llama plan or KV dimensions");
+
+    auto cache_tensor_count = [](const std::vector<TensorInfo>& info, const char* key,
+                                 const char* value) {
+        return std::count_if(info.begin(), info.end(), [&](const TensorInfo& tensor) {
+            return tensor.name.rfind(key, 0) == 0 || tensor.name.rfind(value, 0) == 0;
+        });
+    };
+    const auto expected = int64_t{layout.layers} * 2;
+    if (cache_tensor_count(module.input_info(), "cache_k_", "cache_v_") != expected ||
+        cache_tensor_count(module.output_info(), "present_k_", "present_v_") != expected)
+        throw std::runtime_error("Llama cache layer count disagrees with the plan");
+    if (module.has_input("cache_write_indices") != layout.native ||
+        module.has_input("key_value_lengths") != layout.native || (layout.native && layout.dynamic))
+        throw std::runtime_error("Llama cache update mode disagrees with the plan");
+    if (layout.native) {
+        for (const char* name : {"cache_write_indices", "key_value_lengths"})
+            if (module.tensor_dtype(name) != DType::kInt32 ||
+                module.tensor_shape(name) != std::vector<int64_t>{1})
+                throw std::runtime_error("invalid Llama native cache scalar");
+    }
+    const int64_t width = int64_t{layout.heads} * layout.head_dim;
+    const std::vector<int64_t> largest =
+        layout.native ? std::vector<int64_t>{1, layout.heads, layout.capacity, layout.head_dim}
+                      : std::vector<int64_t>{layout.capacity, width};
+    const std::vector<int64_t> present =
+        layout.native ? largest : std::vector<int64_t>{query_rows, width};
+    const std::vector<int64_t> minimum{1, width};
+    for (int32_t i = 0; i < layout.layers; ++i) {
+        for (const char* kind : {"k", "v"}) {
+            const auto suffix = std::string(kind) + "_" + std::to_string(i);
+            const auto input = "cache_" + suffix, output = "present_" + suffix;
+            if (!module.has_input(input) || !module.has_output(output) ||
+                module.tensor_dtype(input) != layout.dtype ||
+                module.tensor_dtype(output) != layout.dtype ||
+                module.input_is_dynamic(input) != layout.dynamic ||
+                module.tensor_shape(output) != present)
+                throw std::runtime_error("Llama decoder cache tensor disagrees with bundle: " +
+                                         suffix);
+            if (layout.dynamic) {
+                const auto profile = module.profile_idx();
+                const auto current = module.tensor_shape(input);
+                if (current.size() != 2 || current[0] < 1 || current[0] > layout.capacity ||
+                    current[1] != width ||
+                    module.input_profile_shape(input, profile, ProfileShapeSelector::kMin) !=
+                        minimum ||
+                    module.input_profile_shape(input, profile, ProfileShapeSelector::kMax) !=
+                        largest)
+                    throw std::runtime_error("Llama dynamic cache profile mismatch: " + input);
+            } else if (module.tensor_shape(input) != largest)
+                throw std::runtime_error("Llama fixed cache input mismatch: " + input);
+        }
+    }
+}
+
 LlamaKvCache::LlamaKvCache(int32_t num_layers, int32_t max_length, int32_t kv_dim,
                            cudaStream_t stream, DType cache_dtype, LlamaKvCacheNames names)
     : num_layers_(num_layers), max_length_(max_length), kv_dim_(kv_dim), stream_(stream),
       cache_dtype_(cache_dtype), cache_element_size_(dtype_size(cache_dtype)),
       names_(std::move(names)) {
 
+    if (num_layers <= 0 || max_length <= 0 || max_length > INT32_MAX / 2 || kv_dim <= 0)
+        throw std::invalid_argument("Llama KV cache dimensions are not representable");
     // If names were not supplied, generate standard defaults.
     if (names_.cache_k.empty()) {
         names_.cache_k.reserve(static_cast<std::size_t>(num_layers));
@@ -258,8 +320,8 @@ int32_t LlamaKvCache::step_cache_rows() const {
     if (!dynamic_binding_enabled_)
         return max_length_;
     const int32_t valid = std::max(1, std::min(position_, max_length_));
-    const int32_t buckets = (valid + kRuntimeCacheRowBucket - 1) / kRuntimeCacheRowBucket;
-    return std::min(buckets * kRuntimeCacheRowBucket, max_length_);
+    const auto buckets = (int64_t{valid} + kRuntimeCacheRowBucket - 1) / kRuntimeCacheRowBucket;
+    return static_cast<int32_t>(std::min<int64_t>(buckets * kRuntimeCacheRowBucket, max_length_));
 }
 
 void LlamaKvCache::bind_dynamic_cache_rows(ITrtModule& module, int32_t cache_rows) {

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/llama/runtime/kv_cache.h"
+#include "families/llama/runtime/plugin_helpers.h"
 #include "families/llama/runtime/tokenizer.h"
 #include "families/llama/tests/cpp/native_kv_cache_contract_test.h"
 #include "trtmc/internal/config.h"
@@ -182,8 +183,83 @@ extern "C" const char* CUDARTAPI cudaGetErrorString(cudaError_t) {
     return "CPU-backed CUDA shim error";
 }
 
+namespace {
+void check_plan_geometry() {
+    using namespace trtmc;
+    using trtmc::test::NativeKvModuleStub;
+    const auto rejected = [](auto&& call) {
+        try {
+            call();
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    for (const nlohmann::json& bad :
+         nlohmann::json::array({uint64_t{1} << 32, INT64_MIN, 1.5, true, "1"}))
+        check(rejected([&] { (void)llama::checked_bundle_int32(bad, "test"); }),
+              "invalid int32 bundle field accepted");
+    check(llama::checked_bundle_int32(INT32_MAX, "test") == INT32_MAX &&
+              llama::checked_bundle_int32(INT32_MIN, "test") == INT32_MIN,
+          "representable bundle integer changed");
+    for (const auto dtype :
+         {DType::kFloat32, DType::kFloat16, DType::kBFloat16, DType::kFloat8E4M3}) {
+        const LlamaKvPlanLayout layout{2, 8, 2, 4, dtype, false, false};
+        NativeKvModuleStub module(nullptr, 2, 8, 2, 4, dtype, false);
+        validate_llama_kv_plan(module, layout, 1);
+        const auto other = dtype == DType::kFloat32 ? DType::kFloat16 : DType::kFloat32;
+        module.set_tensor("cache_v_1", {8, 8}, other);
+        check(rejected([&] { validate_llama_kv_plan(module, layout, 1); }),
+              "last input dtype was ignored");
+        module.set_tensor("cache_v_1", {8, 8}, dtype);
+        for (int layer = 0; layer < 2; ++layer)
+            for (auto kind : {"k", "v"})
+                module.set_tensor("present_" + std::string(kind) + "_" + std::to_string(layer),
+                                  {4, 8}, dtype);
+        validate_llama_kv_plan(module, layout, 4);
+        module.set_tensor("present_v_1", {3, 8}, dtype);
+        check(rejected([&] { validate_llama_kv_plan(module, layout, 4); }),
+              "short prefill output was accepted");
+        module.set_tensor("present_v_1", {4, 8}, other);
+        check(rejected([&] { validate_llama_kv_plan(module, layout, 4); }),
+              "wrong prefill dtype was accepted");
+    }
+    const LlamaKvPlanLayout native{2, 8, 2, 4, DType::kFloat16, true, false};
+    NativeKvModuleStub four(nullptr, 2, 8, 2, 4, native.dtype);
+    auto huge = native;
+    huge.heads = 65536;
+    huge.head_dim = 65536;
+    check(rejected([&] { validate_llama_kv_plan(four, huge, 4); }),
+          "overflowing KV width was accepted");
+    huge = native;
+    huge.capacity = INT32_MAX;
+    check(rejected([&] { validate_llama_kv_plan(four, huge, 4); }),
+          "unrepresentable mask was accepted");
+    validate_llama_kv_plan(four, native, 4);
+    four.set_tensor("cache_v_1", {1, 4, 8, 2}, native.dtype);
+    check(rejected([&] { validate_llama_kv_plan(four, native, 4); }),
+          "swapped native cache head dimensions were accepted");
+    const LlamaKvPlanLayout dynamic{2, 8, 2, 4, DType::kFloat32, false, true};
+    NativeKvModuleStub two(nullptr, 2, 8, 2, 4, dynamic.dtype, false, nullptr, 4, 16, {}, true,
+                           true);
+    for (int layer = 0; layer < 2; ++layer)
+        for (auto kind : {"k", "v"})
+            two.set_input_profile_min_shape(
+                "cache_" + std::string(kind) + "_" + std::to_string(layer), {1, 8});
+    validate_llama_kv_plan(two, dynamic, 1);
+    two.set_input_profile_min_shape("cache_v_1", {2, 8});
+    check(rejected([&] { validate_llama_kv_plan(two, dynamic, 1); }),
+          "small runtime allocation would not fit the minimum");
+    two.set_input_profile_min_shape("cache_v_1", {1, 8});
+    two.set_tensor("cache_v_1", {8, 7}, dynamic.dtype);
+    check(rejected([&] { validate_llama_kv_plan(two, dynamic, 1); }),
+          "last dynamic KV width was ignored");
+}
+} // namespace
+
 int main() {
     try {
+        check_plan_geometry();
         test_advance_stops_at_a_full_cache();
         test_prompt_capacity();
     } catch (const std::exception& error) {

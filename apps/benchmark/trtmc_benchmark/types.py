@@ -62,6 +62,7 @@ class ModelDescriptor:
     build_settings: Mapping[str, Any]
     # Manifest TP/CP requirements describe benchmark execution, not CLI options.
     parallelism: tuple[int | None, int | None] | None = None
+    compatible_bundle_tasks: tuple[str, ...] = ()
 
     def summary(self) -> dict[str, Any]:
         value = {
@@ -134,6 +135,7 @@ class ResolvedCase:
     # Set when the testcase is not a request trtmc-bench can build (a family test that prepares its own inputs):
     # the case still names the bundle to prepare, and it cannot execute.
     request_error: str | None = None
+    bundle_primary_task: str | None = None
 
     @property
     def effective_task(self) -> str:
@@ -154,6 +156,7 @@ class ResolvedCase:
             "measurement": self.measurement.to_json(),
             "sources": dict(self.sources),
             **({"request_error": self.request_error} if self.request_error else {}),
+            **({"bundle_primary_task": self.bundle_primary_task} if self.bundle_primary_task else {}),
         }
 
     def worker_request(self) -> dict[str, Any]:
@@ -167,7 +170,7 @@ class ResolvedCase:
             "case_name": self.name,
             "bundle": str(self.bundle_path),
             "expected_family": self.model.family,
-            "expected_task": self.model.task,
+            "expected_task": self.bundle_primary_task or self.model.task,
             "runtime_root": str(self.runtime_root),
             "operation": self.operation,
             **({"selected_task": self.selected_task} if self.selected_task is not None else {}),

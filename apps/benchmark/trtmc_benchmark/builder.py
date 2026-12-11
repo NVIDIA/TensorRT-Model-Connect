@@ -15,13 +15,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from tensorrt_model_connect.build_cli import _resolve_model
-from tensorrt_model_connect import family_cli
+from tensorrt_model_connect import BuildRequest, family_cli, provenance as core_provenance
 import tensorrt_model_connect
 
 from .catalog import family_build_spec
@@ -42,6 +42,7 @@ class BundlePreparation:
     # Core build provenance reported by `trtmc inspect`; None when not inspected
     # or when the bundle records none.
     provenance: Mapping[str, Any] | None = None
+    compatible_primary: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -55,6 +56,7 @@ class BundlePreparation:
             "stderr_log": str(self.stderr_log) if self.stderr_log else None,
             "build_identity": self.build_identity,
             "provenance": self.provenance,
+            **({"bundle_primary_task": self.compatible_primary} if self.compatible_primary else {}),
             "included_in_performance_metrics": False,
         }
 
@@ -105,55 +107,54 @@ class BundleBuilder:
         groups: dict[tuple[Path, Path], list[ResolvedCase]] = {}
         for case in resolved:
             key = (case.model.manifest_path, case.bundle_path.expanduser().resolve())
-            groups.setdefault(key, []).append(
-                case.with_values(bundle_is_explicit=True) if key[1] in explicit_bundles else case
-            )
+            groups.setdefault(key, []).append(case)
 
-        replacements: dict[tuple[Path, Path], Path] = {}
+        replacements: dict[tuple[Path, Path], tuple[Path, str | None]] = {}
         records: list[BundlePreparation] = []
         for key, grouped in groups.items():
             path, record = self._prepare_group(
                 grouped,
                 key[1],
+                protected=key[1] in explicit_bundles,
                 allow_build=allow_build,
                 rebuild=rebuild,
                 dry_run=dry_run,
             )
-            replacements[key] = path
+            replacements[key] = (path, record.compatible_primary)
             records.append(record)
 
-        updated = tuple(
-            case.with_values(
-                bundle_path=replacements[
-                    (case.model.manifest_path, case.bundle_path.expanduser().resolve())
-                ]
-            )
-            for case in resolved
-        )
-        return updated, tuple(records)
+        updated = []
+        for case in resolved:
+            path, primary = replacements[(case.model.manifest_path, case.bundle_path.expanduser().resolve())]
+            case = case.with_values(bundle_path=path)
+            if primary:
+                # Keep the worker's physical identity check and select the requested bound Task.
+                case = replace(case, bundle_primary_task=primary, selected_task=case.effective_task)
+            updated.append(case)
+        return tuple(updated), tuple(records)
 
     def _prepare_group(
         self,
         cases: Sequence[ResolvedCase],
         requested: Path,
         *,
+        protected: bool,
         allow_build: bool,
         rebuild: bool,
         dry_run: bool,
     ) -> tuple[Path, BundlePreparation]:
         model = cases[0].model
-        managed = _is_relative_to(requested, self.cache_root) and not any(
-            case.bundle_is_explicit for case in cases
-        )
+        managed = _is_relative_to(requested, self.cache_root) and not protected
         if requested.is_file() and not managed and not rebuild:
-            provenance = None
+            provenance, compatible_primary = None, None
             if not dry_run:
-                provenance = _validate_bundle(
-                    requested, model, cases[0].runtime_root, _manifest_checkpoint(model)
+                provenance, compatible_primary = _inspect_bundle(
+                    requested, model, cases[0].runtime_root, _manifest_checkpoint(model),
+                    explicit=all(case.bundle_is_explicit for case in cases),
                 )
             return requested, BundlePreparation(
                 model.name, "would_reuse" if dry_run else "reused", requested,
-                provenance=provenance,
+                provenance=provenance, compatible_primary=compatible_primary,
             )
         if requested.is_file() and not managed:
             raise BenchmarkError(
@@ -291,13 +292,43 @@ class BundleBuilder:
         )
 
 
-def _validate_bundle(
+def _validate_alternate_profile(model: ModelDescriptor, info: Mapping[str, Any], recorded: Mapping[str, Any]) -> None:
+    # Compare against the same public request defaults and serialization used by the bundle writer.
+    defaults = BuildRequest(model_dir=model.manifest_path.parent, output_path=Path(model.bundle_name),
+                            family=model.family, task=model.task, precision=model.precision)
+    expected = core_provenance.build_inputs(defaults)
+    spec = family_build_spec(model.family) or {}
+    family_defaults = {arg["name"]: arg["default"] for arg in spec.get("arguments", ()) if "default" in arg}
+    settings = dict(model.build_settings)
+    backend = settings.pop("backend", family_defaults.get("backend", defaults.backend))
+    if info.get("backend") != backend or settings.keys() - expected.keys():
+        raise BenchmarkError(f"bundle build settings mismatch for {model.name}: cannot verify alternate profile")
+    expected.update((key, value) for key, value in family_defaults.items() if key in expected)
+    expected.update(settings)
+    expected["precision"] = model.precision
+    if model.parallelism:
+        for name, value in zip(("tensor_parallel_size", "context_parallel_size"), model.parallelism):
+            if value is not None:
+                expected[name] = value
+    build = recorded.get("build")
+    if not isinstance(build, Mapping):
+        raise BenchmarkError(f"bundle build settings mismatch for {model.name}: missing build record")
+    actual = dict(build)
+    for profile in (expected, actual):
+        if profile.get("quantization") == "none":
+            profile["quantization"] = None
+    if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise BenchmarkError(f"bundle build settings mismatch for {model.name}: alternate primary requires the same profile")
+
+
+def _inspect_bundle(
     bundle: Path,
     model: ModelDescriptor,
     runtime_root: Path | None,
     checkpoint: Mapping[str, str] | None,
-) -> Mapping[str, Any] | None:
-    """Check the bundle's family, Task, and recorded checkpoint; return its build provenance."""
+    *, explicit: bool = False,
+) -> tuple[Mapping[str, Any] | None, str | None]:
+    """Return the build provenance and any explicitly accepted alternate primary Task."""
     # Reuse the public native Bundle reader; do not duplicate its file parser in Python.
     native = runtime_root / "trtmc" if runtime_root is not None else None
     command = (
@@ -321,13 +352,16 @@ def _validate_bundle(
         raise BenchmarkError(f"invalid bundle inspection result for {bundle}") from error
     if provenance is not None and not isinstance(provenance, dict):
         raise BenchmarkError(f"invalid bundle inspection result for {bundle}")
-    if actual != (model.family, model.task):
+    compatible = explicit and actual[1] in model.compatible_bundle_tasks
+    if actual[0] != model.family or (actual[1] != model.task and not compatible):
         raise BenchmarkError(
             f"bundle identity mismatch for {bundle}: expected family {model.family!r} "
             f"and Task {model.task!r}, found family {actual[0]!r} and Task {actual[1]!r}; "
             "rebuild the managed cache with --rebuild, or select a matching explicit bundle"
         )
     recorded = (provenance or {}).get("checkpoint")
+    if compatible and (checkpoint is None or recorded is None):
+        raise BenchmarkError(f"bundle checkpoint identity is required to reuse an alternate Task: {bundle}")
     if checkpoint is not None and recorded is not None and recorded != checkpoint:
         raise BenchmarkError(
             f"bundle checkpoint mismatch for {bundle}: {model.name} pins "
@@ -335,6 +369,15 @@ def _validate_bundle(
             f"{json.dumps(recorded, sort_keys=True)}; rebuild the managed cache with "
             "--rebuild, or select a matching explicit bundle"
         )
+    if compatible:
+        _validate_alternate_profile(model, info, provenance)
+    return provenance, actual[1] if compatible else None
+
+
+def _validate_bundle(bundle: Path, model: ModelDescriptor, runtime_root: Path | None,
+                     checkpoint: Mapping[str, str] | None) -> Mapping[str, Any] | None:
+    """Fresh and cache-managed bundles must match the manifest primary exactly."""
+    provenance, _ = _inspect_bundle(bundle, model, runtime_root, checkpoint)
     return provenance
 
 

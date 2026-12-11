@@ -21,10 +21,43 @@ std::shared_ptr<void> pinned(std::size_t bytes) {
     checked(cudaMallocHost(&pointer, bytes));
     return {pointer, [](void* p) { cudaFreeHost(p); }};
 }
+struct PolicyTensor {
+    const char* name;
+    DType type;
+    std::vector<int64_t> shape;
+};
+void check_policy(const ITrtModule& module, std::initializer_list<PolicyTensor> inputs,
+                  std::initializer_list<PolicyTensor> outputs) {
+    const auto in = module.input_info(), out = module.output_info();
+    for (const auto& t : inputs)
+        require_tensor(in, t.name, true, t.type, t.shape);
+    for (const auto& t : outputs) {
+        require_tensor(out, t.name, false, t.type, t.shape);
+        if (!module.device_ptr(t.name))
+            throw std::invalid_argument(std::string("EAGLE3 policy output has no storage: ") +
+                                        t.name);
+    }
+}
+void check_rows(const ITrtModule& module, const char* name, std::vector<int64_t> shape,
+                int max_rows) {
+    if (!module.input_is_dynamic(name) || module.optimization_profile_count() != 1)
+        throw std::invalid_argument(std::string("invalid EAGLE3 dynamic policy input: ") + name);
+    for (auto selector :
+         {ProfileShapeSelector::kMin, ProfileShapeSelector::kOpt, ProfileShapeSelector::kMax}) {
+        shape[0] = selector == ProfileShapeSelector::kMin ? 1 : max_rows;
+        if (module.input_profile_shape(name, 0, selector) != shape)
+            throw std::invalid_argument(std::string("invalid EAGLE3 policy row profile: ") + name);
+    }
+}
 } // namespace
 
 Eagle3::Eagle3(const FamilyContext& context, Engine& target, Engine& draft, int depth)
     : target_(target), draft_(draft), max_depth_(depth) {
+    const auto& t = target.contract();
+    if (depth < 1 || depth > (INT32_MAX - 1) / 2 || 2 * depth + 1 > t.query_limit(Phase::kDecode) ||
+        depth + 1 > draft.contract().query_limit(Phase::kDecode))
+        throw std::invalid_argument("EAGLE3 policy depth exceeds the decoder profiles");
+    const auto i32 = DType::kInt32, f16 = DType::kFloat16;
     auto load = [&](const std::string& name) {
         auto module =
             load_engine(context.backend, require_section(context.reader, name), name.c_str());
@@ -33,11 +66,42 @@ Eagle3::Eagle3(const FamilyContext& context, Engine& target, Engine& draft, int 
     mapping_ = load("policy_mapping.plan");
     features_ = load("policy_features.plan");
     kv_ = load("policy_kv.plan");
+    check_policy(*mapping_, {{"selection", i32, {1, 3}}},
+                 {{"tokens", i32, {2}}, {"valid", i32, {1}}});
+    check_policy(*features_,
+                 {{"features", f16, {2 * depth + 1, t.feature_width}}, {"path", i32, {depth + 1}}},
+                 {{"features_out", f16, {depth + 1, t.feature_width}}});
+    check_rows(*features_, "features", {0, t.feature_width}, 2 * depth + 1);
+    check_rows(*features_, "path", {0}, depth + 1);
+    const std::vector<int64_t> cache{1, t.heads, t.capacity, t.dim},
+        gathered{1, t.heads, depth + 1, t.dim};
+    check_policy(
+        *kv_,
+        {{"k", f16, cache}, {"v", f16, cache}, {"start", i32, {1}}, {"path", i32, {depth + 1}}},
+        {{"k_out", f16, gathered}, {"v_out", f16, gathered}});
+    check_rows(*kv_, "path", {0}, depth + 1);
     for (int width : {1, 2}) {
         for (int level = 0; level <= depth; ++level) {
             const auto suffix = std::to_string(width) + "_" + std::to_string(level) + ".plan";
             prepare_[width - 1].push_back(load("policy_prepare_" + suffix));
             accept_[width - 1].push_back(load("policy_accept_" + suffix));
+            const int rows = 1 + width * level;
+            check_policy(*prepare_[width - 1].back(), {{"start", i32, {1}}},
+                         {{"attention_mask", i32, {rows, t.capacity}},
+                          {"position_id", i32, {rows}},
+                          {"key_value_lengths", i32, {1}},
+                          {"logits_all", i32, {rows}},
+                          {"logits_last", i32, {1}}});
+            const auto& accept = *accept_[width - 1].back();
+            check_policy(
+                accept,
+                {{"tokens", i32, {rows}}, {"selection", i32, {rows, 2}}, {"limits", i32, {2}}},
+                {{"path", i32, {level + 1}},
+                 {"tokens_out", i32, {level + 1}},
+                 {"bonus", i32, {1}},
+                 {"status", i32, {4}}});
+            if (level)
+                require_tensor(accept.input_info(), "draft_valid", true, i32, {level});
         }
     }
     const auto stream = mapping_->stream();
@@ -83,6 +147,8 @@ void Eagle3::order(cudaStream_t consumer, cudaStream_t producer) {
 
 void Eagle3::prefill(const std::vector<std::int32_t>& prompt, int root,
                      FeatureView target_features) {
+    if (prompt.empty() || prompt.size() > static_cast<std::size_t>(draft_.contract().capacity))
+        throw std::invalid_argument("invalid EAGLE3 prefill span");
     root_on_device_ = false;
     std::vector<std::int32_t> shifted(prompt.begin() + 1, prompt.end());
     shifted.push_back(root);
@@ -108,13 +174,16 @@ ITrtModule& Eagle3::prepare(int width, int depth, int offset, cudaStream_t ready
 }
 
 void Eagle3::propose(int root, int committed, int remaining, int width, bool ignore_eos) {
+    const auto capacity = target_.contract().capacity;
+    if ((width != 1 && width != 2) || committed < 0 || committed >= capacity || remaining < 1)
+        throw std::invalid_argument("invalid EAGLE3 proposal extent");
     width_ = width;
     depth_ =
         std::min({max_depth_, remaining, (target_.contract().capacity - committed - 1) / width});
     rows_ = 1 + width * depth_;
     auto* upload = static_cast<std::int32_t*>(upload_.get());
     for (int offset = 0; offset <= max_depth_; ++offset)
-        upload[offset] = committed + offset;
+        upload[offset] = committed + std::min(offset, capacity - committed);
     upload[max_depth_ + 1] = root;
     upload[max_depth_ + 2] = remaining;
     upload[max_depth_ + 3] = ignore_eos;

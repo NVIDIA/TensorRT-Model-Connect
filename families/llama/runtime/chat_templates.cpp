@@ -49,7 +49,7 @@ std::string apply_llama3(const std::string& prompt, bool enable_thinking) {
     return r;
 }
 
-std::string trim_chat_content(const std::string& prompt) {
+std::string_view trim_chat_content(std::string_view content) {
     // The checkpoint uses Jinja's trim filter (Python str.strip), including
     // Unicode spaces. Compare UTF-8 sequences without decoding model input.
     static constexpr std::string_view spaces[] = {
@@ -57,7 +57,6 @@ std::string trim_chat_content(const std::string& prompt) {
         "\x1e",   "\x1f",   "\u0085", "\u00a0", "\u1680", "\u2000", "\u2001", "\u2002",
         "\u2003", "\u2004", "\u2005", "\u2006", "\u2007", "\u2008", "\u2009", "\u200a",
         "\u2028", "\u2029", "\u202f", "\u205f", "\u3000"};
-    std::string_view content(prompt);
     for (auto size = content.size(); !content.empty();) {
         for (auto space : spaces) {
             if (content.substr(0, space.size()) == space)
@@ -70,7 +69,7 @@ std::string trim_chat_content(const std::string& prompt) {
             break;
         size = content.size();
     }
-    return std::string(content);
+    return content;
 }
 
 std::string local_chat_date() {
@@ -92,7 +91,7 @@ std::string apply_dated_llama3(const std::string& prompt, const std::string& dat
     return "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
            "Cutting Knowledge Date: December 2023\nToday Date: " +
            date + "\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n" +
-           trim_chat_content(prompt) +
+           std::string(trim_chat_content(prompt)) +
            "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
 }
 
@@ -108,6 +107,14 @@ std::string apply_nemotron_h(const std::string& prompt, bool enable_thinking) {
 }
 
 } // namespace
+
+std::string_view llama_user_content(std::string_view prompt, std::string_view format,
+                                    bool use_chat_template) {
+    if (use_chat_template && (format == "llama3_dated" || format == "llama3_fixed_date" ||
+                              format == "llama3_user_header"))
+        return trim_chat_content(prompt);
+    return prompt;
+}
 
 std::string llama_detect_chat_template_format(const std::string& jinja_template) {
     if (jinja_template.empty())
@@ -169,7 +176,7 @@ std::string llama_apply_chat_template(const std::string& format, const std::stri
     if (format == "llama3_fixed_date")
         return apply_dated_llama3(prompt, "26 Jul 2024");
     if (format == "llama3_user_header")
-        return apply_llama3(trim_chat_content(prompt), true);
+        return apply_llama3(std::string(trim_chat_content(prompt)), true);
     if (format == "llama3")
         return apply_llama3(prompt, enable_thinking);
     if (format == "nemotron")

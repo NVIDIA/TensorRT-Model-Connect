@@ -39,7 +39,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY, path
-        assert manifest["task"] == "text_generation", path
+        assert manifest["task"] == "text_continuation", path
         assert isinstance(manifest["precision"], str), path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert isinstance(manifest["tensor_parallel_size"], int), path
@@ -85,12 +85,23 @@ def _require_selected(case_name: str, manifest: dict, config) -> None:
 def _required_environment(tp_size: int):
     binary_value = os.environ.get("TRTMC_BINARY")
     runtime_value = os.environ.get("TRTMC_RUNTIME_ROOT")
-    assert binary_value, "selected E2E requires TRTMC_BINARY"
     assert runtime_value, "selected E2E requires TRTMC_RUNTIME_ROOT"
 
-    binary = Path(binary_value)
-    runtime_root = Path(runtime_value)
-    assert binary.is_file() and os.access(binary, os.X_OK), binary
+    runtime_root = Path(runtime_value).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    consumer = native_build / "test_llama_sdk"
+    targets = [consumer.name]
+    if binary_value:
+        binary = Path(binary_value).resolve()
+    elif native_build != runtime_root and (runtime_root / "trtmc").is_file():
+        binary = runtime_root / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1200)
+    for executable in (binary, consumer):
+        assert executable.is_file() and os.access(executable, os.X_OK), executable
     assert runtime_root.is_dir(), runtime_root
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file(), runtime_root
     assert (runtime_root / f"libtrtmc_model_{_FAMILY}.so").is_file(), runtime_root
@@ -103,7 +114,7 @@ def _required_environment(tp_size: int):
     )
     if tp_size > 1:
         assert shutil.which("mpirun"), "selected TP E2E requires mpirun"
-    return binary, runtime_root, torch
+    return binary, runtime_root, torch, consumer
 
 
 def _checkpoint(manifest: dict) -> Path:
@@ -153,7 +164,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
             model_dir=model_dir,
             output_path=bundle,
             family=_FAMILY,
-            task="text_generation",
+            task=manifest["task"],
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
@@ -165,7 +176,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
     assert bundle.is_file() and bundle.stat().st_size > 0, bundle
 
 
-def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
+def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int, expected_task: str = "text_continuation") -> None:
     inspected = subprocess.run(
         [str(binary), "inspect", str(bundle)],
         check=True,
@@ -177,7 +188,7 @@ def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
     record_evidence("native", {"stdout": getattr(inspected, "stdout", None), "stderr": getattr(inspected, "stderr", None)})
     payload = json.loads(inspected.stdout)
     assert payload["family"] == _FAMILY
-    assert payload["task"] == "text_generation"
+    assert payload["task"] == expected_task
     if tp_size > 1:
         rank_sections = {
             name
@@ -234,6 +245,7 @@ def _run_native(
     environment.pop("TRTMC_LLAMA_TRACE_PREFILL_IDS", None)
     if "expected_prompt_token_ids" in case:
         environment["TRTMC_LLAMA_TRACE_PREFILL_IDS"] = "1"
+        environment["TRTMC_LLAMA_EXPECT_PREFILL_IDS"] = " ".join(map(str, case["expected_prompt_token_ids"]))
     if tp_size > 1:
         environment["TRTMC_NCCL_RENDEZVOUS"] = str(tmp_path / "nccl.rendezvous")
         prefix = ["mpirun", "--tag-output", "-np", str(tp_size)]
@@ -266,6 +278,37 @@ def _run_native(
     payload = json.loads(rank_zero_payloads[0])
     payload["runtime_stderr"] = completed.stderr
     return payload
+
+
+def _assert_sdk_consumers(consumer, bundle, runtime_root, model_dir, manifest, case, prompt, expected, tmp_path):
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_dir, local_files_only=True, trust_remote_code=bool(manifest.get("trust_remote_code", False))
+    )
+    prefix = _render_prompt(tokenizer, prompt, case)["input_ids"][0].tolist()
+    controls = {name: case[name] for name in (
+        "max_new_tokens", "temperature", "top_k", "top_p", "min_p", "seed",
+        "repetition_penalty", "use_chat_template", "enable_thinking",
+    ) if name in case}
+    kv_bytes = 0
+    if "kv_cache_size" in case:
+        quantity = re.fullmatch(r"([0-9]+)(GiB|GB)?", str(case["kv_cache_size"]))
+        assert quantity, case["kv_cache_size"]
+        kv_bytes = int(quantity[1]) * {None: 1, "GiB": 1 << 30, "GB": 10**9}[quantity[2]]
+    fixture = tmp_path / "sdk-fixture.json"
+    fixture.write_text(json.dumps({
+        "prompt": prompt, "source_ids": prefix, "config": controls, "kv_cache_size_bytes": kv_bytes,
+        "target_ids": expected["token_ids"], "text": expected["text"],
+    }), encoding="utf-8")
+    tp_size = manifest["tensor_parallel_size"]
+    for language in ("c", "cpp"):
+        command = [str(consumer), str(bundle), str(runtime_root), str(fixture), language]
+        environment = dict(os.environ)
+        if tp_size > 1:
+            environment["TRTMC_NCCL_RENDEZVOUS"] = str(tmp_path / f"nccl.sdk.{language}")
+            command = ["mpirun", "-np", str(tp_size), *command]
+        subprocess.run(command, env=environment, check=True, timeout=1200)
 
 
 def _raw_prompt_token_count(model_dir: Path, manifest: dict, prompt: str) -> int:
@@ -542,7 +585,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     _require_selected(case_name, manifest, request.config)
     record_evidence("inputs", {"manifest": manifest, "case": _CASES[case_name][-1]})
     tp_size = manifest["tensor_parallel_size"]
-    binary, runtime_root, torch = _required_environment(tp_size)
+    binary, runtime_root, torch, consumer = _required_environment(tp_size)
     model_dir = _checkpoint(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
     prompt = _prompt(case)
@@ -550,9 +593,11 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     bundle = tmp_path / manifest["bundle"]
 
     with evidence_stage("build"):
-        _build_bundle(manifest, model_dir, bundle)
+        bundle_task = case.get("bundle_task", manifest["task"])
+        assert bundle_task == manifest["task"] or bundle_task in manifest.get("compatible_bundle_tasks", ())
+        _build_bundle({**manifest, "task": bundle_task}, model_dir, bundle)
     with evidence_stage("compare"):
-        _assert_rank_sections(binary, bundle, tp_size)
+        _assert_rank_sections(binary, bundle, tp_size, bundle_task)
     with evidence_stage("native"):
         payload = _run_native(
             binary,
@@ -564,6 +609,8 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
             tmp_path,
         )
     record_evidence("native", payload)
+    with evidence_stage("sdk"):
+        _assert_sdk_consumers(consumer, bundle, runtime_root, model_dir, manifest, case, prompt, payload, tmp_path)
     reruns = int(case.get("determinism_reruns", 0))
     for _ in range(reruns):
         with evidence_stage("native"):

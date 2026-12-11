@@ -5,6 +5,7 @@
 #include "families/llama/runtime/edge_llm/adapter.h"
 
 #include "families/llama/runtime/edge_llm/request.h"
+#include "trtmc/internal/model.h"
 
 #include <NvInferRuntime.h>
 #include <algorithm>
@@ -180,6 +181,11 @@ class Stream {
 };
 
 /// Read tokenizer policy using the same bundle byte parser as other family metadata.
+std::string bundle_chat_format(const BundleReader& bundle) {
+    const auto bytes = bundle.read_section("edge_llm/engine/chat_template.jinja");
+    return llama_detect_chat_template_format(std::string(bytes.begin(), bytes.end()));
+}
+
 std::string bundle_raw_prefix(const BundleReader& bundle) {
     const auto bytes = bundle.read_section("edge_llm/engine/tokenizer_config.json");
     const auto tokenizer = bundle.read_section("edge_llm/engine/tokenizer.json");
@@ -224,23 +230,40 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
 }
 
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.
-class EdgeTask final : public ITextGeneration {
+class EdgeTask final : public ITextGeneration,
+                       public internal::IModel,
+                       public internal::ITextContinuation {
   public:
-    EdgeTask(const BundleReader& bundle, const nlohmann::json& marker)
+    EdgeTask(const BundleReader& bundle, const nlohmann::json& marker, int vocabulary)
         : artifacts_(bundle, marker), plugin_(load_plugin()),
           runtime_(make_runtime(artifacts_, marker, stream_.get())),
           capacity_(marker.at("max_sequence_length").get<int>()),
           input_limit_(marker.at("max_input_length").get<int>()),
-          raw_prefix_(bundle_raw_prefix(bundle)) {}
+          raw_prefix_(bundle_raw_prefix(bundle)), chat_format_(bundle_chat_format(bundle)),
+          vocabulary_(vocabulary), primary_(bundle.info().task) {}
 
     std::int32_t default_max_new_tokens() const override { return 128; }
 
+    const char* task() const noexcept override { return primary_.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::ITextContinuation>(*this, llama::task_fields(false))};
+    }
+    TextResult run(const internal::TextContinuationRequest& input,
+                   internal::ConfigView config) override {
+        return execute(make_task_request(input.prefix, llama::task_config(config, false),
+                                         default_max_new_tokens(), raw_prefix_, input_limit_,
+                                         vocabulary_, chat_format_));
+    }
     /// Drain work from failed requests before destroying the runtime and its weight buffers.
     ~EdgeTask() override { cudaStreamSynchronize(stream_.get()); }
 
     /// Invoke Edge once; failures propagate without attempting native inference.
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override {
-        auto request = make_request(prompt, config, default_max_new_tokens(), raw_prefix_);
+        return execute(make_request(prompt, config, default_max_new_tokens(), raw_prefix_));
+    }
+
+  private:
+    TextResult execute(trt_edgellm::rt::LLMGenerationRequest request) {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto counts = runtime_->countPromptTokens(request);
         if (counts.size() != 1)
@@ -275,6 +298,9 @@ class EdgeTask final : public ITextGeneration {
     int capacity_;
     int input_limit_;
     std::string raw_prefix_;
+    std::string chat_format_;
+    int vocabulary_;
+    std::string primary_;
     std::mutex mutex_;
 };
 } // namespace
@@ -290,11 +316,12 @@ ITask* create(const BundleReader& bundle) {
 #else
     const bool compatible = revision == kRevision;
 #endif
-    if (marker.at("version") != 1 || !compatible ||
-        marker.at("max_sequence_length").get<int>() <= 1 ||
-        marker.at("max_input_length").get<int>() <= 0 ||
-        marker.at("max_input_length").get<int>() > marker.at("max_sequence_length").get<int>() ||
-        marker.at("max_batch_size") != 1 || marker.at("precision") != "fp16" ||
+    const auto& capacity = marker.at("max_sequence_length");
+    const auto& input_limit = marker.at("max_input_length");
+    if (!capacity.is_number_integer() || capacity <= 1 || capacity > INT32_MAX ||
+        !input_limit.is_number_integer() || input_limit <= 0 || input_limit > capacity ||
+        marker.at("version") != 1 || !compatible || marker.at("max_batch_size") != 1 ||
+        marker.at("precision") != "fp16" ||
         (marker.at("weight_format") != "fp16" && marker.at("weight_format") != "fp8" &&
          marker.at("weight_format") != "nvfp4") ||
         (marker.value("execution_variant", "autoregressive") == "eagle3" &&
@@ -304,7 +331,12 @@ ITask* create(const BundleReader& bundle) {
         !marker.at("artifacts").is_array())
         throw std::runtime_error("Invalid Llama3 Edge bundle contract");
     validate_target(marker.at("target"));
-    return new EdgeTask(bundle, marker);
+    const auto bytes_config = bundle.read_section("edge_llm/checkpoint/config.json");
+    const auto config = nlohmann::json::parse(bytes_config.begin(), bytes_config.end());
+    const auto& vocab = config.at("vocab_size");
+    if (!vocab.is_number_integer() || vocab <= 0 || vocab > INT32_MAX)
+        throw std::runtime_error("Llama Edge invalid checkpoint vocabulary");
+    return new EdgeTask(bundle, marker, vocab.get<int>());
 }
 
 } // namespace trtmc::llama::edge_llm
