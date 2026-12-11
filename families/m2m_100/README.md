@@ -1,11 +1,34 @@
 # M2M-100 / NLLB
 
 This family builds M2M-100 and NLLB-200 translation checkpoints (`model_type`
-`m2m_100`) for `text_generation` as two TensorRT engines: the encoder and a
+`m2m_100`) for `text_translation` as two TensorRT engines: the encoder and a
 one-token decoder step with a static KV cache. The manifest builds
 `facebook/nllb-200-distilled-600M` in fp16 with `max_sequence_length` 256.
 Batch size is 1. `--quantization fp8` builds the FP8 variant described
 below; the default stays unquantized.
+
+Source-language overrides use the checkpoint tokenizer's framing: NLLB defaults
+to `src_lang text </s>`, while an explicit `legacy_behaviour=true` in
+`tokenizer_config.json` selects `text </s> src_lang`. M2M-100 uses a language
+prefix. The runtime tokenizes content without its serialized special-token
+template before applying this frame, so the bundled NLLB template's unknown
+language placeholder is not retained. Target-language forcing is unchanged.
+
+Public C11 and C++17 callers select `text_translation` v1.0. Specify a
+checkpoint language tag for the target (for example `fra_Latn`) and source
+(`eng_Latn`). NLLB defaults to English as source when omitted. A target is
+required unless the tokenizer declares a target default or the caller supplies
+a target language token ID. Named operands and matching numerical ID overrides
+are equivalent. Inconsistent pairs are rejected before running the encoder.
+The generated IDs start with the forced target language token and exclude the
+terminal EOS. The native command accepts named `--source-language` and
+`--target-language` or the existing numerical `--source-language-token-id`
+and `--forced-bos-token-id`.
+
+The bundle also binds `conditional_text_generation` for raw source text or
+preframed source token IDs without a mandatory target override. Select it
+explicitly for legacy unforced generation. Rebuild older `text_generation`
+bundles before upgrading the runtime.
 
 ## FP8 quantization
 

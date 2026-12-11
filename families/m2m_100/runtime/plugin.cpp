@@ -13,6 +13,9 @@
 #include "families/m2m_100/runtime/request_tokens.h"
 #include "families/m2m_100/runtime/runtime_config.h"
 #include "families/m2m_100/runtime/tokenizer.h"
+#include "families/m2m_100/runtime/translation.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/family_factory.h"
 
 #include <algorithm>
@@ -110,29 +113,45 @@ M2M100RuntimeConfig parse_runtime_config(const std::string& text) {
         json.at("decoder_engine_layout").get<std::string>(),
     };
     if (config.hidden_size <= 0 || config.encoder_layers <= 0 || config.decoder_layers <= 0 ||
-        config.max_cache_length <= 0 || config.hidden_size % config.num_attention_heads != 0 ||
-        config.num_attention_heads <= 0 || config.num_key_value_heads <= 0 ||
-        config.head_dim <= 0 || config.max_source_length <= 0 || config.vocab_size <= 0 ||
+        config.max_cache_length <= 0 || config.num_attention_heads <= 0 ||
+        config.hidden_size % config.num_attention_heads != 0 || config.num_key_value_heads <= 0 ||
+        config.head_dim <= 0 || config.max_source_length < 2 || config.vocab_size <= 0 ||
         !config.has_vision_engine || !config.is_encoder_decoder ||
         config.decoder_engine_layout != "single" ||
         (config.precision != "fp16" && config.precision != "fp32")) {
         throw std::runtime_error("m2m_100 runtime.json contains invalid dimensions");
     }
+    for (const auto id :
+         {config.decoder_start_token_id, config.eos_token_id, config.pad_token_id}) {
+        if (id < 0 || id >= config.vocab_size)
+            throw std::runtime_error("m2m_100 runtime special token outside vocabulary");
+    }
+    if (config.bos_token_id >= config.vocab_size)
+        throw std::runtime_error("m2m_100 runtime BOS token outside vocabulary");
     return config;
 }
 
-int32_t dim_at(const std::vector<int64_t>& shape, int32_t dim) {
-    if (dim < 0 || static_cast<std::size_t>(dim) >= shape.size())
-        return -1;
-    const auto value = shape[static_cast<std::size_t>(dim)];
-    if (value <= 0 || value > std::numeric_limits<int32_t>::max())
-        return -1;
-    return static_cast<int32_t>(value);
+void check_float_binding(const ITrtModule& module, std::string_view name,
+                         const std::vector<std::int64_t>& shape, bool input) {
+    const std::string tensor(name);
+    if (!(input ? module.has_input(tensor) : module.has_output(tensor)) ||
+        module.tensor_dtype(tensor) != DType::kFloat32 || module.tensor_shape(tensor) != shape)
+        throw std::runtime_error("m2m_100 incompatible binding: " + tensor);
 }
 
-int32_t decoder_cache_row_width(const ITrtModule& module, const M2M100RuntimeConfig& config) {
-    const int32_t from_engine = dim_at(module.tensor_shape("cache_k_0"), 1);
-    return from_engine > 0 ? from_engine : config.num_key_value_heads * config.head_dim;
+void check_cross_and_cache_bindings(const ITrtModule& encoder, const ITrtModule& decoder,
+                                    const M2M100RuntimeConfig& config) {
+    const std::vector<std::int64_t> cross{config.max_source_length, config.hidden_size};
+    check_float_binding(encoder, "encoder_output", cross, false);
+    for (int i = 0; i < config.decoder_layers; ++i) {
+        for (const char* kv : {"k", "v"}) {
+            const auto key = std::string(kv) + "_" + std::to_string(i);
+            check_float_binding(decoder, "cross_" + key, cross, true);
+            check_float_binding(decoder, "cache_" + key,
+                                {config.max_cache_length, config.hidden_size}, true);
+            check_float_binding(decoder, "present_" + key, {1, config.hidden_size}, false);
+        }
+    }
 }
 
 } // namespace
@@ -145,19 +164,22 @@ void validate_runtime_config_json(std::string_view json) {
 
 } // namespace m2m_100
 
-class M2M100Pipeline final : public ITextGeneration {
+class M2M100Pipeline final : public internal::IModel,
+                             public internal::ITextTranslation,
+                             public internal::IConditionalTextGeneration {
   public:
     M2M100Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
                    std::unique_ptr<M2m100InferenceState> state, int32_t hidden_size,
                    int32_t num_decoder_layers, int32_t max_source_length,
                    int32_t decoder_start_token_id, int32_t eos_token_id, int32_t bos_token_id,
-                   int32_t pad_token_id, cudaStream_t stream, std::shared_ptr<ITokenizer> tokenizer,
-                   std::string model_id_str)
+                   int32_t pad_token_id, std::shared_ptr<ITokenizer> tokenizer,
+                   bool source_language_is_prefix, int32_t vocabulary, m2m_100::Languages languages)
         : encoder_(std::move(encoder)), decoder_(std::move(decoder)), state_(std::move(state)),
-          hidden_size_(hidden_size), num_decoder_layers_(num_decoder_layers),
-          max_source_length_(max_source_length), decoder_start_token_id_(decoder_start_token_id),
-          eos_token_id_(eos_token_id), bos_token_id_(bos_token_id), pad_token_id_(pad_token_id),
-          stream_(stream), tokenizer_(std::move(tokenizer)), model_id_(std::move(model_id_str)) {
+          num_decoder_layers_(num_decoder_layers), max_source_length_(max_source_length),
+          decoder_start_token_id_(decoder_start_token_id), eos_token_id_(eos_token_id),
+          bos_token_id_(bos_token_id), pad_token_id_(pad_token_id),
+          tokenizer_(std::move(tokenizer)), source_language_is_prefix_(source_language_is_prefix),
+          vocabulary_(vocabulary), languages_(std::move(languages)) {
         if (!encoder_ || !encoder_->ok())
             throw std::runtime_error("M2M100Pipeline: invalid encoder");
         if (!decoder_ || !decoder_->ok())
@@ -166,63 +188,82 @@ class M2M100Pipeline final : public ITextGeneration {
             throw std::runtime_error("M2M100Pipeline: invalid state");
 
         cross_kv_bytes_ = static_cast<std::size_t>(max_source_length_) *
-                          static_cast<std::size_t>(hidden_size_) * sizeof(float);
+                          static_cast<std::size_t>(hidden_size) * sizeof(float);
         m2m_100::allocate_cross_kv(cross_k_ptrs_, cross_v_ptrs_, num_decoder_layers_,
                                    cross_kv_bytes_);
     }
 
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg) override {
-        auto [padded, copy_len] = prepare_encoder_input(prompt, cfg.source_language_token_id);
-        if (copy_len == 0)
-            return TextResult{"[empty input]", {}};
-
-        run_encoder(padded, copy_len);
-        setup_cross_attention();
-
-        int32_t max_tokens = cfg.max_new_tokens > 0 ? cfg.max_new_tokens : 128;
-        auto output_ids = run_decoder(max_tokens, cfg.forced_bos_token_id);
-
-        TextResult out;
-        out.token_ids = std::move(output_ids);
-        if (tokenizer_ && !out.token_ids.empty())
-            out.text = tokenizer_->decode(out.token_ids);
-        return out;
+    const char* task() const noexcept override { return internal::ITextTranslation::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::ITextTranslation>(*this, m2m_100::fields),
+                internal::bind<internal::IConditionalTextGeneration>(*this, m2m_100::fields)};
+    }
+    TextResult run(const internal::TextTranslationRequest& request,
+                   internal::ConfigView config) override {
+        auto options = m2m_100::translation_options(config, vocabulary_);
+        options.source =
+            languages_.select(request.source_language, options.source, languages_.source_default);
+        options.target =
+            languages_.select(request.target_language, options.target, languages_.target_default);
+        return translate(encode(request.source_text, options.source), options);
+    }
+    TextResult run(const internal::ConditionalTextGenerationRequest& request,
+                   internal::ConfigView config) override {
+        const auto options = m2m_100::translation_options(config, vocabulary_);
+        if (const auto* text = std::get_if<std::string_view>(&request.source))
+            return translate(encode(*text, options.source), options);
+        const auto ids = std::get<Span<const int32_t>>(request.source);
+        if (!ids.empty() &&
+            (!ids.data() || reinterpret_cast<std::uintptr_t>(ids.data()) % alignof(int32_t)))
+            throw std::invalid_argument("m2m_100 source token storage must be aligned");
+        if (options.source >= 0)
+            throw internal::ConfigError(
+                "preframed source IDs cannot take a source language override");
+        auto n = std::min(ids.size(), static_cast<std::size_t>(max_source_length_));
+        std::vector<int32_t> framed;
+        if (n)
+            framed.assign(ids.data(), ids.data() + n);
+        return translate(std::move(framed), options);
     }
 
-    int32_t default_max_new_tokens() const override { return 128; }
-
   private:
-    std::pair<std::vector<int32_t>, int32_t>
-    prepare_encoder_input(const std::string& prompt, int32_t source_language_token_id) {
-        std::vector<int32_t> ids;
-        if (tokenizer_)
-            ids = tokenizer_->encode(prompt);
-        if (ids.empty())
-            return {{}, 0};
-
+    std::vector<int32_t> encode(std::string_view text, int32_t source_language_token_id) const {
+        auto ids = source_language_token_id >= 0 ? tokenizer_->encode(std::string(text), false)
+                                                 : tokenizer_->encode(std::string(text));
         if (source_language_token_id >= 0) {
-            // NLLB tokenizers frame source input as: text, EOS, language.
-            // Replace an unset/unknown language suffix instead of adding a
-            // second special-token frame.
-            m2m_100_apply_source_language_token(ids, eos_token_id_, source_language_token_id);
-        } else {
-            // Use M2M-100 BOS/EOS framing when no request-level language token
-            // is supplied.
-            if (bos_token_id_ >= 0 && (ids.empty() || ids.front() != bos_token_id_))
+            // Reserve both language and EOS positions when truncating a source.
+            const auto content_limit = static_cast<std::size_t>(max_source_length_ - 2);
+            if (ids.size() > content_limit)
+                ids.resize(content_limit);
+            m2m_100_apply_source_language_token(ids, eos_token_id_, source_language_token_id,
+                                                source_language_is_prefix_);
+        } else if (!ids.empty()) {
+            if (bos_token_id_ >= 0 && ids.front() != bos_token_id_)
                 ids.insert(ids.begin(), bos_token_id_);
-            if (eos_token_id_ >= 0 && (ids.empty() || ids.back() != eos_token_id_))
+            if (eos_token_id_ >= 0 && ids.back() != eos_token_id_)
                 ids.push_back(eos_token_id_);
         }
+        return ids;
+    }
 
-        int32_t copy_len = std::min(static_cast<int32_t>(ids.size()), max_source_length_);
-        std::vector<int32_t> padded(static_cast<std::size_t>(max_source_length_), pad_token_id_);
-        std::copy_n(ids.begin(), copy_len, padded.begin());
-        return {std::move(padded), copy_len};
+    TextResult translate(std::vector<int32_t> ids, const m2m_100::TranslationOptions& options) {
+        if (ids.empty())
+            return TextResult{"[empty input]", {}};
+        if (ids.size() > static_cast<std::size_t>(max_source_length_))
+            ids.resize(max_source_length_);
+        if (std::any_of(ids.begin(), ids.end(),
+                        [this](int32_t t) { return t < 0 || t >= vocabulary_; }))
+            throw std::invalid_argument("m2m_100 source token ID outside vocabulary");
+        const auto length = static_cast<int32_t>(ids.size());
+        ids.resize(max_source_length_, pad_token_id_);
+        run_encoder(ids, length);
+        setup_cross_attention();
+        auto output = run_decoder(options.limit, options.target);
+        auto text = output.empty() ? std::string{} : tokenizer_->decode(output);
+        return {std::move(text), std::move(output)};
     }
 
     void run_encoder(const std::vector<int32_t>& padded_ids, int32_t actual_len) {
-        actual_enc_len_ = actual_len;
-
         // Build attention mask: 0.0 for valid positions, -1e9 for padding
         encoder_attention_mask_.assign(static_cast<std::size_t>(max_source_length_), -1e9f);
         for (int32_t i = 0; i < actual_len; ++i)
@@ -254,10 +295,11 @@ class M2M100Pipeline final : public ITextGeneration {
             throw std::runtime_error("M2M100Pipeline: no encoder_output");
         for (int32_t i = 0; i < num_decoder_layers_; ++i) {
             auto idx = static_cast<std::size_t>(i);
-            cudaMemcpy(cross_k_ptrs_[idx].get(), enc_out, cross_kv_bytes_,
-                       cudaMemcpyDeviceToDevice);
-            cudaMemcpy(cross_v_ptrs_[idx].get(), enc_out, cross_kv_bytes_,
-                       cudaMemcpyDeviceToDevice);
+            if (cudaMemcpy(cross_k_ptrs_[idx].get(), enc_out, cross_kv_bytes_,
+                           cudaMemcpyDeviceToDevice) != cudaSuccess ||
+                cudaMemcpy(cross_v_ptrs_[idx].get(), enc_out, cross_kv_bytes_,
+                           cudaMemcpyDeviceToDevice) != cudaSuccess)
+                throw std::runtime_error("m2m_100 failed to copy encoder state to the decoder");
         }
         for (int32_t i = 0; i < num_decoder_layers_; ++i) {
             std::string s = "_" + std::to_string(i);
@@ -309,26 +351,27 @@ class M2M100Pipeline final : public ITextGeneration {
         auto it = outputs.find("logits");
         if (it == outputs.end())
             throw std::runtime_error("M2M100Pipeline: no logits output");
-        auto num = it->second.numel();
-        logits.resize(static_cast<std::size_t>(num));
-        std::memcpy(logits.data(), it->second.data, num * sizeof(float));
+        if (!it->second.data || it->second.dtype != DType::kFloat32 ||
+            it->second.shape != std::vector<std::int64_t>{1, vocabulary_})
+            throw std::runtime_error("m2m_100 invalid decoder logits");
+        const auto* scores = static_cast<const float*>(it->second.data);
+        logits.assign(scores, scores + vocabulary_);
         state_->advance();
     }
 
     std::unique_ptr<ITrtModule> encoder_;
     std::unique_ptr<ITrtModule> decoder_;
     std::unique_ptr<M2m100InferenceState> state_;
-    int32_t hidden_size_;
     int32_t num_decoder_layers_;
     int32_t max_source_length_;
     int32_t decoder_start_token_id_;
     int32_t eos_token_id_;
     int32_t bos_token_id_;
     int32_t pad_token_id_;
-    int32_t actual_enc_len_{0};
-    cudaStream_t stream_;
     std::shared_ptr<ITokenizer> tokenizer_;
-    std::string model_id_;
+    bool source_language_is_prefix_;
+    int32_t vocabulary_;
+    m2m_100::Languages languages_;
     std::vector<m2m_100::DeviceBuffer> cross_k_ptrs_;
     std::vector<m2m_100::DeviceBuffer> cross_v_ptrs_;
     std::vector<float> encoder_attention_mask_;
@@ -346,18 +389,26 @@ ITask* create_m2m_100(const FamilyContext& context) {
                                         "m2m_100 decoder");
 
     cudaStream_t stream = decoder->stream();
-    const int32_t kv_dim = decoder_cache_row_width(*decoder, config);
+    check_cross_and_cache_bindings(*encoder, *decoder, config);
+    const int32_t kv_dim = config.hidden_size;
     auto state = std::make_unique<M2m100KvCache>(config.decoder_layers, config.max_cache_length,
                                                  kv_dim, stream);
     if (!state->ok())
         throw std::runtime_error("m2m_100 failed to create KV cache");
     auto tokenizer = m2m_100::create_tokenizer(context.reader);
+    const auto* tokenizer_config = context.reader.find_section("tokenizer_config.json");
+    const auto metadata =
+        tokenizer_config ? m2m_100::require_text_section(context.reader, "tokenizer_config.json")
+                         : std::string{};
+    const bool language_prefix = m2m_100::source_language_is_prefix(metadata);
+    auto languages =
+        m2m_100::load_languages(context.reader, *tokenizer, metadata, config.vocab_size);
 
     return new M2M100Pipeline(std::move(encoder), std::move(decoder), std::move(state),
                               config.hidden_size, config.decoder_layers, config.max_source_length,
                               config.decoder_start_token_id, config.eos_token_id,
-                              config.bos_token_id, config.pad_token_id, stream,
-                              std::move(tokenizer), std::string{});
+                              config.bos_token_id, config.pad_token_id, std::move(tokenizer),
+                              language_prefix, config.vocab_size, std::move(languages));
 }
 
 } // namespace trtmc

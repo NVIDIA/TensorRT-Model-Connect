@@ -3,3 +3,12 @@
 
 # Translation: FLORES-200 en->fr chrF++ on all 1,012 sentences.
 absolute: [flores_nllb]
+
+# Use the checkpoint's NLLB language template, which the generic fast tokenizer
+# does not select from src_lang. Keep the original catalog performance workload.
+reference:
+  adapter: families/m2m_100/reference/adapter.py
+performance:
+  suite: catalog
+  output_grader: parity_token_exact
+  output_grader_params: {min_prefix: 8, accept_equal_text: true}
