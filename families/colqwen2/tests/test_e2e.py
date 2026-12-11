@@ -14,6 +14,8 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
 from tools.e2e_evidence import evidence_stage, record_evidence
+from families.colqwen2.reference.inputs import fixtures
+from families.colqwen2.validation import compare as compare_matrix
 
 MANIFEST = json.loads((Path(__file__).parent / "manifests/colqwen2-v1.0-hf.json").read_text())
 
@@ -51,19 +53,6 @@ def checkpoint():
             repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
         )
     )
-
-
-def fixtures():
-    from PIL import Image
-
-    image = np.asarray(
-        Image.open(Path(__file__).parent / "data/test_img.jpeg").convert("RGB").resize((224, 224))
-    ).copy()
-    y, x = np.meshgrid(np.arange(224), np.arange(224), indexing="ij")
-    checker = np.stack(
-        [((x // 17 + y // 17) % 2) * 220 + 16, (x * 3) % 256, (y * 5) % 256], -1
-    ).astype(np.uint8)
-    return ["What is shown in the picture?", "Café café 中文 한국어 K"], [image, checker]
 
 
 def check_inputs(root, native_build, tmp_path, processor, queries, images):
@@ -165,12 +154,7 @@ def reference(root, processor, queries, images):
 
 
 def compare(actual, expected, case):
-    assert (
-        actual["num_vectors"] == expected["num_vectors"] and actual["dim"] == expected["dim"] == 128
-    )
-    np.testing.assert_allclose(
-        actual["data"], expected["data"], atol=case["embedding_atol"], rtol=case["embedding_rtol"]
-    )
+    compare_matrix(actual, expected, atol=case["embedding_atol"], rtol=case["embedding_rtol"])
 
 
 def scores(results):
@@ -183,58 +167,123 @@ def scores(results):
     return [[(q @ d.T).max(1).sum() for d in documents] for q in queries]
 
 
-def test_official_checkpoint_e2e(case_name, tmp_path):
+@pytest.fixture(scope="module")
+def checkpoint_case(tmp_path_factory):
+    return {"directory": tmp_path_factory.mktemp("colqwen2-checkpoint")}
+
+
+def _native_paths():
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    targets = ["colqwen2_e2e"]
+    if override := os.environ.get("TRTMC_BINARY"):
+        binary = Path(override).resolve()
+        assert binary.is_file() and os.access(binary, os.X_OK), binary
+    elif runtime != build_dir and (runtime / "trtmc").is_file() and os.access(runtime / "trtmc", os.X_OK):
+        binary = runtime / "trtmc"
+    else:
+        binary = build_dir / "trtmc"
+        targets.append("trtmc")
+    if (build_dir / "CMakeCache.txt").is_file() and os.access(build_dir, os.W_OK):
+        command = ["cmake", "--build", str(build_dir), "--target", *targets]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
+    for exe in (binary, *(build_dir / name for name in
+               ("colqwen2_tokenizer", "colqwen2_preprocess", "colqwen2_e2e", "colqwen2_sdk"))):
+        assert exe.is_file() and os.access(exe, os.X_OK), exe
+    return runtime, binary, build_dir
+
+
+def _query_case(processor, query):
+    framed = "Query: " + query + "<|endoftext|>" * 10 + "\n"
+    tokenized = processor.tokenizer(framed, add_special_tokens=False, return_offsets_mapping=True)
+    ids = processor(text=[query], return_tensors="pt").input_ids[0].tolist()
+    assert tokenized.input_ids == ids
+    first, last = len("Query: "), len("Query: ") + len(query)
+    source = [0 if begin < last and end > first else -1 for begin, end in tokenized.offset_mapping]
+    return {"query": query, "ids": ids, "source": source}
+
+
+def _sdk_compare(helper, bundle, runtime, requests, expected, directory):
+    path = directory / "sdk-expectations.json"
+    path.write_text(json.dumps([{**row, "expected": result} for row, result in zip(requests, expected, strict=True)],
+                               ensure_ascii=False))
+    command = [str(helper), str(bundle), str(runtime), str(path)]
+    record_evidence("commands", {"argv": command})
+    subprocess.run(command, check=True, timeout=600)
+
+
+def test_official_checkpoint_e2e(case_name, tmp_path, checkpoint_case):
     from PIL import Image
     from transformers import ColQwen2Processor
     from families.colqwen2.tests.math_check import check_stages
 
-    case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    selected = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
+    case = {**MANIFEST["testcases"][0], **selected}
     assert case["reference_precision"] == "fp32"
-    check_stages()
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "colqwen2_e2e", "colqwen2_preprocess", "colqwen2_tokenizer"]
+    if "expected" not in checkpoint_case:
+        check_stages()
+    root = checkpoint()
     with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
+        runtime, binary, native_build = _native_paths()
     assert resolve_family(load_model_metadata(root))[0] == "colqwen2"
     assert (runtime / "libtrtmc_model_colqwen2.so").is_file()
     processor = ColQwen2Processor.from_pretrained(
         root, local_files_only=True, trust_remote_code=False
     )
     queries, images = fixtures()
-    check_inputs(root, native_build, tmp_path, processor, queries, images)
+    with Image.open(Path(__file__).parent / MANIFEST["testcases"][0]["test_image"]) as checker:
+        np.testing.assert_array_equal(np.asarray(checker.convert("RGB")), images[1])
+    if "expected" not in checkpoint_case:
+        check_inputs(root, native_build, tmp_path, processor, queries, images)
     record_evidence("inputs", dict(manifest=MANIFEST, case=case))
     record_evidence(
         "checkpoint",
         dict(model_dir=str(root), hf_id=MANIFEST["hf_id"], hf_revision=MANIFEST["hf_revision"]),
     )
     with evidence_stage("reference"):
-        expected = reference(root, processor, queries, images)
+        if "expected" not in checkpoint_case:
+            checkpoint_case["expected"] = reference(root, processor, queries, images)
+        expected = checkpoint_case["expected"]
     assert expected[0] == expected[-1] and expected[2] == expected[4]
     assert expected[2]["data"] != expected[3]["data"]
     record_evidence("reference", expected)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = checkpoint_case["directory"] / MANIFEST["bundle"]
     with evidence_stage("build"):
-        build(
-            BuildRequest(
-                root,
-                bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                max_sequence_length=MANIFEST["max_sequence_length"],
-                image_height=MANIFEST["image_height"],
-                image_width=MANIFEST["image_width"],
+        if not bundle.is_file():
+            build(
+                BuildRequest(
+                    root,
+                    bundle,
+                    MANIFEST["family"],
+                    MANIFEST["task"],
+                    MANIFEST["precision"],
+                    tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                    max_sequence_length=MANIFEST["max_sequence_length"],
+                    image_height=MANIFEST["image_height"],
+                    image_width=MANIFEST["image_width"],
+                )
             )
-        )
-    requests = [dict(query=q) for q in queries]
+    if selected.get("selected_task") == "text_to_token_features":
+        assert selected["query"] == queries[0]
+        command = [str(binary), "retrieve-embeddings", str(bundle), "--runtime-root", str(runtime),
+                   "--task", selected["selected_task"], "--query", selected["query"]]
+        with evidence_stage("native"):
+            record_evidence("commands", {"argv": command})
+            completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
+            result = json.loads(completed.stdout)
+            record_evidence("native", result)
+        with evidence_stage("compare"):
+            compare(result, expected[0], case)
+            _sdk_compare(native_build / "colqwen2_sdk", bundle, runtime,
+                         [_query_case(processor, selected["query"])], [result], tmp_path)
+        return
+    requests = [_query_case(processor, q) for q in queries]
     for i, image in enumerate([*images, images[0]]):
         p = tmp_path / f"image-{i}.f32"
         (image.astype(np.float32) / np.float32(255)).tofile(p)
         requests.append(dict(file=str(p)))
-    requests.append(dict(query=queries[0]))
+    requests.append(_query_case(processor, queries[0]))
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests, ensure_ascii=False))
     with evidence_stage("native"):
@@ -254,7 +303,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("cli"):
         for options, index in [(["--query", queries[0]], 0), (["--image", str(image)], 2)]:
             command = [
-                str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
+                str(binary),
                 "retrieve-embeddings",
                 str(bundle),
                 "--runtime-root",
@@ -265,3 +314,5 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             compare(json.loads(p.stdout.strip().splitlines()[-1]), expected[index], case)
             record_evidence("commands", dict(argv=command))
     record_evidence("native", actual)
+    with evidence_stage("sdk"):
+        _sdk_compare(native_build / "colqwen2_sdk", bundle, runtime, requests, actual, tmp_path)

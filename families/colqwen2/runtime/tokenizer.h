@@ -20,6 +20,7 @@ class Tokenizer {
     std::vector<std::int32_t> encode(const std::string&) const;
     std::vector<std::int32_t> encode_query(const std::string&) const;
     std::vector<std::int32_t> encode_document() const;
+    std::pair<std::size_t, std::size_t> query_text_rows(const std::vector<std::int32_t>& ids) const;
     std::string decode(const std::vector<std::int32_t>&) const;
 
   private:
@@ -31,6 +32,7 @@ class Tokenizer {
     std::map<std::string, std::int32_t> added_;
     std::vector<std::string> pieces_;
     std::vector<bool> special_, added_id_;
+    std::size_t query_suffix_rows_{};
     std::unique_ptr<icu::RegexPattern> pattern_;
 };
 } // namespace trtmc::colqwen2

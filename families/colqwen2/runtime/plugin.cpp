@@ -23,7 +23,15 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         j.at("image_tokens") != 64)
         throw std::invalid_argument("colqwen2 unsupported runtime profile");
     trtmc::colqwen2::Config c;
-    c.hidden_size = j.at("hidden_size");
+    c.primary_task = context.reader.info().task;
+    if (c.primary_task != "multi_vector_retrieval" &&
+        c.primary_task != trtmc::internal::ITextToTokenFeatures::kTask &&
+        c.primary_task != trtmc::internal::IImageToRetrievalVectors::kTask)
+        throw std::invalid_argument("colqwen2 requires a retrieval Task");
+    const auto& hidden = j.at("hidden_size");
+    if (!hidden.is_number_integer() || hidden <= 0 || hidden > INT32_MAX)
+        throw std::invalid_argument("colqwen2 requires a positive int32 hidden size");
+    c.hidden_size = hidden.get<int>();
     c.mean = j.at("mean").get<std::vector<float>>();
     c.standard_deviation = j.at("std").get<std::vector<float>>();
     const auto tokenizer = section("tokenizer.json"), vision = section("vision.plan"),

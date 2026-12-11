@@ -162,11 +162,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("colqwen2 does not support dynamic_kv_cache")
     if (
-        request.task != "multi_vector_retrieval"
+        request.task not in {"image_to_retrieval_vectors", "text_to_token_features", "multi_vector_retrieval"}
         or request.precision != "fp32"
         or request.backend != "trt"
     ):
-        raise ValueError("colqwen2 requires multi_vector_retrieval, FP32 and backend=trt")
+        raise ValueError("colqwen2 requires a retrieval task, FP32 and backend=trt")
     for name, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
@@ -215,6 +215,7 @@ def build(request, writer):
     for mode in ("vision", "text"):
         writer.add_bytes(mode + ".plan", compile_engine(weights, c, mode, verbose=request.verbose))
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
+    writer.add_json("image_input_limits.json", {"max_decoded_pixels": 224 * 224})
     writer.add_json(
         "runtime.json",
         dict(

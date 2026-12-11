@@ -441,7 +441,7 @@ void global_pooled_contracts(const std::filesystem::path& root, const trtmc::Loa
 void exercise(const trtmc::Model& model) {
     const float pixels[] = {0.5F, 0.25F, 0.125F};
     const trtmc::ImageInput image({pixels, 3}, 1, 1);
-    check(model.tasks().size() == 30, "all 30 distinct typed feature contracts are discoverable");
+    check(model.tasks().size() == 31, "all 31 distinct typed feature contracts are discoverable");
     const trtmc::BatchImageToClassScoresRequest batch_input{
         {{{image}, {}}, {{image}, {{"scale", 2.0}}}}};
     auto batch_classes = model.task<trtmc::BatchImageToClassScores>().run(batch_input);
@@ -694,6 +694,19 @@ void exercise(const trtmc::Model& model) {
               positions.positions()[1].token_index == 0 &&
               positions.positions()[2].token_index == 1 && positions.logits().values[2] == 1,
           "XLNet positions, duplicates, integer IDs and blocked-column polarity survive");
+    auto retrieval_task = model.task<trtmc::ImageToRetrievalVectors>();
+    check(retrieval_task.config_fields().empty(), "retrieval-vector fields are model-owned");
+    rejects([&] { (void)retrieval_task.run({image}, {{"pool", true}}); }, TRTMC_INVALID_CONFIG,
+            "undeclared retrieval pooling is rejected");
+    auto retrieval = retrieval_task.run({image});
+    auto moved_retrieval = std::move(retrieval);
+    const auto matrix = moved_retrieval.vectors();
+    const std::vector<float> wanted{1, 2, 3, 4, 5, 6};
+    check(
+        matrix.rows == 3 && matrix.columns == 2 &&
+            std::equal(matrix.values.begin(), matrix.values.end(), wanted.begin(), wanted.end()) &&
+            retrieval.vectors().values.empty(),
+        "C++ retrieval result preserves every row and move clears the previous view");
     auto image_tokens = model.task<trtmc::ImageToTokenFeatures>().run({image});
     check(image_tokens.features().rows == 3 &&
               image_tokens.tokens()[0].role == TRTMC_IMAGE_TOKEN_CLASS &&

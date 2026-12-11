@@ -311,6 +311,8 @@ tasks:
   # Features have no gold answer: each profile states its conversion-parity benchmark (config/models).
   image_features: &image_features
     performance: {output_grader: parity_numeric, output_grader_params: {min_cosine: 0.99}}
+  image_to_retrieval_vectors:
+    performance: {output_grader: parity_numeric, output_grader_params: {fields: [data, num_vectors, dim]}}
   image_to_token_and_pooled_features: *image_features
   image_to_token_features: *image_features
 

@@ -27,6 +27,7 @@ class FeaturesFixture final : public IModel,
                               public ITextRegionFeaturesToPretrainingScores,
                               public ITextToReplacedTokenScores,
                               public ITextPredictionPositionsToTokenScores,
+                              public IImageToRetrievalVectors,
                               public IImageToTokenFeatures,
                               public IImageToTokenAndPooledFeatures,
                               public IImageToSpatialFeatures,
@@ -77,6 +78,7 @@ class FeaturesFixture final : public IModel,
             bind<ITextToReplacedTokenScores>(*this, fields_for(ITextToReplacedTokenScores::kTask)),
             bind<ITextPredictionPositionsToTokenScores>(
                 *this, fields_for(ITextPredictionPositionsToTokenScores::kTask)),
+            bind<IImageToRetrievalVectors>(*this),
             bind<IImageToTokenFeatures>(*this, fields_for(IImageToTokenFeatures::kTask)),
             bind<IImageToTokenAndPooledFeatures>(*this,
                                                  fields_for(IImageToTokenAndPooledFeatures::kTask)),
@@ -271,6 +273,24 @@ class FeaturesFixture final : public IModel,
         }
         return result;
     }
+    FloatMatrix run(const ImageToRetrievalVectorsRequest& request, ConfigView options) override {
+        validate_config({}, options);
+        if (request.image.format == ImageFormat::UInt8) {
+            const auto value = *static_cast<const std::uint8_t*>(request.image.data);
+            if (value == 251)
+                return {{1}, 3, 2};
+            if (value == 252)
+                return {{}, UINT64_MAX, 2};
+            if (value == 253)
+                return {{}, 0, 2};
+            if (value == 254)
+                return {{std::numeric_limits<float>::infinity()}, 1, 1};
+            if (value == 255)
+                return {{std::numeric_limits<float>::quiet_NaN()}, 1, 1};
+        }
+        return {{1, 2, 3, 4, 5, 6}, 3, 2};
+    }
+
     ImageTokenFeaturesResult run(const ImageToTokenFeaturesRequest& request,
                                  ConfigView config) override {
         const auto value = float(10 * scale(config));

@@ -15,6 +15,16 @@ std::uint64_t pair_key(std::int32_t a, std::int32_t b) {
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) << 32) |
            static_cast<std::uint32_t>(b);
 }
+constexpr std::string_view query_prefix = "Query: ";
+const std::string& query_suffix() {
+    static const auto suffix = [] {
+        std::string text;
+        for (int i = 0; i < 10; ++i)
+            text += "<|endoftext|>";
+        return text + "\n";
+    }();
+    return suffix;
+}
 } // namespace
 Tokenizer::Tokenizer(const nlohmann::json& description) {
     const auto& model = description.at("model");
@@ -34,6 +44,8 @@ Tokenizer::Tokenizer(const nlohmann::json& description) {
             throw std::invalid_argument("colqwen2 unsupported added-token policy");
         const auto id = added.at("id").get<int>();
         const auto content = added.at("content").get<std::string>();
+        if (content.empty())
+            throw std::invalid_argument("colqwen2 added tokens must have nonempty text");
         added_[content] = id;
         pieces_.at(id) = content;
         added_id_.at(id) = true;
@@ -74,6 +86,7 @@ Tokenizer::Tokenizer(const nlohmann::json& description) {
         status));
     if (U_FAILURE(status) || !pattern_)
         throw std::invalid_argument("colqwen2 invalid tokenizer regex");
+    query_suffix_rows_ = encode(query_suffix()).size();
 }
 
 std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
@@ -142,10 +155,23 @@ std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
 }
 
 std::vector<std::int32_t> Tokenizer::encode_query(const std::string& query) const {
-    std::string prepared = "Query: " + query;
-    for (int i = 0; i < 10; ++i)
-        prepared += "<|endoftext|>";
-    return encode(prepared + "\n");
+    return encode(std::string(query_prefix) + query + query_suffix());
+}
+std::pair<std::size_t, std::size_t>
+Tokenizer::query_text_rows(const std::vector<std::int32_t>& ids) const {
+    // A byte-BPE token can span the framing space and the first user word. A row that
+    // contains any part of the user's query belongs to that input.
+    std::size_t first = 0, remaining = query_prefix.size();
+    while (remaining && first < ids.size()) {
+        const auto bytes = decode({ids[first]}).size();
+        if (bytes == 0 || bytes > remaining)
+            break;
+        remaining -= bytes;
+        ++first;
+    }
+    if (query_suffix_rows_ > ids.size() || first > ids.size() - query_suffix_rows_)
+        throw std::runtime_error("colqwen2 tokenizer returned inconsistent query framing");
+    return {first, ids.size() - query_suffix_rows_};
 }
 std::vector<std::int32_t> Tokenizer::encode_document() const {
     std::string prepared = "<|im_start|>user\n<|vision_start|>";
