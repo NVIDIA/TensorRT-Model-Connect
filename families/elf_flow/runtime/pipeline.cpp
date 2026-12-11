@@ -32,7 +32,7 @@ int32_t require_static_dim(const ITrtModule& module, const std::string& input_na
         if (axis < 0 || axis >= static_cast<int32_t>(info.shape.size()))
             throw std::runtime_error("ElfFlowPipeline: engine input rank is invalid");
         const int64_t value = info.shape[static_cast<std::size_t>(axis)];
-        if (value > 0)
+        if (value > 0 && value <= INT32_MAX)
             return static_cast<int32_t>(value);
         throw std::runtime_error("ElfFlowPipeline: engine input dimension must be static");
     }
@@ -59,15 +59,20 @@ int32_t argmax_row(const float* row, int32_t width) {
     return best;
 }
 
-const Tensor* find_named_output(const TensorMap& outputs, const char* name) {
-    auto it = outputs.find(name);
-    if (it == outputs.end() || !it->second.data || it->second.numel() == 0)
-        return nullptr;
-    return &it->second;
+void require_engine_output(const ITrtModule& module, const char* name,
+                           const std::vector<int64_t>& shape) {
+    if (!module.has_output(name) || module.tensor_dtype(name) != DType::kFloat32 ||
+        module.tensor_shape(name) != shape)
+        throw std::runtime_error(std::string("ELF unexpected engine output layout: ") + name);
 }
 
-const Tensor* find_text_embedding_output(const TensorMap& outputs) {
-    return find_named_output(outputs, "text_embeddings");
+Span<const float> read_output(const TensorMap& outputs, const char* name,
+                              const std::vector<int64_t>& shape) {
+    const auto it = outputs.find(name);
+    if (it == outputs.end() || it->second.dtype != DType::kFloat32 || it->second.shape != shape ||
+        !it->second.data || reinterpret_cast<std::uintptr_t>(it->second.data) % alignof(float))
+        throw std::runtime_error(std::string("ELF unexpected output tensor: ") + name);
+    return {static_cast<const float*>(it->second.data), it->second.numel()};
 }
 
 std::vector<float> zero_vector_like(const std::vector<float>& values) {
@@ -193,14 +198,15 @@ ElfFlowPipeline::ElfFlowPipeline(std::unique_ptr<ITrtModule> model, int32_t max_
                                  float denoiser_p_mean, float denoiser_p_std, float t_eps,
                                  std::shared_ptr<ITokenizer> tokenizer, std::string model_id_str,
                                  std::unique_ptr<ITrtModule> text_encoder, float latent_mean,
-                                 float latent_std, int32_t encoder_pad_token_id)
+                                 float latent_std, int32_t encoder_pad_token_id,
+                                 std::string primary_task)
     : model_(std::move(model)), text_encoder_(std::move(text_encoder)), max_length_(max_length),
       max_input_length_(max_input_length), input_dim_(input_dim), text_dim_(text_dim),
       vocab_size_(vocab_size), denoiser_noise_scale_(denoiser_noise_scale),
       denoiser_p_mean_(denoiser_p_mean), denoiser_p_std_(denoiser_p_std), t_eps_(t_eps),
       latent_mean_(latent_mean), latent_std_(latent_std),
       encoder_pad_token_id_(encoder_pad_token_id), tokenizer_(std::move(tokenizer)),
-      model_id_(std::move(model_id_str)) {
+      model_id_(std::move(model_id_str)), primary_task_(std::move(primary_task)) {
     if (!model_ || !model_->ok())
         throw std::runtime_error("ElfFlowPipeline: invalid TRT module");
     configure_model_dimensions();
@@ -220,8 +226,12 @@ void ElfFlowPipeline::configure_model_dimensions() {
         max_input_length_ = 0;
     if (text_dim_ <= 0)
         text_dim_ = input_dim_;
-    if (input_dim_ != text_dim_ && input_dim_ != 2 * text_dim_)
+    if (input_dim_ != text_dim_ && input_dim_ != 2LL * text_dim_)
         throw std::runtime_error("ElfFlowPipeline: input_dim must equal text_dim or 2 * text_dim");
+    if (max_length_ > std::numeric_limits<int32_t>::max() / input_dim_)
+        throw std::runtime_error("ELF packed latent exceeds the native operand size");
+    require_engine_output(*model_, "denoised", {max_length_, text_dim_});
+    require_engine_output(*model_, "decoder_logits", {max_length_, vocab_size_});
     if (latent_std_ == 0.0F)
         throw std::runtime_error("ElfFlowPipeline: latent_std must be non-zero");
 }
@@ -237,32 +247,12 @@ void ElfFlowPipeline::configure_text_encoder() {
         throw std::runtime_error(
             "ElfFlowPipeline: text encoder sequence length must match elf_max_length");
     }
-}
-
-const Tensor* ElfFlowPipeline::select_output(const TensorMap& outputs, bool decoder_mode) {
-    return find_named_output(outputs, decoder_mode ? "decoder_logits" : "denoised");
-}
-
-std::vector<float> ElfFlowPipeline::copy_tensor_data(const Tensor& tensor) {
-    std::vector<float> data(tensor.numel());
-    if (!data.empty() && tensor.data)
-        std::memcpy(data.data(), tensor.data, data.size() * sizeof(float));
-    return data;
+    require_engine_output(*text_encoder_, "text_embeddings", {1, max_length_, text_dim_});
 }
 
 void ElfFlowPipeline::add_self_cond_cfg_input(TensorMap& inputs, Tensor& tensor) const {
     if (model_->has_input("self_cond_cfg_scale"))
         inputs["self_cond_cfg_scale"] = tensor;
-}
-
-int32_t ElfFlowPipeline::resolve_forward_row_dim(const Tensor& tensor, bool decoder_mode) const {
-    int32_t row_dim = tensor.shape.empty() ? static_cast<int32_t>(tensor.numel())
-                                           : static_cast<int32_t>(tensor.shape.back());
-    if (decoder_mode && vocab_size_ > 0)
-        row_dim = vocab_size_;
-    if (!decoder_mode && text_dim_ > 0)
-        row_dim = text_dim_;
-    return row_dim;
 }
 
 ElfFlowPipeline::ForwardOutput ElfFlowPipeline::forward_model(const std::vector<float>& latent,
@@ -286,14 +276,10 @@ ElfFlowPipeline::ForwardOutput ElfFlowPipeline::forward_model(const std::vector<
     add_self_cond_cfg_input(inputs, self_cond_cfg_t);
 
     auto outputs = model_->forward(inputs);
-    const Tensor* selected = select_output(outputs, decoder_mode);
-    if (!selected)
-        throw std::runtime_error("ElfFlowPipeline: no ELF output found in engine");
-
-    ForwardOutput out;
-    out.data = copy_tensor_data(*selected);
-    out.row_dim = resolve_forward_row_dim(*selected, decoder_mode);
-    return out;
+    const auto width = decoder_mode ? vocab_size_ : text_dim_;
+    const auto values =
+        read_output(outputs, decoder_mode ? "decoder_logits" : "denoised", {max_length_, width});
+    return {std::vector<float>(values.begin(), values.end()), width};
 }
 
 std::vector<float> ElfFlowPipeline::build_model_latent(const std::vector<float>& z,
@@ -305,7 +291,7 @@ std::vector<float> ElfFlowPipeline::build_model_latent(const std::vector<float>&
 
     if (input_dim_ == text_dim_)
         return z;
-    if (input_dim_ != 2 * text_dim_)
+    if (input_dim_ != 2LL * text_dim_)
         throw std::runtime_error("ElfFlowPipeline: unsupported self-conditioning input shape");
 
     std::vector<float> model_latent(static_cast<std::size_t>(max_length_) *
@@ -407,9 +393,9 @@ ElfFlowPipeline::trim_prompt_tokens(const std::vector<int32_t>& encoded,
 
     const int32_t prompt_limit =
         max_input_length_ > 0 ? std::min(max_input_length_, max_length_) : max_length_;
-    span.length = std::min(prompt_limit, static_cast<int32_t>(span.end - span.begin));
+    span.length = static_cast<int32_t>(std::min<std::size_t>(prompt_limit, span.end - span.begin));
     if (span.length <= 0)
-        throw std::runtime_error("ElfFlowPipeline: prompt encoded to no ELF condition tokens");
+        throw std::invalid_argument("ElfFlowPipeline: prompt encoded to no ELF condition tokens");
     return span;
 }
 
@@ -427,19 +413,6 @@ ElfFlowPipeline::make_prompt_encoder_inputs(const std::vector<int32_t>& encoded,
     return inputs;
 }
 
-std::vector<float> ElfFlowPipeline::normalize_prompt_latents(const Tensor& embeddings) const {
-    const std::size_t expected =
-        static_cast<std::size_t>(max_length_) * static_cast<std::size_t>(text_dim_);
-    if (embeddings.numel() < expected)
-        throw std::runtime_error("ElfFlowPipeline: invalid text encoder output shape");
-
-    std::vector<float> latents(expected, 0.0F);
-    const auto* raw = static_cast<const float*>(embeddings.data);
-    for (std::size_t i = 0; i < expected; ++i)
-        latents[i] = (raw[i] - latent_mean_) / latent_std_;
-    return latents;
-}
-
 std::vector<float>
 ElfFlowPipeline::run_prompt_encoder(const PromptEncoderInputs& prompt_inputs) const {
     TensorMap inputs;
@@ -451,10 +424,11 @@ ElfFlowPipeline::run_prompt_encoder(const PromptEncoderInputs& prompt_inputs) co
                                       DType::kFloat32};
 
     auto outputs = text_encoder_->forward(inputs);
-    const Tensor* embeddings = find_text_embedding_output(outputs);
-    if (!embeddings || embeddings->dtype != DType::kFloat32)
-        throw std::runtime_error("ElfFlowPipeline: text encoder must output fp32 text_embeddings");
-    return normalize_prompt_latents(*embeddings);
+    const auto raw = read_output(outputs, "text_embeddings", {1, max_length_, text_dim_});
+    std::vector<float> latents(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i)
+        latents[i] = (raw[i] - latent_mean_) / latent_std_;
+    return latents;
 }
 
 ElfFlowPipeline::PromptCondition ElfFlowPipeline::make_prompt_condition(const std::string& prompt,
@@ -468,7 +442,11 @@ ElfFlowPipeline::PromptCondition ElfFlowPipeline::make_prompt_condition(const st
         throw std::runtime_error(
             "ElfFlowPipeline: prompt-conditioned generation requires tokenizer.json");
 
-    const auto encoded = tokenizer_->encode(prompt);
+    return condition_from_tokens(tokenizer_->encode(prompt), eos_token_id);
+}
+
+ElfFlowPipeline::PromptCondition
+ElfFlowPipeline::condition_from_tokens(const std::vector<int32_t>& encoded, int32_t eos_token_id) {
     const auto span = trim_prompt_tokens(encoded, eos_token_id);
     const auto prompt_inputs = make_prompt_encoder_inputs(encoded, span);
 
@@ -617,14 +595,15 @@ std::vector<int32_t> ElfFlowPipeline::decode_tokens(const std::vector<float>& la
     const auto model_latent = build_model_latent(latent, zero_vector_like(latent));
     const auto logits = forward_model(model_latent, 1.0F, self_cond_cfg_scale, true);
     if (logits.row_dim <= 0 ||
-        static_cast<int32_t>(logits.data.size()) < max_length_ * logits.row_dim)
+        logits.data.size() != static_cast<std::size_t>(max_length_) * logits.row_dim)
         throw std::runtime_error("ElfFlowPipeline: invalid decoder logits shape");
 
     std::vector<int32_t> token_ids;
     token_ids.reserve(static_cast<std::size_t>(max_length_));
     const int32_t start = std::max(0, std::min(prefix_tokens_to_drop, max_length_));
-    const int32_t limit =
-        max_output_tokens > 0 ? std::min(max_length_, start + max_output_tokens) : max_length_;
+    const int32_t limit = max_output_tokens > 0
+                              ? start + std::min(max_length_ - start, max_output_tokens)
+                              : max_length_;
     for (int32_t pos = start; pos < limit; ++pos) {
         const float* row = logits.data.data() +
                            static_cast<std::size_t>(pos) * static_cast<std::size_t>(logits.row_dim);
@@ -909,8 +888,9 @@ std::vector<int32_t> ElfFlowPipeline::decode_device_tokens(DeviceSamplingWorkspa
     enqueue_device_forward(workspace, 1.0F, options.self_cond_cfg_scale, true, false, true);
 
     const int32_t start = std::max(0, std::min(prefix_tokens_to_drop, max_length_));
-    const int32_t limit =
-        max_output_tokens > 0 ? std::min(max_length_, start + max_output_tokens) : max_length_;
+    const int32_t limit = max_output_tokens > 0
+                              ? start + std::min(max_length_ - start, max_output_tokens)
+                              : max_length_;
     const int32_t row_count = limit - start;
     if (row_count <= 0)
         return {};

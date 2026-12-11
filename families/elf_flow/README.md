@@ -8,6 +8,30 @@ The manifests use fp16 with blocks 5 to 11 in fp32 for xsum (1088 tokens) and
 de-en (128 tokens), and fp32 for owt (1024 tokens). The family has no quantized
 build.
 
+## Public Task API
+
+The de-en and XSum bundles advertise `conditional_text_generation` as their
+primary Task. Pass source text or already-tokenized source IDs. Both enter the
+bundled T5 encoder and the result contains the generated suffix. OpenWebText
+advertises `unconditional_text_generation` and takes an empty request.
+The updated plugin also opens earlier `text_generation` bundles. Rebuild an
+earlier bundle before using a benchmark manifest that selects its new primary Task.
+
+| Task | Input | Result |
+| --- | --- | --- |
+| `latent_conditioned_text_generation` | Condition values in position-major order and one mask value per position. Optional initial latents and step-major SDE noise. Explicit condition values take precedence over prompt text. | Suffix text and token IDs |
+| `latent_replay_to_text` | Initial latents or SDE noise, optionally with a source prompt | Suffix text and token IDs |
+| `latent_denoising_step` | One timestep and a position-by-channel latent matrix | Position-by-channel denoised values |
+| `latent_to_token_logits` | One timestep and a position-by-channel latent matrix | Position-by-vocabulary logits |
+
+The two numeric Tasks also accept a flat, already-packed engine input with
+both dimensions set to zero. For a logical matrix, a self-conditioning bundle
+can take a second matrix of the same shape. The optional `sampling_steps`
+generation setting accepts the complete ordered timestep list. ELF masks have a contiguous prefix of positive entries followed by zeros.
+An all-zero mask selects an empty condition. The replay tests supply the same
+initial state, condition and sampling schedule as the checked-in upstream
+fixtures. Normal generation uses the bundle's sampler and a caller-selected seed.
+
 ## FP8 quantization study (not shipped)
 
 FP8 self-quantization of the block projections of ELF-B was built and measured

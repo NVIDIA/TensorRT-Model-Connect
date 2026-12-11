@@ -461,8 +461,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "text_generation":
-        raise ValueError("elf_flow supports only task=text_generation")
+    if request.task not in {"text_generation", "conditional_text_generation", "unconditional_text_generation"}:
+        raise ValueError("elf_flow requires a conditional or unconditional text generation Task")
 
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)

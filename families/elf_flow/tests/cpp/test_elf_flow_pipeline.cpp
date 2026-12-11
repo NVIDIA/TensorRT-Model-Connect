@@ -5,9 +5,11 @@
 
 #include "families/elf_flow/runtime/pipeline.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -125,6 +127,12 @@ class FakeTextEncoderModule final : public trtmc::ITrtModule {
         tensor.data = output_.data();
         tensor.shape = {1, kMaxLength, kTextDim};
         tensor.dtype = trtmc::DType::kFloat32;
+        if (wrong_type)
+            tensor.dtype = trtmc::DType::kFloat16;
+        if (wrong_axes)
+            tensor.shape = {1, kTextDim, kMaxLength};
+        if (unaligned)
+            tensor.data = reinterpret_cast<char*>(output_.data()) + 1;
         return {{"text_embeddings", tensor}};
     }
 
@@ -157,6 +165,9 @@ class FakeTextEncoderModule final : public trtmc::ITrtModule {
     void set_timing_label(std::string /*label*/) override {}
     void keep_alive(std::shared_ptr<void> resource) override { keep_alive_ = std::move(resource); }
 
+    bool wrong_type{false};
+    bool wrong_axes{false};
+    bool unaligned{false};
     bool saw_prompt_ids{false};
     bool saw_prompt_mask{false};
 
@@ -256,6 +267,8 @@ class FakeElfModule final : public trtmc::ITrtModule {
     void set_timing_label(std::string /*label*/) override {}
     void keep_alive(std::shared_ptr<void> resource) override { keep_alive_ = std::move(resource); }
 
+    bool wrong_shape{false};
+    bool wrong_dtype{false};
     bool saw_denoise_call{false};
     bool saw_decode_call{false};
     bool decode_received_final_latent{false};
@@ -345,6 +358,10 @@ class FakeElfModule final : public trtmc::ITrtModule {
         tensor.data = output_.data();
         tensor.shape = {kMaxLength, kTextDim};
         tensor.dtype = trtmc::DType::kFloat32;
+        if (wrong_shape)
+            tensor.shape = {kTextDim, kMaxLength};
+        if (wrong_dtype)
+            tensor.dtype = trtmc::DType::kFloat16;
         return {{"denoised", tensor}};
     }
 
@@ -379,6 +396,10 @@ class FakeElfModule final : public trtmc::ITrtModule {
         tensor.data = output_.data();
         tensor.shape = {kMaxLength, kVocabSize};
         tensor.dtype = trtmc::DType::kFloat32;
+        if (wrong_shape)
+            tensor.shape = {kVocabSize, kMaxLength};
+        if (wrong_dtype)
+            tensor.dtype = trtmc::DType::kFloat16;
         return {{"decoder_logits", tensor}};
     }
 
@@ -613,9 +634,139 @@ void test_condition_api_requires_latents_and_mask() {
     }
 }
 
+template <class Interface>
+Interface& bound(const std::vector<trtmc::internal::TaskInstance>& tasks) {
+    const auto it = std::find_if(tasks.begin(), tasks.end(), [](const auto& task) {
+        return task.key.id == Interface::kTask && task.key.major == 1 && task.key.minor == 0;
+    });
+    if (it == tasks.end() || !it->implementation)
+        throw std::runtime_error("missing ELF Task " + std::string(Interface::kTask));
+    return *static_cast<Interface*>(it->implementation);
+}
+
+template <class Operation>
+void check_invalid(Operation operation, const char* name) {
+    try {
+        operation();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    check(false, name);
+}
+
+template <class Operation>
+void check_bad_output(Operation operation, const char* name) {
+    try {
+        operation();
+    } catch (const std::runtime_error& error) {
+        check(std::string(error.what()).find("unexpected output tensor") != std::string::npos,
+              name);
+        return;
+    }
+    check(false, name);
+}
+
+void test_task_bindings() {
+    using namespace trtmc::internal;
+    auto module = std::make_unique<FakeElfModule>();
+    auto* denoiser = module.get();
+    auto tokenizer = std::make_shared<FakeTokenizer>();
+    tokenizer->encoded_ids = {2};
+    auto encoder = std::make_unique<FakeTextEncoderModule>();
+    auto* encoder_outputs = encoder.get();
+    trtmc::ElfFlowPipeline model(std::move(module), 3, 1, 4, 2, 4, 2.0F, -1.5F, 0.8F, 0.05F,
+                                 tokenizer, "fake-elf", std::move(encoder), 1.0F, 2.0F, 1);
+    const auto tasks = model.task_bindings();
+    check(tasks.size() == 6, "generation, replay and numeric Tasks bind from the same model");
+    const ConfigEntry cfg[] = {{"num_steps", std::int64_t{1}},
+                               {"guidance_scale", 1.0},
+                               {"cfg_scale", 1.0},
+                               {"sde_gamma", 0.0}};
+    const float z[] = {0.0F, 0.25F, 0.5F, 0.75F, 1.0F, 1.25F};
+    const FloatMatrixView shape{z, 3, 2};
+    auto& step = bound<ILatentDenoisingStep>(tasks);
+    check_invalid([&] { step.run({{z, 1, 6}, {}, 0.0}, {}); },
+                  "wrong axes rejected before inference");
+    check_invalid([&] { step.run({shape, {}, std::numeric_limits<double>::infinity()}, {}); },
+                  "non-finite timestep rejected before inference");
+    check(denoiser->denoise_calls == 0, "invalid requests never call the module");
+    for (auto* invalid : {&denoiser->wrong_dtype, &denoiser->wrong_shape}) {
+        *invalid = true;
+        check_bad_output([&] { step.run({shape, {}, 0.0}, {}); },
+                         "validate returned denoiser tensor");
+        check_bad_output([&] { bound<ILatentToTokenLogits>(tasks).run({shape, {}, 1.0}, {}); },
+                         "validate returned logits tensor");
+        *invalid = false;
+    }
+    const auto clean = step.run({shape, {}, 0.0}, {}).latents;
+    check(clean.rows == 3 && clean.columns == 2 &&
+              clean.values == std::vector<float>{0.25F, 0.5F, 0.75F, 1.0F, 1.25F, 1.5F},
+          "denoiser returns all six logical matrix values");
+    const float packed[] = {0, 0.25F, 2, 3, 0.5F, 0.75F, 4, 5, 1, 1.25F, 6, 7};
+    const float self[] = {2, 3, 4, 5, 6, 7};
+    check_invalid([&] { step.run({{packed, 0, 0}, {self, 3, 2}, 0.0}, {}); },
+                  "packed layout cannot also request a separate self-condition");
+    const auto native = step.run({{packed, 0, 0}, {}, 0.0}, {}).latents;
+    const auto paired = step.run({shape, {self, 3, 2}, 0.0}, {}).latents;
+    check(native.values == paired.values && paired.values == clean.values,
+          "packed and logical inputs reach the same denoiser");
+    const auto logits = bound<ILatentToTokenLogits>(tasks).run({shape, {}, 1.0}, {}).logits;
+    check(logits.rows == 3 && logits.columns == 4 &&
+              logits.values == std::vector<float>{-100, 100, -100, -100, -100, -100, 100, -100,
+                                                  -100, -100, -100, 100},
+          "decoder returns the complete position by vocabulary matrix");
+
+    auto& replay = bound<ILatentReplayToText>(tasks);
+    check_invalid([&] { replay.run({}, cfg); }, "replay requires initial values or noise");
+    const auto sample = replay.run({z, {}, {}}, cfg);
+    auto& empty_source = bound<IUnconditionalTextGeneration>(tasks);
+    const ConfigEntry wrong_mode[] = {{"generation_mode", std::string_view{"conditional"}}};
+    check_invalid([&] { empty_source.run(wrong_mode); }, "conditional mode requires a source");
+    const auto uncond = empty_source.run(cfg);
+    check(uncond.text == "ABC" && uncond.token_ids == std::vector<int32_t>{1, 2, 3} &&
+              sample.token_ids == uncond.token_ids && sample.text == uncond.text,
+          "unconditional and replay requests return the full generated suffix");
+    auto& condition = bound<ILatentConditionedTextGeneration>(tasks);
+    const float mask[] = {1, 0, 0};
+    const float prefix[] = {9, 8, 0, 0, 0, 0};
+    check_invalid([&] { condition.run({prefix, {}, z, {}, {}}, cfg); },
+                  "latent condition requires its position mask");
+    const float sparse[] = {0, 1, 0};
+    const float negative[] = {1, -1, 0};
+    check_invalid([&] { condition.run({prefix, sparse, z, {}, {}}, cfg); },
+                  "conditioned positions must form a leading prefix");
+    check_invalid([&] { condition.run({prefix, negative, z, {}, {}}, cfg); },
+                  "mask weights must be nonnegative");
+    denoiser->expect_condition = true;
+    const auto raw = condition.run({prefix, mask, z, {}, "ignored"}, cfg);
+    auto& text = bound<IConditionalTextGeneration>(tasks);
+    const auto calls = denoiser->denoise_calls;
+    check_invalid([&] { text.run({std::string_view{}}, cfg); },
+                  "empty source cannot select unconditional generation");
+    check(denoiser->denoise_calls == calls, "empty conditional input rejected before inference");
+    const std::int32_t bad[] = {4};
+    const std::int32_t ids[] = {2};
+    check_invalid([&] { text.run({trtmc::Span<const std::int32_t>{bad}}, cfg); },
+                  "out-of-vocabulary source rejected");
+    for (auto* invalid : {&encoder_outputs->wrong_type, &encoder_outputs->wrong_axes,
+                          &encoder_outputs->unaligned}) {
+        *invalid = true;
+        check_bad_output([&] { text.run({std::string_view{"Quelle"}}, cfg); },
+                         "validate returned text embeddings");
+        *invalid = false;
+    }
+    const auto typed = text.run({trtmc::Span<const std::int32_t>{ids}}, cfg);
+    const auto source = text.run({std::string_view{"Quelle"}}, cfg);
+    check(raw.text == "BC" && raw.token_ids == std::vector<int32_t>{2, 3} &&
+              raw.token_ids == typed.token_ids && raw.text == typed.text &&
+              raw.token_ids == source.token_ids && raw.text == source.text,
+          "raw, pretokenized and text conditions return only the generated suffix");
+}
+
 } // namespace
 
 int main() {
+    test_task_bindings();
     test_generate_runs_upstream_shape_contract();
     test_conditional_generate_restores_prefix_and_strips_decoded_condition();
     test_conditional_defaults_match_upstream_sampling_config();
