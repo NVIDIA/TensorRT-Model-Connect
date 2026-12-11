@@ -32,23 +32,49 @@ bool kv_cache_full(const GemmaInferenceState& state) {
 }
 
 bool contains_boxed_answer(const std::string& text) {
-    const std::string marker = "\\boxed{";
-    const auto start = text.find(marker);
-    if (start == std::string::npos)
-        return false;
-    return text.find('}', start + marker.size()) != std::string::npos;
+    const std::string_view marker = "\\boxed{";
+    auto start = text.find(marker);
+    while (start != std::string::npos) {
+        std::size_t depth = 1;
+        bool content = false;
+        std::size_t i = start + marker.size();
+        for (; i < text.size(); ++i) {
+            const char c = text[i];
+            if (c == '\\' && i + 1 < text.size() &&
+                (text[i + 1] == '{' || text[i + 1] == '}' || text[i + 1] == '\\')) {
+                ++i;
+                content = true;
+            } else if (c == '{') {
+                ++depth;
+            } else if (c == '}') {
+                if (--depth == 0)
+                    break;
+            } else if (!std::isspace(static_cast<unsigned char>(c))) {
+                content = true;
+            }
+        }
+        if (depth)
+            return false;
+        if (content)
+            return true;
+        start = text.find(marker, i + 1);
+    }
+    return false;
 }
 
 bool contains_final_answer(const std::string& text) {
-    const std::string marker = "Final answer:";
+    const std::string_view marker = "Final answer:";
     const auto start = text.find(marker);
     if (start == std::string::npos)
         return false;
-    for (std::size_t i = start + marker.size(); i < text.size(); ++i) {
-        if (!std::isspace(static_cast<unsigned char>(text[i])))
-            return true;
-    }
-    return false;
+    const auto first = text.find_first_not_of(" \t\r\n", start + marker.size());
+    if (first == std::string::npos)
+        return false;
+    const auto end = text.find_first_of("\r\n", first);
+    if (end == std::string::npos)
+        return false; // The decoder may still append digits or words to this line.
+    return std::string_view(text).substr(first, end - first).find("\\boxed{") ==
+           std::string_view::npos;
 }
 
 GemmaTextGenConfig normalize_eos_token_ids(GemmaTextGenConfig config) {
@@ -162,6 +188,15 @@ Span<const internal::ConfigField> continuation_fields(bool media = false) {
         {"use_chat_template", ConfigKind::Bool, false, "Apply the checkpoint chat template"},
         {"enable_thinking", ConfigKind::Bool, true, "Checkpoint thinking control"},
         {"system_prompt", ConfigKind::String, std::string_view{}, "Optional system message"},
+        {"min_p", ConfigKind::F64, 0.0, "Minimum probability relative to the most likely token"},
+        {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
+         "A negative value uses all checkpoint stop tokens"},
+        {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+         "Native autoregressive generation mode"},
+
+        {"stop_on_boxed_answer", ConfigKind::Bool, false, "Stop after a complete boxed answer"},
+        {"stop_check_interval", ConfigKind::I64, std::int64_t{16},
+         "Generated-token interval between answer checks"},
     };
     static const auto image_fields = [] {
         auto copy = fields;
@@ -191,10 +226,26 @@ std::vector<internal::TaskInstance> GemmaTextGenerationPipeline::task_bindings()
 
 TextResult GemmaTextGenerationPipeline::run(const internal::TextContinuationRequest& input,
                                             internal::ConfigView supplied) {
-    const auto* text = std::get_if<std::string_view>(&input.prefix);
-    if (!text)
-        throw std::invalid_argument("Gemma native continuation accepts UTF-8 text prefixes only");
-    return generate(std::string(*text), request_config(supplied, false));
+    const auto config = request_config(supplied, false);
+    if (const auto* text = std::get_if<std::string_view>(&input.prefix)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("Gemma requires valid UTF-8 prefix storage");
+        return generate(std::string(*text), config);
+    }
+    if (config.use_chat_template || !config.system_prompt.empty())
+        throw internal::ConfigError("Gemma token IDs must already contain any chat formatting");
+    const auto ids = std::get<Span<const std::int32_t>>(input.prefix);
+    if (ids.size() > static_cast<std::size_t>(config_.prefill_max_length) ||
+        (!ids.empty() &&
+         (!ids.data() || reinterpret_cast<std::uintptr_t>(ids.data()) % alignof(std::int32_t))))
+        throw std::invalid_argument("Gemma token prefix exceeds capacity or has invalid storage");
+    if (std::any_of(ids.begin(), ids.end(),
+                    [&](std::int32_t id) { return id < 0 || id >= config_.vocab_size; }))
+        throw std::invalid_argument("Gemma token prefix contains an out-of-vocabulary ID");
+    std::vector<int32_t> tokens;
+    if (!ids.empty())
+        tokens.assign(ids.begin(), ids.end());
+    return continuation_from_ids(tokens, config);
 }
 
 TextGenerationConfig GemmaTextGenerationPipeline::request_config(internal::ConfigView supplied,
@@ -206,17 +257,38 @@ TextGenerationConfig GemmaTextGenerationPipeline::request_config(internal::Confi
             internal::config_get<std::int64_t>(supplied, fields, name).value_or(fallback);
         if (value < std::numeric_limits<std::int32_t>::min() ||
             value > std::numeric_limits<std::int32_t>::max())
-            throw std::invalid_argument(std::string("Gemma option outside int32 range: ") + name);
+            throw internal::ConfigError(std::string("Gemma option outside int32 range: ") + name);
         return static_cast<std::int32_t>(value);
     };
     TextGenerationConfig config;
     config.max_new_tokens = integer("max_new_tokens", default_max_new_tokens());
     if (config.max_new_tokens <= 0)
-        throw std::invalid_argument("Gemma max_new_tokens must be positive");
+        throw internal::ConfigError("Gemma max_new_tokens must be positive");
     config.top_k = integer("top_k", 1);
+    config.stop_on_boxed_answer =
+        *internal::config_get<bool>(supplied, fields, "stop_on_boxed_answer");
+    config.stop_check_interval = integer("stop_check_interval", 16);
     config.seed = integer("seed", -1);
-    config.temperature = *internal::config_get<double>(supplied, fields, "temperature");
-    config.top_p = *internal::config_get<double>(supplied, fields, "top_p");
+    const auto number = [&](const char* name) {
+        const double value = *internal::config_get<double>(supplied, fields, name);
+        if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
+            throw internal::ConfigError(std::string("Gemma option outside finite FP32 range: ") +
+                                        name);
+        const auto narrowed = static_cast<float>(value);
+        if (value != 0.0 && narrowed == 0.0F)
+            throw internal::ConfigError(std::string("Gemma option underflows FP32: ") + name);
+        return narrowed;
+    };
+    config.temperature = number("temperature");
+    config.top_p = number("top_p");
+    config.min_p = number("min_p");
+    config.eos_token_id = integer("eos_token_id", -1);
+    if (config.eos_token_id >= config_.vocab_size)
+        throw internal::ConfigError("Gemma EOS override is outside the vocabulary");
+    config.text_generation_mode =
+        *internal::config_get<std::string_view>(supplied, fields, "generation_mode");
+    if (resolve_generation_mode(config) != "ar")
+        throw internal::ConfigError("Gemma native generation requires autoregressive mode");
     config.use_chat_template = *internal::config_get<bool>(supplied, fields, "use_chat_template");
     config.enable_thinking = *internal::config_get<bool>(supplied, fields, "enable_thinking");
     config.system_prompt =
@@ -229,9 +301,13 @@ TextGenerationConfig GemmaTextGenerationPipeline::request_config(internal::Confi
 TextResult GemmaTextGenerationPipeline::generate(const std::string& prompt,
                                                  const TextGenerationConfig& cfg) {
 
+    return continuation_from_ids(encode_prompt(*tokenizer_, config_, prompt, cfg), cfg);
+}
+
+TextResult GemmaTextGenerationPipeline::continuation_from_ids(const std::vector<int32_t>& input_ids,
+                                                              const TextGenerationConfig& cfg) {
     media_features_.clear();
     media_mask_.clear();
-    auto input_ids = encode_prompt(*tokenizer_, config_, prompt, cfg);
     int32_t max_new = (cfg.max_new_tokens > 0) ? cfg.max_new_tokens : 128;
     auto sp = gemma_sampling_params_from_config(cfg, config_.id_eos_ids);
     last_setup_ms_ = 0.0;

@@ -12,6 +12,7 @@
 #include "families/gemma/runtime/pipeline.h"
 #include "trtmc/runtime/trt_module.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cuda_runtime_api.h>
@@ -33,12 +34,29 @@ void check(bool condition, const char* name) {
     }
 }
 
-class TestTokenizer final : public trtmc::ITokenizer {
+class TestTokenizer : public trtmc::ITokenizer {
   public:
     std::vector<std::int32_t> encode(const std::string&) const override { return {1, 1}; }
     std::string decode(const std::vector<std::int32_t>&) const override { return {}; }
     std::int32_t id_for_token(std::string_view) const override { return -1; }
     std::string token_for_id(std::int32_t) const override { return {}; }
+};
+
+class BoxedAnswerTokenizer final : public TestTokenizer {
+  public:
+    enum class Reply { Box, PlainLine, NestedBox };
+    Reply reply{Reply::Box};
+    std::string decode(const std::vector<std::int32_t>& ids) const override {
+        if (ids.empty())
+            return {};
+        if (reply == Reply::PlainLine)
+            return ids.size() == 1   ? "Final answer: 1"
+                   : ids.size() == 2 ? "Final answer: 12"
+                                     : "Final answer: 123\n";
+        if (reply == Reply::NestedBox)
+            return ids.size() == 1 ? R"(\boxed{\frac{1})" : R"(\boxed{\frac{1}{2}})";
+        return R"(\boxed{4})";
+    }
 };
 
 struct ModuleStats {
@@ -81,6 +99,12 @@ class CountingModule : public trtmc::ITrtModule {
     std::vector<int64_t> tensor_shape(const std::string& name) const override {
         if (name == "cache_k_0" || name == "cache_v_0")
             return {704, 4};
+        if (!prefill_ && name == "attention_mask")
+            return {1, 705};
+        if (!prefill_ && name == "position_id")
+            return {1};
+        if (!prefill_ && (name == "present_k_0" || name == "present_v_0"))
+            return {1, 4};
         return {};
     }
     std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
@@ -415,9 +439,9 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
     config.num_layers = 1;
     config.prefill_max_length = 704;
 
+    const auto answer_tokenizer = std::make_shared<BoxedAnswerTokenizer>();
     trtmc::GemmaTextGenerationPipeline pipeline(std::move(decoder), std::move(cache), config,
-                                                std::make_shared<TestTokenizer>(),
-                                                std::move(prefill));
+                                                answer_tokenizer, std::move(prefill));
 
     const auto bindings = pipeline.task_bindings();
     check(bindings.size() == 1 && bindings[0].key.id == "text_continuation",
@@ -437,6 +461,48 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
         check(false, "continuation rejects unsupported controls");
     } catch (const trtmc::internal::ConfigError&) {
     }
+    auto& bound =
+        *static_cast<trtmc::internal::ITextContinuation*>(bindings.front().implementation);
+    const std::array<std::int32_t, 2> prefix{1, 3};
+    const trtmc::Span<const std::int32_t> ids{prefix.data(), prefix.size()};
+    const auto token_result = bound.run({ids}, {options, 2});
+    check(token_result.token_ids == continued.token_ids && token_result.text == continued.text,
+          "UTF-8 and token-prefix continuations return generated IDs only");
+    const int calls = prefill_stats->calls;
+    auto reject_config = [&](const trtmc::internal::ConfigEntry& option) {
+        for (const auto prefix_view : {trtmc::Span<const std::int32_t>{}, ids}) {
+            bool rejected = false;
+            try {
+                (void)bound.run({prefix_view}, {&option, 1});
+            } catch (const trtmc::internal::ConfigError&) {
+                rejected = true;
+            }
+            check(rejected && prefill_stats->calls == calls,
+                  "invalid continuation config must fail before empty and nonempty prefixes");
+        }
+    };
+    reject_config({"generation_mode", std::string_view{"unsupported"}});
+    for (const auto key : {"temperature", "top_p", "min_p"})
+        reject_config({key, 1e-100});
+    auto reject = [&](trtmc::Span<const std::int32_t> invalid) {
+        bool rejected = false;
+        try {
+            (void)bound.run({invalid}, {options, 2});
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected && prefill_stats->calls == calls, "invalid prefix cannot run an engine");
+    };
+    const std::int32_t outside = 4;
+    reject({&outside, 1});
+    reject({nullptr, 1});
+    reject({reinterpret_cast<const std::int32_t*>(reinterpret_cast<const char*>(prefix.data()) + 1),
+            1});
+    reject({prefix.data(), 705});
+    const auto recovered = bound.run({ids}, {options, 2});
+    check(recovered.token_ids == token_result.token_ids,
+          "bound continuation recovers after invalid inputs");
+
     prefill_stats->calls = 0;
 
     trtmc::TextGenerationConfig request;
@@ -454,6 +520,21 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
     check(prefill_stats->shapes["token_id"] == std::vector<int64_t>({700}),
           "prefill receives the complete prompt");
 
+    const auto run_boxed = [&](bool stop, std::int64_t interval, std::int64_t budget = 3) {
+        const trtmc::internal::ConfigEntry controls[]{{"max_new_tokens", budget},
+                                                      {"eos_token_id", std::int64_t{3}},
+                                                      {"stop_on_boxed_answer", stop},
+                                                      {"stop_check_interval", interval}};
+        return bound.run({ids}, {controls, 4}).token_ids.size();
+    };
+    check(run_boxed(false, 1) == 3, "disabled boxed-answer stopping reaches budget");
+    check(run_boxed(true, 1) == 1, "typed continuation stops at first complete boxed answer");
+    check(run_boxed(true, 2) == 2, "typed continuation checks at requested interval");
+    answer_tokenizer->reply = BoxedAnswerTokenizer::Reply::PlainLine;
+    check(run_boxed(true, 1, 4) == 3,
+          "plain final-answer prefixes continue until the complete line");
+    answer_tokenizer->reply = BoxedAnswerTokenizer::Reply::NestedBox;
+    check(run_boxed(true, 1, 4) == 2, "an inner closing brace does not finish a boxed answer");
     cudaStreamDestroy(stream);
     request.max_new_tokens = 6;
     try {
@@ -791,6 +872,10 @@ void test_gemma4_audio_contract() {
 }
 
 int main() {
+#ifdef TRTMC_GEMMA_HOST_TASK_TEST
+    test_one_token_batched_prefill_does_not_touch_decoder();
+    return failures;
+#endif
     if (!std::filesystem::exists("/dev/nvidiactl")) {
         std::cout << "SKIP: CUDA device is unavailable\n";
         return 77;

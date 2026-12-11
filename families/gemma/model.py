@@ -457,8 +457,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         build_gemma4(request, writer, config)
         return
 
-    if request.task != "text_generation":
-        raise ValueError("gemma supports only task=text_generation")
+    if request.task not in {"text_continuation", "text_generation"}:
+        raise ValueError("Gemma text checkpoints require text_continuation or the legacy text_generation alias")
 
     if str(config.model_type).lower() not in _SUPPORTED_MODEL_TYPES:
         raise ValueError(f"Gemma does not support model_type={config.model_type!r}")
