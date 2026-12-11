@@ -79,9 +79,19 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     auto encode = [&](std::string_view prompt) {
         std::string content(prompt);
         for (std::string_view placeholder : {"<image>", "<video>"}) {
-            size_t position = 0;
-            while ((position = content.find(placeholder, position)) != std::string::npos)
-                content.erase(position, placeholder.size());
+            size_t position = content.find(placeholder);
+            if (position == std::string::npos)
+                continue;
+            std::string compact;
+            compact.reserve(content.size());
+            size_t copied = 0;
+            do {
+                compact.append(content, copied, position - copied);
+                copied = position + placeholder.size();
+                position = content.find(placeholder, copied);
+            } while (position != std::string::npos);
+            compact.append(content, copied, std::string::npos);
+            content.swap(compact);
         }
         if (content.find("<|") != std::string::npos)
             throw std::invalid_argument("ovis_image does not accept tokenizer control tokens");
