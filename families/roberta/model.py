@@ -54,7 +54,10 @@ class _TorchReader:
 
     def __init__(self, path: Path):
         import torch
+        from packaging.version import Version
 
+        if Version(torch.__version__) < Version("2.10"):
+            raise RuntimeError("Data2VecText .bin checkpoints require PyTorch 2.10 or newer")
         self.state = torch.load(path, map_location="cpu", weights_only=True)
         if not isinstance(self.state, dict) or not all(
             isinstance(key, str) and isinstance(value, torch.Tensor)

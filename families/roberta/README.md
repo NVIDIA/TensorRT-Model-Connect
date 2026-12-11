@@ -32,8 +32,9 @@ not qualify checkpoint inference, model quality or performance.
 
 `facebook/data2vec-text-base` uses this family's absolute-position, post-norm
 encoder through the `encoding` Task, which returns its final CLS features.
-The loader accepts its original unprefixed `pytorch_model.bin` using
-`torch.load(weights_only=True)`, or the equivalent safetensors checkpoint.
+The original unprefixed `pytorch_model.bin` requires PyTorch 2.10 or newer.
+Install it separately before building a bundle from the original checkpoint.
+The equivalent safetensors checkpoint does not require PyTorch for weight loading.
 The pinned FP32 E2E cases cover plain and Unicode text and check both cosine
 similarity and absolute error against `Data2VecTextModel`.
 
