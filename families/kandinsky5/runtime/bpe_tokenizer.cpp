@@ -4,9 +4,11 @@
  */
 
 #include "families/kandinsky5/runtime/tokenizer.h"
+#include "kandinsky5_prompt_tables.h"
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -1557,21 +1559,103 @@ class BpeTokenizer final : public ITokenizer {
     bool mSeqDecoderStripLeft = false;
 };
 
+std::size_t decode_numeric_reference(std::string_view text, std::size_t start,
+                                     std::string& output) {
+    auto digits = start + 1;
+    int base = 10;
+    if (digits < text.size() && (text[digits] == 'x' || text[digits] == 'X')) {
+        ++digits;
+        base = 16;
+    }
+    uint32_t value = 0;
+    const auto result =
+        std::from_chars(text.data() + digits, text.data() + text.size(), value, base);
+    if (result.ptr == text.data() + digits)
+        return start;
+    const auto position = static_cast<std::size_t>(result.ptr - text.data());
+
+    const auto& exceptions = prompt_tables::kNumericExceptions;
+    if (result.ec == std::errc::result_out_of_range || value > 0x10FFFF ||
+        (value >= 0xD800 && value <= 0xDFFF)) {
+        output += utf32_to_utf8(0xFFFD);
+    } else {
+        const auto replacement =
+            std::lower_bound(std::begin(exceptions), std::end(exceptions), value,
+                             [](const auto& entry, uint32_t cp) { return entry.first < cp; });
+        if (replacement != std::end(exceptions) && replacement->first == value)
+            output += replacement->second;
+        else
+            output += utf32_to_utf8(value);
+    }
+    return position < text.size() && text[position] == ';' ? position + 1 : position;
+}
+
+bool is_html_name_character(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+std::size_t decode_named_reference(std::string_view text, std::size_t start, std::string& output) {
+    auto end = start;
+    while (end < text.size() && end - start < prompt_tables::kLongestName &&
+           is_html_name_character(text[end]))
+        ++end;
+    if (end < text.size() && text[end] == ';')
+        ++end;
+
+    const auto& names = prompt_tables::kNamedReferences;
+    // HTML permits some names without a semicolon. A match can consume just
+    // the leading part of the candidate, as in "&notit;".
+    for (; end > start; --end) {
+        const auto name = text.substr(start, end - start);
+        const auto replacement = std::lower_bound(
+            std::begin(names), std::end(names), name,
+            [](const auto& entry, std::string_view key) { return entry.first < key; });
+        if (replacement != std::end(names) && replacement->first == name) {
+            output += replacement->second;
+            return end;
+        }
+    }
+    return start;
+}
+
+std::string html_unescape(std::string_view text) {
+    std::string output;
+    output.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+        if (text[i] != '&' || i + 1 == text.size()) {
+            output.push_back(text[i++]);
+            continue;
+        }
+        const auto start = i + 1;
+        const auto end = text[start] == '#' ? decode_numeric_reference(text, start, output)
+                                            : decode_named_reference(text, start, output);
+        if (end == start)
+            output.push_back('&');
+        i = end;
+    }
+    return output;
+}
+
 } // namespace
 
 std::string clean_prompt(std::string_view prompt) {
-    constexpr std::string_view whitespace = " \t\r\n\v\f";
+    const auto decoded = html_unescape(html_unescape(prompt));
+    const char* cursor = decoded.data();
+    const char* end = cursor + decoded.size();
     std::string cleaned;
     bool space_pending = false;
-    for (char character : prompt) {
-        if (whitespace.find(character) != std::string_view::npos) {
+    const auto& whitespace = prompt_tables::kWhitespace;
+    while (cursor < end) {
+        const char* start = cursor;
+        const auto cp = read_utf8(cursor, end);
+        if (std::binary_search(std::begin(whitespace), std::end(whitespace), cp)) {
             space_pending = !cleaned.empty();
             continue;
         }
         if (space_pending)
             cleaned.push_back(' ');
+        cleaned.append(start, cursor);
         space_pending = false;
-        cleaned.push_back(character);
     }
     return cleaned;
 }

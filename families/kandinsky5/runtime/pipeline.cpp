@@ -77,11 +77,12 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     for (unsigned char c : request.prompt)
         if (c > 127)
             throw std::invalid_argument("kandinsky5 currently accepts ASCII prompts");
-    if (request.prompt.find("<|") != std::string_view::npos)
+    const auto prompt = clean_prompt(request.prompt);
+    if (prompt.find("<|") != std::string::npos)
         throw std::invalid_argument("kandinsky5 does not accept tokenizer control tokens");
     auto encode = [&](std::string_view prompt) {
-        auto ids = tokenizer_->encode(config_.prompt_prefix + clean_prompt(prompt) +
-                                      config_.prompt_suffix);
+        auto ids =
+            tokenizer_->encode(config_.prompt_prefix + std::string(prompt) + config_.prompt_suffix);
         if (ids.size() < 42 || ids.size() > 553)
             throw std::invalid_argument(
                 "kandinsky5 prompt exceeds its 512-token conditioning profile");
@@ -100,7 +101,7 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
         return output(clip_->forward({{"input_ids", {ids.data(), {1, 77}, DType::kInt32}}}),
                       "pooled", 768);
     };
-    auto condition = encode(request.prompt), pooled = encode_clip(request.prompt);
+    auto condition = encode(prompt), pooled = encode_clip(prompt);
     auto negative = guidance > 1 ? encode("") : std::vector<float>();
     auto negative_pooled = guidance > 1 ? encode_clip("") : std::vector<float>();
     std::vector<float> latents;

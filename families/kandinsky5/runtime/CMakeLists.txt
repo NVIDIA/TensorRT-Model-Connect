@@ -1,7 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-add_library(trtmc_model_kandinsky5 SHARED pipeline.cpp plugin.cpp bpe_tokenizer.cpp)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(prompt_tables "${CMAKE_CURRENT_BINARY_DIR}/kandinsky5_prompt_tables.h")
+add_custom_command(
+  OUTPUT "${prompt_tables}"
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate_prompt_tables.py"
+    "${prompt_tables}"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generate_prompt_tables.py"
+  VERBATIM
+)
+add_library(trtmc_model_kandinsky5 SHARED pipeline.cpp plugin.cpp bpe_tokenizer.cpp "${prompt_tables}")
+target_include_directories(trtmc_model_kandinsky5 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(trtmc_model_kandinsky5 PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
 target_include_directories(trtmc_model_kandinsky5 SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
 target_link_libraries(trtmc_model_kandinsky5 PRIVATE trtmc_core nlohmann_json::nlohmann_json ${TRTMC_CUDART_LIBRARY})

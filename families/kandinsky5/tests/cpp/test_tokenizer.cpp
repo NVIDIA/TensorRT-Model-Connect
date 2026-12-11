@@ -19,6 +19,15 @@ int main() {
     const auto clean = trtmc::kandinsky5::clean_prompt(" \tA  Red\n");
     if (clean != "A Red")
         return 1;
+    const auto entities = trtmc::kandinsky5::clean_prompt(" A&amp;nbsp; &amp;amp; &#x52;ed ");
+    if (entities != "A & Red")
+        return 1;
+    if (trtmc::kandinsky5::clean_prompt("A&emsp;&Tab;&#10;B") != "A B")
+        return 1;
+    if (trtmc::kandinsky5::clean_prompt("&notit; &#128; &#0; &noentity;") != "¬it; € � &noentity;")
+        return 1;
+    if (tokenizer->encode(entities) != tokenizer->encode("A & Red"))
+        return 1;
     const std::string qwen_json =
         R"json({"model":{"type":"BPE","vocab":{"A":0,"Ġ":1,"R":2,"e":3,"d":4,"Re":5,"Red":6,"ĠRed":7},"merges":["R e","Re d","Ġ Red"]}})json";
     auto qwen = trtmc::kandinsky5::CreateBpeTokenizer(qwen_json.data(), qwen_json.size(), false);
