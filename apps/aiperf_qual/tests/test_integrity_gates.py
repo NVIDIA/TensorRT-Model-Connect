@@ -112,9 +112,11 @@ def test_geneval_clip_t_per_prompt_drop_fails_and_survives_rejudge(tmp_path):
 
 def test_geneval_score_script_inspects_raw_worker_png_before_media_frames(tmp_path):
     """inspect_source must read raw mode from output*.png before media_frames() converts it to RGB."""
+    import re
+
     converted_rgb = np.zeros((64, 96, 3), dtype=np.uint8)
-    namespace = {"Path": type(tmp_path), "np": np, "Image": Image, "media_frames": lambda directory: [converted_rgb]}
-    start = geneval.SCORE.index("def inspect_source(")
+    namespace = {"Path": type(tmp_path), "np": np, "re": re, "Image": Image, "media_frames": lambda directory: [converted_rgb]}
+    start = geneval.SCORE.index("def _natural_key(")
     end = geneval.SCORE.index("def first_frame(")
     exec(geneval.SCORE[start:end], namespace)  # noqa: S102 - executing module's own helper in test
     inspect_source = namespace["inspect_source"]
@@ -129,6 +131,17 @@ def test_geneval_score_script_inspects_raw_worker_png_before_media_frames(tmp_pa
     worker_info = inspect_source({"dir": str(worker_dir), "files": []})
     assert worker_info["size"] == [96, 64] and worker_info["mode"] == "L"
     assert worker_info["channel_std"][0] > 50.0
+
+    # Natural numeric ordering for 49 video frames: middle frame is output_24.png (not lexicographic output_30.png).
+    video_dir = tmp_path / "video49"
+    video_dir.mkdir()
+    textured = np.tile(np.linspace(0, 255, 32, dtype=np.uint8), (32, 1))
+    textured_rgb = np.stack([textured, textured, textured], axis=-1)
+    black_rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+    for idx in range(49):
+        Image.fromarray(black_rgb if idx == 24 else textured_rgb, mode="RGB").save(video_dir / f"output_{idx}.png")
+    vid_info = inspect_source({"dir": str(video_dir), "files": [f"output_{i}.png" for i in range(49)]})
+    assert all(std == pytest.approx(0.0) for std in vid_info["channel_std"])
 
 
 @pytest.mark.parametrize("reference_cfg, extra_native_stats, expected_reason", [
@@ -204,3 +217,9 @@ def test_rejudge_recovers_legacy_smoke_verdict_from_original_report(tmp_path):
     cli.rejudge_reports([tmp_path])
     updated = json.loads((tmp_path / "report.json").read_text())
     assert updated["verdict"]["category"] == "smoke-pass"
+
+    # A truncated/corrupt report.original.json must not abort rejudge when report.json is valid.
+    (tmp_path / cli.ORIGINAL_REPORT).write_text("{truncated")
+    (tmp_path / "report.json").write_text(json.dumps({**original, "mode": "smoke"}))
+    cli.rejudge_reports([tmp_path])
+    assert json.loads((tmp_path / "report.json").read_text())["verdict"]["category"] == "smoke-pass"

@@ -231,12 +231,18 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
         if not path.is_file():
             continue
         result = compat.report(json.loads(path.read_text()))
-        original_path = out / ORIGINAL_REPORT
-        original_report = json.loads(original_path.read_text()) if original_path.is_file() else {}
-        is_smoke = any(
-            doc.get("mode") == "smoke" or (doc.get("verdict") or {}).get("category") in ("smoke-pass", "smoke-fail")
-            for doc in (result, original_report) if isinstance(doc, dict)
-        )
+        is_smoke = (result.get("mode") == "smoke"
+                    or (result.get("verdict") or {}).get("category") in ("smoke-pass", "smoke-fail"))
+        if not is_smoke:
+            original_path = out / ORIGINAL_REPORT
+            if original_path.is_file():
+                try:
+                    original_report = json.loads(original_path.read_text())
+                except (OSError, ValueError):
+                    original_report = {}
+                if isinstance(original_report, dict):
+                    is_smoke = (original_report.get("mode") == "smoke"
+                                or (original_report.get("verdict") or {}).get("category") in ("smoke-pass", "smoke-fail"))
         model = compat.configuration(json.loads((out / "model.json").read_text()))
         if selection_cache is None and environment is None and result.get("performance_source") == "quality":
             from .benchmark_perf import refresh

@@ -26,7 +26,7 @@ from .services import _serve_env
 from .suites import build_suite, with_latent_seeds
 
 SCORE = r"""
-import json, sys
+import json, re, sys
 from pathlib import Path
 import numpy as np, torch
 from PIL import Image
@@ -97,14 +97,27 @@ def all_frames(source):
     return [np.asarray(Image.open(path).convert("RGB")) for path in files]
 
 
+def _natural_key(path):
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", Path(path).name)]
+
+
 def inspect_source(source):
     # Inspect raw image files BEFORE media_frames(), which normalizes PNGs via .convert("RGB") and would hide mode bugs.
-    files = [path for path in (source or {}).get("files") or [] if Path(path).is_file()]
-    if not files and source and source.get("dir"):
-        directory = Path(source["dir"])
-        if directory.is_dir():
-            files = [str(p) for p in sorted(directory.glob("output*"))
-                     if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}]
+    base_dir = Path(source["dir"]) if source and source.get("dir") else None
+    raw_files = []
+    for raw in (source or {}).get("files") or []:
+        candidate = Path(raw)
+        if not candidate.is_absolute() and base_dir is not None:
+            candidate = base_dir / candidate
+        if candidate.is_file():
+            raw_files.append(str(candidate))
+    files = sorted(raw_files, key=_natural_key)
+    if not files and base_dir is not None and base_dir.is_dir():
+        files = sorted(
+            (str(p) for p in base_dir.glob("output*")
+             if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}),
+            key=_natural_key,
+        )
     if files:
         target = files[len(files) // 2]
         try:
