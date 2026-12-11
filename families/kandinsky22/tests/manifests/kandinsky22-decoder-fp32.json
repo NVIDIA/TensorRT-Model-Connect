@@ -6,7 +6,6 @@
   "hf_revision": "9ae140d347fed8ce6e8bb3005dcc1f48543bb8e3",
   "bundle": "kandinsky22.bundle",
   "precision": "fp32",
-  "tensor_parallel_size": 1,
   "testcases": [
     {"name":"kandinsky22-embedding", "embedding_phase":0.1, "negative":false, "num_steps":2,
      "guidance_scale":1.0, "seed":7, "replay":false, "premerge":true},

@@ -16,21 +16,32 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/kandinsky22-decoder-fp32.json").read_text())
 
+CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 
-def selected(config, case):
-    names = set()
-    for option in ["--e2e-model", "--e2e-testcase"]:
-        for raw in config.getoption(option) or []:
-            names.update(x.strip() for x in raw.split(",") if x.strip())
+def selected(config, case_name):
+    models = {
+        name.strip()
+        for raw in config.getoption("--e2e-model") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
+    cases = {
+        name.strip()
+        for raw in config.getoption("--e2e-testcase") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
     models_file = config.getoption("--e2e-models-file")
     if models_file:
-        names.update(
-            x.strip()
-            for x in Path(models_file).read_text().splitlines()
-            if x.strip() and not x.lstrip().startswith("#")
+        models.update(
+            line.strip()
+            for line in Path(models_file).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
         )
-    return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]}
+    if not models and not cases:
+        return os.environ.get("TRTMC_E2E") == "1"
+    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"]})) and (
+        not cases or case_name in cases
     )
 
 
@@ -85,10 +96,11 @@ def bundle(checkpoint, tmp_path_factory):
     return target
 
 
-@pytest.mark.parametrize("case", MANIFEST["testcases"], ids=lambda case: case["name"])
-def test_official_checkpoint_e2e(case, request, tmp_path, monkeypatch):
-    if not selected(request.config, case):
+@pytest.mark.parametrize("case_name", CASES)
+def test_official_checkpoint_e2e(case_name, request, tmp_path, monkeypatch):
+    if not selected(request.config, case_name):
         pytest.skip("real E2E requires an explicit selection")
+    case = CASES[case_name]
     directory, target = request.getfixturevalue("checkpoint"), request.getfixturevalue("bundle")
     random = NoiseStream(case["seed"])
     noise = random.normal(4 * 64 * 64).reshape(1, 4, 64, 64)
