@@ -5,6 +5,7 @@
   "hf_revision": "542979d7cc3791732bb12af35313a6840952d79f",
   "task": "images_text_to_text",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "bundle": "pp-ocrv5-rec.bundle",
   "testcases": [
     {
