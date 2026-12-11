@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
+from tensorrt_model_connect.provenance import checkpoint_identity
+
 
 def load_weights(directory: Path) -> dict:
     safe = directory / "model.safetensors"
@@ -189,6 +191,14 @@ def build(request, writer) -> None:
     cfg = json.loads((directory / "config.json").read_text())
     sequence_length = request.max_sequence_length or 64
     validate_config(cfg, sequence_length)
+    vocabulary_id = cfg.get("vocabulary_id")
+    if vocabulary_id is None:
+        identity = checkpoint_identity(directory)
+        if identity is None:
+            raise ValueError("roberta_prelayernorm needs a pinned Hub snapshot or config.json vocabulary_id")
+        vocabulary_id = f"{identity['hf_id']}@{identity['revision']}"
+    if not isinstance(vocabulary_id, str) or not vocabulary_id.strip():
+        raise ValueError("roberta_prelayernorm vocabulary_id must be a non-empty string")
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
@@ -196,9 +206,6 @@ def build(request, writer) -> None:
     token_json["model"].setdefault("type", "BPE")
     if token_json["model"]["type"] != "BPE":
         raise ValueError("roberta_prelayernorm requires its byte-level BPE tokenizer")
-    vocabulary_id = cfg.get("vocabulary_id", "")
-    if not isinstance(vocabulary_id, str):
-        raise ValueError("roberta_prelayernorm vocabulary_id must be a string")
     writer.set_header(family="roberta_prelayernorm", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", build_engine(load_weights(directory), cfg, sequence_length,
                                                verbose=bool(request.verbose)))

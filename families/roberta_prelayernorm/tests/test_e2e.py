@@ -103,7 +103,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     assert [token["token_index"] for token in positions] == indices
     assert actual["shape"] == list(expected.shape)
     assert actual["score_kind"] == "logit"
-    assert actual["vocabulary_id"] == ""
+    assert actual["vocabulary_id"] == f"{MANIFEST['hf_id']}@{MANIFEST['hf_revision']}"
     native = np.asarray(actual["logits"]).reshape(expected.shape)
     record_evidence("reference", {"values": expected.tolist(), "positions": indices})
     record_evidence("thresholds", {"max_abs": 0.005, "cosine": 0.99999})
