@@ -22,7 +22,10 @@
       "num_inference_steps": 20,
       "guidance_scale": 6.0,
       "fps": 15,
-      "seed": 42
+      "seed": 42,
+      "mean_psnr_min": 14.0,
+      "min_psnr_min": 13.2,
+      "thumbnail_psnr_min": 14.5
     },
     {
       "name": "hunyuan-video1.5-480p-t2v-glyph",
@@ -34,7 +37,10 @@
       "num_inference_steps": 20,
       "guidance_scale": 6.0,
       "fps": 15,
-      "seed": 11
+      "seed": 11,
+      "mean_psnr_min": 21.0,
+      "min_psnr_min": 20.0,
+      "thumbnail_psnr_min": 22.0
     }
   ]
 }

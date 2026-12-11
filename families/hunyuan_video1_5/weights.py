@@ -53,20 +53,23 @@ def read_safetensors(
     prefixes: tuple[str, ...] = (),
     expected_shapes: dict[str, tuple[int, ...]] | None = None,
 ) -> dict[str, np.ndarray]:
-    """Validate safetensors headers and read floating-point tensors without re-rounding BF16."""
+    """Validate safetensors headers and read floating-point tensors from the same open handles."""
+    from contextlib import ExitStack
+
     import ml_dtypes  # noqa: F401
     from safetensors import safe_open
 
     files = sorted(directory.glob("*.safetensors"))
     if not files:
         raise FileNotFoundError(f"no *.safetensors files in {directory}")
-    header_meta: dict[str, tuple[Path, tuple[int, ...], str]] = {}
-    for path in files:
-        with safe_open(str(path), framework="numpy") as handle:
+    with ExitStack() as stack:
+        key_handles: dict[str, object] = {}
+        for path in files:
+            handle = stack.enter_context(safe_open(str(path), framework="numpy"))
             for key in handle.keys():
                 if prefixes and not key.startswith(prefixes):
                     continue
-                if key in header_meta:
+                if key in key_handles:
                     raise ValueError(f"duplicate tensor {key!r} in {directory}")
                 sl = handle.get_slice(key)
                 dtype_name = sl.get_dtype()
@@ -80,20 +83,14 @@ def read_safetensors(
                         raise ValueError(
                             f"tensor {key!r} has shape {shape}, expected {tuple(expected_shapes[key])}"
                         )
-                header_meta[key] = (path, shape, dtype_name)
-    if not header_meta:
-        raise ValueError(f"no tensors matching {prefixes} in {directory}")
-    if expected_shapes is not None:
-        missing = sorted(set(expected_shapes) - set(header_meta))
-        if missing:
-            raise KeyError(f"HunyuanVideo 1.5 checkpoint is missing tensor {missing[0]!r}")
-    weights: dict[str, np.ndarray] = {}
-    for path in files:
-        with safe_open(str(path), framework="numpy") as handle:
-            for key in handle.keys():
-                if key in header_meta:
-                    weights[key] = handle.get_tensor(key)
-    return weights
+                key_handles[key] = handle
+        if not key_handles:
+            raise ValueError(f"no tensors matching {prefixes} in {directory}")
+        if expected_shapes is not None:
+            missing = sorted(set(expected_shapes) - set(key_handles))
+            if missing:
+                raise KeyError(f"HunyuanVideo 1.5 checkpoint is missing tensor {missing[0]!r}")
+        return {key: handle.get_tensor(key) for key, handle in key_handles.items()}
 
 
 def take(weights: dict[str, np.ndarray], name: str, shape: tuple[int, ...]) -> np.ndarray:
@@ -257,8 +254,10 @@ def validate_text_encoder_config(raw: dict) -> TextEncoderConfig:
 def validate_transformer_config(c: dict) -> None:
     if (
         c.get("_class_name") != "HunyuanVideo15Transformer3DModel"
-        or c.get("patch_size") != 1
-        or c.get("patch_size_t") != 1
+        or type(c.get("patch_size")) is not int
+        or c["patch_size"] != 1
+        or type(c.get("patch_size_t")) is not int
+        or c["patch_size_t"] != 1
         or c.get("qk_norm") != "rms_norm"
         or c.get("task_type") != "t2v"
         or c.get("use_meanflow") is not False

@@ -536,14 +536,13 @@ def test_e2e(case_name, tmp_path, request, monkeypatch):
         f"min_psnr={min_psnr:.2f} dB, thumbnail_psnr={thumbnail_psnr:.2f} dB"
     )
 
-    # Calibrated on NVIDIA B300 (BF16, TF32 off, n=2 healthy prompts: scene 15.72/14.25/16.07 dB and
-    # glyph 25.38/24.64/26.36 dB mean/min/thumbnail vs Diffusers BF16 default SDPA; scene vs
-    # Diffusers BF16 math SDPA = 22.44 dB, while Diffusers BF16 efficient vs math SDPA = 18.40 dB;
-    # n=4 negative controls: swapped prompts 7.24/7.04/7.31 and 7.54/7.38/7.61 dB, wrong seed
-    # 9.67/9.53/9.77 dB, and glyph-disabled prompt 12.90/12.76/13.13 dB).
-    mean_minimum = 14.0
-    min_minimum = 13.2
-    thumbnail_minimum = 14.5
+    # Per-case floors from manifest, calibrated on NVIDIA B300 (BF16, TF32 off):
+    # - scene: healthy 15.72/14.25/16.07 dB vs Diffusers BF16 default SDPA (22.44 dB vs math SDPA;
+    #   Diffusers efficient vs math SDPA = 18.40 dB); negative controls 7.24-9.67 dB.
+    # - glyph: healthy 25.38/24.64/26.36 dB; glyph-disabled control 12.90/12.76/13.13 dB.
+    mean_minimum = float(case["mean_psnr_min"])
+    min_minimum = float(case["min_psnr_min"])
+    thumbnail_minimum = float(case["thumbnail_psnr_min"])
 
     record_evidence("native", {"video": native_gif, "shape": list(native_u8.shape)})
     record_evidence("reference", {"video": reference_gif, "shape": list(reference_u8.shape)})

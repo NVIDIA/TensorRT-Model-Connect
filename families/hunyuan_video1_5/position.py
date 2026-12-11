@@ -12,8 +12,23 @@ def rotary_angles(positions: np.ndarray, width: int, theta: float) -> np.ndarray
     """Return one rotary angle per pair of channels."""
     if width <= 0 or width % 2:
         raise ValueError("rotary width must be a positive even integer")
-    frequencies = 1.0 / (theta ** (np.arange(0, width, 2, dtype=np.float32) / width))
-    return positions.astype(np.float32)[..., None] * frequencies
+    if not np.isfinite(theta) or theta <= 0.0 or theta > float(np.finfo(np.float32).max):
+        raise ValueError(f"rope_theta={theta!r} must be positive and finite in FP32")
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        theta_f32 = np.float32(theta)
+        frequencies = 1.0 / (theta_f32 ** (np.arange(0, width, 2, dtype=np.float32) / width))
+        angles = positions.astype(np.float32)[..., None] * frequencies
+        finite = (
+            bool(theta_f32 > 0.0)
+            and np.all(np.isfinite(frequencies))
+            and np.all(frequencies > 0.0)
+            and np.all(np.isfinite(angles))
+            and np.all(np.isfinite(np.cos(angles)))
+            and np.all(np.isfinite(np.sin(angles)))
+        )
+    if not finite:
+        raise ValueError(f"rope_theta={theta!r} produces nonfinite rotary angles")
+    return angles
 
 
 def video_rotary_angles(

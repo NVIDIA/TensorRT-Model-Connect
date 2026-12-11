@@ -3,10 +3,11 @@
 
 """Family-owned TensorRT graph operations for HunyuanVideo 1.5 engines.
 
-Every engine is strongly typed with FP32 inputs and outputs. The Qwen2.5-VL text
-encoder, 3D video transformer, and 3D causal VAE decoder run in BF16 with FP32
-normalization statistics and FP32 activations; the Glyph ByT5 encoder runs in
-FP32 throughout.
+Every engine is strongly typed, with INT32 ``input_ids`` for the Qwen2.5-VL text
+and Glyph ByT5 encoders and FP32 for all other inputs and outputs. The Qwen2.5-VL
+text encoder, 3D video transformer, and 3D causal VAE decoder run in BF16 with
+FP32 normalization statistics and FP32 activations; the Glyph ByT5 encoder runs
+in FP32 throughout.
 """
 
 from __future__ import annotations

@@ -29,19 +29,23 @@ def test_relative_buckets_match_t5_attention():
     import torch
     from transformers.models.t5.modeling_t5 import T5Attention
 
-    positions = torch.arange(32)
+    positions = torch.arange(256)
     expected = T5Attention._relative_position_bucket(
         positions[None, :] - positions[:, None],
         bidirectional=True,
         num_buckets=32,
         max_distance=128,
     )
-    np.testing.assert_array_equal(relative_buckets(32, 32, 128), expected.numpy())
+    np.testing.assert_array_equal(relative_buckets(256, 32, 128), expected.numpy())
 
 
 def test_position_helpers_reject_invalid_dimensions():
     with pytest.raises(ValueError):
         rotary_angles(np.arange(4), 3, 256.0)
+    with pytest.raises(ValueError, match="rope_theta"):
+        rotary_angles(np.arange(3), 32, 1e-50)
+    with pytest.raises(ValueError, match="rope_theta"):
+        rotary_angles(np.arange(3), 32, 1e40)
     with pytest.raises(ValueError):
         video_rotary_angles(0, 4, 4, (16, 56, 56), 256.0)
     with pytest.raises(ValueError):
