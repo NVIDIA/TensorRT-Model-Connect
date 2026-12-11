@@ -46,7 +46,7 @@ def bundle(checkpoint, tmp_path_factory):
     path = tmp_path_factory.mktemp("pixio") / MANIFEST["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(model_dir=checkpoint, output_path=path, family=MANIFEST["family"],
-                           task=MANIFEST["task"], precision=MANIFEST["precision"]))
+                           task=MANIFEST["task"], precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
     return path
 
 
@@ -75,8 +75,9 @@ def image(pattern, path):
     return result
 
 
-@pytest.mark.parametrize("case", MANIFEST["testcases"], ids=lambda case: case["name"])
-def test_official_checkpoint_e2e(case, request, tmp_path):
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     if not selected(request.config, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")
