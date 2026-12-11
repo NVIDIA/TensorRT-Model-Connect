@@ -100,10 +100,14 @@ def _required_environment(tp_size: int):
 def _checkpoint(manifest: dict) -> Path:
     from huggingface_hub import snapshot_download
 
+    patterns = None
+    if manifest["task"] == "text_continuation":
+        patterns = ["*.safetensors", "*.json", "chat_template.jinja", "merges.txt", "tokenizer.model"]
     path = Path(
         snapshot_download(
             repo_id=manifest["hf_id"],
             revision=manifest.get("hf_revision"),
+            allow_patterns=patterns,
         )
     )
     assert (path / "config.json").is_file(), path
