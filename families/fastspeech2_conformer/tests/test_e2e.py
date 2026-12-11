@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 from zipfile import ZipFile
 import numpy as np
@@ -73,6 +74,13 @@ def checkpoint(tmp_path_factory):
     (root / "vocoder").symlink_to(provisioned / "vocoder", target_is_directory=True)
 
     nltk_root = root / "nltk_data"
+    nltk_root.mkdir(mode=0o700)
+    # Give NLTK files owned by the runner process even when the staged asset mount
+    # belongs to the host runner account.
+    for relative in ("corpora/cmudict.zip", "taggers/averaged_perceptron_tagger.zip"):
+        target = nltk_root / relative
+        target.parent.mkdir(exist_ok=True)
+        copyfile(provisioned / "nltk_data" / relative, target)
     tagger = "averaged_perceptron_tagger_eng"
     unpacked = nltk_root / "taggers" / tagger
     unpacked.mkdir(parents=True)
@@ -81,7 +89,7 @@ def checkpoint(tmp_path_factory):
             filename = f"{tagger}.{part}.json"
             (unpacked / filename).write_bytes(archive.read(f"{tagger}/{filename}"))
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(nltk.data, "path", [str(nltk_root), str(provisioned / "nltk_data"), *nltk.data.path])
+        patch.setattr(nltk.data, "path", [str(nltk_root), *nltk.data.path])
         yield root
 
 
