@@ -213,6 +213,8 @@ def build(request: "GrootBuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("lerobot_groot does not support video_num_frames")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("lerobot_groot does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("lerobot_groot does not support max_prefill_tokens")
     quantization = None if request.quantization in {None, "none"} else str(request.quantization).lower()
     if quantization not in {None, "fp8"}:
         raise NotImplementedError(f"lerobot_groot supports quantization fp8 or none; got {request.quantization!r}")

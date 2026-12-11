@@ -238,6 +238,8 @@ def build(request, writer):
         )
     ):
         raise ValueError("BEVFusion uses fixed BEV feature shapes without text/image/video options")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("bevfusion does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("bevfusion does not support dynamic_kv_cache")
     if request.fp32_layers:

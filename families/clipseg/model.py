@@ -224,6 +224,8 @@ def build(request, writer):
         or request.max_sequence_length is not None
     ):
         raise NotImplementedError("CLIPSeg supports single-example fp16 or fp32 inference")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("clipseg does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     prep = json.loads((directory / "preprocessor_config.json").read_text())

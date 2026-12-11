@@ -99,6 +99,7 @@ class _DummyRequest:
         self.quantization = None
         self.fp32_layers = ()
         self.mtp_seq_len = None
+        self.max_prefill_tokens = None
         self.image_height = 640
         self.image_width = 640
         self.verbose = False

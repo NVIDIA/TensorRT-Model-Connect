@@ -24,6 +24,7 @@ only that family's `model.py`.
 | Non-default family task | `--task TASK` |
 | Precision/backend | `--precision`, `--backend` |
 | Text/image/video build bounds | `--max-sequence-length`, `--image-height`, `--image-width`, `--video-num-frames` |
+| Prompt tokens per prefill launch | `--max-prefill-tokens` |
 | Batch/topology | `--max-batch-size`, `--tensor-parallel-size`, `--context-parallel-size` |
 | Family-owned quantization | `--quantization NAME`, repeatable `--fp32-layer INDEX` |
 | Compatible dynamic KV build | `--dynamic-kv-cache` |

@@ -293,6 +293,7 @@ def _request(model_dir: Path, **overrides):
         quantization="fp8",
         fp32_layers=(),
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         tensor_parallel_size=1,
         verbose=False,
         backend="trt",

@@ -273,6 +273,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("videomae does not support dynamic_kv_cache")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("videomae does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("videomae does not support max_prefill_tokens")
     if request.max_sequence_length is not None:
         # The tubes follow from the clip size; every split of them into shown and
         # reconstructed tubes runs on the one engine.

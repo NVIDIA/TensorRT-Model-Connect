@@ -660,6 +660,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("mt5 supports unquantized single-GPU text generation")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("mt5 does not support max_prefill_tokens")
     if request.precision != "fp32":
         raise NotImplementedError("mt5 supports precision=fp32")
     directory = Path(request.model_dir)

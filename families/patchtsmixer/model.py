@@ -436,6 +436,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one strict PatchTSMixer bundle without shared model orchestration."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("PatchTSMixer does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("patchtsmixer does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("patchtsmixer does not support dynamic_kv_cache")
 

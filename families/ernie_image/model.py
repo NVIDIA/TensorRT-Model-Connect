@@ -394,6 +394,8 @@ def runtime_tokenizer(root):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("ernie_image does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("ernie_image does not support max_prefill_tokens")
     if (
         request.task != "image_generation"
         or request.backend not in {"trt", "trt_rtx"}

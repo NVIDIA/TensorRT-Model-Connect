@@ -295,6 +295,8 @@ def compile_engine(config, weights, frames, verbose=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("wav2vec2_conformer does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("wav2vec2_conformer does not support max_prefill_tokens")
     if request.task != "transcription" or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("wav2vec2_conformer requires transcription, precision=fp32, backend=trt")
     for field, value, default in (

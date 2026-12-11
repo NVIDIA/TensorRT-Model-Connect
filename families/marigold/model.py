@@ -227,6 +227,8 @@ def build(request, writer):
         raise ValueError("Marigold requires a batch of one on one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("marigold does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("marigold does not support max_prefill_tokens")
     if any(
         value is not None
         for value in (request.max_sequence_length, request.video_num_frames, request.graph_transform, request.mtp_seq_len)

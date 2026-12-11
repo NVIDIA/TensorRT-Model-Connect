@@ -51,6 +51,7 @@ class OpenPiBuildRequest:
     dynamic_kv_cache: ClassVar[bool] = False
     graph_transform: ClassVar[None] = None
     mtp_seq_len: ClassVar[None] = None
+    max_prefill_tokens: ClassVar[None] = None
 
 
 def _asset(local: Path, destination: Path, url: str) -> None:

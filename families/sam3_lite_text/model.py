@@ -12,6 +12,8 @@ from .text_encoder import compile_text
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("sam3_lite_text does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("sam3_lite_text does not support max_prefill_tokens")
     if (
         request.task != "text_prompted_segmentation"
         or request.precision != "fp32"

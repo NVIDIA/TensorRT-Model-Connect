@@ -728,6 +728,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("DINOv3 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("DINOv3 does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("dinov3 does not support max_prefill_tokens")
     if request.tensor_parallel_size != 1:
         raise NotImplementedError("DINOv3 does not support tensor parallelism")
     model = _Dinov3Model()

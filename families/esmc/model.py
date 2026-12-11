@@ -315,6 +315,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("esmc does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("esmc does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("esmc does not support max_prefill_tokens")
 
     # fp32 (the default) or fp16. The reference's own fp16 error on these
     # checkpoints is 3.3e-02 to 1.0e-01 in logit space, so fp16 is built but

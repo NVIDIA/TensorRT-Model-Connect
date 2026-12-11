@@ -107,6 +107,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("anima does not support quantization, precision overrides or MTP")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("anima does not support max_prefill_tokens")
     if request.max_sequence_length not in (None, 64):
         raise ValueError("anima requires a 64-token text profile")
     if (

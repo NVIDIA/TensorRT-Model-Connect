@@ -229,6 +229,8 @@ def build(request, writer):
         raise ValueError("led supports text_generation with precision=fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("led does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("led does not support max_prefill_tokens")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),

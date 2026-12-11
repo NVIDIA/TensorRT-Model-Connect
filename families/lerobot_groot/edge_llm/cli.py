@@ -37,6 +37,7 @@ class GrootBuildRequest:
     dynamic_kv_cache: ClassVar[bool] = False
     max_sequence_length: ClassVar[None] = None
     mtp_seq_len: ClassVar[None] = None
+    max_prefill_tokens: ClassVar[None] = None
     image_height: ClassVar[None] = None
     image_width: ClassVar[None] = None
     video_num_frames: ClassVar[None] = None

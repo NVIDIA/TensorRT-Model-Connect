@@ -150,6 +150,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise ValueError("DepthPro accepts a single image without sequence, cache or video options")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("depth_pro does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("depth_pro does not support dynamic_kv_cache")
     if request.graph_transform is not None:

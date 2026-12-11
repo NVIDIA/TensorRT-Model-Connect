@@ -167,6 +167,7 @@ def test_plain_build_publishes_abstract_classification_bundle(
         backend="trt",
         dynamic_kv_cache=False,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         family="timm_repvgg",
         task="classification",
         precision="fp16",

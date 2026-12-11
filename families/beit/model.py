@@ -35,6 +35,8 @@ def build(request, writer) -> None:
         or request.mtp_seq_len is not None
     ):
         raise ValueError("BEiT requires a static image-only build")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("beit does not support max_prefill_tokens")
 
     from .graph import build_engine
 

@@ -238,7 +238,7 @@ def _request(tmp_path: Path, **overrides):
         "backend": "trt", "max_sequence_length": 16, "image_height": None, "image_width": None,
         "video_num_frames": None, "max_batch_size": 1, "tensor_parallel_size": 1,
         "context_parallel_size": 1, "quantization": None, "fp32_layers": (),
-        "dynamic_kv_cache": False, "verbose": False, "mtp_seq_len": None,
+        "dynamic_kv_cache": False, "verbose": False, "mtp_seq_len": None, "max_prefill_tokens": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)

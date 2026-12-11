@@ -339,6 +339,8 @@ def weight_spill_dir(model_dir, output):
 
 def build(request, writer, *, spill_dir=None):
     """Build independent TensorRT stages and native runtime data into one bundle."""
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("clef does not support max_prefill_tokens")
     from safetensors.torch import load_file
     from .cli import BuildRequest
 

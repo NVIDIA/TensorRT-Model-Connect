@@ -190,6 +190,7 @@ def test_build_rejects_unsupported_request_options(tmp_path: Path, overrides: di
         context_parallel_size=1,
         dynamic_kv_cache=False,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         image_height=None,
         image_width=None,
         video_num_frames=None,

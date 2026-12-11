@@ -76,6 +76,7 @@ def test_build_writes_a_batched_prefill_engine_for_single_gpu_bundles(
         quantization=None,
         fp32_layers=(),
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         tensor_parallel_size=tensor_parallel_size,
         verbose=False,
         backend="tensorrt",

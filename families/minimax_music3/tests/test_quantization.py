@@ -128,6 +128,7 @@ def _request(**overrides):
         quantization=None,
         fp32_layers=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         dynamic_kv_cache=False,
         image_height=None,
         image_width=None,

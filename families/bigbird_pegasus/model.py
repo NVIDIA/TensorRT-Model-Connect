@@ -184,6 +184,8 @@ def build(request, writer):
         raise NotImplementedError("bigbird_pegasus supports one sequence on one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("bigbird_pegasus does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("bigbird_pegasus does not support max_prefill_tokens")
     if (
         request.image_height is not None
         or request.image_width is not None

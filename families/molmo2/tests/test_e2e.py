@@ -92,6 +92,7 @@ def _validate_bundle(inspection, manifest=MANIFEST):
         "fp32_layers": [],
         "dynamic_kv_cache": False,
         "mtp_seq_len": None,
+        "max_prefill_tokens": None,
         "graph_transform": False,
     }
     recorded = provenance.get("build")

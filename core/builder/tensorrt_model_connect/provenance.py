@@ -24,6 +24,7 @@ _COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 _BUILD_FIELDS = (
     "precision",
     "max_sequence_length",
+    "max_prefill_tokens",
     "max_batch_size",
     "image_height",
     "image_width",

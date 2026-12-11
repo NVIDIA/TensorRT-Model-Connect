@@ -36,6 +36,8 @@ def build(request, writer):
         raise NotImplementedError(
             "V-JEPA2 supports one fp32 clip at its checkpoint's frame count and crop size"
         )
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("vjepa2 does not support max_prefill_tokens")
     if (
         cfg["model_type"] != "vjepa2"
         or cfg["hidden_act"] != "gelu"

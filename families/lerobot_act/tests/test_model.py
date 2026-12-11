@@ -52,7 +52,7 @@ def test_initial_policy_contract_and_support() -> None:
 
 
 def test_build_refuses_the_retired_robot_control_task() -> None:
-    request = SimpleNamespace(mtp_seq_len=None, dynamic_kv_cache=False, task="robot_control")
+    request = SimpleNamespace(mtp_seq_len=None, max_prefill_tokens=None, dynamic_kv_cache=False, task="robot_control")
     with pytest.raises(ValueError, match="image_state_to_action_chunk"):
         build(request, writer=None)
 
@@ -90,6 +90,7 @@ def test_act_2d_position_embedding_is_stable_and_finite() -> None:
 def _request(tmp_path, precision: str) -> SimpleNamespace:
     return SimpleNamespace(
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         dynamic_kv_cache=False,
         task="image_state_to_action_chunk",
         precision=precision,

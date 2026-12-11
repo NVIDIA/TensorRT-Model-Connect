@@ -275,6 +275,8 @@ def compile_engine(config, weights, capacity, verbose=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("timesfm2_5 does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("timesfm2_5 does not support max_prefill_tokens")
     if request.task != "time_series_forecast" or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("timesfm2_5 requires time_series_forecast, precision=fp32, backend=trt")
     for field, value, default in (

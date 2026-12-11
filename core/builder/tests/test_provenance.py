@@ -186,6 +186,7 @@ def test_core_build_records_the_request(monkeypatch, tmp_path: Path, known_host)
     assert record["build"] == {
         "precision": "fp16",
         "max_sequence_length": None,
+        "max_prefill_tokens": None,
         "max_batch_size": 1,
         "image_height": None,
         "image_width": None,

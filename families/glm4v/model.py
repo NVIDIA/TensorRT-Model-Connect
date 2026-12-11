@@ -283,6 +283,8 @@ def build(request, writer):
         or request.video_num_frames is not None
     ):
         raise ValueError("glm4v does not support quantization, mixed precision, MTP or video")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("glm4v does not support max_prefill_tokens")
     if request.image_height not in {None, 224} or request.image_width not in {None, 224}:
         raise ValueError("glm4v builds a 224x224 image profile")
     if request.max_sequence_length not in {None, 256}:

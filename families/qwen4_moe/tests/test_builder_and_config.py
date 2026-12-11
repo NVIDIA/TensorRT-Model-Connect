@@ -138,6 +138,7 @@ def test_request_and_tokenizer_validation(tmp_path):
         image_width=None,
         video_num_frames=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         verbose=False,
     )
 

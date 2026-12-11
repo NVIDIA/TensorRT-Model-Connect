@@ -393,6 +393,8 @@ def build(request, writer):
         raise NotImplementedError(
             "Kimi Linear supports one FP16 sequence with FP32 recurrent state"
         )
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("kimi_linear does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     linear = cfg["linear_attn_config"]

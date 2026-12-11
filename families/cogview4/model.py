@@ -46,6 +46,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError(f"cogview4 supports precision bf16 or fp32, got {request.precision!r}")
     if request.dynamic_kv_cache:
         raise NotImplementedError("cogview4 does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("cogview4 does not support max_prefill_tokens")
     if request.video_num_frames is not None:
         raise NotImplementedError("cogview4 does not support video_num_frames")
     if request.max_batch_size != 1:

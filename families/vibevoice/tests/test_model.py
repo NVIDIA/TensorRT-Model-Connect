@@ -51,6 +51,7 @@ def _request(model_dir: Path, **overrides):
         verbose=False,
         graph_transform=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
     )
     values.update(overrides)
     return SimpleNamespace(**values)

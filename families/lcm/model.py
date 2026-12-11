@@ -134,6 +134,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("LCM supports one fp32 text-to-image request")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("lcm does not support max_prefill_tokens")
     height = request.image_height or 512
     width = request.image_width or 512
     if height != width or height < 64 or height % 64:

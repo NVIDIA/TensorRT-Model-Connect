@@ -260,6 +260,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("Ernie4_5_Moe supports one fp32 sequence with a fixed KV profile")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("ernie4_5_moe does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     from transformers import Ernie4_5_MoeConfig
 

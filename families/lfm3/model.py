@@ -926,6 +926,8 @@ def build(request: "LFM3BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("dense LFM3 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("dense LFM3 does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("lfm3 does not support max_prefill_tokens")
     from .edge_llm.builder import try_build
 
     if try_build(request, writer, model_dir, max_cache_length):

@@ -311,6 +311,7 @@ def _request(**updates):
         "dynamic_kv_cache": False,
         "verbose": False,
         "mtp_seq_len": None,
+        "max_prefill_tokens": None,
     }
     return SimpleNamespace(**{**fields, **updates})
 
@@ -367,3 +368,96 @@ def test_build_rejects_tokenizer_ids_outside_the_vocabulary(tmp_path, token, ids
 
     with pytest.raises(ValueError, match=r"tokenizer_(prefix|suffix)_ids must be inside"):
         build(_request(model_dir=tmp_path), Writer())
+
+
+@pytest.mark.parametrize(
+    ("requested", "cache", "expected"),
+    [(None, 65536, 64), (None, 16, 16), (1, 2048, 1), (256, 2048, 256), (2048, 2048, 2048)],
+)
+def test_prefill_chunk_defaults_to_64_and_accepts_values_up_to_the_cache(
+    requested, cache, expected
+):
+    pytest.importorskip("tensorrt")
+    from families.apertus.model import prefill_chunk_tokens
+
+    assert prefill_chunk_tokens(requested, cache) == expected
+
+
+@pytest.mark.parametrize("requested", [0, -1, 2049])
+def test_prefill_chunk_outside_the_cache_is_rejected(requested):
+    pytest.importorskip("tensorrt")
+    from families.apertus.model import prefill_chunk_tokens
+
+    with pytest.raises(ValueError, match=r"max_prefill_tokens must be in \[1, 2048\]"):
+        prefill_chunk_tokens(requested, 2048)
+
+
+def _checkpoint(tmp_path: Path) -> Path:
+    (tmp_path / "config.json").write_text(json.dumps(CHECKPOINT_CONFIG))
+    (tmp_path / "generation_config.json").write_text(json.dumps(CHECKPOINT_GENERATION))
+    (tmp_path / "tokenizer.json").write_text(json.dumps({"post_processor": None}))
+    return tmp_path
+
+
+class _RecordingWriter:
+    def __init__(self):
+        self.json = {}
+
+    def set_header(self, **_header):
+        pass
+
+    def add_bytes(self, _name, _data):
+        pass
+
+    def add_json(self, name, value):
+        self.json[name] = value
+
+
+@pytest.mark.parametrize(("requested", "expected"), [(None, 64), (256, 256), (2048, 2048)])
+def test_build_puts_the_prefill_chunk_in_the_profile_and_runtime_config(
+    tmp_path, monkeypatch, requested, expected
+):
+    pytest.importorskip("tensorrt")
+    import families.apertus.model as model
+
+    engines = []
+    monkeypatch.setattr(model, "load_weights", lambda *args, **kwargs: object())
+    monkeypatch.setattr(
+        model, "build_engine", lambda *args, **kwargs: engines.append(kwargs) or b"plan"
+    )
+    writer = _RecordingWriter()
+
+    model.build(
+        _request(
+            model_dir=_checkpoint(tmp_path),
+            max_sequence_length=2048,
+            max_prefill_tokens=requested,
+        ),
+        writer,
+    )
+
+    assert engines[0]["prefill_chunk_tokens"] == expected
+    assert engines[0]["max_cache_length"] == 2048
+    assert writer.json["runtime.json"]["prefill_chunk_tokens"] == expected
+
+
+@pytest.mark.parametrize("requested", [0, 2049])
+def test_build_rejects_a_prefill_chunk_outside_the_cache_before_loading_weights(
+    tmp_path, monkeypatch, requested
+):
+    pytest.importorskip("tensorrt")
+    import families.apertus.model as model
+
+    monkeypatch.setattr(
+        model, "load_weights", lambda *args, **kwargs: pytest.fail("weights loaded")
+    )
+
+    with pytest.raises(ValueError, match="max_prefill_tokens"):
+        model.build(
+            _request(
+                model_dir=_checkpoint(tmp_path),
+                max_sequence_length=2048,
+                max_prefill_tokens=requested,
+            ),
+            _RecordingWriter(),
+        )

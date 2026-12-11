@@ -246,6 +246,7 @@ def _request(model_dir: Path, **overrides):
         "tensor_parallel_size": 1,
         "fp32_layers": [],
         "mtp_seq_len": None,
+        "max_prefill_tokens": None,
         "image_height": None,
         "image_width": None,
         "max_batch_size": 1,

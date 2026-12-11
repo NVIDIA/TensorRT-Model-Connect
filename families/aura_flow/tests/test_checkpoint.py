@@ -87,7 +87,7 @@ def test_builder_rejects_geometry_the_runtime_cannot_load(monkeypatch):
     request = SimpleNamespace(
         task="text_to_image", backend="trt", precision="fp32", max_batch_size=1,
         tensor_parallel_size=1, context_parallel_size=1, fp32_layers=(), video_num_frames=None,
-        mtp_seq_len=None, quantization=None, dynamic_kv_cache=False, model_dir=Path("."),
+        mtp_seq_len=None, max_prefill_tokens=None, quantization=None, dynamic_kv_cache=False, model_dir=Path("."),
         image_height=1552, image_width=768, max_sequence_length=256,
     )
     with pytest.raises(ValueError, match="1536"):

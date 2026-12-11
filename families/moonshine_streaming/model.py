@@ -29,6 +29,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("Moonshine Streaming supports one fp32 mono transcription")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("moonshine_streaming does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     encoder = cfg["encoder_config"]

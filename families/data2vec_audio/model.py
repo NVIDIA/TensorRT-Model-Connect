@@ -72,6 +72,8 @@ def build(request, writer):
         raise ValueError("Data2Vec Audio Base supports one waveform on one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("data2vec_audio does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("data2vec_audio does not support max_prefill_tokens")
     if (
         request.fp32_layers or request.quantization not in (None, "none")
         or request.mtp_seq_len is not None or request.video_num_frames is not None

@@ -27,6 +27,7 @@ def _request(tmp_path, length):
         image_width=None,
         video_num_frames=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         model_dir=tmp_path,
         max_sequence_length=length,
     )

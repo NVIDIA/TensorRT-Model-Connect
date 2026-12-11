@@ -171,6 +171,7 @@ def test_build_refuses_other_quantization(tmp_path: Path) -> None:
     """Only fp8 or none."""
     request = SimpleNamespace(
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         dynamic_kv_cache=False,
         context_parallel_size=1,
         task="stereo_disparity",

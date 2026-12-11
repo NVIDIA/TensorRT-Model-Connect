@@ -242,6 +242,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("cogvideo does not support fp32_layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("cogvideo does not support mtp_seq_len")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("cogvideo does not support max_prefill_tokens")
 
     checkpoint = load_checkpoint(Path(request.model_dir))
     spatial_scale = checkpoint.vae.spatial_scale_factor

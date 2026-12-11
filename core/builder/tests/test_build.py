@@ -46,6 +46,11 @@ def test_build_request_is_a_plain_frozen_dataclass(tmp_path: Path) -> None:
     ("field", "value"),
     [
         ("max_sequence_length", 0),
+        ("max_prefill_tokens", 0),
+        ("max_prefill_tokens", -1),
+        ("max_prefill_tokens", 2**31),
+        ("max_prefill_tokens", True),
+        ("max_prefill_tokens", 64.0),
         ("image_height", 0),
         ("image_width", 0),
         ("video_num_frames", 0),
@@ -72,6 +77,11 @@ def test_build_request_rejects_invalid_direct_inputs(
     }
     with pytest.raises(ValueError):
         BuildRequest(**kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("value", [None, 1, 2**31 - 1])
+def test_build_request_accepts_int32_prefill_token_limits(tmp_path: Path, value) -> None:
+    assert replace(_request(tmp_path), max_prefill_tokens=value).max_prefill_tokens == value
 
 
 def test_resolver_returns_only_the_explicit_family(tmp_path: Path) -> None:

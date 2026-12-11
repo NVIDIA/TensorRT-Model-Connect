@@ -50,6 +50,7 @@ def test_albert_builder_accepts_encoding_task():
         backend="tensorrt",
         verbose=False,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
     )
 
     writer = MagicMock()
@@ -96,6 +97,7 @@ def test_albert_builder_accepts_semantic_tasks():
             backend="tensorrt",
             verbose=False,
             mtp_seq_len=None,
+            max_prefill_tokens=None,
         )
 
         writer = MagicMock()
@@ -135,6 +137,7 @@ def test_albert_builder_rejects_unsupported_task():
         backend="tensorrt",
         verbose=False,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
     )
     writer = MagicMock()
     with pytest.raises(ValueError, match="albert task must be"):

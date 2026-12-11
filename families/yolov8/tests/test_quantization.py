@@ -189,6 +189,7 @@ def test_build_accepts_fp8_and_refuses_other_quantization(tmp_path: Path, monkey
         quantization="int8",
         fp32_layers=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         max_sequence_length=1,
         model_dir=tmp_path,
         precision="fp16",

@@ -62,7 +62,7 @@ def test_each_plan_is_staged_and_released_before_the_next_build(tmp_path, monkey
         "vocab_size": 8, "num_attention_heads": 1, "num_key_value_heads": 1,
     }))
     request = SimpleNamespace(
-        mtp_seq_len=None, dynamic_kv_cache=False, image_height=None, image_width=None,
+        mtp_seq_len=None, max_prefill_tokens=None, dynamic_kv_cache=False, image_height=None, image_width=None,
         video_num_frames=None, max_batch_size=1, context_parallel_size=1,
         task="vision_language_generation", tensor_parallel_size=1, quantization=None,
         fp32_layers=(), model_dir=tmp_path, precision="fp16",

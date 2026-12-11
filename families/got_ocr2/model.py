@@ -73,6 +73,8 @@ def build(request, writer):
     if any(value is not None for value in (request.image_height, request.image_width, request.video_num_frames,
                                            request.mtp_seq_len, request.graph_transform)):
         raise ValueError("GOT-OCR 2.0 uses a fixed image profile")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("got_ocr2 does not support max_prefill_tokens")
 
     from .checkpoint import EMBEDDING, LANGUAGE, PROJECTOR, VISION_TOWER, load_weights, validate_checkpoint
     from .graph import build_decoder_engine

@@ -598,6 +598,7 @@ def test_build_rejects_unsupported_request_options(tmp_path: Path) -> None:
         quantization=None,
         fp32_layers=(),
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         image_height=512,
         image_width=512,
         max_sequence_length=256,

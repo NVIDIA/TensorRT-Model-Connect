@@ -171,7 +171,7 @@ def test_fp8_needs_the_fp16_graph(monkeypatch, tmp_path: Path) -> None:
         task="speech_transcription", backend="trt", dynamic_kv_cache=False, max_batch_size=1,
         tensor_parallel_size=1, context_parallel_size=1, video_num_frames=None,
         image_height=None, image_width=None, quantization="fp8", fp32_layers=(),
-        mtp_seq_len=None, precision="fp32", model_dir=tmp_path,
+        mtp_seq_len=None, max_prefill_tokens=None, precision="fp32", model_dir=tmp_path,
     )
     monkeypatch.setattr(model, "_load", lambda _: pytest.fail("weights must not be loaded"))
     with pytest.raises(NotImplementedError, match="use precision=fp16"):

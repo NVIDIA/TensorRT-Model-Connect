@@ -311,6 +311,7 @@ def _request(model_dir: Path, **overrides):
         quantization="fp8",
         fp32_layers=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         verbose=False,
         backend="tensorrt",
     )

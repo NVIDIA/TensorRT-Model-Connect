@@ -1120,6 +1120,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one Qwen-VL vision-language bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Qwen-VL does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("qwen_vl does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("qwen_vl does not support dynamic_kv_cache")
 

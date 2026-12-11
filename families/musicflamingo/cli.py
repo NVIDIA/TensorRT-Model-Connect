@@ -45,6 +45,7 @@ def coerce_request(request: object) -> BuildRequest:
         "dynamic_kv_cache": False,
         "graph_transform": None,
         "mtp_seq_len": None,
+        "max_prefill_tokens": None,
     }
     rejected = {name for name, default in unsupported.items() if getattr(request, name, default) != default}
     if getattr(request, "quantization", None) not in (None, "none"):

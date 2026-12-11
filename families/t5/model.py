@@ -795,6 +795,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("T5 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("T5 does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("t5 does not support max_prefill_tokens")
     parallel = ParallelConfig(
         tp_size=_positive_int(request.tensor_parallel_size, "tensor_parallel_size")
     )

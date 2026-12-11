@@ -174,6 +174,8 @@ def compile_engine(config, weights, capacity, verbose=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("xmod does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("xmod does not support max_prefill_tokens")
     if request.task != "encoding" or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("xmod requires encoding, precision=fp32, backend=trt")
     for field, value, default in (

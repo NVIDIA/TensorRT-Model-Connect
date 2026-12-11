@@ -43,6 +43,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("uni3d does not support mixed-precision layer lists")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("uni3d does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("uni3d does not support max_prefill_tokens")
 
     config = ModelConfig.load(Path(request.model_dir))
     if request.precision != config.precision:

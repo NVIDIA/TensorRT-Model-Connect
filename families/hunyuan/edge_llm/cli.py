@@ -30,6 +30,7 @@ class HunyuanBuildRequest:
 
     family: ClassVar[str] = "hunyuan"
     mtp_seq_len: ClassVar[None] = None
+    max_prefill_tokens: ClassVar[None] = None
     dynamic_kv_cache: ClassVar[bool] = False
     image_height: ClassVar[None] = None
     image_width: ClassVar[None] = None

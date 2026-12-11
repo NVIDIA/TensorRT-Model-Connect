@@ -36,6 +36,10 @@ sizes, family-owned quantization selection, FP32 layer overrides, direct
 dynamic-KV opt-in, and optional graph transform. Each family must implement or
 explicitly reject every non-default request it receives.
 
+The per-launch prefill token limit (`max_prefill_tokens`) follows the same rule:
+a family either builds its prefill profile from the value or raises
+`NotImplementedError` for a non-`None` value, so no family silently ignores it.
+
 ## Family build
 
 `families/<family>/model.py` exposes a plain `build(request, writer)` function.

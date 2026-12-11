@@ -19,7 +19,7 @@ def _request(model_dir):
     return SimpleNamespace(
         task="images_text_to_text", backend="trt", precision="fp16", tensor_parallel_size=1,
         context_parallel_size=1, max_batch_size=1, verbose=False, quantization=None, fp32_layers=(),
-        dynamic_kv_cache=False, mtp_seq_len=None, image_height=None, image_width=None, video_num_frames=None,
+        dynamic_kv_cache=False, mtp_seq_len=None, max_prefill_tokens=None, image_height=None, image_width=None, video_num_frames=None,
         model_dir=model_dir, max_sequence_length=None,
     )
 

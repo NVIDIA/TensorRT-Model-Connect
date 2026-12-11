@@ -50,6 +50,8 @@ def build(request, writer):
         raise ValueError("UDOP builds for one document and one device")
     if request.dynamic_kv_cache:
         raise NotImplementedError("udop does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("udop does not support max_prefill_tokens")
     if (
         request.quantization not in (None, "none")
         or request.fp32_layers

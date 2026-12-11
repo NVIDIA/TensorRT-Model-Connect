@@ -640,6 +640,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         )
     ):
         raise ValueError("ERNIE supports only text requests without media or speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("ernie does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     cfg = _read_config(model_dir)

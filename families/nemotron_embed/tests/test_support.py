@@ -57,6 +57,7 @@ def test_build_accepts_only_fp32_and_bf16():
         image_width=None,
         video_num_frames=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
     )
     with pytest.raises(NotImplementedError, match="fp32 or bf16"):
         build(request, None)

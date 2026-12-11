@@ -65,6 +65,8 @@ def build(request, writer: "BundleWriter") -> None:
         raise NotImplementedError("gpt_bigcode does not support graph transforms")
     if request.dynamic_kv_cache:
         raise NotImplementedError("gpt_bigcode does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("gpt_bigcode does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     config = load_config(model_dir)

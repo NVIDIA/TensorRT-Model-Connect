@@ -53,6 +53,8 @@ def build(request, writer) -> None:
         raise ValueError("MaskFormer requires an image batch of one on a single GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("maskformer does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("maskformer does not support max_prefill_tokens")
     if any(
         (
             request.video_num_frames is not None,

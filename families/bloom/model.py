@@ -308,6 +308,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("Bloom does not expose mixed-precision layer selection")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Bloom does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("bloom does not support max_prefill_tokens")
 
     parallel = ParallelConfig(
         tp_size=_positive_int(request.tensor_parallel_size, "tensor_parallel_size")

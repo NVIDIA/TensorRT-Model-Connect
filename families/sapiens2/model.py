@@ -306,6 +306,8 @@ def compile_engine(config, weights, verbose=False, debug=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("sapiens2 does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("sapiens2 does not support max_prefill_tokens")
     if (
         request.task != "keypoint_detection"
         or request.precision != "fp32"

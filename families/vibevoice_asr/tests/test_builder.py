@@ -86,6 +86,7 @@ def _request(**overrides):
         image_width=None,
         video_num_frames=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         graph_transform=None,
         max_sequence_length=None,
     )

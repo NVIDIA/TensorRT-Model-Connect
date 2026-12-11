@@ -215,7 +215,7 @@ def mock_build(tmp_path, monkeypatch):
         task="images_text_to_text", backend="trt", precision="bf16", max_batch_size=1,
         tensor_parallel_size=1, context_parallel_size=1, quantization=None, fp32_layers=[],
         dynamic_kv_cache=False, image_height=None, image_width=None, video_num_frames=None,
-        mtp_seq_len=None, model_dir=tmp_path, max_sequence_length=4096, verbose=False,
+        mtp_seq_len=None, max_prefill_tokens=None, model_dir=tmp_path, max_sequence_length=4096, verbose=False,
     )
     return file, config, request, vision
 

@@ -82,6 +82,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise NotImplementedError("olmo3 does not support dynamic_kv_cache")
     if request.fp32_layers or request.mtp_seq_len is not None:
         raise ValueError("Olmo 3 does not support FP32 layer selection or MTP")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("olmo3 does not support max_prefill_tokens")
     if request.quantization not in (None, "none"):
         raise ValueError("Olmo 3 does not support quantization")
     if any(value is not None for value in (request.image_height, request.image_width, request.video_num_frames)):

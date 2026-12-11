@@ -94,6 +94,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("voxtral FP8 quantization requires fp16 or bf16 precision")
     if request.dynamic_kv_cache:
         raise NotImplementedError("voxtral does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("voxtral does not support max_prefill_tokens")
     unsupported = {
         "image_height": request.image_height is not None,
         "image_width": request.image_width is not None,

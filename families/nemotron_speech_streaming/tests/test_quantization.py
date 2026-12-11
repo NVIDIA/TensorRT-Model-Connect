@@ -244,6 +244,7 @@ def test_build_requires_fp16_without_tensor_parallelism(tmp_path: Path) -> None:
     """FP8 builds refuse fp32 and tensor parallelism."""
     base = dict(
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         dynamic_kv_cache=False,
         image_height=None,
         image_width=None,

@@ -29,6 +29,7 @@ class BuildRequest:
     precision: str
     backend: str = "trt"
     max_sequence_length: int | None = None
+    max_prefill_tokens: ClassVar[int | None] = None
     image_height: ClassVar[int | None] = None
     image_width: ClassVar[int | None] = None
     video_num_frames: ClassVar[int | None] = None
@@ -83,6 +84,7 @@ def coerce_request(request: object) -> BuildRequest:
     if isinstance(request, BuildRequest):
         return request
     unsupported = {
+        "max_prefill_tokens": None,
         "mtp_seq_len": None,
         "image_height": None,
         "image_width": None,

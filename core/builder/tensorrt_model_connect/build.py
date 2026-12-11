@@ -23,6 +23,7 @@ from .graph_transform import GraphTransform, graph_transform
 
 
 _ID = re.compile(r"[a-z][a-z0-9_]*\Z")
+_INT32_MAX = 2**31 - 1
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,11 @@ class BuildRequest:
     # family-specific-knob-on-the-shared-request precedent as fp32_layers;
     # not yet wired to any CLI flag, same as fp32_layers.
     mtp_seq_len: int | None = None
+    # Most prompt tokens one engine launch processes; None selects the family default.
+    # Not a prompt-length limit: max_sequence_length still bounds the prompt, and a family
+    # that chunks prompts runs a longer one as several launches. Each family uses or rejects it.
+    # Last, so positional arguments of the earlier fields keep their meaning.
+    max_prefill_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if not self.precision:
@@ -63,6 +69,12 @@ class BuildRequest:
             raise ValueError("backend must be 'trt' or 'trt_rtx'")
         if self.max_sequence_length is not None and self.max_sequence_length < 1:
             raise ValueError("max_sequence_length must be positive")
+        if self.max_prefill_tokens is not None and (
+            isinstance(self.max_prefill_tokens, bool)
+            or not isinstance(self.max_prefill_tokens, int)
+            or not 1 <= self.max_prefill_tokens <= _INT32_MAX
+        ):
+            raise ValueError("max_prefill_tokens must be a positive int32")
         for field in ("image_height", "image_width", "video_num_frames"):
             value = getattr(self, field)
             if value is not None and value < 1:

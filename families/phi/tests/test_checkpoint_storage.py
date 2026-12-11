@@ -185,6 +185,7 @@ def test_build_passes_validated_precision_to_checkpoint_loader(tmp_path):
         quantization=None,
         fp32_layers=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         tensor_parallel_size=1,
     )
     with pytest.raises(StopAfterLoad):

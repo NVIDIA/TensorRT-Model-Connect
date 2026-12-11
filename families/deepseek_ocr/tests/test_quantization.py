@@ -339,6 +339,7 @@ def _request(tmp_path: Path, **overrides) -> SimpleNamespace:
         "backend": "trt",
         "dynamic_kv_cache": False,
         "mtp_seq_len": None,
+        "max_prefill_tokens": None,
         "task": "vision_language_generation",
         "precision": "fp16",
         "max_sequence_length": 64,

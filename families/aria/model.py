@@ -66,6 +66,8 @@ def build(request, writer) -> None:
         raise ValueError(f"aria supports only the trt backend, got {request.backend!r}")
     if request.dynamic_kv_cache:
         raise NotImplementedError("aria does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("aria does not support max_prefill_tokens")
     for name, value, supported in (
         ("image_height", request.image_height, None),
         ("image_width", request.image_width, None),

@@ -49,6 +49,7 @@ family's `model.py` and calls `build(request, writer)` once.
 | `--precision fp16\|bf16\|fp32` | Requested build precision; default is `fp32`. The family must support or reject it. |
 | `--backend trt\|trt_rtx` | Bundle backend identity; default is `trt`. |
 | `--max-sequence-length N` | Optional family-consumed sequence bound. |
+| `--max-prefill-tokens N` | Most prompt tokens one engine launch processes. It does not cap the prompt length. Default: the family's own limit. Families that have not adopted it reject it. |
 | `--image-height N`, `--image-width N` | Optional image build dimensions. |
 | `--video-num-frames N` | Optional video frame count. |
 | `--max-batch-size N` | Maximum build batch; default is `1`. |

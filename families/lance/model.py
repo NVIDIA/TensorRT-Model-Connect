@@ -232,6 +232,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one Lance vision-language bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Lance does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("lance does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("lance does not support dynamic_kv_cache")
 

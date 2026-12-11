@@ -68,6 +68,8 @@ def build(request, writer) -> None:
         or request.max_sequence_length is not None
     ):
         raise ValueError("HunyuanDiT uses the published diffusion and text profile")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("hunyuandit does not support max_prefill_tokens")
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("hunyuandit does not support dynamic_kv_cache")

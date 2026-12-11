@@ -769,6 +769,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one Chronos-Bolt bundle without shared model orchestration."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Chronos-Bolt does not support MTP speculative decoding")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("chronos_bolt does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("chronos_bolt does not support dynamic_kv_cache")
 

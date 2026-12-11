@@ -110,6 +110,8 @@ def build(request, writer):
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("llada2_moe does not support dynamic_kv_cache")
+    if request.max_prefill_tokens is not None:
+        raise NotImplementedError("llada2_moe does not support max_prefill_tokens")
     if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("llada2_moe requires FP32 text_generation with backend=trt")
     if (

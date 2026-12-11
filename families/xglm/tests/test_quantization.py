@@ -330,6 +330,7 @@ def _build_request(**updates):
         quantization="fp8",
         fp32_layers=None,
         mtp_seq_len=None,
+        max_prefill_tokens=None,
         verbose=False,
         backend="trt",
     )

@@ -334,6 +334,7 @@ def _request(path: Path, **overrides):
         "tensor_parallel_size": 1,
         "fp32_layers": (),
         "mtp_seq_len": None,
+        "max_prefill_tokens": None,
         "backend": "tensorrt",
         "verbose": False,
     }
