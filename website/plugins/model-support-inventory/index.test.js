@@ -199,6 +199,14 @@ test('family-only semantic switches preserve identity and use implemented comman
   }
 });
 
+test('lists image retrieval vectors with the retrieval command', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'image_to_retrieval_vectors');
+  const recipe = collectModelSupportInventory(root).taskRecipes.find((item) => item.task === 'image_to_retrieval_vectors');
+  assert.deepEqual(recipe.families[0].cliCommands, ['retrieve-embeddings']);
+});
+
 test('SDK-only Tasks do not invent CLI workloads or taxonomy links', (context) => {
   const root = repository();
   context.after(() => fs.rmSync(root, {recursive: true, force: true}));

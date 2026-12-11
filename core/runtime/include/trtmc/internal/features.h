@@ -235,6 +235,9 @@ struct TextPredictionPositionsToTokenScoresRequest {
     Span<const uint8_t> blocked_attention;
     Span<const uint64_t> prediction_positions;
 };
+struct ImageToRetrievalVectorsRequest {
+    ImageView image;
+};
 struct ImageToTokenFeaturesRequest {
     ImageView image;
 };
@@ -371,6 +374,16 @@ class ITextPredictionPositionsToTokenScores {
     virtual ~ITextPredictionPositionsToTokenScores() = default;
     virtual VocabularyScoresResult run(const TextPredictionPositionsToTokenScoresRequest&,
                                        ConfigView) = 0;
+};
+
+// All document retrieval vectors in the order emitted by the encoder, including any framing rows.
+// Matching query vectors can score this matrix using the checkpoint's retrieval rule.
+class IImageToRetrievalVectors {
+  public:
+    using TaskInterface = IImageToRetrievalVectors;
+    static constexpr std::string_view kTask = "image_to_retrieval_vectors";
+    virtual ~IImageToRetrievalVectors() = default;
+    virtual FloatMatrix run(const ImageToRetrievalVectorsRequest&, ConfigView) = 0;
 };
 
 class IImageToTokenFeatures {

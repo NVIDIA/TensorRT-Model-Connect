@@ -82,6 +82,7 @@ const TASKS = {
   text_entity_pair_to_relation_scores: ['Entity-pair relation scores', 'Natural Language Processing', null, null],
   text_to_replaced_token_scores: ['Replaced-token scores', 'Natural Language Processing', null, 'encode'],
   text_prediction_positions_to_token_scores: ['Selected-position token scores', 'Natural Language Processing', null, 'encode'],
+  image_to_retrieval_vectors: ['Image retrieval vectors', 'Computer Vision', 'feature-extraction', 'retrieve-embeddings'],
   image_to_token_features: ['Image token features', 'Computer Vision', 'image-feature-extraction', 'extract-features'],
   video_to_token_features: ['Video token features', 'Computer Vision', null, null],
   image_to_spatial_features: ['Spatial image features', 'Computer Vision', 'image-feature-extraction', 'extract-features'],
