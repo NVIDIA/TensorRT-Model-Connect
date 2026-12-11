@@ -15,6 +15,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/uchar.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -710,17 +711,33 @@ class BpeTokenizer final : public ITokenizer {
         int32_t added_id; /* -1 = normal */
     };
 
-    std::pair<int32_t, size_t> find_longest_added_token(const std::string& text, size_t pos) const {
-        int32_t best_id = -1;
-        size_t best_len = 0;
-        for (const auto& [content, id] : mAddedTokenPatterns) {
-            if (pos + content.size() <= text.size() && content.size() > best_len &&
-                text.compare(pos, content.size(), content) == 0) {
-                best_id = id;
-                best_len = content.size();
-            }
+    struct AddedToken {
+        std::string content;
+        int32_t id;
+        bool lstrip;
+    };
+
+    const AddedToken* find_longest_added_token(const std::string& text, size_t pos) const {
+        for (const auto& token : mAddedTokenPatterns) {
+            if (token.id >= 0 && !token.content.empty() &&
+                text.compare(pos, token.content.size(), token.content) == 0)
+                return &token;
         }
-        return {best_id, best_len};
+        return nullptr;
+    }
+
+    static void strip_token_whitespace(std::string& text) {
+        size_t end = text.size();
+        while (end > 0) {
+            size_t start = end - 1;
+            while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80)
+                --start;
+            const auto* cursor = text.data() + start;
+            if (!u_isUWhiteSpace(read_utf8(cursor, text.data() + end)))
+                break;
+            end = start;
+        }
+        text.resize(end);
     }
 
     std::vector<Segment> split_added_tokens(const std::string& text) const {
@@ -731,10 +748,14 @@ class BpeTokenizer final : public ITokenizer {
         }
         size_t pos = 0;
         while (pos < text.size()) {
-            auto [best_id, best_len] = find_longest_added_token(text, pos);
-            if (best_id >= 0) {
-                segments.push_back({text.substr(pos, best_len), best_id});
-                pos += best_len;
+            if (const auto* token = find_longest_added_token(text, pos)) {
+                if (token->lstrip && !segments.empty() && segments.back().added_id < 0) {
+                    strip_token_whitespace(segments.back().text);
+                    if (segments.back().text.empty())
+                        segments.pop_back();
+                }
+                segments.push_back({token->content, token->id});
+                pos += token->content.size();
             } else {
                 if (segments.empty() || segments.back().added_id >= 0) {
                     segments.push_back({"", -1});
@@ -1153,11 +1174,11 @@ class BpeTokenizer final : public ITokenizer {
             // matching during encode, matching HuggingFace's AddedToken behavior.
             // The special flag only controls decode filtering (mSpecialIds) and
             // post_processor BOS/EOS insertion.
-            mAddedTokenPatterns.push_back({content, id});
+            mAddedTokenPatterns.push_back({content, id, tok.value("lstrip", false)});
         }
         // Sort by length descending for longest-match-first
         std::sort(mAddedTokenPatterns.begin(), mAddedTokenPatterns.end(),
-                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+                  [](const auto& a, const auto& b) { return a.content.size() > b.content.size(); });
     }
 
     // Parse digit group size from regex pattern like \p{N}{1,3} → 3.
@@ -1521,7 +1542,7 @@ class BpeTokenizer final : public ITokenizer {
     int32_t mEosId = -1;
 
     // Non-special added tokens: matched before pre-tokenization (longest first)
-    std::vector<std::pair<std::string, int32_t>> mAddedTokenPatterns;
+    std::vector<AddedToken> mAddedTokenPatterns;
 
     bool mAddSpecialTokens = false;
     bool mUsePreTokenizer = true;

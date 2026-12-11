@@ -3,11 +3,16 @@
 
 """Compare the export wrapper with the upstream mixed-attention implementation."""
 
+from importlib.util import find_spec
+
 import pytest
 
 
 @pytest.mark.parametrize("with_images", [False, True])
 def test_mixed_attention_and_image_positions_match_upstream(with_images):
+    if find_spec("transformers.models.ultrabert") is None:
+        pytest.skip("requires the UltraBERT API from families/colultravbert/requirements.txt")
+
     import torch
     from transformers import UltrabertConfig, UltrabertModel
     from families.colultravbert.graph import EmbeddingGraph

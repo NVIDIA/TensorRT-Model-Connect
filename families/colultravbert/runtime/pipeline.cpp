@@ -13,6 +13,8 @@
 #include <stdexcept>
 namespace trtmc::colultravbert {
 namespace {
+constexpr size_t kMaxQueryBytes = 8192;
+
 std::vector<float> output(const TensorMap& values, const char* name, size_t count) {
     auto it = values.find(name);
     if (it == values.end() || !it->second.data || it->second.dtype != DType::kFloat32 ||
@@ -28,6 +30,8 @@ std::vector<float> output(const TensorMap& values, const char* name, size_t coun
 } // namespace
 std::vector<int32_t> query_tokens(const ITokenizer& tokenizer, const RuntimeConfig& config,
                                   std::string_view query) {
+    if (query.size() > kMaxQueryBytes)
+        throw std::invalid_argument("colultravbert query exceeds the 8192-byte input limit");
     for (unsigned char c : query)
         if (c > 127)
             throw std::invalid_argument("colultravbert currently accepts ASCII queries");
