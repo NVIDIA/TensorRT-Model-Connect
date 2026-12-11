@@ -5,6 +5,7 @@
   "hf_revision": "c5041d225cf951ff06900ab81a3c7d543c45e2ad",
   "task": "image_to_semantic_segmentation",
   "precision": "fp32",
+  "tensor_parallel_size": 1,
   "bundle": "pp-ocrv5-det.bundle",
   "testcases": [
     {
