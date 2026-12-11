@@ -44,12 +44,41 @@ def _checkpoint_shard(directory: Path, name: str) -> Path:
     raise ValueError(f"LFM2 MoE checkpoint shard escapes the selected checkpoint: {name!r}")
 
 
-def load_weights(directory, cfg):
+# Projection weights stored as bf16 in a bf16 build. The router, the short
+# convolution taps, the norms and the expert bias stay fp32.
+_BF16_SUFFIXES = (
+    ".self_attn.q_proj.weight",
+    ".self_attn.k_proj.weight",
+    ".self_attn.v_proj.weight",
+    ".self_attn.out_proj.weight",
+    ".conv.in_proj.weight",
+    ".conv.out_proj.weight",
+    ".feed_forward.w1.weight",
+    ".feed_forward.w2.weight",
+    ".feed_forward.w3.weight",
+)
+PRECISIONS = ("bf16", "fp32")
+
+
+def _is_bf16_weight(key):
+    return key == "model.embed_tokens.weight" or key.endswith(_BF16_SUFFIXES)
+
+
+def load_weights(directory, cfg, precision="fp32"):
+    """Checkpoint tensors in the graph layout.
+
+    In a bf16 build the projection weights, the embedding and the expert stacks are
+    ``np.uint16`` arrays holding the bf16 bits of the checkpoint; the rest is fp32.
+    """
+    import torch
     from safetensors import safe_open
 
+    if precision not in PRECISIONS:
+        raise ValueError(f"LFM2 MoE precision must be one of {PRECISIONS}, not {precision!r}")
+    bf16 = precision == "bf16"
     index = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
     # Pack original expert tensors directly into their graph layout. Avoid a
-    # second complete fp32 checkpoint while retaining every original tensor.
+    # second complete copy of the experts while retaining every original tensor.
     paths = {name: _checkpoint_shard(directory, name) for name in set(index.values())}
     with ExitStack() as stack:
         files = {
@@ -57,21 +86,29 @@ def load_weights(directory, cfg):
             for name, path in paths.items()
         }
 
-        def read(key):
-            return files[index[key]].get_tensor(key).float().numpy()
+        def read(key, sixteen=False):
+            tensor = files[index[key]].get_tensor(key)
+            if sixteen:
+                return tensor.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
+            return tensor.float().numpy()
 
-        weights = {key: read(key) for key in index if ".feed_forward.experts." not in key}
+        weights = {
+            key: read(key, bf16 and _is_bf16_weight(key))
+            for key in index
+            if ".feed_forward.experts." not in key
+        }
         experts, middle, width = (
             cfg["num_experts"],
             cfg["moe_intermediate_size"],
             cfg["hidden_size"],
         )
+        dtype = np.uint16 if bf16 else np.float32
         for layer in range(cfg["num_hidden_layers"]):
             if layer < cfg["num_dense_layers"]:
                 continue
             prefix = f"model.layers.{layer}.feed_forward.experts"
-            up = np.empty((experts, 2 * middle, width), dtype=np.float32)
-            down = np.empty((experts, width, middle), dtype=np.float32)
+            up = np.empty((experts, 2 * middle, width), dtype=dtype)
+            down = np.empty((experts, width, middle), dtype=dtype)
             for expert in range(experts):
                 for name, destination, shape in (
                     ("w1", up[expert, :middle], (middle, width)),
@@ -79,7 +116,7 @@ def load_weights(directory, cfg):
                     ("w2", down[expert], (width, middle)),
                 ):
                     key = f"{prefix}.{expert}.{name}.weight"
-                    value = read(key)
+                    value = read(key, bf16)
                     if value.shape != shape:
                         raise ValueError(
                             f"LFM2 MoE {key} has shape {value.shape}, expected {shape}"
@@ -92,11 +129,19 @@ def load_weights(directory, cfg):
     return weights
 
 
-def build_engine(weights, cfg, length, stream, verbose=False):
+def build_engine(weights, cfg, length, stream, verbose=False, *, precision="fp32"):
+    """Build the one-token decode engine.
+
+    ``precision`` ``bf16`` runs the projections, the experts and ``lm_head`` as bf16 GEMMs
+    (``weights`` from ``load_weights(..., "bf16")``); the residual stream, the norms, the
+    router, attention and the convolution/KV state stay fp32 in both precisions.
+    """
     import torch
     from transformers import Lfm2MoeConfig
     from transformers.models.lfm2_moe.modeling_lfm2_moe import Lfm2MoeRotaryEmbedding
 
+    if precision not in PRECISIONS:
+        raise ValueError(f"LFM2 MoE precision must be one of {PRECISIONS}, not {precision!r}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -108,10 +153,26 @@ def build_engine(weights, cfg, length, stream, verbose=False):
     )
     top = cfg["num_experts_per_tok"]
     middle = cfg["moe_intermediate_size"]
+    # TensorRT reads constant weights when the engine is built; keep them alive until then.
+    keep_alive = []
+    constants = {}
 
     def const(value):
+        if isinstance(value, np.ndarray) and value.dtype == np.uint16:
+            value = np.ascontiguousarray(value)
+            keep_alive.append(value)
+            data = trt.Weights(trt.bfloat16, value.ctypes.data, value.size)
+            return net.add_constant(value.shape, data).get_output(0)
         value = np.ascontiguousarray(value, dtype=np.float32)
-        return net.add_constant(value.shape, value).get_output(0)
+        keep_alive.append(value)
+        return net.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def weight(key):
+        """One constant per checkpoint array (the tied embedding and lm_head share one)."""
+        value = weights[key]
+        if id(value) not in constants:
+            constants[id(value)] = const(value)
+        return constants[id(value)]
 
     def op(a, b, kind):
         return net.add_elementwise(a, b, kind).get_output(0)
@@ -122,18 +183,23 @@ def build_engine(weights, cfg, length, stream, verbose=False):
     def mul(a, b):
         return op(a, b, trt.ElementWiseOperation.PROD)
 
+    def cast(x, dtype):
+        return x if x.dtype == dtype else net.add_cast(x, dtype).get_output(0)
+
     def reshape(x, shape):
         layer = net.add_shuffle(x)
         layer.reshape_dims = shape
         return layer.get_output(0)
 
-    def linear(x, key):
-        return net.add_matrix_multiply(
-            x,
-            trt.MatrixOperation.NONE,
-            const(weights[key + ".weight"]),
-            trt.MatrixOperation.TRANSPOSE,
+    def matmul(x, w):
+        """``x @ w^T`` in the type of ``w`` (fp32 or bf16), returned as fp32."""
+        product = net.add_matrix_multiply(
+            cast(x, w.dtype), trt.MatrixOperation.NONE, w, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
+        return cast(product, trt.float32)
+
+    def linear(x, key):
+        return matmul(x, weight(key + ".weight"))
 
     def norm(x, key):
         axis = len(x.shape) - 1
@@ -151,6 +217,33 @@ def build_engine(weights, cfg, length, stream, verbose=False):
     def silu(x):
         return mul(x, net.add_activation(x, trt.ActivationType.SIGMOID).get_output(0))
 
+    zeros = np.zeros(2, dtype=np.int32)
+    keep_alive.append(zeros)
+    zeros = net.add_constant((2,), trt.Weights(zeros)).get_output(0)
+
+    def expert_starts(expert_ids):
+        """Slice start ``(expert, 0, 0)`` of each selected expert, shared by both stacks."""
+        starts = []
+        for slot in range(top):
+            expert = net.add_slice(expert_ids, (slot,), (1,), (1,)).get_output(0)
+            starts.append(net.add_concatenation([expert, zeros]).get_output(0))
+        return starts
+
+    def selected(stack, starts):
+        """The selected experts ``[top, out, in]`` of a constant stack, one dynamic slice each.
+
+        Slices read only the chosen experts; a Gather over the stack is several times
+        slower for these large constants.
+        """
+        rows = []
+        for start in starts:
+            pick = net.add_slice(stack, (0, 0, 0), (1, *stack.shape[1:]), (1, 1, 1))
+            pick.set_input(1, start)
+            rows.append(pick.get_output(0))
+        joined = net.add_concatenation(rows)
+        joined.axis = 0
+        return joined.get_output(0)
+
     token = net.add_input("input_ids", trt.int32, (1,))
     position = net.add_input("position", trt.int32, (1,))
     indices = net.add_constant((length,), np.arange(length, dtype=np.int32)).get_output(0)
@@ -161,7 +254,9 @@ def build_engine(weights, cfg, length, stream, verbose=False):
         mul(net.add_cast(future, trt.float32).get_output(0), const(np.array([-1e9]))),
         (1, 1, 1, 1, length),
     )
-    hidden = net.add_gather(const(weights["model.embed_tokens.weight"]), token, 0).get_output(0)
+    hidden = cast(
+        net.add_gather(weight("model.embed_tokens.weight"), token, 0).get_output(0), trt.float32
+    )
     with torch.device("cpu"), torch.no_grad():
         rotary = Lfm2MoeRotaryEmbedding(Lfm2MoeConfig(**cfg))
         cosine, sine = rotary(
@@ -276,23 +371,13 @@ def build_engine(weights, cfg, length, stream, verbose=False):
             ),
             (top, 1, 1),
         )
-        up = net.add_gather(
-            const(weights[prefix + ".feed_forward.experts.gate_up"]), expert_ids, 0
-        ).get_output(0)
-        down = net.add_gather(
-            const(weights[prefix + ".feed_forward.experts.down"]), expert_ids, 0
-        ).get_output(0)
-        projected = net.add_matrix_multiply(
-            reshape(normal, (1, 1, width)),
-            trt.MatrixOperation.NONE,
-            up,
-            trt.MatrixOperation.TRANSPOSE,
-        ).get_output(0)
+        starts = expert_starts(expert_ids)
+        up = selected(weight(prefix + ".feed_forward.experts.gate_up"), starts)
+        down = selected(weight(prefix + ".feed_forward.experts.down"), starts)
+        projected = matmul(reshape(normal, (1, 1, width)), up)
         gate = net.add_slice(projected, (0, 0, 0), (top, 1, middle), (1, 1, 1)).get_output(0)
         value = net.add_slice(projected, (0, 0, middle), (top, 1, middle), (1, 1, 1)).get_output(0)
-        result = net.add_matrix_multiply(
-            mul(silu(gate), value), trt.MatrixOperation.NONE, down, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        result = matmul(mul(silu(gate), value), down)
         merged = net.add_reduce(mul(result, scores), trt.ReduceOperation.SUM, 1, False).get_output(
             0
         )
@@ -302,6 +387,7 @@ def build_engine(weights, cfg, length, stream, verbose=False):
     net.mark_output(logits)
     if not builder.build_serialized_network_to_stream(net, options, PlanWriter(stream)):
         raise RuntimeError("LFM2 MoE engine build failed")
+    keep_alive.clear()
 
 
 def build(request, writer):
@@ -310,7 +396,7 @@ def build(request, writer):
     if request.task != "text_continuation" or request.backend != "trt":
         raise ValueError("Lfm2Moe requires text_continuation with backend=trt")
     if (
-        request.precision != "fp32"
+        request.precision not in PRECISIONS
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -321,7 +407,9 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("Lfm2Moe supports one fp32 sequence with a fixed KV profile")
+        raise NotImplementedError(
+            "Lfm2Moe supports one bf16 or fp32 sequence with a fixed KV profile"
+        )
     directory = Path(request.model_dir)
     from transformers import Lfm2MoeConfig
 
@@ -365,7 +453,14 @@ def build(request, writer):
         raise ValueError("LFM2 MoE repetition penalty must be finite and positive")
     writer.set_header(family="lfm2_moe", task=request.task, backend=request.backend)
     with writer.open_section("model.plan") as section:
-        build_engine(load_weights(directory, cfg), cfg, length, section, request.verbose)
+        build_engine(
+            load_weights(directory, cfg, request.precision),
+            cfg,
+            length,
+            section,
+            request.verbose,
+            precision=request.precision,
+        )
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",

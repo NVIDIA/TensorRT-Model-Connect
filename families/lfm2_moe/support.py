@@ -6,5 +6,5 @@ describe = family_support(
     model_types=("lfm2_moe",),
     tasks=("text_continuation",),
     default_task="text_continuation",
-    default_precision="fp32",
+    default_precision="bf16",
 )
