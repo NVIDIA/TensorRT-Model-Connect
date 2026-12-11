@@ -27,6 +27,7 @@ class PerceptionModel final : public IModel,
                               public IImageBoxExemplarsToInstanceMasks,
                               public IStereoImagesToDisparity,
                               public IImagesToKeypointMatches,
+                              public IImageToRelativeDepth,
                               public IImageToMetricGeometry,
                               public IImageTextToBoxes,
                               public IBatchImageTextToBoxes,
@@ -57,6 +58,7 @@ class PerceptionModel final : public IModel,
                 *this, fields_for(IImageBoxExemplarsToInstanceMasks::kTask)),
             bind<IStereoImagesToDisparity>(*this, fields_for(IStereoImagesToDisparity::kTask)),
             bind<IImagesToKeypointMatches>(*this, fields_for(IImagesToKeypointMatches::kTask)),
+            bind<IImageToRelativeDepth>(*this),
             bind<IImageToMetricGeometry>(*this, fields_for(IImageToMetricGeometry::kTask)),
             bind<IImageTextToBoxes>(*this, fields_for(IImageTextToBoxes::kTask)),
             bind<IImageTextToPoints>(*this, fields_for(IImageTextToPoints::kTask)),
@@ -261,6 +263,22 @@ class PerceptionModel final : public IModel,
         if (mode_ == "missing_instance_boxes")
             result.boxes.clear();
         return result;
+    }
+    RelativeDepthResult run(const ImageToRelativeDepthRequest& request, ConfigView) override {
+        const auto& image = request.image;
+        FloatMatrix scores{{}, image.height, image.width};
+        // Vary the benchmark primary's map so its final receipt identifies the exact call.
+        const auto first =
+            first_pixel(image) + (mode_ == IImageToRelativeDepth::kTask ? ++depth_calls_ : 0);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(image.height) * image.width; ++i)
+            scores.values.push_back(first - static_cast<float>(i));
+        if (mode_ == "misaligned_depth")
+            std::swap(scores.rows, scores.columns);
+        if (mode_ == "nonfinite_depth")
+            scores.values[0] = std::numeric_limits<float>::quiet_NaN();
+        if (mode_ == "truncated_depth")
+            scores.values.pop_back();
+        return {std::move(scores)};
     }
     DisparityResult run(const StereoImagesToDisparityRequest& request, ConfigView config) override {
         (void)options(IStereoImagesToDisparity::kTask, config);
@@ -472,6 +490,7 @@ class PerceptionModel final : public IModel,
         }
         return out;
     }
+    unsigned depth_calls_{0};
     std::string mode_;
 };
 // Old-path protocol fixture, independent of the SDK implementation above.
