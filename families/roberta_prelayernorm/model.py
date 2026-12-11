@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -19,7 +20,10 @@ def load_weights(directory: Path) -> dict:
 
         return load_file(str(safe))
     import torch
+    from packaging.version import Version
 
+    if Version(torch.__version__) < Version("2.10"):
+        raise RuntimeError("roberta_prelayernorm .bin checkpoints require PyTorch 2.10 or newer")
     state = torch.load(directory / "pytorch_model.bin", map_location="cpu", weights_only=True)
     if not isinstance(state, dict) or not all(
         isinstance(key, str) and isinstance(value, torch.Tensor) for key, value in state.items()
@@ -193,6 +197,8 @@ def build(request, writer) -> None:
     token_json["model"].setdefault("type", "BPE")
     if token_json["model"]["type"] != "BPE":
         raise ValueError("roberta_prelayernorm requires its byte-level BPE tokenizer")
+    vocabulary = json.dumps(tokenizer.get_vocab(), sort_keys=True, separators=(",", ":"))
+    vocabulary_id = "sha256:" + hashlib.sha256(vocabulary.encode("utf-8")).hexdigest()
     writer.set_header(family="roberta_prelayernorm", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", build_engine(load_weights(directory), cfg, sequence_length,
                                                verbose=bool(request.verbose)))
@@ -204,5 +210,5 @@ def build(request, writer) -> None:
         "bos_token_id": tokenizer.bos_token_id,
         "eos_token_id": tokenizer.eos_token_id,
         "mask_token_id": tokenizer.mask_token_id,
-        "vocabulary_id": "andreasmadsen/efficient_mlm_m0.40",
+        "vocabulary_id": vocabulary_id,
     })

@@ -17,7 +17,7 @@
     {
       "name": "efficient-mlm-m040-fp32-multiple-masks",
       "premerge": true,
-      "prompt": "A <mask> in Montr\u00e9al serves <mask>."
+      "prompt": "A <mask> in Montr\u00e9al serves <mask>. \u0627\u060c \u05e9\u05dc\u05d5\u05dd! \u2003a"
     }
   ]
 }

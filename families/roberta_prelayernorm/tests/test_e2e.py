@@ -17,19 +17,33 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/efficient-mlm-m040-fp32.json").read_text())
 
+CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 
-def selected(config, case):
-    names = set()
-    for option in ("--e2e-model", "--e2e-testcase"):
-        for raw in config.getoption(option) or []:
-            names.update(value.strip() for value in raw.split(",") if value.strip())
+def selected(config, case_name):
+    models = {
+        name.strip()
+        for raw in config.getoption("--e2e-model") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
+    cases = {
+        name.strip()
+        for raw in config.getoption("--e2e-testcase") or []
+        for name in raw.split(",")
+        if name.strip()
+    }
     models_file = config.getoption("--e2e-models-file")
     if models_file:
-        names.update(line.strip() for line in Path(models_file).read_text().splitlines()
-                     if line.strip() and not line.lstrip().startswith("#"))
-    if not names and os.environ.get("TRTMC_E2E") == "1":
-        return True
-    return bool(names & {MANIFEST["family"], MANIFEST["name"], case["name"]})
+        models.update(
+            line.strip()
+            for line in Path(models_file).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+    if not models and not cases:
+        return os.environ.get("TRTMC_E2E") == "1"
+    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"]})) and (
+        not cases or case_name in cases
+    )
 
 
 @pytest.fixture(scope="module")
@@ -54,10 +68,11 @@ def bundle(checkpoint, tmp_path_factory):
     return target
 
 
-@pytest.mark.parametrize("case", MANIFEST["testcases"], ids=lambda case: case["name"])
-def test_official_checkpoint_e2e(case, request, tmp_path):
-    if not selected(request.config, case):
+@pytest.mark.parametrize("case_name", CASES)
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    if not selected(request.config, case_name):
         pytest.skip("real E2E requires an explicit selection")
+    case = CASES[case_name]
     checkpoint = request.getfixturevalue("checkpoint")
     bundle = request.getfixturevalue("bundle")
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
@@ -88,7 +103,7 @@ def test_official_checkpoint_e2e(case, request, tmp_path):
     assert [token["token_index"] for token in positions] == indices
     assert actual["shape"] == list(expected.shape)
     assert actual["score_kind"] == "logit"
-    assert actual["vocabulary_id"] == "andreasmadsen/efficient_mlm_m0.40"
+    assert actual["vocabulary_id"] == "sha256:7b9df36d82e876f9ad3278f91c4ce8190434b016281eb72f630517c7e8c47e34"
     native = np.asarray(actual["logits"]).reshape(expected.shape)
     record_evidence("reference", {"values": expected.tolist(), "positions": indices})
     record_evidence("thresholds", {"max_abs": 0.005, "cosine": 0.99999})
