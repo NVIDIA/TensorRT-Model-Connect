@@ -1,0 +1,59 @@
+{
+  "hf_id": "mlx-community/pixtral-12b-4bit",
+  "hf_revision": "710ad583fa02c1e57424a066abb5dee2ea5d1f7a",
+  "engine": {
+    "mlx": "0.32.4",
+    "mlx_vlm": "0.7.12",
+    "transformers": "5.20.2",
+    "backend": "CUDA 13",
+    "device": "NVIDIA GH200",
+    "platform": "aarch64"
+  },
+  "cases": {
+    "pixtral-mlx-cat": {
+      "inputs": {
+        "image": "fixtures/CAT.png",
+        "prompt": "Read the single word in the image.",
+        "image_first": true,
+        "max_new_tokens": 8
+      },
+      "image_sha256": "df0b45b456e7c4fd6f69dbd766be59c656c9d80e66d47c919f30e69b8a6ab6d7",
+      "output": {
+        "text": "CAT",
+        "token_ids": [
+          93480,
+          2
+        ]
+      }
+    },
+    "pixtral-mlx-dog-text-first": {
+      "inputs": {
+        "image": "fixtures/DOG.png",
+        "prompt": "Read the single word in the image.",
+        "image_first": false,
+        "max_new_tokens": 32
+      },
+      "image_sha256": "56ecdf6fc72b5dc7b7973393e7ff3fcd6fb4b03060330df3db03316e29e4e8ba",
+      "output": {
+        "text": "The image contains the word \"DOG\" written in uppercase letters.",
+        "token_ids": [
+          1784,
+          3937,
+          8688,
+          1278,
+          3541,
+          1429,
+          24151,
+          1071,
+          1034,
+          8360,
+          1294,
+          80796,
+          17597,
+          1046,
+          2
+        ]
+      }
+    }
+  }
+}

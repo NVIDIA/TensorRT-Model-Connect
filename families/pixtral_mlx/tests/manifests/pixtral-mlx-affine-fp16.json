@@ -6,7 +6,6 @@
   "hf_revision": "710ad583fa02c1e57424a066abb5dee2ea5d1f7a",
   "bundle": "pixtral-mlx.bundle",
   "precision": "fp16",
-  "reference_environment": "isolated",
   "tensor_parallel_size": 1,
   "testcases": [
     {

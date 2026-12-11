@@ -1,16 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Complete image-conditioned native generation against original MLX."""
+"""Complete native image-conditioned generation against pinned MLX output."""
 
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import pytest
 from tensorrt_model_connect import BuildRequest, build
-from tools.ci.environment import prepared_python
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
@@ -66,42 +65,30 @@ def bundle(checkpoint, tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def reference_launch():
-    interpreter = os.environ.get("TRTMC_PIXTRAL_MLX_REFERENCE_PYTHON")
-    environment = dict(os.environ, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
-    library_override = environment.get("TRTMC_PIXTRAL_MLX_REFERENCE_LIBRARY_PATH")
-    if not interpreter:
-        assert MANIFEST["reference_environment"] == "isolated"
-        interpreter = prepared_python(ROOT.parents[2], MANIFEST["family"], environment)
-        environment.pop("PYTHONPATH", None)
-        environment.pop("PYTHONHOME", None)
-        if sys.platform.startswith("linux") and not library_override:
-            # MLX searches beside its own wheel. In CI, pip can satisfy its CUDA
-            # dependencies from the base interpreter instead.
-            python_paths = subprocess.check_output(
-                [interpreter, "-I", "-c", "import json, sys; print(json.dumps(sys.path))"],
-                text=True,
-                env=environment,
-                timeout=30,
-            )
-            paths = [
-                str(directory)
-                for site in map(Path, json.loads(python_paths))
-                if site.is_absolute()
-                for directory in sorted((site / "nvidia").glob("*/lib"))
-                if directory.is_dir()
-            ]
-            if inherited := environment.get("LD_LIBRARY_PATH"):
-                paths.append(inherited)
-            if paths:
-                environment["LD_LIBRARY_PATH"] = os.pathsep.join(dict.fromkeys(paths))
-    if library_override:
-        environment["LD_LIBRARY_PATH"] = library_override
-    return interpreter, environment
+def recorded_reference():
+    reference = json.loads((ROOT / "fixtures/reference.json").read_text(encoding="utf-8"))
+    assert reference["hf_id"] == MANIFEST["hf_id"]
+    assert reference["hf_revision"] == MANIFEST["hf_revision"]
+    assert set(reference["cases"]) == {case["name"] for case in MANIFEST["testcases"]}
+    for case in MANIFEST["testcases"]:
+        row = reference["cases"][case["name"]]
+        assert row["inputs"] == {
+            key: case[key] for key in ("image", "prompt", "image_first", "max_new_tokens")
+        }
+        assert sha256((ROOT / case["image"]).read_bytes()).hexdigest() == row["image_sha256"]
+        assert row["output"]["text"] == case["expected_text"]
+        tokens = row["output"]["token_ids"]
+        assert 0 < len(tokens) <= case["max_new_tokens"] and tokens[-1] == 2
+    return reference
+
+
+def test_recorded_reference_contract(recorded_reference):
+    assert recorded_reference["engine"]["mlx"] == "0.32.4"
+    assert recorded_reference["engine"]["mlx_vlm"] == "0.7.12"
 
 
 @pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
-def test_official_checkpoint_e2e(case_name, request, tmp_path):
+def test_official_checkpoint_e2e(case_name, request, tmp_path, recorded_reference):
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     if not selected(request.config, case):
         pytest.skip("real E2E requires an explicit selection")
@@ -149,26 +136,32 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             timeout=300,
             env=native_env,
         )
-    interpreter, environment = request.getfixturevalue("reference_launch")
     with evidence_stage("reference"):
-        subprocess.run(
-            [
-                interpreter,
-                str(ROOT / "reference.py"),
-                str(directory),
-                str(image),
-                case["prompt"],
-                str(oracle_output),
-                str(case["max_new_tokens"]),
-                "1" if case["image_first"] else "0",
-            ],
-            check=True,
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-    actual, expected = json.loads(destination.read_text()), json.loads(oracle_output.read_text())
+        expected = recorded_reference["cases"][case_name]["output"]
+        interpreter = os.environ.get("TRTMC_PIXTRAL_MLX_REFERENCE_PYTHON")
+        if interpreter:
+            environment = dict(os.environ, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false")
+            if library_path := environment.get("TRTMC_PIXTRAL_MLX_REFERENCE_LIBRARY_PATH"):
+                environment["LD_LIBRARY_PATH"] = library_path
+            subprocess.run(
+                [
+                    interpreter,
+                    str(ROOT / "reference.py"),
+                    str(directory),
+                    str(image),
+                    case["prompt"],
+                    str(oracle_output),
+                    str(case["max_new_tokens"]),
+                    "1" if case["image_first"] else "0",
+                ],
+                check=True,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            assert json.loads(oracle_output.read_text()) == expected
+    actual = json.loads(destination.read_text())
     record_evidence(
         "thresholds",
         {
@@ -182,4 +175,12 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         assert actual == expected
         assert actual["token_ids"] and actual["token_ids"][-1] == 2
     record_evidence("native", {"output": str(destination)})
-    record_evidence("reference", {"output": str(oracle_output)})
+    record_evidence(
+        "reference",
+        {
+            "engine": recorded_reference["engine"],
+            "fixture": str(ROOT / "fixtures/reference.json"),
+            "live_replay": bool(interpreter),
+            "output": expected,
+        },
+    )
