@@ -19,17 +19,31 @@ MANIFEST = json.loads((ROOT / "manifests/ldm-text2im-large-256-fp32.json").read_
 
 
 def selected(config, case):
-    names = set()
-    for option in ("--e2e-model", "--e2e-testcase"):
-        for raw in config.getoption(option) or []:
-            names.update(value.strip() for value in raw.split(",") if value.strip())
+    models = {
+        value.strip()
+        for raw in config.getoption("--e2e-model") or []
+        for value in raw.split(",")
+        if value.strip()
+    }
+    cases = {
+        value.strip()
+        for raw in config.getoption("--e2e-testcase") or []
+        for value in raw.split(",")
+        if value.strip()
+    }
     models_file = config.getoption("--e2e-models-file")
     if models_file:
-        names.update(line.strip() for line in Path(models_file).read_text().splitlines()
-                     if line.strip() and not line.lstrip().startswith("#"))
-    return (not names and os.environ.get("TRTMC_E2E") == "1") or bool(
-        names & {MANIFEST["family"], MANIFEST["name"], case["name"]})
-
+        models.update(
+            line.strip()
+            for line in Path(models_file).read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        )
+    if not models and not cases:
+        return os.environ.get("TRTMC_E2E") == "1"
+    return (
+        (not models or bool(models & {MANIFEST["family"], MANIFEST["name"], case["name"]}))
+        and (not cases or case["name"] in cases)
+    )
 
 @pytest.fixture(scope="module")
 def checkpoint():
@@ -64,8 +78,9 @@ def reference(checkpoint):
     return pipeline
 
 
-@pytest.mark.parametrize("case", MANIFEST["testcases"], ids=lambda case: case["name"])
-def test_official_checkpoint_e2e(case, request, tmp_path):
+@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+def test_official_checkpoint_e2e(case_name, request, tmp_path):
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     if not selected(request.config, case):
         pytest.skip("real E2E requires an explicit selection")
     directory = request.getfixturevalue("checkpoint")

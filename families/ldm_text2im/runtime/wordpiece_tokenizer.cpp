@@ -377,15 +377,24 @@ class WordPieceTokenizer final : public ITokenizer {
         }
 
         std::vector<int32_t> ids;
+        std::vector<size_t> occurrences;
+        occurrences.reserve(mRawSpecialIds.size());
+        for (int32_t id : mRawSpecialIds)
+            occurrences.push_back(text.find(mIdToToken[id]));
+
         size_t start = 0;
         while (start < text.size()) {
             size_t next = std::string::npos;
             int32_t special_id = -1;
             size_t special_size = 0;
-            for (int32_t id : mRawSpecialIds) {
+            for (size_t index = 0; index < mRawSpecialIds.size(); ++index) {
+                const auto id = mRawSpecialIds[index];
                 const auto& token = mIdToToken[id];
-                const auto pos = text.find(token, start);
-                if (pos < next || (pos == next && token.size() > special_size)) {
+                auto& pos = occurrences[index];
+                if (pos < start)
+                    pos = text.find(token, start);
+                if (pos != std::string::npos &&
+                    (pos < next || (pos == next && token.size() > special_size))) {
                     next = pos;
                     special_id = id;
                     special_size = token.size();

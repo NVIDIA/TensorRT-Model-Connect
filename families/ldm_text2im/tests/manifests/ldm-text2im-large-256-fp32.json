@@ -6,7 +6,6 @@
   "hf_revision": "30de525ca11a880baea4962827fb6cb0bb268955",
   "bundle": "ldm-text2im-large-256-fp32.bundle",
   "precision": "fp32",
-  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "ldm-text2im-large-256-fp32",
