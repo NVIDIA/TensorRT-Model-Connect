@@ -231,6 +231,12 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
         if not path.is_file():
             continue
         result = compat.report(json.loads(path.read_text()))
+        original_path = out / ORIGINAL_REPORT
+        original_report = json.loads(original_path.read_text()) if original_path.is_file() else {}
+        is_smoke = any(
+            doc.get("mode") == "smoke" or (doc.get("verdict") or {}).get("category") in ("smoke-pass", "smoke-fail")
+            for doc in (result, original_report) if isinstance(doc, dict)
+        )
         model = compat.configuration(json.loads((out / "model.json").read_text()))
         if selection_cache is None and environment is None and result.get("performance_source") == "quality":
             from .benchmark_perf import refresh
@@ -249,7 +255,7 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
                     changed |= status != entry.get("status")
                     entry.update(status=status, reasons=reasons)
             result["verdict"] = judge.verdict(result, expected_suites=list(expected_suites(model)), expected_modes=0)
-            if result.get("mode") == "smoke":  # a smoke result stays a smoke result
+            if is_smoke:  # a smoke result stays a smoke result
                 result["verdict"] = smoke_verdict(result)
             preserve_original(out)
             result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT,
@@ -267,7 +273,7 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
                 fixed = {item.get("request") for item in result.get("performance", []) if item.get("gate", True)}
                 result["verdict"] = judge.verdict(result, expected_suites=list(expected_suites(model)),
                     expected_modes=0 if result.get("performance_source") == "quality" else len(fixed))
-                if result.get("mode") == "smoke":  # a smoke result stays a smoke result
+                if is_smoke:  # a smoke result stays a smoke result
                     result["verdict"] = smoke_verdict(result)
                 result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT}
                 write_report(out, result)
@@ -340,7 +346,7 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
         result["accuracy"] += missing_results(model, result["accuracy"], result.get("errors") or {})
         result["verdict"] = judge.verdict(result, expected_suites=list(expected_suites(model)),
                                           expected_modes=len(requests) if policy else 0)
-        if result.get("mode") == "smoke":  # a smoke result stays a smoke result
+        if is_smoke:  # a smoke result stays a smoke result
             result["verdict"] = smoke_verdict(result)
         preserve_original(out)
         result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT}

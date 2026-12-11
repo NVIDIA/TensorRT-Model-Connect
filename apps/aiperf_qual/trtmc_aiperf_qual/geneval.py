@@ -97,6 +97,34 @@ def all_frames(source):
     return [np.asarray(Image.open(path).convert("RGB")) for path in files]
 
 
+def inspect_source(source):
+    # Inspect raw image files BEFORE media_frames(), which normalizes PNGs via .convert("RGB") and would hide mode bugs.
+    files = [path for path in (source or {}).get("files") or [] if Path(path).is_file()]
+    if not files and source and source.get("dir"):
+        directory = Path(source["dir"])
+        if directory.is_dir():
+            files = [str(p) for p in sorted(directory.glob("output*"))
+                     if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}]
+    if files:
+        target = files[len(files) // 2]
+        try:
+            with Image.open(target) as raw:
+                size = [int(raw.width), int(raw.height)]
+                mode = str(raw.mode)
+                rgb = np.asarray(raw.convert("RGB"), dtype=np.float32)
+            return {"size": size, "mode": mode, "channel_std": [float(rgb[..., c].std()) for c in range(3)]}
+        except Exception:
+            pass
+    frames = media_frames(Path(source["dir"])) if source else []
+    if frames:
+        mid = np.asarray(frames[len(frames) // 2])
+        mode = "L" if mid.ndim == 2 else ("RGBA" if mid.shape[2] == 4 else "RGB")
+        rgb = np.asarray(Image.fromarray(mid).convert("RGB"), dtype=np.float32)
+        return {"size": [int(mid.shape[1]), int(mid.shape[0])], "mode": mode,
+                "channel_std": [float(rgb[..., c].std()) for c in range(3)]}
+    return {}
+
+
 def first_frame(source):
     # An image, or a video's middle frame.
     frames = all_frames(source)
@@ -160,11 +188,16 @@ for source, meta in json.load(open(items)):
         rows.append({"missing": True, "frames": 0, "motion": 0.0})
         continue
     rows.append({"passed": passed, "reason": reason, "frames": len(frames), "motion": motion(frames),
-                 "clip_t": clip_t(image, meta.get("prompt", ""))})
+                 "clip_t": clip_t(image, meta.get("prompt", "")), **inspect_source(source)})
 print(json.dumps(rows))
 """
 # A video counts as frozen when it changes less than this fraction of the native video between frames.
 MIN_MOTION_RATIO = 0.25
+# Maximum allowed single-prompt CLIP-T drop (0-100 scale) below native before failing even if the mean passes.
+DEFAULT_MAX_CLIP_T_DROP = 10.0
+# Minimum per-channel pixel std (0-255 scale) used to flag collapsed/solid candidate images against non-flat native ones.
+MIN_NATIVE_CHANNEL_STD = 2.0
+MIN_CANDIDATE_CHANNEL_STD = 1.0
 
 
 def _score(environment: Environment, check: Mapping[str, Any], items: Sequence[tuple[Mapping, Mapping]],
@@ -206,6 +239,9 @@ def run(environment: Environment, model: dict[str, Any], check: Mapping[str, Any
         item = {"suite": name, "metric": "precomputed_mean", "gate": dict(check.get("gate") or {"margin": 1.0})}
         entry = absolute.judge(item, problems, sides["candidate"], sides["native"])
         entry["benchmark"] = f"CLIP-T ({check['clip_model']})"
+        raw_drop = item["gate"].get("max_prompt_drop", DEFAULT_MAX_CLIP_T_DROP)
+        entry = apply_output_guards(entry, scored["candidate"], scored["native"],
+                                    max_clip_t_drop=None if raw_drop is None else float(raw_drop))
     else:  # the same initial noise on both sides: right/wrong per prompt, paired
         graded = {side: {"records": {"greedy": {index: {"passed": row["passed"], "unparsed": False, "actual": row["reason"]}
                                                 for index, row in enumerate(rows) if not row.get("missing")}},
@@ -213,11 +249,100 @@ def run(environment: Environment, model: dict[str, Any], check: Mapping[str, Any
         item = {"suite": name, "plugin": f"GenEval-style ({check['detector']} + CLIP colors)",
                 "endpoint": "image_generation", "gate": dict(check.get("gate") or {"margin": 5.0})}
         entry = absolute.judge(item, problems, graded["candidate"], graded["native"])
+        entry = apply_output_guards(entry, scored["candidate"], scored["native"])
     entry["native"] = {"backend": native_backend, "precision": native_precision, "mode": native_mode}
     entries = [entry]
     if any(row["frames"] > 1 for row in scored["native"]):  # videos: every one valid (frames, not frozen)
         entries.append(video_validity(name, problems, scored["candidate"], scored["native"]))
     return entries
+
+
+def image_integrity_failures(candidate: Sequence[Mapping[str, Any]],
+                             native: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Flag candidate images that are missing, wrong-sized, degraded in color mode, or channel-collapsed vs native."""
+    failures: list[dict[str, Any]] = []
+    for index, (mine, theirs) in enumerate(zip(candidate, native)):
+        if theirs.get("missing"):
+            continue
+        if mine.get("missing"):
+            failures.append({"sample_id": str(index), "explanation": "missing candidate image (native produced output)"})
+            continue
+        if mine.get("size") and theirs.get("size") and list(mine["size"]) != list(theirs["size"]):
+            failures.append({"sample_id": str(index),
+                             "explanation": f"size {list(mine['size'])} != native {list(theirs['size'])}"})
+            continue
+        if (mine.get("mode") and theirs.get("mode") == "RGB"
+                and str(mine["mode"]) not in {"RGB", "RGBA"}):
+            failures.append({"sample_id": str(index),
+                             "explanation": f"mode {mine['mode']} != native {theirs['mode']}"})
+            continue
+        mine_std = mine.get("channel_std")
+        native_std = theirs.get("channel_std")
+        if (isinstance(mine_std, Sequence) and isinstance(native_std, Sequence)
+                and len(mine_std) >= 3 and len(native_std) >= 3):
+            c_stds = [float(value) for value in mine_std[:3]]
+            n_stds = [float(value) for value in native_std[:3]]
+            if max(n_stds) >= MIN_NATIVE_CHANNEL_STD and max(c_stds) < MIN_CANDIDATE_CHANNEL_STD:
+                failures.append({
+                    "sample_id": str(index),
+                    "explanation": f"collapsed image (max channel std {max(c_stds):.2f} vs native {max(n_stds):.2f})",
+                })
+            else:
+                collapsed_channels = [
+                    ch for ch in range(3)
+                    if n_stds[ch] >= MIN_NATIVE_CHANNEL_STD and c_stds[ch] < MIN_CANDIDATE_CHANNEL_STD
+                ]
+                if collapsed_channels:
+                    failures.append({
+                        "sample_id": str(index),
+                        "explanation": (f"channel collapse on channel(s) {collapsed_channels} "
+                                        f"(candidate std {c_stds} vs native {n_stds})"),
+                    })
+    return failures
+
+
+def clip_t_drop_failures(candidate: Sequence[Mapping[str, Any]], native: Sequence[Mapping[str, Any]],
+                         max_drop: float) -> list[dict[str, Any]]:
+    """Flag individual prompts whose CLIP-T drops more than ``max_drop`` below the paired native output."""
+    failures: list[dict[str, Any]] = []
+    for index, (mine, theirs) in enumerate(zip(candidate, native)):
+        if mine.get("missing") or theirs.get("missing"):
+            continue
+        if "clip_t" not in mine or "clip_t" not in theirs:
+            continue
+        drop = float(theirs["clip_t"]) - float(mine["clip_t"])
+        if drop > max_drop:
+            failures.append({
+                "sample_id": str(index),
+                "explanation": (f"CLIP-T dropped {drop:.2f} "
+                                f"({float(mine['clip_t']):.2f} vs native {float(theirs['clip_t']):.2f}, "
+                                f"max {max_drop:.2f})"),
+            })
+    return failures
+
+
+def apply_output_guards(entry: Mapping[str, Any], candidate: Sequence[Mapping[str, Any]],
+                        native: Sequence[Mapping[str, Any]], *,
+                        max_clip_t_drop: float | None = None) -> dict[str, Any]:
+    """Attach output-integrity and optional per-prompt CLIP-T drop guards so mean scores cannot hide bad images."""
+    updated = {**entry, "gate": dict(entry.get("gate") or {}), "metrics": dict(entry.get("metrics") or {})}
+    if max_clip_t_drop is not None:
+        updated["gate"]["max_prompt_drop"] = float(max_clip_t_drop)
+    count = max(len(native), len(candidate), int(updated.get("expected_samples") or 0))
+    integrity = image_integrity_failures(candidate, native)
+    drops = clip_t_drop_failures(candidate, native, float(max_clip_t_drop)) if max_clip_t_drop is not None else []
+    guard_reasons: list[str] = []
+    if integrity:
+        guard_reasons.append(f"{len(integrity)} of {count} images failed output integrity checks")
+    if drops:
+        guard_reasons.append(f"{len(drops)} of {count} prompts exceeded CLIP-T drop limit ({max_clip_t_drop:g})")
+    if not guard_reasons:
+        return updated
+    updated["metrics"]["guard_reasons"] = guard_reasons
+    updated["failures"] = [*list(updated.get("failures") or []), *integrity, *drops][:10]
+    if updated.get("status") != "error":
+        updated["status"], updated["reasons"] = absolute.status(updated)
+    return updated
 
 
 def video_validity(name: str, problems: Sequence[Mapping[str, Any]], candidate: Sequence[Mapping[str, Any]],
