@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pinned DAC checkpoint through the native abstract multimodal Task."""
+"""Pinned DAC checkpoint through native and public audio codec Tasks."""
 
 import gc
 import json
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import uuid
+import wave
 
 import numpy as np
 import pytest
@@ -55,8 +56,6 @@ def checkpoint():
 
 
 def fixtures(case):
-    import wave
-
     lengths = case["sample_lengths"]
     rate = case["sample_rate"]
     t = np.arange(lengths[0], dtype=np.float64) / rate
@@ -85,8 +84,6 @@ def fixtures(case):
 
 
 def write_pcm16(path, audio, rate):
-    import wave
-
     with wave.open(str(path), "wb") as file:
         file.setnchannels(1)
         file.setsampwidth(2)
@@ -155,22 +152,44 @@ def reference(root, audio, case, tmp_path):
     return results
 
 
+def native_paths():
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    configured = (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK)
+    helper = native_build / "dac_e2e"
+    targets = [helper.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime and (runtime / "trtmc").is_file():
+        binary = runtime / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if configured:
+        command = ["cmake", "--build", str(native_build), "--target", *targets]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
+    for exe in (binary, helper):
+        assert exe.is_file() and os.access(exe, os.X_OK), f"missing native executable: {exe}"
+    return runtime, binary, helper
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.dac.tests.math_check import check_stages
 
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
-    check_stages()
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    command = ["cmake", "--build", str(native_build), "--target", "dac_e2e"]
     with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": command})
-        subprocess.run(command, check=True, timeout=1800)
-    binary = os.environ.get("TRTMC_BINARY", str(runtime / "trtmc"))
+        runtime, binary, helper = native_paths()
+    check_stages()
+    root = checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_dac.so").is_file()
     audio = fixtures(case)
+    with wave.open(str(Path(__file__).parent / case["audio_path"])) as first_wav:
+        assert first_wav.getnchannels() == 1 and first_wav.getframerate() == case["sample_rate"]
+        benchmark_input = np.frombuffer(first_wav.readframes(first_wav.getnframes()), dtype="<i2")
+    np.testing.assert_array_equal(benchmark_input.astype(np.float32) / 32768, audio[0])
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
         "checkpoint",
@@ -204,12 +223,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(native_build / "dac_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(helper), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", {"argv": command})
     assert len(actual) == len(expected) and actual[0] == actual[-1]
     for observed, wanted, values in zip(actual, expected, audio):
+        assert case["tested_tasks"] == [observed["decoder_task"]]
         assert observed["codes"] == wanted["codes"]
         assert (
             observed["codebooks"] == case["codebooks"]
@@ -232,7 +252,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     write_pcm16(wav, audio[0], case["sample_rate"])
     with evidence_stage("cli"):
         command = [
-            binary,
+            str(binary),
             "encode-audio",
             str(bundle),
             "--runtime-root",
@@ -248,7 +268,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         assert payload["codec_id"] == actual[0]["codec_id"]
         record_evidence("commands", {"argv": command})
         command = [
-            binary,
+            str(binary),
             "decode-audio",
             str(bundle),
             "--runtime-root",

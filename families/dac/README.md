@@ -14,8 +14,13 @@ straight-through arithmetic. Decoding reconstructs the waveform from integer
 codebooks. TensorRT executes all neural math, without custom GPU kernels or
 Torch inference in the native runtime.
 
-The generic native `IAudioCodec` Task carries PCM format, codebook-major integer
-indices, original audio frame count, and an opaque codec/profile identity.
+C11 and C++17 clients call `audio_to_codec_tokens` to encode interleaved float32 PCM and
+`codec_tokens_to_audio` to decode the returned packet. The default is nine codebooks, and
+`num_codebooks=9` selects the same profile explicitly. The packet carries the PCM format,
+codebook-major integer indices, original audio frame count and opaque codec identity. Its
+encoded result owns the packet storage. Keep that result alive while passing its packet to the
+decoder. The runtime also loads earlier `audio_codec` bundles with a valid bundle-specific
+identity and retains their native `IAudioCodec` interface.
 The family validates identity, rate, channels, dimensions, length and every
 index before decoding. Returned token and waveform vectors own their storage.
 

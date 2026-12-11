@@ -115,6 +115,8 @@ const TASKS = {
 
   text_to_audio: ['Text to audio', 'Audio', null, 'generate-audio'],
   audio_codebook_tokens_to_audio: ['Audio codebook tokens to audio', 'Audio', null, null],
+  audio_to_codec_tokens: ['Audio to codec tokens', 'Audio', null, 'encode-audio'],
+  codec_tokens_to_audio: ['Codec tokens to audio', 'Audio', null, 'decode-audio'],
   text_audio_token_history_to_audio: ['Text and audio-token history to audio', 'Audio', null, null],
   batch_text_audio_token_history_to_audio: ['Batch text and audio-token history to audio', 'Audio', null, null],
   text_to_speech: ['Text to speech', 'Audio', 'text-to-speech', 'generate-audio'],
@@ -304,12 +306,24 @@ function profileFromManifest(repoRoot, family, filePath) {
   if (!task) throw new Error(`${filePath} declares unknown task ${manifest.task}`);
   const tasks = new Set([manifest.task]);
   for (const testcase of Array.isArray(manifest.testcases) ? manifest.testcases : []) {
-    if (!Object.hasOwn(testcase, 'selected_task')) continue;
-    const selected = testcase.selected_task;
-    if (typeof selected !== 'string' || !Object.hasOwn(TASKS, selected)) {
-      throw new Error(`${filePath} declares unknown selected_task ${selected}`);
+    if (Object.hasOwn(testcase, 'selected_task')) {
+      const selected = testcase.selected_task;
+      if (typeof selected !== 'string' || !Object.hasOwn(TASKS, selected)) {
+        throw new Error(`${filePath} declares unknown selected_task ${selected}`);
+      }
+      tasks.add(selected);
     }
-    tasks.add(selected);
+    if (Object.hasOwn(testcase, 'tested_tasks')) {
+      if (!Array.isArray(testcase.tested_tasks)) {
+        throw new Error(`${filePath} tested_tasks must be an array of Task IDs`);
+      }
+      for (const tested of testcase.tested_tasks) {
+        if (typeof tested !== 'string' || !Object.hasOwn(TASKS, tested)) {
+          throw new Error(`${filePath} declares unknown tested_tasks entry ${tested}`);
+        }
+        tasks.add(tested);
+      }
+    }
   }
   if (typeof manifest.precision !== 'string' || !Number.isInteger(manifest.tensor_parallel_size)) {
     throw new Error(`${filePath} must declare precision and tensor_parallel_size`);

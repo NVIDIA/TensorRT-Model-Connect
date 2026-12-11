@@ -481,6 +481,8 @@ tasks:
     performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
   audio_codebook_tokens_to_audio:
     performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
+  audio_to_codec_tokens:
+    performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
   audio_codec:
     performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
   video_classification:

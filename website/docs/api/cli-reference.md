@@ -117,7 +117,9 @@ Common load options are:
 | Numeric tasks | `solve --branch F32 [--trunk F32]`, `forecast --input F32 [--mask F32]` |
 | Robotics and world models | `control --image PATH --state F32`, `generate-world --prompt TEXT --image PATH --output DIR` |
 
-Audio codec bundles expose the native `IAudioCodec` Task. Encoding preserves
+For a migrated codec, `encode-audio` calls the public `audio_to_codec_tokens`
+Task and `decode-audio` calls `codec_tokens_to_audio`. Bundles with the
+legacy `audio_codec` primary Task use `IAudioCodec`. Encoding preserves
 interleaved PCM channel and sample-rate metadata and returns codebook-major
 integer indices. The JSON payload also carries the original audio frame count
 before padding and an opaque codec/profile identity. Decoding passes these

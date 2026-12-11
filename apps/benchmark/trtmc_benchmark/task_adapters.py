@@ -99,6 +99,7 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "audio_video_text_to_text": ("generate", 1, 10),
     "speech_session": ("speech_session", 1, 5),
     "audio_codec": ("codec_audio", 10, 100),
+    "audio_to_codec_tokens": ("codec_audio", 10, 100),
     "video_segmentation": ("segment_video", 1, 10),
     "video_classification": ("classify_video", 10, 100),
     "image_video_text_to_text": ("generate", 1, 10),
@@ -661,11 +662,14 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             "seed": int(case.get("seed", 0)),
             "tail_frames": int(_inputs(case).get("tail_frames", -1)),
         }
-    if task == "audio_codec":
+    if task in {"audio_codec", "audio_to_codec_tokens"}:
         req: dict[str, Any] = {}
-        if _explicit(case, "audio_path", "test_input_audio", "audio",
-                     "speech_source_relative_path") is not _MISSING:
-            req["audio_path"] = _audio_path(case, root)
+        aliases = ("audio_path", "test_input_audio", "audio", "speech_source_relative_path")
+        audio = _explicit(case, *aliases)
+        if audio is not _MISSING:
+            if not isinstance(audio, str) or not audio:
+                raise BenchmarkError("audio_path must name a benchmark asset")
+            req["audio_path"] = str(_asset(audio, root))
         codebooks = _explicit(case, "num_codebooks", "codebooks")
         if codebooks is not _MISSING:
             req["num_codebooks"] = int(codebooks)
