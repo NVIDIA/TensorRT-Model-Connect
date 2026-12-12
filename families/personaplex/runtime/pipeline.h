@@ -16,6 +16,8 @@
 #include "families/personaplex/runtime/speech_generation_policy.h"
 #include "families/personaplex/runtime/speech_performance.h"
 #include "families/personaplex/runtime/speech_runtime_plan.h"
+#include "trtmc/internal/audio.h"
+#include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
@@ -34,7 +36,9 @@ struct SpeechTemporalDeviceOutput {
     DType hidden_dtype{DType::kFloat32};
 };
 
-class SpeechPipeline final : public ISpeechToSpeech {
+class SpeechPipeline final : public internal::IModel,
+                             public ISpeechToSpeech,
+                             public internal::ISpeechToSpeechResponse {
   public:
     SpeechPipeline(std::unique_ptr<ITrtModule> mimi_encoder, std::unique_ptr<ITrtModule> temporal,
                    std::unique_ptr<PersonaplexInferenceState> temporal_state,
@@ -44,6 +48,13 @@ class SpeechPipeline final : public ISpeechToSpeech {
                    cudaStream_t stream, std::string model_id_str = "");
 
     ~SpeechPipeline() override;
+
+    const char* task() const noexcept override {
+        return internal::ISpeechToSpeechResponse::kTask.data();
+    }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    internal::AudioResult run(const internal::SpeechToSpeechResponseRequest&,
+                              internal::ConfigView) override;
 
     AudioResult speak(const float* audio_in, int32_t num_samples,
                       const SpeechToSpeechConfig& cfg = {}, int32_t input_sample_rate = 0) override;

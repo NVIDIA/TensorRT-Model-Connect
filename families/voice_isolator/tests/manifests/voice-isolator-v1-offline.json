@@ -1,0 +1,25 @@
+{
+  "name": "voice-isolator-v1-offline",
+  "hf_id": "inworld/voice-isolator",
+  "hf_revision": "9b0285b3fe8403aa8e2f1dbb2165a80a4294c970",
+  "checkpoint_config": {
+    "safetensors_file": "denoiser.safetensors",
+    "metadata_key": "config"
+  },
+  "family": "voice_isolator",
+  "task": "audio_to_audio",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "bundle": "voice-isolator-v1-offline.bundle",
+  "testcases": [{
+    "name": "voice-isolator-v1-offline-fp32",
+    "premerge": true,
+    "reference_precision": "fp32",
+    "sample_rate": 48000,
+    "samples": 384000,
+    "waveform_atol": 0.0005,
+    "waveform_rtol": 0.0001,
+    "minimum_snr_db": 50.0
+  }]
+}

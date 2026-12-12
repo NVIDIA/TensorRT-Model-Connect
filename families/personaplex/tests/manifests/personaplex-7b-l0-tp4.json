@@ -9,7 +9,7 @@
   ],
   "bundle": "personaplex-7b-l0-tp4.bundle",
   "family": "personaplex",
-  "task": "speech_to_speech",
+  "task": "speech_to_speech_response",
   "testcases": [
     {
       "name": "personaplex-7b-l0-tp4",

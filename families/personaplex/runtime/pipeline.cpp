@@ -27,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -58,6 +59,22 @@ int32_t output_width(const ITrtModule& module, const char* name) {
 
 bool speech_is_sampling_enabled(const SpeechConfig& config) {
     return config.depth_temperature > 0.0F && config.depth_top_k > 0;
+}
+
+const internal::ConfigField kSpeechResponseFields[] = {
+    {"max_new_tokens", internal::ConfigKind::I64, internal::ConfigValue{std::int64_t{128}},
+     "Maximum generated audio frames"},
+    {"tail_frames", internal::ConfigKind::I64, internal::ConfigValue{std::int64_t{0}},
+     "Input tail frames appended before generation"},
+};
+
+std::int32_t speech_config_integer(internal::ConfigView supplied, std::string_view name) {
+    const auto value = *internal::config_get<std::int64_t>(supplied, kSpeechResponseFields, name);
+    if (value < std::numeric_limits<std::int32_t>::min() ||
+        value > std::numeric_limits<std::int32_t>::max())
+        throw internal::ConfigError("PersonaPlex config integer is out of range: " +
+                                    std::string(name));
+    return static_cast<std::int32_t>(value);
 }
 
 } // namespace
@@ -123,6 +140,37 @@ SpeechPipeline::SpeechPipeline(std::unique_ptr<ITrtModule> mimi_encoder,
 }
 
 SpeechPipeline::~SpeechPipeline() = default;
+
+std::vector<internal::TaskInstance> SpeechPipeline::task_bindings() {
+    return {internal::bind<internal::ISpeechToSpeechResponse>(*this, kSpeechResponseFields)};
+}
+
+internal::AudioResult SpeechPipeline::run(const internal::SpeechToSpeechResponseRequest& request,
+                                          internal::ConfigView supplied) {
+    internal::validate_config(kSpeechResponseFields, supplied);
+    if (request.audio.channels != 1 || request.audio.samples.empty() ||
+        request.audio.samples.size() >
+            static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+        throw internal::ConfigError(
+            "PersonaPlex requires nonempty mono audio within the runtime limit");
+    const auto sample_rate =
+        request.audio.sample_rate.value_or(static_cast<std::uint32_t>(config_.sample_rate));
+    if (sample_rate == 0 ||
+        sample_rate > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))
+        throw internal::ConfigError("PersonaPlex input sample rate is out of range");
+
+    SpeechToSpeechConfig config;
+    config.max_new_tokens = speech_config_integer(supplied, "max_new_tokens");
+    config.tail_frames = speech_config_integer(supplied, "tail_frames");
+    auto generated =
+        speak(request.audio.samples.data(), static_cast<std::int32_t>(request.audio.samples.size()),
+              config, static_cast<std::int32_t>(sample_rate));
+    internal::AudioResult result;
+    result.samples = std::move(generated.samples);
+    result.sample_rate = static_cast<std::uint32_t>(generated.sample_rate);
+    result.channels = 1;
+    return result;
+}
 
 // ---------------------------------------------------------------------------
 // Mimi Encoder: audio waveform -> codec tokens

@@ -351,6 +351,30 @@ def test_task_sdk_migrations_keep_their_tasks_qualification():
     assert rerank["performance"]["output_grader"] == "parity_scores"
 
 
+def test_speech_to_speech_response_has_an_independent_accuracy_suite():
+    import yaml
+
+    from trtmc_aiperf_qual.config import CONFIG_ROOT
+
+    config = yaml.safe_load((CONFIG_ROOT / "tasks.yaml").read_text())
+    tasks = config["tasks"]
+    benchmarks = config["benchmarks"]
+    assert "speech_to_speech" not in tasks
+    assert tasks["speech_to_speech_response"]["absolute"] == ["speech_response_parity"]
+    response = benchmarks["speech_response_parity"]
+    speech = benchmarks["speech_parity"]
+    assert response is not speech
+    assert response["suite"] != speech["suite"]
+    assert {key: value for key, value in response.items() if key != "suite"} == {
+        key: value for key, value in speech.items() if key != "suite"
+    }
+    from trtmc_aiperf_qual.models import resolve_model
+
+    profile = resolve_model("personaplex-7b", _environment())
+    assert profile["task"] == "speech_to_speech_response"
+    assert [item["suite"] for item in profile["absolute"]] == ["voicebench-openbookqa"]
+
+
 def test_image_to_boxes_keeps_coco_without_the_threshold_its_tasks_do_not_declare():
     """The Task SDK detection families fix their score threshold in the bundle and reject a score_threshold config
     (422): image_to_boxes keeps COCO mAP and the box parity, and no longer sends the suite's threshold."""

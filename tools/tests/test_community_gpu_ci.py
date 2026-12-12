@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -93,6 +94,257 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
     assert plan.family == "alpha"
     assert plan.testcases == ("alpha-local", "alpha-smoke")
     assert plan.checkpoints == (("example/alpha", "a" * 40),)
+
+
+def test_shared_staging_rejects_missing_config(tmp_path: Path, monkeypatch) -> None:
+    _family(
+        tmp_path,
+        "alpha",
+        [
+            {
+                "family": "alpha",
+                "hf_id": "example/alpha",
+                "testcases": [{"name": "alpha-smoke", "premerge": True}],
+            }
+        ],
+    )
+    revision_value = "a" * 40
+    snapshot = tmp_path / revision_value
+    snapshot.mkdir()
+
+    class FakeApi:
+        def model_info(self, _repo_id, revision=None):
+            assert revision is None
+            return SimpleNamespace(sha=revision_value)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(HfApi=FakeApi, snapshot_download=lambda **_kwargs: str(snapshot)),
+    )
+    plan = community_gpu_ci.family_plan(tmp_path, "alpha")
+    cache_dir = tmp_path / "cache"
+    with pytest.raises(CiError, match="no config.json or model_index.json"):
+        community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
+    (snapshot / "config.json").write_text("{}\n", encoding="utf-8")
+    staged = community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
+    assert staged[0]["path"] == str(snapshot)
+    community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)
+    revision_value = "b" * 40
+    with pytest.raises(CiError, match="revision changed"):
+        community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
+
+
+def test_shared_staging_accepts_config_in_pinned_snapshot(tmp_path: Path) -> None:
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / "config.json").write_text("{}", encoding="utf-8")
+    plan = community_gpu_ci.FamilyPlan("alpha", ("alpha-smoke",), (("example/alpha", "a" * 40),))
+    staged = (
+        {
+            "family": "alpha",
+            "repo_id": "example/alpha",
+            "requested_revision": "a" * 40,
+            "resolved_revision": "a" * 40,
+            "path": str(snapshot),
+        },
+    )
+
+    result = community_gpu_ci._stage_checkpoints((plan,), staged, tmp_path / "cache")
+
+    assert result[0]["path"] == str(snapshot)
+    assert (Path(result[0]["path"]) / "config.json").is_file()
+
+
+def test_data_checkpoint_config_contract_prepares_config_before_shared_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _family(
+        tmp_path,
+        "alpha",
+        [
+            {
+                "family": "alpha",
+                "hf_id": "example/alpha",
+                "checkpoint_config": {
+                    "safetensors_file": "weights/model.safetensors",
+                    "metadata_key": "config",
+                },
+                "testcases": [{"name": "alpha", "premerge": True}],
+            }
+        ],
+    )
+    revision = "a" * 40
+    snapshot = tmp_path / revision
+    weights = snapshot / "weights"
+    weights.mkdir(parents=True)
+
+    class FakeApi:
+        def model_info(self, _repo_id: str, revision: str | None):
+            assert revision is None
+            return SimpleNamespace(sha="a" * 40)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(HfApi=FakeApi, snapshot_download=lambda **_kwargs: str(snapshot)),
+    )
+    config = {"architectures": ["TestModel"]}
+    header = json.dumps(
+        {
+            "__metadata__": {"config": json.dumps(config)},
+            "weight": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]},
+        }
+    ).encode()
+    (weights / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+    plan = community_gpu_ci.family_plan(tmp_path, "alpha")
+
+    cache_dir = tmp_path / "hf" / "hub"
+    staged = community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
+    first = community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)[0]
+    second = community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)[0]
+
+    first_path = Path(first["path"])
+    second_path = Path(second["path"])
+    assert first_path != second_path
+    assert json.loads((first_path / "config.json").read_text()) == config
+    assert (first_path / "weights/model.safetensors").resolve() == (
+        weights / "model.safetensors"
+    ).resolve()
+    assert json.loads((second_path / "config.json").read_text()) == config
+    assert first["resolved_revision"] == second["resolved_revision"] == "a" * 40
+    assert not (snapshot / "config.json").exists()
+
+
+def test_checkpoint_config_accepts_hugging_face_blob_symlink(tmp_path: Path) -> None:
+    repository_cache = tmp_path / "models--example--alpha"
+    snapshot = repository_cache / "snapshots" / ("a" * 40)
+    blobs = repository_cache / "blobs"
+    snapshot.mkdir(parents=True)
+    blobs.mkdir()
+    config = {"architectures": ["TestModel"]}
+    header = json.dumps(
+        {
+            "__metadata__": {"config": json.dumps(config)},
+            "weight": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]},
+        }
+    ).encode()
+    blob = blobs / "safe-hash"
+    blob.write_bytes(struct.pack("<Q", len(header)) + header)
+    (snapshot / "model.safetensors").symlink_to(Path("../../blobs/safe-hash"))
+
+    overlay = community_gpu_ci._materialize_checkpoint_config(
+        snapshot, "model.safetensors", "config", tmp_path / "overlays", "test"
+    )
+
+    assert json.loads((overlay / "config.json").read_text()) == config
+    assert (overlay / "model.safetensors").resolve() == blob.resolve()
+
+
+def test_checkpoint_config_rejects_symlink_outside_snapshot_cache(tmp_path: Path) -> None:
+    repository_cache = tmp_path / "models--example--alpha"
+    snapshot = repository_cache / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    external = tmp_path / "external.safetensors"
+    external.write_bytes(b"not a safe cache blob")
+    (snapshot / "model.safetensors").symlink_to(external)
+
+    with pytest.raises(CiError, match="outside the pinned snapshot cache"):
+        community_gpu_ci._materialize_checkpoint_config(
+            snapshot, "model.safetensors", "config", tmp_path / "overlays", "test"
+        )
+
+
+def test_generic_family_staging_and_environment_contract(tmp_path: Path) -> None:
+    _family(
+        tmp_path,
+        "alpha",
+        [
+            {
+                "family": "alpha",
+                "hf_id": "example/alpha",
+                "testcases": [{"name": "alpha-smoke", "premerge": True}],
+            }
+        ],
+    )
+    revision = "a" * 40
+    snapshot = tmp_path / revision
+    snapshot.mkdir()
+    (snapshot / "config.json").write_text("{}", encoding="utf-8")
+    plan = community_gpu_ci.family_plan(tmp_path, "alpha")
+    staged = (
+        {
+            "family": "alpha",
+            "repo_id": "example/alpha",
+            "requested_revision": None,
+            "resolved_revision": revision,
+            "path": str(snapshot),
+        },
+    )
+    checkpoint_env, cache_dir = community_gpu_ci._resolve_checkpoint_cache(
+        {
+            "HF_HOME": str(tmp_path / "hf"),
+            "HF_HUB_CACHE": str(tmp_path / "shared-cache"),
+            "TRTMC_ALPHA_MODEL_DIR": str(tmp_path / "inherited"),
+            "HF_TOKEN": "credential",
+        }
+    )
+
+    prepared = community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)
+    e2e_env = community_gpu_ci._checkpoint_environment(
+        plan.family,
+        checkpoint_env,
+        {"TRTMC_ALPHA_MODEL_DIR": prepared[0]["path"]},
+    )
+
+    assert checkpoint_env["HF_HUB_CACHE"] == str((tmp_path / "shared-cache").resolve())
+    assert e2e_env["TRTMC_ALPHA_MODEL_DIR"] == prepared[0]["path"]
+    assert "HF_TOKEN" not in e2e_env
+    assert Path(e2e_env["TRTMC_ALPHA_MODEL_DIR"], "config.json").is_file()
+    assert prepared[0]["resolved_revision"] == revision
+    assert Path(prepared[0]["path"]) == snapshot
+
+
+def test_checkpoint_environment_removes_only_the_selected_model_directory() -> None:
+    environment = {
+        "HF_HOME": "/cache",
+        "HF_TOKEN": "staging-token",
+        "HUGGING_FACE_HUB_TOKEN": "legacy-staging-token",
+        "HF_TOKEN_PATH": "/credentialed/token",
+        "TRTMC_ALPHA_MODEL_DIR": "/unverified-alpha",
+        "TRTMC_BETA_MODEL_DIR": "/beta",
+    }
+
+    result = community_gpu_ci._checkpoint_environment(
+        "alpha", environment, {"TRTMC_ALPHA_MODEL_DIR": "/staged-alpha"}
+    )
+
+    assert result == {
+        "HF_HOME": "/cache",
+        "TRTMC_ALPHA_MODEL_DIR": "/staged-alpha",
+        "TRTMC_BETA_MODEL_DIR": "/beta",
+    }
+    assert environment["TRTMC_ALPHA_MODEL_DIR"] == "/unverified-alpha"
+    assert environment["HF_TOKEN"] == "staging-token"
+    assert environment["HUGGING_FACE_HUB_TOKEN"] == "legacy-staging-token"
+    assert environment["HF_TOKEN_PATH"] == "/credentialed/token"
+
+
+@pytest.mark.parametrize(
+    ("environment", "expected"),
+    [
+        ({"HF_HOME": "/hf-home", "HF_HUB_CACHE": "/hub-cache"}, Path("/hub-cache")),
+        ({"HF_HOME": "/hf-home"}, Path("/hf-home") / "hub"),
+    ],
+)
+def test_checkpoint_cache_matches_staging_and_offline_lookup(
+    environment: dict[str, str], expected: Path
+) -> None:
+    checkpoint_env, cache_dir = community_gpu_ci._resolve_checkpoint_cache(environment)
+
+    assert cache_dir == expected.resolve()
+    assert checkpoint_env["HF_HUB_CACHE"] == str(cache_dir)
+    assert checkpoint_env["HF_HOME"] == environment["HF_HOME"]
 
 
 @pytest.mark.parametrize(
@@ -233,17 +485,19 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
         (("example/alpha", None),),
     )
 
-    community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
+    cache_dir = tmp_path / "cache"
+    staged = community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
+    community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)
 
     assert calls == [("example/alpha", None, tmp_path / "cache")]
 
     metadata.unlink()
     with pytest.raises(CiError, match="no config.json or model_index.json"):
-        community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
+        community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)
 
     revision_value = "b" * 40
     with pytest.raises(CiError, match="revision changed"):
-        community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
+        community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
 
 
 @pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json"])
@@ -284,7 +538,8 @@ def test_shared_smoke_plans_stage_checkpoint_metadata(
         "huggingface_hub",
         SimpleNamespace(HfApi=FakeApi, snapshot_download=download),
     )
-    community_gpu_ci._stage_checkpoints(plans, cache_dir)
+    staged = community_gpu_ci._resolve_checkpoint_snapshots(plans, cache_dir)
+    community_gpu_ci._stage_checkpoints(plans, staged, cache_dir)
     assert downloaded == snapshots.keys()
 
 
@@ -310,6 +565,7 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     build = Path("/tmp") / f"{tmp_path.name}-native-build"
     commands: list[list[str]] = []
     e2e_calls: list[tuple[dict[str, str], tuple[str, ...], tuple[str, ...]]] = []
+    staged_caches: list[Path] = []
 
     class FakeContext:
         """Record orchestration without requiring CUDA or a compiler."""
@@ -334,7 +590,11 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     monkeypatch.setattr(community_gpu_ci, "CiContext", FakeContext)
     monkeypatch.setattr(community_gpu_ci, "E2ERunner", FakeE2ERunner)
     monkeypatch.setattr(community_gpu_ci, "_install_family_requirements", lambda *_args: None)
-    monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", lambda *_args: None)
+    monkeypatch.setattr(
+        community_gpu_ci,
+        "_stage_checkpoints",
+        lambda _plans, _staged, cache_dir: staged_caches.append(cache_dir),
+    )
     monkeypatch.setattr(
         community_gpu_ci,
         "_stage_external_files",
@@ -349,10 +609,12 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     community_gpu_ci.run(
         tmp_path,
         {
-            "TRTMC_ALPHA_MODEL_DIR": "/old",
+            "HF_HOME": str(tmp_path / "hf-home"),
+            "HF_HUB_CACHE": str(tmp_path / "shared-hub-cache"),
+            "TRTMC_ALPHA_MODEL_DIR": "/unverified-alpha",
             "TRTMC_GPU_SCOPE": "families",
-            "TRTMC_GPU_FAMILIES": '["alpha"]',
-            "TRTMC_GPU_DIRECT_FAMILIES": '["alpha"]',
+            "TRTMC_GPU_FAMILIES": json.dumps(["alpha"]),
+            "TRTMC_GPU_DIRECT_FAMILIES": json.dumps(["alpha"]),
             "TRTMC_GPU_ADDED_FAMILIES": "[]",
             "TRTMC_NATIVE_BUILD_DIR": str(build),
         },
@@ -365,6 +627,8 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     expected_targets = ["trtmc_model_alpha"]
     if executor == "native":
         expected_targets.append("trtmc_cli_alpha")
+    else:
+        expected_targets = ["trtmc_model_alpha"]
     assert native_builds[1][native_builds[1].index("--target") + 1 :] == expected_targets
     assert len(e2e_calls) == 1
     runtime, families, testcases = e2e_calls[0]
@@ -374,6 +638,8 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     assert runtime["TRTMC_RUNTIME_ROOT"] == str(build / "runtime")
     assert runtime["TRTMC_NATIVE_BUILD_DIR"] == str(build)
     assert runtime["HF_HUB_OFFLINE"] == "1"
+    assert runtime["HF_HUB_CACHE"] == str((tmp_path / "shared-hub-cache").resolve())
+    assert staged_caches == [(tmp_path / "shared-hub-cache").resolve()]
     assert runtime["TRTMC_ALPHA_MODEL_DIR"] == "/staged"
 
 
@@ -437,7 +703,7 @@ def test_gpu_run_continues_after_one_family_fails(
     monkeypatch.setattr(community_gpu_ci, "E2ERunner", FakeE2ERunner)
     monkeypatch.setattr(community_gpu_ci, "_install_family_requirements", lambda *_args: None)
 
-    def stage_checkpoints(plans, _cache):
+    def stage_checkpoints(plans, _staged, _cache):
         checkpoint_calls.extend(plan.family for plan in plans)
 
     monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", stage_checkpoints)
@@ -615,7 +881,10 @@ def test_external_redirect_preserves_https_mirrors():
     assert redirected.full_url == "https://mirror.example/file"
 
 
-def test_credentialed_staging_replaces_the_process_before_e2e(tmp_path, monkeypatch):
+@pytest.mark.parametrize("credential_name", ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_TOKEN_PATH"])
+def test_credentialed_staging_replaces_the_process_before_e2e(
+    tmp_path, monkeypatch, credential_name
+):
     _family(
         tmp_path,
         "alpha",
@@ -627,14 +896,13 @@ def test_credentialed_staging_replaces_the_process_before_e2e(tmp_path, monkeypa
     monkeypatch.setenv("TRTMC_GPU_DIRECT_FAMILIES", '["alpha"]')
     monkeypatch.setenv("TRTMC_GPU_ADDED_FAMILIES", "[]")
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
-    monkeypatch.setenv("HF_TOKEN", "test-credential")
-    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "test-legacy-credential")
-    monkeypatch.setenv("HF_TOKEN_PATH", str(tmp_path / "token"))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "shared-hub-cache"))
+    monkeypatch.setenv(credential_name, str(tmp_path / "token"))
     events = []
 
     def stage(plans, cache):
         assert plans[0].family == "alpha"
-        assert cache == tmp_path / "hf/hub"
+        assert cache == tmp_path / "shared-hub-cache"
         events.append("stage")
 
     def reexec(executable, argv, env):
@@ -645,12 +913,14 @@ def test_credentialed_staging_replaces_the_process_before_e2e(tmp_path, monkeypa
         assert env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
         assert json.loads(env["TRTMC_GPU_STAGED_FAMILIES"]) == ["alpha"]
         assert env["HF_HOME"] == str(tmp_path / "hf")
+        assert env["HF_HUB_CACHE"] == str((tmp_path / "shared-hub-cache").resolve())
+        assert json.loads(env["TRTMC_GPU_STAGED_CHECKPOINTS"]) == []
         events.append("exec")
 
     def unexpected_run(*_args):
         pytest.fail("credentialed process entered the family runner")
 
-    monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", stage)
+    monkeypatch.setattr(community_gpu_ci, "_resolve_checkpoint_snapshots", stage)
     monkeypatch.setattr(community_gpu_ci.os, "execve", reexec)
     monkeypatch.setattr(community_gpu_ci, "run", unexpected_run)
 

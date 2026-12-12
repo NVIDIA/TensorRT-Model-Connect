@@ -1,0 +1,2 @@
+inworld-voice-isolation==1.0.0
+cuda-python==13.0.3
