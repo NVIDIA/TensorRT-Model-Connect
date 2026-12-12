@@ -15,6 +15,7 @@ namespace {
 using namespace trtmc::internal;
 
 class ImageFixture final : public IModel,
+                           public IEmbeddingToImage,
                            public ITextToImage,
                            public IImagesTextToImageEdit,
                            public IMaskedImageTextToImage,
@@ -23,6 +24,8 @@ class ImageFixture final : public IModel,
     explicit ImageFixture(std::string mode) : mode_(std::move(mode)) {}
     const char* task() const noexcept override { return mode_.c_str(); }
     std::vector<TaskInstance> task_bindings() override {
+        if (mode_ == "embedding_image")
+            return {bind<IEmbeddingToImage>(*this, fields_for(IEmbeddingToImage::kTask))};
         if (mode_ == "single_only")
             return {bind<ITextToImage>(*this, fields_for(ITextToImage::kTask))};
         return {bind<ITextToImage>(*this, fields_for(ITextToImage::kTask)),
@@ -42,6 +45,22 @@ class ImageFixture final : public IModel,
         if (task_id == IBatchTextToImage::kTask)
             return batch;
         return single;
+    }
+    ImageResult run(const EmbeddingToImageRequest& input, ConfigView config) override {
+        const auto level = parse(IEmbeddingToImage::kTask, config);
+        if (input.embedding.size() != 2 ||
+            (!input.negative_embedding.empty() && input.negative_embedding.size() != 2))
+            throw std::invalid_argument("fixture conditioning requires two coordinates");
+        for (const auto values : {input.embedding, input.negative_embedding})
+            for (const auto value : values)
+                if (!std::isfinite(value))
+                    throw std::invalid_argument("fixture conditioning must be finite");
+        const float negative = input.negative_embedding.empty() ? 0 : input.negative_embedding[1];
+        const float negative_first =
+            input.negative_embedding.empty() ? 0 : input.negative_embedding[0];
+        return replay(
+            image(level, input.embedding[0] - negative_first, input.embedding[1] - negative),
+            input.initial_latents);
     }
     ImageResult run(const TextToImageRequest& input, ConfigView config) override {
         const auto level = parse(ITextToImage::kTask, config);

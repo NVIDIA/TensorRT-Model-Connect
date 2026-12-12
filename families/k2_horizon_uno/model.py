@@ -98,12 +98,16 @@ def _matmul(
     work_dtype,
     constant_keepalive: list[np.ndarray],
     name: str,
+    quant_ctx=None,
+    weight_name: str | None = None,
 ):
     expected = (lhs_width, rhs_width)
     if tuple(np.asarray(rhs).shape) != expected:
         raise ValueError(
             f"mapped Uno weight {name} must have shape {expected}, got {np.asarray(rhs).shape}"
         )
+    if quant_ctx is not None and weight_name is not None and quant_ctx.should_quantize(weight_name):
+        return quant_ctx.quantized_matmul(network, lhs, weight_name, name=name)
     rhs_tensor = _work_constant(
         network,
         expected,
@@ -120,6 +124,83 @@ def _matmul(
     return layer.get_output(0)
 
 
+def _shape_length(network, tensor):
+    shape = network.add_shape(tensor).get_output(0)
+    return network.add_slice(shape, start=(0,), shape=(1,), stride=(1,)).get_output(0)
+
+
+def _with_width(network, rows, width: int, keepalive: list[np.ndarray]):
+    """INT64 ``[rows, width]`` shape tensor."""
+
+    width_tensor = _constant(
+        network, (1,), np.array([width], dtype=np.int64), keepalive, dtype=np.dtype(np.int64)
+    )
+    layer = network.add_concatenation([rows, width_tensor])
+    layer.axis = 0
+    return layer.get_output(0)
+
+
+LORA_PROFILE = 0
+BASE_PROFILE = 1
+# Prompt rows per base-profile call; decode blocks stay at ``max_block_size``.
+PROMPT_CHUNK_ROWS = 64
+
+
+def add_lora_and_base_profiles(
+    builder, builder_config, row_inputs, max_rows: int, base_max_rows: int | None = None
+) -> None:
+    """Add the two optimization profiles of a ``1..max_rows`` row engine.
+
+    ``LORA_PROFILE`` takes one ``lora_mask`` value per row and runs the LoRA
+    branch. ``BASE_PROFILE`` takes an empty mask, for prompt and verify calls
+    whose mask is all 0, so the LoRA GEMMs get no rows. The native runtime
+    keeps one execution context per profile. ``base_max_rows`` (default
+    ``max_rows``) lets prompt chunks on the base profile exceed a decode block;
+    its optimum stays ``max_rows``, the size of the decode-time base calls.
+    """
+
+    base_max_rows = max_rows if base_max_rows is None else base_max_rows
+    if base_max_rows < max_rows:
+        raise ValueError("K2-Horizon-Uno base profile rows must cover a decode block")
+    for mask_rows, high in (((1, max_rows, max_rows), max_rows), ((0, 0, 0), base_max_rows)):
+        profile = builder.create_optimization_profile()
+        for name in row_inputs:
+            # TensorRT 11.1 mutates the profile in place and returns ``None`` from
+            # this Python binding.  Registration below is the authoritative
+            # validation boundary.
+            profile.set_shape(name, (1,), (max_rows,), (high,))
+        profile.set_shape("lora_mask", *((rows,) for rows in mask_rows))
+        if builder_config.add_optimization_profile(profile) < 0:
+            raise RuntimeError("TensorRT rejected the K2-Horizon-Uno optimization profile")
+
+
+def _lora_rows(network, token_id, lora_mask):
+    """Row split of a call, as INT64 ``[1]`` shape tensors ``(rows, remaining)``.
+
+    ``rows`` is the length of ``lora_mask``: the leading token rows that run
+    the LoRA branch. ``remaining`` is the other token rows, which keep the base
+    projection. The LoRA profile binds one mask value per token row
+    (``remaining`` is 0); the base profile binds an empty mask, so the LoRA
+    GEMMs get no rows.
+    """
+
+    rows = _shape_length(network, lora_mask)
+    remaining = network.add_elementwise(
+        _shape_length(network, token_id), rows, trt.ElementWiseOperation.SUB
+    ).get_output(0)
+    return rows, remaining
+
+
+def _row_slice(network, tensor, start, rows, width: int, keepalive: list[np.ndarray]):
+    """Rows ``[start, start + rows)`` of a ``[S, width]`` tensor; ``start`` is ``None`` for 0."""
+
+    layer = network.add_slice(tensor, start=(0, 0), shape=(1, width), stride=(1, 1))
+    if start is not None:
+        layer.set_input(1, _with_width(network, start, 0, keepalive))
+    layer.set_input(2, _with_width(network, rows, width, keepalive))
+    return layer.get_output(0)
+
+
 def _conditional_projection(
     network,
     lhs,
@@ -127,6 +208,7 @@ def _conditional_projection(
     lora_a: np.ndarray,
     lora_b: np.ndarray,
     lora_mask,
+    lora_rows,
     *,
     lhs_width: int,
     rhs_width: int,
@@ -135,8 +217,16 @@ def _conditional_projection(
     work_dtype,
     constant_keepalive: list[np.ndarray],
     name: str,
+    quant_ctx=None,
+    weight_name: str | None = None,
 ):
-    """Compute ``xW + mask * scale * (xA)B`` for every active token row."""
+    """Compute ``xW + mask * scale * (xA)B`` on the mask rows and ``xW`` on the other rows.
+
+    With ``quant_ctx`` the base ``xW`` of a calibrated projection is an FP8 GEMM; the LoRA
+    ``(xA)B`` always stays bf16.
+    """
+
+    rows, remaining = lora_rows
 
     base = _matmul(
         network,
@@ -147,10 +237,12 @@ def _conditional_projection(
         work_dtype=work_dtype,
         constant_keepalive=constant_keepalive,
         name=name + ".base",
+        quant_ctx=quant_ctx,
+        weight_name=weight_name,
     )
     low_rank = _matmul(
         network,
-        lhs,
+        _row_slice(network, lhs, None, rows, lhs_width, constant_keepalive),
         lora_a,
         lhs_width=lhs_width,
         rhs_width=rank,
@@ -179,16 +271,26 @@ def _conditional_projection(
     if scaled is None:
         raise RuntimeError(f"TensorRT failed to scale conditional LoRA for {name}")
     mask_rows = network.add_shuffle(lora_mask)
-    mask_rows.reshape_dims = (-1, 1)
+    # An empty mask cannot use a -1 reshape; give the row count explicitly.
+    mask_rows.set_input(1, _with_width(network, rows, 1, constant_keepalive))
     mask_work = _cast(network, mask_rows.get_output(0), work_dtype)
     selected = network.add_elementwise(
         scaled.get_output(0), mask_work, trt.ElementWiseOperation.PROD
     )
     if selected is None:
         raise RuntimeError(f"TensorRT failed to mask conditional LoRA for {name}")
-    result = network.add_elementwise(base, selected.get_output(0), trt.ElementWiseOperation.SUM)
-    if result is None:
+    lora_part = network.add_elementwise(
+        _row_slice(network, base, None, rows, rhs_width, constant_keepalive),
+        selected.get_output(0),
+        trt.ElementWiseOperation.SUM,
+    )
+    if lora_part is None:
         raise RuntimeError(f"TensorRT failed to apply conditional LoRA for {name}")
+    base_part = _row_slice(network, base, rows, remaining, rhs_width, constant_keepalive)
+    result = network.add_concatenation([lora_part.get_output(0), base_part])
+    if result is None:
+        raise RuntimeError(f"TensorRT failed to join conditional LoRA rows for {name}")
+    result.axis = 0
     result.name = name
     return result.get_output(0)
 
@@ -372,8 +474,13 @@ def build_engine(
     max_cache_length: int,
     *,
     verbose: bool = False,
+    quant_ctx=None,
 ) -> bytes:
-    """Build one dynamic ``S=1..8`` BF16 engine with conditional Uno LoRA."""
+    """Build one dynamic ``S=1..8`` BF16 engine with conditional Uno LoRA.
+
+    With ``quant_ctx`` (``quantization.calibrate_k2_horizon_uno_fp8``) the base projections it
+    holds run as FP8 GEMMs; without it every projection is the BF16 matmul.
+    """
 
     if isinstance(max_cache_length, bool) or not isinstance(max_cache_length, int):
         raise ValueError("K2-Horizon-Uno max_cache_length must be an integer")
@@ -392,6 +499,10 @@ def build_engine(
     builder_config = builder.create_builder_config()
     builder_config.builder_optimization_level = 1
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 16 << 30)
+    if quant_ctx is not None:
+        from .quantization import configure_fp8_build
+
+        configure_fp8_build(builder_config, quant_ctx)
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
@@ -404,15 +515,14 @@ def build_engine(
     ):
         raise RuntimeError("TensorRT failed to create K2-Horizon-Uno engine inputs")
 
-    profile = builder.create_optimization_profile()
-    optimum = cfg.max_block_size
-    for name in ("token_id", "position_id", "lora_mask"):
-        # TensorRT 11.1 mutates the profile in place and returns ``None`` from
-        # this Python binding.  Registration below is the authoritative
-        # validation boundary.
-        profile.set_shape(name, (1,), (optimum,), (cfg.max_block_size,))
-    if builder_config.add_optimization_profile(profile) < 0:
-        raise RuntimeError("TensorRT rejected the K2-Horizon-Uno optimization profile")
+    add_lora_and_base_profiles(
+        builder,
+        builder_config,
+        ("token_id", "position_id"),
+        cfg.max_block_size,
+        base_max_rows=max(cfg.max_block_size, min(PROMPT_CHUNK_ROWS, max_cache_length)),
+    )
+    lora_rows = _lora_rows(network, token_id, lora_mask)
 
     attention_masks = add_active_prefix_causal_masks(
         network,
@@ -465,6 +575,7 @@ def build_engine(
                 weights[f"{prefix}.{logical}_lora_a"],
                 weights[f"{prefix}.{logical}_lora_b"],
                 lora_mask,
+                lora_rows,
                 lhs_width=lhs_width,
                 rhs_width=rhs_width,
                 rank=cfg.lora_rank,
@@ -472,6 +583,8 @@ def build_engine(
                 work_dtype=work_dtype,
                 constant_keepalive=constant_keepalive,
                 name=f"{prefix}.{graph_name}",
+                quant_ctx=quant_ctx,
+                weight_name=f"{prefix}.{logical}",
             )
 
         normed = _grouped_rms_norm(
@@ -602,7 +715,8 @@ def build_engine(
         print(
             "[trtmc build] Building K2-Horizon-Uno BF16 dynamic-block engine "
             f"(layers={cfg.num_hidden_layers}, cache={max_cache_length}, "
-            f"block=1..{cfg.max_block_size}, rank={cfg.lora_rank}) ...",
+            f"block=1..{cfg.max_block_size}, rank={cfg.lora_rank}, "
+            f"fp8_projections={0 if quant_ctx is None else len(quant_ctx.scales)}) ...",
             file=sys.stderr,
         )
     try:
@@ -648,7 +762,11 @@ def _resolve_base_model() -> Path:
 
 
 def build(request: "BuildRequest", writer: "BundleWriter") -> None:
-    """Build the qualified BF16 dynamic-block K2-Horizon-7B-Uno bundle."""
+    """Build the qualified BF16 dynamic-block K2-Horizon-7B-Uno bundle.
+
+    ``quantization=fp8`` runs the calibrated base projections as FP8 GEMMs; the bundle sections
+    and ``runtime.json`` are the same as for the BF16 build.
+    """
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("k2_horizon_uno does not support dynamic_kv_cache")
@@ -668,8 +786,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("K2-Horizon-Uno currently supports only BF16 builds")
     if request.backend != "trt":
         raise NotImplementedError("K2-Horizon-Uno currently supports only backend=trt")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("K2-Horizon-Uno does not support quantized builds")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError(
+            f"K2-Horizon-Uno does not support quantization={request.quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("K2-Horizon-Uno does not support mixed-FP32 layers")
     if request.mtp_seq_len is not None:
@@ -681,6 +801,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise FileNotFoundError(f"K2-Horizon-Uno adapter is missing {ADAPTER_FILENAME}")
     base_dir = _resolve_base_model()
     source_config = _load_config(base_dir)
+    if request.quantization == "fp8":
+        from .quantization import refuse_quantized_checkpoint
+
+        refuse_quantized_checkpoint(source_config.raw)
     config = validate_config(source_config)
     max_cache_length = (
         min(256, config.max_position_embeddings)
@@ -700,11 +824,17 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         adapter_dir,
         config,
     )
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import calibrate_k2_horizon_uno_fp8
+
+        quant_ctx = calibrate_k2_horizon_uno_fp8(config, weights)
     plan = build_engine(
         config,
         weights,
         max_cache_length,
         verbose=bool(request.verbose),
+        quant_ctx=quant_ctx,
     )
 
     tokenizer = base_dir / "tokenizer.json"

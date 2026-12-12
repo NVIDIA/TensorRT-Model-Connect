@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/univnet/reference/adapter.py
+  requirements: families/univnet/requirements.txt
+
+absolute: [univnet_vocoder_parity]
+benchmarks:
+  univnet_vocoder_parity:
+    suite: univnet-audio-parity
+    metric: family_parity
+    gate:
+      checker: families.univnet.reference.validation:check_univnet_waveform
+      keep_artifacts: true
+      sample_rate: 24000
+      expected_samples: 65536
+      max_abs_error: 0.001
+      min_snr_db: 60.0
+    suite_definition:
+      suite: univnet-librispeech-mel-20
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/univnet/reference/inputs.py
+      selection: {method: first, count: 20}
+performance:
+  suite: {from_benchmark: univnet-audio-parity}

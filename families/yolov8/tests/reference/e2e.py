@@ -55,7 +55,9 @@ def run(model_dir: Path, image: Path, output: Path) -> None:
         raw = reference(pixels)
         _verify_reference(reference, model_dir, image, raw)
         values = detections(raw)
-    np.savez(output, kept=values.numpy(), scale=scale, pad_x=pad_x, pad_y=pad_y)
+        # Down to 0.15, for the near-tie margin of the FP8 oracle.
+        near = detections(raw, threshold=0.15)
+    np.savez(output, kept=values.numpy(), near=near.numpy(), scale=scale, pad_x=pad_x, pad_y=pad_y)
 
 
 if __name__ == "__main__":

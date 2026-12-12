@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .artifacts import recorded_path, resolve_path
 from . import aiperf_metrics
-from .judge import GPU_BUSY_PERCENT
+from .judge import CPU_REFERENCE_TIMING, GPU_BUSY_PERCENT
 from .noninferiority import t_quantile
 
 SCHEMA = "trtmc.qualification/v2"
@@ -195,7 +195,8 @@ class Session:
             except (TypeError, ValueError):
                 position = ordinal
             unit = units[position] if units is not None and 0 <= position < len(units) else sample
-            ms = (body.get("trtmc_timing") or {}).get("model_call_ms")
+            timing = body.get("trtmc_timing") or {}
+            ms = timing.get("model_call_ms")
             try:
                 ms = float(ms) if ms is not None else None
             except (TypeError, ValueError):
@@ -210,6 +211,7 @@ class Session:
             rows.append({"sample_id": sample, "unit_id": str(unit), "request_sha": request_key,
                          "model_call_ms": ms if valid_time else None, "valid": bool(valid and valid_time),
                          "output_valid": bool(valid), "work": work,
+                         **({"reference_device": timing["reference_device"]} if timing.get("reference_device") else {}),
                          "capacity_rejection": capacity_rejection(raw) if identity.get("side") == "candidate" else None,
                          "request_problems": list(self.request_problems(payload)),
                          "output_ref": {"aiperf_run": recorded_path(self.out, run.directory), "record_index": ordinal,
@@ -282,6 +284,9 @@ def paired_dataset(name: str, candidate: Sequence[Mapping[str, Any]], reference:
     precisions = [{item.get("precision") for item in values} for values in identities]
     if any(None in values or len(values) != 1 for values in precisions) or precisions[0] != precisions[1]:
         reasons.append("effective native and candidate precisions differ or are not recorded")
+    cpu_reference = any(row.get("reference_device") == "cpu" for row in rows[1] if row["valid"])
+    if cpu_reference:
+        reasons.append(CPU_REFERENCE_TIMING)
     allowed_scopes = {"task-call-wall", "public_task_call_wall"}
     if any(item.get("timing_scope") not in allowed_scopes for values in identities for item in values):
         reasons.append("server task-call timing boundary is not declared")
@@ -307,7 +312,15 @@ def paired_dataset(name: str, candidate: Sequence[Mapping[str, Any]], reference:
     unknown = sum(not equal and any(not known_work(row) for row in pair) for pair, equal in zip(pairs, matches))
     if pairs and matched != len(pairs):
         reasons.append(f"actual work differs or is unknown on {len(pairs) - matched} paired responses")
-    result: dict[str, Any] = {"request": name, "reference_mode": "eager", "kind": "natural_dataset", "gate": False,
+    # The native mode that answered (torch.compile, or eager in its place; eager in records written before),
+    # none when the native side recorded nothing.
+    # Only a native batch with a valid timed request names a mode (an eager floor batch that answered nothing
+    # does not).
+    answered = [batch["identity"] for batch in reference
+                if any(row.get("valid") and str(row["sample_id"]) not in excluded for row in batch["records"])]
+    modes = sorted({str(item.get("mode") or "eager") for item in answered})
+    fallbacks = sorted({str(item["compile_fallback"]) for item in answered if item.get("compile_fallback")})
+    result: dict[str, Any] = {"request": name, "reference_mode": "+".join(modes), "kind": "natural_dataset", "gate": False,
                               "timing_contract": TIMING_CONTRACT, "pairs": len(pairs), "matched_pairs": matched,
                               "different_work_pairs": len(pairs) - matched - unknown, "unknown_work_pairs": unknown,
                               "complete": bool(complete and exported),
@@ -315,8 +328,12 @@ def paired_dataset(name: str, candidate: Sequence[Mapping[str, Any]], reference:
                               "out_of_capacity": len(excluded),
                               "reasons": list(dict.fromkeys(reasons)), "notes": [
                                   "Shared quality outputs; not an additional performance gate.",
-                                  "Interval across evaluation units, not repeated-run timing stability."],
-                              "candidate": {}, "reference": {}}
+                                  "Interval across evaluation units, not repeated-run timing stability.",
+                                  *(f"Native torch.compile failed; eager answered in its place: {reason[:300]}"
+                                    for reason in fallbacks)],
+                              "candidate": {}, "reference": {},
+                              # Structured as well as noted, so a summary can name the replaced compile.
+                              **({"compile_fallback": fallbacks[0][:300]} if fallbacks else {})}
     # Report each side's entire valid workload, including unpaired responses.
     # Pair filtering is only for comparability, never for the displayed timings.
     for side, values, original, precision in zip(("candidate", "reference"), rows, all_rows, precisions):
@@ -335,7 +352,7 @@ def paired_dataset(name: str, candidate: Sequence[Mapping[str, Any]], reference:
                                        f"recorded on {len(work)}/{len(times)} timed requests.")
     timed = all(result[side]["p50_ms"] is not None for side in ("candidate", "reference"))
     result["measurement_status"] = "unavailable" if not timed else "measured" if result["complete"] else "partial"
-    if not pairs:
+    if not pairs or cpu_reference:
         return result
     mine = [row["model_call_ms"] for row, _ in pairs]
     theirs = [row["model_call_ms"] for _, row in pairs]

@@ -11,9 +11,15 @@
 #include <cstdlib>
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
+#ifdef TRTMC_LLAMA_EDGE_012
+#include <tensorrt_edgellm/common/trtInterop.h>
+#include <tensorrt_edgellm/runtime/llmInferenceRuntime.h>
+#include <tensorrt_edgellm/runtime/streaming.h>
+#else
 #include <edgellm/cpp/common/logger.h>
 #include <edgellm/cpp/runtime/llmInferenceRuntime.h>
 #include <edgellm/cpp/runtime/streaming.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -150,7 +156,12 @@ std::unique_ptr<void, CloseLibrary> load_plugin() {
                                  std::string(dlerror()));
     using Initialize = bool (*)(void*, const char*);
     auto initialize = reinterpret_cast<Initialize>(dlsym(plugin.get(), "initEdgellmPlugins"));
-    if (!initialize || !initialize(static_cast<nvinfer1::ILogger*>(&trt_edgellm::gLogger), ""))
+#ifdef TRTMC_LLAMA_EDGE_012
+    auto* logger = static_cast<nvinfer1::ILogger*>(&trt_edgellm::TrtLogger::instance());
+#else
+    auto* logger = static_cast<nvinfer1::ILogger*>(&trt_edgellm::gLogger);
+#endif
+    if (!initialize || !initialize(logger, ""))
         throw std::runtime_error("Cannot initialize Llama3 Edge plugin");
     return plugin;
 }
@@ -180,10 +191,26 @@ std::string bundle_raw_prefix(const BundleReader& bundle) {
 std::unique_ptr<trt_edgellm::rt::LLMInferenceRuntime>
 make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStream_t stream) {
     using Runtime = trt_edgellm::rt::LLMInferenceRuntime;
+#ifdef TRTMC_LLAMA_EDGE_012
+    int device;
+    check_cuda(cudaStreamGetDevice(stream, &device));
+    trt_edgellm::rt::DeploymentOptions options{};
+    options.engineDir = artifacts.engine();
+    options.checkpointDir = artifacts.checkpoint();
+    options.parallelConfig.devices = {device};
+    if (marker.value("execution_variant", "autoregressive") == "eagle3") {
+        auto& drafting = options.draftingConfig.emplace();
+        drafting.draftingStep = 6;
+        drafting.draftTopK = 10;
+        drafting.verifyTokens = 60;
+        options.draftCheckpointDir = (fs::path(artifacts.checkpoint()) / "draft").string();
+    }
+    return std::make_unique<Runtime>(std::move(options), stream);
+#else
     if (marker.value("execution_variant", "autoregressive") == "eagle3") {
         trt_edgellm::rt::SpecDecodeDraftingConfig drafting{};
-        drafting.draftingTopK = 10;
         drafting.draftingStep = 6;
+        drafting.draftingTopK = 10;
         drafting.verifySize = 60;
         return std::make_unique<Runtime>(
             artifacts.engine(), "", std::unordered_map<std::string, std::string>{}, drafting,
@@ -193,6 +220,7 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
     return std::make_unique<Runtime>(artifacts.engine(), "",
                                      std::unordered_map<std::string, std::string>{}, stream,
                                      trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint());
+#endif
 }
 
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.
@@ -254,7 +282,15 @@ class EdgeTask final : public ITextGeneration {
 ITask* create(const BundleReader& bundle) {
     const auto bytes = bundle.read_section("edge_llm.json");
     const auto marker = nlohmann::json::parse(bytes.begin(), bytes.end());
-    if (marker.at("version") != 1 || marker.at("edge_revision") != kRevision ||
+    const auto& revision = marker.at("edge_revision");
+#ifdef TRTMC_LLAMA_EDGE_012
+    // External 0.12 SDK packages attest the release, not a Git checkout.
+    const bool compatible =
+        marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
+#else
+    const bool compatible = revision == kRevision;
+#endif
+    if (marker.at("version") != 1 || !compatible ||
         marker.at("max_sequence_length").get<int>() <= 1 ||
         marker.at("max_input_length").get<int>() <= 0 ||
         marker.at("max_input_length").get<int>() > marker.at("max_sequence_length").get<int>() ||

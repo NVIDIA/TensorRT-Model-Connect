@@ -27,6 +27,7 @@ from .config import ModelConfig
 from .torch_checkpoint import _open_torch_checkpoint
 from .checkpoint_mapper import (
     WeightDict,
+    is_group128_awq,
     _open_safetensors,
     _load_tensor,
     _load_projection,
@@ -36,7 +37,7 @@ from .checkpoint_mapper import (
 from . import graph_ops
 from .parallel import ParallelConfig, normalize_parallel_config
 from .default_decoder import build_standard_decoder_engine
-from .quantization import calibrate_internvl
+from .quantization import calibrate_internvl, is_prepared_modelopt, load_prepared_fp8
 
 if TYPE_CHECKING:
     pass
@@ -160,6 +161,7 @@ class _InternVLModel:
             vision_config,
             vision_weights,
             fixed_image_size=_DEFAULT_FIXED_IMAGE_SIZE,
+            precision=precision,
             verbose=verbose,
         )
 
@@ -279,6 +281,8 @@ def _load_internvl_text_weights(
     if not _has_tensor(readers, embed_key):
         embed_key = "model.language_model.model.embed_tokens.weight"
     if not _has_tensor(readers, embed_key):
+        embed_key = "model.language_model.embed_tokens.weight"
+    if not _has_tensor(readers, embed_key):
         embed_key = "model.embed_tokens.weight"
 
     embedding = _load_tensor(readers, embed_key)
@@ -293,6 +297,8 @@ def _load_internvl_text_weights(
         layer_prefix = "language_model.model.layers"
     elif _has_tensor(readers, "model.language_model.model.layers.0.input_layernorm.weight"):
         layer_prefix = "model.language_model.model.layers"
+    elif _has_tensor(readers, "model.language_model.layers.0.input_layernorm.weight"):
+        layer_prefix = "model.language_model.layers"
     elif _has_tensor(readers, "model.layers.0.input_layernorm.weight"):
         layer_prefix = "model.layers"
     else:
@@ -411,7 +417,8 @@ def _load_vision_and_projector_weights(
 
     weights = WeightDict()
     for reader in readers:
-        for key in reader.keys():
+        for source_key in reader.keys():
+            key = source_key.removeprefix("model.")
             if (
                 key.startswith("vision_tower.")
                 or key.startswith("multi_modal_projector.")
@@ -419,7 +426,7 @@ def _load_vision_and_projector_weights(
                 or key.startswith("mlp1.")
                 or key.startswith("vision_model.")
             ):
-                weights[_native_vision_key(key)] = _load_tensor(readers, key)
+                weights[_native_vision_key(key)] = _load_tensor(readers, source_key)
 
     return weights
 
@@ -527,19 +534,28 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
 
         if request.task != "vision_language_generation":
             raise ValueError("internvl supports only task=vision_language_generation")
-        if request.quantization not in {None, "none", "fp8"}:
+        if request.quantization not in {None, "none", "fp8", "int4_awq"}:
             raise NotImplementedError(
                 f"InternVL does not support quantization={request.quantization!r}"
             )
-        quantized = request.quantization == "fp8"
+        model_dir = Path(request.model_dir)
+        config = ModelConfig.from_dir(model_dir)
+        text = config.raw.get("text_config") or config.raw.get("llm_config") or config.raw
+        awq = is_group128_awq(text.get("quantization_config"))
+        if request.quantization == "int4_awq" and not awq:
+            raise ValueError("int4_awq requires a group128 GEMM AWQ decoder checkpoint")
+        if awq and request.quantization not in {None, "int4_awq"}:
+            raise ValueError(f"Cannot run group128 AWQ weights as {request.quantization}")
+        prepared = is_prepared_modelopt(config.raw)
+        if prepared and request.quantization == "none":
+            raise ValueError("Cannot run prepared ModelOpt weights as an unquantized checkpoint")
+        quantized = prepared or request.quantization == "fp8"
         if quantized and str(request.precision).lower() != "fp16":
             raise NotImplementedError("internvl fp8 quantization requires precision fp16")
         if quantized and int(request.tensor_parallel_size) != 1:
             raise NotImplementedError(
                 "internvl fp8 quantization does not support tensor parallelism"
             )
-        model_dir = Path(request.model_dir)
-        config = ModelConfig.from_dir(model_dir)
         if str(config.model_type).lower() not in {"internvl_chat", "internvl3", "internvl"}:
             raise ValueError(f"InternVL does not support model_type={config.model_type!r}")
         precision = str(request.precision).lower()
@@ -549,7 +565,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         config.raw["_model_dir"] = str(model_dir)
         model = _InternVLModel()
         model_vl = model.get_vl_config(config) or {}
-        quant_ctx = calibrate_internvl(model_dir, graph_ops, "fp8", config) if quantized else None
+        quant_ctx = None
+        if prepared:
+            quant_ctx = load_prepared_fp8(model_dir, graph_ops, config)
+        elif quantized:
+            quant_ctx = calibrate_internvl(model_dir, graph_ops, "fp8", config)
         weights = model.load_weights(str(model_dir), config, quant_ctx=quant_ctx)
         writer.set_header(family="internvl", task=request.task, backend=request.backend)
         if parallel.enabled:
@@ -570,6 +590,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             # Both contexts share one engine's weights. Separate serialized
             # prefill/decode engines unnecessarily duplicate decoder residency.
             config.raw["_decoder_engine_role"] = "dual_profile"
+            # Attend over the valid cache rows only (runtime.json kv_attention_window).
+            config.raw["_valid_prefix_attention"] = True
+            # Tune the prefill profile for image prompts (256 tokens per tile),
+            # not for 64-token text prompts.
+            config.raw["_opt_prefill_length"] = min(2048, max_length)
             decode = model.build_engine(
                 config,
                 weights,
@@ -580,6 +605,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
                 parallel_config=parallel,
             )
             config.raw.pop("_decoder_engine_role", None)
+            config.raw.pop("_valid_prefix_attention", None)
+            config.raw.pop("_opt_prefill_length", None)
             writer.add_bytes("engine.plan", decode)
             del decode
         vision = model.build_vision_engine(
@@ -593,6 +620,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         runtime = {
             "tensor_parallel_size": parallel.tp_size,
             "decoder_engine_layout": "dual_profile",
+            "kv_attention_window": "full" if parallel.enabled else "valid_prefix",
             "num_layers": config.num_hidden_layers,
             "max_cache_length": max_length,
             "vocab_size": config.vocab_size,

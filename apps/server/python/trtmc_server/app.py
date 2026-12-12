@@ -835,8 +835,17 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
         if request.max_output_tokens is not None and request.max_output_tokens > config.max_generation_tokens:
             metrics.reject(route, 400)
             return error_response(400, "unsupported_parameter", "max_output_tokens exceeds the server limit")
-        native_config = ({"max_output_tokens": request.max_output_tokens}
-                         if request.max_output_tokens is not None else {})
+        max_output_tokens = request.max_output_tokens
+        if max_output_tokens is None:
+            try:
+                default_tokens = registry.transcription_token_default(request.model)
+            except ModelNotFoundError as error:
+                metrics.reject(route, 404)
+                return error_response(404, error.code, str(error), param="model")
+            if default_tokens is not None and default_tokens > config.max_generation_tokens:
+                max_output_tokens = config.max_generation_tokens
+        native_config = ({"max_output_tokens": max_output_tokens}
+                         if max_output_tokens is not None else {})
         media = UploadedInput(data, ".wav")
         def validate(value):
             return extract_transcription(value, context["audio_sample_count"],

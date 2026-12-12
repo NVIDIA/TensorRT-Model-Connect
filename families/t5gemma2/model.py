@@ -1,0 +1,319 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Text-only T5Gemma 2 graphs, including joint decoder and encoder attention."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import tensorrt as trt
+
+
+def _rope_factor(params):
+    kind = params.get("rope_type", params.get("type", "default"))
+    if kind not in ("default", "linear"):
+        raise NotImplementedError(f"Unsupported T5Gemma 2 rotary scaling: {kind}")
+    theta = params["rope_theta"]
+    factor = params.get("factor", 1) if kind == "linear" else 1
+    if not np.isfinite(theta) or theta <= 0 or not np.isfinite(factor) or factor <= 0:
+        raise ValueError("T5Gemma 2 rotary theta and scaling must be finite and positive")
+    return factor
+
+
+class Graph:
+    def __init__(self, weights, config, length, verbose=False):
+        self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
+        self.builder = trt.Builder(self.logger)
+        self.net = self.builder.create_network(
+            1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
+        )
+        self.options = self.builder.create_builder_config()
+        self.options.builder_optimization_level = 3
+        self.options.clear_flag(trt.BuilderFlag.TF32)
+        self.weights, self.cfg, self.length = weights, config, length
+
+    def constant(self, value, dtype=np.float32):
+        value = np.ascontiguousarray(np.asarray(value, dtype=dtype))
+        return self.net.add_constant(value.shape, value).get_output(0)
+
+    def reshape(self, x, shape, transpose=None):
+        layer = self.net.add_shuffle(x)
+        layer.reshape_dims = shape
+        if transpose is not None:
+            layer.second_transpose = transpose
+        return layer.get_output(0)
+
+    def binary(self, a, b, op=trt.ElementWiseOperation.SUM):
+        return self.net.add_elementwise(a, b, op).get_output(0)
+
+    def scale(self, x, scale):
+        return self.binary(
+            x, self.constant(np.full((1,) * len(x.shape), scale)), trt.ElementWiseOperation.PROD
+        )
+
+    def linear(self, x, name):
+        w = self.weights[name + ".weight"]
+        weight = self.constant(w.reshape((1,) * (len(x.shape) - 2) + w.shape))
+        return self.net.add_matrix_multiply(
+            x, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+
+    def norm(self, x, name):
+        squared = self.binary(x, x, trt.ElementWiseOperation.PROD)
+        mean = self.net.add_reduce(
+            squared, trt.ReduceOperation.AVG, 1 << (len(x.shape) - 1), True
+        ).get_output(0)
+        epsilon = self.constant(np.full((1,) * len(x.shape), self.cfg["rms_norm_eps"]))
+        deviation = self.net.add_unary(
+            self.binary(mean, epsilon), trt.UnaryOperation.SQRT
+        ).get_output(0)
+        normalized = self.binary(x, deviation, trt.ElementWiseOperation.DIV)
+        weight = self.weights[name + ".weight"] + np.float32(1)
+        weight = self.constant(weight.reshape((1,) * (len(x.shape) - 1) + (-1,)))
+        return self.binary(normalized, weight, trt.ElementWiseOperation.PROD)
+
+    def heads(self, x, count):
+        return self.reshape(x, (1, self.length, count, self.cfg["head_dim"]), (0, 2, 1, 3))
+
+    def rope(self, x, kind):
+        dim = self.cfg["head_dim"]
+        params = self.cfg["rope_parameters"][kind]
+        inv = params["rope_theta"] ** (-np.arange(0, dim, 2, dtype=np.float32) / dim)
+        positions = np.arange(self.length, dtype=np.float32) / _rope_factor(params)
+        angles = positions[:, None] * inv[None, :]
+        angles = np.concatenate([angles, angles], axis=-1)[None, None]
+        first = self.net.add_slice(
+            x, (0, 0, 0, 0), (1, x.shape[1], self.length, dim // 2), (1, 1, 1, 1)
+        ).get_output(0)
+        second = self.net.add_slice(
+            x, (0, 0, 0, dim // 2), (1, x.shape[1], self.length, dim // 2), (1, 1, 1, 1)
+        ).get_output(0)
+        rotated = self.net.add_concatenation([self.scale(second, -1), first])
+        rotated.axis = 3
+        return self.binary(
+            self.binary(x, self.constant(np.cos(angles)), trt.ElementWiseOperation.PROD),
+            self.binary(
+                rotated.get_output(0), self.constant(np.sin(angles)), trt.ElementWiseOperation.PROD
+            ),
+        )
+
+    def mask(self, valid, causal=False, sliding=False):
+        n = self.length
+        shape = (1, 1, 1, n)
+        valid = self.reshape(self.net.add_cast(valid, trt.float32).get_output(0), shape)
+        padding = self.scale(
+            self.binary(self.constant(np.ones(shape)), self.scale(valid, -1)), -1e9
+        )
+        distance = np.arange(n)[:, None] - np.arange(n)[None, :]
+        allowed = distance >= 0 if causal else np.ones((n, n), bool)
+        if sliding:
+            allowed &= (
+                (distance < self.cfg["sliding_window"])
+                if causal
+                else (
+                    (distance < (self.cfg["sliding_window"] + 1) // 2)
+                    & (-distance < self.cfg["sliding_window"] // 2 + 1)
+                )
+            )
+        return self.binary(self.constant(np.where(allowed, 0, -1e9).reshape(1, 1, n, n)), padding)
+
+    def layer(self, x, prefix, kind, mask, memory=None):
+        cfg = self.cfg
+        n = self.length
+        heads = cfg["num_attention_heads"]
+        dim = cfg["head_dim"]
+        source = self.norm(x, prefix + ".pre_self_attn_layernorm")
+        attn = prefix + ".self_attn"
+        query = self.norm(
+            self.heads(self.linear(source, attn + ".q_proj"), heads), attn + ".q_norm"
+        )
+        key = self.norm(
+            self.heads(self.linear(source, attn + ".k_proj"), cfg["num_key_value_heads"]),
+            attn + ".k_norm",
+        )
+        value = self.heads(self.linear(source, attn + ".v_proj"), cfg["num_key_value_heads"])
+        query, key = self.rope(query, kind), self.rope(key, kind)
+        if memory is not None:
+            cross_k = self.norm(
+                self.heads(self.linear(memory, attn + ".k_proj"), cfg["num_key_value_heads"]),
+                attn + ".k_norm",
+            )
+            cross_v = self.heads(self.linear(memory, attn + ".v_proj"), cfg["num_key_value_heads"])
+            cat_k = self.net.add_concatenation([key, cross_k])
+            cat_k.axis = 2
+            cat_v = self.net.add_concatenation([value, cross_v])
+            cat_v.axis = 2
+            key, value = cat_k.get_output(0), cat_v.get_output(0)
+        scores = self.net.add_matrix_multiply(
+            query, trt.MatrixOperation.NONE, key, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+        scores = self.binary(self.scale(scores, cfg["query_pre_attn_scalar"] ** -0.5), mask)
+        probabilities = self.net.add_softmax(scores)
+        probabilities.axes = 8
+        context = self.net.add_matrix_multiply(
+            probabilities.get_output(0), trt.MatrixOperation.NONE, value, trt.MatrixOperation.NONE
+        ).get_output(0)
+        shuffle = self.net.add_shuffle(context)
+        shuffle.first_transpose = (0, 2, 1, 3)
+        shuffle.reshape_dims = (n, heads * dim)
+        result = self.norm(
+            self.linear(shuffle.get_output(0), attn + ".o_proj"),
+            prefix + ".post_self_attn_layernorm",
+        )
+        x = self.binary(x, result)
+        source = self.norm(x, prefix + ".pre_feedforward_layernorm")
+        gate = self.linear(source, prefix + ".mlp.gate_proj")
+        # Exact tanh approximation used by gelu_pytorch_tanh.
+        cubic = self.binary(
+            self.binary(gate, gate, trt.ElementWiseOperation.PROD),
+            gate,
+            trt.ElementWiseOperation.PROD,
+        )
+        inner = self.scale(self.binary(gate, self.scale(cubic, 0.044715)), np.sqrt(2 / np.pi))
+        activated = self.net.add_activation(inner, trt.ActivationType.TANH).get_output(0)
+        gate = self.binary(
+            self.scale(gate, 0.5),
+            self.binary(self.constant(np.ones((1, 1))), activated),
+            trt.ElementWiseOperation.PROD,
+        )
+        hidden = self.binary(
+            gate, self.linear(source, prefix + ".mlp.up_proj"), trt.ElementWiseOperation.PROD
+        )
+        return self.binary(
+            x,
+            self.norm(
+                self.linear(hidden, prefix + ".mlp.down_proj"),
+                prefix + ".post_feedforward_layernorm",
+            ),
+        )
+
+    def build(self, decoder=False):
+        net = self.net
+        n = self.length
+        cfg = self.cfg
+        width = cfg["hidden_size"]
+        ids = net.add_input("input_ids", trt.int32, (n,))
+        valid = net.add_input("attention_mask", trt.int32, (n,))
+        table = self.weights["model.encoder.embed_tokens.weight"].copy()
+        table[256000] = self.weights["model.encoder.embed_tokens.eoi_embedding"] / np.float32(
+            np.sqrt(width)
+        )
+        hidden = self.scale(
+            net.add_gather(self.constant(table), ids, 0).get_output(0), np.sqrt(width)
+        )
+        memory = net.add_input("encoder_hidden", trt.float32, (n, width)) if decoder else None
+        source_valid = net.add_input("encoder_mask", trt.int32, (n,)) if decoder else None
+        masks = {}
+        for kind in set(cfg["layer_types"]):
+            masks[kind] = self.mask(valid, causal=decoder, sliding=kind == "sliding_attention")
+            if decoder:
+                merged = net.add_concatenation([masks[kind], self.mask(source_valid)])
+                merged.axis = 3
+                masks[kind] = merged.get_output(0)
+        prefix = "model.decoder" if decoder else "model.encoder"
+        for i, kind in enumerate(cfg["layer_types"]):
+            hidden = self.layer(hidden, f"{prefix}.layers.{i}", kind, masks[kind], memory)
+        hidden = self.norm(hidden, prefix + ".norm")
+        if decoder:
+            last = net.add_input("last_index", trt.int32, (1,))
+            hidden = net.add_gather(hidden, last, 0).get_output(0)
+            hidden = net.add_matrix_multiply(
+                hidden,
+                trt.MatrixOperation.NONE,
+                self.constant(self.weights["model.encoder.embed_tokens.weight"]),
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
+        hidden.name = "logits" if decoder else "encoder_hidden"
+        net.mark_output(hidden)
+        plan = self.builder.build_serialized_network(net, self.options)
+        if plan is None:
+            raise RuntimeError("T5Gemma 2 TensorRT engine build failed")
+        return bytes(plan)
+
+
+def build(request, writer):
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("t5gemma2 does not support dynamic_kv_cache")
+    if request.backend != "trt" or request.task != "text_continuation":
+        raise ValueError("T5Gemma 2 supports TensorRT encoder-decoder text generation")
+    if (
+        request.precision != "fp32"
+        or request.tensor_parallel_size != 1
+        or request.context_parallel_size != 1
+        or request.max_batch_size != 1
+        or request.quantization not in (None, "none")
+        or request.fp32_layers
+        or request.image_height is not None
+        or request.image_width is not None
+        or request.video_num_frames is not None
+        or request.mtp_seq_len is not None
+    ):
+        raise NotImplementedError(
+            "T5Gemma 2 currently supports one fp32 text request without dynamic KV caching"
+        )
+    directory = Path(request.model_dir)
+    cfg = json.loads((directory / "config.json").read_text())
+    length = request.max_sequence_length or 64
+    if cfg["model_type"] != "t5gemma2" or not 2 <= length <= 512:
+        raise ValueError("Expected a T5Gemma 2 checkpoint and sequence profile in [2, 512]")
+    enc, dec = cfg["encoder"]["text_config"], cfg["decoder"]
+    for config in [enc, dec]:
+        for kind in set(config["layer_types"]):
+            _rope_factor(config["rope_parameters"][kind])
+        if (
+            config["hidden_activation"] != "gelu_pytorch_tanh"
+            or config["attention_bias"]
+            or config.get("attn_logit_softcapping")
+            or config.get("final_logit_softcapping")
+            or config["num_key_value_heads"] != 1
+            or config["vocab_size"] != 262144
+        ):
+            raise NotImplementedError("Unsupported T5Gemma 2 attention or vocabulary geometry")
+    if cfg["vocab_size"] != enc["vocab_size"] or cfg["vocab_size"] != dec["vocab_size"]:
+        raise ValueError("T5Gemma 2 outer, encoder and decoder vocabularies must agree")
+    if enc["hidden_size"] != dec["hidden_size"]:
+        raise NotImplementedError(
+            "T5Gemma 2 merged attention requires matching encoder and decoder widths"
+        )
+    for name in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        value = cfg[name]
+        if type(value) is not int or not 0 <= value < cfg["vocab_size"]:
+            raise ValueError(f"T5Gemma 2 {name} must be an integer within the vocabulary")
+    from safetensors import safe_open
+
+    with safe_open(str(directory / "model.safetensors"), framework="pt", device="cpu") as handle:
+        weights = {
+            key: handle.get_tensor(key).float().numpy()
+            for key in handle.keys()
+            if key.startswith(
+                (
+                    "model.encoder.layers.",
+                    "model.encoder.embed_tokens.",
+                    "model.encoder.norm.",
+                    "model.decoder.",
+                )
+            )
+        }
+    # The encoder embedding is tied into both decoder lookup and the logits head.
+    if weights["model.encoder.embed_tokens.weight"].shape != (
+        enc["vocab_size"],
+        enc["hidden_size"],
+    ):
+        raise ValueError("T5Gemma 2 embedding table must match the declared vocabulary and width")
+    writer.set_header(family="t5gemma2", task=request.task, backend=request.backend)
+    writer.add_bytes("encoder.plan", Graph(weights, enc, length, request.verbose).build())
+    writer.add_bytes(
+        "decoder.plan", Graph(weights, dec, length, request.verbose).build(decoder=True)
+    )
+    writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
+    writer.add_json(
+        "runtime.json",
+        dict(
+            sequence_length=length,
+            hidden_size=enc["hidden_size"],
+            vocab_size=cfg["vocab_size"],
+            bos_id=cfg["bos_token_id"],
+            eos_id=cfg["eos_token_id"],
+            pad_id=cfg["pad_token_id"],
+        ),
+    )

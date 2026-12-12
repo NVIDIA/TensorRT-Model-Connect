@@ -1,0 +1,16 @@
+{
+  "name": "poolformer-s12",
+  "hf_id": "sail/poolformer_s12",
+  "hf_revision": "01bcf57546aceaccba581172497434bb0b377749",
+  "bundle": "poolformer-s12.bundle",
+  "family": "poolformer",
+  "task": "image_to_class_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "poolformer-s12",
+      "premerge": true
+    }
+  ]
+}

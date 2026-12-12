@@ -1,0 +1,45 @@
+{
+  "name": "decision-transformer-hopper-fp32",
+  "family": "decision_transformer",
+  "hf_id": "edbeeching/decision-transformer-gym-hopper-medium",
+  "hf_revision": "8224ec324200b150f10287b8c8c525224e62f319",
+  "task": "trajectory_to_control_predictions",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "hopper.bundle",
+  "context_length": 20,
+  "testcases": [
+    {
+      "name": "single-step",
+      "length": 1,
+      "seed": 17,
+      "start_timestep": 999,
+      "mask": [],
+      "premerge": true
+    },
+    {
+      "name": "partial-history",
+      "length": 7,
+      "seed": 31,
+      "start_timestep": 100,
+      "mask": [
+        1,
+        1,
+        0,
+        1,
+        1,
+        1,
+        1
+      ],
+      "premerge": true
+    },
+    {
+      "name": "full-context",
+      "length": 20,
+      "seed": 61,
+      "start_timestep": 0,
+      "mask": [],
+      "premerge": true
+    }
+  ]
+}

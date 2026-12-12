@@ -1,0 +1,185 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Strongly typed TensorRT graph for divided space-time attention."""
+
+import math
+
+import numpy as np
+import tensorrt as trt
+
+
+class Graph:
+    def __init__(self, network, config, weights):
+        self.network = network
+        self.config = config
+        self.weights = weights
+        self.storage = []
+        self.frames = config["num_frames"]
+        self.width = config["hidden_size"]
+        self.patches = (config["image_size"] // config["patch_size"]) ** 2
+
+    def constant(self, value):
+        value = np.ascontiguousarray(value, dtype=np.float32)
+        self.storage.append(value)
+        return self.network.add_constant(value.shape, trt.Weights(value)).get_output(0)
+
+    def reshape(self, tensor, shape):
+        layer = self.network.add_shuffle(tensor)
+        layer.reshape_dims = shape
+        return layer.get_output(0)
+
+    def transpose(self, tensor, order):
+        layer = self.network.add_shuffle(tensor)
+        layer.first_transpose = order
+        return layer.get_output(0)
+
+    def slice(self, tensor, start, shape):
+        return self.network.add_slice(tensor, start, shape, (1,) * len(start)).get_output(0)
+
+    def concat(self, tensors, axis):
+        layer = self.network.add_concatenation(tensors)
+        layer.axis = axis
+        return layer.get_output(0)
+
+    def add(self, x, y):
+        return self.network.add_elementwise(x, y, trt.ElementWiseOperation.SUM).get_output(0)
+
+    def multiply(self, x, y):
+        return self.network.add_elementwise(x, y, trt.ElementWiseOperation.PROD).get_output(0)
+
+    def scale(self, x, factor):
+        return self.multiply(x, self.constant(np.full((1,) * len(x.shape), factor, np.float32)))
+
+    def matmul(self, x, y, *, transpose_rhs=False):
+        rhs = trt.MatrixOperation.TRANSPOSE if transpose_rhs else trt.MatrixOperation.NONE
+        return self.network.add_matrix_multiply(x, trt.MatrixOperation.NONE, y, rhs).get_output(0)
+
+    def linear(self, x, name):
+        weight = self.weights[name + ".weight"]
+        bias = self.weights[name + ".bias"]
+        rank = len(x.shape)
+        kernel = self.constant(weight.reshape((1,) * (rank - 2) + weight.shape))
+        offset = self.constant(bias.reshape((1,) * (rank - 1) + bias.shape))
+        return self.add(self.matmul(x, kernel, transpose_rhs=True), offset)
+
+    def norm(self, x, name):
+        rank = len(x.shape)
+        broadcast_shape = (1,) * (rank - 1) + (self.width,)
+        layer = self.network.add_normalization(
+            x,
+            self.constant(self.weights[name + ".weight"].reshape(broadcast_shape)),
+            self.constant(self.weights[name + ".bias"].reshape(broadcast_shape)),
+            1 << (rank - 1),
+        )
+        layer.epsilon = self.config["layer_norm_eps"]
+        return layer.get_output(0)
+
+    def gelu(self, x):
+        scaled = self.scale(x, math.sqrt(0.5))
+        erf = self.network.add_unary(scaled, trt.UnaryOperation.ERF).get_output(0)
+        one = self.constant(np.ones((1,) * len(x.shape), np.float32))
+        return self.multiply(self.scale(x, 0.5), self.add(erf, one))
+
+    def attention(self, x, name):
+        groups, tokens, width = x.shape
+        heads = self.config["num_attention_heads"]
+        dim = width // heads
+        qkv = self.linear(x, name + ".attention.qkv")
+        q, k, v = [
+            self.transpose(
+                self.reshape(
+                    self.slice(qkv, (0, 0, part * width), (groups, tokens, width)),
+                    (groups, tokens, heads, dim),
+                ),
+                (0, 2, 1, 3),
+            )
+            for part in range(3)
+        ]
+        scores = self.matmul(self.scale(q, dim**-0.5), k, transpose_rhs=True)
+        softmax = self.network.add_softmax(scores)
+        softmax.axes = 1 << 3
+        context = self.matmul(softmax.get_output(0), v)
+        merged = self.reshape(self.transpose(context, (0, 2, 1, 3)), (groups, tokens, width))
+        return self.linear(merged, name + ".output.dense")
+
+    def embeddings(self):
+        frames, width, patches = self.frames, self.width, self.patches
+        size, patch = self.config["image_size"], self.config["patch_size"]
+        x = self.network.add_input("pixel_values", trt.float32, (frames, 3, size, size))
+        prefix = "timesformer.embeddings."
+        projected = self.network.add_convolution_nd(
+            x,
+            width,
+            (patch, patch),
+            trt.Weights(self.weights[prefix + "patch_embeddings.projection.weight"]),
+            trt.Weights(self.weights[prefix + "patch_embeddings.projection.bias"]),
+        )
+        projected.stride_nd = (patch, patch)
+        positions = self.weights[prefix + "position_embeddings"]
+        cls = self.add(
+            self.constant(self.weights[prefix + "cls_token"]), self.constant(positions[:, :1])
+        )
+        tokens = self.transpose(
+            self.reshape(projected.get_output(0), (frames, width, patches)), (0, 2, 1)
+        )
+        tokens = self.add(tokens, self.constant(positions[:, 1:]))
+        tokens = self.add(
+            self.transpose(tokens, (1, 0, 2)),
+            self.constant(self.weights[prefix + "time_embeddings"]),
+        )
+        return cls, tokens
+
+    def encoder_layer(self, cls, patches, name):
+        width = self.width
+        temporal = self.attention(
+            self.norm(patches, name + ".temporal_layernorm"), name + ".temporal_attention"
+        )
+        patches = self.add(patches, self.linear(temporal, name + ".temporal_dense"))
+        spatial_input = self.concat(
+            [self.concat([cls] * self.frames, 0), self.transpose(patches, (1, 0, 2))], 1
+        )
+        spatial = self.attention(
+            self.norm(spatial_input, name + ".layernorm_before"), name + ".attention"
+        )
+        cls_frames = self.slice(spatial, (0, 0, 0), (self.frames, 1, width))
+        cls_average = self.network.add_reduce(cls_frames, trt.ReduceOperation.AVG, 1, True)
+        cls = self.add(cls, cls_average.get_output(0))
+        spatial_patches = self.slice(spatial, (0, 1, 0), (self.frames, self.patches, width))
+        patches = self.add(patches, self.transpose(spatial_patches, (1, 0, 2)))
+
+        tokens = self.concat(
+            [cls, self.reshape(patches, (1, self.patches * self.frames, width))], 1
+        )
+        mlp = self.linear(
+            self.norm(tokens, name + ".layernorm_after"), name + ".intermediate.dense"
+        )
+        tokens = self.add(tokens, self.linear(self.gelu(mlp), name + ".output.dense"))
+        cls = self.slice(tokens, (0, 0, 0), (1, 1, width))
+        patches = self.slice(tokens, (0, 1, 0), (1, self.patches * self.frames, width))
+        return cls, self.reshape(patches, (self.patches, self.frames, width))
+
+    def build(self):
+        cls, patches = self.embeddings()
+        for index in range(self.config["num_hidden_layers"]):
+            cls, patches = self.encoder_layer(cls, patches, f"timesformer.encoder.layer.{index}")
+        # The final normalization is per token, and the classifier reads only CLS.
+        cls = self.norm(cls, "timesformer.layernorm")
+        logits = self.linear(self.reshape(cls, (1, self.width)), "classifier")
+        logits.name = "logits"
+        self.network.mark_output(logits)
+
+
+def compile_engine(config, weights, verbose=False):
+    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    options = builder.create_builder_config()
+    options.builder_optimization_level = 3
+    options.clear_flag(trt.BuilderFlag.TF32)
+    graph = Graph(network, config, weights)
+    graph.build()
+    plan = builder.build_serialized_network(network, options)
+    if plan is None:
+        raise RuntimeError("timesformer TensorRT build failed")
+    return bytes(plan)

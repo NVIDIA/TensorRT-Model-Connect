@@ -1,0 +1,37 @@
+{
+  "name": "longt5-scientific-simplification-bf16",
+  "hf_id": "pszemraj/long-t5-tglobal-base-sci-simplify",
+  "hf_revision": "bf86a88089c7199d6dad4dc815ee4821e362070d",
+  "bundle": "longt5-scientific-simplification-bf16.bundle",
+  "family": "longt5",
+  "task": "conditional_text_generation",
+  "precision": "bf16",
+  "max_sequence_length": 4096,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "longt5-sci-simplify-bf16-coral",
+      "premerge": true,
+      "max_new_tokens": 128,
+      "source_file": "coral-bleaching.txt",
+      "source_token_range": [16, 127],
+      "logit_margin": 1.0
+    },
+    {
+      "name": "longt5-sci-simplify-bf16-urban-trees",
+      "premerge": true,
+      "max_new_tokens": 128,
+      "source_file": "urban-trees.txt",
+      "source_token_range": [129, 512],
+      "logit_margin": 1.0
+    },
+    {
+      "name": "longt5-sci-simplify-bf16-near-capacity",
+      "premerge": true,
+      "max_new_tokens": 128,
+      "source_file": "urban-tree-field-notes.txt",
+      "source_token_range": [3900, 4096],
+      "logit_margin": 1.0
+    }
+  ]
+}

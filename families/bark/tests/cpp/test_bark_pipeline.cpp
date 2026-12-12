@@ -5,12 +5,15 @@
 
 #include "families/bark/runtime/kv_cache.h"
 #include "families/bark/runtime/pipeline.h"
+#include "trtmc/internal/audio.h"
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/trt_module.h"
 
 #include <cstdint>
 #include <cuda_runtime_api.h>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -116,6 +119,11 @@ trtmc::BarkConfig config(int32_t semantic_output_vocab = 10048) {
     return value;
 }
 
+// A coarse window holds max_coarse_input_length + 1 + max_coarse_history input
+// rows plus sliding_window_len - 1 decoded rows (18 with config()), and the
+// cache never drops rows, so the coarse cache must hold a whole window.
+constexpr int32_t kCoarseCacheRows = 32;
+
 std::unique_ptr<trtmc::BarkKvCache> cache(int32_t max_length, cudaStream_t stream) {
     trtmc::BarkKvCacheNames names;
     names.cache_k = {"cache_k_0"};
@@ -142,16 +150,96 @@ void test_bark_generate_audio() {
 
     trtmc::BarkPipeline pipeline(
         module(std::make_shared<ModuleStats>(), semantic_logits, 512, stream),
-        module(std::make_shared<ModuleStats>(), coarse_logits, 16, stream), cache(512, stream),
-        cache(16, stream), std::move(semantic_embed), std::move(coarse_embed), config(), stream);
+        module(std::make_shared<ModuleStats>(), coarse_logits, kCoarseCacheRows, stream),
+        cache(512, stream), cache(kCoarseCacheRows, stream), std::move(semantic_embed),
+        std::move(coarse_embed), config(), stream);
 
-    trtmc::IAudioGeneration& audio = pipeline;
-    trtmc::AudioGenerationConfig request;
-    request.max_new_tokens = 1;
-    const auto output = audio.generate_audio("", request);
+    trtmc::internal::ITextToAudio& audio = pipeline;
+    trtmc::internal::TextToAudioRequest request;
+    request.prompt = "";
+    const trtmc::internal::ConfigEntry initial_entries[] = {
+        {"max_new_tokens", trtmc::internal::ConfigValue{std::int64_t{1}}},
+    };
+    trtmc::internal::ConfigView initial_cfg{initial_entries, 1};
+    const auto output = audio.run(request, initial_cfg);
 
-    check(output.num_samples > 0, "bark generate_audio produces samples");
-    check(output.sample_rate == 24000, "bark generate_audio sample_rate");
+    check(!output.samples.empty(), "bark run produces samples");
+    check(output.sample_rate == 24000, "bark run sample_rate");
+
+    const auto bindings = pipeline.task_bindings();
+    check(bindings.size() == 1, "bark task bindings count");
+    check(bindings[0].fields.size() == 2, "bark task bindings declared fields");
+
+    const trtmc::internal::ConfigEntry custom_entries[] = {
+        {"max_new_tokens", trtmc::internal::ConfigValue{std::int64_t{10}}},
+        {"seed", trtmc::internal::ConfigValue{std::int64_t{42}}},
+    };
+    trtmc::internal::ConfigView custom_cfg{custom_entries, 2};
+    const auto custom_output = audio.run(request, custom_cfg);
+    check(!custom_output.samples.empty(), "bark run custom config produces samples");
+
+    cudaStreamDestroy(stream);
+}
+
+void test_bark_seed_handling() {
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+    const std::vector<float> semantic_logits = {0.5F, 0.4F, 0.3F, 0.2F, 0.1F};
+    const std::vector<float> coarse_logits(12, 0.1F);
+    std::vector<float> semantic_embed(6 * 4, 0.1F);
+    std::vector<float> coarse_embed(11 * 4, 0.1F);
+
+    auto cfg = config();
+    cfg.greedy = false;
+
+    trtmc::BarkPipeline pipeline(
+        module(std::make_shared<ModuleStats>(), semantic_logits, 512, stream),
+        module(std::make_shared<ModuleStats>(), coarse_logits, kCoarseCacheRows, stream),
+        cache(512, stream), cache(kCoarseCacheRows, stream), std::move(semantic_embed),
+        std::move(coarse_embed), cfg, stream);
+
+    trtmc::internal::ITextToAudio& audio = pipeline;
+    trtmc::internal::TextToAudioRequest request;
+    request.prompt = "";
+
+    const std::int64_t seed_a = 42;
+    const trtmc::internal::ConfigEntry entries_seed_a[] = {
+        {"max_new_tokens", trtmc::internal::ConfigValue{std::int64_t{5}}},
+        {"seed", trtmc::internal::ConfigValue{seed_a}},
+    };
+    trtmc::internal::ConfigView cfg_seed_a{entries_seed_a, 2};
+    const auto output_a1 = audio.run(request, cfg_seed_a);
+    const auto output_a2 = audio.run(request, cfg_seed_a);
+
+    check(!output_a1.samples.empty(), "bark non-greedy run produces samples");
+    check(output_a1.samples == output_a2.samples,
+          "bark non-greedy run is deterministic for identical seed");
+
+    const std::int64_t seed_b = seed_a | (std::int64_t{1} << 35);
+    const trtmc::internal::ConfigEntry entries_seed_b[] = {
+        {"max_new_tokens", trtmc::internal::ConfigValue{std::int64_t{5}}},
+        {"seed", trtmc::internal::ConfigValue{seed_b}},
+    };
+    trtmc::internal::ConfigView cfg_seed_b{entries_seed_b, 2};
+    const auto output_b = audio.run(request, cfg_seed_b);
+
+    check(!output_b.samples.empty(), "bark non-greedy run with 64-bit seed produces samples");
+    check(output_a1.samples != output_b.samples,
+          "bark non-greedy run distinguishes seeds differing only in upper 32 bits");
+
+    bool threw_invalid_seed = false;
+    try {
+        const trtmc::internal::ConfigEntry entries_invalid[] = {
+            {"max_new_tokens", trtmc::internal::ConfigValue{std::int64_t{1}}},
+            {"seed", trtmc::internal::ConfigValue{std::int64_t{-2}}},
+        };
+        trtmc::internal::ConfigView cfg_invalid{entries_invalid, 2};
+        (void)audio.run(request, cfg_invalid);
+    } catch (const trtmc::internal::ConfigError&) {
+        threw_invalid_seed = true;
+    }
+    check(threw_invalid_seed, "bark run rejects seed < -1 with ConfigError");
+
     cudaStreamDestroy(stream);
 }
 
@@ -165,16 +253,21 @@ void test_bark_batches_semantic_and_coarse_prefill() {
 
     trtmc::BarkPipeline pipeline(
         module(std::make_shared<ModuleStats>(), semantic_logits, 512, stream),
-        module(std::make_shared<ModuleStats>(), coarse_logits, 16, stream), cache(512, stream),
-        cache(16, stream), std::move(semantic_embed), std::move(coarse_embed), config(), stream);
+        module(std::make_shared<ModuleStats>(), coarse_logits, kCoarseCacheRows, stream),
+        cache(512, stream), cache(kCoarseCacheRows, stream), std::move(semantic_embed),
+        std::move(coarse_embed), config(), stream);
     auto semantic_stats = std::make_shared<ModuleStats>();
     auto coarse_stats = std::make_shared<ModuleStats>();
     pipeline.set_prefill_modules(module(semantic_stats, semantic_logits, 512, stream),
-                                 module(coarse_stats, coarse_logits, 16, stream));
+                                 module(coarse_stats, coarse_logits, kCoarseCacheRows, stream));
 
-    trtmc::AudioGenerationConfig request;
-    request.max_new_tokens = 1;
-    (void)pipeline.generate_audio("", request);
+    trtmc::internal::TextToAudioRequest request;
+    request.prompt = "";
+    const trtmc::internal::ConfigEntry entries[] = {
+        {"max_new_tokens", trtmc::internal::ConfigValue{std::int64_t{1}}},
+    };
+    trtmc::internal::ConfigView cfg{entries, 1};
+    (void)pipeline.run(request, cfg);
 
     check(semantic_stats->calls == 1, "bark semantic prefill uses one batched call");
     check(semantic_stats->input_embed_shape == std::vector<int64_t>({257, 4}),
@@ -196,16 +289,22 @@ void test_bark_dual_profile_decode_uses_one_embedding_row() {
     std::vector<float> semantic_embed(6 * 4, 0.1F);
     std::vector<float> coarse_embed(11 * 4, 0.1F);
 
-    trtmc::BarkPipeline pipeline(module(semantic_decode_stats, semantic_logits, 512, nullptr),
-                                 module(coarse_decode_stats, coarse_logits, 16, nullptr),
-                                 cache(512, nullptr), cache(16, nullptr), std::move(semantic_embed),
-                                 std::move(coarse_embed), config(5), nullptr);
-    pipeline.set_prefill_modules(module(semantic_prefill_stats, semantic_logits, 512, nullptr),
-                                 module(coarse_prefill_stats, coarse_logits, 16, nullptr));
+    trtmc::BarkPipeline pipeline(
+        module(semantic_decode_stats, semantic_logits, 512, nullptr),
+        module(coarse_decode_stats, coarse_logits, kCoarseCacheRows, nullptr), cache(512, nullptr),
+        cache(kCoarseCacheRows, nullptr), std::move(semantic_embed), std::move(coarse_embed),
+        config(5), nullptr);
+    pipeline.set_prefill_modules(
+        module(semantic_prefill_stats, semantic_logits, 512, nullptr),
+        module(coarse_prefill_stats, coarse_logits, kCoarseCacheRows, nullptr));
 
-    trtmc::AudioGenerationConfig request;
-    request.max_new_tokens = 2;
-    (void)pipeline.generate_audio("", request);
+    trtmc::internal::TextToAudioRequest request;
+    request.prompt = "";
+    const trtmc::internal::ConfigEntry entries[] = {
+        {"max_new_tokens", trtmc::internal::ConfigValue{std::int64_t{2}}},
+    };
+    trtmc::internal::ConfigView cfg{entries, 1};
+    (void)pipeline.run(request, cfg);
 
     check(semantic_decode_stats->calls == 2,
           "bark embed-only semantic engine decodes each generated token");
@@ -224,11 +323,12 @@ void test_bark_constructor_validates_semantic() {
     std::vector<float> coarse_embed(11 * 4, 0.1F);
     bool threw = false;
     try {
-        trtmc::BarkPipeline pipeline(
-            nullptr,
-            module(std::make_shared<ModuleStats>(), std::vector<float>(12, 0.1F), 16, stream),
-            cache(512, stream), cache(16, stream), std::move(semantic_embed),
-            std::move(coarse_embed), config(), stream);
+        trtmc::BarkPipeline pipeline(nullptr,
+                                     module(std::make_shared<ModuleStats>(),
+                                            std::vector<float>(12, 0.1F), kCoarseCacheRows, stream),
+                                     cache(512, stream), cache(kCoarseCacheRows, stream),
+                                     std::move(semantic_embed), std::move(coarse_embed), config(),
+                                     stream);
     } catch (const std::exception&) {
         threw = true;
     }
@@ -245,13 +345,42 @@ void test_bark_constructor_validates_embed() {
     try {
         trtmc::BarkPipeline pipeline(
             module(std::make_shared<ModuleStats>(), semantic_logits, 512, stream),
-            module(std::make_shared<ModuleStats>(), coarse_logits, 16, stream), cache(512, stream),
-            cache(16, stream), {}, std::vector<float>(11 * 4, 0.1F), config(), stream);
+            module(std::make_shared<ModuleStats>(), coarse_logits, kCoarseCacheRows, stream),
+            cache(512, stream), cache(kCoarseCacheRows, stream), {},
+            std::vector<float>(11 * 4, 0.1F), config(), stream);
     } catch (const std::exception&) {
         threw = true;
     }
     check(threw, "bark constructor rejects empty semantic embed");
     cudaStreamDestroy(stream);
+}
+
+void test_bark_constructor_validates_cache_rows() {
+    // A cache that cannot hold the semantic prefix (257 rows) or a whole coarse
+    // window (18 rows with config()) is rejected at load: the caches never drop
+    // rows, so such a bundle could not serve any request.
+    const std::vector<float> semantic_logits = {0.9F, 0.8F, 0.7F, 0.1F, 0.0F};
+    const std::vector<float> coarse_logits(12, 0.1F);
+    const auto rejection = [&](int32_t semantic_rows, int32_t coarse_rows) {
+        try {
+            trtmc::BarkPipeline pipeline(
+                module(std::make_shared<ModuleStats>(), semantic_logits, semantic_rows, nullptr),
+                module(std::make_shared<ModuleStats>(), coarse_logits, coarse_rows, nullptr),
+                cache(semantic_rows, nullptr), cache(coarse_rows, nullptr),
+                std::vector<float>(6 * 4, 0.1F), std::vector<float>(11 * 4, 0.1F), config(),
+                nullptr);
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what());
+        }
+        return std::string();
+    };
+    check(rejection(256, kCoarseCacheRows).find("semantic KV cache holds 256 rows but needs 257") !=
+              std::string::npos,
+          "bark constructor rejects a semantic cache shorter than its prefix");
+    check(rejection(512, 17).find("coarse KV cache holds 17 rows but needs 18") !=
+              std::string::npos,
+          "bark constructor rejects a coarse cache shorter than one window");
+    check(rejection(257, 18).empty(), "bark constructor accepts caches that fit exactly");
 }
 
 } // namespace
@@ -263,10 +392,12 @@ int main() {
         return 77;
     }
     test_bark_generate_audio();
+    test_bark_seed_handling();
     test_bark_batches_semantic_and_coarse_prefill();
     test_bark_dual_profile_decode_uses_one_embedding_row();
     test_bark_constructor_validates_semantic();
     test_bark_constructor_validates_embed();
+    test_bark_constructor_validates_cache_rows();
     if (failures > 0)
         std::cerr << failures << " bark pipeline test(s) FAILED\n";
     return failures;

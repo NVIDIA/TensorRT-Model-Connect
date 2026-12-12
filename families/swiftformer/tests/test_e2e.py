@@ -1,0 +1,218 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Native classification parity against the selected Transformers checkpoint."""
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tensorrt_model_connect import BuildRequest, build
+from tensorrt_model_connect.model_support import resolve_model
+from tools.e2e_evidence import record_evidence
+from tools.variant_coverage import covers_variant
+
+TEST_ROOT = Path(__file__).resolve().parent
+MANIFEST = json.loads((TEST_ROOT / "manifests" / "swiftformer-xs.json").read_text(encoding="utf-8"))
+CASE = MANIFEST["testcases"][0]
+# On this beagle fixture (1,000 logits), an FP32 TensorRT 11.4 build on an NVIDIA Blackwell GPU
+# gave max absolute error 2.924e-5 and cosine above 0.99999999. Changing the
+# Transformers attention softmax to the token axis gave max error 6.86932.
+MAX_ABSOLUTE_ERROR = 1e-3
+MIN_COSINE = 0.99999
+
+
+def _values(config, option):
+    return {
+        value.strip()
+        for raw in config.getoption(option) or []
+        for value in raw.split(",")
+        if value.strip()
+    }
+
+
+def _selected_case_names(selected_models, selected_cases):
+    name = CASE["name"]
+    if selected_models and not {MANIFEST["family"], MANIFEST["name"]} & selected_models:
+        return []
+    if selected_cases and name not in selected_cases:
+        if selected_models:
+            raise pytest.UsageError("SwiftFormer XS selection matches none of its testcases")
+        return []
+    return [name]
+
+
+def pytest_generate_tests(metafunc):
+    if "case_name" not in metafunc.fixturenames:
+        return
+    config = metafunc.config
+    selected_models = _values(config, "--e2e-model")
+    selected_cases = _values(config, "--e2e-testcase")
+    models_file = config.getoption("--e2e-models-file")
+    if models_file:
+        selected_models.update(Path(models_file).read_text(encoding="utf-8").split())
+    cases = _selected_case_names(selected_models, selected_cases)
+    if not (selected_models or selected_cases):
+        cases = [
+            pytest.param(name, marks=pytest.mark.skip(reason="select an explicit E2E case"))
+            for name in cases
+        ]
+    elif selected_cases and not selected_models and not cases:
+        # Even a typo-only selection needs a test to check collection-wide ownership.
+        cases = [pytest.param(None, id="other-family-selection")]
+    metafunc.parametrize("case_name", cases)
+
+
+def _missing_case_names(requested, items):
+    collected = set()
+    for item in items:
+        params = getattr(getattr(item, "callspec", None), "params", {})
+        name = getattr(item, "originalname", "") or ""
+        if re.fullmatch(r"test_.*e2e", name) and params.get("case_name") is not None:
+            collected.add(params["case_name"])
+    return sorted(requested - collected)
+
+
+def _reference(model_dir, path):
+    import torch
+    from PIL import Image
+    from transformers import ViTImageProcessor, SwiftFormerForImageClassification
+
+    processor = ViTImageProcessor.from_pretrained(model_dir, local_files_only=True)
+    model = SwiftFormerForImageClassification.from_pretrained(
+        model_dir,
+        local_files_only=True,
+        use_safetensors=True,
+    ).eval()
+    with Image.open(path) as image, torch.inference_mode():
+        pixels = processor(images=image.convert("RGB"), return_tensors="pt")
+        logits = model(**pixels).logits[0].numpy()
+    return logits, [model.config.id2label[index] for index in range(len(logits))]
+
+
+def _logit_cosine(scores, reference):
+    scores = scores.astype(np.float64)
+    reference = reference.astype(np.float64)
+    scale = np.linalg.norm(scores) * np.linalg.norm(reference)
+    assert scale > 0.0, "cosine requires nonzero logit vectors"
+    return float(np.clip(np.dot(scores, reference) / scale, -1.0, 1.0))
+
+
+def _record_comparison(tmp_path, scores, expected, labels, top, checks):
+    native_path = tmp_path / "native-logits.npy"
+    reference_path = tmp_path / "reference-logits.npy"
+    np.save(native_path, scores)
+    np.save(reference_path, expected)
+    record_evidence("native", {"label": labels[top], "top_class": top, "logits": scores})
+    ref_top = int(expected.argmax())
+    record_evidence(
+        "reference",
+        {
+            "label": labels[ref_top],
+            "top_class": ref_top,
+            "logits": expected,
+        },
+    )
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Transformers SwiftFormer XS FP32 logits",
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": native_path,
+            "reference": reference_path,
+            "checks": [
+                {
+                    "name": name,
+                    "label": name.replace("_", " "),
+                    "scope": "independent_reference",
+                    "actual": actual,
+                    "operator": operator,
+                    "expected": limit,
+                    "passed": passed,
+                }
+                for name, actual, operator, limit, passed in checks
+            ],
+        },
+    )
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp32")
+def test_e2e(case_name, request, tmp_path):
+    requested = _values(request.config, "--e2e-testcase")
+    if requested:
+        missing = _missing_case_names(requested, request.session.items)
+        if missing:
+            pytest.fail(f"--e2e-testcase names no E2E case of this session: {', '.join(missing)}")
+    if case_name is None:
+        pytest.skip("the E2E selection matches a different family")
+    assert case_name == CASE["name"]
+    binary = Path(os.environ["TRTMC_BINARY"])
+    runtime_root = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    model_dir = resolve_model(MANIFEST["hf_id"], MANIFEST["hf_revision"])
+    bundle = tmp_path / MANIFEST["bundle"]
+    path = TEST_ROOT / CASE["test_image"]
+    record_evidence("inputs", {"image": path})
+    expected, labels = _reference(model_dir, path)
+    build(
+        BuildRequest(
+            model_dir=model_dir,
+            output_path=bundle,
+            family=MANIFEST["family"],
+            task=MANIFEST["task"],
+            precision=MANIFEST["precision"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+        )
+    )
+    result = subprocess.run(
+        [
+            str(binary),
+            "classify",
+            str(bundle),
+            "--runtime-root",
+            str(runtime_root),
+            "--task",
+            MANIFEST["task"],
+            "--image",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    record_evidence(
+        "native_process",
+        {
+            "argv": result.args,
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+        },
+    )
+    payload = json.loads(result.stdout)
+    assert payload["score_kind"] == "logit"
+    assert payload["labels"] == labels
+    assert payload["vocabulary_id"] == MANIFEST["hf_id"]
+    scores = np.asarray(payload["scores"], dtype=np.float32)
+    assert scores.shape == expected.shape == (1000,)
+    assert np.isfinite(scores).all() and np.isfinite(expected).all()
+    error = float(np.max(np.abs(scores - expected)))
+    cosine = _logit_cosine(scores, expected)
+    top, ref_top = int(scores.argmax()), int(expected.argmax())
+    checks = [
+        ("max_absolute_logit_error", error, "<=", MAX_ABSOLUTE_ERROR, error <= MAX_ABSOLUTE_ERROR),
+        ("logit_cosine", cosine, ">=", MIN_COSINE, cosine >= MIN_COSINE),
+        ("top_class", top, "==", ref_top, top == ref_top),
+    ]
+    _record_comparison(tmp_path, scores, expected, labels, top, checks)
+    assert all(check[-1] for check in checks), checks
+    print(
+        f"SwiftFormer XS FP32: max absolute logit error {error:.6g}, cosine {cosine:.8f}, "
+        f"top class {top} ({labels[top]})"
+    )

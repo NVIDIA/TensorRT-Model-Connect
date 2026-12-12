@@ -1170,3 +1170,20 @@ def add_attention_from_rows(
         sequence_length=q_seq,
         tag=None if tag is None else tag + ".ctx",
     )
+
+
+def keep_quantize_out_of_attention(
+    network: trt.INetworkDefinition, rows: trt.ITensor
+) -> trt.ITensor:
+    """Stop TensorRT from moving an FP8 quantize into the IAttention before ``rows``.
+
+    TensorRT 11.4 and 11.5.0.63 move the FP8 input quantize of a linear that
+    follows IAttention into the attention, where the softmax has no FP8
+    implementation, and the build fails (issue #1920). A debug tensor stays
+    materialized, so marking the attention output rows keeps that quantize after
+    them while quantize propagation, and with it every FP8 GEMM, stays on
+    elsewhere. Pass the rows from ``add_attention_from_rows``: marking the 4-D
+    IAttention output instead hits a TensorRT code generator assertion (#2422).
+    """
+    network.mark_debug(rows)
+    return rows

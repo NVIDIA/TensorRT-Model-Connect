@@ -40,10 +40,47 @@ from .encoder_builder import build_encoder_engine
 
 
 def _detect_prefix(readers) -> str:
-    for prefix in ("model.roberta.", "roberta.", ""):
-        if _has_tensor(readers, f"{prefix}embeddings.word_embeddings.weight"):
-            return prefix
-    raise KeyError("RoBERTa checkpoint has no word embedding tensor")
+    """Resolve one encoder root, including headless Data2VecText weights."""
+    roots = ("roberta.", "model.roberta.", "data2vec_text.", "")
+    matches = [root for root in roots
+               if _has_tensor(readers, root + "embeddings.word_embeddings.weight")]
+    if len(matches) != 1:
+        raise ValueError(f"expected exactly one RoBERTa encoder root, found {matches}")
+    return matches[0]
+
+
+class _TorchReader:
+    """Tensor-only reader for the original Data2VecText PyTorch checkpoint."""
+
+    def __init__(self, path: Path):
+        import torch
+        from packaging.version import Version
+
+        if Version(torch.__version__) < Version("2.10"):
+            raise RuntimeError("Data2VecText .bin checkpoints require PyTorch 2.10 or newer")
+        self.state = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(self.state, dict) or not all(
+            isinstance(key, str) and isinstance(value, torch.Tensor)
+            for key, value in self.state.items()
+        ):
+            raise ValueError("Data2VecText checkpoint must be a tensor state dictionary")
+
+    def keys(self):
+        return self.state.keys()
+
+    def get_tensor(self, key):
+        return self.state[key].detach().float().numpy()
+
+
+def _checkpoint_readers(model_dir: Path, config: ModelConfig):
+    if (config.model_type == "data2vec-text"
+            and not (model_dir / "model.safetensors").is_file()
+            and not (model_dir / "model.safetensors.index.json").is_file()
+            and (model_dir / "pytorch_model.bin").is_file()):
+        from .checkpoint_mapper import _ReaderCollection
+
+        return _ReaderCollection([_TorchReader(model_dir / "pytorch_model.bin")])
+    return _open_safetensors(model_dir)
 
 
 def _load_ln(readers, prefix):
@@ -69,7 +106,7 @@ class _RobertaModel:
         config: ModelConfig,
     ) -> WeightDict:
         model_dir_path = Path(model_dir)
-        readers = _open_safetensors(model_dir_path)
+        readers = _checkpoint_readers(model_dir_path, config)
 
         hidden = config.hidden_size
         vocab = config.vocab_size
@@ -210,7 +247,12 @@ class _RobertaModel:
             )
 
         return build_encoder_engine(
-            config, weights, max_seq_length=max_cache_length, precision=precision, verbose=verbose
+            config,
+            weights,
+            max_seq_length=max_cache_length,
+            precision=precision,
+            quant_ctx=quant_ctx,
+            verbose=verbose,
         )
 
 
@@ -317,14 +359,19 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task not in {"encoding", "embedding", "reranking"}:
-        raise ValueError("roberta task must be encoding, embedding, or reranking")
+    if request.task not in {"encoding", "embedding"}:
+        raise ValueError("roberta task must be encoding or embedding")
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
-    if str(config.model_type).lower() not in {"roberta", "xlm-roberta", "camembert"}:
+    if str(config.model_type).lower() not in {"roberta", "xlm-roberta", "camembert", "data2vec-text"}:
         raise ValueError(
             f"RoBERTa builder requires model_type='roberta', got {config.model_type!r}"
         )
+    if config.model_type == "data2vec-text":
+        if request.task != "encoding":
+            raise ValueError("Data2VecText supports only encoding")
+        if config.raw.get("is_decoder") or config.raw.get("add_cross_attention"):
+            raise NotImplementedError("Data2VecText builds the bidirectional base encoder")
     precision = str(request.precision).lower()
     if precision not in {"fp32", "fp16", "bf16"}:
         raise ValueError("RoBERTa precision must be fp32, fp16, or bf16")
@@ -338,8 +385,13 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     )
     if max_sequence_length > position_capacity:
         raise ValueError("RoBERTa max_sequence_length exceeds checkpoint capacity")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("RoBERTa has no family-owned quantized build")
+    quantization = None if request.quantization in {None, "none"} else request.quantization
+    if quantization is not None and quantization != "fp8":
+        raise NotImplementedError(
+            f"RoBERTa supports quantization fp8 or none; got {request.quantization!r}"
+        )
+    if quantization is not None and precision != "fp16":
+        raise ValueError(f"RoBERTa FP8 needs precision fp16, got {precision!r}")
     if request.fp32_layers:
         raise NotImplementedError("RoBERTa does not expose mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -348,8 +400,19 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         tp_size=_positive_int(request.tensor_parallel_size, "tensor_parallel_size")
     )
     parallel.validate()
+    if quantization is not None and parallel.enabled:
+        raise ValueError("RoBERTa tensor-parallel builds do not support quantization")
+    if quantization is not None:
+        from .quantization import refuse_quantized_checkpoint
+
+        refuse_quantized_checkpoint(config, _open_safetensors(model_dir).tensor_map)
     model = _RobertaModel()
     weights = model.load_weights(str(model_dir), config)
+    quant_ctx = None
+    if quantization is not None:
+        from .quantization import calibrate_roberta
+
+        quant_ctx = calibrate_roberta(config, weights, quantization, precision=precision)
     writer.set_header(family="roberta", task=request.task, backend=request.backend)
     if parallel.enabled:
         for rank in range(parallel.tp_size):
@@ -369,7 +432,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             weights,
             max_sequence_length,
             precision=precision,
-            quant_ctx=None,
+            quant_ctx=quant_ctx,
             verbose=bool(request.verbose),
             parallel_config=parallel,
         )

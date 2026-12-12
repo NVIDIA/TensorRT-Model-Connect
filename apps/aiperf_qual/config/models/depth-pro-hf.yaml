@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/depth_pro/reference/adapter.py
+  mode: eager  # DepthPro disables cuDNN around forward to avoid >100 GiB decoder workspaces
+
+# Validate depth, valid mask, 3D point coordinates, and normalized focal length together.
+absolute: [depth_pro_geometry_parity]
+benchmarks:
+  depth_pro_geometry_parity:
+    suite: geometry-parity
+    suite_definition: coco-val2017-geometry-50
+    metric: family_parity
+    gate:
+      checker: families.depth_pro.reference.validation:check_depth_pro_geometry
+      keep_artifacts: true
+      min_mask_iou: 0.99
+      max_median_relative_depth: 0.01
+      max_median_relative_point_error: 0.02
+      max_relative_focal_error: 0.02

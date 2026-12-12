@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Independent PRX pipeline used by the tests.
+diffusers==0.39.0
+ftfy
+# Keep the resolver within the Transformers 5.2 and test-image Hugging Face stack.
+huggingface-hub==1.21.0

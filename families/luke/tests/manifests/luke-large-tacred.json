@@ -1,0 +1,45 @@
+{
+  "name": "luke-large-finetuned-tacred",
+  "hf_id": "studio-ousia/luke-large-finetuned-tacred",
+  "hf_revision": "ba3d02d7791d738d6bd480592ed814525124fbbc",
+  "family": "luke",
+  "bundle": "luke-large-tacred.bundle",
+  "task": "text_entity_pair_to_relation_scores",
+  "precision": "fp32",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "luke-large-tacred-relations",
+      "premerge": true,
+      "max_abs_error": 0.0003,
+      "examples": [
+        {
+          "text": "Barack Obama was born in Honolulu.",
+          "subject": "Barack Obama",
+          "object": "Honolulu"
+        },
+        {
+          "text": "The Beatles were founded in Liverpool.",
+          "subject": "The Beatles",
+          "object": "Liverpool"
+        },
+        {
+          "text": "Alice lives in Paris.",
+          "subject": "Paris",
+          "object": "Alice"
+        },
+        {
+          "text": "Éva works for Microsoft in Zürich.",
+          "subject": "Éva",
+          "object": "Microsoft"
+        },
+        {
+          "text": "The headquarters of Microsoft are in Redmond",
+          "subject": "Microsoft",
+          "object": "Redmond"
+        }
+      ]
+    }
+  ]
+}

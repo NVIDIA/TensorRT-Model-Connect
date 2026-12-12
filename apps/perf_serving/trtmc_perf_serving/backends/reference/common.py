@@ -86,15 +86,32 @@ def timed(call: Callable[[], Any]) -> tuple[Any, float]:
 
 
 def maybe_compile(module: torch.nn.Module, spec: ReferenceSpec) -> torch.nn.Module:
-    """torch.compile ``module.forward`` (default mode, dynamic shapes) for compile references."""
+    """torch.compile ``module.forward`` for compile references, with PyTorch's defaults: the default mode, and
+    static shapes until a dimension changes, which then recompiles once as dynamic."""
     if spec.mode == "compile":
-        module.forward = torch.compile(module.forward, dynamic=True)
+        module.forward = torch.compile(module.forward)
     return module
 
 
-def reject_compile(spec: ReferenceSpec, adapter: str) -> None:
-    if spec.mode != "eager":
-        raise BackendError(f"{adapter} reference supports only eager mode")
+def strict_recompiles() -> None:
+    """A compiled function that would recompile past Dynamo's limit raises instead of running eager from then on
+    (Dynamo's default), so a compile reference never answers partly in eager mode."""
+    import torch._dynamo
+
+    config = torch._dynamo.config
+    for name in ("fail_on_recompile_limit_hit", "fail_on_cache_limit_hit"):  # the older name before PyTorch 2.7
+        if hasattr(config, name):
+            setattr(config, name, True)
+            return
+
+
+def compile_counts() -> dict[str, int]:
+    """What torch.compile did in this process so far: the graphs it compiled (recompilations included) and the
+    graph breaks between them."""
+    from torch._dynamo.utils import counters
+
+    return {"compiled_graphs": int(counters["stats"]["unique_graphs"]),
+            "graph_breaks": int(sum(counters["graph_break"].values()))}
 
 
 def required(request: Mapping[str, Any], name: str) -> Any:
@@ -171,27 +188,55 @@ def _read_audio(path: str) -> tuple[np.ndarray, int]:
     return soundfile.read(path, dtype="float32", always_2d=False)
 
 
+def _iter_request_paths(node: Any) -> Any:
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            if isinstance(key, str) and (key.endswith("_path") or key.endswith("_paths")):
+                for path in value if isinstance(value, list) else [value]:
+                    if isinstance(path, str):
+                        yield path
+            else:
+                yield from _iter_request_paths(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_request_paths(item)
+
+
 def preload_inputs(request: Mapping[str, Any]) -> None:
     """Read and decode the request's image and audio files, and read its other input files, ahead of the
     timed call."""
     _DECODED.clear()
-    for key, value in request.items():
-        if not (key.endswith("_path") or key.endswith("_paths")):
+    for path in _iter_request_paths(request):
+        if not Path(path).is_file():
             continue
-        for path in value if isinstance(value, list) else [value]:
-            if not isinstance(path, str) or not Path(path).is_file():
-                continue
-            suffix = Path(path).suffix.lower()
-            if suffix in IMAGE_SUFFIXES:
-                _DECODED[("image", path)] = _read_image(path)
-            elif suffix in AUDIO_SUFFIXES:
-                _DECODED[("audio", path)] = _read_audio(path)
-            else:
-                _DECODED[("bytes", path)] = Path(path).read_bytes()
+        suffix = Path(path).suffix.lower()
+        if suffix in IMAGE_SUFFIXES:
+            _DECODED[("image", path)] = _read_image(path)
+        elif suffix in AUDIO_SUFFIXES:
+            _DECODED[("audio", path)] = _read_audio(path)
+        else:
+            _DECODED[("bytes", path)] = Path(path).read_bytes()
 
 
 def release_inputs() -> None:
+    """After a request (outside its timer): drop its decoded input files and release cached device memory."""
     _DECODED.clear()
+    release_cached_device_memory()
+
+
+def release_cached_device_memory() -> None:
+    """On a GPU that shares its memory with the CPU (DGX Spark, Jetson Thor), give the system back what PyTorch's
+    caching allocator keeps unused once that exceeds a quarter of the memory. The cache keeps every block it ever
+    reserved: after hundreds of requests of different sizes, Cosmos3-Edge FP32 held 79.5 GiB reserved on DGX Spark,
+    and its largest OCRBench image (50.8 GiB in a fresh process) then took the reservation to 111 GiB and the
+    system out of memory. Smaller caches are kept, so requests of similar sizes reuse them as before."""
+    if not torch.cuda.is_available():
+        return
+    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if not properties.is_integrated:
+        return
+    if torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > properties.total_memory // 4:
+        torch.cuda.empty_cache()
 
 
 def load_image(path: str):
@@ -225,12 +270,14 @@ class NativeHost:
     """What this backend hands a family's native pipeline: ``Adapter(spec, host)``. The family file imports
     nothing from this package (a family must not depend on an application); it reaches the backend's
     model-agnostic mechanics through ``host``: the request's fields and its input files, decoded before the timed
-    call (``required``, ``load_image``, ``load_audio``, ``load_bytes``), the timed model call (``timed``), output
-    tensors and files written after it (``tensor_observation``, ``deferred_files``), the result
-    (``invocation``), and the rejection of a request (``raise host.Error(...)``)."""
+    call (``required``, ``load_image``, ``load_audio``, ``load_bytes``), torch.compile of its modules in compile
+    mode (``maybe_compile``), the timed model call (``timed``), output tensors and files written after it
+    (``tensor_observation``, ``deferred_files``), the result (``invocation``), and the rejection of a request
+    (``raise host.Error(...)``)."""
 
     Error = BackendError
     required = staticmethod(required)
+    maybe_compile = staticmethod(maybe_compile)
     timed = staticmethod(timed)
     load_image = staticmethod(load_image)
     load_audio = staticmethod(load_audio)

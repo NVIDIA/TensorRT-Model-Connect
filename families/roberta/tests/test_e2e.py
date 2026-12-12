@@ -260,8 +260,12 @@ def _official_reference(model_dir: Path, manifest: dict, case: dict, tmp_path: P
 
     tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
     device = torch.device("cuda")
-    encoded = tokenizer(_case_text(case), return_tensors="pt", truncation=True,
-                        max_length=int(manifest["max_sequence_length"]))
+    encoded = tokenizer(
+        _case_text(case),
+        return_tensors="pt",
+        truncation=True,
+        max_length=int(manifest["max_sequence_length"]),
+    )
     model = (
         AutoModel.from_pretrained(
             model_dir, trust_remote_code=True, torch_dtype=_torch_dtype(case["reference_precision"])
@@ -290,6 +294,13 @@ def _assert_parity(actual, expected, manifest: dict, case: dict, thresholds: dic
         "contract_cosine_threshold", thresholds.get("cls_embedding_cosine", 0.8)
     )
     assert _cosine(actual["values"], expected["values"]) >= max(float(configured), 0.8)
+    if "cls_embedding_max_abs" in thresholds:
+        np.testing.assert_allclose(
+            actual["values"],
+            expected["values"],
+            rtol=0,
+            atol=float(thresholds["cls_embedding_max_abs"]),
+        )
 
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:

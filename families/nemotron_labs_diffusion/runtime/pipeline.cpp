@@ -8,6 +8,7 @@
 #include "families/nemotron_labs_diffusion/runtime/chat_templates.h"
 #include "families/nemotron_labs_diffusion/runtime/kv_cache.h"
 #include "families/nemotron_labs_diffusion/runtime/tensor_names.h"
+#include "trtmc/internal/config.h"
 
 #include <algorithm>
 #include <cctype>
@@ -21,6 +22,14 @@
 namespace trtmc {
 
 namespace {
+
+// The next decode step would store one more K/V row. A full cache ends the
+// generation, as max_new_tokens does, instead of dropping the prompt's rows.
+// A state without a length limit (max_length() < 0) never fills.
+bool kv_cache_full(const NemotronLabsDiffusionInferenceState& state) {
+    const int32_t max_length = state.max_length();
+    return max_length >= 0 && state.position() >= max_length;
+}
 
 bool contains_boxed_answer(const std::string& text) {
     const std::string marker = "\\boxed{";
@@ -364,7 +373,7 @@ NemotronLabsDiffusionTextGenerationPipeline::require_block_prefill(int32_t sq,
     if (sq <= 0)
         throw std::runtime_error("NemotronLabsDiffusionTextGenerationPipeline: empty block");
     if (config_.prefill_max_length > 0 && sq > config_.prefill_max_length) {
-        throw std::runtime_error(
+        throw internal::ConfigError(
             "NemotronLabsDiffusionTextGenerationPipeline: block length exceeds prefill profile");
     }
     return *prefill;
@@ -771,6 +780,8 @@ int32_t NemotronLabsDiffusionTextGenerationPipeline::run_decode_loop(
                                   result.is_eos))
             break;
         if (result.is_eos)
+            break;
+        if (kv_cache_full(*state_))
             break;
         run_step(result.token_id, logits);
     }

@@ -120,7 +120,7 @@ def _logit(network, x, dtype):
 
 
 def _attention(network, query_source, key_source, weights, prefix, heads, dtype,
-               value_source=None, mask=None):
+               value_source=None, mask=None, quant=None):
     """Multi-head attention; q and k from ``query_source``/``key_source``."""
     q_len = int(query_source.shape[1])
     k_len = int(key_source.shape[1])
@@ -130,7 +130,8 @@ def _attention(network, query_source, key_source, weights, prefix, heads, dtype,
 
     def project(source, name, length):
         out = g.add_linear(network, source, weights[f"{prefix}.{name}.weight"],
-                           weights[f"{prefix}.{name}.bias"], dtype=dtype)
+                           weights[f"{prefix}.{name}.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.{name}")
         shuffle = network.add_shuffle(out)
         shuffle.reshape_dims = (length, heads, head_dim)
         shuffle.second_transpose = (1, 0, 2)
@@ -159,7 +160,8 @@ def _attention(network, query_source, key_source, weights, prefix, heads, dtype,
     merged.reshape_dims = (1, q_len, width)
     return g.add_linear(network, merged.get_output(0),
                         weights[f"{prefix}.out_proj.weight"],
-                        weights[f"{prefix}.out_proj.bias"], dtype=dtype)
+                        weights[f"{prefix}.out_proj.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.out_proj")
 
 
 def _norm(network, residual, delta, weights, prefix, dtype):
@@ -170,7 +172,8 @@ def _norm(network, residual, delta, weights, prefix, dtype):
 
 
 def build_decoder(network, target, reference, memory, text, weights, shapes, config,
-                  prefix="model.decoder", dtype=np.float32, text_mask=None, debug=None):
+                  prefix="model.decoder", dtype=np.float32, text_mask=None, debug=None,
+                  quant=None):
     """Run the six decoder layers, refining the boxes as it goes.
 
     ``reference`` is the ``(1, queries, 4)`` initial box tensor. It is carried
@@ -195,21 +198,22 @@ def build_decoder(network, target, reference, memory, text, weights, shapes, con
             position = g.add_linear(
                 network, position,
                 weights[f"{prefix}.reference_points_head.layers.{index}.weight"],
-                weights[f"{prefix}.reference_points_head.layers.{index}.bias"], dtype=dtype)
+                weights[f"{prefix}.reference_points_head.layers.{index}.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.reference_points_head.layers.{index}")
             if index == 0:
                 position = g.add_relu(network, position)
 
         posed = network.add_elementwise(
             hidden, position, trt.ElementWiseOperation.SUM).get_output(0)
         attended = _attention(network, posed, posed, weights, f"{base}.self_attn",
-                              heads, dtype, value_source=hidden)
+                              heads, dtype, value_source=hidden, quant=quant)
         hidden = _norm(network, hidden, attended, weights,
                        f"{base}.self_attn_layer_norm", dtype)
 
         posed = network.add_elementwise(
             hidden, position, trt.ElementWiseOperation.SUM).get_output(0)
         crossed = _attention(network, posed, text, weights, f"{base}.encoder_attn_text",
-                             heads, dtype, mask=text_mask)
+                             heads, dtype, mask=text_mask, quant=quant)
         hidden = _norm(network, hidden, crossed, weights,
                        f"{base}.encoder_attn_text_layer_norm", dtype)
 
@@ -221,15 +225,18 @@ def build_decoder(network, target, reference, memory, text, weights, shapes, con
         reference_tensor = g.concat(network, [widen.get_output(0)] * levels, axis=2)
         deformed = build_deformable_attention(
             network, hidden, posed, reference_tensor, weights, f"{base}.encoder_attn",
-            shapes, heads, config["decoder_n_points"], dtype, value_source=memory)
+            shapes, heads, config["decoder_n_points"], dtype, value_source=memory,
+            quant=quant)
         hidden = _norm(network, hidden, deformed, weights,
                        f"{base}.encoder_attn_layer_norm", dtype)
 
         inner = g.add_relu(network, g.add_linear(
             network, hidden, weights[f"{base}.fc1.weight"],
-            weights[f"{base}.fc1.bias"], dtype=dtype))
+            weights[f"{base}.fc1.bias"], dtype=dtype, quant=quant,
+        module=f"{base}.fc1"))
         inner = g.add_linear(network, inner, weights[f"{base}.fc2.weight"],
-                             weights[f"{base}.fc2.bias"], dtype=dtype)
+                             weights[f"{base}.fc2.bias"], dtype=dtype, quant=quant,
+        module=f"{base}.fc2")
         hidden = _norm(network, hidden, inner, weights,
                        f"{base}.final_layer_norm", dtype)
 
@@ -238,7 +245,8 @@ def build_decoder(network, target, reference, memory, text, weights, shapes, con
         for index in range(config["box_head_layers"]):
             delta = g.add_linear(network, delta,
                                  weights[f"bbox_embed.0.layers.{index}.weight"],
-                                 weights[f"bbox_embed.0.layers.{index}.bias"], dtype=dtype)
+                                 weights[f"bbox_embed.0.layers.{index}.bias"], dtype=dtype, quant=quant,
+        module=f"bbox_embed.0.layers.{index}")
             if index + 1 < config["box_head_layers"]:
                 delta = g.add_relu(network, delta)
         refined = network.add_elementwise(
@@ -252,7 +260,7 @@ def build_decoder(network, target, reference, memory, text, weights, shapes, con
 
 
 def build_heads(network, hidden, entering, text, weights, config,
-                prefix="model.decoder", dtype=np.float32, text_mask=None):
+                prefix="model.decoder", dtype=np.float32, text_mask=None, quant=None):
     """Final contrastive logits and boxes from the last decoder layer.
 
     Two inputs that look interchangeable and are not:
@@ -286,7 +294,8 @@ def build_heads(network, hidden, entering, text, weights, config,
     for index in range(config["box_head_layers"]):
         delta = g.add_linear(network, delta,
                              weights[f"bbox_embed.0.layers.{index}.weight"],
-                             weights[f"bbox_embed.0.layers.{index}.bias"], dtype=dtype)
+                             weights[f"bbox_embed.0.layers.{index}.bias"], dtype=dtype, quant=quant,
+        module=f"bbox_embed.0.layers.{index}")
         if index + 1 < config["box_head_layers"]:
             delta = g.add_relu(network, delta)
     coords = network.add_elementwise(

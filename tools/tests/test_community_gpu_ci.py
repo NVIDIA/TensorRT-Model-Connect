@@ -121,8 +121,12 @@ def test_family_plan_rejects_missing_or_duplicate_premerge_cases(
         community_gpu_ci.family_plan(tmp_path, "alpha")
 
 
-@pytest.mark.parametrize("missing", [None, "libtrtmc_runtime.so", "libtrtmc_c.so", "libtrtmc_c.so.1"])
-def test_runtime_root_requires_and_links_native_artifacts(tmp_path: Path, missing: str | None) -> None:
+@pytest.mark.parametrize(
+    "missing", [None, "libtrtmc_runtime.so", "libtrtmc_c.so", "libtrtmc_c.so.1"]
+)
+def test_runtime_root_requires_and_links_native_artifacts(
+    tmp_path: Path, missing: str | None
+) -> None:
     """The E2E runtime tree contains core, backend, and the selected family DSO."""
     build = tmp_path / "build"
     build.mkdir()
@@ -155,8 +159,13 @@ def test_runtime_root_preserves_only_selected_family_cli(tmp_path: Path, state: 
     build.mkdir()
     plan = community_gpu_ci.FamilyPlan("alpha", ("alpha-smoke",), ())
     for name in (
-        "libtrtmc_core.so", "libtrtmc_runtime.so", "libtrtmc_c.so", "libtrtmc_c.so.1",
-        "libtrtmc_backend_trt.so", "libtrtmc_model_alpha.so", "libtrtmc_cli_beta.so",
+        "libtrtmc_core.so",
+        "libtrtmc_runtime.so",
+        "libtrtmc_c.so",
+        "libtrtmc_c.so.1",
+        "libtrtmc_backend_trt.so",
+        "libtrtmc_model_alpha.so",
+        "libtrtmc_cli_beta.so",
     ):
         (build / name).write_bytes(b"native")
     source = tmp_path / "families/alpha/cli.json"
@@ -172,7 +181,11 @@ def test_runtime_root_preserves_only_selected_family_cli(tmp_path: Path, state: 
         declaration.parent.mkdir(parents=True)
         declaration.write_bytes(source.read_bytes())
     if state.startswith("missing_"):
-        message = "no CLI declaration for alpha" if state == "missing_declaration" else "libtrtmc_cli_alpha.so"
+        message = (
+            "no CLI declaration for alpha"
+            if state == "missing_declaration"
+            else "libtrtmc_cli_alpha.so"
+        )
         with pytest.raises(CiError, match=message):
             community_gpu_ci._runtime_root(build, plan, tmp_path)
         return
@@ -183,7 +196,9 @@ def test_runtime_root_preserves_only_selected_family_cli(tmp_path: Path, state: 
     assert not (runtime / "libtrtmc_cli_beta.so").exists()
 
 
+@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json"])
 def test_checkpoint_staging_verifies_the_resolved_revision(
+    metadata_name: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -191,7 +206,8 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
     revision = "a" * 40
     snapshot = tmp_path / revision
     snapshot.mkdir()
-    (snapshot / "config.json").write_text("{}\n", encoding="utf-8")
+    metadata = snapshot / metadata_name
+    metadata.write_text("{}\n", encoding="utf-8")
     calls: list[tuple[str, str | None, Path]] = []
 
     class FakeApi:
@@ -221,9 +237,55 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
 
     assert calls == [("example/alpha", None, tmp_path / "cache")]
 
+    metadata.unlink()
+    with pytest.raises(CiError, match="no config.json or model_index.json"):
+        community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
+
     revision_value = "b" * 40
     with pytest.raises(CiError, match="revision changed"):
         community_gpu_ci._stage_checkpoints((plan,), tmp_path / "cache")
+
+
+@pytest.mark.parametrize("metadata_name", ["config.json", "model_index.json"])
+def test_shared_smoke_plans_stage_checkpoint_metadata(
+    metadata_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = Path(__file__).resolve().parents[2]
+    plans = tuple(
+        community_gpu_ci.family_plan(repository, family)
+        for family in community_gpu_ci.SHARED_SMOKE_FAMILIES
+    )
+    assert all(plan.checkpoints for plan in plans)
+    cache_dir = tmp_path / "cache"
+    snapshots = {}
+    for plan in plans:
+        for repo_id, revision in plan.checkpoints:
+            resolved = revision or "a" * 40
+            snapshot = cache_dir / repo_id.replace("/", "--") / resolved
+            snapshot.mkdir(parents=True, exist_ok=True)
+            (snapshot / metadata_name).write_text("{}\n", encoding="utf-8")
+            snapshots[repo_id, revision] = snapshot
+    downloaded = set()
+
+    class FakeApi:
+        def model_info(self, repo_id: str, revision: str | None):
+            return SimpleNamespace(sha=snapshots[repo_id, revision].name)
+
+    def download(*, repo_id: str, revision: str | None, cache_dir: Path) -> str:
+        checkpoint = (repo_id, revision)
+        assert snapshots[checkpoint].is_relative_to(cache_dir)
+        downloaded.add(checkpoint)
+        return str(snapshots[checkpoint])
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(HfApi=FakeApi, snapshot_download=download),
+    )
+    community_gpu_ci._stage_checkpoints(plans, cache_dir)
+    assert downloaded == snapshots.keys()
 
 
 @pytest.mark.parametrize("executor", [None, "python", "native"])
@@ -275,6 +337,11 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", lambda *_args: None)
     monkeypatch.setattr(
         community_gpu_ci,
+        "_stage_external_files",
+        lambda plan, _parent: {f"TRTMC_{plan.family.upper()}_MODEL_DIR": "/staged"},
+    )
+    monkeypatch.setattr(
+        community_gpu_ci,
         "_runtime_root",
         lambda native_build, _plans, _repository: native_build / "runtime",
     )
@@ -282,6 +349,7 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     community_gpu_ci.run(
         tmp_path,
         {
+            "TRTMC_ALPHA_MODEL_DIR": "/old",
             "TRTMC_GPU_SCOPE": "families",
             "TRTMC_GPU_FAMILIES": '["alpha"]',
             "TRTMC_GPU_DIRECT_FAMILIES": '["alpha"]',
@@ -297,7 +365,7 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     expected_targets = ["trtmc_model_alpha"]
     if executor == "native":
         expected_targets.append("trtmc_cli_alpha")
-    assert native_builds[1][native_builds[1].index("--target") + 1:] == expected_targets
+    assert native_builds[1][native_builds[1].index("--target") + 1 :] == expected_targets
     assert len(e2e_calls) == 1
     runtime, families, testcases = e2e_calls[0]
     assert families == ("alpha",)
@@ -306,14 +374,30 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     assert runtime["TRTMC_RUNTIME_ROOT"] == str(build / "runtime")
     assert runtime["TRTMC_NATIVE_BUILD_DIR"] == str(build)
     assert runtime["HF_HUB_OFFLINE"] == "1"
+    assert runtime["TRTMC_ALPHA_MODEL_DIR"] == "/staged"
 
 
+@pytest.mark.parametrize(
+    ("staged_families", "failure", "expected_families"),
+    [
+        pytest.param(None, "bert: E2E failed", ["bert", "gpt2"], id="e2e-failure"),
+        pytest.param(
+            ["gpt2"],
+            "bert: checkpoint staging did not complete",
+            ["gpt2"],
+            id="checkpoint-staging-failure",
+        ),
+    ],
+)
 def test_gpu_run_continues_after_one_family_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    staged_families: list[str] | None,
+    failure: str,
+    expected_families: list[str],
 ) -> None:
-    """One family failure is aggregated only after every selected family ran."""
-    for family in ("alpha", "beta"):
+    """Report each failure after all eligible families have run."""
+    for family in ("bert", "gpt2"):
         _family(
             tmp_path,
             family,
@@ -327,6 +411,7 @@ def test_gpu_run_continues_after_one_family_fails(
     build = Path("/tmp") / f"{tmp_path.name}-isolated-native-build"
     commands: list[list[str]] = []
     e2e_calls: list[str] = []
+    checkpoint_calls: list[str] = []
 
     class FakeContext:
         def __init__(self, repository: Path, env: dict[str, str]):
@@ -344,32 +429,44 @@ def test_gpu_run_continues_after_one_family_fails(
         def _run(self, families: tuple[str, ...], _testcases: tuple[str, ...]) -> None:
             family = families[0]
             e2e_calls.append(family)
-            if family == "alpha":
-                raise CiError("alpha exploded")
+            assert self.context.env["HF_HUB_OFFLINE"] == "1"
+            if family == "bert":
+                raise CiError("E2E failed")
 
     monkeypatch.setattr(community_gpu_ci, "CiContext", FakeContext)
     monkeypatch.setattr(community_gpu_ci, "E2ERunner", FakeE2ERunner)
     monkeypatch.setattr(community_gpu_ci, "_install_family_requirements", lambda *_args: None)
-    monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", lambda *_args: None)
+
+    def stage_checkpoints(plans, _cache):
+        checkpoint_calls.extend(plan.family for plan in plans)
+
+    monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", stage_checkpoints)
+    monkeypatch.setattr(
+        community_gpu_ci,
+        "_stage_external_files",
+        lambda plan, _parent: {f"TRTMC_{plan.family.upper()}_MODEL_DIR": "/staged"},
+    )
     monkeypatch.setattr(
         community_gpu_ci,
         "_runtime_root",
         lambda native_build, plan, _repository: native_build / plan.family / "runtime",
     )
 
-    with pytest.raises(CiError, match="alpha: alpha exploded"):
-        community_gpu_ci.run(
-            tmp_path,
-            {
-                "TRTMC_GPU_SCOPE": "families",
-                "TRTMC_GPU_FAMILIES": '["alpha","beta"]',
-                "TRTMC_GPU_DIRECT_FAMILIES": '["alpha","beta"]',
-                "TRTMC_GPU_ADDED_FAMILIES": "[]",
-                "TRTMC_NATIVE_BUILD_DIR": str(build),
-            },
-        )
+    env = {
+        "TRTMC_GPU_SCOPE": "families",
+        "TRTMC_GPU_FAMILIES": '["bert","gpt2"]',
+        "TRTMC_GPU_DIRECT_FAMILIES": '["bert","gpt2"]',
+        "TRTMC_GPU_ADDED_FAMILIES": "[]",
+        "TRTMC_NATIVE_BUILD_DIR": str(build),
+    }
+    if staged_families is not None:
+        env["TRTMC_GPU_STAGED_FAMILIES"] = json.dumps(staged_families)
 
-    assert e2e_calls == ["alpha", "beta"]
+    with pytest.raises(CiError, match=failure):
+        community_gpu_ci.run(tmp_path, env)
+
+    assert e2e_calls == expected_families
+    assert checkpoint_calls == (expected_families if staged_families is None else [])
     family_builds = [
         command
         for command in commands
@@ -377,8 +474,7 @@ def test_gpu_run_continues_after_one_family_fails(
         and any(argument.startswith("trtmc_model_") for argument in command)
     ]
     assert [command[-1] for command in family_builds] == [
-        "trtmc_model_alpha",
-        "trtmc_model_beta",
+        f"trtmc_model_{family}" for family in expected_families
     ]
 
 
@@ -412,3 +508,151 @@ def test_eagle_vlm_declares_remote_processor_http_dependency() -> None:
     )
 
     assert "requests==2.32.5" in requirements.splitlines()
+
+
+def test_external_assets_select_deduplicate_and_reject_conflicts(tmp_path: Path) -> None:
+    declaration = {"path": "weights/model.bin", "url": "https://models.example/weights"}
+    manifests = [
+        {
+            "family": "alpha",
+            "external_files": [declaration],
+            "testcases": [{"name": name, "premerge": True}],
+        }
+        for name in ("first", "second")
+    ]
+    root = _family(tmp_path, "alpha", manifests)
+    plan = community_gpu_ci.family_plan(tmp_path, "alpha")
+    assert plan.external_files == (("weights/model.bin", declaration["url"]),)
+    manifests[1]["external_files"] = [{**declaration, "url": "https://models.example/other"}]
+    (root / "tests/manifests/1.json").write_text(json.dumps(manifests[1]))
+    with pytest.raises(CiError, match="conflicting"):
+        community_gpu_ci.family_plan(tmp_path, "alpha")
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        {"path": "../escape", "url": "https://models.example/a"},
+        {"path": "/absolute", "url": "https://models.example/a"},
+        {"path": "a//b", "url": "https://models.example/a"},
+        {"path": "weights", "url": "file:///etc/passwd"},
+        {"path": "weights", "url": "http://models.example/a"},
+        {"path": "weights", "url": "https://user:password@models.example/a"},
+        {"path": "weights", "url": "https://models.example/a#fragment"},
+    ],
+)
+def test_external_assets_reject_unsafe_declarations(tmp_path: Path, declaration) -> None:
+    _family(
+        tmp_path,
+        "alpha",
+        [
+            {
+                "family": "alpha",
+                "external_files": [declaration],
+                "testcases": [{"name": "smoke", "premerge": True}],
+            }
+        ],
+    )
+    with pytest.raises(CiError):
+        community_gpu_ci.family_plan(tmp_path, "alpha")
+
+
+@pytest.mark.parametrize("failure", [None, "empty", "download", "redirect"])
+def test_external_assets_stage_atomically_without_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str | None,
+) -> None:
+    from io import BytesIO
+
+    class Download(BytesIO):
+        def geturl(self):
+            return (
+                "http://models.example/a" if failure == "redirect" else "https://models.example/a"
+            )
+
+    def download(request, *, timeout):
+        assert timeout == 120
+        assert not request.has_header("Authorization")
+        if failure == "download":
+            raise OSError("network failure")
+        return Download(b"" if failure == "empty" else b"checkpoint")
+
+    monkeypatch.setattr(
+        community_gpu_ci.urllib.request,
+        "build_opener",
+        lambda *_handlers: SimpleNamespace(open=download),
+    )
+    plan = community_gpu_ci.FamilyPlan(
+        "alpha", ("smoke",), (), (("weights/a.bin", "https://models.example/a"),)
+    )
+    if failure:
+        with pytest.raises((OSError, CiError)):
+            community_gpu_ci._stage_external_files(plan, tmp_path)
+        assert not list(tmp_path.iterdir())
+    else:
+        env = community_gpu_ci._stage_external_files(plan, tmp_path)
+        directory = Path(env["TRTMC_ALPHA_MODEL_DIR"])
+        assert (directory / "weights/a.bin").read_bytes() == b"checkpoint"
+        assert not list(directory.rglob("*.part"))
+
+
+@pytest.mark.parametrize("target", ["http://middle.example/file", "file:///tmp/file"])
+def test_external_redirect_rejects_insecure_intermediate_hop(target):
+    handler = community_gpu_ci._HttpsRedirectHandler()
+    request = community_gpu_ci.urllib.request.Request("https://models.example/start")
+    # Even when a later hop would return to HTTPS, reject this hop first.
+    with pytest.raises(CiError, match="away from HTTPS"):
+        handler.redirect_request(request, None, 302, "Found", {}, target)
+
+
+def test_external_redirect_preserves_https_mirrors():
+    handler = community_gpu_ci._HttpsRedirectHandler()
+    request = community_gpu_ci.urllib.request.Request("https://models.example/start")
+    redirected = handler.redirect_request(
+        request, None, 302, "Found", {}, "https://mirror.example/file"
+    )
+    assert redirected.full_url == "https://mirror.example/file"
+
+
+def test_credentialed_staging_replaces_the_process_before_e2e(tmp_path, monkeypatch):
+    _family(
+        tmp_path,
+        "alpha",
+        [{"family": "alpha", "testcases": [{"name": "alpha", "premerge": True}]}],
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TRTMC_GPU_SCOPE", "families")
+    monkeypatch.setenv("TRTMC_GPU_FAMILIES", '["alpha"]')
+    monkeypatch.setenv("TRTMC_GPU_DIRECT_FAMILIES", '["alpha"]')
+    monkeypatch.setenv("TRTMC_GPU_ADDED_FAMILIES", "[]")
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.setenv("HF_TOKEN", "test-credential")
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "test-legacy-credential")
+    monkeypatch.setenv("HF_TOKEN_PATH", str(tmp_path / "token"))
+    events = []
+
+    def stage(plans, cache):
+        assert plans[0].family == "alpha"
+        assert cache == tmp_path / "hf/hub"
+        events.append("stage")
+
+    def reexec(executable, argv, env):
+        assert executable == sys.executable
+        assert argv == [sys.executable, "-m", "tools.community_gpu_ci"]
+        for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_TOKEN_PATH"):
+            assert name not in env
+        assert env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
+        assert json.loads(env["TRTMC_GPU_STAGED_FAMILIES"]) == ["alpha"]
+        assert env["HF_HOME"] == str(tmp_path / "hf")
+        events.append("exec")
+
+    def unexpected_run(*_args):
+        pytest.fail("credentialed process entered the family runner")
+
+    monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", stage)
+    monkeypatch.setattr(community_gpu_ci.os, "execve", reexec)
+    monkeypatch.setattr(community_gpu_ci, "run", unexpected_run)
+
+    assert community_gpu_ci.main() == 0
+    assert events == ["stage", "exec"]

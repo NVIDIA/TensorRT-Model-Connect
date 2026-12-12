@@ -39,8 +39,20 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
-def make_matmul_fn(network, dtype):
-    """Create the M2M-100 projection matmul callable."""
+def make_matmul_fn(network, dtype, quant_ctx=None):
+    """Create the M2M-100 projection matmul callable.
+
+    Without a quantization context it is the unchanged constant matmul of the unquantized
+    engine; with one, each projection is routed by its internal weight name.
+    """
+    if quant_ctx is not None:
+
+        def quantized_matmul(lhs, lhs_w, rhs_w, rhs_weights, weight_name):
+            return quant_ctx.maybe_quantized_matmul(
+                network, lhs, lhs_w, rhs_w, rhs_weights, weight_name, dtype=dtype
+            )
+
+        return quantized_matmul
 
     def matmul(lhs, lhs_w, rhs_w, rhs_weights, weight_name):
         del weight_name
@@ -64,9 +76,10 @@ def add_gelu_fc_mlp(
     mlp_size: int,
     dtype: np.dtype = np.float32,
     layer_prefix: str = "",
+    quant_ctx=None,
 ) -> trt.ITensor:
     """fc1 -> activation -> fc2 MLP. Returns output tensor."""
-    matmul = _make_matmul_fn(network, dtype)
+    matmul = _make_matmul_fn(network, dtype, quant_ctx)
     _lp = layer_prefix or prefix
     fc1 = matmul(inp, hidden_size, mlp_size, weights[f"{prefix}.w_fc1"], f"{_lp}.w_fc1")
     fc1_bias = weights.get(f"{prefix}.fc1_bias")

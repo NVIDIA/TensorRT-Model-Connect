@@ -30,6 +30,12 @@ import tensorrt as trt
 
 from . import graph
 from .checkpoint import Checkpoint
+from .quantization import (
+    check_not_quantized,
+    checkpoint_tensors,
+    configure_fp8_build,
+    create_quant_context,
+)
 
 
 if TYPE_CHECKING:
@@ -222,6 +228,16 @@ def _weights(
     return result
 
 
+def _convolution(network, tensor, weights, name: str, dtype, *, quant=None, **options):
+    """One BN-folded convolution; an FP8 convolution when ``quant`` quantizes ``name``."""
+    if quant is not None and quant.should_quantize(name):
+        return quant.convolution(network, tensor, name, **options)
+    return graph.convolution(
+        network, tensor, weights[f"{name}.weight"], weights[f"{name}.bias"], dtype=dtype,
+        **options,
+    )
+
+
 def _block(
     network,
     tensor,
@@ -233,6 +249,7 @@ def _block(
     scale: int,
     heads_stage: bool,
     pooled_shortcut: bool,
+    quant=None,
 ):
     """One Res2Net bottleneck.
 
@@ -242,13 +259,7 @@ def _block(
     because the spatial size has just changed. The final chunk skips the chain.
     """
     shortcut = tensor
-    out = graph.convolution(
-        network,
-        tensor,
-        weights[f"{prefix}.conv1.weight"],
-        weights[f"{prefix}.conv1.bias"],
-        dtype=dtype,
-    )
+    out = _convolution(network, tensor, weights, f"{prefix}.conv1", dtype, quant=quant)
     out = graph.relu(network, out)
 
     width = int(weights[f"{prefix}.convs.0.weight"].shape[0])
@@ -266,15 +277,16 @@ def _block(
         groups = max(1, int(grouped.shape[0]) // int(grouped.shape[1]))
         carried = graph.relu(
             network,
-            graph.convolution(
+            _convolution(
                 network,
                 source,
-                grouped,
-                weights[f"{prefix}.convs.{rung}.bias"],
+                weights,
+                f"{prefix}.convs.{rung}",
+                dtype,
+                quant=quant,
                 stride=stride,
                 padding=1,
                 groups=groups,
-                dtype=dtype,
             ),
         )
         pieces.append(carried)
@@ -290,13 +302,7 @@ def _block(
     pieces.append(last)
 
     out = graph.concatenate(network, pieces)
-    out = graph.convolution(
-        network,
-        out,
-        weights[f"{prefix}.conv3.weight"],
-        weights[f"{prefix}.conv3.bias"],
-        dtype=dtype,
-    )
+    out = _convolution(network, out, weights, f"{prefix}.conv3", dtype, quant=quant)
     if f"{prefix}.downsample.weight" in weights:
         if pooled_shortcut:
             # ResNet-D pools first, then projects with a stride-1 convolution.
@@ -309,21 +315,18 @@ def _block(
                     padding=0,
                     count_include_pad=False,
                 )
-            shortcut = graph.convolution(
-                network,
-                shortcut,
-                weights[f"{prefix}.downsample.weight"],
-                weights[f"{prefix}.downsample.bias"],
-                dtype=dtype,
+            shortcut = _convolution(
+                network, shortcut, weights, f"{prefix}.downsample", dtype, quant=quant
             )
         else:
-            shortcut = graph.convolution(
+            shortcut = _convolution(
                 network,
                 shortcut,
-                weights[f"{prefix}.downsample.weight"],
-                weights[f"{prefix}.downsample.bias"],
+                weights,
+                f"{prefix}.downsample",
+                dtype,
+                quant=quant,
                 stride=stride,
-                dtype=dtype,
             )
     return graph.relu(network, graph.add(network, out, shortcut))
 
@@ -341,11 +344,18 @@ def _configure_precision(builder_config, precision: str) -> None:
         builder_config.clear_flag(trt.BuilderFlag.TF32)
 
 
+def _fp8_fold(checkpoint: Checkpoint, layout: dict, name: str) -> tuple[np.ndarray, np.ndarray]:
+    """float32 weight and bias of quantized convolution ``name``, batch norm folded in."""
+    conv, norm = checkpoint_tensors(name, layout)
+    return _fold_norm(checkpoint, conv, norm, np.float32)
+
+
 def _build_engine(
     raw: dict[str, Any],
     checkpoint: Checkpoint,
     precision: str,
     verbose: bool,
+    quantization: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     if precision == "fp16":
         numpy_dtype, tensor_dtype = np.float16, trt.float16
@@ -358,6 +368,16 @@ def _build_engine(
     weights = _weights(checkpoint, layout, numpy_dtype)
     if weights["fc.weight"].shape[0] != config["num_classes"]:
         raise ValueError("Res2Net classifier dimensions do not match config.json")
+    quant = None
+    if quantization is not None:
+        quant = create_quant_context(
+            config,
+            layout,
+            checkpoint,
+            lambda name: _fp8_fold(checkpoint, layout, name),
+            quantization,
+            precision=precision,
+        )
 
     # The stem strides twice, then every stage after the first halves again.
     total_stride = 4 * 2 ** (len(_STAGES) - 1)
@@ -378,12 +398,14 @@ def _build_engine(
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     builder_config = builder.create_builder_config()
-    builder_config.builder_optimization_level = 1
+    # Level 3 builds a faster engine than level 1, at the cost of a longer build.
+    builder_config.builder_optimization_level = 3
     builder_config.avg_timing_iterations = 8
     builder_config.max_aux_streams = 0
     builder_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     _configure_precision(builder_config, precision)
+    configure_fp8_build(builder_config, quant)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     if pixels is None:
@@ -424,6 +446,7 @@ def _build_engine(
                 # Every stage opens with the block that changes the shape.
                 heads_stage=index == 0,
                 pooled_shortcut=bool(layout["pooled_shortcut"]),
+                quant=quant,
             )
 
     hidden = graph.global_average_pool(
@@ -472,8 +495,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_res2net does not support context parallelism")
     if request.task != "classification":
         raise ValueError("timm_res2net supports only task=classification")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("timm_res2net does not support quantization")
+    quantization = None if request.quantization in {None, "none"} else str(request.quantization)
+    if quantization not in {None, "fp8"}:
+        raise NotImplementedError(
+            f"timm_res2net supports quantization fp8 or none; got {quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("timm_res2net does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -481,11 +507,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     _positive_int(request.max_sequence_length or 1, "max_sequence_length")
     model_dir = Path(request.model_dir)
     raw = _read_config(model_dir)
+    checkpoint = Checkpoint.open(model_dir)
+    if quantization is not None:
+        check_not_quantized(model_dir, raw, checkpoint)
     plan, runtime = _build_engine(
         raw,
-        Checkpoint.open(model_dir),
+        checkpoint,
         str(request.precision).lower(),
         bool(request.verbose),
+        quantization,
     )
     writer.set_header(family="timm_res2net", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)

@@ -63,6 +63,37 @@ static trtmc_model* load(const char* root, const char* mode) {
     return model;
 }
 
+static void mesh_contract(const char* root) {
+    trtmc_model* model = load(root, TRTMC_TASK_TEXT_TO_MESH);
+    const trtmc_api_header* header = NULL;
+    trtmc_error* error = NULL;
+    checked(core->model_get_task_api(model, text(TRTMC_TASK_TEXT_TO_MESH), 1, 0, &header, &error),
+            TRTMC_OK, &error, "C mesh Task table lookup");
+    if (!header) {
+        core->model_release(model);
+        return;
+    }
+    const trtmc_text_to_mesh_api_v1* task = (const trtmc_text_to_mesh_api_v1*)header;
+    check(header->major == 1 && header->minor == 0 && header->byte_size == sizeof(*task),
+          "C mesh table has ABI version 1.0");
+    const trtmc_text_to_mesh_request_v1 invalid = {{NULL, 1}};
+    trtmc_result* result = (trtmc_result*)(uintptr_t)1;
+    checked(task->run(model, &invalid, NULL, &result, &error), TRTMC_INVALID_ARGUMENT, &error,
+            "C rejects an invalid mesh prompt view");
+    check(result == NULL, "C clears the mesh result on error");
+    const trtmc_text_to_mesh_request_v1 input = {text("colored triangle")};
+    checked(task->run(model, &input, NULL, &result, &error), TRTMC_OK, &error,
+            "C accepts a text prompt");
+    core->model_release(model);
+    trtmc_triangle_mesh_view_v1 view = {0};
+    checked(task->result_view(result, &view, &error), TRTMC_OK, &error,
+            "C mesh view survives model release");
+    check(view.vertices_xyz.size == 9 && view.triangle_index_count == 3 &&
+              view.triangle_indices[2] == 2 && view.vertex_rgb.size == 9,
+          "C mesh preserves the vertex, face and color layout");
+    core->result_release(result);
+}
+
 int main(int argc, char** argv) {
     const float points[6] = {1, 2, 2, 3, 2, 2};
     trtmc_model* model;
@@ -75,6 +106,7 @@ int main(int argc, char** argv) {
     trtmc_points_to_semantic_segmentation_request_v1 invalid;
     if (argc != 2 || trtmc_get_api(1, 0, &core) != TRTMC_OK)
         return 2;
+    mesh_contract(argv[1]);
     model = load(argv[1], "points_to_semantic_segmentation");
     if (!model)
         return 2;

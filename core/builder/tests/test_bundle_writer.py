@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
 from pathlib import Path
 
@@ -48,6 +49,22 @@ def test_writer_streams_sections_and_emits_only_the_fixed_header(tmp_path: Path)
         },
     }
     assert payload == b'engine-bytes{"size":7}tokens'
+
+
+def test_writer_accepts_a_memoryview_section_and_rejects_other_types(tmp_path: Path) -> None:
+    destination = tmp_path / "model.bundle"
+    writer = BundleWriter(destination)
+    writer.set_header(family="gpt_neo", task="text_generation", backend="trt")
+    # A serialized plan is exposed as a memoryview so a large plan is never copied into bytes.
+    writer.add_bytes("engine.plan", memoryview(bytearray(b"plan-bytes")))
+    with pytest.raises(TypeError, match="bytes or a memoryview"):
+        writer.add_bytes("other.plan", "plan-bytes")
+
+    writer.finish()
+
+    header, payload = _read_bundle(destination)
+    assert header["sections"] == {"engine.plan": {"offset": 0, "length": 10}}
+    assert payload == b"plan-bytes"
 
 
 def test_writer_rejects_duplicate_and_empty_section_names(tmp_path: Path) -> None:
@@ -131,3 +148,52 @@ def test_failed_atomic_replace_preserves_destination(
     assert not list(tmp_path.glob(".model.bundle.*.tmp"))
 
     writer.abort()
+
+
+def test_finish_releases_each_completed_staging_section(monkeypatch, tmp_path: Path) -> None:
+    destination = tmp_path / "model.bundle"
+    destination.write_bytes(b"previous")
+    writer = BundleWriter(destination)
+    writer.set_header(family="family", task="text_generation", backend="trt")
+    writer.add_bytes("first", b"one")
+    writer.add_bytes("second", b"two")
+    copied: list[Path] = []
+    original = shutil.copyfileobj
+
+    def observe(source, output) -> None:
+        assert destination.read_bytes() == b"previous"
+        assert all(not path.exists() for path in copied)
+        original(source, output)
+        copied.append(Path(source.name))
+
+    monkeypatch.setattr(shutil, "copyfileobj", observe)
+    writer.finish()
+    assert len(copied) == 2
+    assert _read_bundle(destination)[1] == b"onetwo"
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_copy_failure_after_consuming_a_section_aborts_atomically(monkeypatch, tmp_path: Path) -> None:
+    destination = tmp_path / "model.bundle"
+    destination.write_bytes(b"previous")
+    writer = BundleWriter(destination)
+    writer.set_header(family="family", task="text_generation", backend="trt")
+    writer.add_bytes("first", b"one")
+    writer.add_bytes("second", b"two")
+    calls = 0
+    original = shutil.copyfileobj
+
+    def fail_second(source, output) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("copy failed")
+        original(source, output)
+
+    monkeypatch.setattr(shutil, "copyfileobj", fail_second)
+    with pytest.raises(OSError, match="copy failed"):
+        writer.finish()
+    assert destination.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [destination]
+    with pytest.raises(RuntimeError, match="aborted"):
+        writer.finish()

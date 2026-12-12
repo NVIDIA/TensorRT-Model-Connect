@@ -1,0 +1,53 @@
+{
+  "name": "kandinsky6-lite-distill-5s",
+  "hf_id": "kandinskylab/Kandinsky-6.0-Lite-distill-5s-Diffusers",
+  "hf_revision": "4c487e8b4aeeb9059e5a77905aa2ddb59ec28f81",
+  "bundle": "kandinsky6-lite-distill-5s.bundle",
+  "family": "kandinsky6",
+  "task": "text_to_audio_video",
+  "precision": "bf16",
+  "image_height": 288,
+  "image_width": 512,
+  "video_num_frames": 25,
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "kandinsky6-lite-distill-5s-t2av",
+      "premerge": true,
+      "task_mode": "text_to_audio_video",
+      "prompt": "Calm sunset waters shimmer below a white coastal lighthouse on a dark rocky headland as the warm lantern glows steadily. Audio: a continuous deep, low brass foghorn drone echoing steadily across the quiet harbor. No dialogue, text, or logos.",
+      "seed": 46,
+      "num_steps": 10,
+      "guidance_scale": 1.0,
+      "fps": 24.0,
+      "video_psnr_min_db": 31.0,
+      "video_rmse_max": 0.028,
+      "video_cosine_min": 0.995,
+      "audio_snr_min_db": 16.0,
+      "audio_cosine_min": 0.98,
+      "audio_spec_cosine_min": 0.99,
+      "audio_max_abs": 0.35,
+      "runtime_timeout_s": 7200
+    },
+    {
+      "name": "kandinsky6-lite-distill-5s-i2av",
+      "premerge": true,
+      "task_mode": "initial_image_text_to_audio_video",
+      "image": "data/coastal_lighthouse.png",
+      "prompt": "Calm sunset waters shimmer below the red-and-white coastal lighthouse on the rocky headland as the warm lantern glows steadily. Audio: a deep, resonant low brass foghorn note and slow harbor bell chime. No dialogue, text, or logos.",
+      "seed": 42,
+      "num_steps": 10,
+      "guidance_scale": 1.0,
+      "fps": 24.0,
+      "video_psnr_min_db": 45.0,
+      "video_rmse_max": 0.005,
+      "video_cosine_min": 0.995,
+      "audio_snr_min_db": 16.0,
+      "audio_cosine_min": 0.98,
+      "audio_spec_cosine_min": 0.99,
+      "audio_max_abs": 0.35,
+      "runtime_timeout_s": 7200
+    }
+  ]
+}

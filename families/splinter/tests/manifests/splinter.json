@@ -1,0 +1,17 @@
+{
+  "name": "splinter-base",
+  "hf_id": "tau/splinter-base",
+  "hf_revision": "d6bc929405a27b7502bbab767f615c89b0e52373",
+  "family": "splinter",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "splinter-base.bundle",
+  "testcases": [
+    {
+      "name": "splinter-base",
+      "premerge": true
+    }
+  ]
+}

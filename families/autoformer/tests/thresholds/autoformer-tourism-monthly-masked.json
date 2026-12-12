@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "relative_l2_max": 0.0001,
+    "max_absolute_error": 0.25
+  }
+}

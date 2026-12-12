@@ -1,0 +1,24 @@
+{
+  "name": "jamba-tiny-dev",
+  "hf_id": "ai21labs/Jamba-tiny-dev",
+  "hf_revision": "ed303361004ac875426a61675edecf8e9d976882",
+  "bundle": "jamba-tiny-dev.bundle",
+  "family": "jamba",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "jamba-tiny-dev-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 16,
+      "test_prompt": "Hello, world!",
+      "additional_prompts": [
+        "A model for science and mathematics",
+        "Café and 中文"
+      ]
+    }
+  ]
+}

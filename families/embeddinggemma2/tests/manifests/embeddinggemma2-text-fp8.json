@@ -1,0 +1,32 @@
+{
+  "name": "embeddinggemma2-text-fp8",
+  "hf_id": "google/embeddinggemma-2",
+  "hf_revision": "914f7f89142e33e77833254d9c9b90c3cef7303b",
+  "family": "embeddinggemma2",
+  "task": "embedding",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "bundle": "embeddinggemma2-text-fp8.bundle",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "testcases": [
+    {
+      "name": "embeddinggemma2-text-fp8-query",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompt": "Where is the Eiffel Tower?",
+      "role": "query",
+      "min_cosine": 0.99,
+      "max_l2": 0.1
+    },
+    {
+      "name": "embeddinggemma2-text-fp8-document",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompt": "The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris, France. It is named after the engineer Gustave Eiffel, whose company designed and built the tower from 1887 to 1889.",
+      "role": "document",
+      "min_cosine": 0.99,
+      "max_l2": 0.1
+    }
+  ]
+}

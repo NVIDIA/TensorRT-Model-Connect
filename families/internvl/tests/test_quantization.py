@@ -260,6 +260,32 @@ def test_build_request_carries_quantization(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("packed", "requested", "error"),
+    [(False, "int4_awq", "requires a group128 GEMM AWQ"),
+     (True, "fp8", "Cannot run group128 AWQ"), (True, "none", "Cannot run group128 AWQ")],
+)
+def test_native_rejects_conflicting_awq_request(tiny, packed, requested, error):
+    """Fallback must not silently change the requested decoder weight format."""
+    from families.internvl.cli import build_bundle
+
+    path, _ = tiny
+    if packed:
+        config_file = path / "config.json"
+        raw = json.loads(config_file.read_text())
+        raw["text_config"]["quantization_config"] = {
+            "quant_method": "awq", "bits": 4, "group_size": 128, "version": "GEMM", "zero_point": True,
+        }
+        config_file.write_text(json.dumps(raw))
+    output = path / "out.bundle"
+    # FP32 is native, independently of whether an Edge SDK is installed.
+    request = BuildRequest(path, output, "internvl", "vision_language_generation", "fp32",
+                           quantization=requested)
+    with pytest.raises(ValueError, match=error):
+        build_bundle(request, output)
+    assert not output.exists()
+
+
 def test_quantized_decoder_engine_builds(tiny) -> None:
     """The decoder engine builds with FP8 projections and is smaller than the fp16 engine."""
     torch = pytest.importorskip("torch")
@@ -304,3 +330,64 @@ def test_dual_gemm_route_is_set_only_when_listed(routes: str, expected: str) -> 
     unquantized = _FakeBuilderConfig(routes)
     configure_fp8_build(unquantized, None)
     assert unquantized.build_route == "" and unquantized.profiling_verbosity is None
+
+
+def test_prepared_language_fp8_preserves_source_scales_and_bytes(tmp_path):
+    """Prepared weights never use the original-checkpoint calibration table."""
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import load_file, save_file
+
+    config = _write_checkpoint(tmp_path)
+    ignored = ["lm_head", "model.language_model.embed_tokens", "model.multi_modal_projector*", "model.vision_tower*"]
+    static_fp8 = {"dynamic": False, "num_bits": 8, "type": "float"}
+    group = {"targets": ["Linear"], "input_activations": dict(static_fp8), "weights": dict(static_fp8)}
+    config.raw["quantization_config"] = {
+        "quant_method": "modelopt", "quant_algo": "FP8", "ignore": ignored, "config_groups": {"group_0": group}
+    }
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps({
+        "quantization": {"quant_algo": "FP8", "kv_cache_quant_algo": None, "exclude_modules": ignored},
+    }))
+    file = tmp_path / "model.safetensors"
+    tensors = load_file(file)
+    for layer in range(LAYERS):
+        for stem, _ in PROJECTIONS:
+            prefix = f"language_model.model.layers.{layer}.{stem}"
+            tensors[f"{prefix}.weight"] = (tensors[f"{prefix}.weight"] / 0.01).to(torch.float8_e4m3fn)
+            tensors[f"{prefix}.weight_scale"] = torch.tensor(0.01)
+            tensors[f"{prefix}.input_scale"] = torch.tensor(0.125)
+    save_file(tensors, file)
+    ctx = quantization_module.load_prepared_fp8(tmp_path, graph_ops, config)
+    assert len(ctx.scales) == len(PROJECTIONS) * LAYERS
+    for name, entry in ctx.scales.items():
+        assert entry.weight.weight_scale == pytest.approx(0.01)
+        assert entry.input_scale == 0.125
+        assert np.array_equal(entry.weight.packed, tensors[ctx.hf_names[name] + ".weight"].view(torch.uint8).numpy())
+
+    assert all(entry.bound_input == name.endswith(".w_o") for name, entry in ctx.scales.items())
+    for key, field, value in (("input_activations", "dynamic", True), ("weights", "block_size", 128)):
+        group[key][field] = value
+        with pytest.raises(ValueError, match="static per-tensor"):
+            quantization_module.load_prepared_fp8(tmp_path, graph_ops, config)
+        group[key] = dict(static_fp8)
+
+    missing = ctx.hf_names["layer.0.w_q"] + ".weight_scale"
+    original_scale = tensors.pop(missing)
+    save_file(tensors, file)
+    with pytest.raises(ValueError, match="missing scale"):
+        quantization_module.load_prepared_fp8(tmp_path, graph_ops, config)
+    tensors[missing] = original_scale
+
+    tensors["model.vision_tower.unexpected.weight"] = tensors[ctx.hf_names["layer.0.w_q"] + ".weight"].clone()
+    save_file(tensors, file)
+    with pytest.raises(ValueError, match="language projections only"):
+        quantization_module.load_prepared_fp8(tmp_path, graph_ops, config)
+
+@pytest.mark.parametrize("metadata", [None, [], {"quantization": []}, {"quantization": {"quant_algo": "FP8", "exclude_modules": "lm_head"}}])
+def test_prepared_fp8_rejects_missing_or_mixed_component_metadata(tmp_path, metadata):
+    raw = {"model_type": "internvl", "quantization_config": {"quant_method": "modelopt", "quant_algo": "FP8"}}
+    if metadata is not None:
+        (tmp_path / "hf_quant_config.json").write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="requires a readable|language projections only"):
+        quantization_module.validate_prepared_fp8_format(tmp_path, raw)
+    with pytest.raises(ValueError, match="quantization_config must contain an object"):
+        quantization_module.is_prepared_modelopt({"quantization_config": "fp8"})

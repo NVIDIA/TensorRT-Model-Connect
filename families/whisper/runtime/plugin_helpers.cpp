@@ -5,6 +5,8 @@
 
 #include "families/whisper/runtime/plugin_helpers.h"
 
+#include "families/whisper/runtime/whisper_mel_spectrogram.h"
+
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -114,7 +116,7 @@ bool has_section_data(const std::vector<char>* section) {
     return section != nullptr && !section->empty();
 }
 
-MelFilterbank load_mel_filterbank(const BundleReader& bundle) {
+MelFilterbank load_mel_filterbank(const BundleReader& bundle, std::int32_t n_fft) {
     const auto& section = require_section(bundle, "mel_filterbank");
     if (section.size() < 2 * sizeof(std::int32_t))
         throw std::runtime_error("mel_filterbank header is truncated");
@@ -125,6 +127,7 @@ MelFilterbank load_mel_filterbank(const BundleReader& bundle) {
     filterbank.n_mel_bins = dimensions[1];
     if (filterbank.n_freq_bins <= 0 || filterbank.n_mel_bins <= 0)
         throw std::runtime_error("mel_filterbank dimensions are invalid");
+    whisper::validate_mel_filterbank_geometry(filterbank.n_freq_bins, n_fft);
     const auto count = static_cast<std::size_t>(filterbank.n_freq_bins) *
                        static_cast<std::size_t>(filterbank.n_mel_bins);
     if (section.size() != 2 * sizeof(std::int32_t) + count * sizeof(float))

@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Restricted loading of the checkpoint's legacy PyTorch state dictionary.
+torch==2.12.0
+# Match the native Unicode 16 ByteLevel pre-tokenization tables.
+tokenizers==0.22.2

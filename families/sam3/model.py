@@ -494,6 +494,10 @@ if TYPE_CHECKING:
     from tensorrt_model_connect.bundle_writer import BundleWriter
 
 
+# Precision of the detector core plan for every bundle precision (see build_extra_engines).
+_CORE_PRECISION = "fp32"
+
+
 class _Sam3Model:
     def load_weights(self, model_dir: str, config: ModelConfig) -> WeightDict:
         cfg = _resolve_sam3_config(config.raw)
@@ -513,7 +517,7 @@ class _Sam3Model:
         verbose: bool = False,
         parallel_config=None,
     ) -> bytes:
-        del max_cache_length, quant_ctx, parallel_config
+        del max_cache_length, parallel_config
         from .text_encoder_builder import build_sam3_text_encoder_engine
 
         cfg = config.raw.get("_sam3_config", _resolve_sam3_config(config.raw))
@@ -530,6 +534,7 @@ class _Sam3Model:
             precision=precision,
             hidden_act=cfg["text_hidden_act"],
             verbose=verbose,
+            quant_ctx=quant_ctx,
         )
 
     def build_vision_engine(
@@ -576,7 +581,7 @@ class _Sam3Model:
         precision: str = "fp32",
         verbose: bool = False,
     ) -> dict[str, bytes] | None:
-        del weights, max_cache_length
+        del weights, max_cache_length, precision
         from .core_builder import build_sam3_core_engine
 
         cfg = config.raw.get("_sam3_config", _resolve_sam3_config(config.raw))
@@ -603,7 +608,10 @@ class _Sam3Model:
             "mask_num_heads": cfg["mask_num_heads"],
             "mask_num_upsampling_stages": cfg["mask_num_upsampling_stages"],
             "layer_norm_eps": cfg["core_layer_norm_eps"],
-            "precision": precision,
+            # The core keeps its fp32 schedule (fp16 attention and encoder MLP
+            # islands) for both bundle precisions: an fp16 core lowers the box
+            # IoU against the reference from 0.997 to 0.988.
+            "precision": _CORE_PRECISION,
             "encoder_hidden_act": cfg["detr_encoder_hidden_act"],
             "decoder_hidden_act": cfg["detr_decoder_hidden_act"],
             "geometry_encoder_hidden_act": cfg["geometry_encoder_hidden_act"],
@@ -771,12 +779,12 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
 
     if request.task != "text_prompted_segmentation":
         raise ValueError("sam3 supports only task=text_prompted_segmentation")
-    if (
-        request.tensor_parallel_size != 1
-        or request.quantization not in {None, "none"}
-        or request.fp32_layers
-    ):
-        raise NotImplementedError("SAM3 supports only single-device non-quantized builds")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError("sam3 supports quantization fp8 or none")
+    if request.tensor_parallel_size != 1 or request.fp32_layers:
+        raise NotImplementedError("SAM3 supports only single-device builds")
+    if request.precision not in {"fp16", "fp32"}:
+        raise NotImplementedError("SAM3 supports precision fp16 or fp32")
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
     if str(config.model_type).lower().replace("-", "_") not in {"sam3", "sam3_video"}:
@@ -784,12 +792,21 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     config.raw["_model_dir"] = str(model_dir)
     model = _Sam3Model()
     weights = model.load_weights(str(model_dir), config)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        # FP8 covers the text encoder only; the vision, detector core and tracker plans stay in
+        # their default precision (see quantization.py).
+        from .quantization import calibrate_sam3
+
+        quant_ctx = calibrate_sam3(
+            config.raw["_sam3_config"], weights, request.quantization, precision=request.precision
+        )
     text = model.build_engine(
         config,
         weights,
         1,
         precision=request.precision,
-        quant_ctx=None,
+        quant_ctx=quant_ctx,
         verbose=request.verbose,
         parallel_config=None,
     )

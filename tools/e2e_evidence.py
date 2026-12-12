@@ -26,6 +26,13 @@ import pytest
 _ACTIVE: contextvars.ContextVar[Evidence | None] = contextvars.ContextVar(
     "e2e_evidence", default=None
 )
+# A toolchain sweep sets TRTMC_E2E_STOP_AFTER=loaded. A testcase that calls
+# mark_loaded() once every engine is built and has an execution context is
+# skipped there with STOPPED_AFTER_MARKER; a testcase that does not declare that
+# point runs to completion.
+STOP_AFTER_ENV = "TRTMC_E2E_STOP_AFTER"
+LOADED_STAGE = "loaded"
+STOPPED_AFTER_MARKER = "trtmc-e2e-stopped-after:"
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _REVISION = re.compile(r"[0-9a-f]{40}")
 _FILE_LIMIT = 32 * 1024 * 1024
@@ -148,6 +155,7 @@ class Evidence:
         self.roots = roots
         self.request: Any = None
         self._prepared = False
+        self._pending_artifacts: list[Path] | None = None
         self.bytes_written = 0
         self.stage = "setup"
         self.started = time.monotonic()
@@ -190,6 +198,57 @@ class Evidence:
             path.resolve().is_relative_to(root.resolve()) for root in roots
         )
 
+    def _artifact_path(self, filename: str) -> Path:
+        path = self.directory / "artifacts" / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if self._pending_artifacts is not None:
+            # Register before opening the file so an interrupted write is removed too.
+            self._pending_artifacts.append(path)
+        return path
+
+    @contextmanager
+    def _comparison_artifacts(self):
+        self._prepare()
+        artifacts = self.data["artifacts"]
+        artifact_count = len(artifacts)
+        file_count = len(self._files)
+        byte_count = self.bytes_written
+        pending: list[Path] = []
+        self._pending_artifacts = pending
+        try:
+            yield
+        except Exception:
+            del artifacts[artifact_count:]
+            del self._files[file_count:]
+            self.bytes_written = byte_count
+            for path in pending:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as error:
+                    self.data["issues"].append(
+                        f"Could not remove incomplete artifact {path.name}: {error}"
+                    )
+            raise
+        finally:
+            self._pending_artifacts = None
+
+    def _comparison_snapshot(self, value: Any, role: str) -> dict:
+        data = json.dumps(self.serialize(value, role), ensure_ascii=False, allow_nan=False).encode(
+            "utf-8"
+        )
+        size = len(data)
+        if size > _FILE_LIMIT or self.bytes_written + size > _TOTAL_LIMIT:
+            raise ValueError("Comparison snapshot exceeds the evidence size bound")
+        name = f"comparison-{len(self.data['artifacts']):04d}-{role}.json"
+        self._artifact_path(name).write_bytes(data)
+        self.bytes_written += size
+        artifact = f"artifacts/{name}"
+        self.data["artifacts"].append({
+            "path": artifact, "role": role, "label": name,
+            "media_type": "application/json", "size_bytes": size,
+        })
+        return {"artifact": artifact, "media_type": "application/json", "size_bytes": size}
+
     def _file(self, path: Path, role: str) -> dict[str, Any]:
         if not path.is_file() or not self._allowed(path):
             return {"path": str(path), "available": False}
@@ -202,8 +261,7 @@ class Evidence:
             )
             return {"path": str(path), "size_bytes": size, "omitted": "size limit"}
         filename = f"{len(self._files):04d}-{path.name}"
-        destination = self.directory / "artifacts" / filename
-        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination = self._artifact_path(filename)
         shutil.copyfile(path, destination)
         self.bytes_written += size
         record = {
@@ -245,8 +303,7 @@ class Evidence:
             self.data["issues"].append(f"Array exceeds evidence bound: {array.shape}")
             return result
         filename = f"array-{len(self.data['artifacts']):04d}.npy"
-        path = self.directory / "artifacts" / filename
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = self._artifact_path(filename)
         np.save(path, array, allow_pickle=False)
         size = path.stat().st_size
         self.bytes_written += size
@@ -262,36 +319,51 @@ class Evidence:
         )
         return result
 
-    def serialize(self, value: Any, role: str, depth: int = 0) -> Any:
+    def serialize(self, value: Any, role: str | None, depth: int = 0) -> Any:
+        """Use a literal-only subtree for check rows, which have no artifact role."""
         if depth > 16:
             self.data["issues"].append("Evidence nesting exceeded the report bound")
             return {"omitted": "nesting limit"}
         if value is None or isinstance(value, (bool, int)):
             return value
         if isinstance(value, float):
-            return value if math.isfinite(value) else str(value)
-        if isinstance(value, Path):
+            if math.isfinite(value):
+                return value
+            return str(value) if role is not None else {"nonfinite": str(value)}
+        if role is not None and isinstance(value, Path):
             return self._file(value, role) if value.is_file() else str(value)
         if isinstance(value, str):
-            if len(value) < 4096 and "\n" not in value:
+            if role is not None and len(value) < 4096 and "\n" not in value:
                 try:
                     path = Path(value)
-                    if (
+                    is_artifact = (
                         path.suffix.lower() in _EXTENSIONS
                         and path.is_file()
                         and self._allowed(path)
-                    ):
-                        return self._file(path, role)
+                    )
                 except OSError:
-                    pass
+                    is_artifact = False
+                if is_artifact:
+                    return self._file(path, role)
             if len(value) > 65536:
                 self.data["issues"].append("A text observation was truncated")
+                if role is None:
+                    return {"omitted": "text limit"}
                 return value[:65536] + "\n[truncated]"
             return value
         if isinstance(value, dict):
-            return {str(key): self.serialize(item, role, depth + 1) for key, item in value.items()}
+            comparison = depth == 0 and role == "reference_comparison"
+            return {
+                str(key): self.serialize(
+                    item, None if comparison and key == "checks" else role, depth + 1
+                )
+                for key, item in value.items()
+            }
         if isinstance(value, (list, tuple)):
             if len(value) > 1024:
+                if role is None:
+                    self.data["issues"].append("Comparison checks exceeded the sequence bound")
+                    return {"omitted": "sequence limit"}
                 try:
                     import numpy as np
 
@@ -304,12 +376,15 @@ class Evidence:
                 return [self.serialize(item, role, depth + 1) for item in value[:1024]]
             return [self.serialize(item, role, depth + 1) for item in value]
         if type(value).__module__.startswith("numpy"):
-            return (
-                self._array(value, role)
-                if hasattr(value, "shape") and value.shape
-                else self.serialize(value.item(), role, depth + 1)
-            )
-        if type(value).__module__.startswith("torch") and hasattr(value, "detach"):
+            if not getattr(value, "shape", ()):
+                return self.serialize(value.item(), role, depth + 1)
+            if role is not None:
+                return self._array(value, role)
+        if (
+            role is not None
+            and type(value).__module__.startswith("torch")
+            and hasattr(value, "detach")
+        ):
             return self._array(value.detach().float().cpu().numpy(), role)
         self.data["issues"].append(f"Unsupported evidence type: {type(value).__name__}")
         return {"unavailable_type": type(value).__name__}
@@ -327,6 +402,7 @@ class Evidence:
             "status",
             "failure",
             "failure_stage",
+            "known_failure",
             "duration_seconds",
             "evidence_status",
             "environment",
@@ -347,12 +423,15 @@ class Evidence:
                 else snapshot
             )
 
-    def finish(self, status: str, *, failure: str = "") -> None:
+    def finish(self, status: str, *, failure: str = "", known_failure: str = "") -> None:
         self._prepare()
         self.data["status"] = status
         if failure:
             self.data["failure"] = {"message": failure[:32768]}
             self.data["failure_stage"] = self.data["failure_stage"] or self.stage
+        if known_failure:
+            # An expected failure is still recorded as a failure here.
+            self.data["known_failure"] = known_failure[:4096]
         self.data["duration_seconds"] = time.monotonic() - self.started
         self.data["evidence_status"] = "partial" if self.data["issues"] else "recorded"
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -384,6 +463,7 @@ class Evidence:
                     "evidence_status": "partial",
                     "failure_stage": self.data.get("failure_stage"),
                     "failure": {"message": failure[:512]},
+                    **({"known_failure": known_failure[:512]} if known_failure else {}),
                     "checks": [
                         {
                             "status": "failed",
@@ -425,6 +505,73 @@ def record_evidence(name: str, value: Any) -> Any:
     return value
 
 
+def record_reference_comparison(
+    label: str, native: Any, reference: Any, checks: list[dict[str, Any]]
+) -> None:
+    """Persist family-supplied comparisons and distinct bounded output snapshots.
+
+    The caller supplies values, operators, limits and verdicts from its existing
+    enforced checks. This function performs only evidence I/O; it neither runs
+    a comparator nor chooses a passing criterion. Library checks must finish
+    successfully before their successful verdict is recorded.
+    """
+    recorder = _ACTIVE.get()
+    if recorder is None:
+        return
+    try:
+        with recorder._comparison_artifacts():
+            recorder.record("reference_comparison", {
+                "label": label, "scope": "independent_reference", "enforced": True,
+                "native": recorder._comparison_snapshot(native, "native"),
+                "reference": recorder._comparison_snapshot(reference, "reference"),
+                "checks": checks,
+            })
+    except Exception as error:
+        recorder.data["issues"].append(
+            f"Could not record reference comparison: {type(error).__name__}: {error}"
+        )
+
+
+def record_allclose_comparison(
+    label: str, native: Any, reference: Any, *, atol: float, rtol: float, equal_nan: bool = True
+) -> None:
+    """Describe a completed NumPy assert_allclose on equally shaped real tensors.
+
+    The family records both full outputs and runs its original assertion first.
+    Count mismatches across all elements using NumPy's reference-relative rule.
+    Only a short sample is repeated in the two comparison snapshots.
+    """
+    recorder = _ACTIVE.get()
+    if recorder is None:
+        return
+    try:
+        import numpy as np
+
+        actual, expected = np.asarray(native), np.asarray(reference)
+        if actual.shape != expected.shape or not actual.size:
+            raise ValueError("Expected equally shaped, nonempty tensors")
+        matching = np.isclose(actual, expected, atol=atol, rtol=rtol, equal_nan=equal_nan)
+        mismatches = int(matching.size - np.count_nonzero(matching))
+
+        def snapshot(values):
+            return {
+                "shape": list(values.shape),
+                "dtype": str(values.dtype),
+                "first_values": values.flat[:8].tolist(),
+                "atol": atol, "rtol": rtol, "equal_nan": equal_nan,
+            }
+
+        record_reference_comparison(
+            label, snapshot(actual), snapshot(expected),
+            [{"name": "elements_outside_tolerance",
+              "label": f"Elements outside tolerance (atol={atol:g}, rtol={rtol:g})",
+              "scope": "independent_reference", "actual": mismatches, "operator": "==",
+              "expected": 0, "passed": mismatches == 0}],
+        )
+    except Exception as error:
+        recorder.data["issues"].append(f"Could not record allclose comparison: {error}")
+
+
 @contextmanager
 def evidence_stage(name: str):
     """Record stage duration and failure location, preserving every exception."""
@@ -459,6 +606,22 @@ def evidence_stage(name: str):
             {"stage": name, "seconds": time.monotonic() - started, "status": status}
         )
         recorder.stage = previous
+
+
+def mark_loaded() -> None:
+    """Declare that every engine of this testcase is built and has an execution context.
+
+    Call it once, after the last engine of the testcase has been loaded by the
+    native runtime and before any reference or comparison work. It records a
+    ``loaded`` stage. With ``TRTMC_E2E_STOP_AFTER=loaded`` (a toolchain sweep that
+    only needs every bundle to build and load), the testcase stops here; a
+    testcase that never calls it runs to completion.
+    """
+    with evidence_stage(LOADED_STAGE):
+        pass
+    if os.environ.get(STOP_AFTER_ENV) == LOADED_STAGE:
+        record_evidence("stopped_after", LOADED_STAGE)
+        pytest.skip(f"{STOPPED_AFTER_MARKER}{LOADED_STAGE}")
 
 
 @pytest.fixture(autouse=True)
@@ -543,9 +706,11 @@ def pytest_runtest_makereport(item, call):
     report = outcome.get_result()
     setattr(item, f"_trtmc_{report.when}_report", report)
     recorder = getattr(item, "_trtmc_evidence", None)
+    # A listed known failure reports its failed assertion as an expected failure.
+    known_failure = report.skipped and hasattr(report, "wasxfail")
     if (
         recorder is not None
-        and report.failed
+        and (report.failed or known_failure)
         and call.excinfo is not None
         and call.excinfo.errisinstance(AssertionError)
     ):
@@ -561,12 +726,17 @@ def pytest_runtest_makereport(item, call):
             getattr(item, f"_trtmc_{phase}_report", None) for phase in ("setup", "call", "teardown")
         ]
         failures = [value for value in reports if value is not None and value.failed]
+        known = [
+            value
+            for value in reports
+            if value is not None and value.skipped and hasattr(value, "wasxfail")
+        ]
         skipped = any(value is not None and value.skipped for value in reports)
         status = (
             "error"
             if any(value.when != "call" for value in failures)
             else "failed"
-            if failures
+            if failures or known
             else "skipped"
             if skipped
             else "error"
@@ -598,10 +768,15 @@ def pytest_runtest_makereport(item, call):
                 )
             except Exception as error:
                 _report_evidence_error(item, report, recorder, "record captured output for", error)
-        if failures and recorder.data["failure_stage"] is None:
-            recorder.data["failure_stage"] = failures[0].when
+        failed = failures + known
+        if failed and recorder.data["failure_stage"] is None:
+            recorder.data["failure_stage"] = failed[0].when
         try:
-            recorder.finish(status, failure="\n".join(str(value.longrepr) for value in failures))
+            recorder.finish(
+                status,
+                failure="\n".join(str(value.longrepr) for value in failed),
+                known_failure=known[0].wasxfail if known else "",
+            )
         except Exception as error:
             _report_evidence_error(item, report, recorder, "write", error)
 

@@ -44,11 +44,11 @@ def reference_points(shapes, dtype=np.float32) -> np.ndarray:
 
 
 def _deformable_block(network, hidden, posed, reference, weights, prefix, shapes,
-                      heads, points, dtype):
+                      heads, points, dtype, quant=None):
     """One post-norm deformable self-attention layer over the vision tokens."""
     attended = build_deformable_attention(
         network, hidden, posed, reference, weights, f"{prefix}.self_attn",
-        shapes, heads, points, dtype)
+        shapes, heads, points, dtype, quant=quant)
     hidden = g.add_layer_norm(
         network, g.add_sum(network, hidden, attended),
         weights[f"{prefix}.self_attn_layer_norm.weight"],
@@ -56,9 +56,11 @@ def _deformable_block(network, hidden, posed, reference, weights, prefix, shapes
 
     inner = g.add_relu(network, g.add_linear(
         network, hidden, weights[f"{prefix}.fc1.weight"],
-        weights[f"{prefix}.fc1.bias"], dtype=dtype))
+        weights[f"{prefix}.fc1.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.fc1"))
     inner = g.add_linear(network, inner, weights[f"{prefix}.fc2.weight"],
-                         weights[f"{prefix}.fc2.bias"], dtype=dtype)
+                         weights[f"{prefix}.fc2.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.fc2")
     return g.add_layer_norm(
         network, g.add_sum(network, hidden, inner),
         weights[f"{prefix}.final_layer_norm.weight"],
@@ -67,7 +69,8 @@ def _deformable_block(network, hidden, posed, reference, weights, prefix, shapes
 
 def build_encoder(network, vision, text, position, weights, shapes, config,
                   prefix="model.encoder", dtype=np.float32,
-                  text_mask=None, text_key_mask=None, text_position=None, debug=None):
+                  text_mask=None, text_key_mask=None, text_position=None, debug=None,
+                  quant=None):
     """Run the six fused encoder layers.
 
     ``position`` is the vision position + level embedding constant;
@@ -87,16 +90,16 @@ def build_encoder(network, vision, text, position, weights, shapes, config,
         # declaration order.
         vision, text = build_fusion(
             network, vision, text, weights, f"{base}.fusion_layer",
-            config["fusion_attention_heads"], dtype, text_mask=text_key_mask)
+            config["fusion_attention_heads"], dtype, text_mask=text_key_mask, quant=quant)
         text = build_text_enhancer(
             network, text, weights, f"{base}.text_enhancer_layer",
             config["text_enhancer_heads"], dtype,
-            mask=text_mask, position=text_position)
+            mask=text_mask, position=text_position, quant=quant)
         posed = network.add_elementwise(
             vision, position, trt.ElementWiseOperation.SUM).get_output(0)
         vision = _deformable_block(
             network, vision, posed, reference, weights, f"{base}.deformable_layer",
-            shapes, config["encoder_attention_heads"], config["encoder_n_points"], dtype)
+            shapes, config["encoder_attention_heads"], config["encoder_n_points"], dtype, quant)
         if debug is not None:
             debug[f"vision_{layer}"] = vision
             debug[f"text_{layer}"] = text

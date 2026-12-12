@@ -1,0 +1,17 @@
+{
+  "name": "bigbird-pegasus-arxiv-short-encoder",
+  "hf_id": "google/bigbird-pegasus-large-arxiv",
+  "hf_revision": "c5ae494f3d319933617d513f8491c5be87f5d35b",
+  "family": "bigbird_pegasus",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "bigbird-pegasus-arxiv-short-encoder.bundle",
+  "testcases": [
+    {
+      "name": "bigbird-pegasus-arxiv-short-encoder",
+      "premerge": true
+    }
+  ]
+}
