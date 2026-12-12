@@ -260,12 +260,10 @@ def _official_reference(model_dir: Path, manifest: dict, case: dict, tmp_path: P
 
     tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
     device = torch.device("cuda")
-    encoded = tokenizer(
-        _case_text(case),
-        return_tensors="pt",
-        truncation=True,
-        max_length=int(manifest["max_sequence_length"]),
-    )
+    tokenizer_options = {"return_tensors": "pt", "truncation": True}
+    if manifest["task"] == "embedding":
+        tokenizer_options["max_length"] = int(manifest["max_sequence_length"])
+    encoded = tokenizer(_case_text(case), **tokenizer_options)
     model = (
         AutoModel.from_pretrained(
             model_dir, trust_remote_code=True, torch_dtype=_torch_dtype(case["reference_precision"])

@@ -71,9 +71,10 @@ def test_reference_e2e_matches_real_xlm_roberta_outputs(tmp_path, monkeypatch, t
     mean = hidden[0, :4].mean(dim=0)
     expected = torch.nn.functional.normalize(mean, dim=0) if task == "embedding" else hidden[0, 0]
     np.testing.assert_allclose(actual["values"], expected.numpy(), atol=1e-6)
-    assert calls == [
-        (case["prompt"], {"return_tensors": "pt", "truncation": True, "max_length": 8})
-    ]
+    expected_tokenizer_kwargs = {"return_tensors": "pt", "truncation": True}
+    if task == "embedding":
+        expected_tokenizer_kwargs["max_length"] = 8
+    assert calls == [(case["prompt"], expected_tokenizer_kwargs)]
     if task == "embedding":
         assert not np.allclose(expected.numpy(), hidden[0, 0].numpy())
         assert not np.allclose(
