@@ -263,6 +263,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         or request.mtp_seq_len is not None
     ):
         raise ValueError("JoyImage does not support video, MTP or precision overrides")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("joyimage does not support max_prefill_tokens")
     if (request.image_height is None) != (request.image_width is None):
         raise ValueError("specify both image_height and image_width")
     height, width = request.image_height or 1024, request.image_width or 1024

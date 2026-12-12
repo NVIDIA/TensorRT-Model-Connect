@@ -93,6 +93,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one fixed-profile Cosmos3-Nano bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Cosmos3-Nano does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("cosmos3 does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("cosmos3 does not support dynamic_kv_cache")
 

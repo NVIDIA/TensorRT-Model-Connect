@@ -392,6 +392,8 @@ def build(request, writer):
         raise ValueError(
             "CANINE-C supports only text feature requests without cache or speculation"
         )
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("canine does not support max_prefill_tokens")
     max_length = (
         request.max_sequence_length if request.max_sequence_length is not None else _MAX_LENGTH
     )

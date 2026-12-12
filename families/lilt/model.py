@@ -26,6 +26,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise ValueError("LiLT supports FP32, one document at a time, with no visual engine input")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("lilt does not support max_prefill_tokens")
 
     directory = Path(request.model_dir)
     cfg = load_config(directory / "config.json")

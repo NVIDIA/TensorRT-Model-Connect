@@ -96,6 +96,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("glm_ocr does not support video inputs")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("glm_ocr does not run the checkpoint's multi-token prediction layer")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("glm_ocr does not support max_prefill_tokens")
     if (request.image_height is None) != (request.image_width is None):
         raise ValueError("glm_ocr takes image_height and image_width together (largest image size)")
     max_rows = int(request.max_sequence_length or _DEFAULT_MAX_SEQUENCE_LENGTH)

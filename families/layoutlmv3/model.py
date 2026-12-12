@@ -32,6 +32,8 @@ def build(request, writer):
         raise NotImplementedError(
             "LayoutLMv3 supports one fp32 document at its 224-pixel visual profile"
         )
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("layoutlmv3 does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     preprocessing = json.loads((directory / "preprocessor_config.json").read_text())

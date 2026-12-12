@@ -428,6 +428,8 @@ def validate(config, processor):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("dfine does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("dfine does not support max_prefill_tokens")
     if (
         request.task != "object_detection"
         or request.backend not in {"trt", "trt_rtx"}

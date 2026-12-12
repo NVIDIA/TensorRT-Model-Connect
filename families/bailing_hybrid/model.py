@@ -436,6 +436,8 @@ def build(request, writer):
         raise NotImplementedError(
             "Ling3 supports one FP32 sequence with family-owned KDA and MLA state"
         )
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("bailing_hybrid does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     if (

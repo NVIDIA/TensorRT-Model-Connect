@@ -175,6 +175,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError("Megatron-BERT requires unquantized fp32 for all layers")
     if request.dynamic_kv_cache:
         raise NotImplementedError("megatron_bert does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("megatron_bert does not support max_prefill_tokens")
     if request.mtp_seq_len is not None:
         raise ValueError("Megatron-BERT does not have an MTP head")
     if any(

@@ -84,6 +84,8 @@ def build(request, writer):
             raise NotImplementedError(f"gemma3n does not support {name}")
     if request.dynamic_kv_cache:
         raise NotImplementedError("gemma3n does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("gemma3n does not support max_prefill_tokens")
     quantization = request.quantization or "none"
     if quantization not in ("none", *QUANTIZATIONS):
         raise ValueError(f"gemma3n quantization must be none or one of {', '.join(QUANTIZATIONS)}")

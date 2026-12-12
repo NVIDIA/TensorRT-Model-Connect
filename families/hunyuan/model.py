@@ -99,6 +99,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Select family-owned Edge offload or the unchanged native request."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Hunyuan does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("hunyuan does not support max_prefill_tokens")
 
     from .edge_llm import dispatch
 

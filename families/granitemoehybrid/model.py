@@ -51,6 +51,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         or request.video_num_frames is not None
     ):
         raise ValueError("Granite 4.0 Hybrid does not support the requested build option")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("granitemoehybrid does not support max_prefill_tokens")
     precision = str(request.precision).lower()
     if precision not in ("bf16", "fp32"):
         raise ValueError("Granite 4.0 Hybrid supports only bf16 and fp32")
