@@ -73,6 +73,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("Cosmos Predict2 initially supports one FP32 video on one device")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("cosmos2_video does not support max_prefill_tokens")
     height = request.image_height or 128
     width = request.image_width or 128
     frames = request.video_num_frames or 5

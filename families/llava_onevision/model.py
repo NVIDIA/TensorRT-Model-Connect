@@ -49,6 +49,8 @@ def build(request, writer):
             f"llava_onevision supports quantization fp8 or none; got {request.quantization!r}")
     if request.dynamic_kv_cache:
         raise NotImplementedError("llava_onevision does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("llava_onevision does not support max_prefill_tokens")
     for name, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),

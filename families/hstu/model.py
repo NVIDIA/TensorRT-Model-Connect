@@ -54,6 +54,8 @@ def build(request, writer):
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("hstu does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("hstu does not support max_prefill_tokens")
     config = Config.load(request.model_dir)
     if request.max_sequence_length not in (None, config.serving.history_length):
         raise ValueError("sequence length must match the serving profile")

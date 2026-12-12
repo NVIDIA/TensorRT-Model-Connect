@@ -327,6 +327,8 @@ def tokenizer_contract(root, vocab_size):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("fun_asr_nano does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("fun_asr_nano does not support max_prefill_tokens")
     if request.task != "transcription" or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("fun_asr_nano requires transcription, FP32 and backend=trt")
     for field, value, default in (

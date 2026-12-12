@@ -233,6 +233,8 @@ def build(request, writer):
         raise NotImplementedError("cvt supports one image on one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("cvt does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("cvt does not support max_prefill_tokens")
     if (
         request.fp32_layers
         or request.mtp_seq_len is not None
