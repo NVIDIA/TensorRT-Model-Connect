@@ -50,7 +50,7 @@ internal::AudioResult Pipeline::run(const internal::AudioToAudioRequest& request
     if (!std::all_of(values, values + count, [](float x) { return std::isfinite(x); }))
         throw std::runtime_error("voice_isolator nonfinite decoder output");
     const std::vector<float> raw(values, values + count);
-    AudioResult result;
+    internal::AudioResult result;
     result.samples =
         render(audio.data(), static_cast<std::int32_t>(audio.size()), spectrum, raw, 2048, 480);
     if (!std::all_of(result.samples.begin(), result.samples.end(),

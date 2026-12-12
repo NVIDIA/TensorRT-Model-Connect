@@ -369,9 +369,10 @@ tasks:
                      gate: {margin: 2.0, relative_margin: 0.10}}]
     performance: {suite: seedtts-en-200-plain, output_grader: parity_audio,
                   measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
-  speech_to_speech:
+  speech_to_speech: &speech_to_speech
     absolute: [speech_parity]
     performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
+  speech_to_speech_response: *speech_to_speech
 
   # Perf only checks that both sides generate the same geometry (frames, height, width): diffusion
   # content diverges across precisions. Acc is the gold-referenced checks below (GenEval, VBench CLIP-T);
