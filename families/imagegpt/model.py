@@ -180,6 +180,8 @@ def build(request, writer):
         raise NotImplementedError("imagegpt supports one image on one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("imagegpt does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("imagegpt does not support max_prefill_tokens")
     if request.fp32_layers or any(
         v is not None
         for v in (

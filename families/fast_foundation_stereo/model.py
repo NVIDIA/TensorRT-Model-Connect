@@ -20,6 +20,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one Fast Foundation Stereo bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("FastFoundationStereo does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("fast_foundation_stereo does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("fast_foundation_stereo does not support dynamic_kv_cache")
 

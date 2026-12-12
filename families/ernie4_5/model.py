@@ -198,6 +198,8 @@ def compile_engine(config, weights, capacity, verbose=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("ernie4_5 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("ernie4_5 does not support max_prefill_tokens")
     if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("ernie4_5 requires text_generation, precision=fp32, backend=trt")
     for field, value, default in (

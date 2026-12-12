@@ -162,6 +162,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("gte does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("gte does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("gte does not support max_prefill_tokens")
 
     # fp32 (the default) or fp16. Measured on gte-base-en-v1.5 against the
     # reference on held-out retrieval data (SciFact at 512 tokens, 2WikiMQA at

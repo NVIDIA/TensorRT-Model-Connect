@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 def build(request: BuildRequest, writer: BundleWriter) -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("focalnet does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("focalnet does not support max_prefill_tokens")
     if request.task != "image_to_class_scores" or request.precision.lower() != "fp32":
         raise ValueError("FocalNet Tiny requires image_to_class_scores at FP32 precision")
     if (

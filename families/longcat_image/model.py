@@ -166,6 +166,8 @@ def build(request, writer):
         raise ValueError("LongCat does not support quantization or selected FP32 layers")
     if request.video_num_frames is not None or request.mtp_seq_len is not None or request.graph_transform is not None:
         raise ValueError("LongCat does not support video, MTP or graph transforms")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("longcat_image does not support max_prefill_tokens")
     if request.max_sequence_length not in (None, 512):
         raise ValueError("LongCat uses a 512-token instruction region")
     if (request.image_height is None) != (request.image_width is None):

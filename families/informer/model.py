@@ -299,6 +299,8 @@ def compile_engine(weights, c, mode, samples, step=0, memory_length=3, verbose=F
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("informer does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("informer does not support max_prefill_tokens")
     if (
         request.task != "conditional_time_series_forecast"
         or request.precision != "fp32"

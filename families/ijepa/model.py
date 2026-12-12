@@ -162,6 +162,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         or request.video_num_frames is not None
     ):
         raise ValueError("Unsupported I-JEPA build option")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("ijepa does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     cfg = read_metadata(model_dir)

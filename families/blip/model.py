@@ -133,6 +133,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise ValueError("blip supports single-image, single-GPU unquantized builds")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("blip does not support max_prefill_tokens")
     if request.graph_transform is not None:
         raise ValueError("blip does not support graph_transform")
     cfg, processor = resolve(request.model_dir)

@@ -278,6 +278,8 @@ def compile_engine(config, weights, capacity, verbose=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("jamba does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("jamba does not support max_prefill_tokens")
     if request.task != "text_continuation" or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("jamba requires text_continuation, precision=fp32, backend=trt")
     for field, value, default in (
