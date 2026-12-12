@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/superpoint/reference/adapter.py
+  requirements: families/superpoint/requirements.txt
+  precision: fp32
+
+absolute: [superpoint_spatial_feature_parity]
+benchmarks:
+  superpoint_spatial_feature_parity:
+    suite: superpoint-spatial-feature-parity
+    metric: family_parity
+    gate:
+      checker: families.superpoint.reference.validation:check_superpoint_spatial_features
+      expected_maps: [score_map, descriptors]
+      atol: 0.001
+      rtol: 0.0001
+    suite_definition:
+      suite: superpoint-coco-gray-10
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/superpoint/reference/inputs.py
+      selection: {method: first, count: 10}
+performance:
+  suite: {from_benchmark: superpoint-spatial-feature-parity}

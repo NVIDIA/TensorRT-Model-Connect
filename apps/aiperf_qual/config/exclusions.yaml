@@ -21,3 +21,19 @@ exclude:
     reason: random-weight test model; there is no accuracy to measure, and its timing of a few ms per call adds no qualification signal (on Jetson Thor it varied beyond the 5% comparability bound)
   - profile: tiny-ernie-image
     reason: The synthetic checkpoint has a zero denoiser output head. The family end-to-end tests cover fixed-noise pixel parity and a separate nonzero denoiser fixture.
+  - profile: hgnet-v2-b4-fp32
+    reason: no family-owned reference adapter or spatial-feature parity config yet
+  - profile: hyperclovax-think-32b-vision-features
+    reason: no family-owned reference adapter or spatial-feature parity config yet
+  - profile: mlcd-bigg-336
+    reason: no family-owned reference adapter or pooled-feature parity config yet
+  - profile: ovis2-1b-image-features
+    reason: no family-owned reference adapter or spatial-feature parity config yet
+  - profile: rf-detr-base-spatial-features
+    reason: no family-owned reference adapter or spatial-feature parity config yet
+  - profile: slanet-plus-image-features
+    reason: no family-owned reference adapter or spatial-feature parity config yet
+  - profile: textnet-base
+    reason: no family-owned reference adapter or spatial-feature parity config yet
+  - profile: tipsv2-b14-dpt-spatial-features
+    reason: no family-owned reference adapter or spatial-feature parity config yet
