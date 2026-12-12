@@ -1,0 +1,20 @@
+{
+  "name": "jais-2-8b-chat",
+  "hf_id": "inception42/Jais-2-8B-Chat",
+  "hf_revision": "da0e1639cd92b508b24120f7f77f5270a8465dc4",
+  "trust_remote_code": false,
+  "family": "jais2",
+  "task": "text_continuation",
+  "bundle": "jais-2-8b-chat.bundle",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "testcases": [
+    {
+      "name": "jais-2-8b-chat",
+      "premerge": true,
+      "input_fixture": "jais-2-8b-chat.json",
+      "max_new_tokens": 6
+    }
+  ]
+}
