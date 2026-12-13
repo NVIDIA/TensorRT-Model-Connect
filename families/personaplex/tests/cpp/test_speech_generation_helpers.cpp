@@ -179,16 +179,21 @@ void test_mimi_encode_plan_keeps_only_the_causal_input_prefix() {
 }
 
 void test_mimi_reply_window_plan_checks_capacity_before_allocation() {
-    const auto exact = trtmc::build_mimi_reply_window_plan(1000, 1022, 960, 1920, 512);
+    const auto exact = trtmc::build_mimi_reply_window_plan(960, 1023, 960, 1920, 512);
     check(exact.input_fits, "Mimi reply padding fits exact preprocessing capacity");
-    check(exact.padded_samples == 982120, "Mimi reply plan records padded sample count");
+    check(exact.padded_samples == 983040, "Mimi reply plan records padded sample count");
 
-    const auto oversized = trtmc::build_mimi_reply_window_plan(1000, 1023, 960, 1920, 512);
+    const auto oversized = trtmc::build_mimi_reply_window_plan(960, 1024, 960, 1920, 512);
     check(!oversized.input_fits, "Mimi reply padding beyond preprocessing capacity is rejected");
     check(oversized.padded_samples == 0, "oversized Mimi reply plan exposes no allocation size");
 
     const auto invalid = trtmc::build_mimi_reply_window_plan(1000, 1, 0, 1920, 512);
     check(!invalid.input_fits, "Mimi reply plan rejects an invalid frame size");
+
+    const auto int32_overflow = trtmc::build_mimi_reply_window_plan(
+        1, std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::max(),
+        std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::max());
+    check(!int32_overflow.input_fits, "Mimi reply plan rejects samples outside int32 range");
 }
 
 int count_allowed_mimi_keys(const trtmc::MimiRingAttentionInputs& inputs, int32_t query) {
