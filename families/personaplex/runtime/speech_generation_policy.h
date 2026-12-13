@@ -30,6 +30,10 @@ struct SpeechOutputPlanInput {
     int32_t max_delay{0};
 };
 
+inline bool speech_tail_frames_valid_for_mode(bool listen_before_answer, int32_t tail_frames) {
+    return !listen_before_answer || tail_frames > 0;
+}
+
 inline SpeechOutputPlan ComputeSpeechOutputPlan(const SpeechOutputPlanInput& input) {
     const int32_t nominal_frame_size =
         (input.frame_rate > 0.0F) ? static_cast<int32_t>(std::lround(

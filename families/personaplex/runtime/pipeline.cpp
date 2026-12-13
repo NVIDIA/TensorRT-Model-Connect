@@ -162,6 +162,9 @@ internal::AudioResult SpeechPipeline::run(const internal::SpeechToSpeechResponse
     SpeechToSpeechConfig config;
     config.max_new_tokens = speech_config_integer(supplied, "max_new_tokens");
     config.tail_frames = speech_config_integer(supplied, "tail_frames");
+    if (!speech_tail_frames_valid_for_mode(config_.listen_before_answer, config.tail_frames))
+        throw internal::ConfigError(
+            "PersonaPlex listen-before-answer requires tail_frames greater than zero");
     auto generated =
         speak(request.audio.samples.data(), static_cast<std::int32_t>(request.audio.samples.size()),
               config, static_cast<std::int32_t>(sample_rate));

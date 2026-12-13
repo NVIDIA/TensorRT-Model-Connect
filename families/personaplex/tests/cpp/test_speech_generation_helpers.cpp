@@ -15,6 +15,7 @@
 // =============================================================================
 
 #include "families/personaplex/runtime/speech_delay_cache.h"
+#include "families/personaplex/runtime/speech_generation_policy.h"
 #include "families/personaplex/runtime/speech_mimi_encode_plan.h"
 #include "families/personaplex/runtime/speech_waveform_postprocess.h"
 
@@ -191,9 +192,18 @@ void test_mimi_reply_window_plan_checks_capacity_before_allocation() {
     check(!invalid.input_fits, "Mimi reply plan rejects an invalid frame size");
 
     const auto int32_overflow = trtmc::build_mimi_reply_window_plan(
-        1, std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::max(),
+        1, std::numeric_limits<int32_t>::max() - 1, std::numeric_limits<int32_t>::max(),
         std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::max());
     check(!int32_overflow.input_fits, "Mimi reply plan rejects samples outside int32 range");
+}
+
+void test_listen_before_answer_requires_tail_frames() {
+    check(!trtmc::speech_tail_frames_valid_for_mode(true, 0),
+          "listen-before-answer rejects a zero tail that prevents a response");
+    check(trtmc::speech_tail_frames_valid_for_mode(true, 1),
+          "listen-before-answer accepts a positive response tail");
+    check(trtmc::speech_tail_frames_valid_for_mode(false, 0),
+          "ordinary speech keeps the zero-tail default");
 }
 
 int count_allowed_mimi_keys(const trtmc::MimiRingAttentionInputs& inputs, int32_t query) {
@@ -250,6 +260,7 @@ int main() {
     test_waveform_postprocess_skips_invalid_or_safe_inputs();
     test_mimi_encode_plan_keeps_only_the_causal_input_prefix();
     test_mimi_reply_window_plan_checks_capacity_before_allocation();
+    test_listen_before_answer_requires_tail_frames();
     test_mimi_ring_attention_matches_official_cache_wrap();
 
     if (g_failures != 0) {
