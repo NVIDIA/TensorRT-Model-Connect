@@ -40,6 +40,7 @@ class FamilyPlan:
     testcases: tuple[str, ...]
     checkpoints: tuple[tuple[str, str | None], ...]
     external_files: tuple[tuple[str, str], ...] = ()
+    checkpoint_config_files: tuple[tuple[str, str | None, str], ...] = ()
 
 
 def _family_list(raw: str, label: str) -> tuple[str, ...]:
@@ -92,6 +93,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
 
     cases: list[str] = []
     checkpoints: set[tuple[str, str | None]] = set()
+    checkpoint_config_files: set[tuple[str, str | None, str]] = set()
     external_files: dict[str, str] = {}
     manifests = sorted((root / "tests/manifests").glob("*.json"))
     for path in manifests:
@@ -111,6 +113,8 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                     raise ValueError("every testcase requires a non-empty string name")
                 if case.get("premerge") is True:
                     selected_cases.append(name)
+            if "checkpoint_config" in manifest and "hf_id" not in manifest:
+                raise ValueError("checkpoint_config requires hf_id")
             if selected_cases and "hf_id" in manifest:
                 repo_id = manifest["hf_id"]
                 revision = manifest.get("hf_revision")
@@ -119,6 +123,17 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                 if revision is not None and (not isinstance(revision, str) or not revision):
                     raise ValueError("hf_revision must be a non-empty string when present")
                 checkpoints.add((repo_id, revision))
+                config = manifest.get("checkpoint_config")
+                if config is not None:
+                    if not isinstance(config, dict):
+                        raise ValueError("checkpoint_config must be an object")
+                    config_file = config.get("safetensors_file")
+                    if not isinstance(config_file, str) or not all(
+                        re.fullmatch(r"[A-Za-z0-9_.-]+", part) and part not in {".", ".."}
+                        for part in config_file.split("/")
+                    ):
+                        raise ValueError("checkpoint_config requires a safe safetensors_file")
+                    checkpoint_config_files.add((repo_id, revision, config_file))
             if selected_cases:
                 entries = manifest.get("external_files", [])
                 if not isinstance(entries, list):
@@ -162,6 +177,9 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
         testcases=tuple(sorted(cases)),
         checkpoints=tuple(sorted(checkpoints, key=lambda item: (item[0], item[1] or ""))),
         external_files=tuple(sorted(external_files.items())),
+        checkpoint_config_files=tuple(
+            sorted(checkpoint_config_files, key=lambda item: (item[0], item[1] or "", item[2]))
+        ),
     )
 
 
@@ -220,6 +238,10 @@ def _stage_checkpoints(
     }
     prepared_records = []
     for plan in plans:
+        config_files = {
+            (repo_id, revision): relative
+            for repo_id, revision, relative in plan.checkpoint_config_files
+        }
         for repo_id, requested_revision in plan.checkpoints:
             key = (plan.family, repo_id, requested_revision)
             try:
@@ -229,6 +251,13 @@ def _stage_checkpoints(
                 raise CiError(
                     f"staged checkpoint is missing for {plan.family}: {repo_id}"
                 ) from error
+            if not any((snapshot / name).is_file() for name in ("config.json", "model_index.json")):
+                config_file = config_files.get((repo_id, requested_revision))
+                if config_file is None or not (snapshot / config_file).is_file():
+                    raise CiError(
+                        f"staged checkpoint has no config.json or model_index.json, "
+                        f"and no declared family config source: {repo_id}"
+                    )
             prepared_records.append({**entry, "path": str(snapshot)})
     return tuple(prepared_records)
 
@@ -380,7 +409,9 @@ def _stage_and_reexec(repository: Path, env: dict[str, str]) -> None:
     for family in _selection_from_env(env):
         try:
             plan = family_plan(repository, family)
-            staged_checkpoints.extend(_resolve_checkpoint_snapshots((plan,), cache_dir) or ())
+            snapshots = _resolve_checkpoint_snapshots((plan,), cache_dir) or ()
+            _stage_checkpoints((plan,), snapshots)
+            staged_checkpoints.extend(snapshots)
             staged.append(family)
         except (CiError, OSError, ValueError, RuntimeError) as error:
             print(

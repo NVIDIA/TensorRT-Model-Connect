@@ -23,8 +23,12 @@ embedded metadata and exact configuration rather than matching the repository
 name or using source-code defaults. Its manifest declares the safetensors file
 and metadata key containing the embedded configuration. Generic shared staging
 extracts that JSON into a unique overlay and links the other files from the
-resolved snapshot. It still requires `config.json` for every staged checkpoint
-and never modifies the Hugging Face cache or executes family code.
+resolved snapshot. Shared staging requires `config.json` or `model_index.json`,
+unless the manifest declares a family-owned config source; in that case it
+checks the declared safetensors file before handing the snapshot to the family.
+The family validates and extracts the embedded JSON before building. Neither
+stage modifies the Hugging Face cache or executes family code while credentials
+are present.
 
 ## Build and run
 
