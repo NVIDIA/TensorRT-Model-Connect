@@ -938,6 +938,15 @@ AudioResult SpeechPipeline::speak(const float* audio_in, int32_t num_samples,
     const int32_t target_rate = config_.sample_rate;
 
     if (input_sample_rate > 0 && target_rate > 0 && input_sample_rate != target_rate) {
+        if (!mimi_encoder_ || !mimi_encoder_->ok())
+            throw internal::ConfigError("PersonaPlex Mimi encoder is unavailable for resampling");
+        const auto shapes = query_mimi_encoder_shapes(*mimi_encoder_);
+        const auto resample_plan =
+            build_mimi_resample_plan(num_samples, input_sample_rate, target_rate,
+                                     shapes.engine_input_samples, config_.mimi_max_frames);
+        if (!resample_plan.input_fits)
+            throw internal::ConfigError(
+                "PersonaPlex resampled input exceeds Mimi encoder preprocessing capacity");
         std::cerr << "[speech] Resampling audio from " << input_sample_rate << " Hz to "
                   << target_rate << " Hz" << std::endl;
         resampled_buf = resample_linear(audio_in, num_samples, input_sample_rate, target_rate);

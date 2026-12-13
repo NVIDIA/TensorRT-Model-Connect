@@ -52,7 +52,7 @@ inline bool speech_listen_response_fits_plan(const SpeechOutputPlan& plan,
         listen_frames >= plan.total_iters)
         return false;
     const int64_t collected_before_response =
-        std::max<int64_t>(0, static_cast<int64_t>(starting_offset) + listen_frames - 1 - max_delay);
+        std::max<int64_t>(0, static_cast<int64_t>(listen_frames) - 1 - max_delay);
     return collected_before_response < plan.output_frames;
 }
 

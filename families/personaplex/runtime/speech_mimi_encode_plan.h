@@ -23,6 +23,11 @@ struct MimiReplyWindowPlan {
     int32_t padded_samples{0};
 };
 
+struct MimiResamplePlan {
+    bool input_fits{false};
+    int32_t resampled_samples{0};
+};
+
 constexpr int32_t kMimiFrontendTokensPerFrame = 2;
 constexpr int32_t kMimiAttentionContext = 250;
 constexpr float kMimiAttentionMaskPenalty = -1.0e10F;
@@ -67,6 +72,27 @@ inline MimiReplyWindowPlan build_mimi_reply_window_plan(int32_t input_samples, i
 
     plan.input_fits = true;
     plan.padded_samples = static_cast<int32_t>(padded);
+    return plan;
+}
+
+inline MimiResamplePlan build_mimi_resample_plan(int32_t input_samples, int32_t source_rate,
+                                                 int32_t target_rate, int32_t engine_input_samples,
+                                                 int32_t engine_frames) {
+    MimiResamplePlan plan;
+    if (input_samples <= 0 || source_rate <= 0 || target_rate <= 0 || engine_input_samples <= 0 ||
+        engine_frames <= 0) {
+        return plan;
+    }
+
+    const auto output_samples = static_cast<int64_t>(input_samples) * target_rate / source_rate;
+    const auto capacity = static_cast<int64_t>(engine_input_samples) * engine_frames;
+    if (output_samples <= 0 || output_samples > capacity ||
+        output_samples > std::numeric_limits<int32_t>::max()) {
+        return plan;
+    }
+
+    plan.input_fits = true;
+    plan.resampled_samples = static_cast<int32_t>(output_samples);
     return plan;
 }
 

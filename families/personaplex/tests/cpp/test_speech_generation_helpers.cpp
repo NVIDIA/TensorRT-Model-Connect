@@ -197,6 +197,21 @@ void test_mimi_reply_window_plan_checks_capacity_before_allocation() {
     check(!int32_overflow.input_fits, "Mimi reply plan rejects samples outside int32 range");
 }
 
+void test_mimi_resample_plan_checks_expanded_size_before_allocation() {
+    const auto exact = trtmc::build_mimi_resample_plan(40000, 24000, 24000, 1920, 512);
+    check(exact.input_fits && exact.resampled_samples == 40000,
+          "Mimi resample plan keeps an in-capacity sample count");
+
+    const auto expansion = trtmc::build_mimi_resample_plan(48000, 1, 24000, 1920, 512);
+    check(!expansion.input_fits,
+          "Mimi resample plan rejects excessive expansion before allocating output");
+    check(expansion.resampled_samples == 0,
+          "rejected Mimi resample plan exposes no allocation size");
+
+    const auto invalid = trtmc::build_mimi_resample_plan(1, 0, 24000, 1920, 512);
+    check(!invalid.input_fits, "Mimi resample plan rejects invalid rates");
+}
+
 void test_listen_before_answer_requires_tail_frames() {
     check(!trtmc::speech_tail_frames_valid_for_mode(true, 0),
           "listen-before-answer rejects a zero tail that prevents a response");
@@ -238,8 +253,9 @@ void test_listen_before_answer_requires_response_budget() {
     const trtmc::SpeechOutputPlan enough{10, 1, 16, 25};
     check(trtmc::speech_listen_response_fits_plan(enough, true, 8, 0, 8),
           "listen-before-answer reaches the response after its listen window");
-    check(!trtmc::speech_listen_response_fits_plan(enough, true, 8, 20, 8),
-          "output collection cannot exhaust the plan before the response starts");
+    const trtmc::SpeechOutputPlan primed{10, 1, 100, 100};
+    check(trtmc::speech_listen_response_fits_plan(primed, true, 84, 109, 1),
+          "primed input offset does not consume the current response budget");
     check(trtmc::speech_listen_response_fits_plan(enough, false, 99, 0, 8),
           "ordinary speech does not require a listen response boundary");
 }
@@ -298,6 +314,7 @@ int main() {
     test_waveform_postprocess_skips_invalid_or_safe_inputs();
     test_mimi_encode_plan_keeps_only_the_causal_input_prefix();
     test_mimi_reply_window_plan_checks_capacity_before_allocation();
+    test_mimi_resample_plan_checks_expanded_size_before_allocation();
     test_listen_before_answer_requires_tail_frames();
     test_speech_output_plan_fits_context_before_reservation();
     test_listen_before_answer_requires_response_budget();
