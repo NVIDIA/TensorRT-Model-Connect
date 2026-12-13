@@ -1,8 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+import struct
 from pathlib import Path
 
+import pytest
+
+from families.voice_isolator.tests import checkpoint
 from families.voice_isolator.tests.checkpoint import resolve_checkpoint
 
 
@@ -10,6 +15,7 @@ MANIFEST = {
     "hf_id": "inworld/voice-isolator",
     "hf_revision": "9b0285b3fe8403aa8e2f1dbb2165a80a4294c970",
 }
+CHECKPOINT_CONFIG = {"safetensors_file": "denoiser.safetensors", "metadata_key": "config"}
 
 
 def test_local_checkpoint_override_is_not_reported_as_pinned():
@@ -55,3 +61,113 @@ def test_staged_checkpoint_resolution_uses_the_prepared_exact_revision(tmp_path)
 
     assert root == path
     assert revision == MANIFEST["hf_revision"]
+
+
+def test_resolve_checkpoint_applies_family_owned_embedded_config(tmp_path):
+    snapshot = tmp_path / "local-checkpoint"
+    snapshot.mkdir()
+    config = {"architectures": ["VoiceIsolator"]}
+    header = json.dumps(
+        {
+            "__metadata__": {"config": json.dumps(config)},
+            "weight": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]},
+        }
+    ).encode()
+    source = snapshot / "denoiser.safetensors"
+    source.write_bytes(struct.pack("<Q", len(header)) + header)
+
+    root, revision = resolve_checkpoint(
+        {**MANIFEST, "checkpoint_config": CHECKPOINT_CONFIG},
+        snapshot,
+        None,
+        overlay_root=tmp_path / "overlays",
+    )
+
+    assert revision is None
+    assert json.loads((root / "config.json").read_text()) == config
+    assert (root / "denoiser.safetensors").read_bytes() == source.read_bytes()
+
+
+def test_embedded_config_materialization_is_family_owned(tmp_path):
+    repository_cache = tmp_path / "models--inworld--voice-isolator"
+    snapshot = repository_cache / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    config = {"architectures": ["VoiceIsolator"]}
+    header = json.dumps(
+        {
+            "__metadata__": {"config": json.dumps(config)},
+            "weight": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]},
+        }
+    ).encode()
+    blob = snapshot / "denoiser.safetensors"
+    blob.write_bytes(struct.pack("<Q", len(header)) + header)
+
+    overlay = checkpoint.materialize_checkpoint_config(
+        snapshot,
+        CHECKPOINT_CONFIG,
+        tmp_path / "overlays",
+        pinned_cache=True,
+    )
+
+    assert json.loads((overlay / "config.json").read_text()) == config
+    assert (overlay / "denoiser.safetensors").read_bytes() == blob.read_bytes()
+    assert not (snapshot / "config.json").exists()
+
+
+def test_embedded_config_materialization_rejects_symlink_outside_snapshot_cache(tmp_path):
+    repository_cache = tmp_path / "models--inworld--voice-isolator"
+    snapshot = repository_cache / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    external = tmp_path / "external.safetensors"
+    external.write_bytes(b"untrusted")
+    try:
+        (snapshot / "denoiser.safetensors").symlink_to(external)
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows does not permit symlinks for this test")
+        raise
+
+    try:
+        checkpoint.materialize_checkpoint_config(
+            snapshot,
+            CHECKPOINT_CONFIG,
+            tmp_path / "overlays",
+            pinned_cache=True,
+        )
+    except ValueError as error:
+        assert "outside the pinned snapshot cache" in str(error)
+    else:
+        raise AssertionError("external checkpoint symlink was accepted")
+
+
+def test_embedded_config_materialization_accepts_hugging_face_blob_symlink(tmp_path):
+    repository_cache = tmp_path / "models--inworld--voice-isolator"
+    snapshot = repository_cache / "snapshots" / ("a" * 40)
+    blobs = repository_cache / "blobs"
+    snapshot.mkdir(parents=True)
+    blobs.mkdir()
+    config = {"architectures": ["VoiceIsolator"]}
+    header = json.dumps(
+        {
+            "__metadata__": {"config": json.dumps(config)},
+            "weight": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]},
+        }
+    ).encode()
+    blob = blobs / "safe-hash"
+    blob.write_bytes(struct.pack("<Q", len(header)) + header)
+    try:
+        (snapshot / "denoiser.safetensors").symlink_to(Path("../../blobs/safe-hash"))
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows does not permit symlinks for this test")
+        raise
+
+    overlay = checkpoint.materialize_checkpoint_config(
+        snapshot,
+        CHECKPOINT_CONFIG,
+        tmp_path / "overlays",
+        pinned_cache=True,
+    )
+
+    assert json.loads((overlay / "config.json").read_text()) == config
+    assert (overlay / "denoiser.safetensors").resolve() == blob.resolve()

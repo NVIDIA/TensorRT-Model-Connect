@@ -51,14 +51,18 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("case_name", parameters)
 
 
-def checkpoint():
+def checkpoint(overlay_root):
     local_override = os.environ.get("TRTMC_VOICE_ISOLATOR_MODEL_DIR")
     staged_checkpoints = json.loads(os.environ.get("TRTMC_GPU_STAGED_CHECKPOINTS", "[]"))
     if local_override:
-        return resolve_checkpoint(MANIFEST, local_override, None, staged_checkpoints)
+        return resolve_checkpoint(
+            MANIFEST, local_override, None, staged_checkpoints, overlay_root
+        )
     from huggingface_hub import snapshot_download
 
-    return resolve_checkpoint(MANIFEST, None, snapshot_download, staged_checkpoints)
+    return resolve_checkpoint(
+        MANIFEST, None, snapshot_download, staged_checkpoints, overlay_root
+    )
 
 
 def fixtures(case):
@@ -84,7 +88,7 @@ def test_checkpoint_e2e(case_name, tmp_path):
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     assert MANIFEST["trust_remote_code"] is False
-    root, resolved_revision = checkpoint()
+    root, resolved_revision = checkpoint(tmp_path / "checkpoint-overlay")
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))

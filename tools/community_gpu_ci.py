@@ -8,12 +8,10 @@ from __future__ import annotations
 
 import json
 import importlib.util
-import hashlib
 import os
 import re
 import sys
 import shutil
-import struct
 import tempfile
 import urllib.request
 from urllib.parse import urlsplit
@@ -42,7 +40,6 @@ class FamilyPlan:
     testcases: tuple[str, ...]
     checkpoints: tuple[tuple[str, str | None], ...]
     external_files: tuple[tuple[str, str], ...] = ()
-    checkpoint_config_sources: tuple[tuple[str, str | None, str, str], ...] = ()
 
 
 def _family_list(raw: str, label: str) -> tuple[str, ...]:
@@ -95,7 +92,6 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
 
     cases: list[str] = []
     checkpoints: set[tuple[str, str | None]] = set()
-    checkpoint_config_sources: dict[tuple[str, str | None], tuple[str, str]] = {}
     external_files: dict[str, str] = {}
     manifests = sorted((root / "tests/manifests").glob("*.json"))
     for path in manifests:
@@ -123,36 +119,6 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                 if revision is not None and (not isinstance(revision, str) or not revision):
                     raise ValueError("hf_revision must be a non-empty string when present")
                 checkpoints.add((repo_id, revision))
-                config_source = manifest.get("checkpoint_config")
-                if config_source is not None:
-                    if not isinstance(config_source, dict) or set(config_source) != {
-                        "safetensors_file",
-                        "metadata_key",
-                    }:
-                        raise ValueError(
-                            "checkpoint_config requires safetensors_file and metadata_key"
-                        )
-                    source_file = config_source["safetensors_file"]
-                    metadata_key = config_source["metadata_key"]
-                    if not isinstance(source_file, str) or not all(
-                        re.fullmatch(r"[A-Za-z0-9_.-]+", part) and part not in {".", ".."}
-                        for part in source_file.split("/")
-                    ):
-                        raise ValueError("invalid checkpoint_config safetensors_file")
-                    if not isinstance(metadata_key, str) or not metadata_key:
-                        raise ValueError(
-                            "checkpoint_config metadata_key must be a non-empty string"
-                        )
-                    config_key = (repo_id, revision)
-                    source = (source_file, metadata_key)
-                    if (
-                        config_key in checkpoint_config_sources
-                        and checkpoint_config_sources[config_key] != source
-                    ):
-                        raise ValueError("conflicting checkpoint_config sources")
-                    checkpoint_config_sources[config_key] = source
-            elif "checkpoint_config" in manifest:
-                raise ValueError("checkpoint_config requires a selected Hugging Face checkpoint")
             if selected_cases:
                 entries = manifest.get("external_files", [])
                 if not isinstance(entries, list):
@@ -196,12 +162,6 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
         testcases=tuple(sorted(cases)),
         checkpoints=tuple(sorted(checkpoints, key=lambda item: (item[0], item[1] or ""))),
         external_files=tuple(sorted(external_files.items())),
-        checkpoint_config_sources=tuple(
-            (repo_id, revision, source_file, metadata_key)
-            for (repo_id, revision), (source_file, metadata_key) in sorted(
-                checkpoint_config_sources.items(), key=lambda item: (item[0][0], item[0][1] or "")
-            )
-        ),
     )
 
 
@@ -215,11 +175,6 @@ def _resolve_checkpoint_snapshots(
 
     api = HfApi()
     resolved_checkpoints: dict[tuple[str, str | None], tuple[str, Path]] = {}
-    declared_config_sources = {
-        (repo_id, revision)
-        for plan in plans
-        for repo_id, revision, _source_file, _metadata_key in plan.checkpoint_config_sources
-    }
     for repo_id, requested_revision in sorted(
         {checkpoint for plan in plans for checkpoint in plan.checkpoints},
         key=lambda item: (item[0], item[1] or ""),
@@ -238,13 +193,6 @@ def _resolve_checkpoint_snapshots(
             raise CiError(
                 f"checkpoint revision changed while staging {repo_id}: "
                 f"resolved={resolved}, downloaded={snapshot.name}"
-            )
-        has_manifest_config = any(
-            (snapshot / name).is_file() for name in ("config.json", "model_index.json")
-        )
-        if not has_manifest_config and (repo_id, requested_revision) not in declared_config_sources:
-            raise CiError(
-                f"staged checkpoint has no config.json or model_index.json: {repo_id}@{resolved}"
             )
         print(f"Staged checkpoint {repo_id}@{resolved}")
         resolved_checkpoints[(repo_id, requested_revision)] = (resolved, snapshot)
@@ -265,9 +213,8 @@ def _resolve_checkpoint_snapshots(
 def _stage_checkpoints(
     plans: tuple[FamilyPlan, ...],
     staged: tuple[dict[str, str | None], ...],
-    cache_dir: Path,
 ) -> tuple[dict[str, str | None], ...]:
-    """Materialize declared checkpoint configs and require config.json unconditionally."""
+    """Bind the selected immutable snapshots to their family test plans."""
     by_checkpoint = {
         (entry["family"], entry["repo_id"], entry["requested_revision"]): entry for entry in staged
     }
@@ -278,104 +225,12 @@ def _stage_checkpoints(
             try:
                 entry = by_checkpoint[key]
                 snapshot = Path(entry["path"])
-                resolved = entry["resolved_revision"]
             except (KeyError, TypeError) as error:
                 raise CiError(
                     f"staged checkpoint is missing for {plan.family}: {repo_id}"
                 ) from error
-            path = snapshot
-            config_source = next(
-                (
-                    (source_file, metadata_key)
-                    for source_repo, source_revision, source_file, metadata_key in plan.checkpoint_config_sources
-                    if (source_repo, source_revision) == (repo_id, requested_revision)
-                ),
-                None,
-            )
-            if not (path / "config.json").is_file() and config_source is not None:
-                identity = hashlib.sha256(
-                    f"{plan.family}@{repo_id}@{resolved}".encode()
-                ).hexdigest()
-                path = _materialize_checkpoint_config(
-                    snapshot,
-                    *config_source,
-                    cache_dir.parent / "trtmc-community-staged-checkpoints",
-                    identity,
-                )
-            has_config = (path / "config.json").is_file()
-            has_model_index = (path / "model_index.json").is_file()
-            if config_source is not None and not has_config:
-                raise CiError(f"staged checkpoint {repo_id}@{resolved} is missing config.json")
-            if not has_config and not has_model_index:
-                raise CiError(
-                    f"staged checkpoint {repo_id}@{resolved} has no config.json or model_index.json"
-                )
-            prepared_records.append({**entry, "path": str(path)})
+            prepared_records.append({**entry, "path": str(snapshot)})
     return tuple(prepared_records)
-
-
-def _materialize_checkpoint_config(
-    snapshot: Path,
-    safetensors_file: str,
-    metadata_key: str,
-    overlay_root: Path,
-    identity: str,
-) -> Path:
-    source = snapshot / safetensors_file
-    resolved_source = source.resolve()
-    snapshot_root = snapshot.resolve()
-    blob_root = snapshot_root.parent.parent / "blobs"
-    try:
-        resolved_source.relative_to(snapshot_root)
-    except ValueError as error:
-        try:
-            if not source.is_symlink() or blob_root.is_symlink():
-                raise ValueError
-            resolved_source.relative_to(blob_root.resolve())
-        except ValueError:
-            raise CiError(
-                "checkpoint config source is outside the pinned snapshot cache"
-            ) from error
-    try:
-        with resolved_source.open("rb") as stream:
-            prefix = stream.read(8)
-            if len(prefix) != 8:
-                raise CiError("checkpoint safetensors header is truncated")
-            header_size = struct.unpack("<Q", prefix)[0]
-            if not 0 < header_size <= 16 * 1024 * 1024:
-                raise CiError("checkpoint safetensors header size is invalid")
-            header_bytes = stream.read(header_size)
-        if len(header_bytes) != header_size:
-            raise CiError("checkpoint safetensors header is truncated")
-        header = json.loads(header_bytes)
-        config_text = header["__metadata__"][metadata_key]
-        config = json.loads(config_text)
-        if not isinstance(config, dict):
-            raise CiError("embedded checkpoint config must be a JSON object")
-    except CiError:
-        raise
-    except (OSError, KeyError, TypeError, ValueError) as error:
-        raise CiError(f"checkpoint has no valid embedded {metadata_key} config") from error
-
-    overlay_root.mkdir(parents=True, exist_ok=True)
-    overlay = Path(tempfile.mkdtemp(prefix=f"{identity}-", dir=overlay_root))
-    for item in snapshot.rglob("*"):
-        if item.is_file():
-            resolved_item = item.resolve()
-            try:
-                resolved_item.relative_to(snapshot_root)
-            except ValueError as error:
-                try:
-                    if not item.is_symlink() or blob_root.is_symlink():
-                        raise ValueError
-                    resolved_item.relative_to(blob_root.resolve())
-                except ValueError:
-                    raise CiError("checkpoint file is outside the pinned snapshot cache") from error
-            target = overlay / item.relative_to(snapshot)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.symlink_to(resolved_item)
-    (overlay / "config.json").write_text(json.dumps(config, sort_keys=True), encoding="utf-8")
-    return overlay
 
 
 def _checkpoint_environment(
@@ -590,7 +445,7 @@ def run(repository: Path, env: dict[str, str]) -> None:
             else:
                 raw = ()
             if staged is None or plan.checkpoints:
-                staged_checkpoints.extend(_stage_checkpoints((plan,), raw, cache_dir) or ())
+                staged_checkpoints.extend(_stage_checkpoints((plan,), raw) or ())
             eligible_plans.append(plan)
         except (CiError, OSError, ValueError, RuntimeError) as error:
             failures.append((plan.family, str(error)))

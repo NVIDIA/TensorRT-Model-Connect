@@ -96,7 +96,7 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
     assert plan.checkpoints == (("example/alpha", "a" * 40),)
 
 
-def test_shared_staging_rejects_missing_config(tmp_path: Path, monkeypatch) -> None:
+def test_shared_staging_leaves_config_validation_to_the_family(tmp_path: Path, monkeypatch) -> None:
     _family(
         tmp_path,
         "alpha",
@@ -124,12 +124,11 @@ def test_shared_staging_rejects_missing_config(tmp_path: Path, monkeypatch) -> N
     )
     plan = community_gpu_ci.family_plan(tmp_path, "alpha")
     cache_dir = tmp_path / "cache"
-    with pytest.raises(CiError, match="no config.json or model_index.json"):
-        community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
-    (snapshot / "config.json").write_text("{}\n", encoding="utf-8")
     staged = community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
     assert staged[0]["path"] == str(snapshot)
-    community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)
+    prepared = community_gpu_ci._stage_checkpoints((plan,), staged)
+    assert prepared[0]["path"] == str(snapshot)
+    assert not (snapshot / "config.json").exists()
     revision_value = "b" * 40
     with pytest.raises(CiError, match="revision changed"):
         community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
@@ -150,13 +149,13 @@ def test_shared_staging_accepts_config_in_pinned_snapshot(tmp_path: Path) -> Non
         },
     )
 
-    result = community_gpu_ci._stage_checkpoints((plan,), staged, tmp_path / "cache")
+    result = community_gpu_ci._stage_checkpoints((plan,), staged)
 
     assert result[0]["path"] == str(snapshot)
     assert (Path(result[0]["path"]) / "config.json").is_file()
 
 
-def test_data_checkpoint_config_contract_prepares_config_before_shared_validation(
+def test_shared_staging_leaves_embedded_config_to_the_family(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _family(
@@ -201,58 +200,20 @@ def test_data_checkpoint_config_contract_prepares_config_before_shared_validatio
 
     cache_dir = tmp_path / "hf" / "hub"
     staged = community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
-    first = community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)[0]
-    second = community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)[0]
+    first = community_gpu_ci._stage_checkpoints((plan,), staged)[0]
+    second = community_gpu_ci._stage_checkpoints((plan,), staged)[0]
 
     first_path = Path(first["path"])
     second_path = Path(second["path"])
-    assert first_path != second_path
-    assert json.loads((first_path / "config.json").read_text()) == config
+    assert first_path == second_path == snapshot
     assert (first_path / "weights/model.safetensors").resolve() == (
         weights / "model.safetensors"
     ).resolve()
-    assert json.loads((second_path / "config.json").read_text()) == config
+    assert json.loads((weights / "model.safetensors").read_bytes()[8:])["__metadata__"][
+        "config"
+    ] == json.dumps(config)
     assert first["resolved_revision"] == second["resolved_revision"] == "a" * 40
     assert not (snapshot / "config.json").exists()
-
-
-def test_checkpoint_config_accepts_hugging_face_blob_symlink(tmp_path: Path) -> None:
-    repository_cache = tmp_path / "models--example--alpha"
-    snapshot = repository_cache / "snapshots" / ("a" * 40)
-    blobs = repository_cache / "blobs"
-    snapshot.mkdir(parents=True)
-    blobs.mkdir()
-    config = {"architectures": ["TestModel"]}
-    header = json.dumps(
-        {
-            "__metadata__": {"config": json.dumps(config)},
-            "weight": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]},
-        }
-    ).encode()
-    blob = blobs / "safe-hash"
-    blob.write_bytes(struct.pack("<Q", len(header)) + header)
-    (snapshot / "model.safetensors").symlink_to(Path("../../blobs/safe-hash"))
-
-    overlay = community_gpu_ci._materialize_checkpoint_config(
-        snapshot, "model.safetensors", "config", tmp_path / "overlays", "test"
-    )
-
-    assert json.loads((overlay / "config.json").read_text()) == config
-    assert (overlay / "model.safetensors").resolve() == blob.resolve()
-
-
-def test_checkpoint_config_rejects_symlink_outside_snapshot_cache(tmp_path: Path) -> None:
-    repository_cache = tmp_path / "models--example--alpha"
-    snapshot = repository_cache / "snapshots" / ("a" * 40)
-    snapshot.mkdir(parents=True)
-    external = tmp_path / "external.safetensors"
-    external.write_bytes(b"not a safe cache blob")
-    (snapshot / "model.safetensors").symlink_to(external)
-
-    with pytest.raises(CiError, match="outside the pinned snapshot cache"):
-        community_gpu_ci._materialize_checkpoint_config(
-            snapshot, "model.safetensors", "config", tmp_path / "overlays", "test"
-        )
 
 
 def test_generic_family_staging_and_environment_contract(tmp_path: Path) -> None:
@@ -290,7 +251,7 @@ def test_generic_family_staging_and_environment_contract(tmp_path: Path) -> None
         }
     )
 
-    prepared = community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)
+    prepared = community_gpu_ci._stage_checkpoints((plan,), staged)
     e2e_env = community_gpu_ci._checkpoint_environment(
         plan.family,
         checkpoint_env,
@@ -487,13 +448,13 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
 
     cache_dir = tmp_path / "cache"
     staged = community_gpu_ci._resolve_checkpoint_snapshots((plan,), cache_dir)
-    community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)
+    community_gpu_ci._stage_checkpoints((plan,), staged)
 
     assert calls == [("example/alpha", None, tmp_path / "cache")]
 
     metadata.unlink()
-    with pytest.raises(CiError, match="no config.json or model_index.json"):
-        community_gpu_ci._stage_checkpoints((plan,), staged, cache_dir)
+    prepared = community_gpu_ci._stage_checkpoints((plan,), staged)
+    assert prepared[0]["path"] == str(snapshot)
 
     revision_value = "b" * 40
     with pytest.raises(CiError, match="revision changed"):
@@ -539,7 +500,7 @@ def test_shared_smoke_plans_stage_checkpoint_metadata(
         SimpleNamespace(HfApi=FakeApi, snapshot_download=download),
     )
     staged = community_gpu_ci._resolve_checkpoint_snapshots(plans, cache_dir)
-    community_gpu_ci._stage_checkpoints(plans, staged, cache_dir)
+    community_gpu_ci._stage_checkpoints(plans, staged)
     assert downloaded == snapshots.keys()
 
 
@@ -565,7 +526,7 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     build = Path("/tmp") / f"{tmp_path.name}-native-build"
     commands: list[list[str]] = []
     e2e_calls: list[tuple[dict[str, str], tuple[str, ...], tuple[str, ...]]] = []
-    staged_caches: list[Path] = []
+    staged_families: list[str] = []
 
     class FakeContext:
         """Record orchestration without requiring CUDA or a compiler."""
@@ -593,7 +554,7 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     monkeypatch.setattr(
         community_gpu_ci,
         "_stage_checkpoints",
-        lambda _plans, _staged, cache_dir: staged_caches.append(cache_dir),
+        lambda plans, _staged: staged_families.extend(plan.family for plan in plans),
     )
     monkeypatch.setattr(
         community_gpu_ci,
@@ -639,7 +600,7 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     assert runtime["TRTMC_NATIVE_BUILD_DIR"] == str(build)
     assert runtime["HF_HUB_OFFLINE"] == "1"
     assert runtime["HF_HUB_CACHE"] == str((tmp_path / "shared-hub-cache").resolve())
-    assert staged_caches == [(tmp_path / "shared-hub-cache").resolve()]
+    assert staged_families == ["alpha"]
     assert runtime["TRTMC_ALPHA_MODEL_DIR"] == "/staged"
 
 
@@ -703,7 +664,7 @@ def test_gpu_run_continues_after_one_family_fails(
     monkeypatch.setattr(community_gpu_ci, "E2ERunner", FakeE2ERunner)
     monkeypatch.setattr(community_gpu_ci, "_install_family_requirements", lambda *_args: None)
 
-    def stage_checkpoints(plans, _staged, _cache):
+    def stage_checkpoints(plans, _staged):
         checkpoint_calls.extend(plan.family for plan in plans)
 
     monkeypatch.setattr(community_gpu_ci, "_stage_checkpoints", stage_checkpoints)
