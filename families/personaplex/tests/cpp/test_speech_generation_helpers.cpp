@@ -206,6 +206,44 @@ void test_listen_before_answer_requires_tail_frames() {
           "ordinary speech keeps the zero-tail default");
 }
 
+void test_speech_output_plan_fits_context_before_reservation() {
+    const trtmc::SpeechOutputPlan plan{10, 1, 5, 14};
+    check(trtmc::speech_output_plan_fits_temporal_capacity(plan, 13, true),
+          "unprimed output plan accounts for the seed iteration");
+    check(!trtmc::speech_output_plan_fits_temporal_capacity(plan, 12, true),
+          "unprimed output plan rejects insufficient temporal capacity");
+    check(trtmc::speech_output_plan_fits_temporal_capacity(plan, 14, false),
+          "primed output plan uses every planned temporal step");
+    check(!trtmc::speech_output_plan_fits_temporal_capacity(plan, 13, false),
+          "primed output plan rejects insufficient temporal capacity");
+
+    trtmc::SpeechOutputPlanInput large_input;
+    large_input.num_frames = std::numeric_limits<int32_t>::max();
+    large_input.tail_frames = std::numeric_limits<int32_t>::max();
+    large_input.max_output_frames = std::numeric_limits<int32_t>::max();
+    large_input.max_delay = 1;
+    const auto large_plan = trtmc::ComputeSpeechOutputPlan(large_input);
+    check(large_plan.output_frames == std::numeric_limits<int32_t>::max(),
+          "large output plan is retained for capacity validation");
+    check(large_plan.total_iters == std::numeric_limits<int32_t>::max(),
+          "large output iteration count saturates before capacity validation");
+    check(!trtmc::speech_output_plan_fits_temporal_capacity(large_plan, 4096, true),
+          "large output allocation is rejected by the finite context bound");
+}
+
+void test_listen_before_answer_requires_response_budget() {
+    const trtmc::SpeechOutputPlan too_short{10, 1, 16, 25};
+    check(!trtmc::speech_listen_response_fits_plan(too_short, true, 99, 0, 8),
+          "listen-before-answer rejects a budget that ends before the response");
+    const trtmc::SpeechOutputPlan enough{10, 1, 16, 25};
+    check(trtmc::speech_listen_response_fits_plan(enough, true, 8, 0, 8),
+          "listen-before-answer reaches the response after its listen window");
+    check(!trtmc::speech_listen_response_fits_plan(enough, true, 8, 20, 8),
+          "output collection cannot exhaust the plan before the response starts");
+    check(trtmc::speech_listen_response_fits_plan(enough, false, 99, 0, 8),
+          "ordinary speech does not require a listen response boundary");
+}
+
 int count_allowed_mimi_keys(const trtmc::MimiRingAttentionInputs& inputs, int32_t query) {
     int allowed = 0;
     for (int32_t column = 0; column < trtmc::kMimiAttentionContext; ++column) {
@@ -261,6 +299,8 @@ int main() {
     test_mimi_encode_plan_keeps_only_the_causal_input_prefix();
     test_mimi_reply_window_plan_checks_capacity_before_allocation();
     test_listen_before_answer_requires_tail_frames();
+    test_speech_output_plan_fits_context_before_reservation();
+    test_listen_before_answer_requires_response_budget();
     test_mimi_ring_attention_matches_official_cache_wrap();
 
     if (g_failures != 0) {

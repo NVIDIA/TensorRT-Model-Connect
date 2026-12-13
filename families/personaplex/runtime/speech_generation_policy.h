@@ -34,6 +34,28 @@ inline bool speech_tail_frames_valid_for_mode(bool listen_before_answer, int32_t
     return !listen_before_answer || tail_frames > 0;
 }
 
+inline bool speech_output_plan_fits_temporal_capacity(const SpeechOutputPlan& plan,
+                                                      int64_t available_steps,
+                                                      bool starts_at_seed_offset) {
+    if (plan.total_iters < 0 || available_steps < 0)
+        return false;
+    const int64_t seed_steps = starts_at_seed_offset && plan.total_iters > 0 ? 1 : 0;
+    return static_cast<int64_t>(plan.total_iters) - seed_steps <= available_steps;
+}
+
+inline bool speech_listen_response_fits_plan(const SpeechOutputPlan& plan,
+                                             bool listen_before_answer, int32_t listen_frames,
+                                             int32_t starting_offset, int32_t max_delay) {
+    if (!listen_before_answer)
+        return true;
+    if (listen_frames < 0 || starting_offset < 0 || max_delay < 0 ||
+        listen_frames >= plan.total_iters)
+        return false;
+    const int64_t collected_before_response =
+        std::max<int64_t>(0, static_cast<int64_t>(starting_offset) + listen_frames - 1 - max_delay);
+    return collected_before_response < plan.output_frames;
+}
+
 inline SpeechOutputPlan ComputeSpeechOutputPlan(const SpeechOutputPlanInput& input) {
     const int32_t nominal_frame_size =
         (input.frame_rate > 0.0F) ? static_cast<int32_t>(std::lround(
@@ -62,7 +84,9 @@ inline SpeechOutputPlan ComputeSpeechOutputPlan(const SpeechOutputPlanInput& inp
         std::min(static_cast<int32_t>(std::min<int64_t>(
                      target_frames, static_cast<int64_t>(std::numeric_limits<int32_t>::max()))),
                  input.max_output_frames);
-    plan.total_iters = plan.output_frames + input.max_delay + 1;
+    const int64_t total_iters = static_cast<int64_t>(plan.output_frames) + input.max_delay + 1;
+    plan.total_iters = static_cast<int32_t>(
+        std::clamp<int64_t>(total_iters, 0, std::numeric_limits<int32_t>::max()));
     return plan;
 }
 
