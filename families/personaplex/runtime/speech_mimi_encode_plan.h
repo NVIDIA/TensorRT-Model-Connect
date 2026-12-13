@@ -9,12 +9,18 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace trtmc {
 
 struct MimiEncodePlan {
     bool input_fits{false};
     int32_t valid_frames{0};
+};
+
+struct MimiReplyWindowPlan {
+    bool input_fits{false};
+    int32_t padded_samples{0};
 };
 
 constexpr int32_t kMimiFrontendTokensPerFrame = 2;
@@ -40,6 +46,27 @@ inline MimiEncodePlan build_mimi_encode_plan(int32_t input_samples, int32_t engi
     plan.valid_frames = static_cast<int32_t>(
         (numerator + static_cast<int64_t>(engine_input_samples) - 1) / engine_input_samples);
     plan.valid_frames = std::clamp(plan.valid_frames, 1, engine_frames);
+    return plan;
+}
+
+inline MimiReplyWindowPlan build_mimi_reply_window_plan(int32_t input_samples, int32_t tail_frames,
+                                                        int32_t frame_size,
+                                                        int32_t engine_input_samples,
+                                                        int32_t engine_frames) {
+    MimiReplyWindowPlan plan;
+    if (input_samples < 0 || tail_frames < 0 || frame_size <= 0 || engine_input_samples <= 0 ||
+        engine_frames <= 0) {
+        return plan;
+    }
+
+    const auto padded =
+        static_cast<int64_t>(input_samples) + static_cast<int64_t>(tail_frames) * frame_size;
+    const auto capacity = static_cast<int64_t>(engine_input_samples) * engine_frames;
+    if (padded > capacity || padded > std::numeric_limits<int32_t>::max())
+        return plan;
+
+    plan.input_fits = true;
+    plan.padded_samples = static_cast<int32_t>(padded);
     return plan;
 }
 

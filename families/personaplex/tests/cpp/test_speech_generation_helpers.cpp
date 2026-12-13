@@ -178,6 +178,19 @@ void test_mimi_encode_plan_keeps_only_the_causal_input_prefix() {
     check(oversized.valid_frames == 0, "Mimi oversized input exposes no encoded frames");
 }
 
+void test_mimi_reply_window_plan_checks_capacity_before_allocation() {
+    const auto exact = trtmc::build_mimi_reply_window_plan(1000, 1022, 960, 1920, 512);
+    check(exact.input_fits, "Mimi reply padding fits exact preprocessing capacity");
+    check(exact.padded_samples == 982120, "Mimi reply plan records padded sample count");
+
+    const auto oversized = trtmc::build_mimi_reply_window_plan(1000, 1023, 960, 1920, 512);
+    check(!oversized.input_fits, "Mimi reply padding beyond preprocessing capacity is rejected");
+    check(oversized.padded_samples == 0, "oversized Mimi reply plan exposes no allocation size");
+
+    const auto invalid = trtmc::build_mimi_reply_window_plan(1000, 1, 0, 1920, 512);
+    check(!invalid.input_fits, "Mimi reply plan rejects an invalid frame size");
+}
+
 int count_allowed_mimi_keys(const trtmc::MimiRingAttentionInputs& inputs, int32_t query) {
     int allowed = 0;
     for (int32_t column = 0; column < trtmc::kMimiAttentionContext; ++column) {
@@ -231,6 +244,7 @@ int main() {
     test_waveform_trim_and_peak_normalize();
     test_waveform_postprocess_skips_invalid_or_safe_inputs();
     test_mimi_encode_plan_keeps_only_the_causal_input_prefix();
+    test_mimi_reply_window_plan_checks_capacity_before_allocation();
     test_mimi_ring_attention_matches_official_cache_wrap();
 
     if (g_failures != 0) {

@@ -947,14 +947,20 @@ AudioResult SpeechPipeline::speak(const float* audio_in, int32_t num_samples,
             throw std::invalid_argument("tail_frames must fit the output frame budget");
         const auto frame_size =
             static_cast<int32_t>(std::lround(config_.sample_rate / config_.frame_rate));
-        const int64_t padded = static_cast<int64_t>(samples_count) +
-                               static_cast<int64_t>(cfg.tail_frames) * frame_size;
-        if (padded > std::numeric_limits<int32_t>::max())
-            throw std::invalid_argument("PersonaPlex reply window is too large");
+        if (!mimi_encoder_ || !mimi_encoder_->ok())
+            throw std::invalid_argument(
+                "PersonaPlex Mimi encoder is unavailable for reply padding");
+        const auto shapes = query_mimi_encoder_shapes(*mimi_encoder_);
+        const auto plan =
+            build_mimi_reply_window_plan(samples_count, cfg.tail_frames, frame_size,
+                                         shapes.engine_input_samples, config_.mimi_max_frames);
+        if (!plan.input_fits)
+            throw std::invalid_argument(
+                "PersonaPlex reply window exceeds Mimi encoder preprocessing capacity");
         reply_window.assign(samples_ptr, samples_ptr + samples_count);
-        reply_window.resize(static_cast<std::size_t>(padded), 0.0F);
+        reply_window.resize(static_cast<std::size_t>(plan.padded_samples), 0.0F);
         samples_ptr = reply_window.data();
-        samples_count = static_cast<int32_t>(padded);
+        samples_count = plan.padded_samples;
     }
 
     std::cerr << "[speech] Starting pipeline with " << samples_count << " input samples"
