@@ -17,7 +17,8 @@
 #include "families/mt5/runtime/plugin_helpers.h"
 #include "families/mt5/runtime/runtime_config.h"
 #include "families/mt5/runtime/tokenizer.h"
-#include "trtmc/internal/config.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
@@ -128,11 +129,13 @@ MT5RuntimeConfig parse_runtime_config(const std::string& text) {
     if (config.hidden_size <= 0 || config.encoder_layers <= 0 || config.decoder_layers <= 0 ||
         config.max_cache_length <= 0 || config.num_attention_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 ||
-        config.max_source_positions <= 0 || config.vocab_size <= 0 ||
-        config.max_target_positions <= 0 || config.d_ff <= 0 ||
-        config.relative_attention_num_buckets <= 0 || config.tensor_parallel_size != 1 ||
-        !config.has_vision_engine || !config.is_encoder_decoder ||
-        config.decoder_engine_layout != "single" || config.tensor_parallel_mode != "single" ||
+        config.max_source_positions <= 0 || config.vocab_size <= 0 || config.eos_token_id < 0 ||
+        config.eos_token_id >= config.vocab_size || config.pad_token_id < 0 ||
+        config.pad_token_id >= config.vocab_size || config.max_target_positions <= 0 ||
+        config.d_ff <= 0 || config.relative_attention_num_buckets <= 0 ||
+        config.tensor_parallel_size != 1 || !config.has_vision_engine ||
+        !config.is_encoder_decoder || config.decoder_engine_layout != "single" ||
+        config.tensor_parallel_mode != "single" ||
         (config.precision != "fp16" && config.precision != "fp32")) {
         throw std::runtime_error("mt5 runtime.json contains invalid dimensions");
     }
@@ -167,7 +170,7 @@ void validate_runtime_config_json(std::string_view json) {
 // MT5Pipeline: encoder-decoder text generation
 // ---------------------------------------------------------------------------
 
-class MT5Pipeline final : public ITextGeneration {
+class MT5Pipeline final : public internal::IModel, public internal::IConditionalTextGeneration {
   public:
     MT5Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
                 std::unique_ptr<MT5KvCache> cache, int32_t hidden_size, int32_t num_decoder_layers,
@@ -185,19 +188,43 @@ class MT5Pipeline final : public ITextGeneration {
         mt5::allocate_cross_kv(cross_k_ptrs_, cross_v_ptrs_, num_decoder_layers_, cross_kv_bytes_);
     }
 
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg) override {
-        if (!tokenizer_)
-            throw std::runtime_error("MT5Pipeline: no tokenizer configured");
+    const char* task() const noexcept override { return IConditionalTextGeneration::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::IConditionalTextGeneration>(*this, fields_)};
+    }
 
-        if (cfg.top_k != 1 || cfg.temperature != 1.0F || cfg.top_p != 1.0F || cfg.min_p != 0.0F)
-            throw std::invalid_argument("mt5 supports greedy generation only");
-        const int32_t max_new =
-            cfg.max_new_tokens > 0 ? cfg.max_new_tokens : default_max_new_tokens();
-        if (max_new > cache_->max_length())
+    TextResult run(const internal::ConditionalTextGenerationRequest& request,
+                   internal::ConfigView config) override {
+        internal::validate_config(fields_, config);
+        if (internal::config_get<std::int64_t>(config, fields_, "top_k") != 1 ||
+            internal::config_get<double>(config, fields_, "temperature") != 1.0 ||
+            internal::config_get<double>(config, fields_, "top_p") != 1.0 ||
+            internal::config_get<double>(config, fields_, "min_p") != 0.0)
+            throw internal::ConfigError("mt5 supports greedy generation only");
+        const auto default_limit = std::min(128, cache_->max_length());
+        const auto limit = internal::config_get<std::int64_t>(config, fields_, "max_new_tokens")
+                               .value_or(default_limit);
+        if (limit < std::numeric_limits<std::int32_t>::min() || limit > cache_->max_length())
             throw internal::ConfigError("mt5 output length exceeds decoder cache capacity");
-        // 1. Tokenize input
-        auto input_ids = tokenizer_->encode(prompt);
-        // Ensure EOS at end
+        const auto max_new = limit > 0 ? static_cast<std::int32_t>(limit) : default_limit;
+        const auto eos = internal::config_get<std::int64_t>(config, fields_, "eos_token_id")
+                             .value_or(eos_token_id_);
+        if (eos < -1 || eos >= vocab_size_)
+            throw internal::ConfigError("mt5 eos_token_id must be -1 or a vocabulary token");
+
+        std::vector<int32_t> input_ids;
+        if (const auto* text = std::get_if<std::string_view>(&request.source)) {
+            input_ids = tokenizer_->encode(std::string(*text));
+        } else {
+            const auto ids = std::get<Span<const std::int32_t>>(request.source);
+            if (ids.size() > static_cast<std::size_t>(max_enc_seq_len_))
+                throw internal::ConfigError("mt5 input length exceeds encoder capacity");
+            if (!ids.empty())
+                input_ids.assign(ids.begin(), ids.end());
+        }
+        if (std::any_of(input_ids.begin(), input_ids.end(),
+                        [this](int32_t id) { return id < 0 || id >= vocab_size_; }))
+            throw std::invalid_argument("mt5 input token ID outside the vocabulary");
         if (input_ids.empty() || input_ids.back() != eos_token_id_)
             input_ids.push_back(eos_token_id_);
 
@@ -208,17 +235,25 @@ class MT5Pipeline final : public ITextGeneration {
         setup_cross_attention();
 
         // 4. Run decoder autoregressively
-        int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : eos_token_id_;
-        auto output_ids = run_decoder(max_new, eos);
+        auto output_ids = run_decoder(max_new, eos < 0 ? eos_token_id_ : static_cast<int32_t>(eos));
 
         // 5. Detokenize
         std::string text = tokenizer_->decode(output_ids);
         return TextResult{std::move(text), std::move(output_ids)};
     }
 
-    int32_t default_max_new_tokens() const override { return std::min(128, cache_->max_length()); }
-
   private:
+    const internal::ConfigField fields_[6] = {
+        {"max_new_tokens", internal::ConfigKind::I64, std::nullopt,
+         "Maximum target tokens. Nonpositive selects min(128, decoder cache capacity)."},
+        {"eos_token_id", internal::ConfigKind::I64, std::nullopt,
+         "Target EOS token. Omitted or -1 selects the bundle EOS."},
+        {"top_k", internal::ConfigKind::I64, std::int64_t{1}, "Greedy decoding requires 1."},
+        {"temperature", internal::ConfigKind::F64, 1.0, "Greedy decoding requires 1."},
+        {"top_p", internal::ConfigKind::F64, 1.0, "Greedy decoding requires 1."},
+        {"min_p", internal::ConfigKind::F64, 0.0, "Greedy decoding requires 0."},
+    };
+
     void run_encoder(const std::vector<int32_t>& input_ids) {
         if (input_ids.size() > static_cast<std::size_t>(max_enc_seq_len_))
             throw internal::ConfigError("mt5 input length exceeds encoder capacity");
@@ -254,10 +289,12 @@ class MT5Pipeline final : public ITextGeneration {
             throw std::runtime_error("MT5Pipeline: encoder has no 'encoder_output'");
 
         // Copy encoder output to host
-        auto& enc_out = it->second;
-        size_t enc_bytes = static_cast<size_t>(enc_out.numel()) * sizeof(float);
-        encoder_output_host_.resize(enc_out.numel());
-        std::memcpy(encoder_output_host_.data(), enc_out.data, enc_bytes);
+        const auto& enc_out = it->second;
+        if (!enc_out.data || enc_out.dtype != DType::kFloat32 ||
+            enc_out.shape != std::vector<std::int64_t>{max_enc_seq_len_, hidden_size_})
+            throw std::runtime_error("mt5 encoder output does not match the bundle profile");
+        encoder_output_host_.resize(cross_kv_bytes_ / sizeof(float));
+        std::memcpy(encoder_output_host_.data(), enc_out.data, cross_kv_bytes_);
     }
 
     void setup_cross_attention() {
@@ -346,10 +383,11 @@ class MT5Pipeline final : public ITextGeneration {
             throw std::runtime_error("MT5Pipeline: no 'logits' output");
 
         const auto& logits_tensor = it->second;
-        auto num_logits = logits_tensor.numel();
-        logits.resize(static_cast<size_t>(num_logits));
-        std::memcpy(logits.data(), logits_tensor.data,
-                    static_cast<size_t>(num_logits) * sizeof(float));
+        if (!logits_tensor.data || logits_tensor.dtype != DType::kFloat32 ||
+            logits_tensor.shape != std::vector<std::int64_t>{1, vocab_size_})
+            throw std::runtime_error("mt5 decoder logits do not match the bundle profile");
+        logits.resize(static_cast<size_t>(vocab_size_));
+        std::memcpy(logits.data(), logits_tensor.data, logits.size() * sizeof(float));
 
         cache_->advance();
     }
@@ -418,5 +456,7 @@ ITask* create_mt5(const FamilyContext& context) {
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("mt5 does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::internal::IConditionalTextGeneration::kTask)
+        throw std::invalid_argument("mt5 requires a conditional_text_generation bundle");
     return trtmc::create_mt5(context);
 }

@@ -1,0 +1,6 @@
+Country: Japan
+Capital: Tokyo
+Country: Italy
+Capital: Rome
+Country: France
+Capital:

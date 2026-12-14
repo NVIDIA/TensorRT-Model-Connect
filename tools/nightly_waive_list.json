@@ -18,24 +18,6 @@
       "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/2760",
       "reason": "kolibri-1-fp16 failed near-tie check at step 1 in nightly CI (34 FP16 values > 16 after #2844; 11.8515625 < 12.1171875).",
       "testcase": "kolibri-1-fp16"
-    },
-    {
-      "family": "nemotron_embed",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3441",
-      "reason": "nemotron_embed unit test test_tiny_fp8_engine_matches_bf16 fails with MyelinCheckException (formats.cpp:2942) on TensorRT 11.5.0.63 (#3247).",
-      "testcase": "nemotron-3.5-embed-1b"
-    },
-    {
-      "family": "nemotron_embed",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3441",
-      "reason": "nemotron_embed unit test test_tiny_fp8_engine_matches_bf16 fails with MyelinCheckException (formats.cpp:2942) on TensorRT 11.5.0.63 (#3247).",
-      "testcase": "nemotron-3.5-embed-1b-bf16"
-    },
-    {
-      "family": "nemotron_embed",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3441",
-      "reason": "nemotron_embed unit test test_tiny_fp8_engine_matches_bf16 fails with MyelinCheckException (formats.cpp:2942) on TensorRT 11.5.0.63 (#3247).",
-      "testcase": "nemotron-3.5-embed-1b-fp8"
     }
   ]
 }

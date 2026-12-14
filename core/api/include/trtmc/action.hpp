@@ -68,6 +68,61 @@ void validate_action_table(const trtmc_api_header* table) {
 }
 } // namespace detail
 
+struct TrajectoryToControlPredictionsRequest {
+    FloatMatrixView states;
+    FloatMatrixView actions;
+    FloatMatrixView returns_to_go;
+    Span<const int64_t> timesteps;
+    Span<const uint8_t> attention_mask; // Empty means all rows valid.
+};
+class TrajectoryControlPredictionsResult
+    : public detail::ViewResult<trtmc_trajectory_control_predictions_view_v1> {
+  public:
+    using ViewResult::ViewResult;
+    FloatMatrixView states() const { return matrix(view().states); }
+    FloatMatrixView actions() const { return matrix(view().actions); }
+    FloatMatrixView returns_to_go() const { return matrix(view().returns_to_go); }
+
+  private:
+    static FloatMatrixView matrix(trtmc_f32_matrix_view_v1 value) {
+        return {{value.data, static_cast<size_t>(value.count)}, value.rows, value.columns};
+    }
+};
+class TrajectoryToControlPredictions {
+  public:
+    static constexpr std::string_view kTask = TRTMC_TASK_TRAJECTORY_TO_CONTROL_PREDICTIONS;
+    static constexpr uint32_t kMajor = 1, kMinor = 0;
+    static void validate_table(const trtmc_api_header* table) {
+        detail::validate_action_table<trtmc_trajectory_to_control_predictions_api_v1>(table);
+    }
+    std::vector<ConfigField> config_fields() const {
+        return detail::config_fields(model_, kTask, kMajor, kMinor);
+    }
+    TrajectoryControlPredictionsResult run(const TrajectoryToControlPredictionsRequest& input,
+                                           const Config& config = {}) const {
+        const trtmc_trajectory_to_control_predictions_request_v1 request{
+            input.states.c_view(),      input.actions.c_view(), input.returns_to_go.c_view(),
+            input.timesteps.data(),     input.timesteps.size(), input.attention_mask.data(),
+            input.attention_mask.size()};
+        const auto entries = config.c_entries();
+        const auto options = entries.view();
+        trtmc_result* raw = nullptr;
+        trtmc_error* error = nullptr;
+        const auto status = api_->run(model_->handle, &request, &options, &raw, &error);
+        detail::ResultOwner owner(model_, raw);
+        detail::check(model_->api, status, error);
+        return TrajectoryControlPredictionsResult(std::move(owner), api_->result_view);
+    }
+
+  private:
+    friend class Model;
+    TrajectoryToControlPredictions(std::shared_ptr<detail::ModelState> model,
+                                   const trtmc_api_header* api)
+        : model_(std::move(model)),
+          api_(reinterpret_cast<const trtmc_trajectory_to_control_predictions_api_v1*>(api)) {}
+    std::shared_ptr<detail::ModelState> model_;
+    const trtmc_trajectory_to_control_predictions_api_v1* api_;
+};
 class ImageStateToActionChunk {
   public:
     static constexpr std::string_view kTask = TRTMC_TASK_IMAGE_STATE_TO_ACTION_CHUNK;

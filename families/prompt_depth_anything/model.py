@@ -144,26 +144,26 @@ def _backbone(network, image, tensors, cfg, work_np):
             dtype=work_np,
         )
         attention = f"{prefix}.attention.attention"
-        query = graph_ops.split_heads(
-            network,
-            _project(network, normed, tensors, f"{attention}.query", work_np),
-            tokens,
-            heads,
-            head_dim,
+        qkv_w = np.concatenate(
+            [_require(tensors, f"{attention}.{k}.weight") for k in ("query", "key", "value")],
+            axis=0,
         )
-        key = graph_ops.split_heads(
-            network,
-            _project(network, normed, tensors, f"{attention}.key", work_np),
-            tokens,
-            heads,
-            head_dim,
+        qkv_b = np.concatenate(
+            [_require(tensors, f"{attention}.{k}.bias") for k in ("query", "key", "value")],
+            axis=0,
         )
-        value = graph_ops.split_heads(
-            network,
-            _project(network, normed, tensors, f"{attention}.value", work_np),
-            tokens,
-            heads,
-            head_dim,
+        qkv = graph_ops.add_linear(network, normed, qkv_w, qkv_b, dtype=work_np)
+        qkv_shuf = network.add_shuffle(qkv)
+        qkv_shuf.reshape_dims = (1, tokens, 3, heads, head_dim)
+        qkv_shuf.second_transpose = (2, 0, 3, 1, 4)
+        qkv_5d = qkv_shuf.get_output(0)
+        query, key, value = (
+            network.add_gather(
+                qkv_5d,
+                graph_ops.add_constant(network, (), np.array(i, dtype=np.int32), dtype=np.int32),
+                0,
+            ).get_output(0)
+            for i in range(3)
         )
         context = graph_ops.merge_heads(
             network, graph_ops.add_attention(network, query, key, value, scale), tokens, hidden

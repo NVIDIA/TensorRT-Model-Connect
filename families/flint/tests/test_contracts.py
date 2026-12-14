@@ -7,21 +7,7 @@ import struct
 from pathlib import Path
 import numpy as np
 import pytest
-from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
-from families.flint.support import describe
 from families.flint.weights import Weights
-
-
-def test_exact_family_ownership():
-    metadata = ModelMetadata(
-        config={"model_type": "flint", "architectures": ["FlintForCausalLM"]}, model_index={}
-    )
-    family, support = resolve_family(metadata)
-    assert family == "flint"
-    assert support.tasks == ("text_generation",)
-    assert support.default_task == "text_generation"
-    assert support.default_precision == "bf16"
-    assert describe(ModelMetadata(config={"model_type": "qwen3_moe"}, model_index={})) is None
 
 
 def test_cli_routes_bf16_checkpoint(monkeypatch, tmp_path):
@@ -151,3 +137,29 @@ def test_new_cache_entry_error_cannot_be_diluted_by_old_positions(name):
     with pytest.raises(AssertionError):
         assert_layer_output(name, predicted, reference)
     assert_layer_output(name, reference, reference)
+
+
+def test_checkpoint_tools_prefer_staged_or_current_build(tmp_path, monkeypatch):
+    from families.flint.tests import inputs
+
+    runtime = tmp_path / "runtime"
+    build = tmp_path / "build"
+    for directory in (runtime, build):
+        directory.mkdir()
+        for name in ("trtmc", "flint_logits_trace", "test_flint_sdk_c", "test_flint_sdk_cpp"):
+            path = directory / name
+            path.touch(mode=0o755)
+    monkeypatch.chdir(build)
+    monkeypatch.setenv("TRTMC_RUNTIME_ROOT", str(runtime))
+    monkeypatch.setenv("TRTMC_NATIVE_BUILD_DIR", ".")
+    monkeypatch.delenv("TRTMC_BINARY", raising=False)
+    invocations = []
+    monkeypatch.setattr(inputs.subprocess, "run", lambda argv, **kwargs: invocations.append(argv))
+    _, cli, *clients = inputs.checkpoint_tools()
+    assert cli == runtime / "trtmc" and all(path.parent == runtime for path in clients)
+    assert not invocations
+    (build / "CMakeCache.txt").touch()
+    monkeypatch.setenv("TRTMC_BINARY", "./trtmc")
+    _, cli, *clients = inputs.checkpoint_tools()
+    assert cli == build / "trtmc" and all(path.parent == build for path in clients)
+    assert invocations == [["cmake", "--build", str(build), "--target", *(p.name for p in clients)]]

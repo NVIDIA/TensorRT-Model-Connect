@@ -1398,8 +1398,8 @@ def build(request, writer) -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("moge does not support dynamic_kv_cache")
 
-    if request.task != "monocular_geometry":
-        raise ValueError("moge supports only task=monocular_geometry")
+    if request.task != "image_to_metric_geometry":
+        raise ValueError("moge supports only task=image_to_metric_geometry")
     if request.precision not in {"fp32", "fp16"}:
         raise ValueError("moge supports only precision=fp32 or precision=fp16")
     if request.image_height is not None or request.image_width is not None:

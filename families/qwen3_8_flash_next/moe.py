@@ -8,10 +8,9 @@ import tensorrt as trt
 from .residual import inject_block, read_for_block
 
 
-def route_experts(network, hyper, checkpoint, layer, eps):
+def route_experts(network, hyper, checkpoint, prefix, eps):
     """Return token rows, ten distinct indices and weights, shared output and stream gates."""
     n, ew, mat = network, trt.ElementWiseOperation, trt.MatrixOperation
-    prefix = f"model.language_model.layers.{layer}"
     hidden, inject = read_for_block(n, hyper, checkpoint, prefix + ".mlp_hyper_connection", eps)
 
     def linear(x, name, shape):

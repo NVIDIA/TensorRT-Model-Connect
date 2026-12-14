@@ -1,0 +1,4 @@
+torch>=2.6
+transformers>=5.2
+onnx>=1.17
+Pillow>=11

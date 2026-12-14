@@ -14,6 +14,8 @@ from . import builder
 
 def build(request, writer, input_limit, capacity, native):
     logfile = request.output_path.with_suffix(request.output_path.suffix + ".edge.log")
+    draft = getattr(request, "draft_dir", None)
+    length = getattr(request, "mtp_seq_len", None)
     residency = getattr(request, "edge_ple_residency", "resident")
     if residency not in ("resident", "cached"):
         raise ValueError("Unknown Flash-Next Edge PLE residency")
@@ -21,7 +23,11 @@ def build(request, writer, input_limit, capacity, native):
         engines = Path(work)
         try:
             target = detect_local_platform()
-            package = builder.sdk(target, getattr(request, "edge_builder_python", None))
+            package = builder.sdk(
+                target,
+                getattr(request, "edge_builder_python", None),
+                length is not None or draft is not None,
+            )
             with logfile.open("a", encoding="utf-8") as log:
                 builder.run_build(
                     request.model_dir,
@@ -31,9 +37,11 @@ def build(request, writer, input_limit, capacity, native):
                     capacity,
                     request.task == "vision_language_generation",
                     log,
+                    length,
+                    draft,
                 )
             assets = builder.prepare_assets(
-                engines, request.model_dir, request.task, input_limit, capacity
+                engines, request.model_dir, request.task, input_limit, capacity, length, draft
             )
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
             logging.getLogger(__name__).warning(
@@ -44,7 +52,16 @@ def build(request, writer, input_limit, capacity, native):
         else:
             # Do not retry into a writer that has already accepted Edge sections.
             builder.publish(
-                writer, assets, request.task, target, package[2], input_limit, capacity, residency
+                writer,
+                assets,
+                request.task,
+                target,
+                package,
+                input_limit,
+                capacity,
+                residency,
+                length,
+                draft,
             )
             return
     native(request, writer)

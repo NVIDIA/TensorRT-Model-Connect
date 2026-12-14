@@ -11,9 +11,7 @@ installations, `CMAKE_PREFIX_PATH` selects the SDK as usual.
 
 Native-only installations do not include Edge. For an MC installation built
 with the optional Edge SDK, keep the matching Edge builder in its own Python
-environment and pass it to the family build command. During migration the SDK
-default is 0.12.0; configure `-DTRTMC_EDGELLM_RELEASE=0.12.1` to select the
-patch release. The C++ runtime rejects Edge bundles from another release.
+environment and pass it to the family build command. The default SDK is 0.12.1. The C++ runtime rejects Edge bundles from another release.
 
 ```bash
 trtmc hunyuan build tencent/Hy-MT2-1.8B --precision fp16 --max-sequence-length 1024 \

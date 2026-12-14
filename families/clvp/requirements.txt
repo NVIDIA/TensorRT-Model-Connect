@@ -1,0 +1,4 @@
+# The build image provides PyTorch, Torchaudio, Transformers and ONNX.
+einops
+numpy>=1.24,<2.5
+scipy

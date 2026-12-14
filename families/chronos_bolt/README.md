@@ -6,6 +6,12 @@ manifests; mini, small and base build from the same code path) for
 context 2048, fp32 (default) or fp16, and FP8 on the fp16 graph
 (`quantization=fp8`, see below).
 
+Rebuild bundles whose header declares the retired `time_series_forecast` task.
+The current provider and public C11 and C++17 clients use
+`series_to_quantile_forecast`. The four-rank profile stores the same complete
+forecast engine in each rank's plan section. Each rank returns all quantiles
+and horizon steps for the input series.
+
 ## FP8 quantization
 
 `--precision fp16 --quantization fp8` quantizes the original checkpoint at build
