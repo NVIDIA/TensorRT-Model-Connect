@@ -119,10 +119,13 @@ def verify(root):
     config.clear_flag(trt.BuilderFlag.TF32)
     config.builder_optimization_level = 1
     plan = builder.build_serialized_network(network, config)
-    assert plan is not None
+    if plan is None:
+        raise RuntimeError("TensorRT could not serialize the component")
     (root / "towers.plan").write_bytes(memoryview(plan))
     runtime = trt.Runtime(logger)
     engine = runtime.deserialize_cuda_engine(plan)
+    if engine is None:
+        raise RuntimeError("TensorRT could not deserialize the component")
     context = engine.create_execution_context()
     data = np.load(root / "towers.npz")
     arrays = {
@@ -135,8 +138,10 @@ def verify(root):
         }
     )
     for name, array in arrays.items():
-        assert context.set_tensor_address(name, array.data_ptr())
-    assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        if not context.set_tensor_address(name, array.data_ptr()):
+            raise RuntimeError(f"TensorRT could not bind {name}")
+    if not context.execute_async_v3(torch.cuda.current_stream().cuda_stream):
+        raise RuntimeError("TensorRT could not execute the component")
     results = {}
     for name in ("audio", "image"):
         result = arrays[name].cpu().numpy()

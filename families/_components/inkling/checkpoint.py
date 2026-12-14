@@ -22,11 +22,20 @@ def read_range(shard, first, last):
         url, headers={"Range": f"bytes={first}-{last}"}, timeout=(15, 135), stream=True
     ) as response:
         response.raise_for_status()
-        assert response.status_code == 206, (response.status_code, shard)
-        assert response.headers["Content-Range"].startswith(f"bytes {first}-{last}/")
-        assert int(response.headers["Content-Length"]) == last - first + 1
+        content_range = response.headers.get("Content-Range", "")
+        length = response.headers.get("Content-Length", "")
+        if (
+            response.status_code != 206
+            or not content_range.startswith(f"bytes {first}-{last}/")
+            or length != str(last - first + 1)
+        ):
+            raise ValueError(f"unexpected shard response for {shard} at bytes {first}-{last}")
         hashes = [source.headers.get("X-Linked-Etag", "").strip('"') for source in response.history]
-        sha = next(candidate for candidate in hashes if re.fullmatch("[0-9a-f]{64}", candidate))
+        sha = next(
+            (candidate for candidate in hashes if re.fullmatch("[0-9a-f]{64}", candidate)), None
+        )
+        if sha is None:
+            raise ValueError(f"missing LFS digest for {shard}")
         return response.content, sha
 
 
@@ -39,7 +48,8 @@ def fetch(checkpoint, output):
     dtype = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16}
     index = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
     keys = sorted(name for name in index if name.startswith(("model.audio.", "model.visual.")))
-    assert len(keys) == 10
+    if len(keys) != 10:
+        raise ValueError("expected ten Inkling conditioning tensors")
 
     def read_tensor(key):
         shard = index[key]
@@ -47,14 +57,18 @@ def fetch(checkpoint, output):
             raise ValueError(f"invalid safetensors shard for {key}")
         offset, shard_sha = read_range(shard, 0, 7)
         count = int.from_bytes(offset, "little")
-        assert 0 < count < 10_000_000
+        if not 0 < count < 10_000_000:
+            raise ValueError(f"invalid safetensors header size for {shard}")
         raw_header, header_sha = read_range(shard, 8, 7 + count)
-        assert shard_sha == header_sha
+        if shard_sha != header_sha:
+            raise ValueError(f"inconsistent shard identity for {shard}")
         tensor = json.loads(raw_header)[key]
         first, last = tensor["data_offsets"]
-        assert 0 < last - first < 500_000_000
+        if first < 0 or not 0 < last - first < 500_000_000:
+            raise ValueError(f"invalid safetensors data range for {key}")
         buffer, data_sha = read_range(shard, 8 + count + first, 7 + count + last)
-        assert shard_sha == data_sha
+        if shard_sha != data_sha:
+            raise ValueError(f"inconsistent shard identity for {key}")
         array = torch.frombuffer(bytearray(buffer), dtype=dtype[tensor["dtype"]]).reshape(
             tensor["shape"]
         )
