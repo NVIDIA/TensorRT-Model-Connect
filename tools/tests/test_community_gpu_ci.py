@@ -341,6 +341,20 @@ def test_checkpoint_environment_removes_only_the_selected_model_directory() -> N
     assert environment["HF_TOKEN_PATH"] == "/credentialed/token"
 
 
+def test_local_checkpoint_override_is_rejected_for_managed_gpu_runs() -> None:
+    with pytest.raises(
+        community_gpu_ci.CiError,
+        match="TRTMC_ALPHA_MODEL_DIR is unsupported by managed Community GPU CI",
+    ):
+        community_gpu_ci._reject_local_checkpoint_overrides(
+            ("alpha",), {"TRTMC_ALPHA_MODEL_DIR": "/local-checkpoint"}
+        )
+
+    community_gpu_ci._reject_local_checkpoint_overrides(
+        ("alpha",), {"TRTMC_BETA_MODEL_DIR": "/other-family"}
+    )
+
+
 def test_credentialed_staging_does_not_handoff_missing_checkpoint_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

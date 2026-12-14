@@ -276,6 +276,18 @@ def _checkpoint_environment(
     return result
 
 
+def _reject_local_checkpoint_overrides(
+    families: tuple[str, ...], environment: dict[str, str]
+) -> None:
+    for family in families:
+        name = f"TRTMC_{family.upper()}_MODEL_DIR"
+        if environment.get(name):
+            raise CiError(
+                f"{name} is unsupported by managed Community GPU CI; "
+                "remove it to use the manifest-pinned checkpoint"
+            )
+
+
 def _resolve_checkpoint_cache(environment: dict[str, str]) -> tuple[dict[str, str], Path]:
     checkpoint_env = {
         **environment,
@@ -405,6 +417,7 @@ def _stage_and_reexec(repository: Path, env: dict[str, str]) -> None:
     """Replace the credentialed process before building or executing family code."""
     staged = []
     staged_checkpoints: list[dict[str, str | None]] = []
+    _reject_local_checkpoint_overrides(_selection_from_env(env), env)
     checkpoint_env, cache_dir = _resolve_checkpoint_cache(env)
     for family in _selection_from_env(env):
         try:
@@ -435,6 +448,7 @@ def run(repository: Path, env: dict[str, str]) -> None:
     """Build native contracts, stage checkpoints, and execute selected E2E cases."""
     repository = repository.resolve()
     selected = _selection_from_env(env)
+    _reject_local_checkpoint_overrides(selected, env)
     staged = (
         _family_list(env[_STAGED_FAMILIES_ENV], _STAGED_FAMILIES_ENV)
         if _STAGED_FAMILIES_ENV in env

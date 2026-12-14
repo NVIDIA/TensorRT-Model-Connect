@@ -11,7 +11,6 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
-from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 from families.voice_isolator.tests.checkpoint import resolve_checkpoint
 
@@ -81,6 +80,8 @@ def fixtures(case):
 @pytest.mark.gpu
 @pytest.mark.trt
 def test_checkpoint_e2e(case_name, tmp_path):
+    from tools.e2e_evidence import evidence_stage, record_evidence
+
     import torch
     from safetensors.torch import load_file
     from inworld.voice_isolation.model import VoiceIsolatorConfig, VoiceIsolatorNetwork
@@ -116,6 +117,14 @@ def test_checkpoint_e2e(case_name, tmp_path):
                 reference(torch.from_numpy(values[None])).numpy()[0] for values in audio[:2]
             ]
         expected.append(expected[0].copy())
+        record_evidence(
+            "reference",
+            {
+                "case_name": case_name,
+                "shapes": [value.shape for value in expected],
+                "prefixes": [value[:16].tolist() for value in expected],
+            },
+        )
         for i, values in enumerate(expected):
             np.save(tmp_path / f"reference-{i}.npy", values)
     bundle = tmp_path / MANIFEST["bundle"]
@@ -146,10 +155,15 @@ def test_checkpoint_e2e(case_name, tmp_path):
         record_evidence("commands", {"argv": command})
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         reports = json.loads(result.stdout.strip().splitlines()[-1])
+        record_evidence("native", {"case_name": case_name, "reports": reports})
     assert len(reports) == len(expected)
     outputs = []
     for report, wanted in zip(reports, expected):
         observed = np.fromfile(report["output"], dtype=np.float32)
+        record_evidence(
+            "native",
+            {"shape": observed.shape, "prefix": observed[:16].tolist()},
+        )
         assert observed.shape == wanted.shape == (384000,)
         assert np.isfinite(observed).all()
         assert report["sample_rate"] == 48000 and report["channels"] == 1

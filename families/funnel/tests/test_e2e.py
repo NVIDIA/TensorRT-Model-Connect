@@ -43,6 +43,9 @@ def _selected(config, case_name):
 def test_official_checkpoint_e2e(case_name, pytestconfig, tmp_path):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select funnel with an explicit E2E selector")
+    from tools.e2e_evidence import evidence_stage, record_evidence
+
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     import torch
     from transformers import FunnelModel
 
@@ -57,17 +60,18 @@ def test_official_checkpoint_e2e(case_name, pytestconfig, tmp_path):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_funnel.so").is_file()
     bundle = tmp_path / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            Path(model_dir),
-            bundle,
-            FAMILY,
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+    with evidence_stage("build"):
+        build(
+            BuildRequest(
+                Path(model_dir),
+                bundle,
+                FAMILY,
+                MANIFEST["task"],
+                MANIFEST["precision"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                max_sequence_length=MANIFEST["max_sequence_length"],
+            )
         )
-    )
     torch.set_num_threads(4)
     reference = FunnelModel.from_pretrained(model_dir).eval()
 
@@ -89,34 +93,40 @@ def test_official_checkpoint_e2e(case_name, pytestconfig, tmp_path):
             ids[1] = reference.config.vocab_size - 1
         if length > 2:
             ids[2] = 0  # All supplied IDs are valid; zero is not implicitly masked.
-        completed = subprocess.run(
-            invocation(["--token-ids", json.dumps(ids)]),
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        actual = json.loads(completed.stdout)
+        record_evidence("inputs", {"token_ids": ids})
+        with evidence_stage("native"):
+            completed = subprocess.run(
+                invocation(["--token-ids", json.dumps(ids)]),
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            actual = json.loads(completed.stdout)
+            record_evidence("native", actual)
         capacity = MANIFEST["max_sequence_length"]
         # This checkpoint does not declare a padding ID. The family uses ID 0
         # only for appended, explicitly masked slots.
         padding = reference.config.pad_token_id if reference.config.pad_token_id is not None else 0
         inputs = torch.tensor([ids + [padding] * (capacity - length)])
         mask = torch.tensor([[1] * length + [0] * (capacity - length)])
-        with torch.inference_mode():
-            expected = reference(input_ids=inputs, attention_mask=mask).last_hidden_state.numpy()[
-                0, :length
-            ]
-        assert actual["shape"] == list(expected.shape)
-        native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
-        assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
-        assert [token["token_id"] for token in actual["tokens"]] == ids
-        assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
-        assert all(
-            token["input_index"] == 0 and token["byte_offsets"] is None
-            for token in actual["tokens"]
-        )
+        with evidence_stage("reference"):
+            with torch.inference_mode():
+                expected = reference(input_ids=inputs, attention_mask=mask).last_hidden_state.numpy()[
+                    0, :length
+                ]
+            record_evidence("reference", expected)
+        with evidence_stage("compare"):
+            assert actual["shape"] == list(expected.shape)
+            native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
+            assert np.isfinite(native).all()
+            np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+            assert [token["token_id"] for token in actual["tokens"]] == ids
+            assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
+            assert all(
+                token["input_index"] == 0 and token["byte_offsets"] is None
+                for token in actual["tokens"]
+            )
     for arguments in (
         ["--token-ids", "[]"],
         ["--token-ids", "[-1]"],

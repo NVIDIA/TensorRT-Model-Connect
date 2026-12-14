@@ -43,6 +43,9 @@ def _selected(config, case_name):
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select doge with an explicit E2E selector")
+    from tools.e2e_evidence import evidence_stage, record_evidence
+
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     import torch
     from transformers import AutoModelForCausalLM
 
@@ -57,17 +60,18 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_doge.so").is_file()
     bundle = tmp_path / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            Path(model_dir),
-            bundle,
-            FAMILY,
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+    with evidence_stage("build"):
+        build(
+            BuildRequest(
+                Path(model_dir),
+                bundle,
+                FAMILY,
+                MANIFEST["task"],
+                MANIFEST["precision"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                max_sequence_length=MANIFEST["max_sequence_length"],
+            )
         )
-    )
     torch.set_num_threads(4)
     reference, loading = AutoModelForCausalLM.from_pretrained(
         model_dir,
@@ -100,50 +104,58 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         if length > 2:
             ids[2] = 2  # All supplied IDs are valid; zero is not implicitly masked.
         requests.append(ids)
+    record_evidence("inputs", {"token_ids": requests})
 
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
     consumer = native_build / "test_doge_sdk_cpp"
     assert consumer.is_file(), f"Missing Doge C++ SDK consumer at {consumer}"
     request_file = tmp_path / "token_ids.json"
     request_file.write_text(json.dumps(requests), encoding="utf-8")
-    completed = subprocess.run(
-        [str(consumer), str(bundle), str(runtime), str(request_file)],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    results = json.loads(completed.stdout)
-
-    cli = subprocess.run(
-        invocation(["--token-ids", json.dumps(requests[0])]),
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    cli_result = json.loads(cli.stdout)
+    with evidence_stage("native"):
+        completed = subprocess.run(
+            [str(consumer), str(bundle), str(runtime), str(request_file)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        results = json.loads(completed.stdout)
+        cli = subprocess.run(
+            invocation(["--token-ids", json.dumps(requests[0])]),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        cli_result = json.loads(cli.stdout)
+        record_evidence("native", {"sdk": results, "cli": cli_result})
     assert cli_result["shape"] == results[0]["shape"]
     assert cli_result["tokens"] == results[0]["tokens"]
     np.testing.assert_allclose(cli_result["values"], results[0]["values"], atol=1e-6, rtol=1e-6)
 
-    for ids, actual in zip(requests, results, strict=True):
-        length = len(ids)
-        inputs = torch.tensor([ids])
-        with torch.inference_mode():
-            expected = reference(
-                input_ids=inputs, attention_mask=torch.ones_like(inputs), use_cache=False
-            ).last_hidden_state.numpy()[0]
-        assert actual["shape"] == list(expected.shape)
-        native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
-        assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
-        assert [token["token_id"] for token in actual["tokens"]] == ids
-        assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
-        assert all(
-            token["input_index"] == 0 and token["byte_offsets"] is None
-            for token in actual["tokens"]
-        )
+    references = []
+    with evidence_stage("reference"):
+        for ids in requests:
+            inputs = torch.tensor([ids])
+            with torch.inference_mode():
+                expected = reference(
+                    input_ids=inputs, attention_mask=torch.ones_like(inputs), use_cache=False
+                ).last_hidden_state.numpy()[0]
+            references.append(expected)
+        record_evidence("reference", references)
+    with evidence_stage("compare"):
+        for ids, actual, expected in zip(requests, results, references, strict=True):
+            length = len(ids)
+            assert actual["shape"] == list(expected.shape)
+            native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
+            assert np.isfinite(native).all()
+            np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+            assert [token["token_id"] for token in actual["tokens"]] == ids
+            assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
+            assert all(
+                token["input_index"] == 0 and token["byte_offsets"] is None
+                for token in actual["tokens"]
+            )
     for arguments in (
         ["--token-ids", "[]"],
         ["--token-ids", "[-1]"],
