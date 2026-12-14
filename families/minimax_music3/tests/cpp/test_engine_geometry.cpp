@@ -197,7 +197,7 @@ struct Fixture {
     MinimaxMusic3Config config;
     MinimaxMusic3Engines nets;
     Stage *lm, *depth, *encoder, *dit, *vocoder;
-    explicit Fixture(int32_t rows = 8) {
+    explicit Fixture(int32_t rows = 8, int32_t window = 1) {
         auto make = [](auto& owner) {
             auto stage = std::make_unique<Stage>();
             auto* ptr = stage.get();
@@ -218,7 +218,7 @@ struct Fixture {
         config.frame_hidden_width = 4;
         config.condition_dim = 2;
         config.latent_channels = 1;
-        config.chunk_latent_length = config.chunk_frames = config.chunk_hop = 1;
+        config.chunk_latent_length = config.chunk_frames = config.chunk_hop = window;
         config.crop_left_latent = config.crop_right_latent = 0;
         config.latent_hop_length = 2;
         config.latent_resample_ratio = 1;
@@ -245,14 +245,14 @@ struct Fixture {
         depth->add("logits", false, {1, 1, 4});
         depth->add("depth_hidden", false, {1, 1, 2});
         depth->add("frame_embed", false, {1, 1, 2});
-        encoder->add("hidden_states", true, {1, 1, 4});
-        encoder->add("condition", false, {1, 1, 2});
-        dit->add("latents", true, {1, 1, 1});
-        dit->add("condition", true, {1, 1, 2});
+        encoder->add("hidden_states", true, {1, window, 4});
+        encoder->add("condition", false, {1, window, 2});
+        dit->add("latents", true, {1, 1, window});
+        dit->add("condition", true, {1, window, 2});
         dit->add("timestep", true, {1, 1, 1});
-        dit->add("velocity", false, {1, 1, 1});
-        vocoder->add("latents", true, {1, 1, 1});
-        vocoder->add("waveform", false, {1, 2, 2});
+        dit->add("velocity", false, {1, 1, window});
+        vocoder->add("latents", true, {1, 1, window});
+        vocoder->add("waveform", false, {1, 2, window * 2});
     }
     auto pipeline() {
         return std::make_unique<MinimaxMusic3TextToMusicPipeline>(std::move(nets), config, words);
@@ -270,7 +270,7 @@ void reject(F call) {
 }
 void check_frame_budget() {
     // Three prompt tokens leave exactly 129 frame positions.
-    Fixture f(132);
+    Fixture f(132, 129);
     f.config.max_audio_frames = f.config.max_frames = 129;
     auto model = f.pipeline();
     const auto bindings = model->task_bindings();
