@@ -219,15 +219,15 @@ class M2M100Pipeline final : public internal::IModel,
         if (options.source >= 0)
             throw internal::ConfigError(
                 "preframed source IDs cannot take a source language override");
-        auto n = std::min(ids.size(), static_cast<std::size_t>(max_source_length_));
-        std::vector<int32_t> framed;
-        if (n)
-            framed.assign(ids.data(), ids.data() + n);
-        return translate(std::move(framed), options);
+        if (ids.empty() || ids.size() > static_cast<std::size_t>(max_source_length_))
+            throw std::invalid_argument("m2m_100 requires a complete, nonempty source frame");
+        return translate({ids.begin(), ids.end()}, options);
     }
 
   private:
     std::vector<int32_t> encode(std::string_view text, int32_t source_language_token_id) const {
+        if (text.size() > 256 * 1024 || (!text.empty() && !text.data()))
+            throw std::invalid_argument("m2m_100 requires valid source text up to 256 KiB");
         auto ids = source_language_token_id >= 0 ? tokenizer_->encode(std::string(text), false)
                                                  : tokenizer_->encode(std::string(text));
         if (source_language_token_id >= 0) {

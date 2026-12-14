@@ -26,7 +26,11 @@ terminal EOS. The native command accepts named `--source-language` and
 and `--forced-bos-token-id`.
 
 The bundle also binds `conditional_text_generation` for raw source text or
-preframed source token IDs without a mandatory target override. Select it
+preframed source token IDs without a mandatory target override. Preframed
+IDs must be nonempty and fit the 128-position encoder. The Task rejects
+oversized frames so the final EOS cannot be silently dropped. Raw text is
+limited to 256 KiB before tokenization and retains the language framing rules.
+Select it
 explicitly for legacy unforced generation. Rebuild older `text_generation`
 bundles before upgrading the runtime.
 

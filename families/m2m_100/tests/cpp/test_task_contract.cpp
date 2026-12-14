@@ -212,8 +212,25 @@ int main(int argc, char** argv) {
             result.token_ids);
         const int32_t source_ids[] = {4, 7, 3, 2};
         const ConfigEntry numeric[] = {{"forced_bos_token_id", int64_t{5}}};
+        const auto encoded = backend.encoder_->calls;
+        const int32_t too_many[] = {4, 7, 7, 3, 2};
+        for (auto bad : {Span<const int32_t>{}, Span<const int32_t>{too_many}}) {
+            try {
+                (void)generate.run({bad}, numeric);
+                return 1;
+            } catch (const std::invalid_argument&) {
+            }
+        }
+        const std::string oversized(256 * 1024 + 1, 'x');
+        try {
+            (void)generate.run({std::string_view{oversized}}, numeric);
+            return 1;
+        } catch (const std::invalid_argument&) {
+        }
+        check(backend.encoder_->calls == encoded);
         check(generate.run({Span<const int32_t>{source_ids}}, numeric).token_ids ==
               result.token_ids);
+        check(!generate.run({Span<const int32_t>{source_ids}}, {}).token_ids.empty());
         fail_next_copy = true;
         try {
             (void)translate.run(forward, controls);

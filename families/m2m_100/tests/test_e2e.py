@@ -463,12 +463,14 @@ def _sdk_helpers(runtime_root: Path):
     return paths
 
 
-def _verify_named_sdk(helpers, bundle, runtime_root, case, actual, tmp_path):
+def _verify_named_sdk(helpers, bundle, runtime_root, case, actual, source_ids, tmp_path):
     import numpy as np
 
     ids = tmp_path / "expected-target.i32"
     np.asarray(actual["token_ids"], dtype=np.int32).tofile(ids)
     assert actual["token_ids"][0] == case["forced_bos_token_id"]
+    framed = tmp_path / "source.i32"
+    np.asarray(source_ids, dtype=np.int32).tofile(framed)
     fixture = tmp_path / "translation-sdk.json"
     fixture.write_text(
         json.dumps(
@@ -478,6 +480,7 @@ def _verify_named_sdk(helpers, bundle, runtime_root, case, actual, tmp_path):
                 "target": case["target_language"],
                 "limit": case["max_new_tokens"],
                 "ids": actual["token_ids"],
+                "source_ids": source_ids,
                 "text": actual["text"],
             }
         )
@@ -493,6 +496,7 @@ def _verify_named_sdk(helpers, bundle, runtime_root, case, actual, tmp_path):
             actual["text"],
             case["source_language"],
             case["target_language"],
+            framed,
         ],
         [helpers[1], bundle, runtime_root, fixture],
     ):
@@ -543,6 +547,7 @@ def _official_reference(model_dir: Path, manifest: dict, case: dict, tmp_path: P
     return {
         "token_ids": ids,
         "text": tokenizer.decode(ids, skip_special_tokens=True),
+        "source_ids": expected_frame,
     }
 
 
@@ -585,9 +590,11 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         with evidence_stage("native"):
             actual = _native(binary, runtime_root, bundle, model_dir, manifest, translation_case, tmp_path)
         record_evidence("native", actual)
-        _verify_named_sdk(helpers, bundle, runtime_root, translation_case, actual, tmp_path)
         with evidence_stage("reference"):
             expected = _official_reference(model_dir, manifest, translation_case, tmp_path)
+        with evidence_stage("sdk"):
+            _verify_named_sdk(helpers, bundle, runtime_root, translation_case, actual,
+                              expected["source_ids"], tmp_path)
         record_evidence("reference", expected)
         with evidence_stage("compare"):
             _assert_parity(actual, expected, manifest, translation_case, record_evidence("thresholds", _thresholds(case_name)))
