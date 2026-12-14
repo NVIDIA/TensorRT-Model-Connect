@@ -2666,8 +2666,6 @@ _TEMPORARY_EVIDENCE_ENTRYPOINT_WAIVERS: dict[str, str] = {
     "mvp": "#3865",
     "ovis2": "#3865",
     "perceiver": "#3865",
-    "pocket_tts": "#3866",
-    "poolformer": "#3866",
     "pp_formulanet": "#3865",
     "prompt_depth_anything": "#3865",
     "rembert": "#3865",
