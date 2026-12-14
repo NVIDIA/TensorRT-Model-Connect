@@ -720,6 +720,9 @@ void test_task_bindings() {
     const ConfigEntry too_many[] = {{"num_steps", std::int64_t{1025}}};
     check_invalid([&] { bound<IUnconditionalTextGeneration>(tasks).run(too_many); },
                   "implicit schedule exceeds the sampling limit");
+    const ConfigEntry empty_steps[] = {{"sampling_steps", trtmc::Span<const double>{}}};
+    check_invalid([&] { bound<IUnconditionalTextGeneration>(tasks).run(empty_steps); },
+                  "explicit empty schedule is missing start and end timesteps");
     const std::vector<double> times(1026, 0.0);
     const ConfigEntry explicit_steps[] = {
         {"sampling_steps", trtmc::Span<const double>{times.data(), times.size()}}};

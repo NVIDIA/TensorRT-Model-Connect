@@ -75,7 +75,7 @@ TextGenerationConfig settings(internal::ConfigView options) {
     c.sde_gamma = number("sde_gamma");
     const auto schedule =
         internal::config_get<Span<const double>>(options, generation_fields, "sampling_steps");
-    if (schedule && !schedule->empty()) {
+    if (schedule) {
         if (!schedule->data() ||
             reinterpret_cast<std::uintptr_t>(schedule->data()) % alignof(double) ||
             schedule->size() < 2 || schedule->size() > kMaxIntervals + 1U)
