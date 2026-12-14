@@ -207,6 +207,7 @@ int main() {
         const std::string oversized(256 * 1024 + 1, 'x');
         for (const auto& invalid : {ConfigEntry{"fixed_image_width", int64_t{1}},
                                     ConfigEntry{"fixed_image_height", int64_t{225}},
+                                    ConfigEntry{"enable_thinking", false},
                                     ConfigEntry{"system_prompt", std::string_view{oversized}},
                                     ConfigEntry{"generation_mode", std::string_view{oversized}}}) {
             try {

@@ -57,7 +57,7 @@ const internal::ConfigField fields[] = {
     {"generation_mode", ConfigKind::String, std::string_view{"auto"}, "Accepts auto or raw"},
     {"use_chat_template", ConfigKind::Bool, false, "Render the checkpoint image chat template"},
     {"enable_thinking", ConfigKind::Bool, true,
-     "Compatibility flag for the fixed checkpoint thinking template"},
+     "The fixed checkpoint thinking template requires true"},
     {"system_prompt", ConfigKind::String, std::string_view{},
      "Optional system instruction for chat mode"},
 };
@@ -87,6 +87,8 @@ TextGenerationConfig controls(internal::ConfigView options) {
     cfg.text_generation_mode = mode;
     cfg.use_chat_template = *internal::config_get<bool>(options, fields, "use_chat_template");
     cfg.enable_thinking = *internal::config_get<bool>(options, fields, "enable_thinking");
+    if (!cfg.enable_thinking)
+        throw internal::ConfigError("glm4v does not support disabling the thinking template");
     const auto system = *internal::config_get<std::string_view>(options, fields, "system_prompt");
     if (system.size() > kMaxTextBytes)
         throw internal::ConfigError("glm4v system prompt exceeds 256 KiB");
