@@ -1,27 +1,53 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-if(NOT TARGET trtmc_byok_tvm_ffi)
+function(_skyreels_unavailable reason)
   if(DEFINED TRTMC_BUILD_FAMILIES AND NOT "*" IN_LIST TRTMC_BUILD_FAMILIES)
-    message(FATAL_ERROR "SkyReels V2 requires the TVM-FFI BYOK bridge")
+    message(FATAL_ERROR "Selected SkyReels V2 runtime unavailable: ${reason}")
   endif()
-  message(STATUS "Skipping skyreels_v2: its precision operations require TVM-FFI BYOK")
+  message(STATUS "Skipping skyreels_v2: ${reason}")
   add_custom_target(trtmc_model_skyreels_v2
-    COMMAND ${CMAKE_COMMAND} -E echo "SkyReels V2 requires the TVM-FFI BYOK bridge"
+    COMMAND ${CMAKE_COMMAND} -E echo "SkyReels V2 runtime unavailable: ${reason}"
     COMMAND ${CMAKE_COMMAND} -E false
     VERBATIM)
+endfunction()
+
+if(NOT TARGET trtmc_byok_tvm_ffi)
+  _skyreels_unavailable("its precision operations require TVM-FFI BYOK")
   return()
 endif()
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
-execute_process(
-  COMMAND "${Python3_EXECUTABLE}" -c "import pathlib, site; print(next((str(p) for root in site.getsitepackages() if (p := pathlib.Path(root) / 'nvidia' / 'cudnn').is_dir()), ''))"
-  OUTPUT_VARIABLE _skyreels_cudnn_root
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-)
-find_path(SKYREELS_CUDNN_INCLUDE_DIR cudnn.h HINTS "${_skyreels_cudnn_root}/include" REQUIRED)
-find_library(SKYREELS_CUDNN_LIBRARY NAMES cudnn libcudnn.so.9
-  HINTS "${_skyreels_cudnn_root}/lib" REQUIRED
-)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -c "import pathlib, site; print(next((str(p) for root in site.getsitepackages() if (p := pathlib.Path(root) / 'nvidia' / 'cudnn').is_dir()), ''))"
+    OUTPUT_VARIABLE _skyreels_cudnn_root
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+  )
+endif()
+if(_skyreels_cudnn_root)
+  set(_skyreels_cudnn_include_hint "${_skyreels_cudnn_root}/include")
+  set(_skyreels_cudnn_lib_hint "${_skyreels_cudnn_root}/lib")
+endif()
+find_path(SKYREELS_CUDNN_INCLUDE_DIR cudnn.h HINTS ${_skyreels_cudnn_include_hint})
+find_library(SKYREELS_CUDNN_LIBRARY NAMES cudnn libcudnn.so.9 NAMES_PER_DIR HINTS ${_skyreels_cudnn_lib_hint})
+if(NOT SKYREELS_CUDNN_INCLUDE_DIR OR NOT SKYREELS_CUDNN_LIBRARY)
+  _skyreels_unavailable("the cuDNN development headers and library are required")
+  return()
+endif()
+set(_skyreels_cudnn_version_header "${SKYREELS_CUDNN_INCLUDE_DIR}/cudnn_version.h")
+if(NOT EXISTS "${_skyreels_cudnn_version_header}")
+  set(_skyreels_cudnn_version_header "${SKYREELS_CUDNN_INCLUDE_DIR}/cudnn.h")
+endif()
+foreach(_skyreels_component IN ITEMS MAJOR MINOR)
+  file(STRINGS "${_skyreels_cudnn_version_header}" _skyreels_version_line
+    LIMIT_COUNT 1 REGEX "^#[ 	]*define[ 	]+CUDNN_${_skyreels_component}[ 	]+[0-9]+")
+  string(REGEX MATCH "[0-9]+" _skyreels_cudnn_${_skyreels_component} "${_skyreels_version_line}")
+endforeach()
+if(_skyreels_cudnn_MAJOR STREQUAL "" OR _skyreels_cudnn_MINOR STREQUAL "" OR
+   "${_skyreels_cudnn_MAJOR}.${_skyreels_cudnn_MINOR}" VERSION_LESS "9.13")
+  _skyreels_unavailable("cuDNN 9.13 or newer is required")
+  return()
+endif()
 get_filename_component(_skyreels_cudnn_lib_dir "${SKYREELS_CUDNN_LIBRARY}" DIRECTORY)
 
 add_library(trtmc_model_skyreels_v2 SHARED
