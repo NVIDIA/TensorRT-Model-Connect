@@ -189,10 +189,18 @@ void check_provider(const std::filesystem::path& path, bool visual) {
     const internal::ConfigEntry invalid{"max_state_tokens", int64_t{-2}};
     rejects<internal::ConfigError>([&] { (void)plain.run({record}, {&invalid, 1}); });
     rejects<std::invalid_argument>([&] { (void)plain.run({"{"}, {}); });
-    const auto nested =
-        R"({"state":)" + std::string(64, '[') + "0" + std::string(64, ']') + R"(,"questions":{}})";
+    auto nested = record;
+    const std::string state = R"("ordinary state")";
+    nested.replace(nested.find(state), state.size(),
+                   std::string(64, '[') + "0" + std::string(64, ']'));
     const auto oversized = record + std::string(4 * 1024 * 1024, ' ');
-    rejects<std::invalid_argument>([&] { (void)plain.run({nested}, {}); });
+    try {
+        (void)plain.run({nested}, {});
+        throw std::runtime_error("excessive record nesting passed");
+    } catch (const std::invalid_argument& error) {
+        check(std::string_view(error.what()).find("nesting") != std::string_view::npos,
+              "expected a record nesting error");
+    }
     rejects<std::invalid_argument>([&] { (void)plain.run({oversized}, {}); });
     const auto scored = plain.run({record}, {});
     check(scored.input_tokens > 0 && scored.scores.size() == 2, "missing scores or usage");
