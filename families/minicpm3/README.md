@@ -4,6 +4,8 @@ The supported checkpoint is `openbmb/MiniCPM3-4B` at revision
 `d6b14ddaefdb11c624dd75c3c779549bc90b08cb`. The native profile supports
 single-request FP32 TensorRT greedy generation for raw prompts.
 
+Raw UTF-8 prefixes are limited to 256 KiB before tokenization. The bundle’s token capacity still applies to both raw text and prepared token IDs.
+
 Select `text_continuation` v1.0 in the C11 or C++17 SDK. A raw UTF-8 prompt
 uses the bundle tokenizer. A prefix supplied as token IDs bypasses tokenization.
 An empty token sequence starts at the checkpoint BOS. The result owns the
