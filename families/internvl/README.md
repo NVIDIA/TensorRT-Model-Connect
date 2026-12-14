@@ -28,10 +28,16 @@ For text continuation, pass raw UTF-8 or a prepared sequence of vocabulary IDs. 
 are used directly. Results contain the generated text and token IDs, including a generated
 end-of-sequence token.
 
-An omitted image budget defaults to 128 tokens. For raw text, the native default is
-the prefill profile length. Edge defaults to the remaining capacity after its maximum
-input length, with a minimum of one token. Explicit nonpositive budgets take the
-original 128-token fallback. Native decoding also respects the available cache rows.
+For either Task the native default output budget is the prefill length. Edge uses
+the remaining capacity after its maximum input length, with a minimum of one
+token. This preserves the server limits. Pass `--max-new-tokens 128` to keep the
+legacy image CLI budget after rebuilding. Explicit nonpositive budgets select 128.
+The native decoder stops at the cache limit.
+
+Native image builds default to 4,096 context tokens on one device or 384 for the
+single-tile tensor-parallel profile, capped by the checkpoint context. Text builds
+default to 256. A text or legacy profile that cannot fit a framed image and one
+output token advertises only continuation. Shorter contexts may need fewer tiles.
 For the native checkpoint tokenizer, the family can reject text that exceeds the cache
 even at the largest possible token width. The optional Edge adapter uses the released
 SDK's 1 MiB raw tokenizer input limit and 128 KiB maximum per visual message content

@@ -464,16 +464,42 @@ def _native_vision_key(key: str) -> str:
     return key
 
 
-def _tokenizer_runtime_contract(model_dir: Path) -> dict[str, object]:
+def _sequence_length(task: str, requested: int | None, maximum: int, parallel: bool) -> int:
+    if requested is None:
+        if task == "text_continuation":
+            return min(256, maximum)
+        return min(384 if parallel else 4096, maximum)
+    if not 1 <= requested <= maximum:
+        raise ValueError("InternVL sequence length must fit the checkpoint context")
+    return int(requested)
+
+
+def _tokenizer_runtime_contract(
+    model_dir: Path, *, image_profile: tuple[dict, int] | None = None
+) -> dict[str, object]:
     """Resolve this family's exact native-tokenizer framing."""
 
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
         str(model_dir),
-        trust_remote_code=True,
+        trust_remote_code=False,
+        local_files_only=True,
         use_fast=True,
     )
+    if image_profile is not None:
+        vl, capacity = image_profile
+        tiles = vl["min_image_tiles"] if vl["preprocessor_type"] == "dynamic_tiles_chw" else 1
+        views = tiles + int(tiles > 1 and vl["use_thumbnail"])
+        pads = vl["num_image_pad_tokens"] * views
+        if not 0 < pads < capacity or pads > (256 * 1024) // len(vl["image_token_str"]):
+            raise ValueError("InternVL context must fit the minimum image grid")
+        frame = vl["vl_prompt_template"].format(
+            image_pads=vl["image_token_str"] * pads, prompt=""
+        )
+        ids = tokenizer.encode(frame)
+        if ids.count(vl["image_token_id"]) != pads or len(ids) >= capacity:
+            raise ValueError("InternVL context must fit the framed image and a generated token")
     default_ids = list(tokenizer.encode("hello"))
     plain_ids = list(tokenizer.encode("hello", add_special_tokens=False))
     if default_ids == plain_ids:
@@ -559,12 +585,23 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         if str(config.model_type).lower() not in {"internvl_chat", "internvl3", "internvl"}:
             raise ValueError(f"InternVL does not support model_type={config.model_type!r}")
         precision = str(request.precision).lower()
-        max_length = int(request.max_sequence_length or min(config.max_position_embeddings, 256))
         parallel = ParallelConfig(tp_size=int(request.tensor_parallel_size))
         parallel.validate()
+        max_length = _sequence_length(
+            request.task, request.max_sequence_length, config.max_position_embeddings, parallel.enabled
+        )
         config.raw["_model_dir"] = str(model_dir)
         model = _InternVLModel()
         model_vl = model.get_vl_config(config) or {}
+        if parallel.enabled:
+            # The tensor-parallel profile processes one tile.
+            model_vl.update({"preprocessor_type": "simple_chw", "max_image_tiles": 1})
+        if request.task == "images_text_to_text":
+            tokenizer_contract = _tokenizer_runtime_contract(
+                model_dir, image_profile=(model_vl, max_length)
+            )
+        else:
+            tokenizer_contract = _tokenizer_runtime_contract(model_dir)
         quant_ctx = None
         if prepared:
             quant_ctx = load_prepared_fp8(model_dir, graph_ops, config)
@@ -637,12 +674,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             },
         }
         runtime.update(vl)
-        if parallel.enabled:
-            # Up to max_image_tiles tiles of 256 tokens need a multi-thousand
-            # token cache; the tensor-parallel decoder keeps one tile until its
-            # single-query attention avoids masked IAttention over >512 rows.
-            runtime.update({"preprocessor_type": "simple_chw", "max_image_tiles": 1})
-        runtime.update(_tokenizer_runtime_contract(model_dir))
+        runtime.update(tokenizer_contract)
         writer.add_json("runtime.json", runtime)
         for filename in (
             "tokenizer.json",

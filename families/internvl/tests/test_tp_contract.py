@@ -126,6 +126,32 @@ def test_tokenizer_contract_uses_instruction_end_of_turn(monkeypatch, tmp_path) 
     assert contract["tokenizer_suffix_ids"] == []
 
 
+def test_image_context_accounts_for_framing_and_an_output_token(monkeypatch, tmp_path):
+    import transformers
+
+    task = "images_text_to_text"
+    assert model._sequence_length(task, None, 8192, False) == 4096
+    assert model._sequence_length(task, None, 8192, True) == 384
+    assert model._sequence_length("text_continuation", None, 8192, False) == 256
+    assert model._sequence_length(task, 512, 8192, False) == 512
+    config = SimpleNamespace(raw={"vision_config": {}}, hidden_size=8)
+    vl = model._InternVLModel().get_vl_config(config)
+
+    def encode(text, **_kwargs):
+        if text == "hello":
+            return [42]
+        assert text.count("<IMG_CONTEXT>") == 256
+        return [1, 2, *([vl["image_token_id"]] * 256), 3]
+
+    tokenizer = SimpleNamespace(eos_token_id=151645, encode=encode)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *_a, **_kw: tokenizer)
+    with pytest.raises(ValueError, match="minimum image grid"):
+        model._tokenizer_runtime_contract(tmp_path, image_profile=(vl, 256))
+    with pytest.raises(ValueError, match="framed image"):
+        model._tokenizer_runtime_contract(tmp_path, image_profile=(vl, 259))
+    model._tokenizer_runtime_contract(tmp_path, image_profile=(vl, 260))
+
+
 def test_swiglu_weights_are_sharded_for_each_rank() -> None:
     config = SimpleNamespace(
         num_attention_heads=4,
