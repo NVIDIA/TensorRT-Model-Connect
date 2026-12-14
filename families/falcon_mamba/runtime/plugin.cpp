@@ -12,6 +12,8 @@
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     namespace fm = trtmc::falcon_mamba;
+    if (context.reader.info().task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("falcon_mamba requires a text_continuation bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("falcon_mamba does not support --kv-cache-size");
     auto section = [&](const char* name) {

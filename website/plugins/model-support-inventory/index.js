@@ -8,6 +8,7 @@ const path = require('path');
 
 const TASKS = {
   audio_codec: ['Audio codec', 'Audio', null, ['encode-audio', 'decode-audio']],
+  audio_to_audio: ['Audio to audio', 'Audio', 'audio-to-audio', null],
   audio_features: ['Audio frame features', 'Audio', null, 'extract-audio-features'],
   multi_vector_retrieval: ['Multi-vector retrieval', 'Multimodal', 'feature-extraction', 'retrieve-embeddings'],
   video_language_generation: ['Video-language generation', 'Multimodal', 'video-text-to-text', 'describe-video'],
@@ -105,6 +106,7 @@ const TASKS = {
   batch_text_to_token_features: ['Batch text token features', 'Natural Language Processing', 'feature-extraction', null],
   batch_image_to_token_and_pooled_features: ['Batch image token and pooled features', 'Computer Vision', 'image-feature-extraction', null],
 
+  class_id_to_image: ['Class ID to image', 'Computer Vision', null, null],
   text_to_image: ['Text to image', 'Computer Vision', 'text-to-image', 'generate-image'],
   embedding_to_image: ['Embedding-conditioned image generation', 'Computer Vision', null, null],
   text_to_mesh: ['Text to mesh', 'Computer Vision', null, null],
@@ -120,6 +122,7 @@ const TASKS = {
   speech_transcription: ['Speech transcription', 'Audio', 'automatic-speech-recognition', 'transcribe'],
   speech_translation: ['Speech translation', 'Audio', null, 'transcribe'],
   audio_language_identification: ['Audio language identification', 'Audio', 'audio-classification', null],
+  audio_to_frame_features: ['Audio frame features', 'Audio', null, null],
   audio_to_class_scores: ['Audio to class scores', 'Audio', 'audio-classification', 'classify'],
   audio_to_timed_labels: ['Audio to timed labels', 'Audio', 'voice-activity-detection', null],
   spectrogram_to_audio: ['Spectrogram to audio', 'Audio', null, null],
@@ -137,6 +140,7 @@ const TASKS = {
   tool_speech_dialogue: ['Speech dialogue with tools', 'Audio', null, null],
 
   images_text_to_text: ['Images and text to text', 'Multimodal', 'image-text-to-text', 'run'],
+  protein_text_to_text: ['Protein and text to text', 'Biology', null, null],
   video_text_to_text: ['Video and text to text', 'Multimodal', 'video-text-to-text', null],
   image_video_text_to_text: ['Image, video and text to text', 'Multimodal', null, null],
   audio_text_to_text: ['Audio and text to text', 'Multimodal', 'audio-text-to-text', null],
@@ -246,7 +250,10 @@ const TASKS = {
   batch_initial_image_text_to_audio_video: ['Batch initial image and text to audio and video', 'Multimodal', null, null],
 };
 
-function taskCommands(taskName) {
+function taskCommands(taskName, videoNumFrames) {
+  if (taskName === 'image_generation' && Number.isInteger(videoNumFrames) && videoNumFrames > 1) {
+    return ['generate-video'];
+  }
   const commands = TASKS[taskName][3];
   return commands ? (Array.isArray(commands) ? [...commands] : [commands]) : [];
 }
@@ -329,7 +336,9 @@ function profileFromManifest(repoRoot, family, filePath) {
     task: manifest.task,
     tasks: [...tasks],
     taskSlugs: [...tasks].map((name) => name.replaceAll('_', '-')),
-    cliCommands: [...new Set([...tasks].flatMap(taskCommands))].sort(),
+    cliCommands: [...new Set([...tasks]
+      .flatMap((name) => taskCommands(name, manifest.video_num_frames)))].sort(),
+    ...(Number.isInteger(manifest.video_num_frames) ? {videoNumFrames: manifest.video_num_frames} : {}),
     precision: manifest.precision,
     quantization: manifest.quantization || 'none',
     parallelMode,
@@ -363,7 +372,8 @@ function taskRecipe(taskName, profiles) {
       slug: family.replaceAll('_', '-'),
       recipeCount: familyProfiles.length,
       hfIds: [...new Set(familyProfiles.map((profile) => profile.hfId))].sort(),
-      cliCommands: taskCommands(taskName),
+      cliCommands: [...new Set(familyProfiles
+        .flatMap((profile) => taskCommands(taskName, profile.videoNumFrames)))],
     })).sort((left, right) => left.family.localeCompare(right.family)),
   };
 }

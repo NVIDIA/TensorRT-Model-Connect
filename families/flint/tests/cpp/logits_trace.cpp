@@ -32,8 +32,7 @@ int main(int argc, char** argv) {
         const auto replay = generation->generate(argv[4], config);
         if (actual.token_ids != replay.token_ids)
             throw std::runtime_error("Flint repeated requests leaked sequence state");
-        if (!std::equal(actual.token_ids.begin(), actual.token_ids.end(),
-                        trace.generated_ids.begin()))
+        if (actual.token_ids != trace.generated_ids)
             throw std::runtime_error("Flint Task generation disagrees with diagnostic logits");
         std::ofstream metadata(std::string(argv[3]) + ".json");
         metadata << nlohmann::json{{"prompt_ids", trace.prompt_ids},

@@ -1,0 +1,35 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "trtmc/audio.hpp"
+
+#include <fstream>
+#include <iostream>
+#include <nlohmann/json.hpp>
+int main(int argc, char** argv) {
+    if (argc != 5)
+        return 2;
+    try {
+        nlohmann::json input;
+        std::ifstream(argv[3]) >> input;
+        trtmc::LoadOptions options;
+        options.runtime_root = argv[2];
+        auto model = trtmc::Model::load(argv[1], options);
+        auto task = model.task<trtmc::TextToSpeech>();
+        auto result = task.run({input.at("text").get<std::string>()});
+        const auto samples = result.samples();
+        std::ofstream raw(std::string(argv[4]) + ".f32", std::ios::binary);
+        raw.write(reinterpret_cast<const char*>(samples.data()), samples.size() * sizeof(float));
+        std::ofstream(argv[4]) << nlohmann::json{
+            {"sample_rate", result.sample_rate()},
+            {"channels", result.channels()},
+            {"frames",
+             result.frame_count()}}.dump();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

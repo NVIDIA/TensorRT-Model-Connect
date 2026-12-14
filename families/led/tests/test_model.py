@@ -37,7 +37,7 @@ def test_build_uses_separate_source_and_decode_capacity(tmp_path, monkeypatch):
     monkeypatch.setattr(model, "load_weights", lambda *args: {})
     monkeypatch.setattr(model, "compile_engine", lambda *args, **kwargs: b"plan")
     writer = Mock()
-    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "led", "text_generation", "fp32",
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "led", "conditional_text_generation", "fp32",
                            max_sequence_length=64)
     build(request, writer)
     name, runtime = writer.add_json.call_args.args
@@ -62,7 +62,7 @@ def test_checkpoint_requires_global_projections(tmp_path):
 
 
 def test_unsupported_profiles_fail_before_weights(tmp_path):
-    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "led", "text_generation", "fp32")
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "led", "conditional_text_generation", "fp32")
     for update in ({"precision": "bf16"}, {"task": "encoding"}, {"tensor_parallel_size": 2},
                    {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}):
         with pytest.raises((ValueError, NotImplementedError)):

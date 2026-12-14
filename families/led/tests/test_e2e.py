@@ -88,16 +88,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     assert resolve_family(load_model_metadata(model_dir))[0] == "led"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    helper_build = ["cmake", "--build", str(native_build), "--target", "led_e2e"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
     binary = Path(os.environ["TRTMC_BINARY"])
     assert (runtime / "libtrtmc_model_led.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer = native_build / "led_e2e"
+    consumer = native_build / "test_led_sdk_cpp"
     assert consumer.is_file()
-    prompts = [*case["prompts"], case["prompts"][0]]
+    prompts = [case["test_prompt"], *case["additional_prompts"], case["test_prompt"]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],
                                     "hf_revision": MANIFEST["hf_revision"]})

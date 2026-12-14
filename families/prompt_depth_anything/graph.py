@@ -111,20 +111,21 @@ def merge_heads(network, x, tokens, hidden):
 
 def add_attention(network, query, key, value, scale):
     """Softmax(QK^T * scale) V over the token axis of a 4-D [1,H,T,D] layout."""
-    scores = network.add_matrix_multiply(
-        query, trt.MatrixOperation.NONE, key, trt.MatrixOperation.TRANSPOSE
-    ).get_output(0)
     scale_t = _retype(
         network,
         add_constant(network, (1, 1, 1, 1), np.array([scale], dtype=np.float32)),
-        scores.dtype,
+        query.dtype,
     )
-    scores = network.add_elementwise(scores, scale_t, trt.ElementWiseOperation.PROD).get_output(0)
-    softmax = network.add_softmax(scores)
-    softmax.axes = 1 << 3
-    return network.add_matrix_multiply(
-        softmax.get_output(0), trt.MatrixOperation.NONE, value, trt.MatrixOperation.NONE
+    scaled_query = network.add_elementwise(
+        query, scale_t, trt.ElementWiseOperation.PROD
     ).get_output(0)
+    layer = network.add_attention(
+        scaled_query, key, value, trt.AttentionNormalizationOp.SOFTMAX, False
+    )
+    if layer is None:
+        raise RuntimeError("TensorRT refused add_attention for prompt_depth_anything")
+    layer.decomposable = True
+    return layer.get_output(0)
 
 
 def add_conv2d(network, inp, weight, bias, stride=(1, 1), padding=(0, 0), dtype=np.float32):

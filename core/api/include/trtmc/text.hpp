@@ -397,4 +397,50 @@ class BatchTextContinuation {
     const trtmc_batch_text_continuation_api_v1* api_;
 };
 
+struct ProteinStructureInput {
+    std::string encoding;
+    std::string tokens;
+};
+struct ProteinSequenceInput {
+    std::string amino_acids;
+    std::optional<ProteinStructureInput> structure{};
+};
+struct ProteinTextToTextRequest {
+    ProteinSequenceInput protein;
+    std::string prompt;
+};
+class ProteinTextToText {
+  public:
+    static constexpr std::string_view kTask = TRTMC_TASK_PROTEIN_TEXT_TO_TEXT;
+    static constexpr std::uint32_t kMajor = 1, kMinor = 0;
+    static void validate_table(const trtmc_api_header* table) {
+        detail::validate_text_table<trtmc_protein_text_to_text_api_v1>(table);
+    }
+    std::vector<ConfigField> config_fields() const {
+        return detail::config_fields(state_, kTask, kMajor, kMinor);
+    }
+    TextContinuationResult run(const ProteinTextToTextRequest& input,
+                               const Config& config = {}) const {
+        trtmc_protein_text_to_text_request_v1 request{};
+        request.protein.amino_acids = detail::c_string(input.protein.amino_acids);
+        if (input.protein.structure) {
+            request.protein.has_structure = 1;
+            request.protein.structure_encoding =
+                detail::c_string(input.protein.structure->encoding);
+            request.protein.structure_tokens = detail::c_string(input.protein.structure->tokens);
+        }
+        request.prompt = detail::c_string(input.prompt);
+        return detail::run_text(state_, api_, request, config);
+    }
+
+  private:
+    friend class Model;
+    ProteinTextToText(std::shared_ptr<detail::ModelState> state,
+                      const trtmc_api_header* table) noexcept
+        : state_(std::move(state)),
+          api_(reinterpret_cast<const trtmc_protein_text_to_text_api_v1*>(table)) {}
+    std::shared_ptr<detail::ModelState> state_;
+    const trtmc_protein_text_to_text_api_v1* api_;
+};
+
 } // namespace trtmc

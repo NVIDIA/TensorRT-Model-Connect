@@ -8,6 +8,8 @@ import subprocess
 
 import numpy as np
 
+from tools.e2e_evidence import record_evidence
+
 
 def _reference(byte):
     # Independent E4M3FN equation, including both signed zeros and subnormals.
@@ -46,9 +48,14 @@ def check_packed_rows(directory, consumer):
         raw = ((np.arange(n * 2560, dtype=np.uint32) * 59 + 3) % 256).astype(np.uint8)
         source, output = directory / "packed.bin", directory / "values.f16"
         raw.tofile(source)
+        record_evidence("inputs", {"packed_bytes": raw, "rows": n, "scale": scale})
+        record_evidence("native", {})
+        record_evidence("reference", {})
         subprocess.run([consumer, plan_path, source, output], check=True)
         expected = np.array([_reference(int(b)) * scale for b in raw], dtype="<f2")
         actual = np.fromfile(output, dtype="<f2")
+        record_evidence("native", {"rows": n, "values": actual})
+        record_evidence("reference", {"rows": n, "values": expected, "oracle": "E4M3FN equation"})
         np.testing.assert_array_equal(np.isnan(actual), np.isnan(expected))
         finite = np.isfinite(expected)
         # Compare bits: +0 and -0 must not be confused.

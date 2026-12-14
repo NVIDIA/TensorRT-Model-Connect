@@ -22,7 +22,7 @@ python -m tensorrt_model_connect build /path/to/Nemotron-Omni \
   -o nemotron-omni.bundle
 ```
 
-For an installation built with the 0.12.0 or 0.12.1 SDK, the family-specific
+With the default Edge-enabled 0.12.1 SDK, the family-specific
 `trtmc nemotron_omni build` command accepts `--edge-builder-python`.
 Use the interpreter containing the matching wheel- or source-installed Edge
 builder. The builder and the linked C++ SDK must have the same patch version;

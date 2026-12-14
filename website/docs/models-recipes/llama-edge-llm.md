@@ -3,8 +3,7 @@ title: Llama with Edge-LLM
 ---
 
 Llama owns its optional Edge-LLM builder and C++ runtime adapter. Edge-enabled
-builds default to 0.12.0 during the migration. To try 0.12.1, pass
-`-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.12.1` to CMake when
+builds use 0.12.1 by default. Pass `-DTRTMC_ENABLE_EDGELLM=ON` to CMake when
 [building Model Connect](../getting-started/source-build.md). Then pass
 `--edge-builder-python /absolute/path/to/python` to the family build command
 to select the matching Python builder, installed from PyPI or from source.
