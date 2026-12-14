@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace trtmc::mixtral {
@@ -39,10 +40,24 @@ struct RuntimeConfig {
     std::string decoder_engine_layout;
 };
 
+std::int32_t checked_integer(const nlohmann::json& value, const char* name) {
+    if (value.is_number_unsigned()) {
+        if (value.get<std::uint64_t>() <= INT32_MAX)
+            return value.get<std::int32_t>();
+    } else if (value.is_number_integer()) {
+        const auto number = value.get<std::int64_t>();
+        if (number >= INT32_MIN && number <= INT32_MAX)
+            return static_cast<std::int32_t>(number);
+    }
+    throw std::runtime_error(std::string("mixtral requires a signed 32-bit integer for ") + name);
+}
+
 template <typename T>
 T require_value(const nlohmann::json& json, const char* name) {
     if (!json.contains(name))
         throw std::runtime_error(std::string("mixtral runtime.json missing '") + name + "'");
+    if constexpr (std::is_same_v<T, std::int32_t>)
+        return checked_integer(json.at(name), name);
     try {
         return json.at(name).get<T>();
     } catch (const nlohmann::json::exception&) {
@@ -54,11 +69,9 @@ std::int32_t require_eos_token(const nlohmann::json& json) {
     if (!json.contains("eos_token_id"))
         throw std::runtime_error("mixtral runtime.json missing 'eos_token_id'");
     const auto& value = json.at("eos_token_id");
-    if (value.is_number_integer())
-        return value.get<std::int32_t>();
-    if (value.is_array() && !value.empty() && value.front().is_number_integer())
-        return value.front().get<std::int32_t>();
-    throw std::runtime_error("mixtral runtime.json has invalid 'eos_token_id'");
+    if (value.is_array() && !value.empty())
+        return checked_integer(value.front(), "eos_token_id");
+    return checked_integer(value, "eos_token_id");
 }
 
 RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
@@ -92,7 +105,8 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     };
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 || config.vocab_size <= 0 ||
-        config.max_cache_length <= 0 || config.tensor_parallel_size <= 0 ||
+        config.max_cache_length <= 0 || config.max_cache_length > INT32_MAX / 2 ||
+        config.tensor_parallel_size <= 0 ||
         static_cast<std::int64_t>(config.num_key_value_heads) * config.head_dim >
             config.hidden_size) {
         throw std::runtime_error("mixtral runtime.json contains invalid dimensions");

@@ -65,7 +65,8 @@ class File {
         std::filesystem::remove(path, ignored);
     }
 };
-void fixture(const File& file, std::string_view layout, bool complete) {
+void fixture(const File& file, std::string_view layout, bool complete,
+             const Json& changes = Json::object()) {
     Json runtime = {{"hidden_size", 8},
                     {"num_hidden_layers", 1},
                     {"num_attention_heads", 2},
@@ -80,6 +81,7 @@ void fixture(const File& file, std::string_view layout, bool complete) {
                     {"tensor_parallel_mode", "tensor_parallel"},
                     {"precision", "fp32"},
                     {"decoder_engine_layout", layout}};
+    runtime.update(changes);
     std::vector<std::pair<std::string, std::string>> data = {{"runtime.json", runtime.dump()},
                                                              {"engine.rank0.plan", "zero"}};
     if (complete)
@@ -122,6 +124,20 @@ int main() {
             }
             if (!rejected || group_calls)
                 throw std::runtime_error("invalid layout reached communicator setup");
+        }
+        for (const auto& change :
+             {Json{{"tensor_parallel_size", 2.5}}, Json{{"tensor_parallel_size", 4294967298ULL}},
+              Json{{"max_cache_length", INT32_MAX / 2 + 1}}, Json{{"hidden_size", -4294967288LL}},
+              Json{{"eos_token_id", Json::array({4294967303ULL})}}}) {
+            fixture(file, "single", true, change);
+            bool rejected = false;
+            try {
+                load(file, backend);
+            } catch (const std::runtime_error&) {
+                rejected = true;
+            }
+            if (!rejected || group_calls)
+                throw std::runtime_error("invalid metadata reached communicator setup");
         }
         fixture(file, "single", true);
         try {
