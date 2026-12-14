@@ -16,7 +16,7 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 FAMILY = "mt5"
-TASKS = frozenset({"text_generation"})
+TASKS = frozenset({"conditional_text_generation"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -318,7 +318,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
         )
         assert native_tokens["ids"] == expected_ids
     record_evidence("thresholds", {"token_ids": "exact equality", "text": "exact equality"})
-    for prompt_index, prompt in enumerate(case["prompts"]):
+    prompts = [case["test_prompt"], *case["additional_prompts"]]
+    for prompt_index, prompt in enumerate(prompts):
         record_evidence("inputs", {"prompt": prompt})
         tokenizer_binary = _native_test_binary("test_mt5_tokenizer")
         completed = subprocess.run(
@@ -404,6 +405,15 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
         )
         assert actual["token_ids"] == expected
         assert actual["text"] == tokenizer.decode(expected, skip_special_tokens=True)
+        for language, source in (("c", prompt), ("cpp", json.dumps(ids))):
+            consumer = _native_test_binary(f"test_mt5_sdk_{language}")
+            completed = subprocess.run(
+                [str(consumer), str(bundle), str(runtime_root), source, str(case["max_new_tokens"])],
+                capture_output=True, check=True, timeout=120,
+            )
+            id_line, text = completed.stdout.split(b"\n", 1)
+            assert [int(value) for value in id_line.split()] == expected
+            assert text.decode("utf-8") == expected_result["text"]
         print(f"mt5 native/reference token parity: {prompt!r}: {expected}")
 
     for prompt, arguments, message in (

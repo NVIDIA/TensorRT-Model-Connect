@@ -5,10 +5,40 @@
 
 #include "api_internal.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
 namespace trtmc::api {
+
+struct AudioFrameFeaturesStorage final : ResultStorage {
+    explicit AudioFrameFeaturesStorage(internal::AudioFrameFeaturesResult result)
+        : value(std::move(result)) {
+        const auto features = matrix_result_view(value.features);
+        if (value.sample_rate == 0 || value.frame_stride_samples == 0 ||
+            !std::isfinite(value.first_frame_center_samples) ||
+            value.first_frame_center_samples < 0)
+            throw ApiFailure{TRTMC_INTERNAL_ERROR,
+                             "family returned an invalid audio frame timing grid"};
+        for (const auto number : value.features.values)
+            if (!std::isfinite(number))
+                throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned nonfinite audio features"};
+        view = {features, value.sample_rate, value.frame_stride_samples,
+                value.first_frame_center_samples};
+    }
+    internal::AudioFrameFeaturesResult value;
+    trtmc_audio_frame_features_view_v1 view{};
+};
+trtmc_status TRTMC_CALL audio_frame_features_view(const trtmc_result* result,
+                                                  trtmc_audio_frame_features_view_v1* output,
+                                                  trtmc_error** error) noexcept {
+    if (output)
+        *output = {};
+    return guarded(error, [&] {
+        require(output != nullptr, "audio frame feature view output is required");
+        *output = require_result<AudioFrameFeaturesStorage>(result).view;
+    });
+}
 
 internal::AudioView audio_view(const trtmc_audio_view_v1& input) {
     require(input.channels > 0, "audio channel count must be positive");
@@ -50,6 +80,36 @@ trtmc_status TRTMC_CALL audio_result_view(const trtmc_result* result,
 }
 
 namespace {
+
+extern "C" trtmc_status TRTMC_CALL audio_to_audio_run(trtmc_model* model,
+                                                      const trtmc_audio_to_audio_request_v1* input,
+                                                      const trtmc_config_view_v1* config,
+                                                      trtmc_result** output,
+                                                      trtmc_error** error) noexcept {
+    if (output)
+        *output = nullptr;
+    return guarded(error, [&] {
+        require(input && output, "audio conversion request and result output are required");
+        const internal::AudioToAudioRequest request{audio_view(input->audio)};
+        require(request.audio.sample_rate.has_value(), "audio conversion input rate is required");
+        const auto finite = [](float sample) { return std::isfinite(sample); };
+        require(!request.audio.samples.empty() &&
+                    std::all_of(request.audio.samples.begin(), request.audio.samples.end(), finite),
+                "audio conversion requires nonempty finite PCM");
+        const ConvertedConfig options(config);
+
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        auto& task =
+            require_interface<internal::IAudioToAudio>(model, internal::IAudioToAudio::kTask);
+        validate_task_config(model_owner(model), internal::contract_key<internal::IAudioToAudio>(),
+                             options.view());
+        auto result = task.run(request, options.view());
+        if (result.samples.empty() ||
+            !std::all_of(result.samples.begin(), result.samples.end(), finite))
+            throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned empty or nonfinite PCM audio"};
+        *output = make_result<AudioResultStorage>(std::move(result));
+    });
+}
 
 trtmc_status TRTMC_CALL spectrogram_audio_run(trtmc_model* model,
                                               const trtmc_spectrogram_to_audio_request_v1* input,
@@ -421,6 +481,25 @@ trtmc_status TRTMC_CALL timed_labels_result_view(const trtmc_result* result,
     });
 }
 
+extern "C" trtmc_status TRTMC_CALL audio_to_frame_features_run(
+    trtmc_model* model, const trtmc_audio_to_frame_features_request_v1* input,
+    const trtmc_config_view_v1* config, trtmc_result** output, trtmc_error** error) noexcept {
+    if (output)
+        *output = nullptr;
+    return guarded(error, [&] {
+        require(input && output, "audio frame-feature request and result output are required");
+        const internal::AudioToFrameFeaturesRequest request{audio_view(input->audio)};
+        const ConvertedConfig options(config);
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        auto& task = require_interface<internal::IAudioToFrameFeatures>(
+            model, internal::IAudioToFrameFeatures::kTask);
+        validate_task_config(model_owner(model),
+                             internal::contract_key<internal::IAudioToFrameFeatures>(),
+                             options.view());
+        *output = make_result<AudioFrameFeaturesStorage>(task.run(request, options.view()));
+    });
+}
+
 extern "C" trtmc_status TRTMC_CALL speech_response_run(
     trtmc_model* model, const trtmc_speech_to_speech_response_request_v1* input,
     const trtmc_config_view_v1* config, trtmc_result** output, trtmc_error** error) noexcept {
@@ -682,6 +761,9 @@ trtmc_status TRTMC_CALL text_speech_batch_run(trtmc_model* model,
     });
 }
 
+const trtmc_audio_to_audio_api_v1 audio_conversion_api{
+    {1, 0, sizeof(audio_conversion_api)}, audio_to_audio_run, audio_result_view};
+static_assert(offsetof(trtmc_audio_to_audio_api_v1, header) == 0);
 const trtmc_text_to_audio_api_v1 text_audio_api{
     {1, 0, sizeof(text_audio_api)}, text_to_audio_run, audio_result_view};
 const trtmc_spectrogram_to_audio_api_v1 spectrogram_audio_api{
@@ -702,6 +784,11 @@ const trtmc_audio_to_class_scores_api_v1 audio_class_scores_api{
     {1, 0, sizeof(audio_class_scores_api)}, audio_to_class_scores_run, label_scores_result_view};
 const trtmc_audio_to_timed_labels_api_v1 audio_timed_labels_api{
     {1, 0, sizeof(audio_timed_labels_api)}, audio_to_timed_labels_run, timed_labels_result_view};
+const trtmc_audio_to_frame_features_api_v1 audio_frame_features_api{
+    {1, 0, sizeof(audio_frame_features_api)},
+    audio_to_frame_features_run,
+    audio_frame_features_view};
+static_assert(offsetof(trtmc_audio_to_frame_features_api_v1, header) == 0);
 const trtmc_speech_to_speech_response_api_v1 response_api{
     {1, 0, sizeof(response_api)}, speech_response_run, audio_result_view};
 const trtmc_audio_codebook_tokens_to_audio_api_v1 codec_audio_api{
@@ -737,6 +824,7 @@ const trtmc_batch_text_audio_token_history_to_audio_api_v1 history_audio_batch_a
 static_assert(offsetof(trtmc_batch_text_audio_token_history_to_audio_api_v1, header) == 0);
 
 const TaskBinding bindings[] = {
+    {internal::IAudioToAudio::kTask, 1, 0, &audio_conversion_api.header},
     {internal::ISpectrogramToAudio::kTask, 1, 0, &spectrogram_audio_api.header},
     {internal::IBatchTextAudioTokenHistoryToAudio::kTask, 1, 0, &history_audio_batch_api.header},
     {internal::ITextAudioTokenHistoryToAudio::kTask, 1, 0, &history_audio_api.header},
@@ -748,6 +836,7 @@ const TaskBinding bindings[] = {
     {internal::IAudioLanguageIdentification::kTask, 1, 0, &language_api.header},
     {internal::IAudioToClassScores::kTask, 1, 0, &audio_class_scores_api.header},
     {internal::IAudioToTimedLabels::kTask, 1, 0, &audio_timed_labels_api.header},
+    {internal::IAudioToFrameFeatures::kTask, 1, 0, &audio_frame_features_api.header},
     {internal::ISpeechToSpeechResponse::kTask, 1, 0, &response_api.header},
     {internal::IBatchSpeechTranscription::kTask, 1, 0, &batch_transcription_api.header},
     {internal::IBatchSpeechTranslation::kTask, 1, 0, &batch_translation_api.header},

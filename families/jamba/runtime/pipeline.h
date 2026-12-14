@@ -6,8 +6,9 @@
 #pragma once
 
 #include "families/jamba/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <mutex>
 
@@ -27,13 +28,14 @@ struct Config {
     std::vector<StateSpec> states;
 };
 
-class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
+class Pipeline final : public internal::IModel, public internal::ITextContinuation {
   public:
     Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
              Config config);
-    using ITextGeneration::generate;
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override;
-    std::int32_t default_max_new_tokens() const override { return 16; }
+    const char* task() const noexcept override { return kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest& request,
+                   internal::ConfigView config) override;
 
   private:
     std::unique_ptr<ITrtModule> decoder_;

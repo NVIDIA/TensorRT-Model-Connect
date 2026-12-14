@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/xcodec/reference/adapter.py
+  requirements: families/xcodec/requirements.txt
+  mode: eager  # XcodecModel hits Inductor CantSplit on dynamic audio lengths
+  options: {sample_rate: 16000, bandwidth: 4.0}
+
+absolute: [xcodec_audio_parity]
+benchmarks:
+  xcodec_audio_parity:
+    suite: xcodec-audio-parity
+    metric: family_parity
+    gate:
+      checker: families.xcodec.reference.validation:check_xcodec_waveform
+      keep_artifacts: true
+      sample_rate: 16000
+      waveform_atol: 0.0005
+      waveform_rtol: 0.0001
+    suite_definition:
+      suite: xcodec-librispeech-16k-20
+      version: 1
+      source:
+        kind: aiperf_public
+        dataset: librispeech
+        label_column: text
+        cluster_column: speaker_id
+        one_per_cluster: true
+        audio_sample_rate: 16000
+        max_audio_seconds: 4.0
+      selection: {method: seeded, count: 20}
+      fields: {audio: audio_path}
+performance:
+  suite: {from_benchmark: xcodec-audio-parity}
