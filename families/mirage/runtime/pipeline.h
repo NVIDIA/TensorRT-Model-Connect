@@ -73,6 +73,7 @@ RuntimeConfig parse_runtime_config(const std::vector<char>& data);
 TokenizerData parse_tokenizer_data(const std::vector<char>& data);
 void validate_engines(const ITrtModule& encoder, const ITrtModule& cross_kv,
                       const ITrtModule& decoder, const RuntimeConfig& config);
+void validate_runtime_and_tokenizer(const RuntimeConfig& config, const TokenizerData& tok_data);
 void validate_buffer_geometry(const RuntimeConfig& config);
 
 RuntimeBuffers allocate_buffers(const RuntimeConfig& config);
@@ -91,7 +92,8 @@ class MiragePipeline final : public internal::IModel, public internal::IImagesTe
   public:
     MiragePipeline(RuntimeConfig config, std::unique_ptr<RuntimeBuffers> buffers,
                    std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> cross_kv,
-                   std::unique_ptr<ITrtModule> decoder, MirageDetokenizer detokenizer);
+                   std::unique_ptr<ITrtModule> decoder, MirageDetokenizer detokenizer,
+                   int device_id = -1);
 
     const char* task() const noexcept override;
     std::vector<internal::TaskInstance> task_bindings() override;
@@ -110,6 +112,7 @@ class MiragePipeline final : public internal::IModel, public internal::IImagesTe
     std::unique_ptr<ITrtModule> cross_kv_;
     std::unique_ptr<ITrtModule> decoder_;
     MirageDetokenizer detokenizer_;
+    int device_id_{-1};
     std::mutex mutex_;
     bool unusable_{false};
 };

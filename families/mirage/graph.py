@@ -160,45 +160,54 @@ def add_up2_nearest(network, inp):
     return layer.get_output(0)
 
 
+def fold_hconv_glu_weights(
+    gate_conv: np.ndarray,
+    value_conv: np.ndarray,
+    out_conv: np.ndarray,
+    walsh_f64: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fold sequency Walsh transforms into dense HConvGLU linear weights."""
+    mg = (band_matrix(gate_conv) @ walsh_f64).astype(np.float32)
+    mv = (band_matrix(value_conv) @ walsh_f64).astype(np.float32)
+    mo = (walsh_f64 @ band_matrix(out_conv)).astype(np.float32)
+    return mg, mv, mo
+
+
 def add_hconv_glu(network, inp, norm_scale: np.ndarray, gate_conv: np.ndarray,
                   gate_bias: np.ndarray, value_conv: np.ndarray, out_conv: np.ndarray,
                   walsh_f64: np.ndarray):
     """HConvGLU on ``[T, 512]`` with build-time Walsh-Hadamard band folding."""
     xn = add_zcrmsnorm(network, inp, norm_scale, axis=-1)
-    mg = (band_matrix(gate_conv) @ walsh_f64).astype(np.float32)
-    mv = (band_matrix(value_conv) @ walsh_f64).astype(np.float32)
-    mo = (walsh_f64 @ band_matrix(out_conv)).astype(np.float32)
+    mg, mv, mo = fold_hconv_glu_weights(gate_conv, value_conv, out_conv, walsh_f64)
     gate = add_gelu_tanh(network, add_linear(network, xn, mg, gate_bias))
     val = add_linear(network, xn, mv)
     return add_linear(network, add_prod(network, gate, val), mo)
 
 
 def add_sinkhorn4x4(network, logits_4x4, iterations: int = 20):
-    """Log-space Sinkhorn normalization over a ``[4, 4]`` matrix.
-
-    An identity 1x1 convolution on ``[1, 1, 4, 4]`` separates consecutive
-    iterations so TensorRT's compiler keeps the alternating row/column
-    reductions linear in iteration count instead of fusing all 40 orthogonal
-    reductions into one exponentially expanding subgraph.
-    """
-    one = np.ones((1, 1, 1, 1), dtype=np.float32)
-    x = logits_4x4
-    for step in range(iterations):
-        for axis in (1, 0):
-            bit = 1 << axis
-            mx = network.add_reduce(x, trt.ReduceOperation.MAX, bit, True).get_output(0)
-            shifted = add_sub(network, x, mx)
-            ex = network.add_unary(shifted, trt.UnaryOperation.EXP).get_output(0)
-            sm = network.add_reduce(ex, trt.ReduceOperation.SUM, bit, True).get_output(0)
-            lse = add_sum(network, mx, network.add_unary(sm, trt.UnaryOperation.LOG).get_output(0))
-            x = add_sub(network, x, lse)
-        if step + 1 < iterations:
-            s_in = network.add_shuffle(x)
-            s_in.reshape_dims = (1, 1, 4, 4)
-            conv = network.add_convolution_nd(
-                s_in.get_output(0), 1, (1, 1), trt.Weights(one), trt.Weights()
-            )
-            s_out = network.add_shuffle(conv.get_output(0))
-            s_out.reshape_dims = (4, 4)
-            x = s_out.get_output(0)
-    return network.add_unary(x, trt.UnaryOperation.EXP).get_output(0)
+    """Log-space Sinkhorn normalization over a ``[4, 4]`` matrix."""
+    if iterations < 1:
+        raise ValueError(f"sinkhorn iterations must be positive, got {iterations}")
+    loop = network.add_loop()
+    zero = network.add_constant((), np.array(0, dtype=np.int32)).get_output(0)
+    one = network.add_constant((), np.array(1, dtype=np.int32)).get_output(0)
+    limit = network.add_constant((), np.array(iterations, dtype=np.int32)).get_output(0)
+    step = loop.add_recurrence(zero)
+    cond = network.add_elementwise(
+        step.get_output(0), limit, trt.ElementWiseOperation.LESS
+    ).get_output(0)
+    loop.add_trip_limit(cond, trt.TripLimit.WHILE)
+    step.set_input(1, add_sum(network, step.get_output(0), one))
+    rec = loop.add_recurrence(logits_4x4)
+    x = rec.get_output(0)
+    for axis in (1, 0):
+        bit = 1 << axis
+        mx = network.add_reduce(x, trt.ReduceOperation.MAX, bit, True).get_output(0)
+        shifted = add_sub(network, x, mx)
+        ex = network.add_unary(shifted, trt.UnaryOperation.EXP).get_output(0)
+        sm = network.add_reduce(ex, trt.ReduceOperation.SUM, bit, True).get_output(0)
+        lse = add_sum(network, mx, network.add_unary(sm, trt.UnaryOperation.LOG).get_output(0))
+        x = add_sub(network, x, lse)
+    rec.set_input(1, x)
+    final_x = loop.add_loop_output(rec.get_output(0), trt.LoopOutput.LAST_VALUE).get_output(0)
+    return network.add_unary(final_x, trt.UnaryOperation.EXP).get_output(0)

@@ -34,10 +34,10 @@ UPSTREAM_GOLDENS: dict[tuple[str, str], dict] = {
             "type=sedan",
         ),
         "expected_bboxes": (
-            [14, 27, 909, 350],
-            [8, 29, 994, 392],
-            [0, 419, 43, 503],
-            [427, 277, 930, 906],
+            ("E1 cloud @sky *", [14, 27, 909, 350]),
+            ("E2 mountain @background *", [8, 29, 994, 392]),
+            ("E4 shrub @roadside *", [0, 419, 43, 503]),
+            ("E5 car @center *", [427, 277, 930, 906]),
         ),
         "max_box_diff": 3,
     },
@@ -55,12 +55,12 @@ UPSTREAM_GOLDENS: dict[tuple[str, str], dict] = {
             "text logo",
             "bold sans-serif",
         ),
-        "expected_bboxes": ([273, 345, 745, 627],),
+        "expected_bboxes": (
+            ("E1 text logo @center *", [273, 345, 745, 627]),
+        ),
         "max_box_diff": 0,
     },
 }
-
-_BOX_RE = re.compile(r"\[(\d+),(\d+),(\d+),(\d+)\]")
 
 
 def verify_upstream_golden(image_key: str, language: str, text: str) -> None:
@@ -75,16 +75,20 @@ def verify_upstream_golden(image_key: str, language: str, text: str) -> None:
                 f"mirage output for ({image_key}, {language}) missed upstream golden "
                 f"substring {needle!r}; got {text[:240]!r}"
             )
-    found_boxes = [[int(v) for v in m.groups()] for m in _BOX_RE.finditer(text)]
     tol = int(golden["max_box_diff"])
-    for expected_box in golden["expected_bboxes"]:
-        if not any(
-            max(abs(a - b) for a, b in zip(cand, expected_box)) <= tol
-            for cand in found_boxes
-        ):
+    for anchor, expected_box in golden["expected_bboxes"]:
+        pattern = re.compile(rf"{re.escape(anchor)}\[(\d+),(\d+),(\d+),(\d+)\]", re.IGNORECASE)
+        match = pattern.search(text)
+        if match is None:
             raise AssertionError(
-                f"mirage output for ({image_key}, {language}) missed upstream golden "
-                f"bbox {expected_box} (tol={tol}); found {found_boxes}"
+                f"mirage output for ({image_key}, {language}) missed grounded anchor "
+                f"{anchor!r} for bbox {expected_box}; got {text[:320]!r}"
+            )
+        found_box = [int(v) for v in match.groups()]
+        if max(abs(a - b) for a, b in zip(found_box, expected_box)) > tol:
+            raise AssertionError(
+                f"mirage output for ({image_key}, {language}) anchor {anchor!r} bbox "
+                f"{found_box} differed from upstream golden {expected_box} (tol={tol})"
             )
 
 
@@ -662,13 +666,21 @@ class MirageReference:
         level_gates = self._t("level_gates")
         enc_mem = np.zeros((256, 512), dtype=np.float32)
 
+        enc_q_heads = cfg.attn_heads
+        enc_kv_heads = cfg.attn_kv_heads
+        enc_qk_dim = cfg.attn_qk_dim
+        enc_v_dim = cfg.attn_v_dim
+        enc_gqa = enc_q_heads // enc_kv_heads
+        enc_qk_scale = float(enc_qk_dim) ** -0.5
+        enc_ctx_dim = enc_q_heads * enc_v_dim
+
         for layer in range(cfg.attn_layers):
             p = f"top_{layer}/"
             enc_mem += _zcrmsnorm(z[:256], self._t(f"level_norm_{layer}/scale")) * level_gates[layer]
             zn = _zcrmsnorm(z, self._t(p + "attn_norm/scale"))
             q = _rope2d(
                 _zcrmsnorm(
-                    (zn @ self._l(p + "self_attn/q_proj/kernel").T).reshape(260, 4, 32),
+                    (zn @ self._l(p + "self_attn/q_proj/kernel").T).reshape(260, enc_q_heads, enc_qk_dim),
                     self._t(p + "self_attn/q_norm/scale"),
                 ),
                 16,
@@ -676,23 +688,25 @@ class MirageReference:
             )
             k = _rope2d(
                 _zcrmsnorm(
-                    (zn @ self._l(p + "self_attn/k_proj/kernel").T).reshape(260, 1, 32),
+                    (zn @ self._l(p + "self_attn/k_proj/kernel").T).reshape(260, enc_kv_heads, enc_qk_dim),
                     self._t(p + "self_attn/k_norm/scale"),
                 ),
                 16,
                 cfg.enc_rope_theta,
             )
-            v = (zn @ self._l(p + "self_attn/v_proj/kernel").T).reshape(260, 1, 64)
-            sc = np.einsum("ihd,jkd->hij", q, k) * (32.0 ** -0.5)
+            v = (zn @ self._l(p + "self_attn/v_proj/kernel").T).reshape(260, enc_kv_heads, enc_v_dim)
+            k_rep = np.repeat(k, enc_gqa, axis=1)
+            v_rep = np.repeat(v, enc_gqa, axis=1)
+            sc = np.einsum("ihd,jhd->hij", q, k_rep) * enc_qk_scale
             sc = np.where(valids[None, None, :], sc, -np.inf)
             w = _softmax(sc, axis=-1)
-            ctx = np.einsum("hij,jkd->ihd", w, v).reshape(260, 256)
+            ctx = np.einsum("hij,jhd->ihd", w, v_rep).reshape(260, enc_ctx_dim)
             ctx *= _sigmoid(zn @ self._l(p + "self_attn/gate_proj/kernel").T)
             ao = _zcrmsnorm(
                 ctx @ self._l(p + "self_attn/out_proj/kernel").T,
                 self._t(p + "post_attn_norm/scale"),
             )
-            ag = float(1.0 / (1.0 + math.exp(-float(self._t(p + "attn_gate").reshape(-1)[0]))))
+            ag = float(_sigmoid(self._t(p + "attn_gate").reshape(-1)[0]))
             z = z + valids_f * (ag * ao)
             hm = _hconv_glu_unfolded(
                 z,
@@ -726,7 +740,7 @@ class MirageReference:
         for i in range(vh8):
             for j in range(vw8):
                 v = float(det[i, j, kind])
-                sc = 1.0 / (1.0 + math.exp(-v))
+                sc = float(_sigmoid(np.float32(v)))
                 if sc < conf:
                     continue
                 is_max = True
@@ -751,17 +765,15 @@ class MirageReference:
             row = det[i, j]
             w, h = abs(float(row[2 + kind * 2])), abs(float(row[3 + kind * 2]))
             xc, yc = j + float(row[6 + kind * 2]), i + float(row[7 + kind * 2])
-            b = [
-                float(np.float32(max(0.0, (xc - w * 0.5) / 64.0))),
-                float(np.float32(max(0.0, (yc - h * 0.5) / 64.0))),
-                float(np.float32(min(cw, (xc + w * 0.5) / 64.0))),
-                float(np.float32(min(ch, (yc + h * 0.5) / 64.0))),
-            ]
-            if b[2] <= b[0] or b[3] <= b[1]:
+            x0 = max(0.0, (xc - w * 0.5) / 64.0)
+            y0 = max(0.0, (yc - h * 0.5) / 64.0)
+            x1 = min(cw, (xc + w * 0.5) / 64.0)
+            y1 = min(ch, (yc + h * 0.5) / 64.0)
+            if x1 <= x0 or y1 <= y0:
                 continue
-            px0, py0 = b[0] * 512.0 / lb["sx"], b[1] * 512.0 / lb["sy"]
-            px1 = min(lb["orig_w"], b[2] * 512.0 / lb["sx"])
-            py1 = min(lb["orig_h"], b[3] * 512.0 / lb["sy"])
+            px0, py0 = x0 * 512.0 / lb["sx"], y0 * 512.0 / lb["sy"]
+            px1 = min(lb["orig_w"], x1 * 512.0 / lb["sx"])
+            py1 = min(lb["orig_h"], y1 * 512.0 / lb["sy"])
             # Round half away from zero to match C std::llround / published libcactus.so.
             bbox = [
                 int(math.floor(px0 / lb["orig_w"] * 1000.0 + 0.5)),
@@ -769,13 +781,43 @@ class MirageReference:
                 int(math.floor(px1 / lb["orig_w"] * 1000.0 + 0.5)),
                 int(math.floor(py1 / lb["orig_h"] * 1000.0 + 0.5)),
             ]
+            b = [float(np.float32(v)) for v in (x0, y0, x1, y1)]
             out.append({"score": sc, "row": i, "col": j, "norm_box": b, "bbox": bbox})
         out.sort(key=lambda p: (p["row"], p["col"]))
         return out
 
-    def generate(self, image_path: Path, *, language: str = "en",
-                 max_new_tokens: int | None = None) -> tuple[list[int], str, dict[int, list[int]]]:
+    def generate(
+        self,
+        image_path: Path,
+        *,
+        language: str = "en",
+        max_new_tokens: int | None = None,
+        capacity: int | None = None,
+    ) -> tuple[list[int], str, dict[int, list[int]]]:
         cfg = self.cfg
+        effective_cap = cfg.max_seq_len if capacity is None else capacity
+        if (
+            isinstance(effective_cap, bool)
+            or not isinstance(effective_cap, int)
+            or not 1 <= effective_cap <= cfg.max_seq_len
+        ):
+            raise ValueError(f"mirage capacity must be in [1, {cfg.max_seq_len}]")
+        prefix = [self.tokenizer.piece_id(f"<|{language}|>")] + self.tokenizer.encode(
+            f"<think>lang: {language}"
+        )
+        remaining = effective_cap - len(prefix)
+        if remaining < 1:
+            raise ValueError("mirage has no decode capacity left after its prefix")
+        if max_new_tokens is not None and (
+            isinstance(max_new_tokens, bool)
+            or not isinstance(max_new_tokens, int)
+            or not 1 <= max_new_tokens <= remaining
+        ):
+            raise ValueError(
+                f"mirage max_new_tokens must be in [1, {remaining}] for this prompt"
+            )
+        limit = remaining if max_new_tokens is None else max_new_tokens
+
         lb = _letterbox(image_path, cfg.canvas)
         enc_mem, dm, det = self._encode(lb)
         if not (np.all(np.isfinite(enc_mem)) and np.all(np.isfinite(dm)) and np.all(np.isfinite(det))):
@@ -825,37 +867,43 @@ class MirageReference:
 
         spatial_valid = [ii * 16 + jj for ii in range(lb["gh"]) for jj in range(lb["gw"])]
         mem = np.concatenate([enc_mem[spatial_valid]] + ([np.stack(slots)] if slots else []), axis=0)
+        q_heads = cfg.dec_q_heads
+        kv_heads = cfg.dec_kv_heads
+        qk_dim = cfg.dec_qk_dim
+        v_dim = cfg.dec_v_dim
+        gqa = q_heads // kv_heads
+        q_width = q_heads * qk_dim
+        k_width = kv_heads * qk_dim
+        v_width = kv_heads * v_dim
+        mhc_width = 4 * cfg.dim
+        qk_scale = float(qk_dim) ** -0.5
+
         ck_all, cv_all = [], []
         for l in range(cfg.dec_layers):
             ck = _zcrmsnorm(
-                (mem @ self._l("dec/cross_attn/k_proj/kernel", l).T).reshape(len(mem), 8, 48),
+                (mem @ self._l("dec/cross_attn/k_proj/kernel", l).T).reshape(len(mem), q_heads, qk_dim),
                 self._t("dec/cross_attn/k_norm/scale", l),
             )
-            cv = (mem @ self._l("dec/cross_attn/v_proj/kernel", l).T).reshape(len(mem), 8, 64)
+            cv = (mem @ self._l("dec/cross_attn/v_proj/kernel", l).T).reshape(len(mem), q_heads, v_dim)
             ck_all.append(ck)
             cv_all.append(cv)
 
         mhc_a_pre = self._t("stack/mhc_a_pre")
         mhc_a_post = self._t("stack/mhc_a_post")
         mhc_a_res = self._t("stack/mhc_a_res")
-        mhc_b_pre = self._t("stack/mhc_b_pre").reshape(8, 4)
-        mhc_b_post = self._t("stack/mhc_b_post").reshape(8, 4)
-        mhc_b_res = self._t("stack/mhc_b_res").reshape(8, 4, 4)
-        mhc_phi_pre = self._t("stack/mhc_phi_pre").reshape(8, 4, 2048)
-        mhc_phi_post = self._t("stack/mhc_phi_post").reshape(8, 4, 2048)
-        mhc_phi_res = self._t("stack/mhc_phi_res").reshape(8, 16, 2048)
-
-        prefix = [self.tokenizer.piece_id(f"<|{language}|>")] + self.tokenizer.encode(
-            f"<think>lang: {language}"
-        )
-        limit = (cfg.max_seq_len - len(prefix)) if max_new_tokens is None else max_new_tokens
+        mhc_b_pre = self._t("stack/mhc_b_pre").reshape(cfg.dec_layers, 4)
+        mhc_b_post = self._t("stack/mhc_b_post").reshape(cfg.dec_layers, 4)
+        mhc_b_res = self._t("stack/mhc_b_res").reshape(cfg.dec_layers, 4, 4)
+        mhc_phi_pre = self._t("stack/mhc_phi_pre").reshape(cfg.dec_layers, 4, mhc_width)
+        mhc_phi_post = self._t("stack/mhc_phi_post").reshape(cfg.dec_layers, 4, mhc_width)
+        mhc_phi_res = self._t("stack/mhc_phi_res").reshape(cfg.dec_layers, 16, mhc_width)
 
         k_cache = [[] for _ in range(cfg.dec_layers)]
         v_cache = [[] for _ in range(cfg.dec_layers)]
-        q_hist = [np.zeros((2, 384), dtype=np.float32) for _ in range(cfg.dec_layers)]
-        k_hist = [np.zeros((2, 96), dtype=np.float32) for _ in range(cfg.dec_layers)]
-        v_hist = [np.zeros((2, 128), dtype=np.float32) for _ in range(cfg.dec_layers)]
-        ev_hist = [np.zeros((9, 512), dtype=np.float32) for _ in range(len(cfg.engram_sites))]
+        q_hist = [np.zeros((2, q_width), dtype=np.float32) for _ in range(cfg.dec_layers)]
+        k_hist = [np.zeros((2, k_width), dtype=np.float32) for _ in range(cfg.dec_layers)]
+        v_hist = [np.zeros((2, v_width), dtype=np.float32) for _ in range(cfg.dec_layers)]
+        ev_hist = [np.zeros((9, cfg.dim), dtype=np.float32) for _ in range(len(cfg.engram_sites))]
         history: list[int] = []
 
         def step(tok: int, pos: int) -> np.ndarray:
@@ -863,7 +911,7 @@ class MirageReference:
             x_lanes = np.tile((self.embed[tok] * sqrt_dim)[None, :], (4, 1))
             for l in range(cfg.dec_layers):
                 lane = l % 4
-                xh = _rms_unit(x_lanes.reshape(2048))
+                xh = _rms_unit(x_lanes.reshape(mhc_width))
                 bp = np.array([4.0 if n == lane else -4.0 for n in range(4)], dtype=np.float32)
                 bq = np.array([0.0 if n == lane else -4.0 for n in range(4)], dtype=np.float32)
                 h_pre = _sigmoid(mhc_a_pre[l] * (xh @ mhc_phi_pre[l].T) + mhc_b_pre[l] + bp)
@@ -904,9 +952,9 @@ class MirageReference:
                 q0 = xn @ self._l("dec/self_attn/q_proj/kernel", l).T
                 k0 = xn @ self._l("dec/self_attn/k_proj/kernel", l).T
                 v0 = xn @ self._l("dec/self_attn/v_proj/kernel", l).T
-                qt = self._t("dec/self_attn/q_taps", l).reshape(3, 384)
-                kt = self._t("dec/self_attn/k_taps", l).reshape(3, 96)
-                vt = self._t("dec/self_attn/v_taps", l).reshape(3, 128)
+                qt = self._t("dec/self_attn/q_taps", l).reshape(3, q_width)
+                kt = self._t("dec/self_attn/k_taps", l).reshape(3, k_width)
+                vt = self._t("dec/self_attn/v_taps", l).reshape(3, v_width)
                 q_t = qt[0] * q0 + qt[1] * q_hist[l][0] + qt[2] * q_hist[l][1]
                 k_t = kt[0] * k0 + kt[1] * k_hist[l][0] + kt[2] * k_hist[l][1]
                 v_t = vt[0] * v0 + vt[1] * v_hist[l][0] + vt[2] * v_hist[l][1]
@@ -914,32 +962,32 @@ class MirageReference:
                 k_hist[l] = np.stack([k0, k_hist[l][0]])
                 v_hist[l] = np.stack([v0, v_hist[l][0]])
 
-                q = _rope1d(_zcrmsnorm(q_t.reshape(8, 48), self._t("dec/self_attn/q_norm/scale", l)), pos, cfg.dec_rope_theta)
-                k = _rope1d(_zcrmsnorm(k_t.reshape(2, 48), self._t("dec/self_attn/k_norm/scale", l)), pos, cfg.dec_rope_theta)
-                v = v_t.reshape(2, 64)
+                q = _rope1d(_zcrmsnorm(q_t.reshape(q_heads, qk_dim), self._t("dec/self_attn/q_norm/scale", l)), pos, cfg.dec_rope_theta)
+                k = _rope1d(_zcrmsnorm(k_t.reshape(kv_heads, qk_dim), self._t("dec/self_attn/k_norm/scale", l)), pos, cfg.dec_rope_theta)
+                v = v_t.reshape(kv_heads, v_dim)
                 k_cache[l].append(k)
                 v_cache[l].append(v)
                 kc = np.stack(k_cache[l], axis=0)
                 vc = np.stack(v_cache[l], axis=0)
-                att = np.empty((8, 64), dtype=np.float32)
-                for h in range(8):
-                    sc = (kc[:, h // 4] @ q[h]) * (48.0 ** -0.5)
-                    att[h] = _softmax(sc) @ vc[:, h // 4]
-                att = att.reshape(512) * _sigmoid(xn @ self._l("dec/self_attn/gate_proj/kernel", l).T)
+                att = np.empty((q_heads, v_dim), dtype=np.float32)
+                for h in range(q_heads):
+                    sc = (kc[:, h // gqa] @ q[h]) * qk_scale
+                    att[h] = _softmax(sc) @ vc[:, h // gqa]
+                att = att.reshape(cfg.dim) * _sigmoid(xn @ self._l("dec/self_attn/gate_proj/kernel", l).T)
                 so = _zcrmsnorm(att @ self._l("dec/self_attn/out_proj/kernel", l).T, self._t("dec/post_attn_norm/scale", l))
                 ag = float(_sigmoid(self._t("dec/attn_gate", l).reshape(-1)[0]))
                 x = x + ag * so
 
                 cxn = _zcrmsnorm(x, self._t("dec/cross_norm/scale", l))
                 cq = _zcrmsnorm(
-                    (cxn @ self._l("dec/cross_attn/q_proj/kernel", l).T).reshape(8, 48),
+                    (cxn @ self._l("dec/cross_attn/q_proj/kernel", l).T).reshape(q_heads, qk_dim),
                     self._t("dec/cross_attn/q_norm/scale", l),
                 )
-                catt = np.empty((8, 64), dtype=np.float32)
-                for h in range(8):
-                    sc = (ck_all[l][:, h] @ cq[h]) * (48.0 ** -0.5)
+                catt = np.empty((q_heads, v_dim), dtype=np.float32)
+                for h in range(q_heads):
+                    sc = (ck_all[l][:, h] @ cq[h]) * qk_scale
                     catt[h] = _softmax(sc) @ cv_all[l][:, h]
-                catt = catt.reshape(512) * _sigmoid(cxn @ self._l("dec/cross_attn/gate_proj/kernel", l).T)
+                catt = catt.reshape(cfg.dim) * _sigmoid(cxn @ self._l("dec/cross_attn/gate_proj/kernel", l).T)
                 co = _zcrmsnorm(catt @ self._l("dec/cross_attn/out_proj/kernel", l).T, self._t("dec/post_cross_norm/scale", l))
                 cg = float(_sigmoid(self._t("dec/cross_gate", l).reshape(-1)[0]))
                 x = x + cg * co
@@ -957,7 +1005,10 @@ class MirageReference:
                 x_lanes = r_mat @ x_lanes + h_post[:, None] * (x - u)[None, :]
 
             final_h = _zcrmsnorm(x_lanes.mean(axis=0), self._t("stack/final_norm/scale"))
-            return (final_h @ self.embed.T).astype(np.float32)
+            step_logits = (final_h @ self.embed.T).astype(np.float32)
+            if not np.all(np.isfinite(step_logits)):
+                raise ValueError(f"mirage reference produced non-finite logits at pos {pos}")
+            return step_logits
 
         logits = None
         pos = 0
@@ -967,8 +1018,6 @@ class MirageReference:
 
         generated: list[int] = []
         for idx in range(limit):
-            if not np.all(np.isfinite(logits)):
-                raise ValueError(f"mirage reference produced non-finite logits at step {idx}")
             masked = np.where(allowed, logits, -np.inf)
             nxt = int(np.argmax(masked))
             generated.append(nxt)

@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <cuda_runtime_api.h>
 #include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -21,16 +22,26 @@
 namespace trtmc::mirage {
 namespace {
 
-std::vector<char> require_section(const BundleReader& bundle, const char* name) {
+constexpr std::size_t kMaxRuntimeJsonBytes = 1U << 20;
+constexpr std::size_t kMaxTokenizerJsonBytes = 16U << 20;
+constexpr std::size_t kMaxPlanBytes = std::size_t{2} << 30;
+
+std::vector<char> require_section(const BundleReader& bundle, const char* name,
+                                  std::size_t max_bytes = 0) {
     const auto* section = bundle.find_section(name);
     if (section == nullptr || section->length == 0)
         throw std::runtime_error("mirage bundle section is missing or empty: " + std::string(name));
+    if (max_bytes > 0 && section->length > max_bytes)
+        throw std::runtime_error("mirage bundle section exceeds size limit: " + std::string(name));
     return bundle.read_section(name);
 }
 
-nlohmann::json parse_json_strict(const std::vector<char>& data, const char* section_name) {
+nlohmann::json parse_json_strict(const std::vector<char>& data, const char* section_name,
+                                 std::size_t max_bytes) {
     if (data.empty())
         throw std::runtime_error(std::string("mirage ") + section_name + " is empty");
+    if (data.size() > max_bytes)
+        throw std::runtime_error(std::string("mirage ") + section_name + " exceeds size limit");
     if (std::memchr(data.data(), '\0', data.size()) != nullptr)
         throw std::runtime_error(std::string("mirage ") + section_name +
                                  " contains an embedded NUL byte");
@@ -97,8 +108,11 @@ float require_prob(const nlohmann::json& json, const char* name) {
     if (val.is_boolean() || !val.is_number())
         throw std::runtime_error(std::string("mirage runtime.json.") + name + " must be a number");
     const double d = val.get<double>();
+    if (!std::isfinite(d) || d <= 0.0 || d >= 1.0)
+        throw std::runtime_error(std::string("mirage runtime.json.") + name +
+                                 " must be finite and in (0, 1)");
     const float f = static_cast<float>(d);
-    if (!std::isfinite(d) || !std::isfinite(f) || f <= 0.0F || f >= 1.0F)
+    if (!std::isfinite(f) || f <= 0.0F || f >= 1.0F)
         throw std::runtime_error(std::string("mirage runtime.json.") + name +
                                  " must be finite and in (0, 1)");
     return f;
@@ -173,7 +187,7 @@ std::unique_ptr<ITrtModule> load(IBackend& backend, const std::vector<char>& pla
 } // namespace
 
 RuntimeConfig parse_runtime_config(const std::vector<char>& data) {
-    const auto json = parse_json_strict(data, "runtime.json");
+    const auto json = parse_json_strict(data, "runtime.json", kMaxRuntimeJsonBytes);
     RuntimeConfig cfg;
     const auto& prec = json.at("precision");
     if (!prec.is_string() || prec.get<std::string>() != "fp32")
@@ -247,13 +261,18 @@ RuntimeConfig parse_runtime_config(const std::vector<char>& data) {
     for (const auto& [lang, prefix] : cfg.language_prefixes) {
         if (prefix.empty() || static_cast<std::int32_t>(prefix.size()) >= cfg.max_sequence_length)
             throw std::runtime_error("mirage runtime.json has invalid prefix for language " + lang);
+        for (const std::int32_t tok : prefix) {
+            if (tok == cfg.unk_id)
+                throw std::runtime_error("mirage runtime.json prefix for language " + lang +
+                                         " contains unknown token id");
+        }
     }
     validate_buffer_geometry(cfg);
     return cfg;
 }
 
 TokenizerData parse_tokenizer_data(const std::vector<char>& data) {
-    const auto json = parse_json_strict(data, "tokenizer.json");
+    const auto json = parse_json_strict(data, "tokenizer.json", kMaxTokenizerJsonBytes);
     TokenizerData td;
     const auto& pieces = json.at("pieces");
     if (!pieces.is_array() || pieces.empty())
@@ -359,6 +378,37 @@ void validate_engines(const ITrtModule& encoder, const ITrtModule& cross_kv,
                   });
 }
 
+void validate_runtime_and_tokenizer(const RuntimeConfig& config, const TokenizerData& tok_data) {
+    if (tok_data.pad_id != config.pad_id || tok_data.eos_id != config.eos_id ||
+        tok_data.bos_id != config.bos_id || tok_data.unk_id != config.unk_id)
+        throw std::runtime_error("mirage tokenizer.json special IDs do not match runtime.json");
+    if (static_cast<std::int32_t>(tok_data.pieces.size()) != config.ref_base)
+        throw std::runtime_error("mirage tokenizer size does not match runtime.json ref_base");
+    for (const auto& [lang, prefix] : config.language_prefixes) {
+        if (lang.empty())
+            throw std::runtime_error("mirage runtime.json language key must be non-empty");
+        for (const unsigned char ch : lang) {
+            if (ch < 'a' || ch > 'z')
+                throw std::runtime_error(
+                    "mirage runtime.json language key must be lowercase ASCII: " + lang);
+        }
+        if (prefix.empty() || prefix[0] < 0 ||
+            static_cast<std::size_t>(prefix[0]) >= tok_data.pieces.size())
+            throw std::runtime_error("mirage runtime.json prefix tag out of range for language " +
+                                     lang);
+        const std::string expected_tag = "<|" + lang + "|>";
+        if (tok_data.pieces[static_cast<std::size_t>(prefix[0])] != expected_tag)
+            throw std::runtime_error("mirage runtime.json prefix for language " + lang +
+                                     " must start with " + expected_tag);
+        if (lang == "en" && prefix[0] != config.lang_tag_start)
+            throw std::runtime_error(
+                "mirage runtime.json lang_tag_start must equal the English prefix tag id");
+        if (prefix[0] < config.lang_tag_start)
+            throw std::runtime_error("mirage runtime.json language tag for " + lang +
+                                     " falls below lang_tag_start");
+    }
+}
+
 } // namespace trtmc::mirage
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
@@ -368,37 +418,51 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (context.reader.info().task != trtmc::internal::IImagesTextToText::kTask)
         throw std::runtime_error("mirage bundle declares an unsupported task: " +
                                  context.reader.info().task);
-    auto config = parse_runtime_config(require_section(context.reader, "runtime.json"));
-    auto tok_data = parse_tokenizer_data(require_section(context.reader, "tokenizer.json"));
-    if (tok_data.pad_id != config.pad_id || tok_data.eos_id != config.eos_id ||
-        tok_data.bos_id != config.bos_id || tok_data.unk_id != config.unk_id)
-        throw std::runtime_error("mirage tokenizer.json special IDs do not match runtime.json");
+    auto config =
+        parse_runtime_config(require_section(context.reader, "runtime.json", kMaxRuntimeJsonBytes));
+    auto tok_data = parse_tokenizer_data(
+        require_section(context.reader, "tokenizer.json", kMaxTokenizerJsonBytes));
+    validate_runtime_and_tokenizer(config, tok_data);
     MirageDetokenizer detokenizer(std::move(tok_data));
-    if (static_cast<std::int32_t>(detokenizer.piece_count()) != config.ref_base)
-        throw std::runtime_error("mirage tokenizer size does not match runtime.json ref_base");
 
-    const auto encoder_plan = require_section(context.reader, "encoder.plan");
-    const auto cross_kv_plan = require_section(context.reader, "cross_kv.plan");
-    const auto decoder_plan = require_section(context.reader, "decoder.plan");
+    int device_id = -1;
+    const auto dev_status = cudaGetDevice(&device_id);
+    if (dev_status != cudaSuccess)
+        throw std::runtime_error(std::string("mirage querying CUDA device: ") +
+                                 cudaGetErrorString(dev_status));
 
     auto buffers = std::make_unique<RuntimeBuffers>(allocate_buffers(config));
-    auto encoder = load(context.backend, encoder_plan, {}, "encoder");
-    auto cross_kv = load(
-        context.backend, cross_kv_plan,
-        {binding("cross_key", buffers->cross_key), binding("cross_value", buffers->cross_value)},
-        "cross_kv");
-    auto decoder = load(
-        context.backend, decoder_plan,
-        {binding("cross_key", buffers->cross_key), binding("cross_value", buffers->cross_value),
-         binding("cache_key", buffers->cache_key), binding("cache_value", buffers->cache_value),
-         binding("prev_q", buffers->prev_q), binding("prev_k", buffers->prev_k),
-         binding("prev_v", buffers->prev_v), binding("prev_ev", buffers->prev_ev),
-         binding("new_key", buffers->new_key), binding("new_value", buffers->new_value),
-         binding("next_prev_q", buffers->next_prev_q), binding("next_prev_k", buffers->next_prev_k),
-         binding("next_prev_v", buffers->next_prev_v),
-         binding("next_prev_ev", buffers->next_prev_ev)},
-        "decoder");
+    std::unique_ptr<trtmc::ITrtModule> encoder;
+    {
+        const auto encoder_plan = require_section(context.reader, "encoder.plan", kMaxPlanBytes);
+        encoder = load(context.backend, encoder_plan, {}, "encoder");
+    }
+    std::unique_ptr<trtmc::ITrtModule> cross_kv;
+    {
+        const auto cross_kv_plan = require_section(context.reader, "cross_kv.plan", kMaxPlanBytes);
+        cross_kv = load(context.backend, cross_kv_plan,
+                        {binding("cross_key", buffers->cross_key),
+                         binding("cross_value", buffers->cross_value)},
+                        "cross_kv");
+    }
+    std::unique_ptr<trtmc::ITrtModule> decoder;
+    {
+        const auto decoder_plan = require_section(context.reader, "decoder.plan", kMaxPlanBytes);
+        decoder = load(
+            context.backend, decoder_plan,
+            {binding("cross_key", buffers->cross_key), binding("cross_value", buffers->cross_value),
+             binding("cache_key", buffers->cache_key), binding("cache_value", buffers->cache_value),
+             binding("prev_q", buffers->prev_q), binding("prev_k", buffers->prev_k),
+             binding("prev_v", buffers->prev_v), binding("prev_ev", buffers->prev_ev),
+             binding("new_key", buffers->new_key), binding("new_value", buffers->new_value),
+             binding("next_prev_q", buffers->next_prev_q),
+             binding("next_prev_k", buffers->next_prev_k),
+             binding("next_prev_v", buffers->next_prev_v),
+             binding("next_prev_ev", buffers->next_prev_ev)},
+            "decoder");
+    }
     validate_engines(*encoder, *cross_kv, *decoder, config);
     return new MiragePipeline(std::move(config), std::move(buffers), std::move(encoder),
-                              std::move(cross_kv), std::move(decoder), std::move(detokenizer));
+                              std::move(cross_kv), std::move(decoder), std::move(detokenizer),
+                              device_id);
 }

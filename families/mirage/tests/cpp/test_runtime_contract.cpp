@@ -261,6 +261,12 @@ void test_tokenizer_and_request_contract() {
     check_throws([&] { (void)parse_request({{&m_bad, 1}, {}}, prefixes); },
                  "reject unsupported free-form prompt");
 
+    // Reject multiple user messages
+    internal::ImagesTextPart p_txt[] = {internal::TextPartView{"de"}};
+    internal::ImagesTextMessage m_two[2] = {m_en, {internal::MessageRole::User, {p_txt, 1}}};
+    check_throws([&] { (void)parse_request({{m_two, 2}, {}}, prefixes); },
+                 "reject multiple user messages");
+
     // Greedy masked argmax
     std::vector<float> logits{1.0F, 9.0F, 5.0F};
     std::vector<std::uint8_t> allowed{1, 0, 1};
@@ -350,6 +356,48 @@ void test_bundle_json_and_engine_validation() {
             (void)parse_runtime_config(to_bytes(replace_once(base, "[8192, 10]", "[9000, 10]")));
         },
         "reject out-of-range prefix ID");
+    check_throws(
+        [&] {
+            (void)parse_runtime_config(to_bytes(replace_once(base, "[8192, 10]", "[8192, 3]")));
+        },
+        "reject unknown token ID in prefix");
+    {
+        auto oversized = to_bytes(base);
+        oversized.resize((1U << 20) + 1U, ' ');
+        bool saw_size_limit = false;
+        try {
+            (void)parse_runtime_config(oversized);
+        } catch (const std::runtime_error& e) {
+            saw_size_limit = std::string(e.what()).find("exceeds size limit") != std::string::npos;
+        }
+        check(saw_size_limit, "reject oversized valid runtime.json with size-limit diagnostic");
+    }
+    {
+        RuntimeConfig mismatched_cfg = cfg;
+        mismatched_cfg.ref_base = 5;
+        mismatched_cfg.lang_tag_start = 4;
+        mismatched_cfg.language_prefixes = {{"en", {4}}, {"de", {4}}};
+        TokenizerData lang_td;
+        lang_td.pieces = {"<pad>", "</s>", "<s>", "<unk>", "<|en|>"};
+        lang_td.types = {1, 1, 1, 2, 0};
+        check_throws([&] { validate_runtime_and_tokenizer(mismatched_cfg, lang_td); },
+                     "reject language prefix starting with mismatched tag");
+        RuntimeConfig shifted_cutoff = cfg;
+        shifted_cutoff.ref_base = 6;
+        shifted_cutoff.lang_tag_start = 5;
+        shifted_cutoff.language_prefixes = {{"en", {4}}};
+        TokenizerData shifted_td;
+        shifted_td.pieces = {"<pad>", "</s>", "<s>", "<unk>", "<|en|>", "<|de|>"};
+        shifted_td.types = {1, 1, 1, 2, 0, 0};
+        check_throws([&] { validate_runtime_and_tokenizer(shifted_cutoff, shifted_td); },
+                     "reject lang_tag_start mismatched with English prefix tag");
+    }
+    check_throws(
+        [&] {
+            (void)parse_runtime_config(
+                to_bytes(replace_once(base, "\"default_conf\": 0.3", "\"default_conf\": 1e100")));
+        },
+        "reject out-of-range finite double probability");
     check_throws(
         [&] { (void)parse_runtime_config(to_bytes(replace_once(base, "[3, 7]", "[7, 3]"))); },
         "reject out-of-order engram_sites");
@@ -489,10 +537,10 @@ void test_bundle_json_and_engine_validation() {
                 {"next_prev_ev", {2, 9, 512}, DType::kFloat32}};
     validate_engines(enc, kv, dec, cfg);
 
-    // Reversed tensor direction (cross_key declared as input instead of output) must fail
+    // Reversed tensor direction (swap encoder_memory input with cross_key output, preserving both
+    // counts)
     FakeModule bad_kv = kv;
-    bad_kv.ins.push_back(bad_kv.outs[0]);
-    bad_kv.outs.erase(bad_kv.outs.begin());
+    std::swap(bad_kv.ins[0], bad_kv.outs[0]);
     check_throws([&] { validate_engines(enc, bad_kv, dec, cfg); },
                  "reject reversed tensor direction on cross_kv");
 

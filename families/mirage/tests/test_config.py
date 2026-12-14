@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 import struct
 from pathlib import Path
 
@@ -119,9 +120,7 @@ def test_fwht_and_walsh_folding_equivalence() -> None:
     win_h = np.lib.stride_tricks.sliding_window_view(np.pad(h_ref, ((0, 0), (32, 32))), 65, axis=1)
     out_ref = np.einsum("tdk,dk->td", win_h, o_w) @ walsh.astype(np.float32).T
 
-    mg = (graph.band_matrix(g_w) @ walsh).astype(np.float32)
-    mv = (graph.band_matrix(v_w) @ walsh).astype(np.float32)
-    mo = (walsh @ graph.band_matrix(o_w)).astype(np.float32)
+    mg, mv, mo = graph.fold_hconv_glu_weights(g_w, v_w, o_w, walsh)
     out_folded = ((x @ mg.T + g_b) * (x @ mv.T)) @ mo.T
     np.testing.assert_allclose(out_folded, out_ref, atol=2e-5)
 
@@ -200,9 +199,43 @@ def test_runtime_config_matches_native_buffer_limit(tmp_path: Path) -> None:
     _write_config(tmp_path, _valid_config_dict())
     cfg = config.resolve(tmp_path)
     tok = cact.MirageTokenizer(
-        pieces=("<pad>", "</s>", "<s>", "<unk>", "<|en|>", "<|de|>", "<|fr|>", "<|es|>", "<|it|>", "<|nl|>", "<|pl|>", "<think>", "lang:", " ", "en", "de", "fr", "es", "it", "nl", "pl"),
-        scores=(0.0,) * 21,
-        types=(1, 1, 1, 2) + (0,) * 17,
+        pieces=(
+            "<pad>",
+            "</s>",
+            "<s>",
+            "<unk>",
+            "<|en|>",
+            "<|de|>",
+            "<|fr|>",
+            "<|es|>",
+            "<|it|>",
+            "<|nl|>",
+            "<|pl|>",
+            "<think>",
+            "lang",
+            ":",
+            "\u2581",
+            "en",
+            "de",
+            "fr",
+            "es",
+            "it",
+            "nl",
+            "pl",
+            "\u2581en",
+            "\u2581de",
+            "\u2581fr",
+            "\u2581es",
+            "\u2581it",
+            "\u2581nl",
+            "\u2581pl",
+            "l",
+            "a",
+            "n",
+            "g",
+        ),
+        scores=(0.0,) * 33,
+        types=(1, 1, 1, 2) + (0,) * 7 + (3,) + (0,) * 21,
         pad_id=0,
         eos_id=1,
         bos_id=2,
@@ -220,12 +253,37 @@ def test_runtime_config_matches_native_buffer_limit(tmp_path: Path) -> None:
     }
 
     # Exact native limit (1 << 30 elements) must be accepted; exceeding it must fail.
-    at_limit_cfg = config.MirageConfig(**{**cfg.__dict__, "dec_layers": 1024, "dec_kv_heads": 2, "dec_v_dim": 64})
-    res = model._runtime_config(at_limit_cfg, archive, 8192, "fp32")
-    assert res["max_sequence_length"] == 8192
-    over_limit_cfg = config.MirageConfig(**{**cfg.__dict__, "dec_layers": 1025, "dec_kv_heads": 2, "dec_v_dim": 64})
+    at_limit_cfg = config.MirageConfig(**{**cfg.__dict__, "dec_layers": 256, "dec_kv_heads": 2, "dec_v_dim": 64})
+    res = model._runtime_config(at_limit_cfg, archive, 32768, "fp32")
+    assert res["max_sequence_length"] == 32768
+    assert all(tok.unk_id not in ids for ids in res["language_prefixes"].values())
     with pytest.raises(ValueError, match="exceeds runtime limit"):
-        model._runtime_config(over_limit_cfg, archive, 8192, "fp32")
+        model._runtime_config(at_limit_cfg, archive, 32769, "fp32")
+
+    # Tokenizer missing pieces for "<think>lang: en" emits unk_id and must be rejected.
+    broken_tok = cact.MirageTokenizer(
+        pieces=("<pad>", "</s>", "<s>", "<unk>", "<|en|>", "<|de|>", "<|fr|>", "<|es|>", "<|it|>", "<|nl|>", "<|pl|>"),
+        scores=(0.0,) * 11,
+        types=(1, 1, 1, 2) + (0,) * 7,
+        pad_id=0,
+        eos_id=1,
+        bos_id=2,
+        unk_id=3,
+        add_dummy_prefix=False,
+        byte_fallback=False,
+    )
+    broken_archive = object.__new__(cact.CactArchive)
+    broken_archive.tokenizer = broken_tok
+    broken_archive._records = {
+        ("embedding/embedding", None): (
+            cact.CactRecord(
+                cact._DTYPE_FP16, (broken_tok.size + cfg.max_slots, cfg.dim), 0, 0, 0, 0
+            ),
+            "",
+        )
+    }
+    with pytest.raises(ValueError, match="unknown token ID"):
+        model._runtime_config(cfg, broken_archive, 512, "fp32")
 
 
 def test_config_rejects_duplicate_keys_and_large_rope_base_stays_finite(tmp_path: Path) -> None:
@@ -234,10 +292,20 @@ def test_config_rejects_duplicate_keys_and_large_rope_base_stays_finite(tmp_path
     with pytest.raises(ValueError, match="duplicate key"):
         config.resolve(tmp_path)
 
-    # Large finite theta such as 1e40 must match between config validation and table generation.
-    cos1d, sin1d = model._rope1d_tables(16, 48, 1e40)
+    # Large finite theta such as 1e40 must resolve cleanly and stay finite in table generation.
+    large_cfg = _valid_config_dict()
+    large_cfg["architecture"]["rope"] = 1e40
+    resolved = config.resolve(_write_config(tmp_path, large_cfg))
+    cos1d, sin1d = model._rope1d_tables(16, 48, resolved.dec_rope_theta)
     assert np.all(np.isfinite(cos1d)) and np.all(np.isfinite(sin1d))
     assert not np.all(sin1d[:, 1:] == 0.0)
+
+
+def test_stable_sigmoid_handles_extreme_negative_and_positive_gates() -> None:
+    assert model._stable_sigmoid(0.0) == 0.5
+    assert model._stable_sigmoid(-1000.0) == 0.0
+    assert model._stable_sigmoid(1000.0) == 1.0
+    assert math.isclose(model._stable_sigmoid(-2.0), 1.0 / (1.0 + math.exp(2.0)), rel_tol=1e-12)
 
 
 def test_config_rejects_head_register_engram_and_rope_constraints(tmp_path: Path) -> None:
@@ -398,16 +466,68 @@ def test_reference_rope_large_theta_and_fp32_norm_box() -> None:
     assert len(props) == 1
     assert all(edge == float(np.float32(edge)) for edge in props[0]["norm_box"])
 
+    # Double-precision edge rounding must match C++ proposals.cpp: one ULP below 1.0
+    # rounds to 0.0625 in FP32 norm_box, while double precision keeps bbox[0] at 62.
+    tie_det = np.full((64, 64, 10), -10.0, dtype=np.float32)
+    tie_det[4, 4, 0] = 5.0
+    tie_det[4, 4, 2] = 2.0
+    tie_det[4, 4, 3] = 2.0
+    tie_det[4, 4, 6] = np.nextafter(np.float32(1.0), np.float32(0.0))
+    tie_det[4, 4, 7] = 1.0
+    tie_props = ref._proposals(tie_det, lb, 0, 0.3, 64)
+    assert len(tie_props) == 1
+    assert tie_props[0]["norm_box"][0] == float(np.float32(0.0625))
+    assert tie_props[0]["bbox"][0] == 62 and tie_props[0]["bbox"][1] == 63
 
-def test_reference_proposals_reject_non_finite() -> None:
+
+def test_reference_proposals_reject_non_finite_and_skip_extreme_negative() -> None:
     ref = object.__new__(reference.MirageReference)
+    lb = {"lb_h": 512, "lb_w": 512, "orig_w": 512, "orig_h": 512, "sx": 1.0, "sy": 1.0}
+    det_low = np.full((64, 64, 10), -1000.0, dtype=np.float32)
+    assert ref._proposals(det_low, lb, 0, 0.3, 64) == []
+
     det = np.zeros((64, 64, 10), dtype=np.float32)
     det[0, 0, 0] = np.nan
-    lb = {"lb_h": 512, "lb_w": 512, "orig_w": 512, "orig_h": 512, "sx": 1.0, "sy": 1.0}
     with pytest.raises(ValueError, match="non-finite"):
         ref._proposals(det, lb, 0, 0.3, 64)
     with pytest.raises(KeyError, match="missing pinned upstream golden"):
         reference.verify_upstream_golden("data/unknown.png", "en", "anything")
+
+    # Swapping two grounded entity boxes must fail the upstream golden check.
+    swapped = (
+        "white sedan mountain type=sedan\n"
+        "E1 cloud @sky *[8,29,994,392]\n"
+        "E2 mountain @background *[14,27,909,350]\n"
+        "E4 shrub @roadside *[0,419,43,503]\n"
+        "E5 car @center *[427,277,930,906]\n"
+    )
+    with pytest.raises(AssertionError, match="E1 cloud @sky"):
+        reference.verify_upstream_golden("data/test_img.jpeg", "en", swapped)
+
+
+def test_reference_generate_validates_explicit_max_new_tokens(tmp_path: Path) -> None:
+    _write_config(tmp_path, _valid_config_dict())
+    cfg = config.resolve(tmp_path)
+    tok = cact.MirageTokenizer(
+        pieces=("<pad>", "</s>", "<s>", "<unk>", "<|en|>", "<think>", "lang", ":", "\u2581", "en", "\u2581en"),
+        scores=(0.0,) * 11,
+        types=(1, 1, 1, 2, 0, 3, 0, 0, 0, 0, 0),
+        pad_id=0,
+        eos_id=1,
+        bos_id=2,
+        unk_id=3,
+        add_dummy_prefix=False,
+        byte_fallback=False,
+    )
+    ref = object.__new__(reference.MirageReference)
+    ref.cfg = config.MirageConfig(**{**cfg.__dict__, "max_seq_len": 16})
+    ref.tokenizer = tok
+    with pytest.raises(ValueError, match="max_new_tokens must be in"):
+        ref.generate(tmp_path / "unused.png", language="en", max_new_tokens=16)
+    with pytest.raises(ValueError, match="max_new_tokens must be in"):
+        ref.generate(tmp_path / "unused.png", language="en", max_new_tokens=0)
+    with pytest.raises(ValueError, match="max_new_tokens must be in"):
+        ref.generate(tmp_path / "unused.png", language="en", max_new_tokens=True)
 
 
 def test_e2e_selector_rejects_empty_intersection_and_marks_other_family() -> None:
@@ -427,6 +547,11 @@ def test_e2e_selector_rejects_empty_intersection_and_marks_other_family() -> Non
 
     names, enabled = common.selected_cases(FakeConfig(testcases=["unknown-case"]))
     assert enabled is True and names == [common.ELSEWHERE]
+
+    names_mixed, enabled_mixed = common.selected_cases(
+        FakeConfig(models=["other-family"], testcases=["mirage-fp23"])
+    )
+    assert enabled_mixed is True and names_mixed == [common.ELSEWHERE]
 
     names_other, enabled_other = common.selected_cases(FakeConfig(models=["other-family"]))
     assert enabled_other is True and names_other == []

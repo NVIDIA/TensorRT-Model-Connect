@@ -26,4 +26,12 @@ def test_mirage_archive_alone_is_claimed() -> None:
 def test_unrelated_checkpoints_are_not_claimed() -> None:
     for model_type in ("vit", "qwen2_vl", "trocr", "clip"):
         assert describe(ModelMetadata(config={"model_type": model_type}, model_index={})) is None
+        assert (
+            describe(
+                ModelMetadata(
+                    config={"model_type": model_type}, model_index={}, files=("mirage.cact",)
+                )
+            )
+            is None
+        )
     assert describe(ModelMetadata(config={}, model_index={}, files=("model.safetensors",))) is None

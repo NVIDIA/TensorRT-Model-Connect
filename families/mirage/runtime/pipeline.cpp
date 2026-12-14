@@ -47,6 +47,33 @@ void check_cuda(cudaError_t status, const char* what) {
         throw std::runtime_error(std::string("mirage ") + what + ": " + cudaGetErrorString(status));
 }
 
+class ScopedCudaDevice {
+  public:
+    explicit ScopedCudaDevice(int target_device) {
+        if (target_device < 0)
+            return;
+        int previous = -1;
+        check_cuda(cudaGetDevice(&previous), "querying caller CUDA device");
+        if (previous != target_device) {
+            check_cuda(cudaSetDevice(target_device), "selecting engine CUDA device");
+            previous_device_ = previous;
+            switched_ = true;
+        }
+    }
+
+    ~ScopedCudaDevice() noexcept {
+        if (switched_)
+            (void)cudaSetDevice(previous_device_);
+    }
+
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+
+  private:
+    int previous_device_{-1};
+    bool switched_{false};
+};
+
 DeviceTensor device_zeros(std::vector<int64_t> shape, DType dtype) {
     auto tensor = DeviceTensor::zeros(std::move(shape), dtype, nullptr);
     if (!tensor.ok())
@@ -152,26 +179,27 @@ parse_request(const internal::ImagesTextToTextRequest& request,
               const std::unordered_map<std::string, std::vector<std::int32_t>>& language_prefixes) {
     if (!request.tools.empty())
         throw std::invalid_argument("mirage takes no tools");
+    if (request.messages.size() != 1)
+        throw std::invalid_argument("mirage reads one user message; other roles are not used");
     const internal::ImageView* image = nullptr;
     std::string combined_text;
-    for (const auto& message : request.messages) {
-        if (message.role != internal::MessageRole::User)
-            throw std::invalid_argument("mirage reads one user message; other roles are not used");
-        for (const auto& part : message.parts) {
-            if (const auto* text = std::get_if<internal::TextPartView>(&part)) {
-                if (!text->text.empty()) {
-                    if (!combined_text.empty())
-                        combined_text.push_back(' ');
-                    combined_text.append(text->text.data(), text->text.size());
-                }
-            } else if (const auto* view = std::get_if<internal::ImageView>(&part)) {
-                if (image != nullptr)
-                    throw std::invalid_argument("mirage reads exactly one image per request");
-                image = view;
-            } else {
-                throw std::invalid_argument(
-                    "mirage accepts only an image and an optional language tag");
+    const auto& message = request.messages[0];
+    if (message.role != internal::MessageRole::User)
+        throw std::invalid_argument("mirage reads one user message; other roles are not used");
+    for (const auto& part : message.parts) {
+        if (const auto* text = std::get_if<internal::TextPartView>(&part)) {
+            if (!text->text.empty()) {
+                if (!combined_text.empty())
+                    combined_text.push_back(' ');
+                combined_text.append(text->text.data(), text->text.size());
             }
+        } else if (const auto* view = std::get_if<internal::ImageView>(&part)) {
+            if (image != nullptr)
+                throw std::invalid_argument("mirage reads exactly one image per request");
+            image = view;
+        } else {
+            throw std::invalid_argument(
+                "mirage accepts only an image and an optional language tag");
         }
     }
     if (image == nullptr)
@@ -221,10 +249,11 @@ std::int32_t greedy_allowed_token(const float* logits, const std::vector<std::ui
 MiragePipeline::MiragePipeline(RuntimeConfig config, std::unique_ptr<RuntimeBuffers> buffers,
                                std::unique_ptr<ITrtModule> encoder,
                                std::unique_ptr<ITrtModule> cross_kv,
-                               std::unique_ptr<ITrtModule> decoder, MirageDetokenizer detokenizer)
+                               std::unique_ptr<ITrtModule> decoder, MirageDetokenizer detokenizer,
+                               int device_id)
     : config_(std::move(config)), buffers_(std::move(buffers)), encoder_(std::move(encoder)),
       cross_kv_(std::move(cross_kv)), decoder_(std::move(decoder)),
-      detokenizer_(std::move(detokenizer)) {
+      detokenizer_(std::move(detokenizer)), device_id_(device_id) {
     if (!buffers_ || !encoder_ || !encoder_->ok() || !cross_kv_ || !cross_kv_->ok() || !decoder_ ||
         !decoder_->ok())
         throw std::runtime_error("mirage pipeline needs loaded engines and their buffers");
@@ -305,8 +334,10 @@ TextResult MiragePipeline::run(const internal::ImagesTextToTextRequest& request,
     if (unusable_)
         throw std::runtime_error(
             "mirage pipeline is unusable after a previous CUDA stream synchronization failure");
+    ScopedCudaDevice device_guard(device_id_);
     const auto prepared = Clock::now();
     bool gpu_submitted = false;
+    bool sync_failed = false;
     try {
         for (auto* buf : {&buffers_->cache_key, &buffers_->cache_value, &buffers_->prev_q,
                           &buffers_->prev_k, &buffers_->prev_v, &buffers_->prev_ev}) {
@@ -363,8 +394,11 @@ TextResult MiragePipeline::run(const internal::ImagesTextToTextRequest& request,
         kv_in["slot_ref_ids"] = Tensor{memory_plan.slot_ref_ids.data(), {max_slots}, DType::kInt32};
         gpu_submitted = true;
         cross_kv_->forward(kv_in);
-        check_cuda(cudaStreamSynchronize(cross_kv_->stream()),
-                   "finishing cross-attention K/V projection");
+        if (const cudaError_t err = cudaStreamSynchronize(cross_kv_->stream());
+            err != cudaSuccess) {
+            sync_failed = true;
+            check_cuda(err, "finishing cross-attention K/V projection");
+        }
 
         // 4. Autoregressive prefix + decode
         std::vector<std::int32_t> history;
@@ -390,7 +424,10 @@ TextResult MiragePipeline::run(const internal::ImagesTextToTextRequest& request,
                                      memory_plan.allowed_vocab);
             ++position;
         }
-        check_cuda(cudaStreamSynchronize(decoder_->stream()), "finishing decode");
+        if (const cudaError_t err = cudaStreamSynchronize(decoder_->stream()); err != cudaSuccess) {
+            sync_failed = true;
+            check_cuda(err, "finishing decode");
+        }
         const auto finished = Clock::now();
 
         auto text = detokenizer_.decode(generated, config_.ref_base, memory_plan.ref_bboxes);
@@ -399,6 +436,8 @@ TextResult MiragePipeline::run(const internal::ImagesTextToTextRequest& request,
         result.setup_ms = milliseconds(started, preprocessed);
         return result;
     } catch (...) {
+        if (sync_failed || !encoder_->ok() || !cross_kv_->ok() || !decoder_->ok())
+            unusable_ = true;
         if (gpu_submitted) {
             const cudaError_t dec_sync = cudaStreamSynchronize(decoder_->stream());
             const cudaError_t kv_sync = cudaStreamSynchronize(cross_kv_->stream());

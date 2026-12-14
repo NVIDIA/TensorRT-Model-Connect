@@ -21,6 +21,7 @@ MLP. All neural weights live inside the three FP32 TensorRT plans.
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -44,6 +45,16 @@ _TASK = "images_text_to_text"
 _PRECISION = "fp32"
 _DEFAULT_CONF = 0.3
 _DEFAULT_TEXT_CONF = 0.3
+
+
+def _stable_sigmoid(value: float) -> float:
+    """Overflow-safe scalar sigmoid preserving sigmoid(0) == 0.5."""
+    if value >= 0.0:
+        return 1.0 / (1.0 + math.exp(-value))
+    exp_val = math.exp(value)
+    return exp_val / (1.0 + exp_val)
+
+
 _UNUSED_ARCHIVE_PREFIXES = (
     "vision_meta",
     "pe_gate",
@@ -306,7 +317,7 @@ def build_encoder_engine(archive: cact_module.CactArchive, cfg: MirageConfig,
             archive.tensor(p + "post_attn_norm/scale"),
             axis=-1,
         )
-        gate_scalar = float(1.0 / (1.0 + math.exp(-float(archive.tensor(p + "attn_gate").reshape(-1)[0]))))
+        gate_scalar = _stable_sigmoid(float(archive.tensor(p + "attn_gate").reshape(-1)[0]))
         z = g.add_sum(
             network,
             z,
@@ -767,7 +778,7 @@ def build_decoder_engine(archive: cact_module.CactArchive, cfg: MirageConfig, ca
             archive.tensor("dec/post_attn_norm/scale", layer),
             axis=-1,
         )
-        ag_scalar = float(1.0 / (1.0 + math.exp(-float(archive.tensor("dec/attn_gate", layer).reshape(-1)[0]))))
+        ag_scalar = _stable_sigmoid(float(archive.tensor("dec/attn_gate", layer).reshape(-1)[0]))
         x = g.add_sum(network, x, g.add_prod(network, sa_out, g.add_scalar(network, 2, ag_scalar)))
 
         # Visual cross-attention
@@ -796,7 +807,7 @@ def build_decoder_engine(archive: cact_module.CactArchive, cfg: MirageConfig, ca
             archive.tensor("dec/post_cross_norm/scale", layer),
             axis=-1,
         )
-        cg_scalar = float(1.0 / (1.0 + math.exp(-float(archive.tensor("dec/cross_gate", layer).reshape(-1)[0]))))
+        cg_scalar = _stable_sigmoid(float(archive.tensor("dec/cross_gate", layer).reshape(-1)[0]))
         x = g.add_sum(network, x, g.add_prod(network, c_out, g.add_scalar(network, 2, cg_scalar)))
 
         # Learned Hadamard MLP
@@ -914,6 +925,14 @@ def _runtime_config(cfg: MirageConfig, archive: cact_module.CactArchive, capacit
             )
         if any(not 0 <= tid < ref_base for tid in prefix):
             raise ValueError(f"mirage prefix for {lang!r} contains out-of-range token ID")
+        if tok.unk_id in prefix:
+            raise ValueError(
+                f"mirage prefix for {lang!r} contains unknown token ID {tok.unk_id}"
+            )
+        if prefix[0] < lang_tag_start:
+            raise ValueError(
+                f"mirage language tag {prefix[0]} for {lang!r} falls below lang_tag_start={lang_tag_start}"
+            )
         language_prefixes[lang] = prefix
 
     return {
@@ -949,6 +968,19 @@ def _runtime_config(cfg: MirageConfig, archive: cact_module.CactArchive, capacit
         "default_text_conf": _DEFAULT_TEXT_CONF,
         "language_prefixes": language_prefixes,
     }
+
+
+_MAX_RUNTIME_JSON_BYTES = 1 << 20
+_MAX_TOKENIZER_JSON_BYTES = 16 << 20
+
+
+def _serialize_json_section(payload: dict[str, object], name: str, max_bytes: int) -> bytes:
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > max_bytes:
+        raise ValueError(
+            f"mirage {name} size {len(encoded)} bytes exceeds runtime limit {max_bytes}"
+        )
+    return encoded
 
 
 def build(request, writer) -> None:
@@ -1007,6 +1039,12 @@ def build(request, writer) -> None:
         raise FileNotFoundError(f"mirage weight archive is missing: {archive_path}")
     with cact_module.CactArchive(archive_path, cfg) as archive:
         runtime_cfg = _runtime_config(cfg, archive, capacity, precision)
+        runtime_bytes = _serialize_json_section(
+            runtime_cfg, "runtime.json", _MAX_RUNTIME_JSON_BYTES
+        )
+        tokenizer_bytes = _serialize_json_section(
+            archive.tokenizer.to_json(), "tokenizer.json", _MAX_TOKENIZER_JSON_BYTES
+        )
         _validate_permutation(archive.tensor("hada_perm1"), cfg.dim, "hada_perm1")
         _validate_permutation(archive.tensor("hada_perm2"), cfg.dim, "hada_perm2")
 
@@ -1015,11 +1053,10 @@ def build(request, writer) -> None:
         cross_kv_plan = build_cross_kv_engine(archive, cfg, verbose=verbose)
         decoder_plan = build_decoder_engine(archive, cfg, capacity, verbose=verbose)
         archive.check_all_used(ignored_prefixes=_UNUSED_ARCHIVE_PREFIXES)
-        tokenizer_json = archive.tokenizer.to_json()
 
     writer.set_header(family="mirage", task=request.task, backend=request.backend)
     writer.add_bytes("encoder.plan", encoder_plan)
     writer.add_bytes("cross_kv.plan", cross_kv_plan)
     writer.add_bytes("decoder.plan", decoder_plan)
-    writer.add_json("runtime.json", runtime_cfg)
-    writer.add_json("tokenizer.json", tokenizer_json)
+    writer.add_bytes("runtime.json", runtime_bytes)
+    writer.add_bytes("tokenizer.json", tokenizer_bytes)

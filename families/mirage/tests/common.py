@@ -74,7 +74,7 @@ def selected_cases(config) -> tuple[list[str], bool]:
             f"{FAMILY} E2E selectors matched no case "
             f"(models={sorted(model_filters)}, testcases={sorted(testcase_filters)})"
         )
-    if testcase_filters and not model_filters:
+    if testcase_filters:
         return [ELSEWHERE], True
     return [], True
 

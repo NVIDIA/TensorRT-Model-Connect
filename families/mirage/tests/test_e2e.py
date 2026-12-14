@@ -323,9 +323,17 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
     require_known_case(case_name, request)
     _, manifest, case = CASES[case_name]
     checkpoint = model_dir(manifest["hf_id"], manifest.get("hf_revision"))
+    local_override = bool(os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR"))
+    requested_rev = manifest.get("hf_revision")
     record_evidence(
         "checkpoint",
-        {"hf_id": manifest["hf_id"], "hf_revision": manifest.get("hf_revision")},
+        {
+            "hf_id": manifest["hf_id"],
+            "requested_hf_revision": requested_rev,
+            "hf_revision": None if local_override else requested_rev,
+            "local_override": local_override,
+            "revision_verified": not local_override,
+        },
     )
     binary, runtime_root = _runtime()
     bundle = tmp_path / manifest["bundle"]
@@ -348,7 +356,7 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
         )
         with evidence_stage("reference"):
             ref_ids, ref_text, ref_bboxes = reference.generate(
-                image, language="en", max_new_tokens=capacity - 16
+                image, language="en", capacity=capacity
             )
         assert ref_ids and ref_ids[-1] == eos_id, f"reference did not terminate on {raw}"
         with evidence_stage("native"):
@@ -369,11 +377,23 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
             primary_image, input_images, input_requests, native_entries, reference_entries, views
         )
         with evidence_stage("compare"):
-            assert native_ids == ref_ids, f"{raw}: native {native_ids[:32]} vs ref {ref_ids[:32]}"
-            max_diff, min_iou = _compare_cli_text(native_text, ref_text, image)
             max_allowed = 2 if image.suffix.lower() in {".jpg", ".jpeg"} else 0
-            verify_upstream_golden(raw, "en", ref_text)
-            verify_upstream_golden(raw, "en", native_text)
+            text_error: Exception | None = None
+            max_diff, min_iou = 1000, 0.0
+            try:
+                max_diff, min_iou = _compare_cli_text(native_text, ref_text, image)
+            except Exception as exc:
+                text_error = exc
+            ref_golden_err: Exception | None = None
+            try:
+                verify_upstream_golden(raw, "en", ref_text)
+            except Exception as exc:
+                ref_golden_err = exc
+            native_golden_err: Exception | None = None
+            try:
+                verify_upstream_golden(raw, "en", native_text)
+            except Exception as exc:
+                native_golden_err = exc
             _record_comparison(
                 tmp_path,
                 tag=f"cli_{image.stem}",
@@ -390,22 +410,29 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
                         "name": "upstream_golden_reference",
                         "label": "Reference matches pinned upstream libcactus golden",
                         "scope": "independent_reference",
-                        "actual": 1.0,
+                        "actual": 1.0 if ref_golden_err is None else 0.0,
                         "operator": "==",
                         "expected": 1.0,
-                        "passed": True,
+                        "passed": ref_golden_err is None,
                     },
                     {
                         "name": "upstream_golden_native",
                         "label": "Native matches pinned upstream libcactus golden",
                         "scope": "independent_reference",
-                        "actual": 1.0,
+                        "actual": 1.0 if native_golden_err is None else 0.0,
                         "operator": "==",
                         "expected": 1.0,
-                        "passed": True,
+                        "passed": native_golden_err is None,
                     },
                 ],
             )
+            assert native_ids == ref_ids, f"{raw}: native {native_ids[:32]} vs ref {ref_ids[:32]}"
+            if text_error is not None:
+                raise text_error
+            if ref_golden_err is not None:
+                raise ref_golden_err
+            if native_golden_err is not None:
+                raise native_golden_err
         expected[raw] = (ref_ids, ref_text, ref_bboxes)
         print(
             f"{FAMILY} {raw}: {len(native_ids)} tokens, max_box_diff={max_diff}, "
@@ -628,7 +655,7 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
     )
     refused = _cli(binary, runtime_root, bundle, lim_img, prompt=bad_prompt)
     diag = (refused.stderr + refused.stdout).strip()
-    rejected = refused.returncode != 0 and "supported language code" in diag
+    rejected = refused.returncode > 0 and "supported language code" in diag
     diag_file = tmp_path / "cli_unsupported_prompt_diag.txt"
     diag_file.write_text(diag, encoding="utf-8")
     _flush_evidence(
@@ -654,5 +681,7 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
             ],
         },
     )
-    assert refused.returncode != 0
-    assert "supported language code" in diag
+    assert rejected, (
+        f"expected positive error exit with supported-language diagnostic, "
+        f"got rc={refused.returncode}, diag={diag!r}"
+    )
