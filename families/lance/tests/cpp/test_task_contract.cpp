@@ -39,6 +39,8 @@ class Tokenizer final : public ITokenizer {
   public:
     std::size_t max_input_bytes_per_token() const noexcept override { return 10; }
     std::vector<std::int32_t> encode(const std::string& text) const override {
+        if (text == "USER: <image>\n ASSISTANT:")
+            return {1, 6, 2};
         if (text == "USER: <image>\ncolor? ASSISTANT:")
             return {1, 6, 2};
         if (text == "prefix")
@@ -234,6 +236,15 @@ void exercise() {
     prep.num_image_pad_tokens = 1;
     prep.image_token_id = 6;
     prep.vision_output_dim = 2;
+    auto short_config = config;
+    short_config.primary_task = "text_continuation";
+    short_config.prefill_max_length = 3;
+    LancePipeline short_model(std::make_unique<Engine>(false), std::make_unique<Engine>(true),
+                              std::make_unique<State>(), short_config, prep, nullptr,
+                              std::make_shared<Tokenizer>());
+    const auto short_tasks = short_model.task_bindings();
+    check(short_tasks.size() == 1 && short_tasks.front().key.id == "text_continuation",
+          "a short text profile must not advertise an unusable image Task");
     LancePipeline model(std::move(decoder), std::move(vision), std::move(state), config, prep,
                         nullptr, std::make_shared<Tokenizer>());
     auto bindings = model.task_bindings();

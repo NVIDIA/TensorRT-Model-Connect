@@ -54,7 +54,12 @@ TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
 
 std::vector<internal::TaskInstance> LancePipeline::task_bindings() {
     std::vector<internal::TaskInstance> bindings;
-    if (vision_encoder_)
+    // A text-primary profile can be shorter than the fixed image prefix.
+    const bool text_primary = config_.primary_task == internal::ITextContinuation::kTask;
+    if (vision_encoder_ &&
+        (!text_primary ||
+         (tokenizer_ && tokenizer_->encode(lance_format_prompt("", vl_preprocess_)).size() <
+                            static_cast<std::size_t>(config_.prefill_max_length))))
         bindings.push_back(internal::bind<internal::IImagesTextToText>(*this, fields_));
     bindings.push_back(internal::bind<internal::ITextContinuation>(*this, fields_));
     return bindings;

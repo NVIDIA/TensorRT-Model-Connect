@@ -102,3 +102,24 @@ def test_vl_config_matches_official_x2t_image_framing() -> None:
         "{prompt}<|im_end|>\n"
         "<|im_start|>assistant\n"
     )
+
+
+def test_default_image_context_fits_the_framed_grid():
+    request = SimpleNamespace(task="images_text_to_text", max_sequence_length=None)
+    capacity = model_module._sequence_length(request, 4096)
+    assert capacity == 384
+    config = SimpleNamespace(raw={"vision_config": {}}, hidden_size=2048)
+    vl = model_module._LanceModel().get_vl_config(config)
+
+    def encode(prompt):
+        assert prompt.count("<|video_pad|>") == 256
+        return [1, 2] + [vl["image_token_id"]] * 256 + [3, 4]
+
+    tokenizer = SimpleNamespace(encode=encode)
+    model_module._validate_image_context(tokenizer, vl, capacity)
+    for length in (256, 260):
+        with pytest.raises(ValueError, match="image prompt"):
+            model_module._validate_image_context(tokenizer, vl, length)
+    model_module._validate_image_context(tokenizer, vl, 261)
+    request.task = "text_continuation"
+    assert model_module._sequence_length(request, 4096) == 256

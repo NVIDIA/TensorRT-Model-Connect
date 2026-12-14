@@ -179,7 +179,29 @@ def _load_lance_vision_weights(model_dir: str) -> WeightDict:
     return weights
 
 
-def _tokenizer_runtime_contract(model_dir: Path) -> dict[str, object]:
+def _sequence_length(request, position_limit: int) -> int:
+    default = 256 if request.task == "text_continuation" else 384
+    length = request.max_sequence_length
+    length = min(default, position_limit) if length is None else int(length)
+    if not 1 <= length <= position_limit:
+        raise ValueError("Lance sequence length must fit the checkpoint context")
+    return length
+
+
+def _validate_image_context(tokenizer, vl: dict, capacity: int) -> None:
+    prompt = vl["vl_prompt_template"].format(
+        image_pads=vl["image_token_str"] * vl["num_image_pad_tokens"], prompt=""
+    )
+    prefix = tokenizer.encode(prompt)
+    if prefix.count(vl["image_token_id"]) != vl["num_image_pad_tokens"]:
+        raise ValueError("Lance tokenizer must preserve the image placeholders")
+    if len(prefix) >= capacity:
+        raise ValueError("Lance sequence length must fit the image prompt and a generated token")
+
+
+def _tokenizer_runtime_contract(
+    model_dir: Path, *, image_profile: tuple[dict, int] | None = None
+) -> dict[str, object]:
     """Resolve this family's exact native-tokenizer framing."""
 
     from transformers import AutoConfig, AutoTokenizer
@@ -202,6 +224,8 @@ def _tokenizer_runtime_contract(model_dir: Path) -> dict[str, object]:
         trust_remote_code=True,
         use_fast=True,
     )
+    if image_profile is not None:
+        _validate_image_context(tokenizer, *image_profile)
     default_ids = list(tokenizer.encode("hello"))
     plain_ids = list(tokenizer.encode("hello", add_special_tokens=False))
     if default_ids == plain_ids:
@@ -272,9 +296,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if quantized and precision != "bf16":
         # Down-projection inputs reach 1e5 (massive activations), above the fp16 range.
         raise NotImplementedError("Lance fp8 quantization requires precision bf16")
-    max_length = int(request.max_sequence_length or min(config.max_position_embeddings, 256))
+    max_length = _sequence_length(request, config.max_position_embeddings)
     config.raw["_model_dir"] = str(llm_dir)
     model = _LanceModel()
+    vl = model.get_vl_config(config) or {}
+    if not vl:
+        raise ValueError("Lance requires vision configuration")
+    tokenizer_contract = _tokenizer_runtime_contract(
+        llm_dir, image_profile=None if request.task == "text_continuation" else (vl, max_length)
+    )
     weights = model.load_weights(str(llm_dir), config)
     quant_ctx = None
     if quantized:
@@ -308,7 +338,6 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     )
     if vision is None:
         raise RuntimeError("Lance vision build returned no engine")
-    vl = model.get_vl_config(config) or {}
     runtime = {
         "tensor_parallel_size": 1,
         "num_layers": config.num_hidden_layers,
@@ -331,7 +360,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     writer.add_bytes("engine.plan", decode)
     writer.add_bytes("prefill.plan", prefill)
     writer.add_bytes("vision.plan", vision)
-    runtime.update(_tokenizer_runtime_contract(llm_dir))
+    runtime.update(tokenizer_contract)
     writer.add_json("runtime.json", runtime)
     for filename in (
         "tokenizer.json",
