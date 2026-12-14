@@ -48,6 +48,8 @@ inline trt_edgellm::rt::LLMGenerationRequest make_task_request(const internal::T
     trt_edgellm::rt::LLMGenerationRequest request{};
     request.requests.resize(1);
     if (const auto* text = std::get_if<std::string_view>(&source)) {
+        if (text->size() > kMaxRawPrefixBytes)
+            throw std::invalid_argument("Mistral raw prefix exceeds 256 KiB");
         if (!text->empty() && !text->data())
             throw std::invalid_argument("Mistral Edge text storage is missing");
         auto& message = request.requests.front().messages.emplace_back();

@@ -11,6 +11,7 @@
 #include <limits>
 
 namespace trtmc::mistral {
+inline constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
 inline Span<const internal::ConfigField> task_fields(bool native) {
     using internal::ConfigField;
     using internal::ConfigKind;
@@ -72,8 +73,10 @@ inline TextGenerationConfig task_config(internal::ConfigView supplied, bool nati
     config.top_k = integer("top_k");
     config.temperature = number("temperature", std::numeric_limits<float>::max());
     config.top_p = number("top_p", 1.0);
-    config.text_generation_mode =
-        *internal::config_get<std::string_view>(supplied, fields, "generation_mode");
+    const auto mode = *internal::config_get<std::string_view>(supplied, fields, "generation_mode");
+    if (mode.size() > std::string_view{"autoregressive"}.size())
+        throw internal::ConfigError("Mistral unsupported generation mode");
+    config.text_generation_mode = mode;
     config.use_chat_template = *internal::config_get<bool>(supplied, fields, "use_chat_template");
     config.enable_thinking = *internal::config_get<bool>(supplied, fields, "enable_thinking");
     if (native) {

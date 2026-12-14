@@ -29,6 +29,8 @@ class TestTokenizer final : public trtmc::ITokenizer {
     mutable std::string seen;
     bool answer = false;
     std::vector<int32_t> encode(const std::string& prompt) const override {
+        if (prompt.size() > 256 * 1024)
+            throw std::runtime_error("oversized prefix reached tokenization");
         seen = prompt;
         if (prompt.rfind("[INST]", 0) == 0)
             return {2, 2, 3};
@@ -243,6 +245,18 @@ void exercise_binding() {
     const std::int32_t prefix[] = {2, 3};
     const auto ids = trtmc::Span<const std::int32_t>{prefix};
     const trtmc::internal::ConfigEntry chat{"use_chat_template", true};
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)task.run({std::string_view{oversized}}, {&chat, 1});
+        throw std::runtime_error("oversized raw prefix was accepted");
+    } catch (const std::invalid_argument&) {
+    }
+    const trtmc::internal::ConfigEntry long_mode{"generation_mode", std::string_view{oversized}};
+    try {
+        (void)task.run({std::string_view{"prefix"}}, {&long_mode, 1});
+        throw std::runtime_error("oversized mode was accepted");
+    } catch (const trtmc::internal::ConfigError&) {
+    }
     const auto first = task.run({std::string_view{"Hello"}}, {&chat, 1});
     require(tokenizer->seen == "[INST] Hello [/INST]" &&
                 first.token_ids == std::vector<int32_t>({4, 5}) && first.text == "45",
