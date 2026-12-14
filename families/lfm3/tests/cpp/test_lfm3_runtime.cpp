@@ -331,6 +331,12 @@ void test_pipeline_preserves_tokenizer_framing(cudaStream_t stream) {
     auto& task = *static_cast<Task*>(bindings.front().implementation);
     trtmc::internal::ConfigEntry config_fields[] = {
         {"max_new_tokens", std::int64_t{1}}, {"temperature", 0.0}, {"use_chat_template", true}};
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)task.run({std::string_view{oversized}}, config_fields);
+        throw std::runtime_error("oversized raw prefix accepted");
+    } catch (const std::invalid_argument&) {
+    }
     (void)task.run({std::string_view{"Who are you?"}}, config_fields);
     const std::string expected = "<|startoftext|><|im_start|>user\nWho are you?<|im_end|>\n"
                                  "<|im_start|>assistant\n<think>";
@@ -372,11 +378,23 @@ void test_pipeline_preserves_tokenizer_framing(cudaStream_t stream) {
               sampled.token_ids ==
                   task.run({trtmc::Span<const int32_t>{source}}, sampling).token_ids,
           "seeded sampling honors the native zero top-p sentinel and resets each request");
+    const auto full_vocabulary = [&](std::int64_t top_k) {
+        const trtmc::internal::ConfigEntry controls[] = {{"max_new_tokens", std::int64_t{6}},
+                                                         {"top_k", top_k},
+                                                         {"seed", std::int64_t{42}},
+                                                         {"temperature", 0.8}};
+        return task.run({trtmc::Span<const int32_t>{source}}, controls).token_ids;
+    };
+    const auto all = full_vocabulary(0);
+    check(!all.empty() && full_vocabulary(-1) == all && full_vocabulary(INT32_MIN) == all,
+          "nonpositive native top-k must keep full-vocabulary sampling");
     const auto sampled_calls = trace->calls.size();
-    for (auto invalid_config : {trtmc::internal::ConfigEntry{"top_p", 1.0000000001},
-                                trtmc::internal::ConfigEntry{"repetition_penalty", 1.0e-100},
-                                trtmc::internal::ConfigEntry{"seed", int64_t{INT64_MAX}},
-                                trtmc::internal::ConfigEntry{"use_chat_template", true}}) {
+    for (auto invalid_config :
+         {trtmc::internal::ConfigEntry{"top_p", 1.0000000001},
+          trtmc::internal::ConfigEntry{"repetition_penalty", 1.0e-100},
+          trtmc::internal::ConfigEntry{"seed", int64_t{INT64_MAX}},
+          trtmc::internal::ConfigEntry{"generation_mode", std::string_view{oversized}},
+          trtmc::internal::ConfigEntry{"use_chat_template", true}}) {
         const trtmc::internal::ConfigEntry options[] = {{"max_new_tokens", int64_t{1}},
                                                         invalid_config};
         try {

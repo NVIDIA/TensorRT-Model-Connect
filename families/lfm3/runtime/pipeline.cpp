@@ -95,7 +95,7 @@ TextResult Lfm3TextGenerationPipeline::run(const internal::TextContinuationReque
         throw internal::ConfigError("LFM3 generation exceeds bundle capacity");
     if (!tokenizer_)
         throw std::runtime_error("LFM3 requires a tokenizer for generated text");
-    auto input_ids = text ? encode_prompt(std::string(*text), cfg)
+    auto input_ids = text ? encode_prompt(lfm3::checked_text(*text), cfg)
                           : lfm3::raw_prefix(std::get<Span<const std::int32_t>>(request.prefix),
                                              static_cast<std::size_t>(capacity - max_new_tokens),
                                              config_.vocab_size, cfg.use_chat_template);

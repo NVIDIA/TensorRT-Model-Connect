@@ -4,6 +4,8 @@ This family implements the native TensorRT graph and runtime for
 `LiquidAI/LFM3-1.7B`, pinned in the E2E manifest to revision
 `ac2586a34f1a1c03329dbdcdefabd8b6478ddaa7`.
 
+Raw prefixes are limited to 256 KiB. Native sampling accepts nonpositive `top_k` for an unrestricted vocabulary. The Edge provider requires a nonnegative cutoff.
+
 The initial scope is one request on one GPU, FP16 or BF16, with a fixed cache.
 Prefill processes each token in order to update convolution and attention state
 together. Sliding attention masks the full allocated KV cache; it does not reduce

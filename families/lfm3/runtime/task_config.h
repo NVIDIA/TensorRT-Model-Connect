@@ -17,7 +17,8 @@ inline constexpr ConfigField generation_fields[] = {
     {"max_new_tokens", ConfigKind::I64, std::int64_t{128},
      "Target token limit; nonpositive selects 128."},
     {"temperature", ConfigKind::F64, 1.0, "Nonnegative sampling temperature."},
-    {"top_k", ConfigKind::I64, std::int64_t{1}, "Top-k cutoff; 1 selects greedy decoding."},
+    {"top_k", ConfigKind::I64, std::int64_t{1},
+     "Top-k cutoff. Native nonpositive values leave the vocabulary unrestricted."},
     {"top_p", ConfigKind::F64, 1.0, "Nucleus probability cutoff."},
     {"repetition_penalty", ConfigKind::F64, 1.0, "Positive token repetition penalty."},
     {"seed", ConfigKind::I64, std::int64_t{-1}, "Sampling seed; -1 selects the provider default."},
@@ -64,17 +65,24 @@ inline TextGenerationConfig generation_config(internal::ConfigView options,
     cfg.use_chat_template =
         internal::config_get<bool>(options, fields, "use_chat_template").value();
     cfg.enable_thinking = internal::config_get<bool>(options, fields, "enable_thinking").value();
-    cfg.text_generation_mode =
-        *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    if (mode != "auto" && mode != "autoregressive")
+        throw internal::ConfigError("LFM3 requires autoregressive generation");
+    cfg.text_generation_mode = mode;
     if (native) {
         cfg.min_p = number("min_p", 1.0);
         cfg.eos_token_id = config_integer(options, fields, "eos_token_id");
     }
-    if (cfg.top_k < 0 || (!native && (cfg.top_p == 0 || cfg.seed < -1)) ||
-        cfg.repetition_penalty <= 0 ||
-        (cfg.text_generation_mode != "auto" && cfg.text_generation_mode != "autoregressive"))
+    if ((!native && (cfg.top_k < 0 || cfg.top_p == 0 || cfg.seed < -1)) ||
+        cfg.repetition_penalty <= 0)
         throw internal::ConfigError("unsupported LFM3 sampling configuration");
     return cfg;
+}
+
+inline std::string checked_text(std::string_view text) {
+    if (text.size() > 256 * 1024 || (!text.empty() && !text.data()))
+        throw std::invalid_argument("LFM3 requires valid text up to 256 KiB");
+    return std::string(text);
 }
 
 inline std::vector<std::int32_t> raw_prefix(Span<const std::int32_t> ids, std::size_t limit,

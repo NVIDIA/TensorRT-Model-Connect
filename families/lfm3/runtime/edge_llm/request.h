@@ -22,7 +22,7 @@ inline trt_edgellm::rt::LLMGenerationRequest make_request(const internal::TextSo
     if (const auto* text = std::get_if<std::string_view>(&prefix)) {
         auto& message = request.requests.front().messages.emplace_back();
         message.role = "user";
-        message.contents.push_back({"text", std::string(*text)});
+        message.contents.push_back({"text", checked_text(*text)});
     } else {
         // The complete-network offload is qualified only for LFM3-1.7B's
         // 128000-token vocabulary. Empty messages select Edge's direct-ID path.
