@@ -136,6 +136,13 @@ has no known space identifier. Its vectors, pooling and normalization are still
 available; two empty identifiers do not imply cross-model compatibility. Families
 must not fabricate identifiers or require a hash just to compute an embedding.
 
+`AudioToAudio` in `trtmc/audio.hpp` converts one complete clip, for example in
+an audio reconstruction model. Pass a nonempty, finite, interleaved float PCM
+clip with an explicit sample rate and channel count. The result owns the
+converted PCM and reports its actual rate and channel count. The loaded family
+defines supported formats and any preprocessing. The C table is
+`trtmc_audio_to_audio_api_v1` in `trtmc/audio.h`.
+
 `PointsToEmbedding` takes one point cloud as row-major `[num_points, input_dim]`
 float32 values and returns the same embedding result. The C++ wrapper rejects a
 span that does not hold exactly `num_points * input_dim` floats; the C request
@@ -144,6 +151,19 @@ zero `input_dim`, a `num_points` beyond the uint32 range and a null pointer for
 a nonempty cloud. Which columns the model expects (for example XYZ plus color),
 which point counts it accepts and any normalization or sampling are the
 family's to define and validate.
+
+`TextVideoToTemporalSpan` in `trtmc/video.hpp` takes one clip, a nonempty text
+query and the original clip duration in seconds. Optional frame timestamps
+use the same clip-relative clock. The value returned by `run` contains
+`start_seconds` and `end_seconds`, both within the supplied duration. Core
+checks their order and range. The C table is declared in `trtmc/video.h`.
+
+`TextToMesh` in `trtmc/mesh.hpp` takes a text prompt and returns an owned
+triangle mesh. Its view exposes XYZ float32 triplets, zero-based vertex indices
+in triples and optional linear RGB float32 triplets in `[0,1]`. The result owns these
+arrays until it is released, even after the model is released. The loaded
+family defines the mesh coordinate frame and units. The C table is declared in
+`trtmc/mesh.h`.
 
 `SeriesToRegressionValues` consumes one `SeriesHistory` and returns finite
 predictions indexed by target, with optional target names and units. It has no
@@ -334,3 +354,11 @@ ordered span of `VideoFrameView` and a `TextGenerationConfig`, returning
 `TextResult`. Each frame carries RGB byte or float storage, an element count,
 height, width, and format. Frame limits, preprocessing, prompting, and model
 execution belong to the family.
+
+### Audio, video, and text embedding Task
+
+`IAudioVideoTextEmbedding` exposes `embed_text(text)` and
+`embed_audio_video(mono_samples, sample_rate, frames)`, returning `EmbeddingResult`.
+The media method takes a mono PCM span and ordered `VideoFrameView` values.
+Callers synchronize the inputs and select the frames. The family defines its
+supported profiles and handles preprocessing, hidden-state alignment, and model execution.

@@ -2,10 +2,12 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "trtmc/internal/mesh.h"
 #include "trtmc/internal/model.h"
 #include "trtmc/internal/point_cloud.h"
 #include "trtmc/runtime/family_factory.h"
 
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -43,8 +45,28 @@ class PointCloudModel final : public IModel, public IPointsToSemanticSegmentatio
   private:
     std::string mode_;
 };
+
+class MeshModel final : public IModel, public ITextToMesh {
+  public:
+    const char* task() const noexcept override { return ITextToMesh::kTask.data(); }
+    std::vector<TaskInstance> task_bindings() override { return {bind<ITextToMesh>(*this)}; }
+    TriangleMesh run(const TextToMeshRequest& request, ConfigView) override {
+        TriangleMesh result{{0, 0, 0, 1, 0, 0, 0, 1, 0}, {0, 1, 2}, {}};
+        if (request.prompt == "colored triangle")
+            result.vertex_rgb = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        if (request.prompt == "invalid index")
+            result.triangle_indices.back() = 3;
+        if (request.prompt == "invalid vertex")
+            result.vertices_xyz[0] = std::numeric_limits<float>::quiet_NaN();
+        if (request.prompt == "invalid colors")
+            result.vertex_rgb = {1, 0, 0};
+        return result;
+    }
+};
 } // namespace
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task == ITextToMesh::kTask)
+        return new MeshModel();
     return new PointCloudModel(context.reader.info().task);
 }

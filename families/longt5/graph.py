@@ -91,6 +91,39 @@ class Graph:
             self.fp8_input(value, scale), self.fp8_weight(prefix), transpose_rhs=True
         )
 
+    def linear_group(self, value, prefixes):
+        """Run sibling projections on ``value``, merging FP8 projections that share
+        the same effective activation scale into one per-row FP8 MatMul + slices.
+
+        Preserves exact per-row weight quantization and keeps BF16 (``None``) or
+        differently scaled projections unmerged (avoids NVBug 7227492).
+        """
+        outputs = {}
+        fp8_by_scale = {}
+        for prefix in prefixes:
+            scale = self.fp8_scales.get(prefix)
+            if scale is None:
+                outputs[prefix] = self.linear(value, prefix)
+            else:
+                fp8_by_scale.setdefault(scale, []).append(prefix)
+        for scale, group in fp8_by_scale.items():
+            if len(group) == 1:
+                outputs[group[0]] = self.linear(value, group[0])
+                continue
+            combined = np.concatenate([self.weights[f"{p}.weight"] for p in group], axis=0)
+            merged = self.matmul(
+                self.fp8_input(value, scale), self._fp8_weight_tensor(combined), transpose_rhs=True
+            )
+            rows = value.shape[0]
+            offset = 0
+            for prefix in group:
+                width = self.weights[f"{prefix}.weight"].shape[0]
+                outputs[prefix] = self.network.add_slice(
+                    merged, (0, offset), (rows, width), (1, 1)
+                ).get_output(0)
+                offset += width
+        return [outputs[prefix] for prefix in prefixes]
+
     def fp8_input(self, value, scale):
         """Quantize -> Dequantize of a GEMM input; projections of one input share it."""
         key = (value.name, scale)
@@ -102,11 +135,11 @@ class Graph:
             ).get_output(0)
         return self.quantized_inputs[key]
 
-    def fp8_weight(self, prefix):
+    def _fp8_weight_tensor(self, array):
         """FP8 weight with one scale per output row, dequantized to the work type."""
         from .quantization import quantize_fp8_weight
 
-        packed, row_scale = quantize_fp8_weight(self.weights[f"{prefix}.weight"])
+        packed, row_scale = quantize_fp8_weight(array)
         self.constants.append(packed)
         stored = self.network.add_constant(
             packed.shape, trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
@@ -116,6 +149,10 @@ class Graph:
         )
         dequantize.axis = 0
         return dequantize.get_output(0)
+
+    def fp8_weight(self, prefix):
+        """FP8 weight with one scale per output row, dequantized to the work type."""
+        return self._fp8_weight_tensor(self.weights[f"{prefix}.weight"])
 
     def concat(self, values, axis):
         layer = self.network.add_concatenation(values)
@@ -148,8 +185,9 @@ class Graph:
     def feed_forward(self, hidden, prefix):
         normalized = self.rms_norm(hidden, f"{prefix}.layer_norm")
         dense = f"{prefix}.DenseReluDense"
-        gates = self.gelu(self.linear(normalized, f"{dense}.wi_0"))
-        gated = self.product(gates, self.linear(normalized, f"{dense}.wi_1"))
+        wi_0, wi_1 = self.linear_group(normalized, [f"{dense}.wi_0", f"{dense}.wi_1"])
+        gates = self.gelu(wi_0)
+        gated = self.product(gates, wi_1)
         return self.sum(hidden, self.linear(gated, f"{dense}.wo"))
 
     def attend(self, queries, keys, values, bias, visible):

@@ -1,0 +1,17 @@
+{
+  "name": "ettin-decoder-150m",
+  "hf_id": "jhu-clsp/ettin-decoder-150m",
+  "hf_revision": "b099375cba8b9045a87a9e6ede0b7ab32fd2f571",
+  "family": "modernbert_decoder",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 192,
+  "bundle": "ettin-decoder-150m.bundle",
+  "testcases": [
+    {
+      "name": "ettin-decoder-150m",
+      "premerge": true
+    }
+  ]
+}

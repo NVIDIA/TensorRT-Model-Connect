@@ -313,7 +313,7 @@ int main(int argc, char** argv) {
         for (const std::string mode :
              {"all", "none", "bad_shape", "bad_future", "bad_av", "bad_actions", "unknown_time",
               "worker", "batch", "batch_bad_count", "batch_bad_shape", "batch_bad_future",
-              "batch_bad_av", "batch_bad_actions", "batch_fail", "batch_uniform"})
+              "batch_bad_av", "batch_bad_actions", "batch_fail", "batch_uniform", "temporal_span"})
             bundle(root / ("video_" + mode + ".bundle"), mode);
         auto load = [&](const char* mode) {
             return trtmc::Model::load((root / (std::string("video_") + mode + ".bundle")).string(),
@@ -321,6 +321,21 @@ int main(int argc, char** argv) {
         };
         auto model = load("all");
         exercise(model);
+        const auto grounding = load("temporal_span").task<trtmc::TextVideoToTemporalSpan>();
+        const float grounding_pixels[]{0.25F, 0, 0};
+        const trtmc::ImageInput grounding_frame({grounding_pixels}, 1, 1);
+        const trtmc::VideoInput grounding_clip{{grounding_frame, grounding_frame}, {0, 2}};
+        const auto span = grounding.run({grounding_clip, "find it", 8}, {{"gain", 2.0}});
+        check(span.start_seconds == 0.5 && span.end_seconds == 6,
+              "grounding uses decoded frames, timestamps, duration and task Config");
+        const auto untimed = grounding.run({{{grounding_frame}}, "find it", 8});
+        check(untimed.start_seconds == 0.25 && untimed.end_seconds == 8,
+              "grounding accepts sampled frames without timestamps");
+        rejects([&] { (void)grounding.run({grounding_clip, "find it", 1}); },
+                TRTMC_INVALID_ARGUMENT, "grounding rejects timestamps beyond the clip");
+        for (auto query : {"reverse", "out of range"})
+            rejects([&] { (void)grounding.run({grounding_clip, query, 8}); }, TRTMC_INTERNAL_ERROR,
+                    "grounding rejects invalid family times");
         auto batches = load("batch");
         check(batches.tasks().size() == 8 && batches.supports<trtmc::BatchTextToVideo>() &&
                   !batches.supports<trtmc::TextToVideo>(),

@@ -1,0 +1,25 @@
+{
+  "dataset": "danaaubakirova/koch_test",
+  "revision": "384c413b9c738408b5890ae1adeddca1cc1aed3e",
+  "episode": 0,
+  "frame": 0,
+  "state": [
+    2.548828125,
+    113.02734375,
+    163.916015625,
+    13.53515625,
+    -103.88671875,
+    34.189453125
+  ],
+  "task": "Pick up yellow lego block and put it in the bin",
+  "cameras": {
+    "observation.images.camera0": {
+      "file": "camera0.png",
+      "source": "videos/chunk-000/observation.images.laptop/episode_000000.mp4"
+    },
+    "observation.images.camera1": {
+      "file": "camera1.png",
+      "source": "videos/chunk-000/observation.images.phone/episode_000000.mp4"
+    }
+  }
+}

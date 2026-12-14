@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
         json_strings(view.axes.channel_names);
         std::cout << ",\"channel_units\":";
         json_strings(view.axes.channel_units);
-        std::cout << std::setprecision(std::numeric_limits<float>::max_digits10) << ",\"values\":[";
+        std::cout << ",\"values\":[";
         for (std::uint64_t i = 0; i < view.value_count; ++i) {
             if (i)
                 std::cout << ',';

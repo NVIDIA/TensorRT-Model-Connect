@@ -1,0 +1,25 @@
+{
+  "name": "nx-ai-xlstm-7b",
+  "hf_id": "NX-AI/xLSTM-7b",
+  "hf_revision": "9dc507bd0939cf372a4a4f667335651d8e49dddb",
+  "bundle": "nx-ai-xlstm-7b.bundle",
+  "family": "xlstm",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "nx-ai-xlstm-7b-short-prefill",
+      "premerge": true,
+      "prompt": "The capital of France is",
+      "max_new_tokens": 8
+    },
+    {
+      "name": "nx-ai-xlstm-7b-recurrent-prefill",
+      "premerge": true,
+      "prompt": "The following are questions and answers about the solar system.\nQuestion: Which planet is closest to the Sun?\nAnswer: Mercury.\nQuestion: What planet is known as the Red Planet?\nAnswer: Mars.\nQuestion: What is the largest planet in the solar system?\nAnswer:",
+      "max_new_tokens": 12
+    }
+  ]
+}

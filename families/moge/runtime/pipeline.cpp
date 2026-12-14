@@ -271,15 +271,16 @@ MogeCalibration make_calibration(const FocalShift& recovered, int32_t height, in
     return calibration;
 }
 
-GeometryResult make_geometry_result(int32_t height, int32_t width, std::size_t area,
-                                    const MogeCalibration& calibration) {
-    GeometryResult result;
+internal::MetricGeometryResult make_geometry_result(int32_t height, int32_t width, std::size_t area,
+                                                    const MogeCalibration& calibration) {
+    internal::MetricGeometryResult result;
     result.height = height;
     result.width = width;
-    result.intrinsics = {calibration.fx, 0.0F, 0.5F, 0.0F, calibration.fy, 0.5F, 0.0F, 0.0F, 1.0F};
+    result.normalized_intrinsics = {calibration.fx, 0.0F, 0.5F, 0.0F, calibration.fy,
+                                    0.5F,           0.0F, 0.0F, 1.0F};
     result.points.resize(area * 3U);
     result.depth.resize(area);
-    result.mask.resize(area);
+    result.valid.resize(area);
     return result;
 }
 
@@ -287,7 +288,8 @@ bool valid_metric_depth(uint8_t raw_mask, double depth) {
     return raw_mask != 0 && std::isfinite(depth) && depth > 0.0;
 }
 
-void write_invalid_geometry(GeometryResult& result, std::size_t pixel, float infinity) {
+void write_invalid_geometry(internal::MetricGeometryResult& result, std::size_t pixel,
+                            float infinity) {
     const auto point = pixel * 3U;
     result.depth[pixel] = infinity;
     result.points[point] = infinity;
@@ -295,20 +297,20 @@ void write_invalid_geometry(GeometryResult& result, std::size_t pixel, float inf
     result.points[point + 2U] = infinity;
 }
 
-void populate_geometry_result(GeometryResult& result, const float* affine_depth,
+void populate_geometry_result(internal::MetricGeometryResult& result, const float* affine_depth,
                               const uint16_t* valid_pixels, const FocalShift& recovered,
                               const MogeCalibration& calibration, float metric_scale) {
     const float infinity = std::numeric_limits<float>::infinity();
-    for (int32_t y = 0; y < result.height; ++y) {
+    for (uint32_t y = 0; y < result.height; ++y) {
         const double v = normalized_coordinate(y, result.height, calibration.span_y);
-        for (int32_t x = 0; x < result.width; ++x) {
+        for (uint32_t x = 0; x < result.width; ++x) {
             const auto pixel = static_cast<std::size_t>(y) * result.width + x;
             const auto point = pixel * 3U;
             const double depth_unscaled =
                 static_cast<double>(affine_depth[pixel]) + recovered.shift;
             const bool valid =
                 valid_metric_depth(static_cast<uint8_t>(valid_pixels[pixel] != 0), depth_unscaled);
-            result.mask[pixel] = static_cast<uint8_t>(valid);
+            result.valid[pixel] = static_cast<uint8_t>(valid);
             if (!valid) {
                 write_invalid_geometry(result, pixel, infinity);
                 continue;
@@ -389,9 +391,10 @@ std::optional<FocalShift> recover_focal_shift(const float* focal_samples, const 
     return FocalShift{static_cast<float>(current.focal), static_cast<float>(shift)};
 }
 
-GeometryResult postprocess_geometry(const float* affine_depth, const uint16_t* valid,
-                                    const float* focal_samples, float metric_scale, int32_t height,
-                                    int32_t width) {
+internal::MetricGeometryResult postprocess_geometry(const float* affine_depth,
+                                                    const uint16_t* valid,
+                                                    const float* focal_samples, float metric_scale,
+                                                    int32_t height, int32_t width) {
     const auto area = static_cast<std::size_t>(height) * width;
     validate_metric_scale(metric_scale);
     const auto recovered = recover_focal_shift(focal_samples, valid, height, width);
@@ -415,12 +418,29 @@ MogePipeline::MogePipeline(std::unique_ptr<ITrtModule> model) : model_(std::move
     max_image_width_ = profile.max_width;
 }
 
-GeometryResult MogePipeline::estimate_geometry(const float* pixels, int32_t height, int32_t width) {
+internal::MetricGeometryResult
+MogePipeline::run(const internal::ImageToMetricGeometryRequest& request,
+                  internal::ConfigView config) {
+    if (!config.empty())
+        throw internal::ConfigError("MoGe accepts no runtime configuration");
+    const auto& image = request.image;
+    if (image.format != internal::ImageFormat::Float32 || image.channels != 3 || !image.data ||
+        reinterpret_cast<std::uintptr_t>(image.data) % alignof(float) != 0 ||
+        image.height > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+        image.width > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+        image.height == 0 || image.width == 0 ||
+        image.height > std::numeric_limits<std::size_t>::max() / image.width / 3 / sizeof(float) ||
+        image.byte_size != static_cast<std::size_t>(image.height) * image.width * 3 * sizeof(float))
+        throw std::invalid_argument(
+            "MoGe requires a contiguous FP32 RGB image within its engine profile");
+    const auto* pixels = static_cast<const float*>(image.data);
+    const auto height = static_cast<int32_t>(image.height);
+    const auto width = static_cast<int32_t>(image.width);
     validate_image_input(
         pixels, height, width,
         {min_image_height_, min_image_width_, max_image_height_, max_image_width_});
-    Tensor image{const_cast<float*>(pixels), {1, height, width, 3}, DType::kFloat32};
-    const auto outputs = model_->forward({{"image", image}});
+    Tensor image_tensor{const_cast<float*>(pixels), {1, height, width, 3}, DType::kFloat32};
+    const auto outputs = model_->forward({{"image", image_tensor}});
     const auto* affine_depth = require_float_output(outputs, "affine_depth", {1, height, width});
     const auto* valid = require_float16_output(outputs, "valid", {1, height, width});
     const auto* focal_samples = require_float_output(

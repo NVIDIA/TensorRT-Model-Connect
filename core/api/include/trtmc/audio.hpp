@@ -18,6 +18,9 @@ struct AudioView {
     std::optional<std::uint32_t> sample_rate{};
     std::uint32_t channels{0};
 };
+struct AudioToAudioRequest {
+    AudioView audio; // Nonempty finite PCM with an explicit sample rate; borrowed through run.
+};
 struct TextToAudioRequest {
     std::string prompt;
 };
@@ -207,6 +210,30 @@ AudioGenerationResult run_audio(const std::shared_ptr<ModelState>& state, const 
 }
 
 } // namespace detail
+
+class AudioToAudio {
+  public:
+    static constexpr std::string_view kTask = TRTMC_TASK_AUDIO_TO_AUDIO;
+    static constexpr std::uint32_t kMajor = 1, kMinor = 0;
+    AudioGenerationResult run(const AudioToAudioRequest& input, const Config& config = {}) const {
+        const trtmc_audio_to_audio_request_v1 request{detail::c_audio(input.audio)};
+        return detail::run_audio(state_, api_, request, config);
+    }
+    std::vector<ConfigField> config_fields() const {
+        return detail::config_fields(state_, kTask, kMajor, kMinor);
+    }
+    static void validate_table(const trtmc_api_header* table) {
+        detail::validate_audio_table<trtmc_audio_to_audio_api_v1>(table);
+    }
+
+  private:
+    friend class Model;
+    AudioToAudio(std::shared_ptr<detail::ModelState> state, const trtmc_api_header* table) noexcept
+        : state_(std::move(state)),
+          api_(reinterpret_cast<const trtmc_audio_to_audio_api_v1*>(table)) {}
+    std::shared_ptr<detail::ModelState> state_;
+    const trtmc_audio_to_audio_api_v1* api_;
+};
 
 class SpectrogramToAudio {
   public:
@@ -421,6 +448,52 @@ class AudioLanguageIdentification {
           api_(reinterpret_cast<const trtmc_audio_language_identification_api_v1*>(table)) {}
     std::shared_ptr<detail::ModelState> state_;
     const trtmc_audio_language_identification_api_v1* api_;
+};
+
+struct AudioToFrameFeaturesRequest {
+    AudioView audio;
+};
+class AudioFrameFeaturesResult : public detail::ViewResult<trtmc_audio_frame_features_view_v1> {
+  public:
+    using ViewResult::ViewResult;
+    FloatMatrixView features() const {
+        const auto value = view().features;
+        return {{value.data, static_cast<size_t>(value.count)}, value.rows, value.columns};
+    }
+    uint32_t sample_rate() const { return view().sample_rate; }
+    uint64_t frame_stride_samples() const { return view().frame_stride_samples; }
+    double first_frame_center_samples() const { return view().first_frame_center_samples; }
+};
+class AudioToFrameFeatures {
+  public:
+    static constexpr std::string_view kTask = TRTMC_TASK_AUDIO_TO_FRAME_FEATURES;
+    static constexpr uint32_t kMajor = 1, kMinor = 0;
+    static void validate_table(const trtmc_api_header* table) {
+        detail::validate_audio_table<trtmc_audio_to_frame_features_api_v1>(table);
+    }
+    std::vector<ConfigField> config_fields() const {
+        return detail::config_fields(state_, kTask, kMajor, kMinor);
+    }
+    AudioFrameFeaturesResult run(const AudioToFrameFeaturesRequest& input,
+                                 const Config& config = {}) const {
+        const trtmc_audio_to_frame_features_request_v1 request{detail::c_audio(input.audio)};
+        const auto entries = config.c_entries();
+        const auto options = entries.view();
+        trtmc_result* raw = nullptr;
+        trtmc_error* error = nullptr;
+        const auto status = api_->run(state_->handle, &request, &options, &raw, &error);
+        detail::ResultOwner owner(state_, raw);
+        detail::check(state_->api, status, error);
+        return AudioFrameFeaturesResult(std::move(owner), api_->result_view);
+    }
+
+  private:
+    friend class Model;
+    AudioToFrameFeatures(std::shared_ptr<detail::ModelState> state, const trtmc_api_header* table)
+        : state_(std::move(state)),
+          api_(reinterpret_cast<const trtmc_audio_to_frame_features_api_v1*>(table)) {}
+    std::shared_ptr<detail::ModelState> state_;
+    const trtmc_audio_to_frame_features_api_v1* api_;
 };
 
 class AudioToClassScores {

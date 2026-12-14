@@ -1,0 +1,17 @@
+{
+  "name": "latin-pp-ocrv5-mobile-backbone",
+  "bundle": "latin-pp-ocrv5-mobile-backbone.bundle",
+  "task": "image_to_token_features",
+  "hf_id": "PaddlePaddle/latin_PP-OCRv5_mobile_rec_safetensors",
+  "hf_revision": "47901138f5f32dad06282fa88d2c672fa816d450",
+  "family": "pp_ocrv5_mobile_rec",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "latin-pp-ocrv5-mobile-backbone-balance",
+      "premerge": true,
+      "test_image": "data/balance.png"
+    }
+  ]
+}

@@ -426,6 +426,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/runtime/include/trtmc/internal/model.h",
         "core/runtime/include/trtmc/internal/numeric.h",
         "core/runtime/include/trtmc/internal/perception.h",
+        "core/runtime/include/trtmc/internal/mesh.h",
         "core/runtime/include/trtmc/internal/point_cloud.h",
         "core/runtime/include/trtmc/internal/recurrent.h",
         "core/runtime/include/trtmc/internal/ranking.h",
@@ -461,6 +462,8 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/api/include/trtmc/core.hpp",
         "core/api/include/trtmc/image.h",
         "core/api/include/trtmc/image.hpp",
+        "core/api/include/trtmc/mesh.h",
+        "core/api/include/trtmc/mesh.hpp",
         "core/api/include/trtmc/text.h",
         "core/api/include/trtmc/text.hpp",
         "core/api/include/trtmc/trtmc.h",
@@ -478,6 +481,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/api/runtime/exports.map",
         "core/api/runtime/image_tasks.cpp",
         "core/api/runtime/language_internal.h",
+        "core/api/runtime/mesh.cpp",
         "core/api/runtime/scores.cpp",
         "core/api/runtime/text_runtime.cpp",
         "core/api/runtime/text_tasks.cpp",
@@ -1069,7 +1073,7 @@ def test_dependency_declarations_are_thin_and_family_owned() -> None:
         "serve",
         "test",
     }
-    assert 'edgellm = ["tensorrt-edgellm==0.12.0"]' in optional
+    assert 'edgellm = ["tensorrt-edgellm==0.12.1"]' in optional
 
     requirements = sorted(FAMILIES.glob("*/requirements.txt")) + sorted(
         FAMILIES.glob("*/tests/requirements.txt")

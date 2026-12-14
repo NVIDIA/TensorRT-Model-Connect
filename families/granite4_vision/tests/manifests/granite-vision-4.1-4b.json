@@ -3,7 +3,7 @@
   "hf_id": "ibm-granite/granite-vision-4.1-4b",
   "hf_revision": "37d591f06319e8f1638b5adcf58bdf50e0f84f7a",
   "family": "granite4_vision",
-  "task": "vision_language_generation",
+  "task": "images_text_to_text",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "trust_remote_code": false,
@@ -17,6 +17,8 @@
       "premerge": true,
       "reference_precision": "fp32",
       "max_new_tokens": 8,
+      "image_path": "data/checker.png",
+      "prompt": "Describe this image.",
       "prompts": [
         "Describe this image.",
         "Describe this image.",

@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+from tools.e2e_evidence import evidence_stage, record_evidence, record_reference_comparison
+from families.detr.tests.reporting import record_detection_views
+
 import json
 import os
 import subprocess
@@ -316,6 +319,29 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None)
             f"DETR parity: label={detection['label']} IoU {best_iou:.4f} score error {score_error:.4f}"
         )
         matched.add(best_match)
+        record_reference_comparison(
+            "Matched detection",
+            detection,
+            reference[best_match],
+            [
+                {
+                    "name": "box_iou",
+                    "scope": "independent_reference",
+                    "actual": best_iou,
+                    "operator": ">=",
+                    "expected": iou_bound,
+                    "passed": best_iou >= iou_bound,
+                },
+                {
+                    "name": "score_error",
+                    "scope": "independent_reference",
+                    "actual": score_error,
+                    "operator": "<=",
+                    "expected": score_bound,
+                    "passed": score_error <= score_bound,
+                },
+            ],
+        )
     for index, ref_detection in enumerate(reference):
         assert index in matched or ref_detection["score"] < clear, (
             f"native output missed reference label={ref_detection['label']} "
@@ -325,6 +351,11 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None)
 
 def _sdk_detections(runtime_root: Path, bundle: Path, image: Path, tmp_path: Path) -> list[dict]:
     """Run the public C and C++ consumers on the reference's own decoded pixels."""
+    record_evidence("inputs", {"operation": "sdk", "sdk_language": None, "image": image})
+    record_evidence("native", None)
+    record_evidence("reference", None)
+    record_evidence("views", [])
+    record_evidence("detection_view_summary", None)
     import numpy as np
     from PIL import Image
 
@@ -340,6 +371,11 @@ def _sdk_detections(runtime_root: Path, bundle: Path, image: Path, tmp_path: Pat
     )
     outputs = []
     for language in ("c", "cpp"):
+        record_evidence("inputs", {"sdk_language": language})
+        record_evidence("native", None)
+        record_evidence("reference", None)
+        record_evidence("views", [])
+        record_evidence("detection_view_summary", None)
         consumer = native_build / f"test_detr_sdk_{language}"
         assert consumer.is_file(), f"build the family-owned SDK consumer: {consumer.name}"
         completed = subprocess.run(
@@ -360,6 +396,7 @@ def _sdk_detections(runtime_root: Path, bundle: Path, image: Path, tmp_path: Pat
         payloads = [line for line in completed.stdout.splitlines() if line.startswith("{")]
         assert len(payloads) == 1, f"the {language} consumer must print one result"
         result = json.loads(payloads[0])
+        record_evidence("native", result)
         assert result["task"] == "image_to_boxes"
         assert (result["image_height"], result["image_width"]) == pixels.shape[:2]
         outputs.append(result)
@@ -370,15 +407,53 @@ def _sdk_detections(runtime_root: Path, bundle: Path, image: Path, tmp_path: Pat
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     """Verify end-to-end detection output against official PyTorch reference and SDK consumers."""
     _, manifest, case = CASES[case_name]
+    record_evidence(
+        "inputs", {"manifest": manifest, "case": case, "image": TEST_ROOT / case["test_image"]}
+    )
+    record_evidence(
+        "thresholds",
+        {
+            "min_box_iou": case.get("min_box_iou", 0.5),
+            "max_score_error": case.get("max_score_error", 0.05),
+            "score_threshold": case.get("score_threshold", 0.5),
+            "near_tie_margin": case.get("near_tie_margin", 0.0),
+        },
+    )
     model_dir = _model_dir(manifest)
+    record_evidence(
+        "checkpoint",
+        {
+            "model_dir": str(model_dir),
+            "hf_id": manifest.get("hf_id"),
+            "hf_revision": manifest.get("hf_revision"),
+        },
+    )
     binary, runtime_root = _runtime()
     bundle = tmp_path / manifest["bundle"]
-    _build(model_dir, bundle, manifest)
-    actual = _native(binary, runtime_root, bundle, case)
-    expected = _official_reference(model_dir, case)
-    _assert_parity(actual, expected, case)
-    for sdk in _sdk_detections(runtime_root, bundle, _asset(case["test_image"]), tmp_path):
-        _assert_parity(sdk, expected, case)
+    with evidence_stage("build"):
+        _build(model_dir, bundle, manifest)
+    with evidence_stage("native"):
+        actual = _native(binary, runtime_root, bundle, case)
+    record_evidence("native", actual)
+    with evidence_stage("reference"):
+        expected = _official_reference(model_dir, case)
+    record_evidence("reference", {"detections": expected})
+    record_detection_views(actual, expected, _asset(case["test_image"]), tmp_path / "detection-views")
+    with evidence_stage("compare"):
+        _assert_parity(actual, expected, case)
+    for sample_index, sdk in enumerate(_sdk_detections(runtime_root, bundle, _asset(case["test_image"]), tmp_path), start=1):
+        language = ("c", "cpp")[sample_index - 1]
+        record_evidence("inputs", {"operation": "sdk", "sdk_language": language})
+        record_evidence("native", sdk)
+        record_evidence("views", [])
+        record_evidence("detection_view_summary", None)
+        record_evidence("reference", {"detections": expected})
+        record_evidence("native", sdk)
+        record_detection_views(sdk, expected, _asset(case["test_image"]),
+                               tmp_path / "sdk-detection-views", sample_index=sample_index,
+                               operation="SDK C" if language == "c" else "SDK C++")
+        with evidence_stage("compare"):
+            _assert_parity(sdk, expected, case)
 
     # The same bundle must accept images outside the original single fixture's
     # aspect ratio, with the official resize and unchanged parity criteria.
@@ -389,12 +464,20 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             "portrait": image.transpose(Image.Transpose.ROTATE_90),
             "square": ImageOps.pad(image, (max(image.size), max(image.size))),
         }
-        for name, variant in variants.items():
+        for sample_index, (name, variant) in enumerate(variants.items(), start=3):
             path = tmp_path / f"{name}.png"
             variant.save(path)
             variant_case = {**case, "test_image": str(path)}
-            _assert_parity(
-                _native(binary, runtime_root, bundle, variant_case),
-                _official_reference(model_dir, variant_case),
-                case,
-            )
+            record_evidence("inputs", {"variant": name, "case": variant_case, "image": path, "operation": "native_cli", "sdk_language": None})
+            record_evidence("native", None)
+            record_evidence("reference", None)
+            record_evidence("views", [])
+            record_evidence("detection_view_summary", None)
+            with evidence_stage("native"):
+                variant_actual = record_evidence("native", _native(binary, runtime_root, bundle, variant_case))
+            with evidence_stage("reference"):
+                variant_reference = record_evidence("reference", _official_reference(model_dir, variant_case))
+            record_detection_views(variant_actual, variant_reference, path,
+                                   tmp_path / f"{name}-detection-views", sample_index=sample_index)
+            with evidence_stage("compare"):
+                _assert_parity(variant_actual, variant_reference, case)

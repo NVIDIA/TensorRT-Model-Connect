@@ -231,6 +231,18 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
         if not path.is_file():
             continue
         result = compat.report(json.loads(path.read_text()))
+        is_smoke = (result.get("mode") == "smoke"
+                    or (result.get("verdict") or {}).get("category") in ("smoke-pass", "smoke-fail"))
+        if not is_smoke:
+            original_path = out / ORIGINAL_REPORT
+            if original_path.is_file():
+                try:
+                    original_report = json.loads(original_path.read_text())
+                except (OSError, ValueError):
+                    original_report = {}
+                if isinstance(original_report, dict):
+                    is_smoke = (original_report.get("mode") == "smoke"
+                                or (original_report.get("verdict") or {}).get("category") in ("smoke-pass", "smoke-fail"))
         model = compat.configuration(json.loads((out / "model.json").read_text()))
         if selection_cache is None and environment is None and result.get("performance_source") == "quality":
             from .benchmark_perf import refresh
@@ -249,6 +261,8 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
                     changed |= status != entry.get("status")
                     entry.update(status=status, reasons=reasons)
             result["verdict"] = judge.verdict(result, expected_suites=list(expected_suites(model)), expected_modes=0)
+            if is_smoke:  # a smoke result stays a smoke result
+                result["verdict"] = smoke_verdict(result)
             preserve_original(out)
             result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT,
                                   "benchmark_timings_refreshed": True, "accuracy_contract_preserved": not changed}
@@ -265,6 +279,8 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
                 fixed = {item.get("request") for item in result.get("performance", []) if item.get("gate", True)}
                 result["verdict"] = judge.verdict(result, expected_suites=list(expected_suites(model)),
                     expected_modes=0 if result.get("performance_source") == "quality" else len(fixed))
+                if is_smoke:  # a smoke result stays a smoke result
+                    result["verdict"] = smoke_verdict(result)
                 result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT}
                 write_report(out, result)
                 print(json.dumps({"out": str(out), **result["verdict"]}))
@@ -336,7 +352,7 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
         result["accuracy"] += missing_results(model, result["accuracy"], result.get("errors") or {})
         result["verdict"] = judge.verdict(result, expected_suites=list(expected_suites(model)),
                                           expected_modes=len(requests) if policy else 0)
-        if result.get("mode") == "smoke":  # a smoke result stays a smoke result
+        if is_smoke:  # a smoke result stays a smoke result
             result["verdict"] = smoke_verdict(result)
         preserve_original(out)
         result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT}
@@ -692,6 +708,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 build = ensure_bundle(environment, model, out, reference_python(environment, model))  # reused if built
                 (out / "build.json").write_text(json.dumps(build, indent=2))
                 if build["status"] == "failed":
+                    failed_order = {
+                        "model": name,
+                        "status": "build-failed",
+                        "order_effect": None,
+                        "largest": None,
+                        "above_limit": None,
+                        "problems": [str(build.get("reason") or "bundle build failed")],
+                    }
+                    (out / "order.json").write_text(json.dumps(failed_order, indent=2, default=str))
                     print(json.dumps({"model": name, "status": "build-failed", "reason": build.get("reason")}), flush=True)
                     continue
                 result = order_check(environment, model, out)

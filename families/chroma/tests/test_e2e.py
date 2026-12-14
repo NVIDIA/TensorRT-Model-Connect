@@ -42,7 +42,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
-from tools.e2e_evidence import record_evidence
+from tools.e2e_evidence import evidence_enabled, record_evidence
 
 FAMILY = "chroma"
 TASK = "text_to_image"
@@ -293,8 +293,19 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     payload = json.loads(completed.stdout.strip().splitlines()[-1])
     assert payload["height"] == manifest["image_height"] and payload["width"] == manifest["image_width"]
     native_image = _read_png(output)
+    record_evidence("native", {**payload, "image": output})
 
     same = _official(model_dir, manifest, case, latents, manifest["precision"])
+    if evidence_enabled():
+        from PIL import Image
+
+        reference_path = tmp_path / "official-same-precision.png"
+        try:
+            Image.fromarray(same).save(reference_path)
+        except (OSError, ValueError) as error:
+            record_evidence("reference", {"shape": same.shape, "preview_unavailable": str(error)})
+        else:
+            record_evidence("reference", {"precision": manifest["precision"], "image": reference_path})
     thresholds = record_evidence("thresholds", _thresholds(case_name))
     measured = {"native_vs_official_same_precision_db": _psnr(native_image, same)}
     if manifest["precision"] != "fp32":

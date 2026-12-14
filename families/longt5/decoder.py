@@ -35,13 +35,14 @@ def _self_attention(g, cfg, hidden, layer, capacity, bias, visible):
     prefix = f"decoder.block.{layer}.layer.0"
     name = f"{prefix}.SelfAttention"
     normalized = g.rms_norm(hidden, f"{prefix}.layer_norm")
-    query = g.linear(normalized, f"{name}.q")
+    query, present_k, present_v = g.linear_group(
+        normalized, [f"{name}.q", f"{name}.k", f"{name}.v"]
+    )
     cache = []
-    for role in ("k", "v"):
+    for role, present in (("k", present_k), ("v", present_v)):
         prior = g.network.add_input(
             f"cache_{role}_{layer}", trt.float32, (capacity, cfg.attention_width)
         )
-        present = g.linear(normalized, f"{name}.{role}")
         # The self-attention cache stays float32 at the engine boundary.
         g.output(g.cast(present, trt.float32), f"present_{role}_{layer}")
         cache.append(g.concat([g.cast(prior, g.work), present], 0))
@@ -71,7 +72,9 @@ def build_decoder(config, weights, slots, capacity, verbose, precision="fp32", f
     position = network.add_input("position", trt.int32, (1,))
     source_length = network.add_input("source_length", trt.int32, (1,))
     hidden = g.gather(g.constant(weights["shared.weight"]), token_id)
-    buckets = g.constant(decoder_bucket_rows(capacity, config.buckets, config.bucket_distance), np.int32)
+    buckets = g.constant(
+        decoder_bucket_rows(capacity, config.buckets, config.bucket_distance), np.int32
+    )
     row = g.gather(buckets, position)
     bias_weight = weights["decoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight"]
     biases = g.gather(g.constant(bias_weight), row)

@@ -1,0 +1,27 @@
+{
+  "name": "pi0-old-koch-fp32",
+  "hf_id": "lerobot/pi0_old",
+  "hf_revision": "e4ed526af508e58f6008b29e9e48f1098278fdb5",
+  "external_files": [
+    {
+      "path": "tokenizer.model",
+      "url": "https://storage.googleapis.com/big_vision/paligemma_tokenizer.model?generation=1711547605575873"
+    }
+  ],
+  "bundle": "pi0-old-koch-fp32.bundle",
+  "family": "pi0",
+  "task": "images_state_text_to_action_chunk",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "pi0-old-koch-fp32-ep0000-f000",
+      "premerge": true,
+      "inputs": {
+        "observation": "data/koch/observation.json",
+        "noise": "data/koch/noise.f32",
+        "reference": "data/koch/reference.f32"
+      }
+    }
+  ]
+}

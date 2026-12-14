@@ -5,7 +5,7 @@
 
 from pathlib import Path
 
-from .config import (IMAGE_TOKENS, MAX_CAPACITY, TEXT, generation_config, model_config,
+from .config import (CHART_MODEL_TYPE, IMAGE_TOKENS, MAX_CAPACITY, TEXT, generation_config, model_config,
                      processor_config, read_config, tokenizer_config)
 
 PROMPT_PREFIX = (
@@ -13,16 +13,18 @@ PROMPT_PREFIX = (
     "<|im_end|><|im_start|>user\n<img>"
 )
 PROMPT_SUFFIX = "</img>\n OCR: <|im_end|><|im_start|>assistant\n"
+CHART_PROMPT_SUFFIX = "</img>\n\nChart to table<|im_end|><|im_start|>assistant\n"
 IMAGE_PLACEHOLDER = "<imgpad>"
 
 
-def prompt_tokens(tokenizer_path, image_id):
+def prompt_tokens(tokenizer_path, image_id, *, chart=False):
     """Tokenize the complete prompt before splitting at its image positions."""
     from tokenizers import Tokenizer
 
-    tokenizer_config(read_config(tokenizer_path), TEXT["vocab_size"])
+    tokenizer_config(read_config(tokenizer_path), TEXT["vocab_size"], chart=chart)
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
-    ids = tokenizer.encode(PROMPT_PREFIX + IMAGE_PLACEHOLDER * IMAGE_TOKENS + PROMPT_SUFFIX,
+    suffix = CHART_PROMPT_SUFFIX if chart else PROMPT_SUFFIX
+    ids = tokenizer.encode(PROMPT_PREFIX + IMAGE_PLACEHOLDER * IMAGE_TOKENS + suffix,
                            add_special_tokens=False).ids
     start = ids.index(image_id) if image_id in ids else 0
     if (not start or start + IMAGE_TOKENS >= len(ids)
@@ -33,21 +35,23 @@ def prompt_tokens(tokenizer_path, image_id):
     stop = [tokenizer.token_to_id(token) for token in ("<|endoftext|>", "<|im_end|>")]
     if tokenizer.get_vocab_size() != TEXT["vocab_size"] or stop != [151643, 151645]:
         raise ValueError("GOT-OCR 2.0 tokenizer does not match the vocabulary or stop tokens")
-    return ids[:start], ids[start + IMAGE_TOKENS:], stop
+    return ids[:start], ids[start + IMAGE_TOKENS:], stop[1:] if chart else stop
 
 
-def runtime_config(directory, capacity):
+def runtime_config(directory, capacity, *, model=None):
     """Resolve the native bundle contract before creating any engine."""
-    model = model_config(read_config(directory / "config.json"))
-    image = processor_config(read_config(directory / "preprocessor_config.json"))
-    generation_config(read_config(directory / "generation_config.json"))
-    prefix, suffix, stop = prompt_tokens(directory / "tokenizer.json", model["image_token_id"])
+    if model is None:
+        model = model_config(read_config(directory / "config.json"))
+    chart = model["model_type"] == CHART_MODEL_TYPE
+    image = processor_config(read_config(directory / "preprocessor_config.json"), chart=chart)
+    generation_config(read_config(directory / "generation_config.json"), chart=chart)
+    prefix, suffix, stop = prompt_tokens(directory / "tokenizer.json", model["image_token_id"], chart=chart)
     length = len(prefix) + IMAGE_TOKENS + len(suffix)
     if type(capacity) is not int or not length < capacity <= MAX_CAPACITY:
         raise ValueError("GOT-OCR 2.0 capacity must fit the prompt and at least one output token")
     return {
         "format_version": 1, "precision": "fp32", "max_sequence_length": capacity,
-        "max_new_tokens": min(1024, capacity - length), "image_token_id": model["image_token_id"],
+        "max_new_tokens": min(2048 if chart else 1024, capacity - length), "image_token_id": model["image_token_id"],
         "eos_token_ids": stop, "prompt_prefix_ids": prefix, "prompt_suffix_ids": suffix,
         "image_processor": image,
     }
@@ -76,17 +80,18 @@ def build(request, writer):
 
     directory = Path(request.model_dir)
     capacity = MAX_CAPACITY if request.max_sequence_length is None else request.max_sequence_length
-    runtime = runtime_config(directory, capacity)
+    model = model_config(read_config(directory / "config.json"))
+    runtime = runtime_config(directory, capacity, model=model)
     checkpoint = directory / "model.safetensors"
-    validate_checkpoint(checkpoint)
+    validate_checkpoint(checkpoint, model["model_type"])
     length = len(runtime["prompt_prefix_ids"]) + IMAGE_TOKENS + len(runtime["prompt_suffix_ids"])
 
     writer.set_header(family="got_ocr2", task=request.task, backend=request.backend)
     writer.add_json("runtime.json", runtime)
     writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
-    vision = load_weights(checkpoint, (VISION_TOWER, PROJECTOR))
-    writer.add_bytes("vision.plan", build_vision_engine(vision, verbose=request.verbose))
+    vision = load_weights(checkpoint, (VISION_TOWER, PROJECTOR), model["model_type"])
+    writer.add_bytes("vision.plan", build_vision_engine(vision, epsilon=model["vision_epsilon"], verbose=request.verbose))
     del vision
-    decoder = load_weights(checkpoint, (LANGUAGE,))
+    decoder = load_weights(checkpoint, (LANGUAGE,), model["model_type"])
     writer.add_bytes("embedding.bin", decoder[EMBEDDING].tobytes())
     writer.add_bytes("decoder.plan", build_decoder_engine(decoder, capacity, length, verbose=request.verbose))

@@ -7,12 +7,8 @@
 # {profile: <name or glob pattern>, reason}, and the run's excluded.json keeps the reason. A change that lets the
 # qualification serve a profile removes its entry in the same pull request.
 exclude:
-  - profile: groot-n17-isaac-libero10-fp16
-    reason: the live GR00T reference serves LeRobot's LIBERO-spatial policy, not Isaac's LIBERO-10 checkpoint and processors; the family E2E compares actions against a recorded Isaac FP32 reference
   - profile: nemotron-omni-nvfp4-text-image
     reason: the native reference cannot load the checkpoint, which needs its own modeling code and is ModelOpt mixed FP8/NVFP4 (Transformers has no modelopt quantizer); the family's independent reference is a pinned vLLM snapshot, and AIPerf has no vLLM native backend
-  - profile: pi05-openpi-*
-    reason: the native reference runs LeRobot's pi0.5 policy and processors on LIBERO observations; the openpi policies use their own normalization, camera mapping and action horizon, and the family's openpi reference is a recorded FP32 action set, not a native model the qualification can serve
   - profile: minimax-m2.5-fp32
     reason: 230B-parameter FP8 MoE checkpoint whose family reference streams active experts on demand for single-token logits; full FP32 expansion cannot be served as a live single-GPU Transformers reference
   - profile: mpt-tiny-random-fp32

@@ -10,15 +10,14 @@ installations, `CMAKE_PREFIX_PATH` selects the SDK as usual.
 The family owns configuration admission, builder argument mapping, bundle
 composition, runtime orchestration, and validation. Edge owns complete visual
 and language networks. Select the official Edge SDK when building Model Connect.
-`TRTMC_ENABLE_EDGELLM=ON` selects 0.12.0 by default. The native SDK must match the executing worker.
+`TRTMC_ENABLE_EDGELLM=ON` selects 0.12.1 by default. The native SDK must match the executing worker.
 Use `--edge-builder-python /absolute/path/to/python` on `trtmc internvl build`
 to select compatible wheel- or source-installed tools without changing MC's
 Python dependencies. A build does not install anything or cross-compile.
 
 ## 0.12.1: SDK, Python builder, and prepared FP8
 
-During the migration, select the native SDK with
-`-DTRTMC_EDGELLM_RELEASE=0.12.1`. Install the matching Python builder in
+Install the matching Python builder in
 a separate environment. For example, use
 `python -m pip install 'tensorrt-edgellm[builder]==0.12.1'` and install
 the TensorRT Python bindings matching the SDK. Model Connect probes its

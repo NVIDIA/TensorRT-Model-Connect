@@ -81,12 +81,18 @@ class EncoderAttention:
         cfg = self.config
         return relative_buckets(positions, cfg.buckets, cfg.bucket_distance, bidirectional=True)
 
-    def _key_or_value(self, hidden, aggregates, prefix):
+    def _keys_and_values(self, hidden, aggregates, k_prefix, v_prefix):
         g = self.graph
-        local = g.gather(g.linear(hidden, prefix), self.local_indices)
-        local = g.reshape(local, self.key_shape, (0, 2, 1, 3))
-        side = g.reshape(g.linear(aggregates, prefix), self.global_shape, (0, 2, 1, 3))
-        return g.concat([local, g.sum(side, self.block_broadcast)], 2)
+        local_k, local_v = g.linear_group(hidden, [k_prefix, v_prefix])
+        side_k, side_v = g.linear_group(aggregates, [k_prefix, v_prefix])
+        outputs = []
+        for local_proj, side_proj in ((local_k, side_k), (local_v, side_v)):
+            local = g.reshape(
+                g.gather(local_proj, self.local_indices), self.key_shape, (0, 2, 1, 3)
+            )
+            side = g.reshape(side_proj, self.global_shape, (0, 2, 1, 3))
+            outputs.append(g.concat([local, g.sum(side, self.block_broadcast)], 2))
+        return outputs
 
     def __call__(self, hidden, prefix):
         cfg, g = self.config, self.graph
@@ -99,8 +105,7 @@ class EncoderAttention:
             g.matmul(self.aggregate, padded_zero), f"{name}.global_input_layer_norm"
         )
         queries = g.reshape(g.linear(normalized, f"{name}.q"), self.query_shape, (0, 2, 1, 3))
-        keys = self._key_or_value(padded_zero, aggregates, f"{name}.k")
-        values = self._key_or_value(padded_zero, aggregates, f"{name}.v")
+        keys, values = self._keys_and_values(padded_zero, aggregates, f"{name}.k", f"{name}.v")
         rows = g.attend(queries, keys, values, self.bias, self.visible)
         shuffle = g.network.add_shuffle(rows)
         shuffle.first_transpose = (0, 2, 1, 3)
@@ -126,11 +131,13 @@ def build_encoder(config, weights, slots, verbose, precision="fp32", fp8_scales=
         hidden = g.feed_forward(hidden, f"{prefix}.1")
     hidden = g.rms_norm(hidden, "encoder.final_layer_norm")
     hidden = g.select(attention.valid_tokens, hidden, g.scalar(0.0))
-    for layer in range(config.decoder_layers):
-        prefix = f"decoder.block.{layer}.layer.1.EncDecAttention"
-        for role in ("k", "v"):
-            # The cross-attention keys and values leave the engine as float32.
-            g.output(
-                g.cast(g.linear(hidden, f"{prefix}.{role}"), trt.float32), f"cross_{role}_{layer}"
-            )
+    cross_specs = [
+        (layer, role, f"decoder.block.{layer}.layer.1.EncDecAttention.{role}")
+        for layer in range(config.decoder_layers)
+        for role in ("k", "v")
+    ]
+    cross_tensors = g.linear_group(hidden, [prefix for _, _, prefix in cross_specs])
+    for (layer, role, _), tensor in zip(cross_specs, cross_tensors):
+        # The cross-attention keys and values leave the engine as float32.
+        g.output(g.cast(tensor, trt.float32), f"cross_{role}_{layer}")
     return serialize(builder, network, options, "encoder")

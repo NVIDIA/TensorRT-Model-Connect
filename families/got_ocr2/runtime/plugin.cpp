@@ -74,7 +74,8 @@ RuntimeConfig runtime_config(const std::vector<char>& bytes) {
     config.max_new_tokens =
         integer(json.at("max_new_tokens"), 1, config.max_sequence_length - config.prompt_length());
     config.eos_token_ids = ids(json.at("eos_token_ids"));
-    if (config.eos_token_ids != std::vector<std::int32_t>{151643, 151645})
+    if (config.eos_token_ids != std::vector<std::int32_t>{151643, 151645} &&
+        config.eos_token_ids != std::vector<std::int32_t>{151645})
         throw std::runtime_error("GOT-OCR 2.0 has invalid stop tokens");
     const auto& image = json.at("image_processor");
     config.image.rescale_factor =

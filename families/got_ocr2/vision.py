@@ -23,13 +23,13 @@ def _conv(graph, value, name, stride=1, padding=0):
     return layer.get_output(0)
 
 
-def _norm(graph, value, name):
+def _norm(graph, value, name, epsilon=VISION["layer_norm_eps"]):
     axis = 1 << (len(value.shape) - 1)
     mean = graph.net.add_reduce(value, trt.ReduceOperation.AVG, axis, True).get_output(0)
     centered = graph.op(value, mean, trt.ElementWiseOperation.SUB)
     square = graph.op(centered, centered, trt.ElementWiseOperation.PROD)
     variance = graph.net.add_reduce(square, trt.ReduceOperation.AVG, axis, True).get_output(0)
-    eps = graph.const(np.full((1,) * len(value.shape), VISION["layer_norm_eps"], np.float32))
+    eps = graph.const(np.full((1,) * len(value.shape), epsilon, np.float32))
     deviation = graph.net.add_unary(graph.add(variance, eps), trt.UnaryOperation.SQRT).get_output(0)
     normalized = graph.op(centered, deviation, trt.ElementWiseOperation.DIV)
     shape = (1,) * (len(value.shape) - 1) + (-1,)
@@ -88,12 +88,12 @@ def _window_attention(graph, value, name):
     return graph.net.add_slice(merged, (0, 0, 0, 0), (1, grid, grid, hidden), (1, 1, 1, 1)).get_output(0)
 
 
-def _block(graph, value, index):
+def _block(graph, value, index, epsilon):
     name = f"{VISION_TOWER}layers.{index}"
-    normalized = _norm(graph, value, name + ".layer_norm1")
+    normalized = _norm(graph, value, name + ".layer_norm1", epsilon)
     attend = _attention if index in VISION["global_attn_indexes"] else _window_attention
     residual = graph.add(value, attend(graph, normalized, name + ".attn"))
-    normalized = _norm(graph, residual, name + ".layer_norm2")
+    normalized = _norm(graph, residual, name + ".layer_norm2", epsilon)
     hidden = graph.gelu(graph.linear(normalized, name + ".mlp.lin1", bias=True))
     return graph.add(residual, graph.linear(hidden, name + ".mlp.lin2", bias=True))
 
@@ -107,7 +107,7 @@ def _neck(graph, value):
     return value
 
 
-def build_vision_engine(weights, *, verbose=False):
+def build_vision_engine(weights, *, epsilon, verbose=False):
     """Build the complete single-page image feature extractor."""
     logger, builder, network, settings = create_network(verbose)
     graph = Graph(network, weights)
@@ -115,7 +115,7 @@ def build_vision_engine(weights, *, verbose=False):
     value = _conv(graph, pixels, VISION_TOWER + "patch_embed.projection", stride=VISION["patch_size"])
     value = graph.add(graph.transpose(value, (0, 2, 3, 1)), graph.weight(VISION_TOWER + "pos_embed"))
     for index in range(VISION["num_hidden_layers"]):
-        value = _block(graph, value, index)
+        value = _block(graph, value, index, epsilon)
     value = _neck(graph, value)
     for index in (1, 2):
         value = _conv(graph, value, f"{PROJECTOR}conv_upsampler{index}", stride=2, padding=1)

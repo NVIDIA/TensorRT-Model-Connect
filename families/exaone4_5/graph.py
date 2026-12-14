@@ -123,10 +123,21 @@ def heads_to_rows(net: _Network, tensor: trt.ITensor, width: int) -> trt.ITensor
 
 
 def _attention_scores(net, query, keys, head_dim):
-    scaled = net.mul(net.cast(query, trt.float32), net.scalar(head_dim**-0.5, len(query.shape)))
-    return net.network.add_matrix_multiply(
+    """Use exact binary query prescaling to preserve the FP32 accumulation range."""
+    score_scale = 1.0 / math.sqrt(head_dim)
+    query_scale = 2.0 ** math.floor(math.log2(score_scale))
+    scale = net.constant(
+        np.full(
+            (1,) * (len(query.shape) - 1) + (head_dim,),
+            query_scale,
+            dtype=np.float32,
+        )
+    )
+    scaled = net.mul(net.cast(query, trt.float32), scale)
+    scores = net.network.add_matrix_multiply(
         scaled, trt.MatrixOperation.NONE, net.cast(keys, trt.float32), trt.MatrixOperation.TRANSPOSE
     ).get_output(0)
+    return net.mul(scores, net.scalar(score_scale / query_scale, len(scores.shape)))
 
 
 def attention(net, query, keys, values, heads, kv_heads, dim, mask=None):

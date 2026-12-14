@@ -46,10 +46,23 @@ inline bool is_worker_completion(const ImageResult& result) noexcept {
            result.channels == 3 && result.pixels.empty();
 }
 
+struct ClassIdToImageRequest {
+    // Ordinal in the loaded family's declared class vocabulary.
+    std::uint64_t class_id{0};
+    // Optional borrowed float32 in the family's documented latent layout.
+    Span<const float> initial_latents{};
+};
 struct TextToImageRequest {
     std::string_view prompt;
     // Borrowed float32 in the loaded family's latent layout. Empty selects
     // family initialization; unsupported nonempty replay must be rejected.
+    Span<const float> initial_latents{};
+};
+struct EmbeddingToImageRequest {
+    // Borrowed conditioning vectors in the family's declared embedding space.
+    // An empty negative vector selects the family's unconditional behavior.
+    Span<const float> embedding;
+    Span<const float> negative_embedding{};
     Span<const float> initial_latents{};
 };
 struct ImagesTextToImageEditRequest {
@@ -70,12 +83,28 @@ struct BatchTextToImageRequest {
     Span<const BatchTextToImageItem> items;
 };
 
+class IClassIdToImage {
+  public:
+    using TaskInterface = IClassIdToImage;
+    static constexpr std::string_view kTask = "class_id_to_image";
+    virtual ~IClassIdToImage() = default;
+    virtual ImageResult run(const ClassIdToImageRequest&, ConfigView) = 0;
+};
+
 class ITextToImage {
   public:
     using TaskInterface = ITextToImage;
     static constexpr std::string_view kTask = "text_to_image";
     virtual ~ITextToImage() = default;
     virtual ImageResult run(const TextToImageRequest&, ConfigView) = 0;
+};
+
+class IEmbeddingToImage {
+  public:
+    using TaskInterface = IEmbeddingToImage;
+    static constexpr std::string_view kTask = "embedding_to_image";
+    virtual ~IEmbeddingToImage() = default;
+    virtual ImageResult run(const EmbeddingToImageRequest&, ConfigView) = 0;
 };
 
 class IImagesTextToImageEdit {

@@ -45,6 +45,42 @@ static void release_error(const trtmc_core_api_v1* core, trtmc_error** error) {
     core->error_release(*error);
     *error = NULL;
 }
+static void grounding_contract(const trtmc_core_api_v1* core, const char* root,
+                               const trtmc_load_options_v1* options) {
+    char path[4096];
+    trtmc_error* error = NULL;
+    trtmc_model* model = NULL;
+    const trtmc_api_header* header = NULL;
+    if (snprintf(path, sizeof(path), "%s/video_c_temporal_span.bundle", root) >=
+            (int)sizeof(path) ||
+        !bundle(path, "temporal_span") ||
+        core->model_load(str(path), options, &model, &error) != TRTMC_OK ||
+        core->model_get_task_api(model, str(TRTMC_TASK_TEXT_VIDEO_TO_TEMPORAL_SPAN), 1, 0, &header,
+                                 &error) != TRTMC_OK) {
+        check(0, "C loads the video grounding Task table");
+        release_error(core, &error);
+        core->model_release(model);
+        return;
+    }
+    const trtmc_text_video_to_temporal_span_api_v1* task =
+        (const trtmc_text_video_to_temporal_span_api_v1*)header;
+    const float pixels[] = {0.25F, 0, 0};
+    const trtmc_image_input_v1 frame = {pixels, sizeof(pixels), 1, 1, 3, TRTMC_IMAGE_FLOAT32};
+    trtmc_text_video_to_temporal_span_request_v1 request = {{&frame, 1, {0}}, str("find it"), 8};
+    trtmc_temporal_span_v1 span = {0};
+    check(task->run(model, &request, NULL, &span, &error) == TRTMC_OK &&
+              span.start_seconds == 0.25 && span.end_seconds == 8,
+          "C video grounding returns clip-relative seconds by value");
+    release_error(core, &error);
+    request.duration_seconds = NAN;
+    check(task->run(model, &request, NULL, &span, &error) == TRTMC_INVALID_ARGUMENT &&
+              span.start_seconds == 0 && span.end_seconds == 0,
+          "C rejects nonfinite clip duration and clears the result");
+    release_error(core, &error);
+    core->model_release(model);
+    remove(path);
+}
+
 static void other_batches(const trtmc_core_api_v1* core, trtmc_model* model) {
     const float pixels[] = {0.25F, 0, 0}, values[] = {0.25F, 0.5F, 0.75F, 1};
     const trtmc_image_input_v1 image = {pixels, sizeof(pixels), 1, 1, 3, TRTMC_IMAGE_FLOAT32};
@@ -148,6 +184,7 @@ int main(int argc, char** argv) {
     trtmc_load_options_v1 options = {0};
     options.struct_size = sizeof(options);
     options.runtime_root = str(argv[1]);
+    grounding_contract(core, argv[1], &options);
     {
         char batch_path[4096];
         trtmc_model* batch_model = NULL;

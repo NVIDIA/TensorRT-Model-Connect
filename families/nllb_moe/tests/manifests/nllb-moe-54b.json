@@ -1,0 +1,21 @@
+{
+  "name": "nllb-moe-54b",
+  "hf_id": "facebook/nllb-moe-54b",
+  "hf_revision": "5a753becf6f2aec7393f2df9defa511d96a4e8ec",
+  "family": "nllb_moe",
+  "task": "text_encoder_decoder_hidden_states",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "nllb-moe-54b.bundle",
+  "testcases": [
+    {
+      "name": "nllb-moe-54b",
+      "premerge": true
+    },
+    {
+      "name": "nllb-moe-54b-profile-max",
+      "premerge": true
+    }
+  ]
+}
