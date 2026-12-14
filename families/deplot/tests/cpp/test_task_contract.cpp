@@ -129,6 +129,8 @@ void test() {
               tables[0].key.major == 1 && tables[0].key.minor == 0 &&
               tables[0].implementation == static_cast<Task*>(&model),
           "deplot must expose images_text_to_text v1.0");
+    check(config_get<std::int64_t>({}, tables[0].fields, "max_new_tokens") == c.decoder_capacity,
+          "the server must see the small bundle's token capacity");
     auto& task = *static_cast<Task*>(tables[0].implementation);
     std::array<float, 12> pixels{};
     pixels[0] = 1;
@@ -165,6 +167,10 @@ void test() {
     const ImagesTextPart twice[]{chart, chart}, bad_text[]{TextPartView{"other"}, chart};
     rejects<std::invalid_argument>([&] { run(twice); });
     rejects<std::invalid_argument>([&] { run(bad_text); });
+    auto unaligned = chart;
+    unaligned.data = reinterpret_cast<const unsigned char*>(pixels.data()) + 1;
+    const ImagesTextPart bad_alignment[]{unaligned, TextPartView{c.fixed_prompt}};
+    rejects<std::invalid_argument>([&] { run(bad_alignment); });
     const ConfigEntry overflow{"max_new_tokens", std::int64_t{5}};
     rejects<ConfigError>([&] { run(canonical, {&overflow, 1}); });
     const ConfigEntry top_k{"top_k", std::int64_t{2}};

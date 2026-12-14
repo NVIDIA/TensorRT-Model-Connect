@@ -12,27 +12,8 @@
 namespace trtmc::deplot {
 namespace {
 
-using internal::ConfigKind;
-const internal::ConfigField fields[] = {
-    {"max_new_tokens", ConfigKind::I64, std::nullopt,
-     "Maximum generated tokens; nonpositive selects min(128, decoder capacity)."},
-    {"eos_token_id", ConfigKind::I64, std::nullopt,
-     "A negative or omitted stop token selects the bundle EOS."},
-    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
-     "Both auto and raw use the fixed chart prompt."},
-    {"top_k", ConfigKind::I64, std::int64_t{1}, "Greedy generation requires one candidate."},
-    {"repetition_penalty", ConfigKind::F64, 1.0,
-     "Greedy decoding requires a neutral repetition penalty."},
-    {"use_chat_template", ConfigKind::Bool, false, "The fixed chart question requires false."},
-    {"temperature", ConfigKind::F64, 1.0,
-     "Nonnegative temperature. Greedy argmax is deterministic."},
-    {"top_p", ConfigKind::F64, 1.0, "Probability cutoff in [0,1]. Greedy argmax is deterministic."},
-    {"min_p", ConfigKind::F64, 0.0, "Probability cutoff in [0,1]. Greedy argmax is deterministic."},
-    {"seed", ConfigKind::I64, std::int64_t{-1}, "Greedy decoding does not sample."},
-};
-
-std::int32_t integer_option(internal::ConfigView config, std::string_view key,
-                            std::int32_t fallback) {
+std::int32_t integer_option(internal::ConfigView config, Span<const internal::ConfigField> fields,
+                            std::string_view key, std::int32_t fallback) {
     const auto value = internal::config_get<std::int64_t>(config, fields, key).value_or(fallback);
     if (value < std::numeric_limits<std::int32_t>::min() ||
         value > std::numeric_limits<std::int32_t>::max())
@@ -77,7 +58,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModu
 }
 
 std::vector<internal::TaskInstance> Pipeline::task_bindings() {
-    return {internal::bind<internal::IImagesTextToText>(*this, fields)};
+    return {internal::bind<internal::IImagesTextToText>(*this, fields_)};
 }
 
 TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
@@ -100,32 +81,31 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
                 "deplot requires one chart image and one question text part");
     }
     if (!image || !image->data || image->format != internal::ImageFormat::Float32 ||
-        image->channels != 3 || !image->height || !image->width || image->height > 8192 ||
-        image->width > 8192 ||
+        reinterpret_cast<std::uintptr_t>(image->data) % alignof(float) || image->channels != 3 ||
+        !image->height || !image->width || image->height > 8192 || image->width > 8192 ||
         image->byte_size !=
             static_cast<std::uint64_t>(image->height) * image->width * 3 * sizeof(float))
         throw std::invalid_argument("deplot requires one contiguous float32 RGB chart image");
     if (!question || (!question->text.empty() && question->text != config_.fixed_prompt))
         throw std::invalid_argument("deplot requires the published chart question");
-    internal::validate_config(fields, config);
-    const auto mode = *internal::config_get<std::string_view>(config, fields, "generation_mode");
+    internal::validate_config(fields_, config);
+    const auto mode = *internal::config_get<std::string_view>(config, fields_, "generation_mode");
     if ((mode != "auto" && mode != "raw") ||
-        internal::config_get<std::int64_t>(config, fields, "top_k") != 1 ||
-        internal::config_get<double>(config, fields, "repetition_penalty") != 1.0 ||
-        internal::config_get<bool>(config, fields, "use_chat_template") != false)
+        internal::config_get<std::int64_t>(config, fields_, "top_k") != 1 ||
+        internal::config_get<double>(config, fields_, "repetition_penalty") != 1.0 ||
+        internal::config_get<bool>(config, fields_, "use_chat_template") != false)
         throw internal::ConfigError("deplot requires greedy chart-to-table generation");
-    const auto temp = *internal::config_get<double>(config, fields, "temperature");
-    const auto top_p = *internal::config_get<double>(config, fields, "top_p");
-    const auto min_p = *internal::config_get<double>(config, fields, "min_p");
+    const auto temp = *internal::config_get<double>(config, fields_, "temperature");
+    const auto top_p = *internal::config_get<double>(config, fields_, "top_p");
+    const auto min_p = *internal::config_get<double>(config, fields_, "min_p");
     if (!std::isfinite(temp) || temp < 0 || !(top_p >= 0 && top_p <= 1) ||
         !(min_p >= 0 && min_p <= 1))
         throw internal::ConfigError(
             "deplot requires finite nonnegative temperature and cutoffs in [0,1]");
-    const auto default_limit = std::min(128, config_.decoder_capacity);
-    (void)integer_option(config, "seed", -1); // Greedy decoding never samples.
-    const auto requested = integer_option(config, "max_new_tokens", default_limit);
-    const auto limit = requested > 0 ? requested : default_limit;
-    const auto override_eos = integer_option(config, "eos_token_id", -1);
+    (void)integer_option(config, fields_, "seed", -1); // Greedy decoding never samples.
+    const auto requested = integer_option(config, fields_, "max_new_tokens", default_limit_);
+    const auto limit = requested > 0 ? requested : default_limit_;
+    const auto override_eos = integer_option(config, fields_, "eos_token_id", -1);
     const auto eos = override_eos >= 0 ? override_eos : config_.eos_token_id;
     if (limit > config_.decoder_capacity || eos >= config_.vocab_size)
         throw internal::ConfigError("deplot invalid generation length or EOS override");

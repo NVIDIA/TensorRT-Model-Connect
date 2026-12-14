@@ -10,6 +10,7 @@
 #include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
 
+#include <algorithm>
 #include <mutex>
 
 namespace trtmc::deplot {
@@ -34,6 +35,28 @@ class Pipeline final : public internal::IModel, public internal::IImagesTextToTe
     std::unique_ptr<ITrtModule> encoder_, decoder_;
     std::unique_ptr<ITokenizer> tokenizer_;
     Config config_;
+    const std::int32_t default_limit_ = std::min(128, config_.decoder_capacity);
+    const internal::ConfigField fields_[10] = {
+        {"max_new_tokens", internal::ConfigKind::I64, std::int64_t{default_limit_},
+         "Maximum generated tokens; nonpositive selects min(128, decoder capacity)."},
+        {"eos_token_id", internal::ConfigKind::I64, std::nullopt,
+         "A negative or omitted stop token selects the bundle EOS."},
+        {"generation_mode", internal::ConfigKind::String, std::string_view{"auto"},
+         "Both auto and raw use the fixed chart prompt."},
+        {"top_k", internal::ConfigKind::I64, std::int64_t{1},
+         "Greedy generation requires one candidate."},
+        {"repetition_penalty", internal::ConfigKind::F64, 1.0,
+         "Greedy decoding requires a neutral repetition penalty."},
+        {"use_chat_template", internal::ConfigKind::Bool, false,
+         "The fixed chart question requires false."},
+        {"temperature", internal::ConfigKind::F64, 1.0,
+         "Nonnegative temperature. Greedy argmax is deterministic."},
+        {"top_p", internal::ConfigKind::F64, 1.0,
+         "Probability cutoff in [0,1]. Greedy argmax is deterministic."},
+        {"min_p", internal::ConfigKind::F64, 0.0,
+         "Probability cutoff in [0,1]. Greedy argmax is deterministic."},
+        {"seed", internal::ConfigKind::I64, std::int64_t{-1}, "Greedy decoding does not sample."},
+    };
     std::mutex mutex_;
 };
 
