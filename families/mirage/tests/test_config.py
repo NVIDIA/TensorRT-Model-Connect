@@ -504,6 +504,84 @@ def test_reference_proposals_reject_non_finite_and_skip_extreme_negative() -> No
     with pytest.raises(AssertionError, match="E1 cloud @sky"):
         reference.verify_upstream_golden("data/test_img.jpeg", "en", swapped)
 
+    # Embedded anchor inside a different entity label must be rejected, while
+    # a valid entity boundary (start of text or newline) must be accepted.
+    embedded = (
+        "white sedan mountain type=sedan\n"
+        "XE1 cloud @sky *[14,27,909,350]\n"
+        "E2 mountain @background *[8,29,994,392]\n"
+        "E4 shrub @roadside *[0,419,43,503]\n"
+        "E5 car @center *[427,277,930,906]\n"
+    )
+    with pytest.raises(AssertionError, match="E1 cloud @sky"):
+        reference.verify_upstream_golden("data/test_img.jpeg", "en", embedded)
+
+    valid_boundary = (
+        "E1 text logo @center *[273,345,745,627]\n"
+        "black bold text logo centered on white, bold sans-serif\n"
+    )
+    reference.verify_upstream_golden("data/park-sign.png", "en", valid_boundary)
+
+
+def test_e2e_measure_cli_boxes_preserves_metrics_on_threshold_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from families.mirage.tests import test_e2e
+
+    ref_text = "E5 car @center *[427,277,930,906]"
+    shifted_text = "E5 car @center *[430,277,930,906]"
+    max_diff, min_iou = test_e2e._measure_cli_boxes(shifted_text, ref_text)
+    assert max_diff == 3
+    assert min_iou is not None and min_iou > 0.99
+    with pytest.raises(AssertionError, match="max bbox diff 3 > 2"):
+        test_e2e._compare_cli_text(shifted_text, ref_text, Path("test_img.jpeg"))
+
+    recorded: list[tuple[str, dict]] = []
+    monkeypatch.setattr(test_e2e, "record_evidence", lambda name, val: recorded.append((name, val)))
+    test_e2e._record_comparison(
+        tmp_path,
+        tag="shifted",
+        label="cli:shifted",
+        native_ids=[1],
+        native_text=shifted_text,
+        ref_ids=[1],
+        ref_text=ref_text,
+        max_diff=max_diff,
+        min_iou=min_iou,
+        max_allowed=2,
+    )
+    checks = {c["name"]: c for c in recorded[-1][1]["checks"]}
+    assert checks["bbox_max_coord_diff"]["actual"] == 3.0
+    assert checks["bbox_max_coord_diff"]["passed"] is False
+    assert checks["bbox_min_iou"]["actual"] > 0.99
+    assert checks["bbox_min_iou"]["passed"] is True
+
+    # Unpairable text/box counts report unavailable (None) rather than fake metrics.
+    unpair_diff, unpair_iou = test_e2e._measure_cli_boxes(
+        "E5 car @center *[427,277,930,906] extra", ref_text
+    )
+    assert (unpair_diff, unpair_iou) == (None, None)
+    assert test_e2e._measure_cli_boxes("E5 car @center *", ref_text) == (None, None)
+    test_e2e._record_comparison(
+        tmp_path,
+        tag="unpairable",
+        label="cli:unpairable",
+        native_ids=[1],
+        native_text="E5 car @center *",
+        ref_ids=[1],
+        ref_text=ref_text,
+        max_diff=unpair_diff,
+        min_iou=unpair_iou,
+        max_allowed=2,
+    )
+    unpair_checks = {c["name"]: c for c in recorded[-1][1]["checks"]}
+    assert unpair_checks["bbox_max_coord_diff"]["actual"] is None
+    assert unpair_checks["bbox_max_coord_diff"]["available"] is False
+    assert unpair_checks["bbox_max_coord_diff"]["passed"] is False
+    assert unpair_checks["bbox_min_iou"]["actual"] is None
+    assert unpair_checks["bbox_min_iou"]["available"] is False
+    assert unpair_checks["bbox_min_iou"]["passed"] is False
+
 
 def test_reference_generate_validates_explicit_max_new_tokens(tmp_path: Path) -> None:
     _write_config(tmp_path, _valid_config_dict())

@@ -169,13 +169,29 @@ def _box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> floa
     return float(inter / union) if union > 0 else 1.0
 
 
+def _measure_cli_boxes(native_text: str, ref_text: str) -> tuple[int | None, float | None]:
+    """Measure paired box coordinate delta and min IoU, or ``(None, None)`` if unpairable."""
+    if _BOX_RE.sub("[BOX]", native_text) != _BOX_RE.sub("[BOX]", ref_text):
+        return None, None
+    nat_boxes = _parse_boxes(native_text)
+    ref_boxes = _parse_boxes(ref_text)
+    if len(nat_boxes) != len(ref_boxes):
+        return None, None
+    max_diff = max(
+        (abs(x - y) for nb, rb in zip(nat_boxes, ref_boxes) for x, y in zip(nb, rb)),
+        default=0,
+    )
+    min_iou = min((_box_iou(nb, rb) for nb, rb in zip(nat_boxes, ref_boxes)), default=1.0)
+    return max_diff, min_iou
+
+
 def _compare_cli_text(native_text: str, ref_text: str, image: Path) -> tuple[int, float]:
     """Compare CLI text against reference; exact on lossless images, <=2/1000 bbox delta on JPEG.
 
     ``trtmc`` decodes JPEG via ``stb_image`` while Pillow uses ``libjpeg-turbo``;
     the 1-2/255 IDCT difference shifts continuous CenterNet regression coords by
     at most 2/1000 while keeping token IDs and non-coordinate text identical.
-    Exact pixel parity is asserted on lossless PNG and through the C/C++ SDKs.
+    Exact output parity is asserted on lossless PNG and through the C/C++ SDKs.
     """
     assert _BOX_RE.sub("[BOX]", native_text) == _BOX_RE.sub("[BOX]", ref_text), (
         f"{image.name}: non-coordinate text differs"
@@ -185,11 +201,8 @@ def _compare_cli_text(native_text: str, ref_text: str, image: Path) -> tuple[int
     assert len(nat_boxes) == len(ref_boxes), (
         f"{image.name}: box count {len(nat_boxes)} != {len(ref_boxes)}"
     )
-    max_diff = max(
-        (abs(x - y) for nb, rb in zip(nat_boxes, ref_boxes) for x, y in zip(nb, rb)),
-        default=0,
-    )
-    min_iou = min((_box_iou(nb, rb) for nb, rb in zip(nat_boxes, ref_boxes)), default=1.0)
+    max_diff, min_iou = _measure_cli_boxes(native_text, ref_text)
+    assert max_diff is not None and min_iou is not None
     if image.suffix.lower() in {".jpg", ".jpeg"}:
         assert max_diff <= 2, f"{image.name}: max bbox diff {max_diff} > 2 (out of 1000)"
         assert min_iou >= 0.95, f"{image.name}: min bbox IoU {min_iou:.4f} < 0.95"
@@ -207,8 +220,8 @@ def _record_comparison(
     native_text: str,
     ref_ids: list[int],
     ref_text: str,
-    max_diff: int,
-    min_iou: float,
+    max_diff: int | None,
+    min_iou: float | None,
     max_allowed: int,
     extra_checks: list[dict] | None = None,
 ) -> None:
@@ -247,19 +260,21 @@ def _record_comparison(
             "name": "bbox_max_coord_diff",
             "label": "Max bbox coordinate diff (/1000)",
             "scope": "independent_reference",
-            "actual": float(max_diff),
+            "actual": float(max_diff) if max_diff is not None else None,
             "operator": "<=",
             "expected": float(max_allowed),
-            "passed": max_diff <= max_allowed,
+            "passed": max_diff is not None and max_diff <= max_allowed,
+            **({} if max_diff is not None else {"available": False}),
         },
         {
             "name": "bbox_min_iou",
             "label": "Min bbox IoU",
             "scope": "independent_reference",
-            "actual": round(min_iou, 6),
+            "actual": round(min_iou, 6) if min_iou is not None else None,
             "operator": ">=",
             "expected": 0.95,
-            "passed": min_iou >= 0.95,
+            "passed": min_iou is not None and min_iou >= 0.95,
+            **({} if min_iou is not None else {"available": False}),
         },
     ]
     if extra_checks:
@@ -378,10 +393,10 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
         )
         with evidence_stage("compare"):
             max_allowed = 2 if image.suffix.lower() in {".jpg", ".jpeg"} else 0
+            max_diff, min_iou = _measure_cli_boxes(native_text, ref_text)
             text_error: Exception | None = None
-            max_diff, min_iou = 1000, 0.0
             try:
-                max_diff, min_iou = _compare_cli_text(native_text, ref_text, image)
+                _compare_cli_text(native_text, ref_text, image)
             except Exception as exc:
                 text_error = exc
             ref_golden_err: Exception | None = None
@@ -486,8 +501,12 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
     _flush_evidence(
         primary_image, input_images, input_requests, native_entries, reference_entries, views
     )
-    assert limited["token_ids"] == prefix
-    lim_diff, lim_iou = _compare_cli_text(limited["text"], ref_lim_text, lim_img)
+    lim_diff, lim_iou = _measure_cli_boxes(limited["text"], ref_lim_text)
+    lim_err: Exception | None = None
+    try:
+        _compare_cli_text(limited["text"], ref_lim_text, lim_img)
+    except Exception as exc:
+        lim_err = exc
     _record_comparison(
         tmp_path,
         tag="cli_limited",
@@ -500,6 +519,9 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
         min_iou=lim_iou,
         max_allowed=2 if lim_img.suffix.lower() in {".jpg", ".jpeg"} else 0,
     )
+    assert limited["token_ids"] == prefix
+    if lim_err is not None:
+        raise lim_err
 
     # Multilingual prompt support (explicit language tag).
     ml = case["multilingual"]
@@ -516,7 +538,7 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
         }
     )
     ref_ml_ids, ref_ml_text, _ = reference.generate(
-        ml_img, language=ml_lang, max_new_tokens=ml_count
+        ml_img, language=ml_lang, max_new_tokens=ml_count, capacity=capacity
     )
     nat_ml = _payload(
         _cli(
@@ -548,10 +570,22 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
     _flush_evidence(
         primary_image, input_images, input_requests, native_entries, reference_entries, views
     )
-    assert nat_ml["token_ids"] == ref_ml_ids
-    ml_diff, ml_iou = _compare_cli_text(nat_ml["text"], ref_ml_text, ml_img)
-    verify_upstream_golden(ml["test_image"], ml_lang, ref_ml_text)
-    verify_upstream_golden(ml["test_image"], ml_lang, nat_ml["text"])
+    ml_diff, ml_iou = _measure_cli_boxes(nat_ml["text"], ref_ml_text)
+    ml_err: Exception | None = None
+    try:
+        _compare_cli_text(nat_ml["text"], ref_ml_text, ml_img)
+    except Exception as exc:
+        ml_err = exc
+    ml_ref_err: Exception | None = None
+    try:
+        verify_upstream_golden(ml["test_image"], ml_lang, ref_ml_text)
+    except Exception as exc:
+        ml_ref_err = exc
+    ml_nat_err: Exception | None = None
+    try:
+        verify_upstream_golden(ml["test_image"], ml_lang, nat_ml["text"])
+    except Exception as exc:
+        ml_nat_err = exc
     _record_comparison(
         tmp_path,
         tag=f"cli_lang_{ml_lang}",
@@ -568,22 +602,29 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
                 "name": "upstream_golden_reference",
                 "label": "Reference matches pinned upstream libcactus golden",
                 "scope": "independent_reference",
-                "actual": 1.0,
+                "actual": 1.0 if ml_ref_err is None else 0.0,
                 "operator": "==",
                 "expected": 1.0,
-                "passed": True,
+                "passed": ml_ref_err is None,
             },
             {
                 "name": "upstream_golden_native",
                 "label": "Native matches pinned upstream libcactus golden",
                 "scope": "independent_reference",
-                "actual": 1.0,
+                "actual": 1.0 if ml_nat_err is None else 0.0,
                 "operator": "==",
                 "expected": 1.0,
-                "passed": True,
+                "passed": ml_nat_err is None,
             },
         ],
     )
+    assert nat_ml["token_ids"] == ref_ml_ids
+    if ml_err is not None:
+        raise ml_err
+    if ml_ref_err is not None:
+        raise ml_ref_err
+    if ml_nat_err is not None:
+        raise ml_nat_err
 
     # Public C and C++ SDK consumers across repeated requests on one loaded model.
     sequence = list(case["test_images"]) + [case["test_images"][0]]

@@ -77,7 +77,10 @@ def verify_upstream_golden(image_key: str, language: str, text: str) -> None:
             )
     tol = int(golden["max_box_diff"])
     for anchor, expected_box in golden["expected_bboxes"]:
-        pattern = re.compile(rf"{re.escape(anchor)}\[(\d+),(\d+),(\d+),(\d+)\]", re.IGNORECASE)
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9_]){re.escape(anchor)}\[(\d+),(\d+),(\d+),(\d+)\]",
+            re.IGNORECASE,
+        )
         match = pattern.search(text)
         if match is None:
             raise AssertionError(
