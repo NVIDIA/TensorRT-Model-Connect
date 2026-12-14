@@ -689,6 +689,18 @@ void test_task_bindings() {
                   "wrong axes rejected before inference");
     check_invalid([&] { step.run({shape, {}, std::numeric_limits<double>::infinity()}, {}); },
                   "non-finite timestep rejected before inference");
+    const ConfigEntry too_many[] = {{"num_steps", std::int64_t{1025}}};
+    check_invalid([&] { bound<IUnconditionalTextGeneration>(tasks).run(too_many); },
+                  "implicit schedule exceeds the sampling limit");
+    const std::vector<double> times(1026, 0.0);
+    const ConfigEntry explicit_steps[] = {
+        {"sampling_steps", trtmc::Span<const double>{times.data(), times.size()}}};
+    check_invalid([&] { bound<ILatentReplayToText>(tasks).run({z, {}, {}}, explicit_steps); },
+                  "explicit sampling schedule exceeds the interval limit");
+    const std::string oversized(256 * 1024 + 1, 'x');
+    check_invalid(
+        [&] { bound<IConditionalTextGeneration>(tasks).run({std::string_view{oversized}}, cfg); },
+        "oversized conditioning text");
     check(denoiser->denoise_calls == 0, "invalid requests never call the module");
     for (auto* invalid : {&denoiser->wrong_dtype, &denoiser->wrong_shape}) {
         *invalid = true;

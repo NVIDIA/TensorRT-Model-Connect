@@ -27,7 +27,7 @@ earlier bundle before using a benchmark manifest that selects its new primary Ta
 The two numeric Tasks also accept a flat, already-packed engine input with
 both dimensions set to zero. For a logical matrix, a self-conditioning bundle
 can take a second matrix of the same shape. The optional `sampling_steps`
-generation setting accepts the complete ordered timestep list. ELF masks have a contiguous prefix of positive entries followed by zeros.
+generation setting accepts the complete ordered timestep list. Task requests allow up to 1024 intervals, or 1025 points including both ends. Source text is limited to 256 KiB and prepared input to 262144 token IDs. ELF masks have a contiguous prefix of positive entries followed by zeros.
 An all-zero mask selects an empty condition. The replay tests supply the same
 initial state, condition and sampling schedule as the checked-in upstream
 fixtures. Normal generation uses the bundle's sampler and a caller-selected seed.

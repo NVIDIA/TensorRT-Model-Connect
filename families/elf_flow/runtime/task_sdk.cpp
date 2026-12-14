@@ -14,6 +14,7 @@ namespace trtmc {
 namespace {
 using internal::ConfigField;
 using internal::ConfigKind;
+constexpr std::int32_t kMaxIntervals = 1024;
 
 const ConfigField generation_fields[]{
     {"max_new_tokens", ConfigKind::I64, std::int64_t{0},
@@ -25,14 +26,14 @@ const ConfigField generation_fields[]{
     {"generation_mode", ConfigKind::String, std::string_view{"auto"},
      "Choose auto, conditional or unconditional to check the requested input mode."},
     {"num_steps", ConfigKind::I64, std::int64_t{-1},
-     "Sampling interval count when an explicit schedule is absent."},
+     "Up to 1024 sampling intervals. An explicit schedule supplies its own interval count."},
     {"guidance_scale", ConfigKind::F64, -1.0,
      "ELF self-conditioning guidance; nonpositive uses the profile default."},
     {"cfg_scale", ConfigKind::F64, -1.0,
      "Classifier-free guidance; nonpositive uses the profile default."},
     {"sde_gamma", ConfigKind::F64, -1.0, "SDE noise strength; zero selects ODE sampling."},
     {"sampling_steps", ConfigKind::F64List, std::nullopt,
-     "Optional ordered schedule including the first and last timestep."},
+     "Ordered schedule of at most 1025 points including the first and last timestep."},
 };
 const ConfigField step_fields[]{
     {"self_cond_cfg_scale", ConfigKind::F64, 1.0,
@@ -77,14 +78,15 @@ TextGenerationConfig settings(internal::ConfigView options) {
     if (schedule && !schedule->empty()) {
         if (!schedule->data() ||
             reinterpret_cast<std::uintptr_t>(schedule->data()) % alignof(double) ||
-            schedule->size() < 2 || schedule->size() > INT32_MAX)
-            throw internal::ConfigError(
-                "ELF sampling schedule needs aligned start and end timesteps");
+            schedule->size() < 2 || schedule->size() > kMaxIntervals + 1U)
+            throw internal::ConfigError("ELF requires 2 to 1025 aligned sampling timesteps");
         c.sampling_steps.reserve(schedule->size());
         for (const double t : *schedule)
             c.sampling_steps.push_back(as_float(t));
         if (!std::is_sorted(c.sampling_steps.begin(), c.sampling_steps.end()))
             throw internal::ConfigError("ELF sampling timesteps must be nondecreasing");
+    } else if (c.num_steps > kMaxIntervals) {
+        throw internal::ConfigError("ELF sampling is limited to 1024 intervals");
     }
     return c;
 }
@@ -98,8 +100,8 @@ std::vector<float> copy_floats(Span<const float> src, std::size_t expected) {
     return expected ? std::vector<float>(src.begin(), src.end()) : std::vector<float>{};
 }
 std::string own_text(std::string_view text) {
-    if (!text.empty() && !text.data())
-        throw std::invalid_argument("ELF invalid text storage");
+    if (text.size() > 256 * 1024 || (!text.empty() && !text.data()))
+        throw std::invalid_argument("ELF requires valid text up to 256 KiB");
     return std::string(text);
 }
 } // namespace
@@ -143,7 +145,7 @@ TextResult ElfFlowPipeline::run(const internal::ConditionalTextGenerationRequest
     const auto ids = std::get<Span<const std::int32_t>>(req.source);
     if (!text_encoder_ || !tokenizer_ || ids.empty() || !ids.data() ||
         reinterpret_cast<std::uintptr_t>(ids.data()) % alignof(std::int32_t) ||
-        ids.size() > INT32_MAX)
+        ids.size() > 256 * 1024)
         throw std::invalid_argument("ELF requires a nonempty tokenized source and encoder");
     if (std::any_of(ids.begin(), ids.end(), [&](auto id) { return id < 0 || id >= vocab_size_; }))
         throw std::invalid_argument("ELF source token outside the vocabulary");
