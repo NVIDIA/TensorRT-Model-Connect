@@ -797,6 +797,14 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
 _MISSING = object()
 
 
+class DataFileInputs(dict):
+    """Remember the origin of fields that the Task later interprets as file paths."""
+
+    def __init__(self, directory: Path):
+        super().__init__()
+        self.directory = directory
+
+
 class ExternalRecordCase(dict):
     """Resolve each logical operand from the data record before its template."""
 
@@ -906,10 +914,11 @@ def _forecast_inputs(case: Mapping[str, Any], values: list[Any], *, semantic: bo
 
 
 def _semantic_asset(case: Mapping[str, Any], root: Path, *names: str) -> str:
-    value = _explicit(case, *names)
-    if not isinstance(value, str) or not value:
+    source = _operand_source(case, names[0], *names)
+    value = _explicit(source, *names)
+    if not isinstance(value, str) or not value or "\0" in value:
         raise BenchmarkError(f"testcase requires {names[0]} path")
-    return str(_asset(value, root))
+    return str(_asset(value, source.directory if isinstance(source, DataFileInputs) else root))
 
 
 def _semantic_prompt(case: Mapping[str, Any], root: Path, target: str = "prompt") -> str:

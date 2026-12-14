@@ -21,6 +21,7 @@ from .builder import BundleBuilder
 from .catalog import ManifestCatalog, expand_sweeps, find_bundle, resolve_case
 from .report import generate_collection_report
 from .service import BenchmarkService, default_output_dir
+from .task_adapters import DataFileInputs
 from .types import COMMAND_DIAGNOSTIC_PREFIX, BenchmarkError, ResolvedCase
 from .worker import find_worker
 
@@ -481,7 +482,7 @@ def _resolve_data_paths(value: Any, root: Path, *, inline: bool = True, paths: b
     if paths and isinstance(value, str) and value:
         return str((root / Path(value).expanduser()).resolve())
     if isinstance(value, Mapping):
-        result = {}
+        result = DataFileInputs(root) if inline else {}
         for name, nested in value.items():
             if (inline and isinstance(nested, str)
                     and name in {"document_path", "prompt_file", "request_path", "frame", "noise"}):

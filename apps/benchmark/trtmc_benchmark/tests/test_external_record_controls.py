@@ -571,3 +571,21 @@ def test_public_control_request_needs_no_recorded_frame(tmp_path, capsys):
     for invalid in ({"images": []}, {"state": [False]}, {"images": [{"image_path": image.name}]}):
         with pytest.raises(SystemExit):
             resolve_records(tmp_path, capsys, task, cases, [{**request, **invalid}])
+
+
+@pytest.mark.parametrize("task, name, key", [
+    ("image_to_class_scores", "image", "image_path"),
+    ("image_to_class_scores", "test_image", "image_path"),
+    ("masked_video_text_to_video", "clip_image", "image_path"),
+    ("speech_transcription", "audio", "audio_path"),
+])
+def test_record_asset_aliases_follow_the_data_directory(tmp_path, capsys, task, name, key):
+    catalog = tmp_path / "catalog/example/tests"
+    catalog.mkdir(parents=True)
+    for root in (catalog, tmp_path):
+        (root / "sample").touch()
+    cases = [{"name": "test", key: "sample"}]
+    original, row = resolve_records(tmp_path, capsys, task, cases, [{}, {name: "sample"}])
+    assert original["request"][key] == str(catalog / "sample")
+    assert row["request"][key] == str(tmp_path / "sample")
+    assert row["sources"][key].startswith("data file ")

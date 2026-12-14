@@ -17,6 +17,18 @@ on that batch and omit the pose file. Both modes check the stage, iteration,
 hypothesis count and crop storage. Each observation records the actual callback
 poses.
 
+Use `--data` to supply a JSON or JSONL file of Task requests. Each record
+provides the inputs to one request. Place files expanded into that request,
+such as a prompt file, decision document, recorded observation or noise file,
+in the data file's directory or a subdirectory. Relative paths for these
+inputs start at the data file's directory. An external `prompt_repeat` can
+expand to at most 16 MiB of UTF-8 text. Supply one prompt for a single video
+and a positive integer for the number of repeated frames. To send an ordered
+clip, list the frames in `frame_paths`. A supplied count must match the list
+length. Media paths in a data file are relative to that file. Put public
+request fields directly in `request`. An external record takes precedence
+over a conflicting request override or sweep.
+
 Install TRTMC, then select an installed runtime root containing the core
 runtime, TensorRT backend, and required family DSOs:
 
@@ -32,18 +44,6 @@ trtmc-bench run \
 `families/*/tests/manifests/`. Missing bundles are built through the public
 builder and cached; pass `--no-build` when every selected bundle must already
 exist.
-
-Use `--data` to supply a JSON or JSONL file of Task requests. Each record
-provides the inputs to one request. Place files expanded into that request,
-such as a prompt file, decision document, recorded observation or noise file,
-in the data file's directory or a subdirectory. Relative paths for these
-inputs start at the data file's directory. An external `prompt_repeat` can
-expand to at most 16 MiB of UTF-8 text. Supply one prompt for a single video
-and a positive integer for the number of repeated frames. To send an ordered
-clip, list the frames in `frame_paths`. A supplied count must match the list
-length. Media paths in a data file are relative to that file. Put public
-request fields directly in `request`. An external record takes precedence
-over a conflicting request override or sweep.
 
 Every bundle is read with `trtmc inspect` before use. If its
 [build provenance](../architecture/bundle-format.md#build-provenance) records a
