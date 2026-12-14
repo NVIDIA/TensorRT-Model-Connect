@@ -1,0 +1,20 @@
+{
+  "state": {
+    "channel": "email",
+    "customer": {"plan": "business", "tenure_months": 26, "open_tickets": 1},
+    "message": "Since this morning the dashboard shows a 502 error for everyone on our team.",
+    "attachments": []
+  },
+  "questions": {
+    "queue": {
+      "type": "choice",
+      "instructions": "Which queue should receive this ticket?",
+      "criteria": {
+        "billing": "Payments, invoices and plan changes",
+        "outage": "Service unavailable or erroring for many users",
+        "account": "Login, profile and permission problems",
+        "feedback": null
+      }
+    }
+  }
+}
