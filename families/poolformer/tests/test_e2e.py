@@ -225,19 +225,32 @@ def _record_input_preview(image_path: Path) -> None:
     record_evidence("inputs", {"prompt": "Classify the RGB image.", "image": image_path})
 
 
-def _record_prediction_preview(
-    role: str, logits: np.ndarray, labels: list[str], *, score_kind: str = "logit"
+def _prediction_preview(
+    logits: np.ndarray, labels: list[str], *, score_kind: str = "logit"
 ) -> dict:
     top_class = int(logits.argmax())
-    prediction = {
+    return {
         "top_class": top_class,
         "text": f"{labels[top_class]} (class {top_class})",
         "labels": labels,
         "score_kind": score_kind,
         "logits": logits,
     }
-    record_evidence(role, prediction)
-    return prediction
+
+
+def _record_prediction_previews(
+    native_logits: np.ndarray,
+    native_labels: list[str],
+    reference_logits: np.ndarray,
+    reference_labels: list[str],
+    *,
+    score_kind: str = "logit",
+) -> tuple[dict, dict]:
+    native = _prediction_preview(native_logits, native_labels, score_kind=score_kind)
+    reference = _prediction_preview(reference_logits, reference_labels)
+    record_evidence("native", native)
+    record_evidence("reference", reference)
+    return native, reference
 
 
 def _record_reference_checks(
@@ -398,10 +411,13 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         assert float(np.max(np.abs(cli_logits - cpp_logits))) <= 1e-5
 
         max_abs_error = float(np.max(np.abs(cli_logits - reference_logits)))
-        native = _record_prediction_preview(
-            "native", cli_logits, native_labels, score_kind=cli_payload["score_kind"]
+        native, reference = _record_prediction_previews(
+            cli_logits,
+            native_labels,
+            reference_logits,
+            reference_labels,
+            score_kind=cli_payload["score_kind"],
         )
-        reference = _record_prediction_preview("reference", reference_logits, reference_labels)
         _record_reference_checks(tmp_path, native, reference, max_abs_error)
         assert max_abs_error <= MAX_LOGIT_ERROR, f"max_abs_error={max_abs_error}"
         native_top, ref_top = native["top_class"], reference["top_class"]
