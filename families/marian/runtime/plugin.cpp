@@ -47,12 +47,13 @@ const internal::ConfigField fields[] = {
     {"eos_token_id", ConfigKind::I64, std::nullopt,
      "Stop token; omitted or negative uses checkpoint EOS"},
     {"temperature", ConfigKind::F64, 1.0, "Nonnegative temperature; Marian selects argmax"},
-    {"top_k", ConfigKind::I64, std::int64_t{1}, "Nonnegative cutoff; decoding remains greedy"},
+    {"top_k", ConfigKind::I64, std::int64_t{1},
+     "Use one candidate or temperature zero for greedy decoding"},
     {"top_p", ConfigKind::F64, 1.0, "Nucleus cutoff in [0,1]; decoding remains greedy"},
     {"min_p", ConfigKind::F64, 0.0, "Probability cutoff in [0,1]; decoding remains greedy"},
     {"seed", ConfigKind::I64, std::int64_t{-1},
      "Signed int32 seed; greedy decoding does not sample"},
-    {"repetition_penalty", ConfigKind::F64, 1.0, "Marian uses unpenalized logits"},
+    {"repetition_penalty", ConfigKind::F64, 1.0, "Only the neutral penalty of one is supported"},
     {"use_chat_template", ConfigKind::Bool, false, "Raw source translation requires false."},
     {"generation_mode", ConfigKind::String, std::string_view{"auto"},
      "Raw encoder-decoder translation (auto or raw)"},
@@ -265,9 +266,10 @@ class MarianPipeline final : public internal::IModel, public internal::IConditio
         const auto min_p = *config_get<double>(config, fields, "min_p");
         const auto penalty = *config_get<double>(config, fields, "repetition_penalty");
         const auto mode = *config_get<std::string_view>(config, fields, "generation_mode");
-        if (!std::isfinite(temperature) || temperature < 0 || integer_option(config, "top_k") < 0 ||
-            !(top_p >= 0 && top_p <= 1) || !(min_p >= 0 && min_p <= 1) || !std::isfinite(penalty) ||
-            penalty <= 0 || (mode != "auto" && mode != "raw"))
+        const auto top_k = integer_option(config, "top_k");
+        if (!std::isfinite(temperature) || temperature < 0 || top_k < 0 ||
+            (temperature > 0 && top_k != 1) || !(top_p >= 0 && top_p <= 1) ||
+            !(min_p >= 0 && min_p <= 1) || penalty != 1.0 || (mode != "auto" && mode != "raw"))
             throw internal::ConfigError("marian requires valid raw greedy generation controls");
 
         std::vector<std::int32_t> input_ids;

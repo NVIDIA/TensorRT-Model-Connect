@@ -205,6 +205,16 @@ int main(int argc, char** argv) {
             return 1;
         } catch (const std::invalid_argument&) {
         }
+        const ConfigEntry sample[] = {
+            {"temperature", 0.8}, {"top_k", std::int64_t{5}}, {"top_p", 0.7}};
+        const ConfigEntry penalty[] = {{"repetition_penalty", 2.0}};
+        for (const auto invalid : {ConfigView{sample}, ConfigView{penalty}}) {
+            try {
+                (void)task.run({Span<const int32_t>{ids}}, invalid);
+                return 1;
+            } catch (const ConfigError&) {
+            }
+        }
         const ConfigEntry invalid_seed[] = {{"seed", std::int64_t{INT32_MAX} + 1}};
         try {
             (void)task.run({Span<const int32_t>{ids}}, invalid_seed);

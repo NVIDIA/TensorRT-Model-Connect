@@ -16,7 +16,8 @@ IDs. The Task accepts the server's raw completion setting
 Both source forms use the fixed encoder prefix, truncating longer inputs
 to the bundle's source capacity. The checkpoint determines the translation direction. The default target
 limit is 128 tokens, and `eos_token_id` may override the target stop token.
-The decoder selects argmax and stops at EOS, the target limit or the fixed
+Use `top_k=1` or zero temperature for greedy decoding. The repetition penalty
+must be 1. The decoder selects argmax and stops at EOS, the target limit or the fixed
 cache capacity. Rebuild older `text_generation` bundles to use this runtime.
 
 ## FP8 quantization
