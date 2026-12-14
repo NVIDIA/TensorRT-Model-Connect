@@ -497,8 +497,8 @@ const internal::ConfigField music_fields[] = {
     {"seed", internal::ConfigKind::I64, int64_t{-1},
      "Signed int32 seed. Negative values select the fixed autoregressive default; "
      "diffusion window i uses uint64(seed) + i modulo 2^64."},
-    {"max_new_tokens", internal::ConfigKind::I64, int64_t{0},
-     "Acoustic frame budget. Nonpositive values use the bundle default."},
+    {"max_new_tokens", internal::ConfigKind::I64, int64_t{AudioGenerationConfig{}.max_new_tokens},
+     "Acoustic frame budget. Omission selects 128; nonpositive values use the bundle limit."},
 };
 
 int32_t music_integer(internal::ConfigView values, std::string_view key) {
@@ -554,6 +554,9 @@ AudioResult MinimaxMusic3TextToMusicPipeline::synthesize(const std::string& prom
     const auto prompt_ids = tokenize_prompt(cfg.description, prompt, legacy_diagnostics);
     const int32_t requested = std::min(
         config_.max_frames, cfg.max_new_tokens > 0 ? cfg.max_new_tokens : config_.max_audio_frames);
+    if (requested > cache_rows_ - static_cast<int32_t>(prompt_ids.size()))
+        throw internal::ConfigError(
+            "MiniMax-Music3 prompt and frame budget exceed decoder capacity");
     const MusicGenerationConfig generation{config_.top_k, config_.temperature, cfg.seed,
                                            config_.default_inference_steps, legacy_diagnostics};
 
@@ -610,6 +613,8 @@ AudioResult MinimaxMusic3TextToMusicPipeline::synthesize(const std::string& prom
     if (config_.sampling_rate <= 0 || config_.output_channels <= 0 || samples.size() > INT32_MAX ||
         samples.empty() || samples.size() % config_.output_channels != 0)
         throw std::runtime_error("MiniMax-Music3 returned invalid interleaved audio");
+    if (!std::all_of(samples.begin(), samples.end(), [](float x) { return std::isfinite(x); }))
+        throw std::runtime_error("MiniMax-Music3 returned nonfinite audio samples");
     result.num_samples = static_cast<int32_t>(samples.size());
     result.samples = std::move(samples);
     return result;

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <random>
 #include <unordered_map>
@@ -86,6 +87,7 @@ class Stage final : public ITrtModule {
     int calls = 0;
     float conditioned_depth = 0.F;
     std::vector<float> diffusion_noise;
+    float waveform_first = 0.25F;
     void add(std::string name, bool input, Shape shape, DType type = DType::kFloat32) {
         bindings[name] = {name, std::move(shape), type, input};
     }
@@ -113,6 +115,7 @@ class Stage final : public ITrtModule {
             if (key == "waveform") {
                 std::fill(floats.begin(), floats.begin() + size / 2, 0.25F);
                 std::fill(floats.begin() + size / 2, floats.end(), -0.25F);
+                floats.front() = waveform_first;
             }
             results[key] = {floats.data(), item.shape, item.dtype};
             if (faulty == key) {
@@ -194,7 +197,7 @@ struct Fixture {
     MinimaxMusic3Config config;
     MinimaxMusic3Engines nets;
     Stage *lm, *depth, *encoder, *dit, *vocoder;
-    Fixture() {
+    explicit Fixture(int32_t rows = 8) {
         auto make = [](auto& owner) {
             auto stage = std::make_unique<Stage>();
             auto* ptr = stage.get();
@@ -228,13 +231,13 @@ struct Fixture {
         lm->add("position_id", true, {1}, DType::kInt32);
         lm->add("input_embed", true, {1, 2});
         lm->add("use_input_embed", true, {1});
-        lm->add("attention_mask", true, {1, 9});
+        lm->add("attention_mask", true, {1, rows + 1});
         lm->add("hidden_state", false, {1, 2});
         lm->add("logits", false, {1, config.language_model_vocab_size});
         for (int i = 0; i < 2; ++i)
             for (const char* kv : {"k_", "v_"}) {
                 const auto suffix = std::string(kv) + std::to_string(i);
-                lm->add("cache_" + suffix, true, {8, 2});
+                lm->add("cache_" + suffix, true, {rows, 2});
                 lm->add("present_" + suffix, false, {1, 2});
             }
         depth->add("lm_hidden", true, {1, 1, 2});
@@ -265,7 +268,36 @@ void reject(F call) {
     }
     require(failed, "invalid engine accepted");
 }
+void check_frame_budget() {
+    // Three prompt tokens leave exactly 129 frame positions.
+    Fixture f(132);
+    f.config.max_audio_frames = f.config.max_frames = 129;
+    auto model = f.pipeline();
+    const auto bindings = model->task_bindings();
+    const auto limit =
+        internal::config_get<std::int64_t>({}, bindings.at(0).fields, "max_new_tokens");
+    require(limit == 128, "omitted acoustic frame budget differs from generate-audio");
+    const internal::ConfigEntry use_max[] = {{"max_new_tokens", std::int64_t{0}}};
+    const internal::ConfigEntry two[] = {{"max_new_tokens", std::int64_t{2}}};
+    require(model->run({"lyrics"}, {}).samples.size() == 128 * 4,
+            "omission must select 128 frames");
+    require(model->run({"lyrics"}, use_max).samples.size() == 129 * 4,
+            "explicit zero selects the bundle limit");
+    f.words->ids.push_back(4);
+    const auto prior = f.lm->calls;
+    bool overflow = false;
+    try {
+        (void)model->run({"lyrics"}, use_max);
+    } catch (const internal::ConfigError&) {
+        overflow = true;
+    }
+    require(overflow && f.lm->calls == prior, "overcommitted cache reached inference");
+    require(model->run({"lyrics"}, two).samples.size() == 8,
+            "explicit frame budget or recovery failed");
+}
+
 void run() {
+    check_frame_budget();
     const auto invalid = [](auto mutate) {
         Fixture f;
         mutate(f);
@@ -337,6 +369,13 @@ void run() {
             "five-stage provider must produce exact interleaved samples");
     require(f.encoder->conditioned_depth == static_cast<float>(f.depth->calls - 1),
             "condition encoder must observe the last depth state before frame embedding");
+    for (float bad :
+         {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        f.vocoder->waveform_first = bad;
+        reject([&] { (void)call(); });
+        f.vocoder->waveform_first = 0.25F;
+        require(call().samples == result.samples, "nonfinite audio poisoned the following request");
+    }
     for (const std::int64_t seed : {-2, -1, 0}) {
         const internal::ConfigEntry option[] = {{"seed", seed}};
         f.dit->diffusion_noise.clear();
