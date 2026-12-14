@@ -6,7 +6,8 @@ from tensorrt_model_connect.model_support import FamilySupport
 def describe(metadata):
     text = metadata.config.get("text_config", {})
     if (
-        metadata.model_type == "mistral3"
+        isinstance(text, dict)
+        and metadata.model_type == "mistral3"
         and text.get("model_type") == "ministral3"
         and text.get("is_causal") is False
         and metadata.config.get("pooling") == "avg"

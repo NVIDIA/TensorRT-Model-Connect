@@ -1,5 +1,9 @@
 # Nemotron embedding input admission
 
+Install the ICU runtime libraries that match the wheel build before loading
+this family. The Ubuntu 24.04 build uses the `libicu74` package and the family
+plugin links `libicuuc.so.74` and `libicui18n.so.74` for Unicode tokenization.
+
 The native `text_to_embedding` task accepts one nonempty UTF-8 input with a
 default, query, or document role. It adds the checkpoint's role prefix, tokenizes
 the resulting text, and rejects token counts outside the built sequence profile.
