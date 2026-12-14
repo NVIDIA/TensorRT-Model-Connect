@@ -32,7 +32,7 @@ trtmc::Config config(const nlohmann::json& fields, bool text) {
 int main(int argc, char** argv) {
     try {
         if (argc != 5)
-            throw std::invalid_argument("usage: test_mamba_sdk BUNDLE RUNTIME_ROOT FIXTURE c|cpp");
+            throw std::invalid_argument("usage: test_gemma_sdk BUNDLE RUNTIME_ROOT FIXTURE c|cpp");
         std::ifstream input(argv[3]);
         const auto fixture = nlohmann::json::parse(input);
         const auto prefix = fixture.at("source_ids").get<std::vector<int32_t>>();
