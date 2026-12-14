@@ -48,7 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="[MODEL=]PATH",
-        help="Use public Task request JSON or JSONL instead of the manifest testcase input",
+        help=("Use public Task request JSON or JSONL instead of the manifest testcase input. "
+              "Keep files expanded into a request in the data directory."),
     )
     run.add_argument("--operation")
     run.add_argument("--task", dest="selected_task", help="Select a Task bound by the model")
@@ -458,20 +459,38 @@ def _load_data_requests(path: Path) -> tuple[tuple[str, dict[str, Any]], ...]:
     return tuple(requests)
 
 
-def _resolve_data_paths(value: Any, root: Path) -> Any:
+def _inline_data_path(root: Path, name: str, value: str) -> str:
+    # These inputs are expanded into the resolved request, including in dry runs.
+    if not value:
+        raise BenchmarkError(f"{name} must be a nonempty data file path")
+    try:
+        candidate = (root / Path(value).expanduser()).resolve()
+        source = (candidate / "observation.json").resolve() if name == "frame" else candidate
+        directory = root.resolve()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise BenchmarkError(f"invalid data file input for {name}") from error
+    if not candidate.is_relative_to(directory) or not source.is_relative_to(directory):
+        raise BenchmarkError(f"{name} must be within the data directory")
+    return str(candidate)
+
+
+def _resolve_data_paths(value: Any, root: Path, *, inline: bool = True) -> Any:
     if isinstance(value, Mapping):
         result = {}
         for name, nested in value.items():
-            if isinstance(nested, str) and str(name).endswith("_path"):
+            if (inline and isinstance(nested, str)
+                    and name in {"document_path", "prompt_file", "request_path", "frame", "noise"}):
+                result[str(name)] = _inline_data_path(root, name, nested)
+            elif isinstance(nested, str) and str(name).endswith("_path"):
                 candidate = Path(nested).expanduser()
                 result[str(name)] = str(
                     candidate if candidate.is_absolute() else (root / candidate).resolve()
                 )
             else:
-                result[str(name)] = _resolve_data_paths(nested, root)
+                result[str(name)] = _resolve_data_paths(nested, root, inline=inline and name != "config")
         return result
     if isinstance(value, list):
-        return [_resolve_data_paths(item, root) for item in value]
+        return [_resolve_data_paths(item, root, inline=inline) for item in value]
     return value
 
 

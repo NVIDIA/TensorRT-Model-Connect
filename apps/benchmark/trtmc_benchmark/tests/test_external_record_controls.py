@@ -257,6 +257,14 @@ def test_explicit_video_steps_reach_worker_before_cli_or_sweep(tmp_path, capsys,
     ("audio_video_text_to_text", {"prompt": None}),
     ("video_segmentation", {"prompt": 3}),
     ("text_to_audio_video", {"prompts": [None]}),
+    ("text_continuation", {"prompt_repeat": {"text": "x" * 4096, "count": 4097}}),
+    ("text_continuation", {"prompt_repeat": {"text": "", "separator": "x" * 4096, "count": 4098}}),
+    ("video_text_to_text", {"prompt": "video", "num_frames": False}),
+    ("video_text_to_text", {"prompt": "video", "num_frames": 1.7}),
+    ("video_classification", {"frames": -1}),
+    ("video_segmentation", {"num_frames": 1 << 32}),
+    ("video_to_token_features", {"num_frames": False}),
+    ("text_video_to_relevance", {"queries": ["a"], "num_frames": 1.5}),
     ("text_video_to_relevance", {"queries": [None]}),
     ("image_generation_batch", {"batch_prompts": ["new"], "seeds": None}),
     ("image_generation_batch", {"batch_prompts": ["new"], "seeds": [1.2]}),
@@ -385,3 +393,64 @@ def test_video_preserves_seed_outside_the_legacy_image_range(tmp_path, capsys):
     video, = resolve_records(tmp_path, capsys, "initial_image_text_to_video",
                              [{"name": "clip", "initial_image": True}], [{"seed": "4294967295"}])
     assert video["request"]["seed"] == 2**32 - 1
+
+@pytest.mark.parametrize("prompts", [["first", "second"], ["first", False]])
+def test_video_record_requires_one_prompt(tmp_path, capsys, prompts):
+    cases = [{"name": "video", "prompts": ["a", "b"]}]
+    row, = resolve_records(tmp_path, capsys, "text_to_audio_video", cases, [{"prompts": ["new"]}])
+    assert row["request"]["prompt"] == "new"
+    with pytest.raises(SystemExit):
+        resolve_records(tmp_path, capsys, "text_to_audio_video", cases, [{"prompts": prompts}])
+    assert "single prompt" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("field", ["document_path", "prompt_file", "noise", "request_path"])
+def test_data_file_inputs_resolve_within_the_record_directory(tmp_path, field):
+    from trtmc_benchmark.cli import _load_data_requests
+    from trtmc_benchmark.types import BenchmarkError
+
+    root = tmp_path / "data"
+    root.mkdir()
+    data = root / "cases.json"
+    item = root / "sample.txt"
+    item.write_text("sample")
+    for value in (item.name, str(item)):
+        data.write_text(json.dumps({field: value}))
+        (_, record), = _load_data_requests(data)
+        assert record[field] == str(item)
+    sibling = tmp_path / "other.txt"
+    sibling.write_text("other")
+    link = root / "other"
+    link.symlink_to(sibling)
+    for value in (str(sibling), "../other.txt", link.name):
+        data.write_text(json.dumps({field: value}))
+        with pytest.raises(BenchmarkError, match="data directory"):
+            _load_data_requests(data)
+
+
+def test_recorded_observation_stays_in_the_data_directory(tmp_path):
+    from trtmc_benchmark.cli import _load_data_requests
+    from trtmc_benchmark.types import BenchmarkError
+
+    frame = tmp_path / "data" / "frame"
+    frame.mkdir(parents=True)
+    data = frame.parent / "records.json"
+    data.write_text(json.dumps({"config": {"noise": "mode"}}))
+    assert _load_data_requests(data)[0][1] == {"config": {"noise": "mode"}}
+    data.write_text(json.dumps({"frame": "frame"}))
+    observation = tmp_path / "sample.json"
+    observation.write_text("{}")
+    (frame / "observation.json").symlink_to(observation)
+    with pytest.raises(BenchmarkError, match="data directory"):
+        _load_data_requests(data)
+
+
+def test_decision_record_media_can_override_nested_inputs(tmp_path, capsys):
+    image = tmp_path / "image.png"
+    image.touch()
+    old = tmp_path / "old.png"
+    old.touch()
+    cases = [{"name": "record", "inputs": {"document": "{}", "image_paths": [str(old)]}}]
+    rows = [{"image_paths": [str(image)]}, {"image_paths": []}]
+    results = resolve_records(tmp_path, capsys, "structured_decision", cases, rows)
+    assert [row["request"]["image_paths"] for row in results] == [[str(image)], []]

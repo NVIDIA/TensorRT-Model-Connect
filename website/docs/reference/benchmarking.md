@@ -33,6 +33,14 @@ trtmc-bench run \
 builder and cached; pass `--no-build` when every selected bundle must already
 exist.
 
+Use `--data` to supply a JSON or JSONL file of Task requests. Each record
+provides the inputs to one request. Place files expanded into that request,
+such as a prompt file, decision document, recorded observation or noise file,
+in the data file's directory or a subdirectory. Relative paths for these
+inputs start at the data file's directory. An external `prompt_repeat` can
+expand to at most 16 MiB of UTF-8 text. Supply one prompt for a single video
+and a positive integer for the number of repeated frames.
+
 Every bundle is read with `trtmc inspect` before use. If its
 [build provenance](../architecture/bundle-format.md#build-provenance) records a
 checkpoint other than the manifest's pinned `hf_id` and `hf_revision`, the
