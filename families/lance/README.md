@@ -17,7 +17,9 @@ only continuation when the framed image cannot fit. An image-primary bundle
 must fit the image prefix and at least one output token.
 
 Both Tasks advertise the bundle's prefill length as their default output
-budget. A nonpositive explicit limit selects 128 tokens. Raw continuation
+budget, preserving the server default. The legacy image CLI defaults to 128
+tokens. Pass `--max-new-tokens 128` to retain that budget after a rebuild.
+A nonpositive explicit limit selects 128 tokens. Raw continuation
 accepts `use_chat_template=false`. Text input is limited to 256 KiB before
 tokenization. RGB images can be at most 8192 pixels on either side.
 
