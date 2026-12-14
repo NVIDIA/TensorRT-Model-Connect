@@ -132,6 +132,9 @@ int main() {
         const auto bindings = model.task_bindings();
         check(bindings.size() == 1 && bindings[0].key.id == IImagesTextToText::kTask,
               "wrong binding");
+        check(config_get<std::int64_t>({}, bindings[0].fields, "max_new_tokens") ==
+                  config.decoder_capacity,
+              "the server must see the small bundle's token capacity");
         auto& task = *static_cast<IImagesTextToText*>(bindings[0].implementation);
         std::array<float, 12> rgb{};
         const ImageView image{rgb.data(), sizeof(rgb), 2, 2, 3, ImageFormat::Float32};
@@ -147,6 +150,9 @@ int main() {
             }
             check(rejected && counter->encodes == 0, "invalid request reached the encoder");
         };
+        const std::string bad_mode(65536, 'x');
+        const ConfigEntry mode{"generation_mode", std::string_view{bad_mode}};
+        expect_rejection({&mode, 1});
         // At capacity four the explicit legacy fallback of 32 must fail;
         // the omitted budget below uses the capacity and succeeds.
         for (const std::int64_t limit : {5, 0, -1}) {

@@ -10,6 +10,7 @@
 #include "trtmc/internal/model.h"
 #include "trtmc/runtime/trt_module.h"
 
+#include <algorithm>
 #include <mutex>
 
 namespace trtmc::instructblip {
@@ -49,6 +50,22 @@ class Pipeline final : public internal::IModel,
     std::unique_ptr<ITrtModule> encoder_, decoder_;
     std::unique_ptr<ITokenizer> text_, instruction_;
     Config config_;
+    const std::int32_t default_limit_ =
+        std::min(config_.decoder_capacity, TextGenerationConfig{}.max_new_tokens);
+    const internal::ConfigField fields_[6] = {
+        {"max_new_tokens", internal::ConfigKind::I64, std::int64_t{default_limit_},
+         "Omitted uses min(128, decoder capacity); nonpositive uses the family fallback of 32."},
+        {"eos_token_id", internal::ConfigKind::I64, std::nullopt,
+         "A negative or omitted value selects the bundle EOS."},
+        {"top_k", internal::ConfigKind::I64, std::int64_t{1},
+         "Greedy decoding requires one candidate."},
+        {"repetition_penalty", internal::ConfigKind::F64, 1.0,
+         "Greedy decoding uses a neutral repetition penalty."},
+        {"generation_mode", internal::ConfigKind::String, std::string_view{"auto"},
+         "Raw instruction text accepts auto or raw."},
+        {"use_chat_template", internal::ConfigKind::Bool, false,
+         "The instruction is tokenized without a chat template."},
+    };
 };
 
 } // namespace trtmc::instructblip

@@ -54,23 +54,8 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModu
 }
 
 namespace {
-using internal::ConfigField;
-using internal::ConfigKind;
-const ConfigField fields[] = {
-    {"max_new_tokens", ConfigKind::I64, std::nullopt,
-     "Omitted uses min(128, decoder capacity); nonpositive uses the family fallback of 32."},
-    {"eos_token_id", ConfigKind::I64, std::nullopt,
-     "A negative or omitted value selects the bundle EOS."},
-    {"top_k", ConfigKind::I64, std::int64_t{1}, "Greedy decoding requires one candidate."},
-    {"repetition_penalty", ConfigKind::F64, 1.0,
-     "Greedy decoding uses a neutral repetition penalty."},
-    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
-     "Raw instruction text accepts auto or raw."},
-    {"use_chat_template", ConfigKind::Bool, false,
-     "The instruction is tokenized without a chat template."},
-};
-
-std::int32_t integer(internal::ConfigView options, std::string_view key, std::int32_t fallback) {
+std::int32_t integer(internal::ConfigView options, Span<const internal::ConfigField> fields,
+                     std::string_view key, std::int32_t fallback) {
     const auto value = internal::config_get<std::int64_t>(options, fields, key).value_or(fallback);
     if (value < INT32_MIN || value > INT32_MAX)
         throw internal::ConfigError("instructblip integer option exceeds the supported range");
@@ -79,7 +64,7 @@ std::int32_t integer(internal::ConfigView options, std::string_view key, std::in
 } // namespace
 
 std::vector<internal::TaskInstance> Pipeline::task_bindings() {
-    return {internal::bind<internal::IImagesTextToText>(*this, fields)};
+    return {internal::bind<internal::IImagesTextToText>(*this, fields_)};
 }
 
 TextResult Pipeline::run(const internal::ImagesTextToTextRequest& input,
@@ -102,17 +87,18 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& input,
             "instructblip requires a contiguous float RGB image and its text instruction");
     if (text->text.size() > 16384 || (!text->text.empty() && !text->text.data()))
         throw std::invalid_argument("instructblip invalid instruction text");
-    internal::validate_config(fields, options);
+    internal::validate_config(fields_, options);
     TextGenerationConfig config;
-    config.max_new_tokens = integer(options, "max_new_tokens",
-                                    std::min(config_.decoder_capacity, config.max_new_tokens));
-    config.eos_token_id = integer(options, "eos_token_id", -1);
-    config.top_k = integer(options, "top_k", 1);
-    if (*internal::config_get<double>(options, fields, "repetition_penalty") != 1.0)
+    config.max_new_tokens = integer(options, fields_, "max_new_tokens", default_limit_);
+    config.eos_token_id = integer(options, fields_, "eos_token_id", -1);
+    config.top_k = integer(options, fields_, "top_k", 1);
+    if (*internal::config_get<double>(options, fields_, "repetition_penalty") != 1.0)
         throw internal::ConfigError("instructblip requires a neutral repetition penalty");
-    config.text_generation_mode =
-        *internal::config_get<std::string_view>(options, fields, "generation_mode");
-    config.use_chat_template = *internal::config_get<bool>(options, fields, "use_chat_template");
+    const auto mode = *internal::config_get<std::string_view>(options, fields_, "generation_mode");
+    if (mode != "auto" && mode != "raw")
+        throw internal::ConfigError("instructblip supports only auto and raw generation modes");
+    config.text_generation_mode = mode;
+    config.use_chat_template = *internal::config_get<bool>(options, fields_, "use_chat_template");
     return generate_impl(std::string(text->text), static_cast<const float*>(image->data),
                          static_cast<std::int32_t>(image->height),
                          static_cast<std::int32_t>(image->width), config, nullptr);
