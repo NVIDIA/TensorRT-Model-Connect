@@ -376,6 +376,7 @@ The following files are byte-identical PCM WAV conversions of utterance
 distributes as FLAC in SLR12 under the Creative Commons Attribution 4.0
 International license:
 
+- `families/cohere_asr_v2/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/data2vec_audio/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/glmasr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/granite_speech5/tests/data/librispeech-test-clean-6930-75918-0003.wav`
