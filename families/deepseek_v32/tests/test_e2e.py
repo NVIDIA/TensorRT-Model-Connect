@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Validate native generation on the complete pinned DeepSeek V3.2 checkpoint."""
+"""Validate DeepSeek V3.2 native generation and sparse attention dispatch."""
 
 import json
 import os
@@ -24,6 +24,52 @@ def selected(config, case):
     if model_file:
         models.update(line.strip() for line in Path(model_file).read_text().splitlines() if line.strip())
     return case in cases or (not cases and bool({FAMILY, MANIFEST["name"]} & models))
+
+
+@pytest.mark.e2e
+def test_runtime_sparse_dispatch(pytestconfig, tmp_path):
+    if not (
+        selected(pytestconfig, "deepseek-v3.2-runtime-sparse-dispatch")
+        or selected(pytestconfig, "deepseek-v3.2-greedy")
+    ):
+        pytest.skip("select the DeepSeek V3.2 E2E explicitly")
+    if os.environ.get("TRTMC_E2E_STOP_AFTER"):
+        pytest.skip("the sparse dispatch regression requires native and reference execution")
+
+    import torch
+    from tensorrt_model_connect.build import BuildRequest, build
+
+    from families.deepseek_v32.tests.components.runtime_dispatch import CAPACITY, INDEX_TOPK, make_checkpoint
+    from families.deepseek_v32.tests.reference import Reference
+
+    thread_count = torch.get_num_threads()
+    torch.set_num_threads(4)
+    try:
+        checkpoint = tmp_path / "checkpoint"
+        tokenizer = make_checkpoint(checkpoint)
+        bundle = tmp_path / "sparse-dispatch.bundle"
+        build(BuildRequest(
+            model_dir=checkpoint, output_path=bundle, family=FAMILY, task=MANIFEST["task"],
+            precision="bf16", max_sequence_length=CAPACITY,
+        ))
+        reference = Reference(checkpoint)
+        for keys in (INDEX_TOPK, INDEX_TOPK + 1):
+            length = keys - 1  # The runtime prepends BOS to the tokenized prompt.
+            prompt = "ab" * (length // 2) + "a" * (length % 2)
+            ids = [reference.config.bos_token_id, *tokenizer.encode(prompt, add_special_tokens=False).ids]
+            assert len(ids) == keys
+            command = [
+                os.environ["TRTMC_BINARY"], "run", str(bundle), "--runtime-root",
+                os.environ["TRTMC_RUNTIME_ROOT"], "--prompt", prompt, "--max-new-tokens", "1",
+            ]
+            run = subprocess.run(command, capture_output=True, text=True, timeout=300)
+            # The dense plan cannot accept more than INDEX_TOPK keys.
+            assert run.returncode == 0, f"{keys} keys: {run.stderr}"
+            native = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("{")))
+            expected = reference.greedy(ids, 1)
+            assert expected and native["token_ids"] == expected, f"{keys} keys"
+    finally:
+        torch.set_num_threads(thread_count)
 
 
 @pytest.mark.e2e
