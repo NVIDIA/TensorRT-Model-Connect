@@ -132,6 +132,7 @@ void test() {
                                                  {"seed", std::numeric_limits<std::int64_t>::max()},
                                                  {"generation_mode", std::string_view{"raw"}},
                                                  {"eos_token_id", std::int64_t{3}},
+                                                 {"use_chat_template", false},
                                                  {"top_k", std::int64_t{2}}};
     for (const auto& field : bad_options) {
         try {

@@ -47,8 +47,7 @@ const internal::ConfigField fields[] = {
     {"repetition_penalty", ConfigKind::F64, 1.0, "Requires the neutral repetition penalty"},
     {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
      "Requires the checkpoint EOS (2) or -1 for the default"},
-    {"use_chat_template", ConfigKind::Bool, false,
-     "Compatibility flag; the family always inserts the one-turn template"},
+    {"use_chat_template", ConfigKind::Bool, true, "Requires the checkpoint's one-turn template"},
     {"system_prompt", ConfigKind::String, std::string_view{}, "Requires an empty system prompt"},
 };
 
@@ -65,6 +64,7 @@ std::int32_t generation_limit(internal::ConfigView cfg) {
         *internal::config_get<double>(cfg, fields, "top_p") != 1.0 ||
         *internal::config_get<double>(cfg, fields, "min_p") != 0.0 ||
         *internal::config_get<double>(cfg, fields, "repetition_penalty") != 1.0 ||
+        !*internal::config_get<bool>(cfg, fields, "use_chat_template") ||
         !internal::config_get<std::string_view>(cfg, fields, "system_prompt")->empty())
         throw internal::ConfigError(
             "llava_next_video supports one-turn greedy video chat up to 128 new tokens");
