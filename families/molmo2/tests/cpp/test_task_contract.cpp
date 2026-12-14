@@ -292,6 +292,18 @@ int main(int argc, char** argv) {
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
+        const auto too_long =
+            std::string_view(static_cast<const char*>(unavailable), 256 * 1024 + 1);
+        parts[1] = TextPartView{too_long};
+        bool rejected_image = false;
+        try {
+            (void)image.run(req, {});
+        } catch (const std::invalid_argument&) {
+            rejected_image = true;
+        }
+        parts[1] = TextPartView{"hello"};
+        check(rejected_image && !backend.vision->calls,
+              "oversized image instruction reached vision");
         munmap(unavailable, huge);
         check(rejected, "oversized raw string touched borrowed data");
         backend.vision->bad_features = true;

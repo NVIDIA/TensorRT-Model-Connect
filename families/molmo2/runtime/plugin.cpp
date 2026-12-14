@@ -23,6 +23,7 @@
 
 namespace trtmc::molmo2 {
 namespace {
+constexpr std::size_t kMaxTaskTextBytes = 256 * 1024;
 void checked(cudaError_t status) {
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("Molmo2 CUDA: ") + cudaGetErrorString(status));
@@ -135,9 +136,8 @@ class Pipeline final : public ITextGeneration,
                    internal::ConfigView options) override {
         auto cfg = task_config(options, max_length_);
         if (auto* prompt = std::get_if<std::string_view>(&request.prefix)) {
-            if (prompt->empty() || !prompt->data() || prompt->size() > INT32_MAX)
-                throw std::invalid_argument(
-                    "Molmo2 requires a nonempty prompt within tokenizer coordinates");
+            if (prompt->empty() || !prompt->data() || prompt->size() > kMaxTaskTextBytes)
+                throw std::invalid_argument("Molmo2 expects nonempty text up to 256 KiB");
             tokenizer_->validate_prompt_size(prompt->size(), max_length_);
             return generate_text(std::string(*prompt), cfg, true);
         }
@@ -166,7 +166,7 @@ class Pipeline final : public ITextGeneration,
         const auto* text = std::get_if<internal::TextPartView>(&msg.parts[1]);
         if (!image || !image->data || !image->height || !image->width || image->height > 32768 ||
             image->width > 32768 || image->channels != 3 || !text || text->text.empty() ||
-            !text->text.data() || text->text.size() > INT32_MAX)
+            !text->text.data() || text->text.size() > kMaxTaskTextBytes)
             throw std::invalid_argument("Molmo2 expects contiguous RGB and a nonempty user prompt");
         const auto count = static_cast<std::size_t>(image->height) * image->width * 3;
         tokenizer_->validate_prompt_size(text->text.size(), max_length_);

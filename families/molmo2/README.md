@@ -5,6 +5,8 @@ single-image, greedy vision-language generation. The default build uses BF16,
 one GPU, and a 2,048-token total sequence limit. The checkpoint revision is
 `e28fa28597e5ec5e0cca2201dd8ab33d48bc4a1b`.
 
+The text and image Tasks accept at most 256 KiB of UTF-8 prompt text, including when a tokenizer cannot infer a tighter bound from its vocabulary. The bundled token and position limits still apply.
+
 New bundles expose `images_text_to_text` as their primary Task and also bind
 `text_continuation`. For an image, pass one user message with an RGB image
 followed by a nonempty prompt. Molmo2 supplies the crop tokens and its one-turn
