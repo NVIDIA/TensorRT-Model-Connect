@@ -24,7 +24,9 @@ needed by its peers. A subsequent request can reuse the same model. The
 `max_new_tokens` budget counts codec frames. Omitting it selects 128, and an
 explicit nonpositive value selects 512. Both are limited by the remaining
 decoder cache. `seed` selects the native sampler seed and `chunk_frames`
-sets the streaming delivery interval (32 codec frames by default). During a
+sets the streaming delivery interval (32 codec frames by default). The codec
+holds back four frames for context, then releases the remaining samples at
+the end of the stream, including when it ends at a chunk boundary. During a
 distributed load, ranks share their initial sampler seed so an unseeded call
 also produces one consistent sequence.
 

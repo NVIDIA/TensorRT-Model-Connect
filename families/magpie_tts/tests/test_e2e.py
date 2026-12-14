@@ -489,6 +489,15 @@ def _public_speech(helper, binary, runtime, bundle, manifest, case, tmp_path, na
     pcm = tmp_path / "sdk-full.f32"
     samples.tofile(pcm)
     scenarios = [{"pcm": str(pcm)}]
+    if case["name"] == "magpie-tts-357m":
+        # The first frame cannot be EOS. A one-frame chunk must still emit all 1,024 samples.
+        single = tmp_path / "stream-one-frame.f32"
+        _run_json(binary, runtime, bundle, manifest, case, "generate-audio",
+                  "--prompt", prompt, "--max-new-tokens", "1", "--seed", str(seed),
+                  "--stream", "true", "--chunk-frames", "1", "--output", str(single),
+                  process_evidence="stream_native_process")
+        assert single.stat().st_size == 1024 * np.dtype(np.float32).itemsize
+        scenarios.append({"pcm": str(single), "chunk_frames": 1, "max_new_tokens": 1})
     # Keep the original workload in every precision; exercise chunk delivery on one short utterance.
     if case["name"] == "magpie-tts-357m-tts-probe01" or manifest["tensor_parallel_size"] > 1:
         streaming_budget = min(budget, 32) if manifest["tensor_parallel_size"] > 1 else budget

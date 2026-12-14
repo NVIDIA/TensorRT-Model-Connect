@@ -1391,36 +1391,22 @@ void MagpiePipeline::streaming_flush_codec(StreamingCodecState& codec_state,
                                            const std::vector<int32_t>& all_codes,
                                            const AudioChunkCallback& audio_callback,
                                            bool is_final) {
-    constexpr int32_t kSamplesPerFrame = 1024;
-    constexpr int32_t kMarginFrames = 4; // hold-back for future conv context
-    const int32_t num_cb = codec_state.num_cb;
-
-    const int32_t decoded_frames = static_cast<int32_t>(all_codes.size()) / num_cb;
-    if (decoded_frames <= codec_state.frames_at_last_flush)
-        return;
-
-    // Re-decode the FULL accumulated sequence for seamless audio
-    auto wav = run_codec(all_codes, decoded_frames);
-    if (wav.empty())
-        return;
-
-    // Only output samples up to (decoded_frames - margin) to ensure
-    // all output samples have proper future context from the codec's
-    // non-causal convolutions. On final flush, output everything.
-    const int32_t safe_frames =
-        is_final ? decoded_frames
-                 : std::max(decoded_frames - kMarginFrames, codec_state.frames_at_last_flush);
-    const int32_t safe_samples = safe_frames * kSamplesPerFrame;
-    const int32_t out_end = std::min(safe_samples, static_cast<int32_t>(wav.size()));
-
-    if (out_end > codec_state.total_samples_output) {
-        const int32_t new_start = codec_state.total_samples_output;
-        const int32_t new_len = out_end - new_start;
-        audio_callback(wav.data() + new_start, new_len, config_.sample_rate);
-        codec_state.total_samples_output = out_end;
-    }
-
+    const auto decoded_frames = codec_state.total_frames;
+    const auto ready = magpie_stream_ready_samples(decoded_frames, is_final);
     codec_state.frames_at_last_flush = decoded_frames;
+    const auto start = static_cast<std::size_t>(codec_state.total_samples_output);
+    if (ready <= start)
+        return;
+
+    // A chunk can end at the final frame while its last samples still await delivery.
+    const auto wav = run_codec(all_codes, decoded_frames);
+    if (wav.empty() || wav.size() > INT32_MAX)
+        throw std::runtime_error("Magpie codec returned an invalid streaming waveform");
+    const auto end = std::min(ready, wav.size());
+    if (end > start) {
+        audio_callback(wav.data() + start, static_cast<int32_t>(end - start), config_.sample_rate);
+        codec_state.total_samples_output = static_cast<int32_t>(end);
+    }
 }
 
 int32_t MagpiePipeline::generate_audio_streaming(const std::vector<int32_t>& text_ids,
