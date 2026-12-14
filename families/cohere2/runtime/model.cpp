@@ -12,6 +12,8 @@
 namespace trtmc::cohere2 {
 namespace {
 using Clock = std::chrono::steady_clock;
+constexpr char kPrefixLimitError[] =
+    "cohere2 prefix plus max_new_tokens exceeds the bundle's sequence length";
 const internal::ConfigField kFields[] = {
     {"max_new_tokens", internal::ConfigKind::I64, std::int64_t{32},
      "Maximum greedy continuation tokens"},
@@ -39,22 +41,29 @@ TextResult Model::run(const internal::TextContinuationRequest& request,
     const auto budget = *internal::config_get<std::int64_t>(supplied, kFields, "max_new_tokens");
     if (budget <= 0 || budget > config_.length)
         throw internal::ConfigError("cohere2 max_new_tokens exceeds the positive sequence budget");
+    const auto prefix_limit = static_cast<std::size_t>(config_.length - budget);
+    const auto check_prefix_size = [prefix_limit](std::size_t size) {
+        if (size == 0 || size > prefix_limit)
+            throw internal::ConfigError(kPrefixLimitError);
+    };
     std::unique_lock<std::mutex> lock(generation_, std::try_to_lock);
     if (!lock.owns_lock())
         throw std::invalid_argument("cohere2 model already has an active generation");
     const auto start = Clock::now();
     std::vector<std::int32_t> prefix;
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        // Account for the BOS token before passing the text through the tokenizer.
+        check_prefix_size(1);
+        if (!tokenizer_->may_fit(text->size(), prefix_limit - 1))
+            throw internal::ConfigError(kPrefixLimitError);
         prefix = tokenizer_->encode(*text);
         prefix.insert(prefix.begin(), config_.bos);
+        check_prefix_size(prefix.size());
     } else {
         const auto ids = std::get<Span<const std::int32_t>>(request.prefix);
+        check_prefix_size(ids.size());
         prefix.assign(ids.begin(), ids.end());
     }
-    if (prefix.empty() ||
-        prefix.size() + static_cast<std::size_t>(budget) > static_cast<std::size_t>(config_.length))
-        throw std::invalid_argument(
-            "cohere2 prefix plus max_new_tokens exceeds the bundle's sequence length");
     for (const auto id : prefix) {
         if (id < 0 || id >= config_.vocabulary)
             throw std::invalid_argument("cohere2 prefix token ID is outside the vocabulary");

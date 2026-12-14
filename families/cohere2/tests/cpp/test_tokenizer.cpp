@@ -162,6 +162,11 @@ int main(int argc, char** argv) {
     const trtmc::cohere2::Tokenizer tokenizer(tokenizer_json(fixture));
     const auto space = byte_units()[' '];
 
+    expect(tokenizer.may_fit(0, 0), "empty text uses no tokenizer budget");
+    expect(!tokenizer.may_fit(1, 0), "nonempty text cannot fit zero tokens");
+    expect(tokenizer.may_fit(7, 1), "one-token added string fits the byte bound");
+    expect(!tokenizer.may_fit(1000, 1), "the byte bound rejects an oversized prompt");
+
     expect(tokenizer.encode("hello") == ids(fixture, {"hello"}), "merges build one word");
     expect(tokenizer.encode("lllll") == ids(fixture, {"ll", "ll", "l"}),
            "equal-ranked overlapping pairs merge leftmost first");

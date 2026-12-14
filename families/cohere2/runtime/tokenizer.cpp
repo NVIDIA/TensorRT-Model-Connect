@@ -4,8 +4,10 @@
  */
 #include "families/cohere2/runtime/tokenizer.h"
 
+#include <algorithm>
 #include <array>
 #include <functional>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <queue>
 #include <stdexcept>
@@ -66,6 +68,7 @@ struct Tokenizer::Impl {
     std::vector<std::pair<std::string, std::int32_t>> added;
     std::array<std::string, 256> byte_encoder;
     std::unordered_map<UChar32, unsigned char> byte_decoder;
+    std::size_t longest_token_bytes{1};
     bool ignore_merges{false};
     std::int32_t id_count{0};
 
@@ -87,6 +90,7 @@ struct Tokenizer::Impl {
         for (const auto& [token, id] : vocab) {
             if (id < 0)
                 throw std::invalid_argument("negative Cohere2 token ID");
+            longest_token_bytes = std::max(longest_token_bytes, token.size());
             inverse.emplace(id, token);
             id_count = std::max(id_count, id + 1);
         }
@@ -116,6 +120,7 @@ struct Tokenizer::Impl {
             const auto id = item.at("id").get<std::int32_t>();
             if (text.empty() || id < 0)
                 throw std::invalid_argument("invalid Cohere2 added token");
+            longest_token_bytes = std::max(longest_token_bytes, text.size());
             inverse[id] = text;
             id_count = std::max(id_count, id + 1);
             if (item.value("special", false))
@@ -238,6 +243,18 @@ Tokenizer::~Tokenizer() = default;
 
 std::int32_t Tokenizer::vocab_size() const {
     return impl_->id_count;
+}
+
+bool Tokenizer::may_fit(std::size_t input_bytes, std::size_t token_budget) const noexcept {
+    if (input_bytes > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+        return false; // ICU's StringPiece length is signed 32-bit.
+    // The supported split and byte-level transforms preserve characters. A
+    // character consumes at most four input UTF-8 bytes and contributes at
+    // least one encoded byte. Added tokens already use their original bytes.
+    const auto encoded_bytes = (input_bytes + 3) / 4;
+    const auto longest = impl_->longest_token_bytes;
+    const auto lower_bound = encoded_bytes / longest + (encoded_bytes % longest != 0);
+    return lower_bound <= token_budget;
 }
 
 std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {

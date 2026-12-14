@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -25,6 +26,7 @@ class Tokenizer {
     std::vector<std::int32_t> encode(std::string_view text) const;
     std::string decode(const std::vector<std::int32_t>& ids) const;
     std::int32_t vocab_size() const;
+    bool may_fit(std::size_t input_bytes, std::size_t token_budget) const noexcept;
 
   private:
     struct Impl;
