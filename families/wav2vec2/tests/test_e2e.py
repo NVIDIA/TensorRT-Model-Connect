@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+from tools.e2e_evidence import record_evidence, record_reference_comparison
+
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -97,19 +100,25 @@ def _required_path(value: str | None, label: str) -> Path:
 
 def _model_dir(manifest: dict) -> Path:
     explicit = os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    revision = manifest.get("hf_revision")
     if explicit:
-        return _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
-    from huggingface_hub import snapshot_download
+        path = _required_path(explicit, f"TRTMC_{FAMILY.upper()}_MODEL_DIR")
+    else:
+        from huggingface_hub import snapshot_download
 
-    try:
-        snapshot = snapshot_download(
-            repo_id=manifest["hf_id"], revision=manifest.get("hf_revision"), local_files_only=True
-        )
-    except Exception as error:
-        raise AssertionError(
-            f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}"
-        ) from error
-    return Path(snapshot)
+        try:
+            path = Path(snapshot_download(repo_id=manifest["hf_id"], revision=revision, local_files_only=True))
+        except Exception as error:
+            raise AssertionError(
+                f"selected {FAMILY} E2E requires the exact cached checkpoint {manifest['hf_id']}"
+            ) from error
+    verified = not explicit and bool(re.fullmatch(r"[0-9a-f]{40}", revision or "")) and path.name == revision
+    record_evidence("checkpoint", {
+        "hf_id": manifest["hf_id"], "requested_revision": revision, "model_dir": str(path.resolve()),
+        "source": "local_override" if explicit else "hf_snapshot", "revision_verified": verified,
+        "hf_revision": revision if verified else None,
+    })
+    return path
 
 
 def _runtime() -> tuple[Path, Path]:
@@ -278,6 +287,12 @@ def _assert_word_error_bound(native: dict, reference_text: str, case: dict) -> N
     words = expected.split()
     rate = _edit_distance(text.split(), words) / len(words)
     limit = float(case["max_word_error_rate"])
+    record_evidence("thresholds", {"max_word_error_rate": limit})
+    record_reference_comparison(
+        "Transcript word error rate", {"text": text}, {"text": expected},
+        [{"name": "word_error_rate", "scope": "independent_reference", "actual": rate,
+          "operator": "<=", "expected": limit, "passed": rate <= limit}],
+    )
     print(f"wav2vec2 word error rate {rate:.4f} (limit {limit}): native={text!r}")
     assert rate <= limit, (
         f"word error rate {rate:.4f} above {limit}: native={text!r} reference={expected!r}"
@@ -304,11 +319,21 @@ def _assert_parity(native: dict, reference_text: str, reference_ids: list[int]) 
     assert token_ids == reference_ids, (
         f"token id mismatch: native has {len(token_ids)} ids, reference {len(reference_ids)}"
     )
+    record_reference_comparison(
+        "Exact CTC token IDs", native, {"text": reference_text, "token_ids": reference_ids},
+        [{"name": "token_count", "scope": "independent_reference", "actual": len(token_ids),
+          "operator": "==", "expected": len(reference_ids), "passed": True},
+         {"name": "matching_token_ids", "scope": "independent_reference",
+          "actual": sum(actual == expected for actual, expected in zip(token_ids, reference_ids)),
+          "operator": "==", "expected": len(reference_ids), "passed": True}],
+    )
     print(f"wav2vec2 parity: {len(token_ids)} CTC tokens, transcript {text!r}")
 
 
 def test_e2e(tmp_path: Path, case_name: str) -> None:
     manifest_path, manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("inputs", {"audio": _asset(case["test_input_audio"])})
     assert manifest_path.is_file()
     binary, runtime_root = _runtime()
     model_dir = _model_dir(manifest)
@@ -317,8 +342,11 @@ def test_e2e(tmp_path: Path, case_name: str) -> None:
     assert bundle.is_file(), f"{FAMILY} bundle was not produced: {bundle}"
 
     native = _native(binary, runtime_root, bundle, case)
+    record_evidence("native", native)
     reference_text, reference_ids = _official_reference(model_dir, case)
+    record_evidence("reference", {"text": reference_text, "token_ids": reference_ids})
     if "max_word_error_rate" in case:
         _assert_word_error_bound(native, reference_text, case)
         return
+    record_evidence("thresholds", {"transcript": "exact stripped text", "ctc_token_ids": "exact equality"})
     _assert_parity(native, reference_text, reference_ids)

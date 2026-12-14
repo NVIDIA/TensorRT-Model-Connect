@@ -1,0 +1,10 @@
+PP-DocLayoutV2 uses the Apache-2.0 PP-DocLayoutV2 model from PaddlePaddle.
+The configuration fixtures originate from PaddlePaddle/PP-DocLayoutV2_safetensors
+at revision 880e8971b88938518611c54fc0f59ad57849c9d4.
+
+Checkpoint and model card:
+https://huggingface.co/PaddlePaddle/PP-DocLayoutV2_safetensors/tree/880e8971b88938518611c54fc0f59ad57849c9d4
+
+The reference is the Apache-2.0 PP-DocLayoutV2 implementation in Hugging Face
+Transformers by the PaddlePaddle and Hugging Face teams.
+https://github.com/huggingface/transformers/tree/v5.4.0/src/transformers/models/pp_doclayout_v2

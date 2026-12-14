@@ -18,10 +18,11 @@ class Tokenizer {
   public:
     explicit Tokenizer(const nlohmann::json&);
     std::vector<std::int32_t> encode(const std::string&) const;
-    std::vector<std::int32_t> encode_prompt(const std::string&) const;
+    std::vector<std::int32_t> encode_prompt(std::string_view) const;
     std::string decode(const std::vector<std::int32_t>&) const;
 
   private:
+    std::size_t max_piece_bytes_{0};
     std::array<std::string, 256> symbols_;
     std::array<std::int32_t, 256> bytes_{};
     std::map<UChar32, unsigned char> inverse_;

@@ -81,7 +81,7 @@
             "--edge-builder-python"
           ],
           "type": "path",
-          "help": "Use this isolated Edge 0.12.0 Python builder when the installed runtime supports the requested openpi policy."
+          "help": "Use an isolated Edge-LLM Python builder matching the installed runtime for the requested OpenPI policy."
         }
       ]
     }

@@ -20,7 +20,8 @@ constexpr std::size_t kExperts = 512;
 
 std::vector<std::uint16_t> run_experts(ITrtModule& module, const Tensor& tokens,
                                        const Tensor& selected,
-                                       const std::function<std::vector<char>(std::int32_t)>& load) {
+                                       const std::function<std::vector<char>(std::int32_t)>& load,
+                                       ExpertFormat format) {
     if (!tokens.data || !selected.data || tokens.dtype != DType::kFloat16 ||
         selected.dtype != DType::kInt32 || tokens.shape.size() != 2 || tokens.shape[0] < 1 ||
         tokens.shape[1] != kHidden ||
@@ -51,7 +52,8 @@ std::vector<std::uint16_t> run_experts(ITrtModule& module, const Tensor& tokens,
         if (group.empty())
             continue;
         auto packed = load(id);
-        if (packed.size() < 4 || std::memcmp(packed.data(), "FNE2", 4) != 0)
+        const bool predictor = format == ExpertFormat::kPredictorFp8;
+        if (packed.size() < 4 || std::memcmp(packed.data(), predictor ? "FMP1" : "FNE2", 4) != 0)
             throw std::runtime_error("Invalid Flash-Next expert section");
         std::size_t offset = 4;
         TensorMap inputs;
@@ -65,6 +67,11 @@ std::vector<std::uint16_t> run_experts(ITrtModule& module, const Tensor& tokens,
         for (std::string p : {"gate", "up", "down"}) {
             const std::int64_t rows = p == "down" ? 2560 : 640;
             const std::int64_t width = p == "down" ? 640 : 2560;
+            if (predictor) {
+                take(p + "_fp8", DType::kInt32, {rows, width / 4});
+                take(p + "_scale", DType::kFloat32, {rows / 128, width / 128});
+                continue;
+            }
             take(p + "_codes", DType::kInt32, {rows, width / 8});
             take(p + "_blocks", DType::kInt32, {rows, width / 64});
             take(p + "_weight_scale", DType::kFloat32, {1});

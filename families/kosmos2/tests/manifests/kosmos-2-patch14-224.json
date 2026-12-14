@@ -1,0 +1,24 @@
+{
+  "name": "kosmos-2-patch14-224",
+  "family": "kosmos2",
+  "hf_id": "microsoft/kosmos-2-patch14-224",
+  "hf_revision": "e91cfbcb4ce051b6a55bfb5f96165a3bbf5eb82c",
+  "trust_remote_code": false,
+  "task": "vision_language_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "reference_environment": "isolated",
+  "max_sequence_length": 256,
+  "image_height": 224,
+  "image_width": 224,
+  "bundle": "kosmos-2-patch14-224.bundle",
+  "testcases": [
+    {
+      "name": "kosmos-2-patch14-224-fp32",
+      "reference_precision": "fp32",
+      "premerge": true,
+      "max_new_tokens": 8,
+      "prompts": ["<grounding> An image of", "<grounding> An image of", "Describe this image in detail:", "<grounding> An image of"]
+    }
+  ]
+}

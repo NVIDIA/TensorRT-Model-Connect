@@ -183,12 +183,25 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
     check_stages()
-    root, runtime = checkpoint(tmp_path), Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "dia_e2e", "dia_tokenizer"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
+    root = checkpoint(tmp_path)
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    targets = ["dia_e2e", "dia_tokenizer"]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime and (runtime / "trtmc").is_file():
+        binary = runtime / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        command = ["cmake", "--build", str(native_build), "--target", *targets]
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": command})
+            subprocess.run(command, check=True, timeout=1800)
+    for exe in (binary, native_build / "dia_tokenizer", native_build / "dia_e2e"):
+        assert exe.is_file() and os.access(exe, os.X_OK), exe
+    assert case["prompt"] == case["prompts"][0]
     assert resolve_family(load_model_metadata(root))[0] == "dia"
     assert (runtime / "libtrtmc_model_dia.so").is_file()
     check_tokenizer(root, native_build, tmp_path)
@@ -252,7 +265,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("cli"):
         output = tmp_path / "speech.wav"
         command = [
-            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
+            str(binary),
             "generate-audio",
             str(bundle),
             "--runtime-root",

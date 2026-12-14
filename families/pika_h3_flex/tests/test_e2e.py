@@ -478,30 +478,31 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                         )
                         + pcm
                     )
-                    record_evidence(
-                        role,
-                        {
-                            "sample": index,
-                            "prompt": case["prompts"][index],
-                            **({"mode": "official_diffusers"} if role == "reference" else {}),
-                            "metadata": result
-                            if role == "native"
-                            else {
-                                "video_shape": list(video.shape),
-                                "sample_rate": 32000,
-                                "channels": 2,
-                            },
-                            "selected_frames": frames_path,
-                            "retained_frame_indices": selected,
-                            "full_video_shape": list(video.shape),
-                            "waveform": audio.astype(np.float32),
-                            "video_preview_scope": {
-                                "frame_indices": preview_indices,
-                                "width": 416,
-                                "height": 240,
-                            },
+                    observation = {
+                        "sample": index,
+                        "prompt": case["prompts"][index],
+                        **({"mode": "official_diffusers"} if role == "reference" else {}),
+                        "metadata": result
+                        if role == "native"
+                        else {
+                            "video_shape": list(video.shape),
+                            "sample_rate": 32000,
+                            "channels": 2,
                         },
-                    )
+                        "selected_frames": frames_path,
+                        "retained_frame_indices": selected,
+                        "full_video_shape": list(video.shape),
+                        "waveform": audio.astype(np.float32),
+                        "video_preview_scope": {
+                            "frame_indices": preview_indices,
+                            "width": 416,
+                            "height": 240,
+                        },
+                    }
+                    if role == "native":
+                        record_evidence("native", observation)
+                    else:
+                        record_evidence("reference", observation)
                     views.extend(
                         [
                             {

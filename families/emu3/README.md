@@ -2,11 +2,13 @@
 
 This family owns `BAAI/Emu3-Chat-hf` at revision
 `414c0a163edad789827ee473a71b75c7de546347`. It implements the
-`vision_language_generation` Task using FP32 TensorRT engines for the image VQ
+`images_text_to_text` Task using FP32 TensorRT engines for the image VQ
 encoder and causal language decoder.
 
 The bundle accepts one 512 × 512 RGB image and a single user prompt. Native
-pixels are interleaved float32 values in [0, 1]. The published processor's
+pixels are interleaved float32 values in [0, 1] or UInt8 RGB. Pass one user
+message with one image and one text part to the public C11 or C++17 SDK.
+Rebuild older `vision_language_generation` bundles for the new primary Task. The published processor's
 normalization, four-frame image repetition, spatial encoder, causal temporal
 encoder, nearest-code quantization, image-to-text vocabulary map and row-end
 tokens are retained. At this image size the processor's resize is an identity.
@@ -21,7 +23,7 @@ video, distributed execution, quantization and profile overrides are rejected.
 
 ```bash
 python -m tensorrt_model_connect build /path/to/Emu3-Chat-hf -o emu3.bundle --family emu3 \
-  --task vision_language_generation --precision fp32 \
+  --task images_text_to_text --precision fp32 \
   --max-sequence-length 4480 --image-height 512 --image-width 512
 trtmc run emu3.bundle --image image.png --prompt 'Describe this image.' \
   --max-new-tokens 8 --runtime-root /path/to/runtime
@@ -37,3 +39,5 @@ after invalid requests exercise the native lifecycle.
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest \
   families/emu3/tests --e2e-model emu3 -q
 ```
+
+The benchmark fixture `tests/data/checker.png` reproduces the synthetic checkerboard from the existing checkpoint test.

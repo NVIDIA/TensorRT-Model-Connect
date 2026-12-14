@@ -24,6 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libopencv-core-dev \
       libopencv-imgproc-dev \
       libsentencepiece-dev \
+      libzstd-dev \
       openmpi-bin \
       patchelf \
       pkg-config \
