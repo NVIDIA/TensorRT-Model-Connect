@@ -90,3 +90,28 @@ def test_compatible_headers_must_be_family_build_choices(profile, bad):
     manifest.write_text(json.dumps({**raw, "compatible_bundle_tasks": bad}))
     with pytest.raises(BenchmarkError, match="compatible_bundle_tasks"):
         registry.resolve(str(manifest))
+
+
+def test_null_controls_use_the_family_command_defaults(profile, tmp_path, monkeypatch):
+    manifest, raw, registry = profile
+    spec = catalog.family_build_spec("sample")
+    spec["arguments"].extend([
+        {"name": "model", "type": "path"},
+        {"name": "output", "type": "path", "flags": ["--output"]},
+        {"name": "max_sequence_length", "type": "int", "flags": ["--limit"], "default": 4096},
+        {"name": "backend", "type": "string", "flags": ["--backend"], "default": "trt"},
+    ])
+    monkeypatch.setattr(builder, "family_build_spec", catalog.family_build_spec)
+    raw["build"] = {"max_sequence_length": None, "backend": None}
+    manifest.write_text(json.dumps(raw))
+    model = registry.resolve("sample")
+    bundle = tmp_path / "old.bundle"
+    argv = builder._build_command(model, tmp_path, bundle, ())
+    assert "--limit" not in argv and "--backend" not in argv
+    inputs = core_provenance.build_inputs(BuildRequest(tmp_path, bundle, "sample", "text_generation", "fp32",
+                                                       max_sequence_length=4096))
+    builder._validate_alternate_profile(model, {"backend": "trt"}, {"build": inputs})
+    for value in (None, 1024):
+        with pytest.raises(BenchmarkError, match="build settings mismatch"):
+            builder._validate_alternate_profile(model, {"backend": "trt"},
+                                                {"build": {**inputs, "max_sequence_length": value}})

@@ -32,13 +32,12 @@ headers when the family, checkpoint ID and revision, and recorded build
 settings match, including precision, quantization and parallel layout. It
 checks the stored primary and calls the requested public Task at runtime.
 
-Every bundle is read with `trtmc inspect` before use. If its
-[build provenance](../architecture/bundle-format.md#build-provenance) records a
-checkpoint other than the manifest's pinned `hf_id` and `hf_revision`, the
-bundle is rejected, whether it was just built, reused from the cache, or passed
-with `--bundle`. An alternate primary requires matching provenance. For a
-bundle with the expected primary, the comparison applies when both sides
-identify a checkpoint. Each bundle-preparation record in
+The benchmark checks bundle identity with `trtmc inspect`. An alternate
+primary requires the recorded checkpoint to match the manifest's pinned
+`hf_id` and `hf_revision`. For the expected primary, the benchmark compares
+[build provenance](../architecture/bundle-format.md#build-provenance) with the
+manifest pin when both identify a checkpoint. A build from an explicit
+`--model-dir` uses the caller's checkpoint and skips that pin comparison. Each bundle-preparation record in
 `result.json` keeps the recorded provenance, and the report shows it with the
 case's reproduction details. The cache receipt next to a managed bundle only
 decides whether the bundle is rebuilt.

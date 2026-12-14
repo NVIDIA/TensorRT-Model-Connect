@@ -299,7 +299,8 @@ def _validate_alternate_profile(model: ModelDescriptor, info: Mapping[str, Any],
     expected = core_provenance.build_inputs(defaults)
     spec = family_build_spec(model.family) or {}
     family_defaults = {arg["name"]: arg["default"] for arg in spec.get("arguments", ()) if "default" in arg}
-    settings = dict(model.build_settings)
+    # The family CLI omits null options, leaving the declared defaults in effect.
+    settings = {key: value for key, value in model.build_settings.items() if value is not None}
     backend = settings.pop("backend", family_defaults.get("backend", defaults.backend))
     if info.get("backend") != backend or settings.keys() - expected.keys():
         raise BenchmarkError(f"bundle build settings mismatch for {model.name}: cannot verify alternate profile")
