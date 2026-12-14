@@ -32,6 +32,7 @@ def _case_index() -> dict[str, tuple[Path, dict, dict]]:
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == FAMILY
         assert manifest["task"] in TASKS
+        assert manifest["compatible_bundle_tasks"] == ["vision_language_generation"], path
         for case in manifest["testcases"]:
             name = str(case["name"])
             assert name not in result
@@ -564,6 +565,9 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
+        info = json.loads(subprocess.check_output([str(binary), "inspect", str(bundle)], text=True))
+        assert info["family"] == FAMILY and info["task"] == manifest["task"]
+        record_evidence("bundle_task", info["task"])
     with evidence_stage("native"):
         from families.internvl.tests.vision_oracle import native_vision_features
 
