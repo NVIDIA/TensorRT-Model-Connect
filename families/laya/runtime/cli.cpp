@@ -4,13 +4,13 @@
  */
 #include "trtmc/internal/cli.h"
 
+#include "families/laya/runtime/record.h"
 #include "trtmc/bundle.h"
 #include "trtmc/decision.hpp"
 #include "trtmc/runtime/family_loader.h"
 #include "trtmc/task.h"
 
 #include <fstream>
-#include <iterator>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
@@ -25,10 +25,17 @@ extern "C" int trtmc_family_cli_v1(const char* handler, const char* values_json,
         trtmc::BundleReader reader(bundle);
         if (reader.info().family != "laya")
             throw std::invalid_argument("Laya command requires a laya bundle");
-        std::ifstream file(values.at("record").get<std::string>());
+        std::ifstream file(values.at("record").get<std::string>(),
+                           std::ios::binary | std::ios::ate);
         if (!file)
             throw std::invalid_argument("cannot read Laya record");
-        const std::string document(std::istreambuf_iterator<char>(file), {});
+        const auto length = file.tellg();
+        if (length <= 0 || length > static_cast<std::streamoff>(trtmc::laya::kMaxRecordBytes))
+            throw std::invalid_argument("Laya requires a decision record of at most 4 MiB");
+        std::string document(static_cast<std::size_t>(length), '\0');
+        if (!file.seekg(0).read(document.data(), static_cast<std::streamsize>(document.size())) ||
+            file.peek() != std::char_traits<char>::eof())
+            throw std::invalid_argument("cannot read complete Laya record");
         const auto runtime_root = values.value("runtime_root", std::string(default_runtime_root));
         std::string response;
         if (reader.info().task == trtmc::IStructuredDecision::kTask) {

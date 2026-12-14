@@ -17,8 +17,6 @@
 
 namespace trtmc::laya {
 namespace {
-constexpr std::size_t kMaxRecordBytes = 4 * 1024 * 1024;
-
 bool validate_record_depth(int depth, Json::parse_event_t event, Json&) {
     if (depth >= 64 &&
         (event == Json::parse_event_t::object_start || event == Json::parse_event_t::array_start))
@@ -27,6 +25,10 @@ bool validate_record_depth(int depth, Json::parse_event_t event, Json&) {
 }
 
 Json parse_record(const std::string& document) {
+    if (document.empty() || document.size() > kMaxRecordBytes)
+        throw std::invalid_argument("Laya requires a decision record of at most 4 MiB");
+    if (document.find('\0') != std::string::npos)
+        throw std::invalid_argument("Laya decision record contains a raw NUL byte");
     try {
         return Json::parse(document, validate_record_depth);
     } catch (const Json::exception&) {

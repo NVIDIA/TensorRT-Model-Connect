@@ -137,7 +137,8 @@ int main(int argc, char** argv) {
         const auto nested = R"({"state":)" + std::string(64, '[') + "0" + std::string(64, ']') +
                             R"(,"questions":{}})";
         const auto oversized = std::string(request.document) + std::string(4 * 1024 * 1024, ' ');
-        for (const auto* invalid : {&nested, &oversized}) {
+        const auto trailing = std::string(request.document) + std::string("\0{}", 3);
+        for (const auto* invalid : {&nested, &oversized, &trailing}) {
             try {
                 (void)task.run({*invalid}, {});
                 throw std::runtime_error("record beyond the input limits passed");

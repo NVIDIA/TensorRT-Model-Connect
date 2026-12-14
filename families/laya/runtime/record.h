@@ -10,6 +10,7 @@
 
 namespace trtmc::laya {
 using Json = nlohmann::ordered_json;
+inline constexpr std::size_t kMaxRecordBytes = 4 * 1024 * 1024;
 
 struct Question {
     std::string id;
