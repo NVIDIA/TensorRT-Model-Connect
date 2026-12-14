@@ -148,6 +148,10 @@ void test() {
             return true;
         }
     };
+    const std::string oversized(256 * 1024 + 1, 'x');
+    parts[1] = internal::TextPartView{oversized};
+    check(invalid(), "accepted oversized text");
+    parts[1] = internal::TextPartView{"describe"};
     const auto good = frames[0];
     frames[0].byte_size--;
     check(invalid(), "accepted short frame");

@@ -13,6 +13,7 @@
 #include <stdexcept>
 namespace trtmc::llava_next_video {
 namespace {
+constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
 Tensor tensor(void* p, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
     Tensor t;
     t.data = p;
@@ -119,6 +120,8 @@ TextResult Pipeline::run(const internal::VideoTextToTextRequest& request,
         !video->timestamps_seconds.empty())
         throw std::invalid_argument("llava_next_video requires one ordered two-frame video without "
                                     "timestamps followed by text");
+    if (text->text.size() > kMaxRawPrefixBytes)
+        throw std::invalid_argument("llava_next_video raw prefix exceeds 256 KiB");
     const VideoFrameView frames[] = {frame_view(video->frames[0]), frame_view(video->frames[1])};
     const std::string prompt(text->text);
     auto ids = tokenizer_.encode_prompt(prompt);
