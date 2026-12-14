@@ -261,6 +261,9 @@ def test_explicit_video_steps_reach_worker_before_cli_or_sweep(tmp_path, capsys,
     ("text_continuation", {"prompt_repeat": {"text": "", "separator": "x" * 4096, "count": 4098}}),
     ("video_text_to_text", {"prompt": "video", "num_frames": False}),
     ("video_text_to_text", {"prompt": "video", "num_frames": 1.7}),
+    ("video_text_to_video_edit", {"prompt": "edit", "num_frames": 1.5}),
+    ("masked_video_text_to_video", {"frame_paths": ["example.png"], "num_frames": -1}),
+    ("masked_video_text_to_video", {"frame_paths": ["example.png"], "num_frames": False}),
     ("video_classification", {"frames": -1}),
     ("video_segmentation", {"num_frames": 1 << 32}),
     ("video_to_token_features", {"num_frames": False}),
@@ -394,6 +397,7 @@ def test_video_preserves_seed_outside_the_legacy_image_range(tmp_path, capsys):
                              [{"name": "clip", "initial_image": True}], [{"seed": "4294967295"}])
     assert video["request"]["seed"] == 2**32 - 1
 
+
 @pytest.mark.parametrize("prompts", [["first", "second"], ["first", False]])
 def test_video_record_requires_one_prompt(tmp_path, capsys, prompts):
     cases = [{"name": "video", "prompts": ["a", "b"]}]
@@ -454,3 +458,41 @@ def test_decision_record_media_can_override_nested_inputs(tmp_path, capsys):
     rows = [{"image_paths": [str(image)]}, {"image_paths": []}]
     results = resolve_records(tmp_path, capsys, "structured_decision", cases, rows)
     assert [row["request"]["image_paths"] for row in results] == [[str(image)], []]
+
+
+def test_external_request_uses_public_fields(tmp_path, capsys):
+    cases = [{"name": "sample", "inputs": {"prompt": "original"}}]
+    with pytest.raises(SystemExit):
+        resolve_records(tmp_path, capsys, "text_continuation", cases, [{"inputs": {"prompt": "other"}}])
+    assert "inputs" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("task", [
+    "video_to_token_features", "text_video_to_relevance",
+    "video_text_to_video_edit", "masked_video_text_to_video",
+    "video_classification", "video_segmentation", "video_text_to_text",
+])
+def test_record_frame_paths_replace_the_template_image(tmp_path, capsys, task):
+    image = tmp_path / "template.ppm"
+    frame = tmp_path / "sample.ppm"
+    image.touch()
+    frame.touch()
+    case = {"name": "video", "image_path": str(image), "prompt": "describe", "num_frames": 4}
+    if task == "text_video_to_relevance":
+        case["queries"] = ["query"]
+    paths = [str(frame), str(image), str(frame)]
+    row, = resolve_records(tmp_path, capsys, task, [case], [{"frame_paths": paths}])
+    assert row["request"]["frame_paths"] == paths
+    assert "image_path" not in row["request"] and "num_frames" not in row["request"]
+    assert row["sources"]["frame_paths"].startswith("data file ")
+    with pytest.raises(SystemExit):
+        resolve_records(tmp_path, capsys, task, [case], [{"frame_paths": paths, "image_path": str(image)}])
+    assert "frame_paths" in capsys.readouterr().err
+
+
+def test_frame_count_alias_maps_to_the_worker_field(tmp_path, capsys):
+    case = {"name": "video", "image_path": str(tmp_path / "frame.png"), "frames": 4}
+    (tmp_path / "frame.png").touch()
+    row, = resolve_records(tmp_path, capsys, "video_classification", [case], [{"frames": 2}])
+    assert row["request"]["num_frames"] == 2 and "frames" not in row["request"]
+    assert row["sources"]["num_frames"].startswith("data file ")

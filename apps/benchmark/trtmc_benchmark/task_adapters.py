@@ -275,6 +275,40 @@ def _frame_count(value: Any) -> int:
     return value
 
 
+def _video_inputs(
+    task: str, case: Mapping[str, Any], root: Path, default_frames: int | None,
+) -> dict[str, Any]:
+    image_keys = ("image_path", "test_image", "image")
+    if task == "masked_video_text_to_video":
+        image_keys += ("clip_image",)
+    frame_keys = ("frame_paths",)
+    if task in {"masked_video_text_to_video", "video_text_to_video_edit"}:
+        frame_keys += ("image_paths",)
+    source = _operand_source(case, ("image_path", "frame_paths"), *image_keys, *frame_keys)
+    frames = _explicit(source, *frame_keys)
+    result: dict[str, Any] = {}
+    if frames is not _MISSING:
+        if source is not case and _explicit(source, *image_keys) is not _MISSING:
+            raise BenchmarkError("provide frame_paths or a single image")
+        if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
+            raise BenchmarkError("frame_paths must be a nonempty list of paths")
+        result["frame_paths"] = [str(_asset(p, root)) for p in frames]
+    elif (_explicit(source, *image_keys) is not _MISSING
+          or task in {"masked_video_text_to_video", "video_to_token_features", "text_video_to_relevance"}):
+        result["image_path"] = _semantic_asset(source, root, *image_keys)
+    # An ordered record clip replaces the template's repeated still image and its length.
+    aliases = ("frames",) if task == "video_classification" else ()
+    count_source = _operand_source(case, "num_frames", "num_frames", *aliases)
+    if count_source is case and frames is not _MISSING:
+        count_source = source
+    count = _explicit(count_source, "num_frames", *aliases)
+    if count is not _MISSING:
+        result["num_frames"] = _frame_count(count)
+    elif frames is _MISSING and default_frames is not None:
+        result["num_frames"] = default_frames
+    return result
+
+
 def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     if task == "structured_decision":
         inputs = _inputs(case)
@@ -425,9 +459,8 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         return request
     if task == "video_text_to_video_edit":
         request = {"prompt": _semantic_prompt(case, root), "media_type": "video", "batch_size": 1}
-        if _explicit(case, "image_path", "image", "test_image") is not _MISSING:
-            request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
-        _copy_explicit(request, case, "seed", "height", "width", "num_frames", "num_steps", "guidance_scale")
+        request.update(_video_inputs(task, case, root, None))
+        _copy_explicit(request, case, "seed", "height", "width", "num_steps", "guidance_scale")
         return request
     if task == "masked_video_text_to_video":
         prompt = _optional_prompt(case, "")
@@ -436,15 +469,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             "media_type": "video",
             "batch_size": 1,
         }
-        frames = _explicit(case, "frame_paths")
-        if frames is not _MISSING:
-            if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
-                raise BenchmarkError("frame_paths must be a nonempty list of paths")
-            request["frame_paths"] = [str(_asset(p, root)) for p in frames]
-        else:
-            request["image_path"] = _semantic_asset(case, root, "image_path", "clip_image", "image", "test_image")
-            num_frames = _explicit(case, "num_frames")
-            request["num_frames"] = 16 if num_frames is _MISSING else _frame_count(num_frames)
+        request.update(_video_inputs(task, case, root, 16))
         source = _operand_source(case, ("mask", "mask_path"), "mask", "mask_path")
         mask = _explicit(source, "mask")
         mask_path = _explicit(source, "mask_path")
@@ -609,21 +634,10 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
                 **_text_controls(case, include_defaults=False),
             }
             request.setdefault("max_new_tokens", 64)
-            frames = _explicit(case, "frame_paths")
-            if frames is not _MISSING:
-                if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
-                    raise BenchmarkError("frame_paths must be a nonempty list of paths")
-                request["frame_paths"] = [str(_asset(p, root)) for p in frames]
-            elif _explicit(case, "image_path", "test_image", "image") is not _MISSING:
-                request["image_path"] = _semantic_asset(case, root, "image_path", "test_image", "image")
+            request.update(_video_inputs(task, case, root, 4))
             if _explicit(case, "audio_path", "test_input_audio", "audio",
                          "speech_source_relative_path") is not _MISSING:
                 request["audio_path"] = _audio_path(case, root)
-            num_frames = _explicit(case, "num_frames")
-            if num_frames is not _MISSING:
-                request["num_frames"] = _frame_count(num_frames)
-            elif "frame_paths" not in request:
-                request["num_frames"] = 4
             return request
         request = _text_request(case, root, include_defaults=False)
         if task == "images_text_to_text":
@@ -631,18 +645,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         elif task == "audio_text_to_text":
             request["audio_path"] = _audio_path(case, root)
         elif task == "video_text_to_text":
-            frames = _explicit(case, "frame_paths")
-            if frames is not _MISSING:
-                if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
-                    raise BenchmarkError("frame_paths must be a nonempty list of paths")
-                request["frame_paths"] = [str(_asset(p, root)) for p in frames]
-            elif _explicit(case, "image_path", "test_image", "image") is not _MISSING:
-                request["image_path"] = _semantic_asset(case, root, "image_path", "test_image", "image")
-            num_frames = _explicit(case, "num_frames")
-            if num_frames is not _MISSING:
-                request["num_frames"] = _frame_count(num_frames)
-            elif "frame_paths" not in request:
-                request["num_frames"] = 4
+            request.update(_video_inputs(task, case, root, 4))
         return request
     # No video: the worker runs the same bundle's image-text Task (or text continuation without an image).
     if task == "image_video_text_to_text":
@@ -712,36 +715,9 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
                 req[key] = [int(v) for v in val]
         return req
     if task == "video_classification":
-        req = {}
-        frames = _explicit(case, "frame_paths")
-        if frames is not _MISSING:
-            if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
-                raise BenchmarkError("frame_paths must be a nonempty list of paths")
-            req["frame_paths"] = [str(_asset(p, root)) for p in frames]
-        elif _explicit(case, "image_path", "test_image", "image") is not _MISSING:
-            req["image_path"] = _semantic_asset(case, root, "image_path", "test_image", "image")
-        num_frames = _explicit(case, "num_frames", "frames")
-        if num_frames is not _MISSING:
-            req["num_frames"] = _frame_count(num_frames)
-        elif "frame_paths" not in req:
-            req["num_frames"] = 32
-        return req
+        return _video_inputs(task, case, root, 32)
     if task == "video_segmentation":
-        prompt = _optional_prompt(case, "")
-        request = {"prompt": prompt}
-        frames = _explicit(case, "frame_paths")
-        if frames is not _MISSING:
-            if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
-                raise BenchmarkError("frame_paths must be a nonempty list of paths")
-            request["frame_paths"] = [str(_asset(p, root)) for p in frames]
-        elif _explicit(case, "image_path", "test_image", "image") is not _MISSING:
-            request["image_path"] = _semantic_asset(case, root, "image_path", "test_image", "image")
-        num_frames = _explicit(case, "num_frames")
-        if num_frames is not _MISSING:
-            request["num_frames"] = _frame_count(num_frames)
-        elif "frame_paths" not in request:
-            request["num_frames"] = 2
-        return request
+        return {"prompt": _optional_prompt(case, ""), **_video_inputs(task, case, root, 2)}
     if task in {"transcription", "transcription_streaming"}:
         return _transcription_request(case, root, streaming=task.endswith("_streaming"))
     if task in {"embedding", "encoding"}:
@@ -817,6 +793,8 @@ class ExternalRecordCase(dict):
     """Resolve each logical operand from the data record before its template."""
 
     def __init__(self, template: Mapping[str, Any], record: Mapping[str, Any]):
+        if "inputs" in record:
+            raise BenchmarkError("place public request fields directly in the record, outside inputs")
         super().__init__(template)
         nested = _inputs(template)
         self["inputs"] = dict(nested)
@@ -1163,15 +1141,13 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
             req[key] = value
         return req
     if task in {"video_to_token_features", "text_video_to_relevance"}:
-        req = {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image")}
+        default = 32 if task == "text_video_to_relevance" else 64
+        req = _video_inputs(task, case, root, default)
         if task == "text_video_to_relevance":
             candidates = _explicit(case, "queries", "candidates")
             if not isinstance(candidates, list) or not candidates or not all(isinstance(q, str) for q in candidates):
                 raise BenchmarkError("text_video_to_relevance requires queries or candidates as strings")
             req["queries"] = list(candidates)
-        count = _explicit(case, "num_frames")
-        default = 32 if task == "text_video_to_relevance" else 64
-        req["num_frames"] = default if count is _MISSING else _frame_count(count)
         return req
     if task in {"text_to_pooled_features", "text_to_token_features", "text_to_embedding"}:
         if task == "text_to_embedding":
