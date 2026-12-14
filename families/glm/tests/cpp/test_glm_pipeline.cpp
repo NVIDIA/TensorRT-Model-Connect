@@ -25,7 +25,10 @@ void require(bool condition, const char* message) {
 
 class TestTokenizer final : public trtmc::ITokenizer {
   public:
-    std::vector<int32_t> encode(const std::string&) const override { return {2, 3}; }
+    std::vector<int32_t> encode(const std::string& text) const override {
+        require(text.size() <= 256 * 1024, "oversized prefix reached the tokenizer");
+        return {2, 3};
+    }
     std::string decode(const std::vector<int32_t>&) const override { return {}; }
     int32_t id_for_token(std::string_view) const override { return -1; }
     std::string token_for_id(int32_t) const override { return {}; }
@@ -206,6 +209,12 @@ void exercise(bool graphs) {
     const trtmc::internal::ConfigEntry controls[] = {
         {"max_new_tokens", int64_t{2}}, {"temperature", 0.0}, {"seed", int64_t{42}}};
     const std::vector<int32_t> prefix{2, 3};
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)task.run({std::string_view{oversized}}, controls);
+        throw std::runtime_error("oversized text reached the model");
+    } catch (const std::invalid_argument&) {
+    }
     const auto result = task.run({std::string_view("prompt")}, controls);
     require(result.token_ids == std::vector<int32_t>({4, 5}) &&
                 task.run({trtmc::Span<const int32_t>{prefix.data(), prefix.size()}}, controls)
@@ -216,7 +225,8 @@ void exercise(bool graphs) {
          {trtmc::internal::ConfigEntry{"eos_token_id", int64_t{kVocabulary}},
           trtmc::internal::ConfigEntry{"top_p", 1e-100},
           trtmc::internal::ConfigEntry{"seed", int64_t{INT32_MAX} + 1},
-          trtmc::internal::ConfigEntry{"generation_mode", std::string_view("diffusion")}}) {
+          trtmc::internal::ConfigEntry{"generation_mode", std::string_view("diffusion")},
+          trtmc::internal::ConfigEntry{"generation_mode", std::string_view{oversized}}}) {
         try {
             (void)task.run({std::string_view("prompt")}, {&entry, 1});
             throw std::runtime_error("accepted invalid GLM configuration");

@@ -22,6 +22,7 @@
 namespace trtmc {
 
 namespace {
+constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
 
 // The next decode step would store one more K/V row. A full cache ends the
 // generation, as max_new_tokens does, instead of dropping the prompt's rows.
@@ -112,8 +113,13 @@ TextResult GlmTextGenerationPipeline::run(const internal::TextContinuationReques
     auto controls = glm::generation_config(config, config_.vocab_size);
     if (resolve_generation_mode(controls) != "ar")
         throw internal::ConfigError("glm supports only autoregressive generation");
-    if (const auto* text = std::get_if<std::string_view>(&request.prefix))
+    if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (text->size() > kMaxRawPrefixBytes)
+            throw std::invalid_argument("glm raw prefix exceeds 256 KiB");
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("glm text storage is missing");
         return generate(std::string(*text), controls);
+    }
     const auto ids = std::get<Span<const int32_t>>(request.prefix);
     if (controls.use_chat_template)
         throw internal::ConfigError("glm cannot apply a text template to preframed token IDs");
