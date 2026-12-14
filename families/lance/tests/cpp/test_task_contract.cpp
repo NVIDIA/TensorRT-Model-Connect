@@ -236,6 +236,10 @@ void exercise() {
     prep.num_image_pad_tokens = 1;
     prep.image_token_id = 6;
     prep.vision_output_dim = 2;
+    LancePreprocessConfig plain;
+    plain.vl_prompt_template = "{prompt}";
+    check(lance_format_prompt("prefix", plain) == "prefix",
+          "a plain template should not expand image placeholders");
     auto oversized_frame = prep;
     oversized_frame.num_image_pad_tokens = 2;
     oversized_frame.image_token_str.assign(128 * 1024, 'x');

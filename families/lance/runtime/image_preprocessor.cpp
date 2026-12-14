@@ -476,24 +476,22 @@ std::string lance_format_prompt(const std::string& user_prompt,
                                 const LancePreprocessConfig& config) {
     // Check the bundle-supplied expansion before building the prefix during Task discovery.
     constexpr std::size_t max_framing_bytes = 256 * 1024;
-    if (config.num_image_pad_tokens <= 0 || config.image_token_str.empty() ||
-        config.vl_prompt_template.size() > max_framing_bytes ||
-        config.image_token_str.size() > (max_framing_bytes - config.vl_prompt_template.size()) /
-                                            static_cast<std::size_t>(config.num_image_pad_tokens))
-        throw std::invalid_argument("Lance invalid image prompt framing");
-    std::string image_pads;
-    image_pads.reserve(static_cast<std::size_t>(config.num_image_pad_tokens) *
-                       config.image_token_str.size());
-    for (int32_t i = 0; i < config.num_image_pad_tokens; ++i) {
-        image_pads += config.image_token_str;
-    }
-
-    // Replace {image_pads} and {prompt} in the template
+    if (config.vl_prompt_template.size() > max_framing_bytes)
+        throw std::invalid_argument("Lance image prompt template exceeds 256 KiB");
     std::string result = config.vl_prompt_template;
-
     const std::string pads_placeholder = "{image_pads}";
-    const std::size_t pads_pos = result.find(pads_placeholder);
+    const auto pads_pos = result.find(pads_placeholder);
     if (pads_pos != std::string::npos) {
+        if (config.num_image_pad_tokens <= 0 || config.image_token_str.empty() ||
+            config.image_token_str.size() >
+                (max_framing_bytes - result.size()) /
+                    static_cast<std::size_t>(config.num_image_pad_tokens))
+            throw std::invalid_argument("Lance invalid image prompt framing");
+        std::string image_pads;
+        image_pads.reserve(static_cast<std::size_t>(config.num_image_pad_tokens) *
+                           config.image_token_str.size());
+        for (int32_t i = 0; i < config.num_image_pad_tokens; ++i)
+            image_pads += config.image_token_str;
         result.replace(pads_pos, pads_placeholder.size(), image_pads);
     }
 
