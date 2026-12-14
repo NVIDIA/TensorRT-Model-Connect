@@ -176,9 +176,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 if slot == 1:
                     assert row[3] == "CA"
                 actual[residue, slot] = np.asarray(row[9:12], np.float32) / np.float32(10)
-        record_evidence("native", {"shape": actual.shape, "atom_count": len(rows)})
         record_evidence(
-            "reference", {"shape": expected_coords.shape, "atom_count": int(expected.atom_mask.sum())}
+            "native", {"shape": actual.shape, "atom_count": len(rows), "coordinates_nm": actual}
+        )
+        record_evidence(
+            "reference",
+            {
+                "shape": expected_coords.shape,
+                "atom_count": int(expected.atom_mask.sum()),
+                "coordinates_nm": expected_coords,
+            },
         )
         np.testing.assert_allclose(actual, expected_coords, atol=0.001, rtol=0.0001)
     for case, changes in enumerate(
