@@ -39,6 +39,8 @@ class Tokenizer final : public ITokenizer {
     std::size_t width = 10;
     std::size_t max_input_bytes_per_token() const noexcept override { return width; }
     std::vector<std::int32_t> encode(const std::string& text) const override {
+        if (text == "USER: <image><image>\n ASSISTANT:")
+            return {1, 6, 6, 2};
         if (text == "USER: <image><image>\ncolor? ASSISTANT:")
             return {1, 6, 6, 2};
         if (text == "prefix")
@@ -248,6 +250,19 @@ void exercise() {
               bindings[0].key.id == Visual::kTask && bindings[1].key.id == Text::kTask &&
               bindings[0].key.major == 1 && bindings[1].key.major == 1,
           "task inventory");
+    for (const auto* primary : {"text_continuation", "vision_language_generation"}) {
+        for (const auto length : {1, 2, 4}) {
+            auto small = config;
+            small.prefill_max_length = length;
+            LocateAnythingPipeline short_model(std::make_unique<Engine>(false),
+                                               std::make_unique<Engine>(true),
+                                               std::make_unique<State>(), small, prep, nullptr,
+                                               std::make_shared<Tokenizer>(), "", nullptr, primary);
+            const auto available = short_model.task_bindings();
+            check(available.size() == 1 && available.front().key.id == Text::kTask,
+                  "short profiles expose only the usable continuation binding");
+        }
+    }
     auto& visual = *static_cast<Visual*>(bindings[0].implementation);
     auto& text = *static_cast<Text*>(bindings[1].implementation);
     const auto simple = text.run({std::string_view{"prefix"}}, {});

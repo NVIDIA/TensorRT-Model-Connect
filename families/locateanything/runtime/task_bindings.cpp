@@ -81,12 +81,15 @@ TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
 
 std::vector<internal::TaskInstance> LocateAnythingPipeline::task_bindings() {
     std::vector<internal::TaskInstance> bindings;
-    if (vision_encoder_ &&
-        (primary_task_ != internal::ITextContinuation::kTask ||
-         (tokenizer_ &&
-          tokenizer_->encode(locateanything_format_prompt("", vl_preprocess_)).size() <
-              static_cast<std::size_t>(config_.prefill_max_length))))
+    const bool image_fits =
+        vision_encoder_ && tokenizer_ &&
+        vl_preprocess_.num_image_pad_tokens < config_.prefill_max_length &&
+        tokenizer_->encode(locateanything_format_prompt("", vl_preprocess_)).size() <
+            static_cast<std::size_t>(config_.prefill_max_length);
+    if (image_fits)
         bindings.push_back(internal::bind<internal::IImagesTextToText>(*this, fields));
+    else if (primary_task_ == internal::IImagesTextToText::kTask)
+        throw std::invalid_argument("LocateAnything image prefix exceeds the primary profile");
     bindings.push_back(internal::bind<internal::ITextContinuation>(*this, fields));
     return bindings;
 }

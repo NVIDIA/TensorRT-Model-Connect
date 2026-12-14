@@ -105,7 +105,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         model.id_bos < 0 || model.id_bos >= model.vocab_size || model.id_eos < 0 ||
         model.id_eos >= model.vocab_size || model.image_token_id < 0 ||
         model.image_token_id >= model.vocab_size || preprocess.num_image_pad_tokens <= 0 ||
-        preprocess.num_image_pad_tokens > max_cache_length)
+        (task == internal::IImagesTextToText::kTask &&
+         preprocess.num_image_pad_tokens >= model.prefill_max_length))
         throw std::runtime_error(
             "LocateAnything bundle contains inconsistent token or cache geometry");
     const auto tp_size =

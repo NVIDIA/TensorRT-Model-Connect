@@ -86,7 +86,7 @@ Why it is not shipped:
 Revisit NVFP4 for batched decode, with an NVIDIA ModelOpt NVFP4 checkpoint, or
 with a recipe that keeps the KL within about 2x of FP8.
 
-### Stable Task SDK
+### Task SDK
 
 Image builds default to a 384-token context and check that the tokenizer's
 image prefix fits. Text builds default to 256. Text inputs are limited to
@@ -106,5 +106,6 @@ Tasks retain the native sampling controls and accept the `auto`, `ar`,
 `autoregressive` and `slow` modes. The omitted output budget is 128 tokens
 for grounding and the built text profile length for continuation. Explicit
 nonpositive budgets select 128. Decoding stops at EOS or a full KV cache.
-Existing vision-language bundles retain their legacy entry point and can be
-opened through both public Task APIs.
+Existing vision-language bundles retain their legacy entry point. A text
+or legacy bundle exposes the image Task only when its framed image prefix
+fits. Rebuild shorter profiles with a 384-token context for grounding.
