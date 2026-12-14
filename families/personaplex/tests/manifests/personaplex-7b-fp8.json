@@ -18,7 +18,6 @@
       "reference_precision": "bf16",
       "test_input_audio": "data/Recording.wav",
       "speech_test_max_frames": 300,
-      "seed": 0,
       "premerge": true
     }
   ],

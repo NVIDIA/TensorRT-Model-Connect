@@ -62,6 +62,10 @@ def test_manifests_route_only_full_to_the_live_official_reference() -> None:
     assert "speech_reference_tokens" not in full
 
 
+def test_response_task_manifests_do_not_declare_legacy_seed() -> None:
+    assert all("seed" not in case for _, _, case in CASES.values())
+
+
 def _selected_cases(config) -> tuple[list[str], bool]:
     model_filters = set()
     for raw in config.getoption("--e2e-model") or []:
@@ -327,8 +331,6 @@ def _native(
         str(source),
         "--max-new-tokens",
         str(int(case["speech_test_max_frames"])),
-        "--seed",
-        str(int(case["seed"])),
     ]
     if rank_output_root is None:
         arguments.extend(("--output", str(output)))
@@ -453,6 +455,7 @@ def test_native_maps_the_frame_bound_without_adding_input_tail(monkeypatch, tmp_
     arguments = captured["arguments"]
     assert arguments[arguments.index("--max-new-tokens") + 1] == "100"
     assert "--tail-frames" not in arguments
+    assert "--seed" not in arguments
 
 
 def test_reference_dispatch_is_live_only_for_the_full_case(monkeypatch, tmp_path: Path) -> None:
