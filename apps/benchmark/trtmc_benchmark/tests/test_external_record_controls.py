@@ -196,6 +196,7 @@ def test_external_asset_pairs_keep_only_resolved_worker_paths(tmp_path, capsys, 
     ("text_generation", {"test_prompt": "hi"},
      {"generation_mode": "autoregressive", "threshold": "0.7", "num_inference_steps": 5},
      {"text_generation_mode": "autoregressive", "confidence_threshold": 0.7, "num_steps": 5}),
+    ("text_to_audio_video", {"prompt": "template"}, {"prompts": ["external"]}, {"prompt": "external"}),
     ("image_generation", {"test_prompt": "hi", "num_inference_steps": 9},
      {"num_sampling_steps": 5}, {"num_steps": 5}),
     ("initial_image_text_to_video", {"num_inference_steps": 9}, {"num_sampling_steps": 6}, {"num_steps": 6}),
@@ -250,6 +251,20 @@ def test_explicit_video_steps_reach_worker_before_cli_or_sweep(tmp_path, capsys,
     ("image_trimap_to_alpha", {"trimap_path": None}),
     ("image_trimap_to_alpha", {"trimap": ""}),
     ("image_text_to_points", {"prompt": 3}),
+    ("masked_video_text_to_video", {"mask_path": None}),
+    ("masked_video_text_to_video", {"mask": []}),
+    ("masked_video_text_to_video", {"prompt": 3}),
+    ("audio_video_text_to_text", {"prompt": None}),
+    ("video_segmentation", {"prompt": 3}),
+    ("text_to_audio_video", {"prompts": [None]}),
+    ("text_video_to_relevance", {"queries": [None]}),
+    ("image_generation_batch", {"batch_prompts": ["new"], "seeds": None}),
+    ("image_generation_batch", {"batch_prompts": ["new"], "seeds": [1.2]}),
+    ("image_generation_batch", {"batch_prompts": ["new"], "seeds": [2**32]}),
+    ("series_to_point_forecast", {"past_values": [True]}),
+    ("series_to_point_forecast", {"past_values": [1], "observed_mask": None}),
+    ("series_to_point_forecast", {"past_values": [None], "observed_mask": [1]}),
+    ("series_to_point_forecast", {"past_values": [0], "observed_mask": [False]}),
     ("text_image_to_relevance", {"queries": ["cat"], "query": "dog"}),
 ])
 def test_explicit_invalid_record_never_becomes_a_template_input(tmp_path, task, bad):
@@ -273,3 +288,33 @@ def test_relevance_record_owns_the_resolved_query_array(tmp_path, capsys):
     for item in resolved:
         assert item["sources"]["queries"].startswith("data file ")
         assert "query" not in item["request"] and "negative_query" not in item["request"]
+
+
+@pytest.mark.parametrize("task", ["series_to_point_forecast", "series_to_quantile_forecast",
+                                  "series_to_point_and_quantile_forecast"])
+def test_forecast_retains_missing_values_only_at_masked_positions(tmp_path, capsys, task):
+    cases = [{"name": "case", "inputs": {"past_values": [3, 4]}}]
+    record = {"past_values": [None, "2.5"], "observed_mask": ["0", 1]}
+    row, = resolve_records(tmp_path, capsys, task, cases, [record])
+    assert row["request"]["past_values"] == [None, 2.5]
+    assert row["request"]["observed_mask"] == [0.0, 1.0]
+    assert all(row["sources"][key].startswith("data file ") for key in record)
+
+
+def test_mask_record_replaces_the_other_template_representation(tmp_path, capsys):
+    image = tmp_path / "frame.png"
+    mask = tmp_path / "mask.f32"
+    image.touch()
+    mask.touch()
+    cases = [{"name": "clip", "image_path": str(image), "mask_path": str(mask)}]
+    explicit, inherited = resolve_records(tmp_path, capsys, "masked_video_text_to_video", cases,
+                                          [{"mask": {"width": 3}}, {}])
+    assert explicit["request"]["mask"] == {"width": 3} and "mask_path" not in explicit["request"]
+    assert explicit["sources"]["mask"].startswith("data file ")
+    assert inherited["request"]["mask_path"] == str(mask) and "mask" not in inherited["request"]
+
+
+def test_legacy_forecast_allows_an_empty_mask(tmp_path, capsys):
+    cases = [{"name": "case", "inputs": {"past_values": [3, 4]}}]
+    row, = resolve_records(tmp_path, capsys, "time_series_forecast", cases, [{"observed_mask": []}])
+    assert row["request"]["observed_mask"] == []
