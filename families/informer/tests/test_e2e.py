@@ -198,8 +198,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     root = checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == "informer"
     requests = fixtures()
-    benchmark_input = Path(__file__).parent / case["inputs"]["request_path"]
-    assert json.loads(benchmark_input.read_text()) == requests[0]
+    assert case["inputs"] == requests[0]
     record_evidence("inputs", dict(manifest=MANIFEST, case=case, requests=requests))
     record_evidence(
         "checkpoint",
