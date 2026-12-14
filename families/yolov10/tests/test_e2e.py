@@ -16,6 +16,7 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
+from families.yolov10.tests.reporting import detection_operations
 
 
 FAMILY = "yolov10"
@@ -105,22 +106,21 @@ def _asset(case: dict) -> Path:
     return path
 
 
-def _record_reference_boxes(rows, scale: float, pad_x: float, pad_y: float) -> None:
+def _record_reference_boxes(rows, scale: float, pad_x: float, pad_y: float) -> dict | None:
     if not evidence_enabled():
         return
     try:
-        record_evidence(
-            "reference",
-            {
-                "boxes": [
-                    (float(row[axis]) - (pad_x if axis % 2 == 0 else pad_y)) / scale
-                    for row in rows
-                    for axis in range(4)
-                ],
-                "scores": [float(row[4]) for row in rows],
-                "classes": [int(row[5]) for row in rows],
-            },
-        )
+        reference = {
+            "boxes": [
+                (float(row[axis]) - (pad_x if axis % 2 == 0 else pad_y)) / scale
+                for row in rows
+                for axis in range(4)
+            ],
+            "scores": [float(row[4]) for row in rows],
+            "classes": [int(row[5]) for row in rows],
+        }
+        record_evidence("reference", reference)
+        return reference
     except Exception as error:
         record_evidence("reference_preview", {"error": f"{type(error).__name__}: {error}"})
 
@@ -207,8 +207,9 @@ def _assert_fp8_matches_reference(
         )
 
 
-def _sdk_detections(runtime_root: Path, bundle: Path, image: Path, tmp_path: Path) -> list[dict]:
+def _sdk_detections(runtime_root: Path, bundle: Path, image: Path, tmp_path: Path, select_operation) -> list[dict]:
     """Run the public C and C++ consumers on the reference's own decoded pixels."""
+    select_operation("SDK setup", -1)
     from PIL import Image
 
     native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
@@ -221,6 +222,8 @@ def _sdk_detections(runtime_root: Path, bundle: Path, image: Path, tmp_path: Pat
     )
     outputs = []
     for language in ("c", "cpp"):
+        operation = "SDK C" if language == "c" else "SDK C++"
+        preview = select_operation(operation, 1 if language == "c" else 2)
         consumer = native_build / f"test_yolov10_sdk_{language}"
         assert consumer.is_file(), f"build the family-owned SDK consumer: {consumer.name}"
         completed = subprocess.run(
@@ -242,6 +245,8 @@ def _sdk_detections(runtime_root: Path, bundle: Path, image: Path, tmp_path: Pat
         payloads = [line for line in completed.stdout.splitlines() if line.startswith("{")]
         assert len(payloads) == 1, f"the {language} consumer must print one result"
         result = json.loads(payloads[0])
+        record_evidence("native", result)
+        preview.capture("Native", result)
         assert result["task"] == "image_to_boxes"
         assert (result["image_height"], result["image_width"]) == pixels.shape[:2]
         outputs.append(result)
@@ -278,68 +283,77 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             )
         )
     image = _asset(case)
-    with evidence_stage("native"):
-        completed = subprocess.run(
-            [
-                str(binary),
-                "detect",
-                str(bundle),
-                "--runtime-root",
-                str(runtime_root),
-                "--image",
-                str(image),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-        record_evidence("native_process", {"argv": completed.args, "stdout": completed.stdout, "stderr": completed.stderr})
-        actual = json.loads(completed.stdout)
+    with detection_operations(image, tmp_path / "detection-views") as select_operation:
+        cli = select_operation("CLI", 0)
+        with evidence_stage("native"):
+            completed = subprocess.run(
+                [
+                    str(binary),
+                    "detect",
+                    str(bundle),
+                    "--runtime-root",
+                    str(runtime_root),
+                    "--image",
+                    str(image),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+            record_evidence("native_process", {"argv": completed.args, "stdout": completed.stdout, "stderr": completed.stderr})
+            actual = json.loads(completed.stdout)
 
-    record_evidence("native", actual)
+        record_evidence("native", actual)
+        cli.capture("Native", actual)
 
-    with evidence_stage("reference"):
-        record_evidence("checkpoint", {"configuration": json.loads((model_dir / "config.json").read_text())})
-        reference_output = tmp_path / "reference.npz"
-        subprocess.run(
-            [sys.executable, str(TEST_ROOT / "reference/e2e.py"),
-             str(model_dir), str(image), str(reference_output)],
-            check=True, timeout=600,
-            env={**os.environ, "PYTHONPATH": str(TEST_ROOT.parents[2]) + os.pathsep + os.environ.get("PYTHONPATH", "")},
-        )
-        with np.load(reference_output, allow_pickle=False) as result:
-            expected = result["expected"]
-            scale, pad_x, pad_y = (float(result[name]) for name in ("scale", "pad_x", "pad_y"))
+        with evidence_stage("reference"):
+            record_evidence("checkpoint", {"configuration": json.loads((model_dir / "config.json").read_text())})
+            reference_output = tmp_path / "reference.npz"
+            subprocess.run(
+                [sys.executable, str(TEST_ROOT / "reference/e2e.py"),
+                 str(model_dir), str(image), str(reference_output)],
+                check=True, timeout=600,
+                env={**os.environ, "PYTHONPATH": str(TEST_ROOT.parents[2]) + os.pathsep + os.environ.get("PYTHONPATH", "")},
+            )
+            with np.load(reference_output, allow_pickle=False) as result:
+                expected = result["expected"]
+                scale, pad_x, pad_y = (float(result[name]) for name in ("scale", "pad_x", "pad_y"))
 
-    record_evidence("reference_raw", {"detections": expected, "coordinate_space": "letterboxed-image pixels", "scale": scale, "pad_x": pad_x, "pad_y": pad_y})
-    threshold = 0.25
-    kept = [row for row in expected if float(row[4]) >= threshold]
-    _record_reference_boxes(kept, scale, pad_x, pad_y)
-    if manifest.get("quantization"):
-        record_evidence(
-            "thresholds",
-            {
-                "reference_score_min": threshold,
-                "near_tie_margin": case["fp8_near_tie_margin"],
-                "box_iou_min": case["fp8_min_box_iou"],
-                "score_absolute_error_max": case["fp8_max_score_error"],
-            },
-        )
+        record_evidence("reference_raw", {"detections": expected, "coordinate_space": "letterboxed-image pixels", "scale": scale, "pad_x": pad_x, "pad_y": pad_y})
+        threshold = 0.25
+        kept = [row for row in expected if float(row[4]) >= threshold]
+        if manifest.get("quantization"):
+            preview_rows = [row for row in expected if float(row[4]) >= threshold - float(case["fp8_near_tie_margin"])]
+            record_evidence(
+                "thresholds",
+                {
+                    "reference_score_min": threshold,
+                    "near_tie_margin": case["fp8_near_tie_margin"],
+                    "box_iou_min": case["fp8_min_box_iou"],
+                    "score_absolute_error_max": case["fp8_max_score_error"],
+                },
+            )
 
-        def compare(result: dict) -> None:
-            _assert_fp8_matches_reference(result, expected, scale, pad_x, pad_y, case)
+            def compare(result: dict) -> None:
+                _assert_fp8_matches_reference(result, expected, scale, pad_x, pad_y, case)
 
-    else:
-        record_evidence("thresholds", {"reference_score_min": threshold, "detection_count_equal": True, "class_ids_equal": True, "score_absolute_error_lt": 5e-3, "box_coordinate_error_pixels_lt": 1.0})
+        else:
+            preview_rows = kept
+            record_evidence("thresholds", {"reference_score_min": threshold, "detection_count_equal": True, "class_ids_equal": True, "score_absolute_error_lt": 5e-3, "box_coordinate_error_pixels_lt": 1.0})
 
-        def compare(result: dict) -> None:
-            _assert_matches_reference(result, kept, scale, pad_x, pad_y)
+            def compare(result: dict) -> None:
+                _assert_matches_reference(result, kept, scale, pad_x, pad_y)
 
-    with evidence_stage("compare"):
-        compare(actual)
+        reference = _record_reference_boxes(preview_rows, scale, pad_x, pad_y)
+        cli.capture("Reference", reference)
+        with evidence_stage("compare"):
+            compare(actual)
     # The public SDK reads the same pixels the reference decoded, so it is held to
     # the same oracle; the CLI's own JPEG decoder is not claimed bitwise equal.
-    with evidence_stage("sdk"):
-        for sdk in _sdk_detections(runtime_root, bundle, image, tmp_path):
+    with evidence_stage("sdk"), detection_operations(image, tmp_path / "sdk-detection-views") as select_operation:
+        outputs = _sdk_detections(runtime_root, bundle, image, tmp_path, select_operation)
+        for sample_index, sdk in enumerate(outputs, start=1):
+            operation = select_operation("SDK C" if sample_index == 1 else "SDK C++", sample_index)
+            operation.capture("Reference", reference)
             compare(sdk)

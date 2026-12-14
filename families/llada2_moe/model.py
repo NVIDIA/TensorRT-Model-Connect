@@ -110,7 +110,7 @@ def build(request, writer):
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("llada2_moe does not support dynamic_kv_cache")
-    if request.task != "text_generation" or request.precision != "fp32" or request.backend != "trt":
+    if request.task not in {"text_continuation", "text_generation"} or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("llada2_moe requires FP32 text_generation with backend=trt")
     if (
         request.max_batch_size != 1

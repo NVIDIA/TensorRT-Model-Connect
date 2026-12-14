@@ -27,7 +27,9 @@ std::size_t elements(const std::vector<std::int64_t>& shape) {
         throw std::invalid_argument("jamba state must have two dimensions");
     for (const auto dimension : shape) {
         if (dimension <= 0 ||
-            static_cast<std::uint64_t>(dimension) > std::numeric_limits<std::size_t>::max() / count)
+            static_cast<std::uint64_t>(dimension) >
+                static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
+                    sizeof(float) / count)
             throw std::invalid_argument("jamba invalid state shape");
         count *= static_cast<std::size_t>(dimension);
     }
@@ -46,6 +48,26 @@ std::vector<float> copy_output(const TensorMap& outputs, const std::string& name
         throw std::runtime_error("jamba nonfinite engine output: " + name);
     return result;
 }
+
+using internal::ConfigField;
+using internal::ConfigKind;
+
+const ConfigField generation_fields[] = {
+    {"max_new_tokens", ConfigKind::I64, std::int64_t{16},
+     "Token budget; nonpositive uses the default of 16"},
+    {"eos_token_id", ConfigKind::I64, std::nullopt,
+     "Stop token override; omitted or negative uses the checkpoint EOS"},
+    {"top_k", ConfigKind::I64, std::int64_t{1}, "Greedy decoding requires 1"},
+    {"top_p", ConfigKind::F64, 1.0, "Greedy decoding requires 1"},
+    {"min_p", ConfigKind::F64, 0.0, "Greedy decoding requires 0"},
+    {"temperature", ConfigKind::F64, 1.0, "Greedy decoding accepts 0 (argmax) or 1"},
+    {"seed", ConfigKind::I64, std::int64_t{-1},
+     "Signed 32-bit seed accepted for deterministic greedy generation"},
+    {"repetition_penalty", ConfigKind::F64, 1.0, "Greedy decoding requires 1"},
+    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+     "Raw causal text in auto or raw mode"},
+    {"use_chat_template", ConfigKind::Bool, false, "Raw text only; must be false"},
+};
 } // namespace
 
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
@@ -65,28 +87,58 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokeniz
     }
 }
 
-TextResult Pipeline::generate(const std::string& prompt, const TextGenerationConfig& request) {
-    if (request.top_k != 1 || request.top_p != 1.0F || request.min_p != 0.0F ||
-        request.temperature != 1.0F || request.repetition_penalty != 1.0F ||
-        request.use_chat_template || !request.system_prompt.empty() ||
-        !request.lora_adapter_id.empty() || request.source_language_token_id >= 0 ||
-        request.forced_bos_token_id >= 0 ||
-        (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
-        throw std::invalid_argument("jamba supports raw greedy generation");
-    const auto limit =
-        request.max_new_tokens > 0 ? request.max_new_tokens : default_max_new_tokens();
-    auto ids = tokenizer_->encode(prompt);
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, generation_fields)};
+}
+
+TextResult Pipeline::run(const internal::TextContinuationRequest& request,
+                         internal::ConfigView options) {
+    using internal::config_get;
+    internal::validate_config(generation_fields, options);
+    const auto mode = *config_get<std::string_view>(options, generation_fields, "generation_mode");
+    const auto temperature = *config_get<double>(options, generation_fields, "temperature");
+    const auto seed = *config_get<std::int64_t>(options, generation_fields, "seed");
+    if ((mode != "auto" && mode != "raw") ||
+        (seed < std::numeric_limits<std::int32_t>::min() ||
+         seed > std::numeric_limits<std::int32_t>::max()) ||
+        *config_get<bool>(options, generation_fields, "use_chat_template") ||
+        *config_get<std::int64_t>(options, generation_fields, "top_k") != 1 ||
+        *config_get<double>(options, generation_fields, "top_p") != 1.0 ||
+        *config_get<double>(options, generation_fields, "min_p") != 0.0 ||
+        (temperature != 0.0 && temperature != 1.0) ||
+        *config_get<double>(options, generation_fields, "repetition_penalty") != 1.0)
+        throw internal::ConfigError("jamba supports raw greedy generation");
+
+    const auto requested = *config_get<std::int64_t>(options, generation_fields, "max_new_tokens");
+    const auto limit = requested > 0 ? requested : 16;
+    const auto capacity = config_.max_sequence_length;
+    if (limit > capacity)
+        throw std::invalid_argument("jamba request exceeds the bundle sequence capacity");
+    const auto remaining = static_cast<std::size_t>(capacity - limit);
+    std::vector<std::int32_t> ids;
+    if (const auto* prompt = std::get_if<std::string_view>(&request.prefix)) {
+        ids = tokenizer_->encode(std::string(*prompt));
+    } else {
+        const auto tokens = std::get<Span<const std::int32_t>>(request.prefix);
+        if (tokens.size() > remaining || (!tokens.empty() && !tokens.data()))
+            throw std::invalid_argument(
+                "jamba token prefix exceeds the bundle capacity or is missing");
+        if (!tokens.empty())
+            ids.assign(tokens.begin(), tokens.end());
+    }
     if (ids.empty())
         ids.push_back(config_.bos_token_id);
-    const auto capacity = config_.max_sequence_length;
-    if (limit > capacity || ids.size() > static_cast<std::size_t>(capacity - limit))
+    if (ids.size() > remaining)
         throw std::invalid_argument("jamba request exceeds the bundle sequence capacity");
     if (std::any_of(ids.begin(), ids.end(),
                     [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
-        throw std::invalid_argument("jamba tokenizer emitted invalid IDs");
-    const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
-    if (eos >= config_.vocab_size)
-        throw std::invalid_argument("jamba invalid EOS override");
+        throw std::invalid_argument("jamba prefix contains a token outside the vocabulary");
+
+    const auto eos_override =
+        config_get<std::int64_t>(options, generation_fields, "eos_token_id").value_or(-1);
+    if (eos_override >= config_.vocab_size)
+        throw internal::ConfigError("jamba invalid EOS override");
+    const auto eos = eos_override >= 0 ? eos_override : config_.eos_token_id;
     const std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::vector<float>> states;
     for (const auto& spec : config_.states)

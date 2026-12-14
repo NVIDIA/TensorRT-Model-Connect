@@ -106,6 +106,7 @@ const TASKS = {
   batch_text_to_token_features: ['Batch text token features', 'Natural Language Processing', 'feature-extraction', null],
   batch_image_to_token_and_pooled_features: ['Batch image token and pooled features', 'Computer Vision', 'image-feature-extraction', null],
 
+  class_id_to_image: ['Class ID to image', 'Computer Vision', null, null],
   text_to_image: ['Text to image', 'Computer Vision', 'text-to-image', 'generate-image'],
   embedding_to_image: ['Embedding-conditioned image generation', 'Computer Vision', null, null],
   text_to_mesh: ['Text to mesh', 'Computer Vision', null, null],
@@ -121,6 +122,7 @@ const TASKS = {
   speech_transcription: ['Speech transcription', 'Audio', 'automatic-speech-recognition', 'transcribe'],
   speech_translation: ['Speech translation', 'Audio', null, 'transcribe'],
   audio_language_identification: ['Audio language identification', 'Audio', 'audio-classification', null],
+  audio_to_frame_features: ['Audio frame features', 'Audio', null, null],
   audio_to_class_scores: ['Audio to class scores', 'Audio', 'audio-classification', 'classify'],
   audio_to_timed_labels: ['Audio to timed labels', 'Audio', 'voice-activity-detection', null],
   spectrogram_to_audio: ['Spectrogram to audio', 'Audio', null, null],
@@ -138,6 +140,7 @@ const TASKS = {
   tool_speech_dialogue: ['Speech dialogue with tools', 'Audio', null, null],
 
   images_text_to_text: ['Images and text to text', 'Multimodal', 'image-text-to-text', 'run'],
+  protein_text_to_text: ['Protein and text to text', 'Biology', null, null],
   video_text_to_text: ['Video and text to text', 'Multimodal', 'video-text-to-text', null],
   image_video_text_to_text: ['Image, video and text to text', 'Multimodal', null, null],
   audio_text_to_text: ['Audio and text to text', 'Multimodal', 'audio-text-to-text', null],

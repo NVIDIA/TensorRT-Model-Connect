@@ -6,10 +6,9 @@
 from __future__ import annotations
 
 from tools.e2e_evidence import evidence_stage, record_evidence
+from families.chronos_bolt.tests.ranked_forecast import run_forecasts
 import json
 import os
-import shutil
-import subprocess
 from functools import cache
 from pathlib import Path
 import pytest
@@ -147,62 +146,6 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
     )
 
 
-def _run_json(
-    binary: Path,
-    runtime_root: Path,
-    bundle: Path,
-    manifest: dict,
-    case: dict,
-    command: str,
-    *arguments: str,
-) -> dict:
-    invocation = [
-        str(binary),
-        command,
-        str(bundle),
-        "--runtime-root",
-        str(runtime_root),
-        *arguments,
-    ]
-    if int(manifest["tensor_parallel_size"]) > 1:
-        mpirun = shutil.which("mpirun")
-        assert mpirun, "selected multi-GPU E2E requires mpirun"
-        invocation = [
-            mpirun,
-            "--tag-output",
-            "-x",
-            "LD_LIBRARY_PATH",
-            "-np",
-            str(manifest["tensor_parallel_size"]),
-            *invocation,
-        ]
-    env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = ":".join(
-        (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
-    )
-    completed = subprocess.run(
-        invocation,
-        check=True,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=int(case.get("runtime_timeout_s", 3600)),
-    )
-    record_evidence("commands", {"argv": getattr(completed, "args", None)})
-    record_evidence("native", {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
-    payloads = []
-    for line in completed.stdout.splitlines():
-        start = line.find("{")
-        if start >= 0:
-            try:
-                payloads.append(json.loads(line[start:]))
-            except json.JSONDecodeError:
-                pass
-    assert payloads, f"native {command} returned no JSON: {completed.stdout[-1000:]}"
-    assert all((payload == payloads[0] for payload in payloads))
-    return payloads[0]
-
-
 def _thresholds(case_name: str) -> dict:
     path = THRESHOLD_ROOT / f"{case_name}.json"
     assert path.is_file(), f"selected {FAMILY} E2E requires exact thresholds: {path}"
@@ -235,20 +178,15 @@ def _native(
     record_evidence("inputs", {"raw_file": input_path})
     mask.tofile(mask_path)
     record_evidence("inputs", {"raw_file": mask_path})
-    payload = _run_json(
-        binary,
-        runtime_root,
-        bundle,
-        manifest,
-        case,
-        "forecast",
-        "--input",
-        str(input_path),
-        "--mask",
-        str(mask_path),
-        "--frequency",
-        str(inputs.get("frequency", 0)),
-    )
+    invocation = [str(binary.resolve()), "forecast", str(bundle), "--runtime-root", str(runtime_root),
+                  "--input", str(input_path), "--mask", str(mask_path),
+                  "--frequency", str(inputs.get("frequency", 0))]
+    results = run_forecasts(invocation, runtime_root, int(manifest["tensor_parallel_size"]),
+                            int(case.get("runtime_timeout_s", 3600)))
+    if len(results) > 1:
+        for rank, result in enumerate(results):
+            record_evidence("native", {"rank": rank, "command": "forecast", **result})
+    payload = results[0]
     payload["input_values"] = values.tolist()
     payload["input_mask"] = mask.tolist()
     return payload
@@ -319,29 +257,16 @@ def _assert_sdk_consumers(
     expected: dict,
     thresholds: dict,
 ) -> None:
-    if int(manifest["tensor_parallel_size"]) != 1:
-        return
     build_root = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
-    env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = ":".join(
-        value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value
-    )
+    ranks = int(manifest["tensor_parallel_size"])
     for language in ("c", "cpp"):
         consumer = build_root / f"test_chronos_bolt_sdk_{language}"
         assert consumer.is_file(), f"build the Chronos-Bolt {language} SDK consumer first"
-        invocation = [str(consumer), str(bundle), str(runtime_root), str(tmp_path / "values.f32")]
-        completed = subprocess.run(
-            invocation,
-            check=True,
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=int(case.get("runtime_timeout_s", 3600)),
-        )
-        record_evidence("commands", {"argv": invocation})
-        payload = json.loads(completed.stdout)
-        record_evidence("native", {"sdk_language": language, **payload})
-        _assert_parity(payload, expected, manifest, case, thresholds)
+        invocation = [str(consumer.resolve()), str(bundle), str(runtime_root), str(tmp_path / "values.f32")]
+        for rank, payload in enumerate(run_forecasts(invocation, runtime_root, ranks,
+                                                    int(case.get("runtime_timeout_s", 3600)))):
+            record_evidence("native", {"sdk_language": language, "rank": rank, **payload})
+            _assert_parity(payload, expected, manifest, case, thresholds)
 
 
 _QUANTILES = [0.1, 0.5, 0.9]

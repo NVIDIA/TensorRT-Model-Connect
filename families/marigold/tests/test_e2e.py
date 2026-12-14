@@ -166,7 +166,7 @@ def test_e2e(tmp_path, request, case_name):
     replay = tmp_path / "initial.f32"
     latents.tofile(replay)
     record_evidence("inputs", {
-        "image": input_path, "num_steps": steps,
+        "manifest": _MANIFEST, "case": _CASE, "image": input_path, "num_steps": steps,
         "replay": {"latents": replay, "shape": list(latents.shape), "numpy_default_rng_seed": seed},
     })
     prefix = tmp_path / "native-"
@@ -179,6 +179,8 @@ def test_e2e(tmp_path, request, case_name):
     for index, name in enumerate(_APPEARANCE, start=1):
         native = np.fromfile(f"{prefix}{name}.f32", dtype=np.float32).reshape(height, width, 3)
         reference = references[name]
+        record_evidence("native", {"map": name, "values": native})
+        record_evidence("reference", {"map": name, "values": reference})
         assert native.shape == reference.shape
         for pixels in (native, reference):
             assert np.isfinite(pixels).all()

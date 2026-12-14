@@ -1,13 +1,18 @@
 # MoGe
 
 This family builds MoGe-2 ViT-L (`Ruicheng/moge-2-vitl`) for
-`monocular_geometry` as one TensorRT engine: the DINOv2 encoder, the
+`image_to_metric_geometry` as one TensorRT engine: the DINOv2 encoder, the
 convolutional neck and the heads. The engine takes one RGB image of any size
 from 64 to 2048 pixels per side, resamples it to 1800 patch tokens and returns
 `affine_depth`, `valid`, `focal_samples` and `metric_scale`; the runtime
 recovers focal length and shift and builds the depth map and the point map.
 The builder supports fp32 (the manifest) and fp16, batch 1 only. The family
 has no quantized build.
+
+Rebuild older `monocular_geometry` bundles to query the new Task. Public SDK
+callers supply an FP32 RGB image and receive depth in metres, XYZ points,
+a validity mask, and normalized camera intrinsics. Invalid pixels retain the
+family's existing mask and infinity representation.
 
 ## FP8 quantization study (not shipped)
 

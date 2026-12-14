@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_allclose_comparison, record_evidence
 
 FAMILY = "cvt"
 TASKS = frozenset({"image_to_class_scores"})
@@ -43,6 +44,7 @@ def _selected(config, case_name):
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select cvt with an explicit E2E selector")
+    record_evidence("inputs", {"manifest": MANIFEST})
     import torch
     from PIL import Image
     from transformers import AutoImageProcessor, CvtForImageClassification
@@ -79,6 +81,10 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         image = Image.fromarray(source)
         path = tmp_path / f"input-{index}.png"
         image.save(path)
+        record_evidence("inputs", {"image": path, "sample_index": index})
+        record_evidence("native", None)
+        record_evidence("reference", None)
+        record_evidence("views", [])
         result = subprocess.run(
             [
                 str(binary),
@@ -97,11 +103,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=180,
         )
         actual = json.loads(result.stdout)
+        record_evidence("native", actual)
         with torch.inference_mode():
             expected = reference(**processor(images=image, return_tensors="pt")).logits.numpy()[0]
+        record_evidence("reference", {"scores": expected, "score_kind": "logit"})
         native = np.asarray(actual["scores"], dtype=np.float32).reshape(expected.shape)
         assert np.isfinite(native).all()
         np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        record_allclose_comparison(
+            f"Class logits for image {index}", native, expected, atol=0.001, rtol=0.0001
+        )
         assert actual["score_kind"] == "logit"
         assert actual["labels"] == [reference.config.id2label[i] for i in range(len(expected))]
         assert int(np.argmax(native)) == int(np.argmax(expected))

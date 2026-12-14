@@ -1,7 +1,7 @@
 # mT5
 
 This family builds `MT5ForConditionalGeneration` checkpoints
-(`google/mt5-small` in the manifest) for `text_generation` at batch 1, as an
+(`google/mt5-small` in the manifest) for `conditional_text_generation` at batch 1, as an
 encoder engine and a decoder engine with a KV cache. Decoding is
 greedy only (`--top-k 1`). Precision is fp32 only. `--max-sequence-length`
 (default 256) sets both the encoder input and the decoder cache capacity. The
@@ -16,6 +16,16 @@ trtmc run mt5-small.bundle --prompt "The capital of France is <extra_id_0>." \
   --max-new-tokens 24 --top-k 1
 python -m pytest families/mt5/tests --e2e-model mt5 -q
 ```
+
+Rebuild older `text_generation` bundles for the new `conditional_text_generation`
+v1.0 Task. A UTF-8 source or source token IDs condition a fresh decoder sequence.
+The family appends the bundle EOS to the encoder source when needed. The result
+contains generated target IDs (including a generated EOS) and decoded text.
+
+`max_new_tokens` defaults to the smaller of 128 and decoder cache capacity,
+and a nonpositive value selects this family default. `eos_token_id` overrides
+the target stop token. Greedy decoding accepts `temperature=1`, `top_k=1`,
+`top_p=1` and `min_p=0`. Each call resets the internal decoder cache.
 
 ## Quantization
 

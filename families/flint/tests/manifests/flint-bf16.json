@@ -3,7 +3,7 @@
   "hf_id": "RecursiveSI/flint",
   "hf_revision": "2a247be0c0aec895ccb0ac7ca92229ec6df37288",
   "family": "flint",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "bf16",
   "bundle": "flint-bf16.bundle",
   "max_sequence_length": 1024,
