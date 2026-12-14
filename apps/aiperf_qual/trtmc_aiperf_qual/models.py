@@ -7,7 +7,7 @@ with the defaults of its Task (config/tasks.yaml). The candidate is the catalog 
 accuracy comes from the Task's gold-labelled benchmarks (``absolute``) and whole-output checks
 (``supplementary``); a model with neither declares ``accuracy_source: none`` (Perf only). The native
 reference is the generic Hugging Face adapter of the operation, or the family's own (``reference.adapter``).
-A profile's own settings live in config/models/<profile>.yaml; the families hold no AIPerf configuration.
+A profile's settings live in config/models/<profile>.yaml. Output checks may reference the owning family's static contracts.
 Whether a profile runs is not part of its configuration (``selection``). A quantized profile is qualified as its
 model's highest-precision
 configuration (``qualified_as``): the same benchmarks, requests and native reference, its own candidate.
@@ -166,6 +166,42 @@ def _definition(path: Path) -> Any:
         raise ConfigError(f"{path}: {error}") from error
 
 
+def _family_contract(reference: Any, families: Path, model: Any) -> Any:
+    if not isinstance(reference, str):
+        raise ConfigError("family_contract must name a relative JSON file")
+    relative = Path(reference)
+    if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".json":
+        raise ConfigError("family_contract must name a JSON file inside the model family")
+    try:
+        manifest = Path(model.manifest_path).resolve()
+        family = manifest.parent.parent.parent
+        if (family.parent != families.resolve() or family.name != model.family
+                or manifest.parent != family / "tests" / "manifests"):
+            raise ConfigError("family_contract requires a manifest in the declared model family")
+        path = (family / relative).resolve()
+        if not path.is_relative_to(family) or not path.is_file():
+            raise ConfigError("family_contract must resolve to a regular file inside the model family")
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ConfigError:
+        raise
+    except (OSError, ValueError, RuntimeError) as error:
+        raise ConfigError(f"cannot read family_contract {reference!r}: {error}") from error
+
+
+def _supplementary_check(entry: Mapping[str, Any], families: Path, model: Any) -> dict[str, Any]:
+    if not isinstance(entry, Mapping):
+        raise ConfigError("supplementary checks must be mappings")
+    if "family_contract" not in entry:
+        return dict(entry)
+    if set(entry) != {"family_contract"}:
+        raise ConfigError("family_contract must be a single relative JSON file reference")
+    check = _family_contract(entry["family_contract"], families, model)
+    if (not isinstance(check, dict) or not isinstance(check.get("check"), str)
+            or not check["check"].strip() or "family_contract" in check):
+        raise ConfigError("family_contract must contain one named supplementary check")
+    return check
+
+
 def profile_override(profile: str, root: Path = CONFIG_ROOT) -> dict[str, Any]:
     """A profile's own configuration (config/models/<profile>.yaml). Whether a profile runs is not part of it:
     config/exclusions.yaml decides that (``selection``)."""
@@ -283,7 +319,8 @@ def resolve_model(profile: str, environment: Environment, root: Path = CONFIG_RO
                 if item.get(option):
                     suite = {**suite, option: item.pop(option)}
             item["suite_definition"] = suite
-    supplementary = [dict(item) for item in config.get("supplementary", [])]
+    supplementary = [_supplementary_check(item, repository / "families", catalog_model)
+                     for item in config.get("supplementary", [])]
     if config.get("accuracy_source") not in (None, "none"):
         raise ConfigError(f"{profile}: accuracy_source may only be `none` (Perf only)")
     if config.get("accuracy_source") == "none":
@@ -296,6 +333,17 @@ def resolve_model(profile: str, environment: Environment, root: Path = CONFIG_RO
         accuracy_source = "missing"
 
     policy = dict(config["performance"])
+    if "family_contract" in policy:
+        keys = {"output_grader", "output_grader_params"}
+        if keys.intersection(override.get("performance") or {}):
+            raise ConfigError("performance.family_contract cannot be mixed with inline grading settings")
+        check = _family_contract(policy.pop("family_contract"), repository / "families", catalog_model)
+        if (not isinstance(check, dict) or set(check) != keys
+                or not isinstance(check["output_grader"], str) or not check["output_grader"].strip()
+                or not isinstance(check["output_grader_params"], dict)):
+            raise ConfigError("performance.family_contract requires only output_grader and output_grader_params")
+        # Replacing the pair prevents a Task's default parameters from reaching a different grader.
+        policy.update(check)
     # The fixed request is timed in the native mode the quality runs use, unless the profile names its own.
     policy.setdefault("reference_modes", [reference.get("mode", "eager")])
     if isinstance(policy["suite"], Mapping) and policy["suite"].get("from_benchmark"):
