@@ -88,6 +88,7 @@ def test_official_checkpoint_e2e(request, tmp_path, case_name):
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(checkpoint, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"],
+                           tensor_parallel_size=MANIFEST["tensor_parallel_size"],
                            max_sequence_length=MANIFEST["max_sequence_length"]))
     command = [os.environ["TRTMC_BINARY"], "transcribe", str(bundle), "--runtime-root",
                os.environ["TRTMC_RUNTIME_ROOT"], "--input", str(wav)]

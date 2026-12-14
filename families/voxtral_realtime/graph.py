@@ -240,8 +240,8 @@ def write_plan(output, populate, config, weights, capacity, verbose):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
-    settings.clear_flag(trt.BuilderFlag.TF32)
     settings.builder_optimization_level = 1
+    settings.clear_flag(trt.BuilderFlag.TF32)
     # TensorRT borrows the constant weight buffers until serialization completes.
     graph = Graph(network, weights)
     populate(graph, config, capacity)

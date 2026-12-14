@@ -269,8 +269,9 @@ TextResult Pipeline::run(const internal::SpeechTranscriptionRequest& request,
 } // namespace trtmc::voxtral_realtime
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
-    if (context.reader.info().task != trtmc::internal::ISpeechTranscription::kTask ||
-        context.kv_cache_size_bytes != 0)
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("voxtral_realtime does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::internal::ISpeechTranscription::kTask)
         throw std::invalid_argument(
             "Voxtral Realtime requires the fixed speech_transcription task");
     return new trtmc::voxtral_realtime::Pipeline(context);
