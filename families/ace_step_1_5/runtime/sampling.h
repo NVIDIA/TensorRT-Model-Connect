@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -34,16 +35,23 @@ struct CaptionInputs {
     std::size_t prompt_length = 0;
 };
 
+inline constexpr float kConditionMaskPadValue = -1e30F;
+
 template <class TokenizerT>
 inline CaptionInputs
 prepare_caption_inputs(const TokenizerT& tokenizer, std::string_view prompt, std::int32_t eos_token,
                        std::size_t max_caption_tokens = 256, std::size_t prefix_tokens = 12) {
+    if (max_caption_tokens == 0 ||
+        prefix_tokens > std::numeric_limits<std::size_t>::max() - max_caption_tokens)
+        throw std::invalid_argument("invalid ACE-Step 1.5 caption token budget");
     CaptionInputs out;
     out.prompt_ids = tokenizer.encode(format_caption(prompt), max_caption_tokens - 1);
+    if (out.prompt_ids.size() >= max_caption_tokens)
+        throw std::runtime_error("ACE-Step 1.5 tokenizer exceeded caption token budget");
     out.prompt_ids.push_back(eos_token);
     out.prompt_length = out.prompt_ids.size();
     out.prompt_ids.resize(max_caption_tokens, eos_token);
-    out.condition_mask.assign(prefix_tokens + max_caption_tokens, -1e30F);
+    out.condition_mask.assign(prefix_tokens + max_caption_tokens, kConditionMaskPadValue);
     std::fill_n(out.condition_mask.begin(), prefix_tokens + out.prompt_length, 0.0F);
     return out;
 }

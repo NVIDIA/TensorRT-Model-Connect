@@ -100,14 +100,42 @@ def test_read_silence_latent_validates_shape_and_finiteness(tmp_path):
     with pytest.raises(ValueError, match="non-finite"):
         read_silence_latent(nan_file, 750, 64)
 
+    overflow_file = tmp_path / "overflow.pt"
+    overflow = torch.zeros((1, 64, 750), dtype=torch.float32)
+    overflow[0, 0, 0] = 3.4e38
+    torch.save(overflow, overflow_file)
+    with pytest.raises(ValueError, match="non-finite"):
+        read_silence_latent(overflow_file, 750, 64)
+
+    fp16_file = tmp_path / "fp16.pt"
+    torch.save(torch.ones((1, 64, 750), dtype=torch.float16), fp16_file)
+    assert read_silence_latent(fp16_file, 750, 64).dtype == ml_dtypes.bfloat16
+
     from safetensors.torch import save_file
 
+    import families.ace_step_1_5.graph as graph_mod
     from families.ace_step_1_5.graph import read_weights
 
     bad_st = tmp_path / "nan.safetensors"
     save_file({"w": torch.tensor([1.0, float("nan")], dtype=torch.bfloat16)}, bad_st)
     with pytest.raises(ValueError, match="non-finite.*w"):
         read_weights(bad_st, {"w": (2,)})
+
+    good_st = tmp_path / "good.safetensors"
+    fp16_st = tmp_path / "fp16.safetensors"
+    shape_st = tmp_path / "shape.safetensors"
+    save_file({"w": torch.tensor([1.0, 2.0], dtype=torch.bfloat16)}, good_st)
+    save_file({"w": torch.tensor([1.0, 2.0], dtype=torch.float16)}, fp16_st)
+    save_file({"w": torch.tensor([1.0, 2.0, 3.0], dtype=torch.bfloat16)}, shape_st)
+    real_safe_open = graph_mod.safe_open
+    for replacement, pattern in ((fp16_st, "BF16"), (shape_st, "shape")):
+        orig = graph_mod.safe_open
+        try:
+            graph_mod.safe_open = lambda _p, rep=replacement, **kw: real_safe_open(rep, **kw)
+            with pytest.raises(ValueError, match=pattern):
+                read_weights(good_st, {"w": (2,)})
+        finally:
+            graph_mod.safe_open = orig
 
 
 @pytest.mark.gpu
@@ -172,6 +200,7 @@ def test_sliding_window_attention_matches_fp32_oracle_row_by_row():
     expected = oracle(128)
 
     def assert_rows_match(actual_rows: np.ndarray) -> None:
+        assert actual_rows.shape == expected.shape
         for row in range(length):
             np.testing.assert_allclose(actual_rows[row], expected[row], atol=3e-2, rtol=3e-2)
 

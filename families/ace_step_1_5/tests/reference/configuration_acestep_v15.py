@@ -238,6 +238,7 @@ class AceStepConfig(PretrainedConfig):
         self.initializer_range = initializer_range
         self.rms_norm_eps = rms_norm_eps
         self.use_cache = use_cache
+        rope_parameters = kwargs.pop("rope_parameters", None)
         self.rope_theta = rope_theta
         self.rope_scaling = rope_scaling
         self.attention_bias = attention_bias
@@ -248,7 +249,13 @@ class AceStepConfig(PretrainedConfig):
         # Backward compatibility: if there is a 'type' field, move it to 'rope_type'
         if self.rope_scaling is not None and "type" in self.rope_scaling:
             self.rope_scaling["rope_type"] = self.rope_scaling["type"]
+        if rope_parameters is not None:
+            self.rope_parameters = (
+                dict(rope_parameters) if isinstance(rope_parameters, dict) else rope_parameters
+            )
         rope_config_validation(self)
+        if getattr(self, "rope_parameters", None) is None:
+            self.rope_parameters = {"rope_type": "default", "rope_theta": self.rope_theta}
 
         self.layer_types = layer_types
 

@@ -64,5 +64,7 @@ Third-party notices for families/ace_step_1_5:
    Local modifications: added repository SPDX headers, omitted the standalone
    test_forward / __main__ smoke script, replaced the unused ResidualFSQ import
    with a shape-compatible guard stub that raises if called during text-to-music
-   reference evaluation, translated non-English comments to English, and formatted
-   to satisfy repository linting. The project root LICENSE contains Apache License 2.0.
+   reference evaluation, preserved normalized rope_parameters when config.json
+   sets rope_parameters to null, translated non-English comments to English, and
+   formatted to satisfy repository linting. The project root LICENSE contains
+   Apache License 2.0.

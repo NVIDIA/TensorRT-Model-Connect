@@ -26,6 +26,8 @@ int main() {
     const float planar[] = {120000.0F, 0.0F, -60000.0F, 30000.0F};
     const auto pcm = normalize_stereo(planar, 2);
     const float expected[] = {0.891250938F, -0.445625469F, 0.0F, 0.222812735F};
+    if (pcm.size() != 4)
+        return 3;
     for (std::size_t i = 0; i < pcm.size(); ++i) {
         if (!std::isfinite(pcm[i]) || std::abs(pcm[i] - expected[i]) > 1e-6F)
             return 3;
@@ -70,11 +72,31 @@ int main() {
     if (over.prompt_length != 256 || over.prompt_ids.size() != 256 ||
         over.prompt_ids.back() != 151643 || over.condition_mask.back() != 0.0F)
         return 10;
+    static_assert(kConditionMaskPadValue == -1e30F);
     const auto short_cap = prepare_caption_inputs(FakeTok{3}, "x", 151643);
     if (short_cap.prompt_length != 4 || short_cap.prompt_ids[3] != 151643 ||
-        short_cap.prompt_ids[4] != 151643 || short_cap.condition_mask[15] != 0.0F ||
-        short_cap.condition_mask[16] >= -1e20F)
+        short_cap.prompt_ids[4] != 151643 || short_cap.condition_mask.size() != 268)
         return 11;
+    for (std::size_t i = 0; i < short_cap.condition_mask.size(); ++i) {
+        const float expected_mask = i < 16 ? 0.0F : -1e30F;
+        if (short_cap.condition_mask[i] != expected_mask)
+            return 11;
+    }
+    try {
+        (void)prepare_caption_inputs(FakeTok{3}, "x", 151643, 0);
+        return 12;
+    } catch (const std::invalid_argument&) {
+    }
+    struct OverTok {
+        std::vector<std::int32_t> encode(const std::string&, std::size_t max_tokens) const {
+            return std::vector<std::int32_t>(max_tokens + 1, 7);
+        }
+    };
+    try {
+        (void)prepare_caption_inputs(OverTok{}, "x", 151643, 4);
+        return 13;
+    } catch (const std::runtime_error&) {
+    }
     const float bad[] = {0.0F, std::numeric_limits<float>::infinity()};
     try {
         normalize_stereo(bad, 1);

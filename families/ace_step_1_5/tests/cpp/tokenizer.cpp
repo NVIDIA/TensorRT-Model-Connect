@@ -24,8 +24,6 @@ int main(int argc, char** argv) try {
         return 1;
     auto tokenizer_json = read(argv[1]);
     auto prompt = read(argv[2]);
-    if (!prompt.empty() && prompt.back() == '\n')
-        prompt.pop_back();
     const auto tokenizer = trtmc::ace_step_1_5::CreateBpeTokenizer(tokenizer_json.data(),
                                                                    tokenizer_json.size(), 151669);
     const auto eos = tokenizer->id_for_token("<|endoftext|>");
@@ -39,8 +37,17 @@ int main(int argc, char** argv) try {
     for (std::size_t i = 0; i < inputs.prompt_ids.size(); ++i)
         std::cout << (i ? "," : "") << inputs.prompt_ids[i];
     std::cout << "],\"condition_mask\":[";
-    for (std::size_t i = 0; i < inputs.condition_mask.size(); ++i)
-        std::cout << (i ? "," : "") << (inputs.condition_mask[i] == 0.0F ? 0 : -1);
+    for (std::size_t i = 0; i < inputs.condition_mask.size(); ++i) {
+        const float value = inputs.condition_mask[i];
+        int encoded = 0;
+        if (value == 0.0F)
+            encoded = 0;
+        else if (value == -1e30F)
+            encoded = -1;
+        else
+            throw std::runtime_error("unexpected ACE-Step 1.5 condition_mask value");
+        std::cout << (i ? "," : "") << encoded;
+    }
     std::cout << "]}\n";
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

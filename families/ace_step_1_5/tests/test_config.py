@@ -409,6 +409,55 @@ def test_e2e_selector_and_per_channel_attenuation_controls(monkeypatch):
                 items=(*both, _Item("display-alias", param="real-case")),
             ),
         )
+    # Explicit ACE-Step testcase with misspelled or unrelated model selector must fail, not skip.
+    for case in both:
+        with pytest.raises(pytest.fail.Exception):
+            _require_selected(
+                case,
+                _Req(
+                    models=("ace_step_1_5_typo",),
+                    cases=("acestep-1-5-turbo-jazz",),
+                    items=both,
+                ),
+            )
+    # Valid ACE-Step testcase paired with an unknown testcase must fail instead of dropping the typo.
+    with pytest.raises(pytest.fail.Exception):
+        _require_selected(
+            "acestep-1-5-turbo-jazz",
+            _Req(
+                models=("ace_step_1_5",),
+                cases=("acestep-1-5-turbo-jazz", "typo-case"),
+                items=both,
+            ),
+        )
+    # Valid mixed multi-family selection runs the matched ACE-Step case and skips the other.
+    _require_selected(
+        "acestep-1-5-turbo-jazz",
+        _Req(
+            models=("ace_step_1_5", "zamba2"),
+            cases=("acestep-1-5-turbo-jazz", "zamba2-7b-instruct"),
+            items=(*both, "zamba2-7b-instruct"),
+        ),
+    )
+    with pytest.raises(pytest.skip.Exception):
+        _require_selected(
+            "acestep-1-5-turbo-synthwave",
+            _Req(
+                models=("ace_step_1_5", "zamba2"),
+                cases=("acestep-1-5-turbo-jazz", "zamba2-7b-instruct"),
+                items=(*both, "zamba2-7b-instruct"),
+            ),
+        )
+    # Another family's model and testcase only must skip cleanly.
+    with pytest.raises(pytest.skip.Exception):
+        _require_selected(
+            "acestep-1-5-turbo-jazz",
+            _Req(
+                models=("zamba2",),
+                cases=("zamba2-7b-instruct",),
+                items=(*both, "zamba2-7b-instruct"),
+            ),
+        )
     # Testcase owned by another collected family must skip cleanly.
     with pytest.raises(pytest.skip.Exception):
         _require_selected(
@@ -416,7 +465,7 @@ def test_e2e_selector_and_per_channel_attenuation_controls(monkeypatch):
             _Req(cases=("zamba2-7b-instruct",), items=(*both, "zamba2-7b-instruct")),
         )
 
-    # Truncated mask or padded prompt_ids must yield nonzero token_differences and false match flag.
+    # Truncated mask, fractional/boolean types, or out-of-range prompt_length must fail.
     ref_ids = [10, 20, 151643]
     good_contract = {
         "prompt_length": 3,
@@ -425,9 +474,15 @@ def test_e2e_selector_and_per_channel_attenuation_controls(monkeypatch):
     }
     _, diffs, pad_ok, mask_ok = _caption_token_differences(good_contract, ref_ids)
     assert diffs == 0 and pad_ok and mask_ok
-    short_mask = dict(good_contract, condition_mask=good_contract["condition_mask"][:-5])
-    _, diffs_bad, _, mask_bad = _caption_token_differences(short_mask, ref_ids)
-    assert diffs_bad > 0 and not mask_bad
+    for bad_contract in (
+        dict(good_contract, condition_mask=good_contract["condition_mask"][:-5]),
+        dict(good_contract, prompt_length=257),
+        dict(good_contract, prompt_length=3.5),
+        dict(good_contract, prompt_length=True),
+        dict(good_contract, prompt_ids=[10.5, *good_contract["prompt_ids"][1:]]),
+    ):
+        with pytest.raises(ValueError, match="tokenizer contract"):
+            _caption_token_differences(bad_contract, ref_ids)
 
     rng = np.random.default_rng(11)
     ref = (rng.standard_normal((16000, 2)) * 0.25).astype(np.float32)
@@ -446,6 +501,41 @@ def test_e2e_selector_and_per_channel_attenuation_controls(monkeypatch):
     }
     assert checks["cosine"] and checks["relative_l2"]
     assert not checks["right_relative_l2"]
+
+    # Highly correlated stereo with unequal gains must pass when routed right and fail when swapped.
+    common = rng.standard_normal(16000) * 0.25
+    stereo_ref = np.stack(
+        [
+            common + rng.standard_normal(16000) * 0.04,
+            1.04 * common + rng.standard_normal(16000) * 0.04,
+        ],
+        axis=1,
+    ).astype(np.float32)
+    gained_native = np.stack([stereo_ref[:, 0] * 1.05, stereo_ref[:, 1] * 0.96], axis=1).astype(
+        np.float32
+    )
+    normal_checks = {
+        name: passed
+        for name, _, _, _, passed, _ in _compare_waveforms(
+            gained_native, stereo_ref, 48000, 0, limits, expected_frames=16000
+        )
+    }
+    assert all(normal_checks.values())
+    swapped_checks = {
+        name: passed
+        for name, _, _, _, passed, _ in _compare_waveforms(
+            stereo_ref[:, [1, 0]], stereo_ref, 48000, 0, limits, expected_frames=16000
+        )
+    }
+    assert (
+        swapped_checks["cosine"]
+        and swapped_checks["left_cosine"]
+        and swapped_checks["right_cosine"]
+    )
+    assert swapped_checks["left_relative_l2"] and swapped_checks["right_relative_l2"]
+    assert not swapped_checks["left_channel_cosine_margin"]
+    assert not swapped_checks["right_channel_cosine_margin"]
+    assert not swapped_checks["stereo_swap_l2_margin"]
 
 
 @pytest.mark.trt
@@ -541,6 +631,19 @@ def test_native_tokenizer_validates_added_token_ids(tmp_path):
     )
     assert over_budget.returncode != 0
     assert "exceeded the prompt budget" in over_budget.stderr
+    # Probe must encode the exact caption file bytes verbatim without ad-hoc newline stripping.
+    from tokenizers import Tokenizer
+
+    from families.ace_step_1_5.tests.test_e2e import _format_caption
+
+    ref_tok = Tokenizer.from_str(json.dumps(dict(layout, added_tokens=valid_records)))
+    for raw in (b"Jazz", b"Jazz\n", b"Jazz\r\n"):
+        caption.write_bytes(raw)
+        probe_res = run(valid_records)
+        assert probe_res.returncode == 0, probe_res.stderr
+        actual_ids = [int(token) for token in probe_res.stdout.splitlines()]
+        expected_ids = ref_tok.encode(_format_caption(raw.decode("utf-8"))).ids
+        assert actual_ids == expected_ids
     caption.write_text("Jazz with <base> and <test>.", encoding="utf-8")
 
     nul_failure = run_bytes(
@@ -587,7 +690,7 @@ def test_native_tokenizer_validates_added_token_ids(tmp_path):
         assert expected_err in failure.stderr, (label, failure.stderr)
 
 
-def test_vendored_reference_ignores_snapshot_python_files(tmp_path):
+def test_vendored_reference_ignores_snapshot_python_files(tmp_path, monkeypatch):
     import ast
     from pathlib import Path
 
@@ -604,28 +707,59 @@ def test_vendored_reference_ignores_snapshot_python_files(tmp_path):
     pytest.importorskip("transformers")
     pytest.importorskip("torch")
     pytest.importorskip("einops")
+    import torch
+
     from families.ace_step_1_5.tests.reference.configuration_acestep_v15 import AceStepConfig
     from families.ace_step_1_5.tests.reference.modeling_acestep_v15_turbo import (
         AceStepConditionGenerationModel,
         ResidualFSQ,
     )
+    from families.ace_step_1_5.tests.test_e2e import _load_reference_dit
 
-    dit_dir = tmp_path / "acestep-v15-turbo"
-    dit_dir.mkdir()
-    (dit_dir / "config.json").write_text(
-        json.dumps(
-            dict(
-                _DIT_CONFIG,
-                auto_map={"AutoConfig": "poison.Boom", "AutoModel": "poison.Boom"},
-            )
-        ),
-        encoding="utf-8",
+    seen: list[tuple[Path, AceStepConfig, dict]] = []
+
+    class _FakeModel:
+        def modules(self):
+            return ()
+
+    def _fake_from_pretrained(path, *, config, **kwargs):
+        seen.append((Path(path), config, kwargs))
+        return _FakeModel()
+
+    monkeypatch.setattr(
+        AceStepConditionGenerationModel,
+        "from_pretrained",
+        staticmethod(_fake_from_pretrained),
     )
-    (dit_dir / "poison.py").write_text(
-        "raise AssertionError('must not execute')\n", encoding="utf-8"
-    )
-    loaded = AceStepConfig.from_pretrained(dit_dir, local_files_only=True)
-    assert loaded.hidden_size == _DIT_CONFIG["hidden_size"]
+
+    expected_rope = {"rope_type": "default", "rope_theta": _DIT_CONFIG["rope_theta"]}
+    for idx, rope_value in enumerate((None, expected_rope)):
+        dit_dir = tmp_path / f"acestep-v15-turbo-{idx}"
+        dit_dir.mkdir()
+        (dit_dir / "config.json").write_text(
+            json.dumps(
+                dict(
+                    _DIT_CONFIG,
+                    rope_parameters=rope_value,
+                    auto_map={"AutoConfig": "poison.Boom", "AutoModel": "poison.Boom"},
+                )
+            ),
+            encoding="utf-8",
+        )
+        (dit_dir / "poison.py").write_text(
+            "raise AssertionError('must not execute')\n", encoding="utf-8"
+        )
+        loaded_model = _load_reference_dit(dit_dir, torch.bfloat16)
+        assert isinstance(loaded_model, _FakeModel)
+        loaded_path, loaded_cfg, loaded_kw = seen[-1]
+        assert loaded_path == dit_dir
+        assert isinstance(loaded_cfg, AceStepConfig)
+        assert loaded_cfg.hidden_size == _DIT_CONFIG["hidden_size"]
+        assert loaded_cfg.rope_parameters == expected_rope
+        assert loaded_kw["local_files_only"] is True
+        assert loaded_kw["dtype"] is torch.bfloat16
+        assert loaded_kw["attn_implementation"] == "sdpa"
+
     assert AceStepConditionGenerationModel.config_class is AceStepConfig
     stub = ResidualFSQ(dim=8, levels=[2, 2])
     with pytest.raises(RuntimeError, match="ResidualFSQ"):

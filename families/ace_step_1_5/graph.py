@@ -29,11 +29,17 @@ def read_weights(
     validate_weight_headers(path, expected_shapes)
     weights: dict[str, np.ndarray] = {}
     with safe_open(path, framework="pt", device="cpu") as source:
-        for key in expected_shapes:
+        for key, shape in expected_shapes.items():
             value = source.get_tensor(key)
+            if value.dtype != torch.bfloat16:
+                raise ValueError(f"expected BF16 weight for {key}, found {value.dtype}")
+            if tuple(value.shape) != shape:
+                raise ValueError(
+                    f"unexpected shape for {key}: expected {shape}, found {tuple(value.shape)}"
+                )
             if not bool(torch.isfinite(value).all()):
                 raise ValueError(f"non-finite ACE-Step 1.5 checkpoint weight: {key}")
-            weights[key] = value.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
+            weights[key] = value.contiguous().view(torch.int16).numpy().view(ml_dtypes.bfloat16)
     return weights
 
 
@@ -52,10 +58,10 @@ def read_silence_latent(path: Path, frames: int, channels: int) -> np.ndarray:
         or tensor.shape[2] < frames
     ):
         raise ValueError(f"ACE-Step 1.5 silence_latent must have shape (1, {channels}, >={frames})")
-    sliced = tensor.transpose(1, 2)[:, :frames, :].contiguous()
+    sliced = tensor.transpose(1, 2)[:, :frames, :].to(torch.bfloat16).contiguous()
     if not bool(torch.isfinite(sliced).all()):
         raise ValueError("ACE-Step 1.5 silence_latent contains non-finite values")
-    return sliced.to(torch.bfloat16).view(torch.int16).numpy().view(ml_dtypes.bfloat16)
+    return sliced.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
 
 
 class Graph:

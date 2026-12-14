@@ -63,7 +63,9 @@ def _require_selected(case_name: str, request) -> None:
         if (not families or bool(families & {"ace_step_1_5", _NAME, name}))
         and (not cases or name in cases)
     }
-    if families & own_names and not matched_cases:
+    if (families & own_names or cases & set(_CASES)) and (
+        not matched_cases or (collected and bool(cases - collected))
+    ):
         pytest.fail(
             f"ACE-Step 1.5 E2E selection matched no cases: models={sorted(families)}, "
             f"cases={sorted(cases)}"
@@ -149,23 +151,33 @@ def _tokenizer_helper():
     return Path(root) / "test_ace_step_1_5_tokenizer"
 
 
+def _require_int_list(values, name: str, expected_len: int) -> list[int]:
+    if (
+        not isinstance(values, list)
+        or len(values) != expected_len
+        or any(type(item) is not int for item in values)
+    ):
+        raise ValueError(f"invalid ACE-Step 1.5 tokenizer contract field: {name}")
+    return values
+
+
 def _caption_token_differences(
     native_contract: dict, reference_ids: list[int]
 ) -> tuple[list[int], int, bool, bool]:
-    prompt_length = int(native_contract["prompt_length"])
-    native_padded = [int(value) for value in native_contract["prompt_ids"]]
+    prompt_length = native_contract.get("prompt_length")
+    if type(prompt_length) is not int or not (0 <= prompt_length <= 256):
+        raise ValueError("invalid ACE-Step 1.5 tokenizer contract field: prompt_length")
+    native_padded = _require_int_list(native_contract.get("prompt_ids"), "prompt_ids", 256)
+    native_mask = _require_int_list(native_contract.get("condition_mask"), "condition_mask", 268)
     native_ids = native_padded[:prompt_length]
-    native_mask = [int(value) for value in native_contract["condition_mask"]]
     expected_padded = reference_ids + [151643] * (256 - len(reference_ids))
     expected_mask = [0] * (12 + len(reference_ids)) + [-1] * (256 - len(reference_ids))
     padded_matches = native_padded == expected_padded
     mask_matches = native_mask == expected_mask
     differences = (
-        abs(len(native_ids) - len(reference_ids))
+        abs(prompt_length - len(reference_ids))
         + sum(native != expected for native, expected in zip(native_ids, reference_ids))
-        + abs(len(native_padded) - len(expected_padded))
         + sum(native != expected for native, expected in zip(native_padded, expected_padded))
-        + abs(len(native_mask) - len(expected_mask))
         + sum(native != expected for native, expected in zip(native_mask, expected_mask))
     )
     return native_ids, differences, padded_matches, mask_matches
@@ -191,7 +203,7 @@ def _load_reference_dit(dit_dir: Path, dtype):
     return dit
 
 
-def _reference(checkpoint, prompt, seed, source, monkeypatch, record_evidence):
+def _reference(checkpoint, prompt, seed, probe_caption, monkeypatch, record_evidence):
     import torch
     from diffusers import AutoencoderOobleck
     from transformers import AutoTokenizer, Qwen3Model
@@ -204,7 +216,7 @@ def _reference(checkpoint, prompt, seed, source, monkeypatch, record_evidence):
             [
                 _tokenizer_helper(),
                 checkpoint / "Qwen3-Embedding-0.6B/tokenizer.json",
-                source,
+                probe_caption,
                 "--contract",
             ],
             timeout=30,
@@ -279,8 +291,20 @@ def _reference(checkpoint, prompt, seed, source, monkeypatch, record_evidence):
             shift=3.0,
             precomputed_lm_hints_25Hz=silence,
         )
-        latents = generated["target_latents"].transpose(1, 2).float()
-        pcm = vae.decode(latents).sample[0].float().cpu().numpy()
+        target_latents = generated["target_latents"]
+        if tuple(target_latents.shape) != (1, 750, 64) or not bool(
+            torch.isfinite(target_latents).all()
+        ):
+            raise ValueError(
+                f"unexpected ACE-Step 1.5 reference latents: {tuple(target_latents.shape)}"
+            )
+        latents = target_latents.transpose(1, 2).float()
+        decoded = vae.decode(latents).sample
+        if tuple(decoded.shape) != (1, 2, 30 * 48000) or not bool(torch.isfinite(decoded).all()):
+            raise ValueError(
+                f"unexpected ACE-Step 1.5 reference VAE output: {tuple(decoded.shape)}"
+            )
+        pcm = decoded[0].float().cpu().numpy()
 
     peak = float(np.max(np.abs(pcm)))
     scale = 0.891250938 / max(peak, 1e-6)
@@ -296,6 +320,52 @@ def _similarity(actual: np.ndarray, expected: np.ndarray) -> tuple[float, float]
     cosine = float(np.dot(actual, expected) / (actual_norm * expected_norm))
     relative_l2 = float(np.linalg.norm(actual - expected) / expected_norm)
     return cosine, relative_l2
+
+
+def _stereo_checks(
+    actual: np.ndarray, expected: np.ndarray, limits: dict[str, float]
+) -> tuple[tuple[str, float, str, float, bool, str], ...]:
+    cosine, relative_l2 = _similarity(actual.ravel(), expected.ravel())
+    _, swapped_l2 = _similarity(actual[:, [1, 0]].ravel(), expected.ravel())
+    left_cos, left_l2 = _similarity(actual[:, 0], expected[:, 0])
+    right_cos, right_l2 = _similarity(actual[:, 1], expected[:, 1])
+    left_cross_cos, _ = _similarity(actual[:, 0], expected[:, 1])
+    right_cross_cos, _ = _similarity(actual[:, 1], expected[:, 0])
+    cos_min = limits["waveform_cosine_min"]
+    l2_max = limits["waveform_relative_l2_max"]
+    rows = (
+        ("cosine", cosine, ">=", cos_min, cosine >= cos_min),
+        ("relative_l2", relative_l2, "<=", l2_max, relative_l2 <= l2_max),
+        ("left_cosine", left_cos, ">=", cos_min, left_cos >= cos_min),
+        ("right_cosine", right_cos, ">=", cos_min, right_cos >= cos_min),
+        ("left_relative_l2", left_l2, "<=", l2_max, left_l2 <= l2_max),
+        ("right_relative_l2", right_l2, "<=", l2_max, right_l2 <= l2_max),
+        (
+            "left_channel_cosine_margin",
+            left_cos - left_cross_cos,
+            ">",
+            0.0,
+            left_cos > left_cross_cos,
+        ),
+        (
+            "right_channel_cosine_margin",
+            right_cos - right_cross_cos,
+            ">",
+            0.0,
+            right_cos > right_cross_cos,
+        ),
+        (
+            "stereo_swap_l2_margin",
+            swapped_l2 - relative_l2,
+            ">",
+            0.0,
+            relative_l2 < swapped_l2,
+        ),
+    )
+    return tuple(
+        (name, value, op, limit, passed, "independent_reference")
+        for name, value, op, limit, passed in rows
+    )
 
 
 def _compare_waveforms(
@@ -317,19 +387,9 @@ def _compare_waveforms(
     )
     actual = native.astype(np.float64)
     expected = reference.astype(np.float64)
-    native_rms = float(np.sqrt(np.mean(actual**2))) if native_nonfinite == 0 else float("nan")
-    ref_rms = float(np.sqrt(np.mean(expected**2))) if ref_nonfinite == 0 else float("nan")
-    if shapes_and_finite:
-        cosine, relative_l2 = _similarity(actual.ravel(), expected.ravel())
-        left_cos, left_l2 = _similarity(actual[:, 0], expected[:, 0])
-        right_cos, right_l2 = _similarity(actual[:, 1], expected[:, 1])
-    else:
-        cosine = relative_l2 = left_cos = left_l2 = right_cos = right_l2 = float("nan")
-    cos_min = limits["waveform_cosine_min"]
-    l2_max = limits["waveform_relative_l2_max"]
     rms_min = limits["waveform_rms_min"]
-    # Check both full stereo and per-channel cosine/relative-L2 so single-channel defects fail.
-    return (
+    # Check full stereo, per-channel fidelity, and channel separation so single-channel or swap defects fail.
+    checks: list[tuple[str, float | int, str, float | int, bool, str]] = [
         ("native_sample_rate", sample_rate, "==", 48000, sample_rate == 48000, "contract"),
         (
             "native_frames",
@@ -352,22 +412,6 @@ def _compare_waveforms(
         ("native_nonfinite", native_nonfinite, "==", 0, native_nonfinite == 0, "contract"),
         ("reference_nonfinite", ref_nonfinite, "==", 0, ref_nonfinite == 0, "contract"),
         (
-            "native_rms",
-            native_rms,
-            ">=",
-            rms_min,
-            native_nonfinite == 0 and native_rms >= rms_min,
-            "contract",
-        ),
-        (
-            "reference_rms",
-            ref_rms,
-            ">=",
-            rms_min,
-            ref_nonfinite == 0 and ref_rms >= rms_min,
-            "contract",
-        ),
-        (
             "caption_token_differences",
             token_differences,
             "==",
@@ -375,55 +419,16 @@ def _compare_waveforms(
             token_differences == 0,
             "independent_reference",
         ),
-        (
-            "cosine",
-            cosine,
-            ">=",
-            cos_min,
-            shapes_and_finite and cosine >= cos_min,
-            "independent_reference",
-        ),
-        (
-            "relative_l2",
-            relative_l2,
-            "<=",
-            l2_max,
-            shapes_and_finite and relative_l2 <= l2_max,
-            "independent_reference",
-        ),
-        (
-            "left_cosine",
-            left_cos,
-            ">=",
-            cos_min,
-            shapes_and_finite and left_cos >= cos_min,
-            "independent_reference",
-        ),
-        (
-            "right_cosine",
-            right_cos,
-            ">=",
-            cos_min,
-            shapes_and_finite and right_cos >= cos_min,
-            "independent_reference",
-        ),
-        (
-            "left_relative_l2",
-            left_l2,
-            "<=",
-            l2_max,
-            shapes_and_finite and left_l2 <= l2_max,
-            "independent_reference",
-        ),
-        (
-            "right_relative_l2",
-            right_l2,
-            "<=",
-            l2_max,
-            shapes_and_finite and right_l2 <= l2_max,
-            "independent_reference",
-        ),
-    )
+    ]
+    if native_nonfinite == 0:
+        native_rms = float(np.sqrt(np.mean(actual**2)))
+        checks.append(("native_rms", native_rms, ">=", rms_min, native_rms >= rms_min, "contract"))
+    if ref_nonfinite == 0:
+        ref_rms = float(np.sqrt(np.mean(expected**2)))
+        checks.append(("reference_rms", ref_rms, ">=", rms_min, ref_rms >= rms_min, "contract"))
+    if shapes_and_finite:
+        checks.extend(_stereo_checks(actual, expected, limits))
+    return tuple(checks)
 
 
 def test_e2e(case_name, bundle_cache, request, tmp_path, monkeypatch):
@@ -435,11 +440,13 @@ def test_e2e(case_name, bundle_cache, request, tmp_path, monkeypatch):
     case = _CASES[case_name]
     source = _ROOT / "data" / case["prompt_file"]
     prompt = source.read_text(encoding="utf-8").removesuffix("\n")
+    probe_caption = tmp_path / "caption_probe.txt"
+    probe_caption.write_bytes(prompt.encode("utf-8"))
     seed = case["seed"]
     threshold_file = _ROOT / "thresholds" / f"{case['name']}.json"
     limits = json.loads(threshold_file.read_text(encoding="utf-8"))["threshold_overrides"]
     record_evidence(
-        "inputs", {"caption_file": source, "prompt": prompt, "seed": seed, "seconds": 30}
+        "inputs", {"caption_file": probe_caption, "prompt": prompt, "seed": seed, "seconds": 30}
     )
     record_evidence("manifest", _MANIFEST)
     record_evidence("thresholds", limits)
@@ -470,7 +477,7 @@ def test_e2e(case_name, bundle_cache, request, tmp_path, monkeypatch):
         monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
         monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
         reference, token_differences = _reference(
-            checkpoint, prompt, seed, source, monkeypatch, record_evidence
+            checkpoint, prompt, seed, probe_caption, monkeypatch, record_evidence
         )
         sf.write(reference_path, reference, 48000, subtype="FLOAT")
         record_evidence(
@@ -502,3 +509,7 @@ def test_e2e(case_name, bundle_cache, request, tmp_path, monkeypatch):
             },
         )
         assert all(passed for _, _, _, _, passed, _ in measurements), measurements
+        swapped = _compare_waveforms(
+            native[:, [1, 0]], reference, sample_rate, token_differences, limits
+        )
+        assert not all(passed for _, _, _, _, passed, _ in swapped)

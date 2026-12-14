@@ -26,3 +26,6 @@ trtmc generate-audio acestep-1-5-turbo-bf16.bundle \
 The family tests compare stereo output with the checkpoint's upstream PyTorch
 reference (`Qwen3Model`, `AceStepConditionGenerationModel`, and
 `AutoencoderOobleck`) using the same checkpoint, prompt, and initial latent.
+Building the `ace_step_1_5` native runtime (`-DTRTMC_BUILD_FAMILIES=ace_step_1_5`)
+requires ICU development files (`ICU::uc`, such as `libicu-dev` on Debian/Ubuntu)
+for Unicode normalization in the BPE tokenizer.
