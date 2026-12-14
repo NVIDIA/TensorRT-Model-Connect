@@ -47,6 +47,8 @@ if(TRTMC_BUILD_TESTS)
   set_target_properties(test_ltx_video_sdk PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
+  add_dependencies(test_ltx_video_task_contract test_ltx_video_sdk)
+
   add_executable(test_ltx_video_scheduler
     ../tests/cpp/test_scheduler.cpp
   )
