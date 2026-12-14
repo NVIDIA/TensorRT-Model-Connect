@@ -10,6 +10,16 @@
 #include <string>
 
 int main() {
+    for (const char* name :
+         {"text_generation", "conditional_text_generation", "unconditional_text_generation"})
+        trtmc::elf_flow::validate_primary_task(name);
+    for (const char* name : {"", "text_to_video", "latent_denoising_step"}) {
+        try {
+            trtmc::elf_flow::validate_primary_task(name);
+            return 1;
+        } catch (const std::invalid_argument&) {
+        }
+    }
     const std::string valid =
         R"json({"max_length":32,"max_input_length":0,"input_dim":64,"text_encoder_dim":64,"vocab_size":100,"denoiser_noise_scale":1.0,"denoiser_p_mean":-1.5,"denoiser_p_std":0.8,"timestep_epsilon":0.05,"latent_mean":0.0,"latent_std":0.2,"encoder_pad_token_id":0})json";
     try {

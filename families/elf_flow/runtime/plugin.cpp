@@ -102,11 +102,18 @@ RuntimeConfig parse_runtime_config(const std::string& text) {
 
 } // namespace
 
+void validate_primary_task(std::string_view task) {
+    if (task != ITextGeneration::kTask && task != internal::IConditionalTextGeneration::kTask &&
+        task != internal::IUnconditionalTextGeneration::kTask)
+        throw std::invalid_argument("elf_flow requires a supported text generation Task");
+}
+
 void validate_runtime_config_json(std::string_view json) {
     (void)parse_runtime_config(std::string(json));
 }
 
 ITask* create(const FamilyContext& context) {
+    validate_primary_task(context.reader.info().task);
     const RuntimeConfig config =
         parse_runtime_config(require_text_section(context.reader, "runtime.json"));
     auto model = load_engine(context.backend, require_section(context.reader, "engine.plan"),
