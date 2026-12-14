@@ -55,6 +55,9 @@ _MAX_ENC_FRAMES = 16384
 _DEFAULT_DITHER = 1e-5
 _MAX_SUPPORTED_DITHER = 1e-4
 _MAX_MEL_FILTER_BYTES = 8 * 1024 * 1024
+_MAX_FRONTEND_MEL_OPS = 1 << 30
+_MAX_CHECKPOINT_JSON_BYTES = 128 * 1024 * 1024
+_MAX_RUNTIME_JSON_BYTES = 32 * 1024 * 1024
 _DEFAULT_DECODER_HEAD_DIM = 128
 _DEFAULT_RMS_NORM_EPS = 2.44140625e-10
 _DEFAULT_ENCODER_MAX_POSITION_EMBEDDINGS = 5000
@@ -181,6 +184,11 @@ def _no_duplicate_object_pairs(pairs: list[tuple[str, object]]) -> dict:
 def read_json(path: Path) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f"cohere_asr_v2: missing required checkpoint file {path.name}")
+    file_size = path.stat().st_size
+    _require(
+        file_size <= _MAX_CHECKPOINT_JSON_BYTES,
+        f"{path.name} ({file_size} bytes) exceeds {_MAX_CHECKPOINT_JSON_BYTES}-byte metadata limit",
+    )
     try:
         payload = json.loads(
             path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_object_pairs
@@ -192,7 +200,9 @@ def read_json(path: Path) -> dict:
 
 
 def _round_half_away_from_zero(value: float) -> int:
-    return int(math.floor(value + 0.5))
+    frac, whole = math.modf(abs(value))
+    rounded = int(whole) + (1 if frac >= 0.5 else 0)
+    return -rounded if value < 0.0 else rounded
 
 
 def subsampled_length(input_frames: int, spec: EncoderSpec) -> int:
@@ -220,6 +230,25 @@ def _validate_rope(subconfig: dict, where: str) -> float:
     theta = _float_field(rope, "rope_theta", where=f"{where}.rope_parameters")
     _require(theta > 0.0, f"{where}.rope_parameters.rope_theta must be positive")
     return theta
+
+
+def _validate_rope_angles(theta: float, head_dim: int, max_length: int, where: str) -> None:
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        exponents = np.arange(0, head_dim, 2, dtype=np.float64) / float(head_dim)
+        inv_freq = 1.0 / (float(theta) ** exponents)
+        max_pos = float(max(max_length - 1, 0))
+        angles = (max_pos * inv_freq).astype(np.float32)
+        cos_v = np.cos(angles)
+        sin_v = np.sin(angles)
+    _require(
+        bool(
+            np.isfinite(inv_freq).all()
+            and np.isfinite(angles).all()
+            and np.isfinite(cos_v).all()
+            and np.isfinite(sin_v).all()
+        ),
+        f"{where} rope_theta produces non-finite RoPE angles in float32",
+    )
 
 
 def _load_encoder_spec(raw: dict) -> EncoderSpec:
@@ -254,6 +283,10 @@ def _load_encoder_spec(raw: dict) -> EncoderSpec:
         head_dim = _int_field(
             raw, "head_dim", minimum=2, maximum=_MAX_HEAD_DIM, where="encoder_config"
         )
+    _require(
+        2 <= head_dim <= _MAX_HEAD_DIM,
+        f"encoder head_dim must be in [2, {_MAX_HEAD_DIM}]",
+    )
     _require(
         num_heads * head_dim == hidden_size,
         "encoder head_dim * num_attention_heads must equal hidden_size",
@@ -515,6 +548,14 @@ def _load_frontend_spec(raw: dict, encoder: EncoderSpec) -> FrontendSpec:
         _MIN_MEL_FRAMES <= max_mel_frames <= _MAX_MEL_FRAMES,
         f"derived max_mel_frames ({max_mel_frames}) must be in [{_MIN_MEL_FRAMES}, {_MAX_MEL_FRAMES}]",
     )
+    mel_ops = max_mel_frames * (n_fft // 2 + 1) * feature_size
+    fft_ops = max_mel_frames * n_fft * (n_fft.bit_length() - 1)
+    frontend_work_ops = mel_ops + fft_ops
+    _require(
+        frontend_work_ops <= _MAX_FRONTEND_MEL_OPS,
+        f"frontend FFT+mel work ({frontend_work_ops} ops) exceeds supported limit "
+        f"({_MAX_FRONTEND_MEL_OPS})",
+    )
     min_energy_window_samples = (
         _int_field(
             raw,
@@ -547,6 +588,8 @@ def load_vocabulary(
 ) -> tuple[list[str], list[int], dict[str, int]]:
     """Extract ordered vocabulary pieces, special IDs, and piece->id map from tokenizer.json."""
     raw = read_json(tokenizer_path)
+    if "version" in raw:
+        _require(raw["version"] == "1.0", "tokenizer.json version must be '1.0'")
     model = raw.get("model")
     _require(isinstance(model, dict), "tokenizer.json missing model object")
     _require(model.get("type") == "BPE", "tokenizer.json must use a BPE model")
@@ -565,6 +608,48 @@ def load_vocabulary(
             "tokenizer.json vocab must map strings bijectively to 0..vocab_size-1",
         )
         pieces[idx] = piece
+
+    _require(
+        model.get("continuing_subword_prefix") in (None, "")
+        and model.get("end_of_word_suffix") in (None, ""),
+        "tokenizer.json BPE continuing_subword_prefix and end_of_word_suffix must be empty or null",
+    )
+    merges = model.get("merges")
+    _require(isinstance(merges, list), "tokenizer.json model.merges must be a list")
+    merge_kind: type | None = None
+    for entry in merges:
+        if isinstance(entry, str):
+            _require(
+                merge_kind in (None, str),
+                "tokenizer.json model.merges mixes string and pair formats",
+            )
+            merge_kind = str
+            if entry.startswith("#version"):
+                continue
+            parts = entry.split(" ")
+            _require(
+                len(parts) == 2, "tokenizer.json string merge must have two space-separated tokens"
+            )
+            left, right = parts
+        elif isinstance(entry, list):
+            _require(
+                merge_kind in (None, list),
+                "tokenizer.json model.merges mixes string and pair formats",
+            )
+            merge_kind = list
+            _require(
+                len(entry) == 2 and isinstance(entry[0], str) and isinstance(entry[1], str),
+                "tokenizer.json pair merge must be a two-string list",
+            )
+            left, right = entry[0], entry[1]
+        else:
+            raise ValueError(
+                "cohere_asr_v2: tokenizer.json model.merges entry has unsupported type"
+            )
+        _require(
+            left in vocab and right in vocab and (left + right) in vocab,
+            f"tokenizer.json merge ({left!r}, {right!r}) references missing vocab piece",
+        )
 
     special_ids: set[int] = set()
     seen_added_ids: set[int] = set()
@@ -978,7 +1063,13 @@ def load_checkpoint_spec(
         gen_max = _int_field(
             gen_config, "max_length", minimum=_MIN_TARGET_POSITIONS, where="generation_config"
         )
-        default_max_target = min(gen_max, max_supported_target)
+        if max_sequence_length is None:
+            _require(
+                gen_max <= max_supported_target,
+                f"generation_config.max_length ({gen_max}) exceeds supported limit "
+                f"({max_supported_target})",
+            )
+            default_max_target = gen_max
 
     if max_sequence_length is None:
         max_target = default_max_target
@@ -997,6 +1088,8 @@ def load_checkpoint_spec(
         f"max encoder frames ({max_enc_frames}) exceeds supported limit "
         f"({min(encoder.max_position_embeddings, _MAX_ENC_FRAMES)})",
     )
+    _validate_rope_angles(encoder.rope_theta, encoder.head_dim, max_enc_frames, "encoder_config")
+    _validate_rope_angles(decoder.rope_theta, decoder.head_dim, max_target, "decoder_config")
 
     spec = ModelSpec(
         encoder=encoder,
@@ -1006,4 +1099,59 @@ def load_checkpoint_spec(
         max_target_positions=max_target,
         max_enc_frames=max_enc_frames,
     )
+    runtime_payload = {
+        "version": 1,
+        "cache_dtype": "bf16",
+        "prompt_length": PROMPT_LENGTH,
+        "max_target_positions": spec.max_target_positions,
+        "max_enc_frames": spec.max_enc_frames,
+        "encoder": {
+            "num_mel_bins": spec.encoder.num_mel_bins,
+            "subsampling_factor": spec.encoder.subsampling_factor,
+        },
+        "decoder": {
+            "vocab_size": spec.decoder.vocab_size,
+            "num_layers": spec.decoder.num_hidden_layers,
+            "num_attention_heads": spec.decoder.num_attention_heads,
+            "num_key_value_heads": spec.decoder.num_key_value_heads,
+            "head_dim": spec.decoder.head_dim,
+        },
+        "frontend": {
+            "feature_size": spec.frontend.feature_size,
+            "sampling_rate": spec.frontend.sampling_rate,
+            "hop_length": spec.frontend.hop_length,
+            "n_fft": spec.frontend.n_fft,
+            "win_length": spec.frontend.win_length,
+            "preemphasis": spec.frontend.preemphasis,
+            "dither": spec.frontend.dither,
+            "max_audio_clip_s": spec.frontend.max_audio_clip_s,
+            "overlap_chunk_second": spec.frontend.overlap_chunk_second,
+            "max_chunk_samples": spec.frontend.max_chunk_samples,
+            "overlap_samples": spec.frontend.overlap_samples,
+            "min_energy_window_samples": spec.frontend.min_energy_window_samples,
+            "max_mel_frames": spec.frontend.max_mel_frames,
+        },
+        "prompt_ids": {
+            "decoder_start_id": spec.prompt_ids.decoder_start_id,
+            "start_of_context_id": spec.prompt_ids.start_of_context_id,
+            "start_of_transcript_id": spec.prompt_ids.start_of_transcript_id,
+            "pnc_id": spec.prompt_ids.pnc_id,
+            "verbatim_id": spec.prompt_ids.verbatim_id,
+            "clean_id": spec.prompt_ids.clean_id,
+            "unklang_id": spec.prompt_ids.unklang_id,
+            "eos_id": spec.prompt_ids.eos_id,
+            "pad_id": spec.prompt_ids.pad_id,
+            "language_ids": spec.prompt_ids.language_ids,
+        },
+        "special_ids": special_ids,
+        "pieces": pieces,
+    }
+    runtime_bytes = 0
+    encoder_json = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
+    for chunk in encoder_json.iterencode(runtime_payload):
+        runtime_bytes += len(chunk.encode("utf-8"))
+        _require(
+            runtime_bytes <= _MAX_RUNTIME_JSON_BYTES,
+            "serialized runtime.json exceeds 32 MiB native loader limit",
+        )
     return spec, pieces, special_ids

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -243,12 +244,12 @@ def test_decoder_head_dim_and_dither_defaults(tmp_path: Path) -> None:
     assert spec_omit.decoder.head_dim == 128
 
     # Encoder head_dim: null derives hidden_size // num_attention_heads; decoder omitted
-    # num_key_value_heads defaults to 4 and explicit null derives num_attention_heads.
+    # num_key_value_heads defaults to 4 and explicit null derives num_attention_heads (8 here).
     write_tiny_checkpoint(tmp_path)
     cfg_kv = _tiny_config_dict()
     cfg_kv["encoder_config"]["head_dim"] = None
-    cfg_kv["decoder_config"]["num_attention_heads"] = 4
-    cfg_kv["decoder_config"]["head_dim"] = 4
+    cfg_kv["decoder_config"]["num_attention_heads"] = 8
+    cfg_kv["decoder_config"]["head_dim"] = 2
     del cfg_kv["decoder_config"]["num_key_value_heads"]
     (tmp_path / "config.json").write_text(json.dumps(cfg_kv), encoding="utf-8")
     spec_kv, _, _ = cohere_config.load_checkpoint_spec(tmp_path)
@@ -258,7 +259,7 @@ def test_decoder_head_dim_and_dither_defaults(tmp_path: Path) -> None:
     cfg_kv["decoder_config"]["num_key_value_heads"] = None
     (tmp_path / "config.json").write_text(json.dumps(cfg_kv), encoding="utf-8")
     spec_kv_null, _, _ = cohere_config.load_checkpoint_spec(tmp_path)
-    assert spec_kv_null.decoder.num_key_value_heads == 4
+    assert spec_kv_null.decoder.num_key_value_heads == 8
 
     # Omitted rms_norm_eps and decoder max_position_embeddings apply Transformers defaults;
     # explicit null or non-positive values remain rejected.
@@ -323,6 +324,16 @@ def test_e2e_testcase_selection_ownership() -> None:
         make_request(testcases=["cohere-transcribe-2.0-en-verbatim"], items=foreign_items),
         "cohere-transcribe-2.0-en-verbatim",
     )
+    # Disjoint --e2e-model case and --e2e-testcase fail loudly instead of skipping silently.
+    with pytest.raises(pytest.fail.Exception, match="does not own any selected testcase"):
+        cohere_e2e._select(
+            make_request(
+                models=["cohere-transcribe-2.0-en-verbatim"],
+                testcases=["cohere-transcribe-2.0-auto-clean"],
+                items=foreign_items,
+            ),
+            "cohere-transcribe-2.0-en-verbatim",
+        )
 
 
 def test_rejects_bad_config_and_request(tmp_path: Path) -> None:
@@ -497,17 +508,30 @@ def test_rejects_bad_config_and_request(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="boolean"):
         cohere_config.load_checkpoint_spec(tmp_path)
 
-    # Half-away-from-zero rounding matches C++ std::llround on half-integer sample counts.
+    # Half-away-from-zero rounding matches C++ std::llround at exact ties and immediately below
+    # 0.5 (where ``value + 0.5`` would round up to 1.0 in IEEE-754 float64).
+    below_half = math.nextafter(0.5, 0.0)
+    assert cohere_config._round_half_away_from_zero(below_half) == 0
+    assert cohere_config._round_half_away_from_zero(0.5) == 1
+    assert cohere_config._round_half_away_from_zero(math.nextafter(100.5, 0.0)) == 100
+    assert cohere_config._round_half_away_from_zero(100.5) == 101
+
     write_tiny_checkpoint(tmp_path)
     proc = _tiny_processor_dict()
-    proc["feature_extractor"]["sampling_rate"] = 1000
-    proc["feature_extractor"]["hop_length"] = 100
-    proc["feature_extractor"]["max_audio_clip_s"] = 0.8005
-    proc["feature_extractor"]["overlap_chunk_second"] = 0.1005
+    proc["feature_extractor"]["sampling_rate"] = 1024
+    proc["feature_extractor"]["hop_length"] = 128
+    proc["feature_extractor"]["max_audio_clip_s"] = 800.5 / 1024.0
+    proc["feature_extractor"]["overlap_chunk_second"] = below_half / 1024.0
     (tmp_path / "processor_config.json").write_text(json.dumps(proc), encoding="utf-8")
-    spec_half, _, _ = cohere_config.load_checkpoint_spec(tmp_path)
-    assert spec_half.frontend.max_chunk_samples == 801
-    assert spec_half.frontend.overlap_samples == 101
+    spec_below, _, _ = cohere_config.load_checkpoint_spec(tmp_path)
+    assert spec_below.frontend.max_chunk_samples == 801
+    assert spec_below.frontend.overlap_samples == 0
+
+    proc["feature_extractor"]["overlap_chunk_second"] = 0.5 / 1024.0
+    (tmp_path / "processor_config.json").write_text(json.dumps(proc), encoding="utf-8")
+    spec_tie, _, _ = cohere_config.load_checkpoint_spec(tmp_path)
+    assert spec_tie.frontend.max_chunk_samples == 801
+    assert spec_tie.frontend.overlap_samples == 1
 
     req = SimpleNamespace(
         model_dir=tmp_path,
@@ -550,3 +574,171 @@ def test_fold_batchnorm1d_matches_eval_formula() -> None:
     ] + b[None, :, None]
     actual = x * scale[None, :, None] + shift[None, :, None]
     np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-6)
+
+    # Reject folded scale or shift that overflows FP32 despite finite FP32 inputs.
+    zeros = np.zeros((2,), dtype=np.float32)
+    ones = np.ones((2,), dtype=np.float32)
+    huge = np.array([3e38, 1.0], dtype=np.float32)
+    with pytest.raises(ValueError, match="non-finite"):
+        cohere_weights.fold_batchnorm1d(huge, zeros, zeros, zeros, eps=1e-5)
+    with pytest.raises(ValueError, match="non-finite"):
+        cohere_weights.fold_batchnorm1d(ones, zeros, huge, zeros, eps=1e-5)
+
+
+def test_config_and_weight_overflow_and_merge_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Oversized derived encoder head_dim (when head_dim is null) is rejected.
+    write_tiny_checkpoint(tmp_path)
+    bad_hdim = _tiny_config_dict()
+    bad_hdim["encoder_config"]["head_dim"] = None
+    bad_hdim["encoder_config"]["num_attention_heads"] = 1
+    bad_hdim["encoder_config"]["num_key_value_heads"] = 1
+    bad_hdim["encoder_config"]["hidden_size"] = 2048
+    (tmp_path / "config.json").write_text(json.dumps(bad_hdim), encoding="utf-8")
+    with pytest.raises(ValueError, match="encoder head_dim"):
+        cohere_config.load_checkpoint_spec(tmp_path)
+
+    # Tiny rope_theta overflows FP32 RoPE angles.
+    write_tiny_checkpoint(tmp_path)
+    bad_rope = _tiny_config_dict()
+    bad_rope["encoder_config"]["rope_parameters"]["rope_theta"] = 1e-300
+    (tmp_path / "config.json").write_text(json.dumps(bad_rope), encoding="utf-8")
+    with pytest.raises(ValueError, match="non-finite RoPE angles"):
+        cohere_config.load_checkpoint_spec(tmp_path)
+
+    # Excessive combined FFT + mel work is isolated from other limits and rejected up front.
+    write_tiny_checkpoint(tmp_path)
+    wide_enc = _tiny_config_dict()
+    wide_enc["encoder_config"]["max_position_embeddings"] = 16384
+    (tmp_path / "config.json").write_text(json.dumps(wide_enc), encoding="utf-8")
+    bad_mel_ops = _tiny_processor_dict()
+    bad_mel_ops["feature_extractor"]["sampling_rate"] = 16000
+    bad_mel_ops["feature_extractor"]["hop_length"] = 2
+    bad_mel_ops["feature_extractor"]["n_fft"] = 16384
+    bad_mel_ops["feature_extractor"]["win_length"] = 16384
+    bad_mel_ops["feature_extractor"]["max_audio_clip_s"] = 1.024
+    bad_mel_ops["feature_extractor"]["overlap_chunk_second"] = 0.0
+    (tmp_path / "processor_config.json").write_text(json.dumps(bad_mel_ops), encoding="utf-8")
+    with pytest.raises(ValueError, match="frontend FFT\\+mel work"):
+        cohere_config.load_checkpoint_spec(tmp_path)
+
+    # Unsupported tokenizer version and invalid/mixed BPE merges are rejected.
+    write_tiny_checkpoint(tmp_path)
+    bad_ver = _tiny_tokenizer_dict()
+    bad_ver["version"] = "2.0"
+    (tmp_path / "tokenizer.json").write_text(json.dumps(bad_ver), encoding="utf-8")
+    with pytest.raises(ValueError, match="version"):
+        cohere_config.load_checkpoint_spec(tmp_path)
+
+    write_tiny_checkpoint(tmp_path)
+    bad_merges = _tiny_tokenizer_dict()
+    bad_merges["model"]["merges"] = [["a", "nonexistent_piece"]]
+    (tmp_path / "tokenizer.json").write_text(json.dumps(bad_merges), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing vocab piece"):
+        cohere_config.load_checkpoint_spec(tmp_path)
+
+    bad_merges["model"]["vocab"]["<0x00><0x01>"] = bad_merges["model"]["vocab"].pop("p291")
+    bad_merges["model"]["merges"] = [["<0x00>", "<0x01>"], "<0x00> <0x01>"]
+    (tmp_path / "tokenizer.json").write_text(json.dumps(bad_merges), encoding="utf-8")
+    with pytest.raises(ValueError, match="mixes string and pair formats"):
+        cohere_config.load_checkpoint_spec(tmp_path)
+
+    bad_merges["model"]["merges"] = ["#version: 0.2", ["<0x00>", "<0x01>"]]
+    (tmp_path / "tokenizer.json").write_text(json.dumps(bad_merges), encoding="utf-8")
+    with pytest.raises(ValueError, match="mixes string and pair formats"):
+        cohere_config.load_checkpoint_spec(tmp_path)
+
+    bad_prefix = _tiny_tokenizer_dict()
+    bad_prefix["model"]["continuing_subword_prefix"] = "##"
+    (tmp_path / "tokenizer.json").write_text(json.dumps(bad_prefix), encoding="utf-8")
+    with pytest.raises(ValueError, match="continuing_subword_prefix"):
+        cohere_config.load_checkpoint_spec(tmp_path)
+
+    # Oversized checkpoint JSON is rejected before reading/parsing.
+    write_tiny_checkpoint(tmp_path)
+    monkeypatch.setattr(cohere_config, "_MAX_CHECKPOINT_JSON_BYTES", 64)
+    with pytest.raises(ValueError, match="metadata limit"):
+        cohere_config.load_checkpoint_spec(tmp_path)
+    monkeypatch.undo()
+
+    # generation_config.max_length above supported decoder capacity is rejected when unoverridden.
+    write_tiny_checkpoint(tmp_path)
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"max_length": 9999}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="generation_config.max_length"):
+        cohere_config.load_checkpoint_spec(tmp_path)
+    spec_override, _, _ = cohere_config.load_checkpoint_spec(tmp_path, max_sequence_length=32)
+    assert spec_override.max_target_positions == 32
+
+    # Serialized runtime.json exceeding the native 32 MiB limit is rejected up front.
+    write_tiny_checkpoint(tmp_path)
+    monkeypatch.setattr(cohere_config, "_MAX_RUNTIME_JSON_BYTES", 256)
+    with pytest.raises(ValueError, match="runtime.json"):
+        cohere_config.load_checkpoint_spec(tmp_path)
+    monkeypatch.undo()
+
+    # F32 weight exceeding BF16 finite range is rejected for bf16 builds, allowed for fp32 builds.
+    write_tiny_checkpoint(tmp_path)
+    spec, _, _ = cohere_config.load_checkpoint_spec(tmp_path)
+    expected = cohere_weights._expected_shapes(spec)
+    tensors: dict[str, np.ndarray] = {}
+    for key, shape in expected.items():
+        if key.endswith("running_var"):
+            tensors[key] = np.ones(shape, dtype=np.float32)
+        else:
+            tensors[key] = np.zeros(shape, dtype=np.float32)
+    overflow_key = "transf_decoder._decoder.embedding.token_embedding.weight"
+    tensors[overflow_key][0, 0] = np.float32(3.4e38)
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    with pytest.raises(ValueError, match=overflow_key):
+        cohere_weights.load_weights(tmp_path, spec, precision="bf16")
+    loaded_fp32 = cohere_weights.load_weights(tmp_path, spec, precision="fp32")
+    assert loaded_fp32[overflow_key][0, 0] == np.float32(3.4e38)
+
+    # Header validation runs across all indexed shards before any tensor payload is materialized.
+    tensors[overflow_key][0, 0] = np.float32(0.0)
+    (tmp_path / "model.safetensors").unlink()
+    sorted_keys = sorted(expected)
+    split = len(sorted_keys) // 2
+    shard1 = {k: tensors[k] for k in sorted_keys[:split]}
+    shard2 = {k: tensors[k] for k in sorted_keys[split:]}
+    last_key = sorted_keys[-1]
+    shard2[last_key] = np.zeros((1,), dtype=np.float32)
+    save_file(shard1, str(tmp_path / "model-00001-of-00002.safetensors"))
+    save_file(shard2, str(tmp_path / "model-00002-of-00002.safetensors"))
+    weight_map = {k: "model-00001-of-00002.safetensors" for k in shard1}
+    weight_map.update({k: "model-00002-of-00002.safetensors" for k in shard2})
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map}), encoding="utf-8"
+    )
+    called_get_tensor = False
+    from safetensors import safe_open as real_safe_open
+
+    class _NoPayloadSafeOpen:
+        def __init__(self, path: str, framework: str = "numpy") -> None:
+            self._inner = real_safe_open(path, framework=framework)
+
+        def __enter__(self):
+            self._ctx = self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def keys(self):
+            return self._ctx.keys()
+
+        def get_slice(self, name: str):
+            return self._ctx.get_slice(name)
+
+        def get_tensor(self, name: str):
+            nonlocal called_get_tensor
+            called_get_tensor = True
+            return self._ctx.get_tensor(name)
+
+    monkeypatch.setattr("safetensors.safe_open", _NoPayloadSafeOpen)
+    with pytest.raises(ValueError, match=last_key):
+        cohere_weights.load_weights(tmp_path, spec)
+    assert not called_get_tensor

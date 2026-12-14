@@ -18,6 +18,7 @@ FAMILY = "cohere_asr_v2"
 TASK = "speech_transcription"
 _SUPPORTED_PRECISIONS = ("bf16", "fp32")
 _DEFAULT_OPT_LEVEL = 3
+_MAX_PLAN_BYTES = 16 * 1024 * 1024 * 1024
 
 
 def _build_runtime_json(
@@ -123,7 +124,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     )
     runtime_json = _build_runtime_json(spec, pieces, special_ids, request.precision)
 
-    weights = load_weights(model_dir, spec)
+    weights = load_weights(model_dir, spec, precision=request.precision)
     compute_dt = BF16 if request.precision == "bf16" else FP32
     verbose = bool(request.verbose)
 
@@ -142,8 +143,19 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         verbose=verbose,
     )
 
+    encoder_view = memoryview(encoder_plan)
+    decoder_view = memoryview(decoder_plan)
+    if encoder_view.nbytes > _MAX_PLAN_BYTES:
+        raise ValueError(
+            f"{FAMILY}: encoder.plan ({encoder_view.nbytes} bytes) exceeds 16 GiB runtime limit"
+        )
+    if decoder_view.nbytes > _MAX_PLAN_BYTES:
+        raise ValueError(
+            f"{FAMILY}: decoder.plan ({decoder_view.nbytes} bytes) exceeds 16 GiB runtime limit"
+        )
+
     writer.set_header(family="cohere_asr_v2", task=request.task, backend=request.backend)
     writer.add_bytes("runtime.json", runtime_json)
     writer.add_bytes("mel_filters.bin", mel_filters.tobytes())
-    writer.add_bytes("encoder.plan", memoryview(encoder_plan))
-    writer.add_bytes("decoder.plan", memoryview(decoder_plan))
+    writer.add_bytes("encoder.plan", encoder_view)
+    writer.add_bytes("decoder.plan", decoder_view)

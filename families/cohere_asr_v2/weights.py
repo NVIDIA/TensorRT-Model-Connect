@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import ExitStack
 from pathlib import Path
 
 import ml_dtypes
@@ -155,9 +156,14 @@ def fold_batchnorm1d(
     var = np.asarray(running_var, dtype=np.float64)
     if np.any(var < 0.0):
         raise ValueError("cohere_asr_v2: BatchNorm1d running_var contains negative values")
-    scale = w / np.sqrt(var + eps)
-    shift = b - mean * scale
-    return scale.astype(np.float32), shift.astype(np.float32)
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        scale_f64 = w / np.sqrt(var + eps)
+        shift_f64 = b - mean * scale_f64
+        scale = scale_f64.astype(np.float32)
+        shift = shift_f64.astype(np.float32)
+    if not (np.isfinite(scale).all() and np.isfinite(shift).all()):
+        raise ValueError("cohere_asr_v2: folded BatchNorm1d parameters are non-finite in FP32")
+    return scale, shift
 
 
 def _resolve_shard_files(model_dir: Path, required_keys: set[str]) -> dict[Path, list[str]]:
@@ -189,7 +195,9 @@ def _resolve_shard_files(model_dir: Path, required_keys: set[str]) -> dict[Path,
     )
 
 
-def load_weights(model_dir: Path, spec: ModelSpec) -> dict[str, np.ndarray]:
+def load_weights(
+    model_dir: Path, spec: ModelSpec, *, precision: str = "bf16"
+) -> dict[str, np.ndarray]:
     """Load and validate all transcription-path tensors from safetensors.
 
     BF16 tensors are retained as ``ml_dtypes.bfloat16`` arrays without rounding; FP32 tensors stay
@@ -197,12 +205,19 @@ def load_weights(model_dir: Path, spec: ModelSpec) -> dict[str, np.ndarray]:
     """
     from safetensors import safe_open
 
+    if precision not in ("bf16", "fp32"):
+        raise ValueError(f"cohere_asr_v2: unsupported weight precision {precision!r}")
+
     expected = _expected_shapes(spec)
     by_shard = _resolve_shard_files(model_dir, set(expected))
+    shard_dtypes: dict[str, str] = {}
     weights: dict[str, np.ndarray] = {}
 
-    for shard_path, keys in by_shard.items():
-        with safe_open(str(shard_path), framework="numpy") as source:
+    with ExitStack() as stack:
+        opened: list[tuple[object, list[str]]] = []
+        # Validate every shard header while holding handles open before materializing any payload.
+        for shard_path, keys in by_shard.items():
+            source = stack.enter_context(safe_open(str(shard_path), framework="numpy"))
             available = set(source.keys())
             missing = [k for k in keys if k not in available]
             if missing:
@@ -221,11 +236,31 @@ def load_weights(model_dir: Path, spec: ModelSpec) -> dict[str, np.ndarray]:
                     raise ValueError(
                         f"cohere_asr_v2: tensor {key} has unsupported dtype {dtype}; expected BF16 or F32"
                     )
+                shard_dtypes[key] = dtype
+            opened.append((source, keys))
+
+        for source, keys in opened:
+            for key in keys:
+                dtype = shard_dtypes[key]
                 array = np.ascontiguousarray(source.get_tensor(key))
                 if dtype == "BF16" and array.dtype != ml_dtypes.bfloat16:
                     array = array.view(ml_dtypes.bfloat16)
-                if not np.isfinite(array.astype(np.float32)).all():
-                    raise ValueError(f"cohere_asr_v2: tensor {key} contains non-finite values")
+                flat = array.ravel()
+                check_bf16 = (
+                    precision == "bf16" and dtype == "F32" and ".conv.batch_norm." not in key
+                )
+                chunk_elems = 1 << 20
+                for start in range(0, flat.size, chunk_elems):
+                    chunk_f32 = flat[start : start + chunk_elems].astype(np.float32)
+                    if not np.isfinite(chunk_f32).all():
+                        raise ValueError(f"cohere_asr_v2: tensor {key} contains non-finite values")
+                    if check_bf16:
+                        with np.errstate(over="ignore", invalid="ignore"):
+                            bf16_f32 = chunk_f32.astype(ml_dtypes.bfloat16).astype(np.float32)
+                        if not np.isfinite(bf16_f32).all():
+                            raise ValueError(
+                                f"cohere_asr_v2: tensor {key} overflows bfloat16 conversion"
+                            )
                 weights[key] = array
 
     return weights
