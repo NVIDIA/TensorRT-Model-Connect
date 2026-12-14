@@ -2646,12 +2646,7 @@ def _entrypoint_evidence_fields(tree, entrypoint):
 # issue and must be removed as soon as the family records official E2E evidence.
 _TEMPORARY_EVIDENCE_ENTRYPOINT_WAIVERS: dict[str, str] = {
     "bamba": "#3865",
-    "bert_generation": "#3865",
-    "data2vec_vision": "#3865",
-    "diffllama": "#3865",
-    "doge": "#3865",
     "efficientloftr": "#3865",
-    "exaone4": "#3865",
     "funnel": "#3865",
     "groupvit": "#3865",
     "hiera": "#3865",
