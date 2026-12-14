@@ -112,6 +112,65 @@ def test_e2e_require_selected_checks_model_and_testcase_intersection() -> None:
     )
 
 
+def test_e2e_testcase_selection_matches_sibling_manifest_aliases(tmp_path: Path) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from families.nanbeige.tests import test_e2e
+
+    other_tests = tmp_path / "families" / "other_family" / "tests"
+    manifests_dir = other_tests / "manifests"
+    manifests_dir.mkdir(parents=True)
+    (manifests_dir / "other-alias.json").write_text(
+        json.dumps(
+            {
+                "family": "other_family",
+                "name": "other-alias",
+                "testcases": [{"name": "other-alias-case"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    items = [
+        SimpleNamespace(
+            originalname="test_e2e",
+            callspec=SimpleNamespace(params={"case_name": "nanbeige4.3-3b"}),
+            path=Path("families/nanbeige/tests/test_e2e.py"),
+        ),
+        SimpleNamespace(
+            originalname="test_e2e",
+            callspec=SimpleNamespace(params={"case_name": "other-alias-case"}),
+            path=other_tests / "test_e2e.py",
+        ),
+    ]
+
+    def _request(models: tuple[str, ...], testcases: tuple[str, ...]):
+        options = {
+            "--e2e-model": models,
+            "--e2e-testcase": testcases,
+            "--e2e-models-file": None,
+        }
+        return SimpleNamespace(
+            config=SimpleNamespace(getoption=lambda key: options[key]),
+            session=SimpleNamespace(items=items),
+        )
+
+    # Sibling manifest alias selected via --e2e-model skips Nanbeige cleanly.
+    with pytest.raises(pytest.skip.Exception):
+        test_e2e._require_selected(
+            "nanbeige4.3-3b",
+            _request(("nanbeige,other-alias",), ("other-alias-case",)),
+        )
+
+    # Unrelated alias fails cleanly instead of treating the sibling testcase as selected.
+    with pytest.raises(pytest.fail.Exception):
+        test_e2e._require_selected(
+            "nanbeige4.3-3b",
+            _request(("nanbeige,wrong-alias",), ("other-alias-case",)),
+        )
+
+
 def test_resolve_checkpoint_skips_incomplete_snapshot(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -143,6 +202,13 @@ def test_resolve_checkpoint_skips_incomplete_snapshot(
     monkeypatch.setenv("HF_HOME", str(complete_home))
     assert test_e2e._resolve_checkpoint() == complete_snap
 
+    # Also skip an indexed snapshot with unhashable non-string values in weight_map.
+    (partial_snap / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": ["model-00001-of-00002.safetensors"]}}),
+        encoding="utf-8",
+    )
+    assert test_e2e._resolve_checkpoint() == complete_snap
+
     # Also skip an indexed snapshot that is missing a referenced shard.
     (partial_snap / "model.safetensors.index.json").write_text(
         json.dumps(
@@ -157,6 +223,30 @@ def test_resolve_checkpoint_skips_incomplete_snapshot(
     )
     (partial_snap / "model-00001-of-00002.safetensors").write_bytes(b"")
     assert test_e2e._resolve_checkpoint() == complete_snap
+
+    # Incomplete fallback returned by snapshot_download must also be rejected.
+    import huggingface_hub
+
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "empty_home"))
+    monkeypatch.setattr(
+        huggingface_hub,
+        "snapshot_download",
+        lambda **_kwargs: str(partial_snap),
+    )
+    with pytest.raises(FileNotFoundError, match="Incomplete Nanbeige snapshot"):
+        test_e2e._resolve_checkpoint()
+
+
+def test_cli_binary_resolves_relative_trt_binary_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from families.nanbeige.tests import test_e2e
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TRTMC_BINARY", "./trtmc")
+    resolved = test_e2e._cli_binary(tmp_path / "build")
+    assert resolved.is_absolute()
+    assert resolved == (tmp_path / "trtmc").resolve()
 
 
 def test_reference_padding_logits_mask_excludes_unused_rows() -> None:

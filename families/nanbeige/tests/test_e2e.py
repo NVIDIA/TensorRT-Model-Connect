@@ -18,6 +18,29 @@ MANIFEST = json.loads((ROOT / "manifests/nanbeige4.3-3b.json").read_text(encodin
 CASE = MANIFEST["testcases"][0]
 
 
+def _manifest_aliases(item_path: Path, case: str) -> set[str]:
+    aliases: set[str] = set()
+    manifests_dir = item_path.parent / "manifests"
+    if not manifests_dir.is_dir():
+        return aliases
+    for manifest_path in sorted(manifests_dir.glob("*.json")):
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        testcases = data.get("testcases")
+        if not isinstance(testcases, list):
+            continue
+        if any(isinstance(tc, dict) and tc.get("name") == case for tc in testcases):
+            for key in ("family", "name"):
+                val = data.get(key)
+                if isinstance(val, str) and val:
+                    aliases.add(val)
+    return aliases
+
+
 def _selected_e2e_cases(items, model_filters: set[str], testcase_filters: set[str]) -> set[str]:
     matched: set[str] = set()
     for item in items:
@@ -37,6 +60,7 @@ def _selected_e2e_cases(items, model_filters: set[str], testcase_filters: set[st
                 idx = parts.index("families")
                 if idx + 1 < len(parts):
                     names.add(parts[idx + 1])
+            names.update(_manifest_aliases(item_path, case))
             if case == CASE["name"]:
                 names.update({MANIFEST["family"], MANIFEST["name"]})
             if not (model_filters & names):
@@ -96,13 +120,12 @@ def _is_complete_snapshot(candidate: Path) -> bool:
         return False
     if not isinstance(mapping, dict) or not mapping:
         return False
-    shard_names = set(mapping.values())
-    return all(
-        isinstance(name, str)
-        and SHARD_NAME.fullmatch(name) is not None
-        and (candidate / name).is_file()
-        for name in shard_names
-    )
+    shard_names: set[str] = set()
+    for name in mapping.values():
+        if not isinstance(name, str) or SHARD_NAME.fullmatch(name) is None:
+            return False
+        shard_names.add(name)
+    return all((candidate / name).is_file() for name in shard_names)
 
 
 def _resolve_checkpoint() -> Path:
@@ -120,13 +143,21 @@ def _resolve_checkpoint() -> Path:
 
     from huggingface_hub import snapshot_download
 
-    return Path(
+    downloaded = Path(
         snapshot_download(
             repo_id=MANIFEST["hf_id"],
             revision=MANIFEST["hf_revision"],
             local_files_only=True,
         )
     )
+    if not _is_complete_snapshot(downloaded):
+        raise FileNotFoundError(f"Incomplete Nanbeige snapshot: {downloaded}")
+    return downloaded
+
+
+def _cli_binary(build_dir: Path) -> Path:
+    raw = os.environ.get("TRTMC_BINARY")
+    return Path(raw).resolve() if raw else (build_dir / "trtmc").resolve()
 
 
 def _native_dir() -> Path:
@@ -366,13 +397,13 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     build_dir = _native_dir()
     runtime_raw = os.environ.get("TRTMC_RUNTIME_ROOT")
     assert runtime_raw, "selected Nanbeige E2E requires TRTMC_RUNTIME_ROOT"
-    runtime = Path(runtime_raw)
+    runtime = Path(runtime_raw).resolve()
     assert runtime.is_dir()
     assert (runtime / "libtrtmc_model_nanbeige.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer_cpp = build_dir / "test_nanbeige_sdk_cpp"
-    consumer_c = build_dir / "test_nanbeige_sdk_c"
-    cli_binary = Path(os.environ.get("TRTMC_BINARY", str(build_dir / "trtmc")))
+    consumer_cpp = (build_dir / "test_nanbeige_sdk_cpp").resolve()
+    consumer_c = (build_dir / "test_nanbeige_sdk_c").resolve()
+    cli_binary = _cli_binary(build_dir)
     assert consumer_cpp.is_file(), f"Build test_nanbeige_sdk_cpp target: {consumer_cpp}"
     assert consumer_c.is_file(), f"Build test_nanbeige_sdk_c target: {consumer_c}"
     assert cli_binary.is_file(), f"Build trtmc CLI target: {cli_binary}"
