@@ -40,14 +40,18 @@ double pillow_cubic(double value) {
     return 0.0;
 }
 
-std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t output_size) {
+std::vector<PillowSpan> make_pillow_plan(std::int32_t input_size, std::int32_t output_size,
+                                         std::int32_t crop_size) {
     const double scale = static_cast<double>(input_size) / output_size;
     const double filter_scale = std::max(scale, 1.0);
     const double support = 2.0 * filter_scale;
     const double inverse_filter_scale = 1.0 / filter_scale;
-    std::vector<PillowSpan> plan(static_cast<std::size_t>(output_size));
-    for (std::int32_t output_index = 0; output_index < output_size; ++output_index) {
-        const double center = (static_cast<double>(output_index) + 0.5) * scale;
+    // Use the full resize scale and the processor's floor-rounded crop offset.
+    // Positions outside the center crop never contribute to the result.
+    const auto start = (output_size - crop_size) / 2;
+    std::vector<PillowSpan> plan(static_cast<std::size_t>(crop_size));
+    for (std::int32_t output_index = 0; output_index < crop_size; ++output_index) {
+        const double center = (static_cast<double>(start + output_index) + 0.5) * scale;
         const auto first = static_cast<std::int32_t>(
             std::clamp(center - support + 0.5, 0.0, static_cast<double>(input_size)));
         const auto end = static_cast<std::int32_t>(
@@ -96,14 +100,14 @@ std::uint8_t apply_pillow_span(const std::uint8_t* source, std::size_t stride,
 }
 
 std::vector<float> resize_pillow_bicubic(const float* source, std::int32_t input_h,
-                                         std::int32_t input_w, std::int32_t output_h,
-                                         std::int32_t output_w) {
+                                         std::int32_t input_w, LlavaResizeShape resized,
+                                         std::int32_t output_h, std::int32_t output_w) {
     std::vector<std::uint8_t> input(static_cast<std::size_t>(input_h) * input_w * 3U);
     std::transform(source, source + input.size(), input.begin(), [](float value) {
         return static_cast<std::uint8_t>(std::lround(std::clamp(value, 0.0F, 1.0F) * 255.0F));
     });
 
-    const auto horizontal_plan = make_pillow_plan(input_w, output_w);
+    const auto horizontal_plan = make_pillow_plan(input_w, resized.width, output_w);
     std::vector<std::uint8_t> horizontal(static_cast<std::size_t>(input_h) * output_w * 3U);
     for (std::int32_t y = 0; y < input_h; ++y) {
         for (std::int32_t x = 0; x < output_w; ++x) {
@@ -116,7 +120,7 @@ std::vector<float> resize_pillow_bicubic(const float* source, std::int32_t input
         }
     }
 
-    const auto vertical_plan = make_pillow_plan(input_h, output_h);
+    const auto vertical_plan = make_pillow_plan(input_h, resized.height, output_h);
     std::vector<float> output(static_cast<std::size_t>(output_h) * output_w * 3U);
     for (std::int32_t y = 0; y < output_h; ++y) {
         const auto& span = vertical_plan[static_cast<std::size_t>(y)];
@@ -149,10 +153,10 @@ void validate(const LlavaClipConfig& config) {
 
 LlavaResizeShape compute_llava_resize_shape(std::int32_t image_height, std::int32_t image_width,
                                             const LlavaClipConfig& config) {
-    if (image_height <= 0 || image_width <= 0)
-        throw std::invalid_argument("llava source dimensions must be positive");
+    if (image_height <= 0 || image_width <= 0 || image_height > 8192 || image_width > 8192)
+        throw std::invalid_argument("llava expects an image with 1 to 8192 pixels per side");
     validate(config);
-    if (config.input_image_h != config.input_image_w)
+    if (config.input_image_h > 8192 || config.input_image_h != config.input_image_w)
         throw std::invalid_argument("llava crops to a square, so both sides must match");
 
     // The reference scales the shortest edge to the crop size and truncates the
@@ -177,19 +181,13 @@ std::vector<float> preprocess_llava_image(const float* image_pixels, std::int32_
     validate(config);
 
     const auto shape = compute_llava_resize_shape(image_height, image_width, config);
-    const auto resized =
-        resize_pillow_bicubic(image_pixels, image_height, image_width, shape.height, shape.width);
-
-    // The reference centre crop floors the offset; torchvision rounds it, which
-    // differs by one column whenever the surplus is odd.
-    const std::int32_t crop_y = (shape.height - config.input_image_h) / 2;
-    const std::int32_t crop_x = (shape.width - config.input_image_w) / 2;
+    const auto resized = resize_pillow_bicubic(image_pixels, image_height, image_width, shape,
+                                               config.input_image_h, config.input_image_w);
     const auto plane = static_cast<std::size_t>(config.input_image_h) * config.input_image_w;
     std::vector<float> pixel_values(3U * plane);
     for (std::int32_t y = 0; y < config.input_image_h; ++y) {
         for (std::int32_t x = 0; x < config.input_image_w; ++x) {
-            const auto source =
-                ((static_cast<std::size_t>(crop_y + y) * shape.width + crop_x + x) * 3);
+            const auto source = (static_cast<std::size_t>(y) * config.input_image_w + x) * 3;
             for (std::int32_t c = 0; c < 3; ++c) {
                 const auto channel = static_cast<std::size_t>(c);
                 pixel_values[channel * plane + static_cast<std::size_t>(y) * config.input_image_w +

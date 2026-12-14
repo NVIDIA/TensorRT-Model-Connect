@@ -4,6 +4,8 @@ This family builds `llava-hf/llava-1.5-7b-hf` into native TensorRT engines for
 `images_text_to_text` v1.0, with a secondary `text_continuation` v1.0 binding. The checked testcase pins Hugging Face revision
 `b234b804b114d9e37bb655e11cbbb5f5e971b7a9`.
 
+The family accepts RGB images up to 8192 pixels per side and raw questions or text prefixes up to 256 KiB. The processor evaluates only the center crop of the resized image.
+
 The image Task takes one user message with an image followed by its question.
 The family renders the checkpoint's image prefix internally. Pass packed RGB
 bytes or normalized floats. The text Task accepts raw UTF-8 or checkpoint

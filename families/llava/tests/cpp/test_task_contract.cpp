@@ -2,6 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
+#include "families/llava/runtime/image_preprocess_seam.h"
 #include "families/llava/runtime/pipeline.h"
 
 #include <array>
@@ -122,6 +123,17 @@ void check(bool condition, const char* why) {
         throw std::runtime_error(why);
 }
 void exercise() {
+    LlavaClipConfig crop;
+    crop.input_image_h = crop.input_image_w = 32;
+    crop.image_mean.assign(3, 0.0F);
+    crop.image_std.assign(3, 1.0F);
+    const std::vector<float> strip(8192 * 3, 1.0F);
+    for (const int height : {1, 8192}) {
+        const auto center = preprocess_llava_image(strip.data(), height, 8192 / height, crop);
+        check(center == std::vector<float>(3 * 32 * 32, 1.0F),
+              "wide and tall images must produce just the center crop");
+    }
+
     auto decoder = std::make_unique<Engine>(false), vision = std::make_unique<Engine>(true);
     auto* dec = decoder.get();
     auto* encoder = vision.get();
@@ -150,6 +162,12 @@ void exercise() {
           "task inventory");
     auto& visual = *static_cast<Visual*>(bindings[0].implementation);
     auto& text = *static_cast<Text*>(bindings[1].implementation);
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)text.run({std::string_view{oversized}}, {});
+        throw std::runtime_error("oversized raw prefix was accepted");
+    } catch (const std::invalid_argument&) {
+    }
     const auto simple = text.run({std::string_view{"prefix"}}, {});
     check(simple.token_ids == std::vector<std::int32_t>{4} && simple.text == "4" && !encoder->calls,
           "text-only path or bundled EOS");
@@ -174,6 +192,9 @@ void exercise() {
         }
         check(bad && !encoder->calls && before == dec->calls, "bad request reached engine");
     };
+    parts[1] = internal::TextPartView{oversized};
+    reject();
+    parts[1] = internal::TextPartView{"color?"};
     std::swap(parts[0], parts[1]);
     reject();
     std::swap(parts[0], parts[1]);
@@ -187,6 +208,8 @@ void exercise() {
         internal::ImageView{vals.data(), sizeof(vals), 2, 2, 3, internal::ImageFormat::Float32};
     reject();
     parts[0] = image;
+    const internal::ConfigEntry chat{"use_chat_template", true};
+    reject({&chat, 1});
     const internal::ConfigEntry too_large{"max_new_tokens", std::int64_t{133}};
     reject({&too_large, 1});
     alignas(int32_t) unsigned char storage[sizeof(int32_t) + 1]{};
@@ -213,6 +236,9 @@ void exercise() {
     check(result.token_ids == std::vector<int32_t>{6} && result.text == "6" &&
               encoder->calls == 1 && dec->embeddings == std::vector<float>({1, 3}),
           "image patch sequence and model output");
+    const internal::ConfigEntry raw_control{"use_chat_template", false};
+    check(text.run({std::string_view{"prefix"}}, {&raw_control, 1}).token_ids == simple.token_ids,
+          "raw server completion changed the continuation");
     check(text.run({Span<const int32_t>{raw}}, {}).token_ids == simple.token_ids &&
               encoder->calls == 1,
           "text request after image state");

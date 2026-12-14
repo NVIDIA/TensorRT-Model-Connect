@@ -22,6 +22,7 @@
 namespace trtmc {
 
 namespace {
+constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
 
 void validate_pipeline_components(const ITrtModule* text_decoder, const LlavaInferenceState* state,
                                   const ITrtModule* prefill) {
@@ -44,6 +45,7 @@ using internal::ConfigKind;
 const internal::ConfigField fields[] = {
     {"max_new_tokens", ConfigKind::I64, std::int64_t{128},
      "Token budget. Nonpositive values select 128."},
+    {"use_chat_template", ConfigKind::Bool, false, "Raw text does not use a chat template."},
     {"temperature", ConfigKind::F64, 1.0, "Nonnegative sampling temperature."},
     {"top_k", ConfigKind::I64, std::int64_t{1},
      "Top-k cutoff; nonpositive values leave the vocabulary unrestricted when sampling."},
@@ -60,6 +62,8 @@ const internal::ConfigField fields[] = {
 TextGenerationConfig generation_options(internal::ConfigView cfg, int32_t vocabulary,
                                         int32_t capacity) {
     internal::validate_config(fields, cfg);
+    if (*internal::config_get<bool>(cfg, fields, "use_chat_template"))
+        throw internal::ConfigError("LLaVA does not apply a second chat template");
     const auto integer = [&](std::string_view name) {
         const auto value = *internal::config_get<std::int64_t>(cfg, fields, name);
         if (value < INT32_MIN || value > INT32_MAX)
@@ -118,6 +122,8 @@ TextResult LlavaPipeline::run(const internal::TextContinuationRequest& request,
     auto [max_new, eos] = resolve_gen_limits(cfg);
     std::vector<std::int32_t> input_ids;
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (text->size() > kMaxRawPrefixBytes)
+            throw std::invalid_argument("LLaVA raw prefix exceeds 256 KiB");
         if (!text->empty() && !text->data())
             throw std::invalid_argument("LLaVA text storage is missing");
         input_ids = tokenizer_->encode(std::string(*text));
@@ -511,6 +517,8 @@ TextResult LlavaPipeline::run(const internal::ImagesTextToTextRequest& request,
         image->height > std::numeric_limits<std::size_t>::max() / image->width / 3 / sizeof(float))
         throw std::invalid_argument("LLaVA requires packed RGB storage and a text question");
     const auto cfg = generation_options(options, config_.vocab_size, config_.prefill_max_length);
+    if (text->text.size() > kMaxRawPrefixBytes)
+        throw std::invalid_argument("LLaVA question exceeds 256 KiB");
     const auto prompt = std::string(text->text);
     // The checkpoint fixes the image grid, so validate the formatted prefix before either engine.
     auto input_ids = tokenizer_->encode(
