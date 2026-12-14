@@ -20,8 +20,11 @@ The frame count, width and height are fixed at build time. A one-frame bundle
 also implements `text_to_image` and returns the same pixels. Multi-frame bundles
 implement the video Task. The two checked-in profiles produce nine 256×256
 frames. The native scheduler accepts a step count and guidance scale. It uses
-the bundle defaults for nonpositive steps and a negative scale. The T5 encoder
-uses the bundle’s saved negative prompt. Explicit packed Float32 latents take
+the bundle defaults for nonpositive steps and a negative scale. A request may select up to 1000
+denoising steps. With guidance above 1, the Task uses an explicit
+`negative_prompt` or the bundle's saved negative prompt when omitted. With
+guidance at or below 1, only the positive prediction contributes. Each text
+input is limited to 1 MiB. Explicit packed Float32 latents take
 precedence over the seed. Otherwise the native generator uses its seeded normal
 distribution, with negative seeds selecting zero.
 

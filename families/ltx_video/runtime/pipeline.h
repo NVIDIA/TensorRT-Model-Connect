@@ -55,9 +55,9 @@ class LTXVideoPipeline final : public IImageGeneration,
   private:
     bool run_t5_encoder(const std::vector<int32_t>& input_ids, std::vector<float>& text_embeddings,
                         int32_t& real_tokens);
-    bool encode_prompt(const std::string& prompt, std::vector<float>& prompt_embeddings,
-                       int32_t& prompt_tokens, std::vector<float>& negative_embeddings,
-                       int32_t& negative_tokens);
+    bool encode_prompt(const std::string& prompt, const std::string& negative_prompt,
+                       std::vector<float>& prompt_embeddings, int32_t& prompt_tokens,
+                       std::vector<float>& negative_embeddings, int32_t& negative_tokens);
     bool run_denoiser(const std::vector<float>& packed_latents,
                       const std::vector<float>& text_embeddings, int32_t real_tokens,
                       float timestep, std::vector<float>& output);
@@ -85,7 +85,7 @@ class LTXVideoPipeline final : public IImageGeneration,
     std::vector<internal::ConfigField> fields_;
     std::mutex mutex_;
     ImageResult generate_clip(const std::string&, const ImageGenerationConfig&,
-                              Span<const float> initial);
+                              Span<const float> initial, const std::string& negative_prompt);
     ImageResult run_clip(std::string_view, Span<const float>, internal::ConfigView);
 };
 

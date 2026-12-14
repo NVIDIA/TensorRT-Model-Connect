@@ -159,9 +159,13 @@ void exercise(int frames) {
             image_rejected = true;
         }
     }
+    const internal::ConfigEntry long_negative{"negative_prompt", borrowed};
+    check(rejected({}, {&long_negative, 1}), "accepted oversized negative prompt");
     munmap(guard, too_long);
     check(video_rejected && image_rejected && tokenizer->seen.empty(),
           "oversized prompt was read or tokenized");
+    const internal::ConfigEntry too_many{"num_steps", int64_t{1001}};
+    check(rejected({}, {&too_many, 1}), "accepted excessive denoising steps");
     const internal::ConfigEntry bad_width{"width", int64_t{3}};
     check(rejected({}, {&bad_width, 1}), "accepted wrong frame size");
     check(rejected({initial.data(), initial.size() - 1}, {}), "accepted short packed latents");
@@ -193,6 +197,19 @@ void exercise(int frames) {
                   clip.frames.pixels[start + 1] == 0.5F && clip.frames.pixels[start + 2] == 1.0F,
               "incorrect THWC pixels or frame time");
     }
+    diffusion->calls = 0;
+    tokenizer->seen.clear();
+    const internal::ConfigEntry guided[] = {{"guidance_scale", 3.0},
+                                            {"negative_prompt", std::string_view{"override"}}};
+    (void)task.run({"conditioning", {}}, guided);
+    check(tokenizer->seen == std::vector<std::string>({"conditioning", "override"}) &&
+              diffusion->calls == 4,
+          "guided generation must use the request's negative prompt");
+    tokenizer->seen.clear();
+    diffusion->calls = 0;
+    (void)task.run({"conditioning", {}}, {guided, 1});
+    check(tokenizer->seen == std::vector<std::string>({"conditioning", "stored"}),
+          "a request override must not change the saved negative prompt");
     diffusion->calls = 0;
     const internal::ConfigEntry seed{"seed", int64_t{42}};
     (void)task.run({"conditioning", {}}, {&seed, 1});

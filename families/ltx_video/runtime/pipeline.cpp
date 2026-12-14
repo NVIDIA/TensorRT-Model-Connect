@@ -24,6 +24,8 @@ namespace trtmc {
 namespace {
 
 using half_bits_t = uint16_t;
+constexpr int32_t kTrainingTimesteps = 1000;
+constexpr std::size_t kMaxPromptBytes = 1024 * 1024;
 
 half_bits_t fp32_to_fp16(float v) {
     uint32_t bits;
@@ -331,8 +333,9 @@ void validate_ltx_profile(const LTXVideoDiffusionConfig& c, const LTXVideoOption
         (c.video_num_frames - 1) % c.scale_factor_temporal ||
         c.video_height % c.scale_factor_spatial || c.video_width % c.scale_factor_spatial ||
         c.z_dim <= 0 || c.text_seq_len <= 0 || c.text_encoder_dim <= 0 ||
-        c.num_inference_steps <= 0 || c.num_inference_steps == INT32_MAX ||
-        !std::isfinite(c.guidance_scale) || options.frame_rate <= 0)
+        c.num_inference_steps <= 0 || c.num_inference_steps > kTrainingTimesteps ||
+        options.negative_prompt.size() > kMaxPromptBytes || !std::isfinite(c.guidance_scale) ||
+        options.frame_rate <= 0)
         throw std::runtime_error("Invalid LTX video, text or diffusion profile");
     const auto max = std::vector<float>().max_size();
     const auto seq = static_cast<size_t>(ltx_sequence_length(c));
@@ -356,11 +359,11 @@ LTXVideoPipeline::LTXVideoPipeline(std::unique_ptr<ITrtModule> text_encoder,
     fields_ = {{"seed", K::I64, int64_t{0},
                 "Native RNG seed; negative values use zero. Replay latents bypass initialization."},
                {"num_steps", K::I64, int64_t{config_.num_inference_steps},
-                "Denoising steps; nonpositive selects the bundle default."},
+                "Up to 1000 denoising steps. Nonpositive selects the bundle default."},
                {"guidance_scale", K::F64, static_cast<double>(config_.guidance_scale),
                 "Classifier-free guidance scale; negative selects the bundle default."},
                {"negative_prompt", K::String, std::string_view{options_.negative_prompt},
-                "The native T5 encoder uses the negative prompt saved in the bundle."},
+                "Negative text for guidance above 1. Omission keeps the saved prompt."},
                {"height", K::I64, int64_t{config_.video_height}, "Fixed output height."},
                {"width", K::I64, int64_t{config_.video_width}, "Fixed output width."},
                {"num_frames", K::I64, int64_t{config_.video_num_frames},
@@ -401,7 +404,7 @@ bool LTXVideoPipeline::run_t5_encoder(const std::vector<int32_t>& input_ids,
     return true;
 }
 
-bool LTXVideoPipeline::encode_prompt(const std::string& prompt,
+bool LTXVideoPipeline::encode_prompt(const std::string& prompt, const std::string& negative_prompt,
                                      std::vector<float>& prompt_embeddings, int32_t& prompt_tokens,
                                      std::vector<float>& negative_embeddings,
                                      int32_t& negative_tokens) {
@@ -411,8 +414,7 @@ bool LTXVideoPipeline::encode_prompt(const std::string& prompt,
     }
 
     const auto prompt_ids = tokenize_t5(*tokenizer_, prompt, config_.text_seq_len);
-    const auto negative_ids =
-        tokenize_t5(*tokenizer_, options_.negative_prompt, config_.text_seq_len);
+    const auto negative_ids = tokenize_t5(*tokenizer_, negative_prompt, config_.text_seq_len);
 
     if (!run_t5_encoder(prompt_ids, prompt_embeddings, prompt_tokens))
         return false;
@@ -529,7 +531,7 @@ bool LTXVideoPipeline::denoise_loop(std::vector<float>& latents,
                                     int32_t negative_tokens, int32_t num_steps,
                                     float guidance_scale) {
     diffusion::ltx_video_scheduler::FlowMatchEulerState scheduler;
-    scheduler.num_train_timesteps = 1000;
+    scheduler.num_train_timesteps = kTrainingTimesteps;
     scheduler.shift = config_.flow_shift;
     scheduler.use_dynamic_shifting = config_.use_dynamic_shifting;
     scheduler.base_shift = config_.base_shift;
@@ -594,22 +596,26 @@ ImageResult LTXVideoPipeline::run_clip(std::string_view prompt, Span<const float
     cfg.num_steps = integer("num_steps");
     const auto guidance = *internal::config_get<double>(options, fields, "guidance_scale");
     if (!std::isfinite(guidance) || guidance > std::numeric_limits<float>::max() ||
-        cfg.num_steps == INT32_MAX)
-        throw internal::ConfigError("LTX guidance or step count is not representable");
+        cfg.num_steps > kTrainingTimesteps)
+        throw internal::ConfigError("LTX requires finite guidance and at most 1000 steps");
     cfg.guidance_scale = guidance < 0 ? -1.0F : static_cast<float>(guidance);
     if (guidance > 0 && cfg.guidance_scale == 0)
         throw internal::ConfigError("LTX guidance is below float32 range");
     // The Unigram tokenizer scores a complete word before truncating to the T5 profile.
-    constexpr std::size_t max_prompt_bytes = 1024 * 1024;
-    if (prompt.size() > max_prompt_bytes || (!prompt.empty() && !prompt.data()))
-        throw std::invalid_argument("LTX Task prompt requires at most 1 MiB of UTF-8 storage");
+    const auto negative =
+        *internal::config_get<std::string_view>(options, fields, "negative_prompt");
+    if (prompt.size() > kMaxPromptBytes || (!prompt.empty() && !prompt.data()) ||
+        negative.size() > kMaxPromptBytes || (!negative.empty() && !negative.data()))
+        throw std::invalid_argument("LTX prompts require at most 1 MiB of UTF-8 storage each");
+    const auto scale = cfg.guidance_scale >= 0.0F ? cfg.guidance_scale : config_.guidance_scale;
+    cfg.negative_prompt = scale > 1.0F ? std::string(negative) : options_.negative_prompt;
     const auto count = static_cast<size_t>(ltx_sequence_length(config_)) * config_.z_dim;
     if (!initial.empty() &&
         (initial.size() != count || !initial.data() ||
          reinterpret_cast<std::uintptr_t>(initial.data()) % alignof(float) ||
          !std::all_of(initial.begin(), initial.end(), [](float x) { return std::isfinite(x); })))
         throw std::invalid_argument("LTX replay requires the exact finite packed latent tensor");
-    return generate_clip(std::string(prompt), cfg, initial);
+    return generate_clip(std::string(prompt), cfg, initial, cfg.negative_prompt);
 }
 internal::VideoResult LTXVideoPipeline::run(const internal::TextToVideoRequest& req,
                                             internal::ConfigView options) {
@@ -635,13 +641,17 @@ ImageResult LTXVideoPipeline::run(const internal::TextToImageRequest& req,
 }
 ImageResult LTXVideoPipeline::generate_image(const std::string& prompt,
                                              const ImageGenerationConfig& cfg) {
-    return generate_clip(prompt, cfg, {cfg.initial_latents.data(), cfg.initial_latents.size()});
+    return generate_clip(prompt, cfg, {cfg.initial_latents.data(), cfg.initial_latents.size()},
+                         options_.negative_prompt);
 }
 ImageResult LTXVideoPipeline::generate_clip(const std::string& prompt,
                                             const ImageGenerationConfig& cfg,
-                                            Span<const float> initial) {
+                                            Span<const float> initial,
+                                            const std::string& negative_prompt) {
     const std::lock_guard<std::mutex> lock(mutex_);
     const int32_t num_steps = (cfg.num_steps > 0) ? cfg.num_steps : config_.num_inference_steps;
+    if (num_steps > kTrainingTimesteps)
+        throw internal::ConfigError("LTX supports at most 1000 denoising steps");
     const float guidance_scale =
         (cfg.guidance_scale >= 0.0F) ? cfg.guidance_scale : config_.guidance_scale;
     const int32_t seed = (cfg.seed >= 0) ? cfg.seed : 0;
@@ -658,8 +668,8 @@ ImageResult LTXVideoPipeline::generate_clip(const std::string& prompt,
     std::vector<float> negative_embeddings;
     int32_t prompt_tokens = 0;
     int32_t negative_tokens = 0;
-    if (!encode_prompt(prompt, prompt_embeddings, prompt_tokens, negative_embeddings,
-                       negative_tokens)) {
+    if (!encode_prompt(prompt, negative_prompt, prompt_embeddings, prompt_tokens,
+                       negative_embeddings, negative_tokens)) {
         return {};
     }
 
