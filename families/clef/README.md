@@ -17,6 +17,9 @@ and BF16 weights. The production runtime is C++ and executes native TensorRT
 graphs through ModelConnect. Python and Torch are used for building and
 reference validation, not inference.
 
+The public Task accepts a JSON document up to 4 MiB with at most 64 nested
+objects and arrays, including the root. The model’s token budget still applies.
+
 ## Task SDK
 
 New bundles default to `decision_record_to_scored_answers` for records with

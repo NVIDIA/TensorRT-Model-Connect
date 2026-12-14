@@ -189,6 +189,11 @@ void check_provider(const std::filesystem::path& path, bool visual) {
     const internal::ConfigEntry invalid{"max_state_tokens", int64_t{-2}};
     rejects<internal::ConfigError>([&] { (void)plain.run({record}, {&invalid, 1}); });
     rejects<std::invalid_argument>([&] { (void)plain.run({"{"}, {}); });
+    const auto nested =
+        R"({"state":)" + std::string(64, '[') + "0" + std::string(64, ']') + R"(,"questions":{}})";
+    const auto oversized = record + std::string(4 * 1024 * 1024, ' ');
+    rejects<std::invalid_argument>([&] { (void)plain.run({nested}, {}); });
+    rejects<std::invalid_argument>([&] { (void)plain.run({oversized}, {}); });
     const auto scored = plain.run({record}, {});
     check(scored.input_tokens > 0 && scored.scores.size() == 2, "missing scores or usage");
     const auto& first = scored.scores.at(0);

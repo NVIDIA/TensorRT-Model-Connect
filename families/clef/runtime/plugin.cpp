@@ -17,6 +17,15 @@
 
 namespace trtmc::clef {
 namespace {
+constexpr std::size_t kMaxRecordBytes = 4 * 1024 * 1024;
+
+bool validate_record_depth(int depth, Json::parse_event_t event, Json&) {
+    if (depth >= 64 &&
+        (event == Json::parse_event_t::object_start || event == Json::parse_event_t::array_start))
+        throw std::invalid_argument("Clef decision record exceeds 64 nesting levels");
+    return true;
+}
+
 float to_float(std::uint16_t value) {
     std::uint32_t bits = static_cast<std::uint32_t>(value) << 16;
     float result;
@@ -125,8 +134,9 @@ class Pipeline final : public IStructuredDecision,
     }
     StructuredDecisionResult run(const internal::DecisionRecordRequest& request,
                                  internal::ConfigView config) override {
-        if (request.document.empty() || !request.document.data())
-            throw std::invalid_argument("Clef requires a nonempty decision record");
+        if (request.document.empty() || !request.document.data() ||
+            request.document.size() > kMaxRecordBytes)
+            throw std::invalid_argument("Clef requires a decision record of at most 4 MiB");
         return decide({std::string(request.document), {}, {}, max_state_tokens(config)});
     }
     StructuredDecisionResult run(const internal::VisualDecisionRecordRequest& request,
@@ -134,6 +144,7 @@ class Pipeline final : public IStructuredDecision,
         if (!vision_)
             throw internal::UnsupportedTask("this Clef bundle lacks vision.plan");
         if (request.document.empty() || !request.document.data() ||
+            request.document.size() > kMaxRecordBytes ||
             (request.images.empty() && request.videos.empty()) ||
             (!request.images.empty() &&
              (!request.images.data() ||
@@ -159,7 +170,7 @@ class Pipeline final : public IStructuredDecision,
             (typed->images.size() > static_cast<size_t>(max_length_) ||
              typed->videos.size() > static_cast<size_t>(max_length_) - typed->images.size()))
             throw internal::ConfigError("Clef media exceeds the bundle sequence capacity");
-        const auto document = Json::parse(request.document, nullptr, false);
+        const auto document = Json::parse(request.document, validate_record_depth, false);
         if (!document.is_object())
             throw std::invalid_argument("Clef requires a JSON object as the decision record");
         if (document.contains("model") && !document["model"].is_string())
