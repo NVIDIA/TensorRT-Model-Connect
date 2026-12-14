@@ -57,8 +57,17 @@ inline TextGenerationConfig generation_config(api::ConfigView supplied, bool med
         throw std::invalid_argument("Gemma4 max_new_tokens must be positive");
     config.top_k = integer("top_k", 1);
     config.seed = integer("seed", -1);
-    config.temperature = *api::config_get<double>(supplied, schema, "temperature");
-    config.top_p = *api::config_get<double>(supplied, schema, "top_p");
+    const auto number = [&](const char* name, double upper) {
+        const auto value = *api::config_get<double>(supplied, schema, name);
+        if (!(value >= 0.0 && value <= upper))
+            throw api::ConfigError(std::string("Gemma4 option outside sampling range: ") + name);
+        const auto narrowed = static_cast<float>(value);
+        if (value != 0.0 && narrowed == 0.0F)
+            throw api::ConfigError(std::string("Gemma4 option underflows FP32: ") + name);
+        return narrowed;
+    };
+    config.temperature = number("temperature", std::numeric_limits<float>::max());
+    config.top_p = number("top_p", 1.0);
     config.use_chat_template = *api::config_get<bool>(supplied, schema, "use_chat_template");
     config.enable_thinking = *api::config_get<bool>(supplied, schema, "enable_thinking");
     const auto system = *api::config_get<std::string_view>(supplied, schema, "system_prompt");

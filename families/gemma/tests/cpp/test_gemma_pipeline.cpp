@@ -482,6 +482,11 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
         }
     };
     reject_config({"generation_mode", std::string_view{"unsupported"}});
+    reject_config({"top_k", std::int64_t{-1}});
+    reject_config({"stop_check_interval", std::int64_t{0}});
+    reject_config({"temperature", -1.0});
+    reject_config({"top_p", 1.0 + 1e-10});
+    reject_config({"min_p", -0.1});
     const std::string oversized(256 * 1024 + 1, 'x');
     reject_config({"generation_mode", std::string_view{oversized}});
     reject_config({"system_prompt", std::string_view{oversized}});

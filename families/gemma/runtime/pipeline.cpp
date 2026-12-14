@@ -271,19 +271,22 @@ TextGenerationConfig GemmaTextGenerationPipeline::request_config(internal::Confi
         *internal::config_get<bool>(supplied, fields, "stop_on_boxed_answer");
     config.stop_check_interval = integer("stop_check_interval", 16);
     config.seed = integer("seed", -1);
-    const auto number = [&](const char* name) {
+    if (config.top_k < 0 || config.stop_check_interval < 1)
+        throw internal::ConfigError(
+            "Gemma requires nonnegative top_k and a positive stop interval");
+    const auto number = [&](const char* name, double upper) {
         const double value = *internal::config_get<double>(supplied, fields, name);
-        if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
-            throw internal::ConfigError(std::string("Gemma option outside finite FP32 range: ") +
+        if (!(value >= 0.0 && value <= upper))
+            throw internal::ConfigError(std::string("Gemma option outside sampling range: ") +
                                         name);
         const auto narrowed = static_cast<float>(value);
         if (value != 0.0 && narrowed == 0.0F)
             throw internal::ConfigError(std::string("Gemma option underflows FP32: ") + name);
         return narrowed;
     };
-    config.temperature = number("temperature");
-    config.top_p = number("top_p");
-    config.min_p = number("min_p");
+    config.temperature = number("temperature", std::numeric_limits<float>::max());
+    config.top_p = number("top_p", 1.0);
+    config.min_p = number("min_p", 1.0);
     config.eos_token_id = integer("eos_token_id", -1);
     if (config.eos_token_id >= config_.vocab_size)
         throw internal::ConfigError("Gemma EOS override is outside the vocabulary");

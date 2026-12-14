@@ -142,6 +142,16 @@ int main() {
         rejected = true;
     }
     check(rejected, "Edge must reject oversized system messages");
+    for (const auto& option : {trtmc::internal::ConfigEntry{"temperature", 1e-100},
+                               trtmc::internal::ConfigEntry{"top_p", 1.0 + 1e-10}}) {
+        rejected = false;
+        try {
+            (void)trtmc::gemma::edge_llm::generation_config({&option, 1}, false, 128);
+        } catch (const trtmc::internal::ConfigError&) {
+            rejected = true;
+        }
+        check(rejected, "Edge must validate sampling controls before converting to float");
+    }
     const trtmc::internal::ConfigEntry oversized_seed[]{{"seed", std::int64_t{2147483648}}};
     rejected = false;
     try {
