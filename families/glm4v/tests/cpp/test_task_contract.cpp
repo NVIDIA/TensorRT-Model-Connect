@@ -141,6 +141,9 @@ int main() {
         check(bindings.size() == 1 && bindings[0].key.id == IImagesTextToText::kTask &&
                   bindings[0].key.major == 1 && bindings[0].key.minor == 0,
               "wrong GLM4V task");
+        for (const auto* dimension : {"fixed_image_height", "fixed_image_width"})
+            check(config_get<int64_t>({}, bindings.front().fields, dimension) == 224,
+                  "fixed RGB geometry must be visible to the server");
         auto& api = *static_cast<IImagesTextToText*>(bindings.front().implementation);
         std::vector<uint8_t> bytes(224 * 224 * 3, 255);
         std::vector<float> floats(bytes.size(), 0.F);
@@ -201,6 +204,24 @@ int main() {
             }
             check(rejected, "configured system media placeholder accepted");
         }
+        const std::string oversized(256 * 1024 + 1, 'x');
+        for (const auto& invalid : {ConfigEntry{"fixed_image_width", int64_t{1}},
+                                    ConfigEntry{"fixed_image_height", int64_t{225}},
+                                    ConfigEntry{"system_prompt", std::string_view{oversized}},
+                                    ConfigEntry{"generation_mode", std::string_view{oversized}}}) {
+            try {
+                (void)api.run({{&user, 1}, {}}, {&invalid, 1});
+                throw std::runtime_error("GLM4V accepted invalid request controls");
+            } catch (const ConfigError&) {
+            }
+        }
+        parts[1] = TextPartView{oversized};
+        try {
+            (void)run();
+            throw std::runtime_error("GLM4V accepted an oversized instruction");
+        } catch (const std::invalid_argument&) {
+        }
+        parts[1] = TextPartView{"Q"};
         const ConfigEntry bad_seed[] = {{"seed", int64_t{INT32_MAX} + 1}};
         rejected = false;
         try {

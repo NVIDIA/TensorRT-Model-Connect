@@ -36,7 +36,12 @@ std::vector<float> output(const TensorMap& outputs, const char* name,
     return values;
 }
 using internal::ConfigKind;
+constexpr std::size_t kMaxTextBytes = 256 * 1024;
 const internal::ConfigField fields[] = {
+    {"fixed_image_height", ConfigKind::I64, std::int64_t{224},
+     "Required height of the decoded RGB input."},
+    {"fixed_image_width", ConfigKind::I64, std::int64_t{224},
+     "Required width of the decoded RGB input."},
     {"max_new_tokens", ConfigKind::I64, std::int64_t{128},
      "Positive new token budget within the 256-token sequence profile"},
     {"temperature", ConfigKind::F64, 1.0, "Greedy decoder requires temperature 1"},
@@ -70,15 +75,22 @@ TextGenerationConfig controls(internal::ConfigView options) {
     if (number("temperature") != 1 || integer("top_k") != 1 || number("top_p") != 1 ||
         number("min_p") != 0 || number("repetition_penalty") != 1)
         throw internal::ConfigError("glm4v requires its greedy generation settings");
+    if (integer("fixed_image_height") != 224 || integer("fixed_image_width") != 224)
+        throw internal::ConfigError("glm4v requires 224x224 input");
     TextGenerationConfig cfg;
     cfg.max_new_tokens = integer("max_new_tokens");
     cfg.eos_token_id = integer("eos_token_id");
     cfg.seed = integer("seed");
-    cfg.text_generation_mode =
-        *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    if (mode != "auto" && mode != "raw")
+        throw internal::ConfigError("glm4v requires auto or raw generation");
+    cfg.text_generation_mode = mode;
     cfg.use_chat_template = *internal::config_get<bool>(options, fields, "use_chat_template");
     cfg.enable_thinking = *internal::config_get<bool>(options, fields, "enable_thinking");
-    cfg.system_prompt = *internal::config_get<std::string_view>(options, fields, "system_prompt");
+    const auto system = *internal::config_get<std::string_view>(options, fields, "system_prompt");
+    if (system.size() > kMaxTextBytes)
+        throw internal::ConfigError("glm4v system prompt exceeds 256 KiB");
+    cfg.system_prompt = system;
     return cfg;
 }
 
@@ -116,7 +128,8 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
             !aligned(system.parts.data()))
             throw std::invalid_argument("glm4v requires one text part in the system message");
         const auto* text = std::get_if<internal::TextPartView>(&system.parts[0]);
-        if (!text || (!text->text.empty() && !text->text.data()))
+        if (!text || text->text.size() > kMaxTextBytes ||
+            (!text->text.empty() && !text->text.data()))
             throw std::invalid_argument("glm4v invalid system text");
         if ((!cfg.system_prompt.empty() && cfg.system_prompt != text->text) ||
             (!cfg.use_chat_template &&
@@ -136,6 +149,8 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
     if (!prompt || (!prompt->text.empty() && !prompt->text.data()) || !image || !image->data ||
         image->height != 224 || image->width != 224 || image->channels != 3)
         throw std::invalid_argument("glm4v requires one 224x224 RGB image followed by text");
+    if (prompt->text.size() > kMaxTextBytes - cfg.system_prompt.size())
+        throw std::invalid_argument("glm4v instruction and system prompt exceed 256 KiB");
     if (image->format == internal::ImageFormat::Float32 &&
         image->byte_size == count * sizeof(float) &&
         aligned(static_cast<const float*>(image->data)))

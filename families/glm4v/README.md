@@ -8,6 +8,11 @@ published single-user image conversation and optional system prompt; raw
 prompt continuation is also available. Images and video placeholders in the
 text are rejected because the family inserts the one-image prefix itself. Pass one user message containing the image followed by text. RGB storage may be packed uint8 or float32 in [0,1]. A separate system text message enables the chat template, or supply the original system-prompt configuration with chat mode enabled. The image is required in raw and chat modes. Existing `vision_language_generation` bundles remain loadable. Returned results own the generated IDs and decoded text after the model is released.
 
+The Task declares `fixed_image_height` and `fixed_image_width` as 224. The
+native SDK worker can use them to check the image header before decoding.
+The instruction and optional system prompt share a 256 KiB UTF-8 limit
+before formatting. The 256-token context still applies.
+
 The family owns the temporal patch projection, learned bicubic position
 sampling, two-axis vision rotary attention, patch downsampling, gated image
 adapter, and GLM text decoder. Text attention uses mixed three-axis positions,

@@ -25,8 +25,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto config = nlohmann::json::parse(bytes.begin(), bytes.end());
     const std::vector<int> eos{151329, 151336, 151338, 151348};
     if (config.at("schema_version") != 1 || config.at("image_size") != 224 ||
-        config.at("image_latents") != 64 ||
-        config.at("eos_token_ids").get<std::vector<int>>() != eos)
+        config.at("image_latents") != 64 || config.at("eos_token_ids") != nlohmann::json(eos))
         throw std::invalid_argument("glm4v unsupported runtime schema");
     trtmc::glm4v::Config geometry;
     geometry.primary_task = task;
