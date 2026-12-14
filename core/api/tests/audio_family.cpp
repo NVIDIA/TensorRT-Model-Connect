@@ -631,6 +631,40 @@ class AudioFixture final : public IModel,
     std::int32_t audio_conversion_calls_{0};
     std::int32_t history_single_{0}, history_batch_{0};
 };
+class FrameFeaturesFixture final : public IModel, public IAudioToFrameFeatures {
+  public:
+    explicit FrameFeaturesFixture(std::string mode) : mode_(std::move(mode)) {}
+    const char* task() const noexcept override { return mode_.c_str(); }
+    std::vector<TaskInstance> task_bindings() override {
+        return {bind<IAudioToFrameFeatures>(*this)};
+    }
+    AudioFrameFeaturesResult run(const AudioToFrameFeaturesRequest& request, ConfigView) override {
+        if (request.audio.samples.empty())
+            throw std::invalid_argument("fixture needs PCM");
+        AudioFrameFeaturesResult result;
+        result.features = {{request.audio.samples[0] + static_cast<float>(++calls_),
+                            static_cast<float>(request.audio.channels),
+                            request.audio.samples[request.audio.samples.size() - 1], 4, 5, 6},
+                           2,
+                           3};
+        result.sample_rate = request.audio.sample_rate.value_or(16000);
+        result.frame_stride_samples = 80;
+        result.first_frame_center_samples = 39.5;
+        if (mode_ == "frame_features_bad_shape")
+            result.features.values.pop_back();
+        if (mode_ == "frame_features_bad_grid")
+            result.frame_stride_samples = 0;
+        if (mode_ == "frame_features_bad_rate")
+            result.sample_rate = 0;
+        if (mode_ == "frame_features_nonfinite")
+            result.features.values[0] = std::numeric_limits<float>::infinity();
+        return result;
+    }
+
+  private:
+    std::string mode_;
+    unsigned calls_{0};
+};
 class DeclaredHistoryOnly final : public IModel {
   public:
     const char* task() const noexcept override { return "history_declared_only"; }
@@ -643,5 +677,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::invalid_argument("unexpected audio fixture family");
     if (context.reader.info().task == "history_declared_only")
         return new DeclaredHistoryOnly;
+    if (context.reader.info().task.find("frame_features") == 0)
+        return new FrameFeaturesFixture(context.reader.info().task);
     return new AudioFixture(context.reader.info().task);
 }
