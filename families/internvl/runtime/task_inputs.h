@@ -11,27 +11,33 @@
 #include <limits>
 namespace trtmc::internvl {
 using internal::ConfigKind;
-inline const internal::ConfigField sdk_fields[] = {
-    {"max_new_tokens", ConfigKind::I64, std::nullopt,
-     "Omitted uses the loaded Task default; explicit nonpositive uses 128."},
-    {"temperature", ConfigKind::F64, 1.0, "Nonnegative sampling temperature."},
-    {"top_k", ConfigKind::I64, int64_t{1}, "Sampling cutoff."},
-    {"top_p", ConfigKind::F64, 1.0, "Nucleus sampling probability."},
-    {"min_p", ConfigKind::F64, 0.0, "Native minimum probability; Edge requires zero."},
-    {"seed", ConfigKind::I64, int64_t{-1}, "Native seed. Edge uses -1."},
-    {"eos_token_id", ConfigKind::I64, int64_t{-1}, "Native EOS override. Edge uses -1."},
-    {"repetition_penalty", ConfigKind::F64, 1.0,
-     "Positive native compatibility setting; Edge requires one."},
-    {"use_chat_template", ConfigKind::Bool, false,
-     "Compatibility flag. The family uses fixed image framing and raw text continuation."},
-    {"enable_thinking", ConfigKind::Bool, true, "Compatibility flag for the fixed prompt format."},
-    {"system_prompt", ConfigKind::String, std::string_view{},
-     "The family owns its one-turn prompt. Supply an empty system message."},
-    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
-     "Native modes: auto, ar, raw, slow or autoregressive. Edge supports auto and "
-     "autoregressive."}};
-inline TextGenerationConfig task_config(internal::ConfigView options, int32_t default_limit,
+struct TaskFields {
+    int32_t default_limit;
+    const internal::ConfigField entries[12] = {
+        {"max_new_tokens", ConfigKind::I64, int64_t{default_limit},
+         "Omitted uses the loaded profile's budget. Explicit nonpositive uses 128."},
+        {"temperature", ConfigKind::F64, 1.0, "Nonnegative sampling temperature."},
+        {"top_k", ConfigKind::I64, int64_t{1}, "Sampling cutoff."},
+        {"top_p", ConfigKind::F64, 1.0, "Nucleus sampling probability."},
+        {"min_p", ConfigKind::F64, 0.0, "Native minimum probability; Edge requires zero."},
+        {"seed", ConfigKind::I64, int64_t{-1}, "Native seed. Edge uses -1."},
+        {"eos_token_id", ConfigKind::I64, int64_t{-1}, "Native EOS override. Edge uses -1."},
+        {"repetition_penalty", ConfigKind::F64, 1.0,
+         "Positive native compatibility setting; Edge requires one."},
+        {"use_chat_template", ConfigKind::Bool, false,
+         "Compatibility flag. The family uses fixed image framing and raw text continuation."},
+        {"enable_thinking", ConfigKind::Bool, true,
+         "Compatibility flag for the fixed prompt format."},
+        {"system_prompt", ConfigKind::String, std::string_view{},
+         "The family owns its one-turn prompt. Supply an empty system message."},
+        {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+         "Native modes: auto, ar, raw, slow or autoregressive. Edge supports auto and "
+         "autoregressive."}};
+};
+
+inline TextGenerationConfig task_config(internal::ConfigView options, const TaskFields& fields,
                                         int32_t vocab, bool edge) {
+    const auto& sdk_fields = fields.entries;
     internal::validate_config(sdk_fields, options);
     auto integer = [&](std::string_view name, int32_t fallback = 0) {
         const auto x = internal::config_get<int64_t>(options, sdk_fields, name).value_or(fallback);
@@ -49,7 +55,7 @@ inline TextGenerationConfig task_config(internal::ConfigView options, int32_t de
         return v;
     };
     TextGenerationConfig cfg;
-    cfg.max_new_tokens = integer("max_new_tokens", default_limit);
+    cfg.max_new_tokens = integer("max_new_tokens");
     cfg.seed = integer("seed");
     cfg.top_k = integer("top_k");
     cfg.eos_token_id = integer("eos_token_id");

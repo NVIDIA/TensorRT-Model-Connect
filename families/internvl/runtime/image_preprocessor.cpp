@@ -547,20 +547,22 @@ std::string internvl_format_prompt(const std::string& user_prompt,
 
 std::string internvl_format_prompt(const std::string& user_prompt,
                                    const InternVlPreprocessConfig& config, int32_t num_tiles) {
-    // Build image_pads string: image_token_str num_image_pad_tokens times per tile
-    const int32_t pad_count = config.num_image_pad_tokens * std::max(num_tiles, 1);
-    std::string image_pads;
-    image_pads.reserve(static_cast<std::size_t>(pad_count) * config.image_token_str.size());
-    for (int32_t i = 0; i < pad_count; ++i) {
-        image_pads += config.image_token_str;
-    }
-
-    // Replace {image_pads} and {prompt} in the template
+    constexpr std::size_t max_framing_bytes = 256 * 1024;
+    if (config.vl_prompt_template.size() > max_framing_bytes)
+        throw std::invalid_argument("InternVL image prompt template exceeds 256 KiB");
     std::string result = config.vl_prompt_template;
-
     const std::string pads_placeholder = "{image_pads}";
-    const std::size_t pads_pos = result.find(pads_placeholder);
+    const auto pads_pos = result.find(pads_placeholder);
     if (pads_pos != std::string::npos) {
+        const auto count = int64_t{config.num_image_pad_tokens} * std::max(num_tiles, 1);
+        if (count <= 0 || config.image_token_str.empty() ||
+            static_cast<uint64_t>(count) >
+                (max_framing_bytes - result.size()) / config.image_token_str.size())
+            throw std::invalid_argument("InternVL invalid image prompt framing");
+        std::string image_pads;
+        image_pads.reserve(static_cast<std::size_t>(count) * config.image_token_str.size());
+        for (int64_t i = 0; i < count; ++i)
+            image_pads += config.image_token_str;
         result.replace(pads_pos, pads_placeholder.size(), image_pads);
     }
 

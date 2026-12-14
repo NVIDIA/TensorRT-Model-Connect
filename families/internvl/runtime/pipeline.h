@@ -12,6 +12,7 @@
 #include "families/internvl/runtime/inference_state.h"
 #include "families/internvl/runtime/kv_cache.h"
 #include "families/internvl/runtime/sampler.h"
+#include "families/internvl/runtime/task_inputs.h"
 #include "families/internvl/runtime/tokenizer.h"
 #include "trtmc/internal/language.h"
 #include "trtmc/internal/model.h"
@@ -90,6 +91,7 @@ class InternVlPipeline final : public ITextGeneration,
     std::unique_ptr<InternvlInferenceState> state_;
     double last_setup_ms_{0.0};
     InternVlConfig config_;
+    const internvl::TaskFields task_fields_{config_.prefill_max_length};
     InternVlPreprocessConfig vl_preprocess_;
     cudaStream_t stream_;
     std::shared_ptr<ITokenizer> tokenizer_;

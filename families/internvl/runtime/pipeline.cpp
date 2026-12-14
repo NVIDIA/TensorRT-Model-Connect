@@ -7,7 +7,6 @@
 
 #include "families/internvl/runtime/image_preprocessor.h"
 #include "families/internvl/runtime/internvl_generation_budget.h"
-#include "families/internvl/runtime/task_inputs.h"
 #include "families/internvl/runtime/tensor_names.h"
 
 #include <algorithm>
@@ -63,9 +62,23 @@ InternVlPipeline::InternVlPipeline(std::unique_ptr<ITrtModule> text_decoder,
 
 std::vector<internal::TaskInstance> InternVlPipeline::task_bindings() {
     std::vector<internal::TaskInstance> out;
-    if (vision_encoder_)
-        out.push_back(internal::bind<internal::IImagesTextToText>(*this, internvl::sdk_fields));
-    out.push_back(internal::bind<internal::ITextContinuation>(*this, internvl::sdk_fields));
+    const auto& prep = vl_preprocess_;
+    const auto tiles = prep.preprocessor_type == "dynamic_tiles_chw" ? prep.min_image_tiles : 1;
+    const int64_t views = int64_t{tiles} + (tiles > 1 && prep.use_thumbnail ? 1 : 0);
+    const int64_t pads = views * prep.num_image_pad_tokens;
+    bool image_fits = false;
+    if (vision_encoder_ && tokenizer_ && tiles > 0 && pads > 0 &&
+        pads < config_.prefill_max_length) {
+        const auto ids =
+            tokenizer_->encode(internvl_format_prompt("", prep, static_cast<int32_t>(views)));
+        image_fits = ids.size() < static_cast<std::size_t>(config_.prefill_max_length) &&
+                     std::count(ids.begin(), ids.end(), config_.image_token_id) == pads;
+    }
+    if (image_fits)
+        out.push_back(internal::bind<internal::IImagesTextToText>(*this, task_fields_.entries));
+    else if (config_.primary_task == internal::IImagesTextToText::kTask)
+        throw std::invalid_argument("InternVL image prefix does not fit the primary profile");
+    out.push_back(internal::bind<internal::ITextContinuation>(*this, task_fields_.entries));
     return out;
 }
 void InternVlPipeline::validate_text_size(std::size_t bytes) const {
@@ -87,8 +100,7 @@ void InternVlPipeline::validate_ids(const std::vector<int32_t>& ids) const {
 }
 TextResult InternVlPipeline::run(const internal::TextContinuationRequest& input,
                                  internal::ConfigView opts) {
-    const auto cfg =
-        internvl::task_config(opts, default_max_new_tokens(), config_.vocab_size, false);
+    const auto cfg = internvl::task_config(opts, task_fields_, config_.vocab_size, false);
     if (const auto* text = std::get_if<std::string_view>(&input.prefix)) {
         if (!text->empty() && !text->data())
             throw std::invalid_argument("InternVL text prefix has no storage");
@@ -479,7 +491,7 @@ TextResult InternVlPipeline::run(const internal::ImagesTextToTextRequest& reques
                                  internal::ConfigView opts) {
     const auto in = internvl::image_prompt(request);
     validate_text_size(in.prompt.size());
-    const auto cfg = internvl::task_config(opts, 128, config_.vocab_size, false);
+    const auto cfg = internvl::task_config(opts, task_fields_, config_.vocab_size, false);
     if (!vision_encoder_ || !tokenizer_)
         throw std::runtime_error("InternVL visual task requires its vision plan and tokenizer");
     const auto h = static_cast<int32_t>(in.image.height), w = static_cast<int32_t>(in.image.width);

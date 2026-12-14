@@ -42,6 +42,8 @@ class Tokenizer final : public ITokenizer {
   public:
     std::size_t max_input_bytes_per_token() const noexcept override { return 10; }
     std::vector<std::int32_t> encode(const std::string& text) const override {
+        if (text == "USER: <image><image>\n ASSISTANT:")
+            return {1, 6, 6, 2};
         if (text == "USER: <image><image>\ncolor? ASSISTANT:")
             return {1, 6, 6, 2};
         if (text == "prefix")
@@ -259,6 +261,32 @@ void exercise() {
               bindings[0].key.id == Visual::kTask && bindings[1].key.id == Text::kTask &&
               bindings[0].key.major == 1 && bindings[1].key.major == 1,
           "task inventory");
+    for (const auto& task : bindings)
+        check(internal::config_get<std::int64_t>({}, task.fields, "max_new_tokens") ==
+                  config.prefill_max_length,
+              "the worker must discover the loaded profile budget");
+    auto short_tasks = [&](const char* primary) {
+        auto small = config;
+        small.primary_task = primary;
+        small.prefill_max_length = 4;
+        InternVlPipeline profile(std::make_unique<Engine>(false), std::make_unique<Engine>(true),
+                                 std::make_unique<State>(), small, prep, nullptr,
+                                 std::make_shared<Tokenizer>());
+        const auto tasks = profile.task_bindings();
+        return tasks.size() == 1 && tasks[0].key.id == Text::kTask;
+    };
+    check(short_tasks("text_continuation") && short_tasks("vision_language_generation"),
+          "short profiles must retain only usable text continuation");
+    try {
+        (void)short_tasks("images_text_to_text");
+        throw std::runtime_error("accepted an unusable primary image Task");
+    } catch (const std::invalid_argument&) {
+    }
+    try {
+        (void)internvl_format_prompt("", prep, INT32_MAX);
+        throw std::runtime_error("unbounded image expansion");
+    } catch (const std::invalid_argument&) {
+    }
     auto& visual = *static_cast<Visual*>(bindings[0].implementation);
     auto& text = *static_cast<Text*>(bindings[1].implementation);
     const auto simple = text.run({std::string_view{"prefix"}}, {});

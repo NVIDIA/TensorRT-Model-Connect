@@ -29,7 +29,10 @@ int main() {
                 throw std::runtime_error("oversized Edge text was accepted");
             edge_llm::validate_borrowed_text(std::string(maximum, ' '), image);
         }
-        const auto cfg = task_config({}, 32, 100, true);
+        const TaskFields fields{32};
+        const auto cfg = task_config({}, fields, 100, true);
+        if (internal::config_get<int64_t>({}, fields.entries, "max_new_tokens") != 32)
+            throw std::runtime_error("Edge token budget missing from the Task fields");
         const auto raw = edge_llm::make_request("original", cfg, false);
         const auto visual = edge_llm::make_request("question", cfg, true);
         if (raw.applyChatTemplate || raw.requests[0].messages.size() != 1 ||

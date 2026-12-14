@@ -211,12 +211,12 @@ class EdgeTask final : public ITextGeneration,
 
     const char* task() const noexcept override { return primary_.c_str(); }
     std::vector<internal::TaskInstance> task_bindings() override {
-        return {internal::bind<internal::IImagesTextToText>(*this, sdk_fields),
-                internal::bind<internal::ITextContinuation>(*this, sdk_fields)};
+        return {internal::bind<internal::IImagesTextToText>(*this, task_fields_.entries),
+                internal::bind<internal::ITextContinuation>(*this, task_fields_.entries)};
     }
     TextResult run(const internal::TextContinuationRequest& input,
                    internal::ConfigView options) override {
-        const auto cfg = task_config(options, default_max_new_tokens(), vocabulary_, true);
+        const auto cfg = task_config(options, task_fields_, vocabulary_, true);
         if (const auto* text = std::get_if<std::string_view>(&input.prefix)) {
             validate_borrowed_text(*text, false);
             return generate(std::string(*text), cfg);
@@ -229,7 +229,7 @@ class EdgeTask final : public ITextGeneration,
     }
     TextResult run(const internal::ImagesTextToTextRequest& input,
                    internal::ConfigView options) override {
-        const auto cfg = task_config(options, 128, vocabulary_, true);
+        const auto cfg = task_config(options, task_fields_, vocabulary_, true);
         const auto operands = image_prompt(input);
         validate_borrowed_text(operands.prompt, true);
         std::vector<uint8_t> owned;
@@ -301,6 +301,7 @@ class EdgeTask final : public ITextGeneration,
     int capacity_;
     int input_limit_;
     int vocabulary_;
+    const TaskFields task_fields_{default_max_new_tokens()};
     std::string primary_;
     std::mutex mutex_;
 };
