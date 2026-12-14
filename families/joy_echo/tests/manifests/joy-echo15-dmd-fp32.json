@@ -15,6 +15,7 @@
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "bundle": "joy_echo.bundle",
+  "reference_environment": "isolated",
   "video_thresholds": {
     "max_absolute_error": 0.002,
     "mean_absolute_error": 0.001,

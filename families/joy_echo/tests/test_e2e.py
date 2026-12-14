@@ -10,6 +10,7 @@ import subprocess
 import numpy as np
 import pytest
 from tensorrt_model_connect import BuildRequest, build
+from tools.ci.environment import prepared_python
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
@@ -152,9 +153,14 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             timeout=3600,
         )
     with evidence_stage("reference"):
+        interpreter = os.environ.get("TRTMC_JOY_ECHO_REFERENCE_PYTHON")
+        if not interpreter:
+            if MANIFEST["reference_environment"] != "isolated":
+                raise ValueError("Joy Echo requires an isolated publisher reference environment")
+            interpreter = str(prepared_python(ROOT.parents[2], MANIFEST["family"], dict(os.environ)))
         subprocess.run(
             [
-                os.environ.get("TRTMC_JOY_ECHO_REFERENCE_PYTHON", os.sys.executable),
+                interpreter,
                 str(ROOT / "reference.py"),
                 "--checkpoint",
                 str(directory),
