@@ -1122,24 +1122,35 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
             raise BenchmarkError("head scores do not accept an embedding role")
         return _text_source_request(case, root)
     if task == "text_entity_pair_to_relation_scores":
-        source = _operand_source(case, ("prompt", "subject_span", "object_span"), "examples")
+        fields = ("text", "prompt", "subject", "object", "subject_span", "object_span")
+        source = _operand_source(case, ("prompt", "subject_span", "object_span"), "examples", *fields)
+        if source is not case and "examples" in source and any(key in source for key in fields):
+            raise BenchmarkError("provide relation examples or flat operands, not both")
         examples = source.get("examples")
         if isinstance(examples, list) and examples and isinstance(examples[0], Mapping):
             item = examples[0]
-        elif source is not case:
+        elif source is not case and "examples" in source:
             raise BenchmarkError("record examples must be a nonempty array starting with an example object")
         else:
-            item = case
+            item = source
+        if source is not case and "text" in item and "prompt" in item:
+            raise BenchmarkError("provide one relation text or prompt")
         text = item.get("text") or item.get("prompt")
         if not isinstance(text, str) or not text:
             raise BenchmarkError("text_entity_pair_to_relation_scores requires text")
-        if "subject_span" in item and "object_span" in item:
-            subj_span, obj_span = list(item["subject_span"]), list(item["object_span"])
+        raw = text.encode("utf-8")
+        if "subject_span" in item or "object_span" in item:
+            if source is not case and ("subject" in item or "object" in item):
+                raise BenchmarkError("provide relation spans or entity strings, not both")
+            subj_span, obj_span = item.get("subject_span"), item.get("object_span")
+            for span in (subj_span, obj_span):
+                if (not isinstance(span, list) or len(span) != 2 or not all(type(x) is int for x in span)
+                        or not 0 <= span[0] < span[1] <= len(raw)):
+                    raise BenchmarkError("relation spans must be nonempty byte ranges within the text")
         else:
             subject, obj = item.get("subject"), item.get("object")
-            if not isinstance(subject, str) or not isinstance(obj, str):
+            if not isinstance(subject, str) or not subject or not isinstance(obj, str) or not obj:
                 raise BenchmarkError("text_entity_pair_to_relation_scores requires subject/object spans or strings")
-            raw = text.encode("utf-8")
             s_idx = raw.find(subject.encode("utf-8"))
             o_idx = raw.find(obj.encode("utf-8"))
             if s_idx < 0 or o_idx < 0:

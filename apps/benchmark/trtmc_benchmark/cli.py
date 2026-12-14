@@ -265,13 +265,11 @@ def _resolve_cases(
                 case_name=str(testcase) if testcase is not None else None,
                 operation=operation, selected_task=selected_task, overrides=overrides,
             )
-            # An external record may provide assets absent from the family testcase.
-            base = resolve(bundle_only=bool(data_requests or arguments.dry_run or arguments.prepare_only))
             metadata = dict(name=display, runtime_root=runtime_root, bundle_is_explicit=explicit is not None)
             sweeps = _merge_sweeps(case_spec.get("sweep", {}), cli_sweeps)
-            swept = expand_sweeps(base.with_values(**metadata), sweeps)
             if not data_requests:
-                resolved.extend(swept)
+                base = resolve(bundle_only=arguments.dry_run or arguments.prepare_only)
+                resolved.extend(expand_sweeps(base.with_values(**metadata), sweeps))
                 continue
             by_record = []
             for data_name, request in data_requests:

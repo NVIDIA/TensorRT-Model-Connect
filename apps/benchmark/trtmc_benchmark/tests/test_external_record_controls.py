@@ -605,3 +605,68 @@ def test_record_trimap_and_tracking_aliases_use_the_data_directory(tmp_path, cap
     tracked, = resolve_records(tmp_path, capsys, "frames_to_detected_mask_tracks", cases, [{"frames": order}])
     assert tracked["request"]["frame_paths"] == [str(tmp_path / name) for name in order]
     assert "frames" not in tracked["request"]
+
+
+def test_mask_record_owns_both_forms_across_overrides_and_sweeps(tmp_path, capsys):
+    image = tmp_path / "frame.png"
+    mask = tmp_path / "mask.f32"
+    image.touch()
+    mask.touch()
+    task = "masked_video_text_to_video"
+    cases = [{"name": "edit", "image_path": str(image)}]
+    rows = resolve_records(tmp_path, capsys, task, cases, [{"mask": {"width": 3}}, {}],
+                           "--set", "request.mask_path=custom", "--sweep", "request.mask_path=first,second")
+    for index, path in enumerate(("first", "second")):
+        explicit, inherited = rows[2 * index:2 * index + 2]
+        assert explicit["request"]["mask"] == {"width": 3}
+        assert "mask_path" not in explicit["request"] and "mask_path" not in explicit["sources"]
+        assert inherited["request"]["mask_path"] == path
+    row, = resolve_records(tmp_path, capsys, task, cases, [{"mask_path": mask.name}],
+                           "--set", 'request.mask={"width":7}')
+    assert row["request"]["mask_path"] == str(mask) and "mask" not in row["request"]
+    cases[0]["mask"] = {"width": 1}
+    row, = resolve_records(tmp_path, capsys, task, cases, [{}], "--set", "request.mask_path=override")
+    assert row["request"]["mask_path"] == "override" and "mask" not in row["request"]
+
+
+def test_complete_record_does_not_open_a_replaced_template(tmp_path, capsys):
+    stale = tmp_path / "stale.json"
+    stale.write_text("invalid")
+    cases = [{"name": "sample", "prompt_file": str(stale)}]
+    rows = resolve_records(tmp_path, capsys, "text_continuation", cases, [{"prompt": "first"}, {"prompt": "next"}],
+                           "--sweep", "measurement.warmup=0,1")
+    assert [row["request"]["prompt"] for row in rows] == ["first", "next"] * 2
+    assert [row["measurement"]["warmup"] for row in rows] == [0, 0, 1, 1]
+
+
+@pytest.mark.parametrize("field", ["prompt", "text", "subject_span", "object_span", "subject", "object"])
+def test_relation_record_uses_one_complete_representation(tmp_path, capsys, field):
+    example = {"text": "Ada met Li", "subject": "Ada", "object": "Li"}
+    task = "text_entity_pair_to_relation_scores"
+    cases = [{"name": "relation", "examples": [example]}]
+    mixed = {"examples": [example], field: [0, 1] if field.endswith("_span") else "X"}
+    with pytest.raises(SystemExit):
+        resolve_records(tmp_path, capsys, task, cases, [mixed])
+    assert "examples" in capsys.readouterr().err
+
+
+def test_flat_relation_replaces_the_template_example(tmp_path, capsys):
+    original = {"text": "Ada met Li", "subject": "Ada", "object": "Li"}
+    cases = [{"name": "relation", "examples": [original]}]
+    flat = {"prompt": "Ana saw Bo", "subject_span": [0, 3], "object_span": [8, 10]}
+    converted, direct = resolve_records(tmp_path, capsys, "text_entity_pair_to_relation_scores", cases,
+                                        [{"text": "Ana saw Bo", "subject": "Ana", "object": "Bo"}, flat])
+    assert converted["request"] == direct["request"] == flat
+
+
+@pytest.mark.parametrize("bad", [
+    {"prompt": "Ada"},
+    {"text": "Ada", "subject_span": [0, 3]},
+    {"prompt": "Ada", "subject_span": [0, 3], "object_span": [4, 7]},
+    {"prompt": "Ada met Li", "subject_span": [False, 3], "object_span": [8, 10]},
+])
+def test_incomplete_relation_never_borrows_template_fields(tmp_path, capsys, bad):
+    original = {"text": "Ada met Li", "subject": "Ada", "object": "Li"}
+    cases = [{"name": "relation", "examples": [original]}]
+    with pytest.raises(SystemExit):
+        resolve_records(tmp_path, capsys, "text_entity_pair_to_relation_scores", cases, [bad])

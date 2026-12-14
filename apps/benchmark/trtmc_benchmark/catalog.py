@@ -437,6 +437,8 @@ def apply_overrides(case: ResolvedCase, overrides: Mapping[str, Any]) -> Resolve
         supplied.update(("image_path", "image_paths", "frame_paths"))
     if supplied & {"prompt", "token_ids"}:
         supplied.update(("prompt", "token_ids"))
+    if case.effective_task == "masked_video_text_to_video" and supplied & {"mask", "mask_path"}:
+        supplied.update(("mask", "mask_path"))
     for field, value in overrides.items():
         namespace, separator, name = field.partition(".")
         if not separator or namespace not in _OVERRIDE_NAMESPACES or not name:
@@ -446,6 +448,12 @@ def apply_overrides(case: ResolvedCase, overrides: Mapping[str, Any]) -> Resolve
         if namespace == "request":
             if name in supplied:
                 continue
+            if case.effective_task == "masked_video_text_to_video" and name in {"mask", "mask_path"}:
+                other = "mask_path" if name == "mask" else "mask"
+                if f"request.{other}" in overrides:
+                    raise BenchmarkError("supply only one of mask or mask_path")
+                request.pop(other, None)
+                sources.pop(other, None)
             request[name] = value
             sources[name] = "benchmark override"
         elif namespace == "measurement":

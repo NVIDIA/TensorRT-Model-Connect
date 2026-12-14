@@ -641,12 +641,22 @@ def test_pose_replay_requires_explicit_crop_query_and_input_geometry(latent_asse
     assert tracked.operation == "track_pose"
     assert tracked.request["updates"][0]["config"] == {}
     assert tracked.request["initialization"]["config"] == {"refinement_iterations": 1}
+    for invalid in (1, "true"):
+        batch["pose_independent"] = invalid
+        with pytest.raises(BenchmarkError, match="pose_independent must be a boolean"):
+            resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
+    batch["pose_independent"] = False
+    explicit = resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
+    assert explicit.request["crop_batches"][0]["query_poses_path"] == str(latent_assets / "condition.f32")
     del batch["query_poses_path"]
     with pytest.raises(BenchmarkError, match="query_poses_path"):
         resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
-    for invalid in (False, 1, "true"):
+    del batch["pose_independent"]
+    with pytest.raises(BenchmarkError, match="query_poses_path"):
+        resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
+    for invalid in (1, "true"):
         batch["pose_independent"] = invalid
-        with pytest.raises(BenchmarkError):
+        with pytest.raises(BenchmarkError, match="pose_independent must be a boolean"):
             resolve_task_case("pose_hypotheses_crops_to_refined_poses", initial, latent_assets)
     batch["pose_independent"] = True
     for task, case in (
