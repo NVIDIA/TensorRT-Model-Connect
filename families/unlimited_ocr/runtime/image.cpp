@@ -118,7 +118,33 @@ std::vector<std::uint8_t> image_bytes(const internal::ImageView& image) {
 
 } // namespace
 
-ImageViews prepare_views(const internal::ImageView& image) {
+TileGrid tile_grid(const internal::ImageView& image) {
+    constexpr int32_t tile = 640;
+    if (!image.width || !image.height || image.width > INT32_MAX || image.height > INT32_MAX)
+        throw std::invalid_argument("Unlimited-OCR requires nonempty image dimensions");
+    if (std::max(image.width, image.height) <= tile)
+        return {};
+    const double aspect = static_cast<double>(image.width) / image.height;
+    const double area = static_cast<double>(image.width) * image.height;
+    double best = std::numeric_limits<double>::infinity();
+    TileGrid grid;
+    // Visit checkpoint candidate grids in ascending tile count, then width.
+    for (int32_t count = 2; count <= 32; ++count) {
+        for (int32_t columns = 1; columns <= count; ++columns) {
+            if (count % columns != 0)
+                continue;
+            const auto rows = count / columns;
+            const double delta = std::abs(aspect - static_cast<double>(columns) / rows);
+            if (delta < best || (delta == best && area > 0.5 * tile * tile * count)) {
+                best = delta;
+                grid = {columns, rows};
+            }
+        }
+    }
+    return grid;
+}
+
+ImageViews prepare_views(const internal::ImageView& image, TileGrid grid) {
     constexpr int32_t global = 1024;
     constexpr int32_t tile = 640;
     auto source = image_bytes(image);
@@ -150,25 +176,10 @@ ImageViews prepare_views(const internal::ImageView& image) {
     result.global = fill(global_rgb, global_width, 0, 0, global, global_width, global_height,
                          (global - global_width) / 2, (global - global_height) / 2);
 
-    if (std::max(width, height) <= tile)
+    if (grid.rows == 0)
         return result;
-    const double aspect = static_cast<double>(width) / height;
-    const double area = static_cast<double>(width) * height;
-    double best = std::numeric_limits<double>::infinity();
-    // Visit checkpoint candidate grids in ascending tile count, then width.
-    for (int32_t count = 2; count <= 32; ++count) {
-        for (int32_t columns = 1; columns <= count; ++columns) {
-            if (count % columns != 0)
-                continue;
-            const auto rows = count / columns;
-            const double delta = std::abs(aspect - static_cast<double>(columns) / rows);
-            if (delta < best || (delta == best && area > 0.5 * tile * tile * count)) {
-                best = delta;
-                result.columns = columns;
-                result.rows = rows;
-            }
-        }
-    }
+    result.columns = grid.columns;
+    result.rows = grid.rows;
     const auto canvas_width = result.columns * tile;
     const auto canvas = resize(source, width, height, canvas_width, result.rows * tile);
     for (int32_t row = 0; row < result.rows; ++row)

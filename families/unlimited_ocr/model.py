@@ -49,17 +49,19 @@ def build(request, writer):
     image = processor.image_processor
     if (image.tile_size != 640 or image.size != {"height": 1024, "width": 1024}
             or not image.crop_to_patches or image.min_patches != 2 or image.max_patches != 32
+            or not image.do_normalize or not image.do_rescale
             or list(image.background_color) != [127, 127, 127]
             or list(image.image_mean) != [0.5, 0.5, 0.5] or list(image.image_std) != [0.5, 0.5, 0.5]
             or float(image.rescale_factor) != 1 / 255
             or config.num_attention_heads != config.num_key_value_heads
+            or config.layer_types != ["reference_sliding_attention"] * config.num_hidden_layers
             or config.rope_parameters["rope_type"] != "default"
             or config.topk_method != "greedy" or config.hidden_act != "silu"
             or config.attention_bias or config.mlp_bias):
         raise ValueError("unsupported Unlimited-OCR checkpoint topology or image preprocessing")
     max_length = request.max_sequence_length or 4096
-    if not 274 <= max_length <= config.max_position_embeddings:
-        raise ValueError("Unlimited-OCR sequence length must hold its image tokens and be within its context")
+    if not 275 <= max_length <= config.max_position_embeddings:
+        raise ValueError("Unlimited-OCR sequence length must leave room for at least one generated token")
     metadata = {
         "capacity": max_length,
         "width": config.hidden_size,

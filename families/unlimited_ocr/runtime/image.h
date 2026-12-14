@@ -18,6 +18,12 @@ struct ImageViews {
     std::int32_t rows{0};
 };
 
-ImageViews prepare_views(const internal::ImageView& image);
+struct TileGrid {
+    std::int32_t columns{0};
+    std::int32_t rows{0};
+};
+
+TileGrid tile_grid(const internal::ImageView& image);
+ImageViews prepare_views(const internal::ImageView& image, TileGrid grid);
 
 } // namespace trtmc::unlimited_ocr

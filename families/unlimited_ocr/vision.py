@@ -23,10 +23,8 @@ class _Vision(torch.nn.Module):
 
         # These two interpolations depend solely on the static engine shape.
         # Materialize them in PyTorch to preserve bicubic antialiasing.
-        sam.register_buffer(
-            "export_position", sam.interpolate_pos_encoding(sam_grid, sam_grid).detach(),
-            persistent=False,
-        )
+        position = sam.interpolate_pos_encoding(sam_grid, sam_grid).detach() if sam.pos_embed is not None else None
+        self.register_buffer("sam_position", position, persistent=False)
         stub = clip.position_embedding.weight.new_empty((1, clip_grid ** 2 + 1, clip.embed_dim))
         clip.register_buffer(
             "export_position", clip.interpolate_pos_encoding(stub, clip_size, clip_size).detach(),
@@ -36,7 +34,9 @@ class _Vision(torch.nn.Module):
     def forward(self, pixels):
         sam = self.tower.sam_encoder
         clip = self.tower.vision_encoder.embeddings
-        hidden = sam.patch_embed(pixels) + sam.export_position
+        hidden = sam.patch_embed(pixels)
+        if self.sam_position is not None:
+            hidden = hidden + self.sam_position
         for layer in sam.layers:
             hidden = layer(hidden)
         sam_features = sam.proj(sam.neck(hidden))

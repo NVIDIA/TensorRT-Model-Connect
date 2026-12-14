@@ -257,14 +257,15 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
     auto prompt = tokenizer_.encode(text);
     if (std::find(prompt.begin(), prompt.end(), config_.image_token) != prompt.end())
         throw std::invalid_argument("Unlimited-OCR received an image placeholder inside user text");
-    auto views = prepare_views(*image);
-    const auto image_rows = 273 + views.rows * 10 * (views.columns * 10 + 1);
+    const auto grid = tile_grid(*image);
+    const auto image_rows = 273 + grid.rows * 10 * (grid.columns * 10 + 1);
     const auto prompt_size = 1 + static_cast<std::int64_t>(prompt.size()) + image_rows;
     const auto remaining = config_.capacity - prompt_size;
     const auto budget = internal::config_get<int64_t>(options, kFields, "max_new_tokens")
                             .value_or(std::min<std::int64_t>(512, remaining));
     if (budget <= 0 || budget > remaining)
         throw internal::ConfigError("Unlimited-OCR prompt and generation exceed bundle capacity");
+    auto views = prepare_views(*image, grid);
     const auto setup_ms = milliseconds(setup);
     const std::lock_guard lock(mutex_);
     const auto prefill = Clock::now();
