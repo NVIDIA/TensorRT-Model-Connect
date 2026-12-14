@@ -496,3 +496,78 @@ def test_frame_count_alias_maps_to_the_worker_field(tmp_path, capsys):
     row, = resolve_records(tmp_path, capsys, "video_classification", [case], [{"frames": 2}])
     assert row["request"]["num_frames"] == 2 and "frames" not in row["request"]
     assert row["sources"]["num_frames"].startswith("data file ")
+
+
+def test_data_file_resolves_ordered_media_paths_in_place(tmp_path, capsys):
+    for name in ("one.ppm", "two.ppm"):
+        (tmp_path / name).touch()
+    cases = [{"name": "record", "inputs": {"document": "{}"}}]
+    order = ["two.ppm", "one.ppm", "two.ppm"]
+    supplied = {"image_paths": order, "video_frame_paths": [order, ["one.ppm"]]}
+    case, = resolve_records(tmp_path, capsys, "structured_decision", cases, [supplied])
+    expected = [str(tmp_path / p) for p in order]
+    assert case["request"]["image_paths"] == expected
+    assert case["request"]["video_frame_paths"] == [expected, [str(tmp_path / "one.ppm")]]
+
+
+@pytest.mark.parametrize("task", ["video_text_to_video_edit", "masked_video_text_to_video"])
+def test_ordered_record_video_owns_the_frame_count(tmp_path, capsys, task):
+    frame = tmp_path / "frame.png"
+    frame.touch()
+    cases = [{"name": "edit", "prompt": "edit", "image_path": str(frame)}]
+    video = {"frame_paths": [str(frame)]}
+    row, = resolve_records(tmp_path, capsys, task, cases, [video])
+    assert row["request"]["num_frames"] == 1
+    with pytest.raises(SystemExit):
+        resolve_records(tmp_path, capsys, task, cases, [{**video, "num_frames": 5}])
+    assert "num_frames" in capsys.readouterr().err
+
+
+def test_record_video_is_not_replaced_by_a_benchmark_still(tmp_path, capsys):
+    image = tmp_path / "sample.png"
+    image.touch()
+    cases = [{"name": "edit", "prompt": "edit", "image_path": str(image)}]
+    record = {"frame_paths": [image.name, image.name]}
+    runs = resolve_records(tmp_path, capsys, "video_text_to_video_edit", cases, [record],
+                           "--set", "request.image_path=other", "--sweep", "request.image_paths=[first],[second]")
+    assert len(runs) == 2
+    for row in runs:
+        assert row["request"]["frame_paths"] == [str(image), str(image)]
+        assert not {"image_path", "image_paths"} & row["request"].keys()
+
+
+def test_record_text_source_replaces_opposite_override(tmp_path, capsys):
+    rows = resolve_records(tmp_path, capsys, "text_continuation", [{"name": "txt", "prompt": "old"}],
+                           [{"token_ids": [1, 2]}, {"prompt": "new"}],
+                           "--set", "request.prompt=other", "--sweep", "request.token_ids=[3],[4]")
+    assert len(rows) == 4
+    for text, prompt in zip(rows[::2], rows[1::2], strict=True):
+        assert text["request"]["token_ids"] == [1, 2] and "prompt" not in text["request"]
+        assert prompt["request"]["prompt"] == "new" and "token_ids" not in prompt["request"]
+
+
+def test_record_can_switch_between_one_image_and_an_ordered_list(tmp_path, capsys):
+    image = tmp_path / "sample.png"
+    image.touch()
+    one = {"image_path": str(image)}
+    multiple = {"image_paths": [str(image), str(image)]}
+    for template, record in ((one, multiple), (multiple, one)):
+        cases = [{"name": "edit", "prompt": "edit", **template}]
+        row, = resolve_records(tmp_path, capsys, "images_text_to_image_edit", cases, [record])
+        assert {k: row["request"][k] for k in record} == record
+        assert not template.keys() & row["request"].keys()
+
+
+def test_public_control_request_needs_no_recorded_frame(tmp_path, capsys):
+    image = tmp_path / "front.ppm"
+    image.touch()
+    cases = [{"name": "act", "inputs": {"observation": "template"}}]
+    request = {"images": [{"name": "front", "image_path": image.name}],
+               "state": [1.0, 2.0], "prompt": "move", "noise": [0.25, -2.0]}
+    task = "images_state_text_to_action_chunk"
+    row, = resolve_records(tmp_path, capsys, task, cases, [request])
+    request["images"][0]["image_path"] = str(image)
+    assert row["request"] == request
+    for invalid in ({"images": []}, {"state": [False]}, {"images": [{"image_path": image.name}]}):
+        with pytest.raises(SystemExit):
+            resolve_records(tmp_path, capsys, task, cases, [{**request, **invalid}])

@@ -382,13 +382,12 @@ def resolve_case(
     )
     # Preserve explicit zero dimensions before the build profile fills omitted fields.
     values = request_case.worker_overrides(resolution.request) if isinstance(request_case, ExternalRecordCase) else {}
-    resolved = apply_overrides(resolved, overrides or {})
     if values:
         resolved = resolved.with_values(
             request={**resolved.request, **values},
             sources={**resolved.sources, **{name: "external record" for name in values}},
         )
-    return resolved
+    return apply_overrides(resolved, overrides or {})
 
 
 def selected_task_for_case(
@@ -430,6 +429,14 @@ def apply_overrides(case: ResolvedCase, overrides: Mapping[str, Any]) -> Resolve
     request = dict(case.request)
     measurement = case.measurement
     sources = dict(case.sources)
+    # An override or sweep must not reintroduce the other spelling of a supplied operand.
+    supplied = {key for key, origin in sources.items() if origin == "external record"}
+    if "frame_paths" in supplied:
+        supplied.add("num_frames")
+    if supplied & {"image_path", "image_paths", "frame_paths"}:
+        supplied.update(("image_path", "image_paths", "frame_paths"))
+    if supplied & {"prompt", "token_ids"}:
+        supplied.update(("prompt", "token_ids"))
     for field, value in overrides.items():
         namespace, separator, name = field.partition(".")
         if not separator or namespace not in _OVERRIDE_NAMESPACES or not name:
@@ -437,6 +444,8 @@ def apply_overrides(case: ResolvedCase, overrides: Mapping[str, Any]) -> Resolve
                 f"override must be request.*, measurement.*, or telemetry.*: {field!r}"
             )
         if namespace == "request":
+            if name in supplied:
+                continue
             request[name] = value
             sources[name] = "benchmark override"
         elif namespace == "measurement":

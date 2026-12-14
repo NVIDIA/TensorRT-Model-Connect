@@ -281,9 +281,8 @@ def _video_inputs(
     image_keys = ("image_path", "test_image", "image")
     if task == "masked_video_text_to_video":
         image_keys += ("clip_image",)
-    frame_keys = ("frame_paths",)
-    if task in {"masked_video_text_to_video", "video_text_to_video_edit"}:
-        frame_keys += ("image_paths",)
+    editing = task in {"masked_video_text_to_video", "video_text_to_video_edit"}
+    frame_keys = ("frame_paths", "image_paths") if editing else ("frame_paths",)
     source = _operand_source(case, ("image_path", "frame_paths"), *image_keys, *frame_keys)
     frames = _explicit(source, *frame_keys)
     result: dict[str, Any] = {}
@@ -304,6 +303,11 @@ def _video_inputs(
     count = _explicit(count_source, "num_frames", *aliases)
     if count is not _MISSING:
         result["num_frames"] = _frame_count(count)
+        if frames is not _MISSING and count_source is not case and count != len(frames):
+            raise BenchmarkError("num_frames must match the ordered frame list")
+    elif editing and frames is not _MISSING and source is not case and len(frames) == 1:
+        # Editing workers otherwise repeat a lone image to their default clip length.
+        result["num_frames"] = 1
     elif frames is _MISSING and default_frames is not None:
         result["num_frames"] = default_frames
     return result
@@ -368,7 +372,11 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             value = deepcopy(dict(update))
             value["crop_batches"] = _crop_batches(_explicit(update, "crop_batches"), root)
             prepared.append(value)
-        return {"initialization": _pose_input(initial, root), "updates": prepared}
+        initialization = _pose_input(initial, root)
+        if isinstance(case, ExternalRecordCase) and "initialization" in case.record:
+            # Keep flat family controls alongside the normalized crop paths, as for each update.
+            initialization = {**initial, **initialization}
+        return {"initialization": initialization, "updates": prepared}
     if task == "image_state_action_queue":
         items = _explicit(case, "observations")
         if not isinstance(items, list) or not items or not all(isinstance(item, Mapping) for item in items):
@@ -439,7 +447,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     if task == "monocular_depth":
         return {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image")}
     if task == "images_state_text_to_action_chunk":
-        return _recorded_frame_request(case, root)
+        return _action_chunk_request(case, root)
     if task == "initial_image_text_to_video":
         return _initial_image_video_request(case, root)
     if task == "text_to_audio_video":
@@ -1256,8 +1264,10 @@ def _semantic_media_request(task: str, case: Mapping[str, Any], root: Path) -> d
     steps = _explicit(case, *_MEDIA_STEP_SOURCES)
     if steps is not _MISSING:
         request["num_steps"] = steps
-    single_image = _explicit(case, "image_path", "image", "test_image")
-    images = _explicit(case, "image_paths", "images")
+    source = _operand_source(case, ("image_path", "image_paths"),
+                             "image_path", "image", "test_image", "image_paths", "images")
+    single_image = _explicit(source, "image_path", "image", "test_image")
+    images = _explicit(source, "image_paths", "images")
     if single_image is not _MISSING and images is not _MISSING:
         raise BenchmarkError("duplicate image_path and image_paths inputs")
     if task == "images_text_to_image_edit":
@@ -1266,7 +1276,7 @@ def _semantic_media_request(task: str, case: Mapping[str, Any], root: Path) -> d
                 raise BenchmarkError("image_paths must be a non-empty ordered list of paths")
             request["image_paths"] = [str(_asset(value, root)) for value in images]
         else:
-            request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
+            request["image_path"] = _semantic_asset(source, root, "image_path", "image", "test_image")
     elif task == "image_text_action_to_video":
         if images is not _MISSING:
             raise BenchmarkError("SANA input requires one image_path, not image_paths")
@@ -1643,11 +1653,7 @@ def _asset(value: str, root: Path) -> Path:
 def _recorded_frame_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     """A LeRobot recorded observation (``inputs.frame``: one ``<camera>.png`` per camera, sent as
     ``observation.images.<camera>`` unless ``inputs.cameras`` names them, and observation.json's ``state`` and
-    ``task``) with the family's fixed flow
-    noise (``inputs.noise``: float32, the Task's ``noise`` Config) so both sides draw the same chunk."""
-    from array import array
-
-    inputs = _inputs(case)
+    ``task``)."""
     directory = _input_value(case, "frame", target=("images", "state", "prompt"))
     if not isinstance(directory, str) or not directory:
         raise BenchmarkError("testcase requires inputs.frame (a recorded observation directory)")
@@ -1665,13 +1671,39 @@ def _recorded_frame_request(case: Mapping[str, Any], root: Path) -> dict[str, An
     for name in named.values():
         if not (frame / str(name)).is_file():
             raise BenchmarkError(f"recorded frame {frame} has no camera image {name}")
-    request: dict[str, Any] = {
+    return {
         "images": [{"name": str(name), "image_path": str(frame / str(file))} for name, file in named.items()],
         "state": [float(value) for value in observation["state"]],
         "prompt": str(observation.get("task", "")),
     }
+
+
+def _action_chunk_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    from array import array
+
+    if isinstance(case, ExternalRecordCase) and {"images", "state"} <= case.record.keys():
+        if "frame" in case.record or "cameras" in case.record:
+            raise BenchmarkError("provide named images and state or a recorded frame")
+        images = _explicit(case, "images")
+        state = _explicit(case, "state")
+        if not isinstance(images, list) or not images or not all(
+            isinstance(item, Mapping) and isinstance(item.get("name"), str) and item["name"] for item in images
+        ):
+            raise BenchmarkError("control input requires named images")
+        if not isinstance(state, list) or any(
+            type(value) not in (int, float) or not abs(value) <= float.fromhex("0x1.fffffep+127") for value in state
+        ):
+            raise BenchmarkError("control state must be an array of numbers")
+        request = {
+            "images": [{"name": item["name"], "image_path": _semantic_asset(item, root, "image_path")}
+                       for item in images],
+            "state": state,
+            "prompt": _optional_prompt(case, ""),
+        }
+    else:
+        request = _recorded_frame_request(case, root)
     source = _operand_source(case, "noise", "noise")
-    noise_inputs = inputs if source is case else source
+    noise_inputs = _inputs(case) if source is case else source
     if source is not case and isinstance(source["noise"], list):
         values = source["noise"]
         if any(type(value) not in (int, float) for value in values):

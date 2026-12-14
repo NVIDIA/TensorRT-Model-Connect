@@ -690,6 +690,7 @@ def test_external_pose_records_complete_a_testcase_without_rendered_assets(
         poses.touch()
         initial = {"candidate_poses_path": poses.name, "hypothesis_count": 1, "mesh_diameter_meters": 1.0,
                    "crop_batches": [batch]}
+        initial.update(refinement_iterations=1, score_hypotheses=False)
         request = ({"initialization": initial, "updates": [{"crop_batches": [batch]}]}
                    if operation == "track_pose" else initial)
         records.append({"name": name, "request": request})
@@ -705,6 +706,8 @@ def test_external_pose_records_complete_a_testcase_without_rendered_assets(
         payload = case["request"].get("initialization", case["request"])
         assert payload["candidate_poses_path"] == str(tmp_path / (case["name"].split("/")[-1] + ".f32"))
         assert payload["crop_batches"][0]["rendered_path"] == str(asset)
+        assert payload["refinement_iterations"] == 1
+        assert payload["score_hypotheses"] is False
 
     data.write_text(json.dumps([records[0], {"name": "incomplete", "request": {}}]))
     with pytest.raises(SystemExit):
