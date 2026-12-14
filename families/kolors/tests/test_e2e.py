@@ -171,6 +171,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         # Diffusers uses [sequence, batch, hidden]. The CLI returns [token, feature].
         assert hidden.shape == (len(ids), 1, 4096)
         expected = hidden[:, 0, :]
+        record_evidence("native", native)
         record_evidence("reference", expected)
         assert np.isfinite(expected).all()
         np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
