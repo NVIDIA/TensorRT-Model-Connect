@@ -10,6 +10,8 @@ decode engine (`engine.plan`) with a static KV cache of `max_sequence_length`
 tokens (default 256). Precision is fp32, fp16 or bf16, batch 1, with optional
 tensor parallelism for unquantized builds.
 
+Raw UTF-8 prefixes are limited to 256 KiB before tokenization. The bundle’s token capacity applies after prompt formatting and tokenization.
+
 ## Public Task
 
 The C11 and C++17 `text_continuation` interfaces accept UTF-8 text or an
