@@ -532,11 +532,10 @@ class UnigramTokenizer final : public ITokenizer {
 
     std::vector<int32_t> make_special_frame(std::vector<int32_t> ids) const {
         std::vector<int32_t> result;
-        if (mBosId >= 0)
-            result.push_back(mBosId);
+        result.reserve(ids.size() + 2);
+        result.push_back(mBosId);
         result.insert(result.end(), ids.begin(), ids.end());
-        if (mEosId >= 0)
-            result.push_back(mEosId);
+        result.push_back(mEosId);
         return result;
     }
 
@@ -749,6 +748,12 @@ class UnigramTokenizer final : public ITokenizer {
             mBosId = find_id("<s>", "[CLS]");
         if (mEosId < 0)
             mEosId = find_id("</s>", "[SEP]");
+        const auto known_id = [&](int32_t id) {
+            return id >= 0 && static_cast<size_t>(id) < mIdToToken.size() &&
+                   !mIdToToken[static_cast<size_t>(id)].empty();
+        };
+        if (mAddSpecialTokens && (!known_id(mBosId) || !known_id(mEosId)))
+            throw std::runtime_error("GTE Unigram requires both CLS and SEP framing tokens");
         int32_t padId = find_id("<pad>", "[PAD]");
 
         // Build decode skip set

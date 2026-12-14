@@ -19,9 +19,9 @@ int main(int argc, char** argv) {
     const auto data = nlohmann::json::parse(input);
     const auto& fixture = data.at("tokenizer");
     int failures = 0;
-    const auto create = [](const nlohmann::json& config) {
+    const auto create = [](const nlohmann::json& config, bool add_special_tokens = false) {
         const auto data = config.dump();
-        return trtmc::CreateUnigramTokenizer(data.data(), data.size(), false);
+        return trtmc::CreateUnigramTokenizer(data.data(), data.size(), add_special_tokens);
     };
     const auto check = [&](const trtmc::ITokenizer& tokenizer, const std::string& text,
                            const std::vector<int32_t>& expected) {
@@ -42,6 +42,22 @@ int main(int argc, char** argv) {
     check(*tokenizer, u8"éz", {3, 8, 11});
     check(*tokenizer, std::string("A\0B", 3), {3, 4, 0, 5});
     check(*tokenizer, "", {});
+    auto framed = create(fixture, true);
+    check(*framed, "AB", {1, 3, 4, 5, 2});
+    check(*framed, "", {1, 2});
+    for (const auto id : {1, 2}) {
+        auto missing_frame = fixture;
+        missing_frame["model"]["vocab"][id][0] = "unused";
+        check(*create(missing_frame), "AB", {3, 4, 5});
+        try {
+            create(missing_frame, true);
+            std::cerr << "Accepted missing Unigram framing token " << id << '\n';
+            ++failures;
+        } catch (const std::runtime_error& error) {
+            if (std::string(error.what()).find("CLS and SEP") == std::string::npos)
+                ++failures;
+        }
+    }
 
     auto sequence = fixture;
     sequence["normalizer"] = {{"type", "Sequence"}, {"normalizers", {fixture["normalizer"]}}};
