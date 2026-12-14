@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <sstream>
@@ -409,8 +410,13 @@ void test_vision_task(const std::filesystem::path& root, const trtmc::LoadOption
     wrong["image_path"] = small.string();
     if (primary == "vision_language_generation") {
         wrong["config"]["fixed_image_width"] = 1;
-        // A valid header and no image data distinguish header rejection from decode failure.
-        std::filesystem::resize_file(small, 33);
+        // Keep the IDAT chunk header for the size probe, but no compressed pixels.
+        std::ifstream png(small, std::ios::binary);
+        const std::string contents(std::istreambuf_iterator<char>(png), {});
+        const auto data = contents.find("IDAT");
+        require(data != std::string::npos, "generated PNG contains a data chunk");
+        png.close();
+        std::filesystem::resize_file(small, data + 4);
     }
     const auto shape = invoke(bundle, options, {wrong, valid});
     std::filesystem::remove(small);
