@@ -20,7 +20,8 @@ void require(bool ok, const char* message) {
 
 class Tokenizer final : public ITokenizer {
   public:
-    std::size_t max_input_bytes_per_token() const noexcept override { return 16; }
+    std::size_t max_width = 16;
+    std::size_t max_input_bytes_per_token() const noexcept override { return max_width; }
     std::vector<int32_t> encode(const std::string& prompt) const override {
         require(prompt == "prefix" ||
                     prompt == "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nprefix"
@@ -72,8 +73,9 @@ void check_continuation() {
     auto decode = module(decode_trace);
     auto prefill = module(prefill_trace);
     const auto engines = {decode.get(), prefill.get()};
-    LlamaTextGenerationPipeline pipeline(std::move(decode), std::move(cache), config,
-                                         std::make_shared<Tokenizer>(), std::move(prefill));
+    auto tokenizer = std::make_shared<Tokenizer>();
+    LlamaTextGenerationPipeline pipeline(std::move(decode), std::move(cache), config, tokenizer,
+                                         std::move(prefill));
     const auto bindings = pipeline.task_bindings();
     require(bindings.size() == 1 && bindings[0].key.id == internal::ITextContinuation::kTask &&
                 bindings[0].key.major == 1 && bindings[0].key.minor == 0,
@@ -104,6 +106,15 @@ void check_continuation() {
         over_capacity = true;
     }
     require(over_capacity && prefill_trace->calls.empty(), "oversized content reached the model");
+    tokenizer->max_width = 0;
+    const std::string large(256 * 1024 + 1, 'x');
+    try {
+        (void)task.run({std::string_view{large}}, controls);
+        throw std::runtime_error("unbounded tokenizer accepted an oversized prefix");
+    } catch (const internal::ConfigError&) {
+    }
+    require(prefill_trace->calls.empty(), "unbounded tokenizer sent excessive input to prefill");
+    tokenizer->max_width = 16;
     for (auto* engine : engines) {
         for (auto fault : {OutputFixture::Fault::type, OutputFixture::Fault::width,
                            OutputFixture::Fault::missing}) {

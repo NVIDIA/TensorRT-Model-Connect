@@ -25,7 +25,7 @@ inline Span<const internal::ConfigField> task_fields(bool native) {
         {"system_prompt", ConfigKind::String, std::string_view{},
          "Compatibility option. These one-turn templates render only the supplied user prompt."},
         {"use_chat_template", ConfigKind::Bool, false,
-         "Render a single user message for a text prefix."},
+         "Format one user message. Native retained text is limited to 256 KiB."},
         {"enable_thinking", ConfigKind::Bool, true,
          "Thinking control for checkpoint chat templates."},
     };

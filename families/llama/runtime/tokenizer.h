@@ -21,6 +21,8 @@ class ITokenizer {
     // Zero means this tokenizer can drop or normalize arbitrary source bytes.
     virtual std::size_t max_input_bytes_per_token() const noexcept { return 0; }
     void validate_input_size(std::size_t bytes, std::size_t capacity) const {
+        if (bytes > 256 * 1024)
+            throw internal::ConfigError("Llama retained text exceeds 256 KiB");
         const auto width = max_input_bytes_per_token();
         if (width && bytes && (bytes - 1) / width >= capacity)
             throw internal::ConfigError("Llama text prefix exceeds bundle capacity");
