@@ -154,22 +154,29 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                     condition_sequence_1_residue=torch.from_numpy(sequence),
                 ),
             )
-        np.testing.assert_array_equal(
-            native_metadata["residue_type"], expected.residue_type.numpy()[0]
-        )
-        np.testing.assert_array_equal(native_metadata["atom_mask"], expected.atom_mask.numpy()[0])
-        assert native_metadata["emit_mask"] == [True] * length
-        expected_coords = expected.coordinates.numpy()[0]
         residues = expected.residue_type.numpy()[0]
+        atom_mask = expected.atom_mask.numpy()[0]
+        reference_structure = {
+            "residue_type": residues,
+            "atom_mask": atom_mask,
+            "emit_mask": [True] * length,
+        }
+        native_structure = {key: native_metadata.get(key) for key in reference_structure}
+        record_evidence("native", native_structure)
+        record_evidence("reference", reference_structure)
+        np.testing.assert_array_equal(native_metadata["residue_type"], residues)
+        np.testing.assert_array_equal(native_metadata["atom_mask"], atom_mask)
+        assert native_metadata["emit_mask"] == reference_structure["emit_mask"]
+        expected_coords = expected.coordinates.numpy()[0]
         actual = np.zeros_like(expected_coords)
         # The mmCIF rows preserve atom37 slot order for each residue.
         rows = [
             line.split() for line in output.read_text().splitlines() if line.startswith("ATOM ")
         ]
-        assert len(rows) == int(expected.atom_mask.sum())
+        assert len(rows) == int(atom_mask.sum())
         cursor = 0
         for residue in range(length):
-            for slot in np.flatnonzero(expected.atom_mask.numpy()[0, residue]):
+            for slot in np.flatnonzero(atom_mask[residue]):
                 row = rows[cursor]
                 cursor += 1
                 assert row[5] == names[residues[residue]] and int(row[8]) == residue + 1
@@ -177,13 +184,20 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                     assert row[3] == "CA"
                 actual[residue, slot] = np.asarray(row[9:12], np.float32) / np.float32(10)
         record_evidence(
-            "native", {"shape": actual.shape, "atom_count": len(rows), "coordinates_nm": actual}
+            "native",
+            {
+                **native_structure,
+                "shape": actual.shape,
+                "atom_count": len(rows),
+                "coordinates_nm": actual,
+            },
         )
         record_evidence(
             "reference",
             {
+                **reference_structure,
                 "shape": expected_coords.shape,
-                "atom_count": int(expected.atom_mask.sum()),
+                "atom_count": int(atom_mask.sum()),
                 "coordinates_nm": expected_coords,
             },
         )
