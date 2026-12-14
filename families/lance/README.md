@@ -12,8 +12,9 @@ checkpoint are not used.
 The C11 and C++17 `images_text_to_text` Task accepts a single user message containing an RGB image followed by its text instruction. The family applies the published image prompt, projects the visual features, and returns the generated suffix and token IDs. `text_continuation` uses the same decoder and accepts raw UTF-8 or tokenizer IDs. Existing `vision_language_generation` bundles remain loadable.
 
 Image builds default to a 384-token context so the 256 image placeholders
-and their framing fit. Text builds default to 256. Short text profiles expose
-only continuation if the framed image cannot fit.
+and their framing fit. Text builds default to 256. Text and legacy profiles expose
+only continuation when the framed image cannot fit. An image-primary bundle
+must fit the image prefix and at least one output token.
 
 Both Tasks advertise the bundle's prefill length as their default output
 budget. A nonpositive explicit limit selects 128 tokens. Raw continuation

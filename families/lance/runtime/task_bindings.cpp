@@ -54,13 +54,17 @@ TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
 
 std::vector<internal::TaskInstance> LancePipeline::task_bindings() {
     std::vector<internal::TaskInstance> bindings;
-    // A text-primary profile can be shorter than the fixed image prefix.
-    const bool text_primary = config_.primary_task == internal::ITextContinuation::kTask;
-    if (vision_encoder_ &&
-        (!text_primary ||
-         (tokenizer_ && tokenizer_->encode(lance_format_prompt("", vl_preprocess_)).size() <
-                            static_cast<std::size_t>(config_.prefill_max_length))))
+    const auto pads = vl_preprocess_.num_image_pad_tokens;
+    bool image_fits = false;
+    if (vision_encoder_ && tokenizer_ && pads > 0 && pads < config_.prefill_max_length) {
+        const auto ids = tokenizer_->encode(lance_format_prompt("", vl_preprocess_));
+        image_fits = ids.size() < static_cast<std::size_t>(config_.prefill_max_length) &&
+                     std::count(ids.begin(), ids.end(), config_.image_token_id) == pads;
+    }
+    if (image_fits)
         bindings.push_back(internal::bind<internal::IImagesTextToText>(*this, fields_));
+    else if (config_.primary_task == internal::IImagesTextToText::kTask)
+        throw std::invalid_argument("Lance image prefix does not fit the primary profile");
     bindings.push_back(internal::bind<internal::ITextContinuation>(*this, fields_));
     return bindings;
 }

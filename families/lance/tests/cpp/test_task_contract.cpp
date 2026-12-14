@@ -236,15 +236,40 @@ void exercise() {
     prep.num_image_pad_tokens = 1;
     prep.image_token_id = 6;
     prep.vision_output_dim = 2;
-    auto short_config = config;
-    short_config.primary_task = "text_continuation";
-    short_config.prefill_max_length = 3;
-    LancePipeline short_model(std::make_unique<Engine>(false), std::make_unique<Engine>(true),
-                              std::make_unique<State>(), short_config, prep, nullptr,
+    auto oversized_frame = prep;
+    oversized_frame.num_image_pad_tokens = 2;
+    oversized_frame.image_token_str.assign(128 * 1024, 'x');
+    try {
+        (void)lance_format_prompt("", oversized_frame);
+        throw std::runtime_error("oversized image template expansion was accepted");
+    } catch (const std::invalid_argument&) {
+    }
+    auto tasks_for = [&](const char* primary, int32_t length) {
+        auto small = config;
+        small.primary_task = primary;
+        small.prefill_max_length = length;
+        LancePipeline profile(std::make_unique<Engine>(false), std::make_unique<Engine>(true),
+                              std::make_unique<State>(), small, prep, nullptr,
                               std::make_shared<Tokenizer>());
-    const auto short_tasks = short_model.task_bindings();
-    check(short_tasks.size() == 1 && short_tasks.front().key.id == "text_continuation",
-          "a short text profile must not advertise an unusable image Task");
+        auto tasks = profile.task_bindings();
+        std::vector<std::string> names;
+        for (const auto& task : tasks)
+            names.emplace_back(task.key.id);
+        return names;
+    };
+    for (const auto* primary : {"text_continuation", "vision_language_generation"}) {
+        for (int32_t length : {1, 2, 3})
+            check(tasks_for(primary, length) == std::vector<std::string>{"text_continuation"},
+                  "a short profile advertised an unusable image Task");
+        check(tasks_for(primary, 4) ==
+                  std::vector<std::string>{"images_text_to_text", "text_continuation"},
+              "a usable image profile lost its binding");
+    }
+    try {
+        (void)tasks_for("images_text_to_text", 3);
+        throw std::runtime_error("accepted an unusable primary image Task");
+    } catch (const std::invalid_argument&) {
+    }
     LancePipeline model(std::move(decoder), std::move(vision), std::move(state), config, prep,
                         nullptr, std::make_shared<Tokenizer>());
     auto bindings = model.task_bindings();
