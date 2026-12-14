@@ -56,7 +56,7 @@ def load_model(directory):
         pad_token_id=raw["pad_token_id"],
         attn_implementation="eager",
     )
-    model = Florence2ForConditionalGeneration(config).eval()
+    model = Florence2ForConditionalGeneration(config).float().eval()
     weights = load_file(directory / "model.safetensors")
     bias = weights.pop("language_model.final_logits_bias")
     if torch.count_nonzero(bias).item():

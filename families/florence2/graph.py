@@ -26,7 +26,7 @@ class Decoder(torch.nn.Module):
         super().__init__()
         self.decoder = model.model.language_model.decoder
         self.head = model.lm_head
-        mask = torch.full((1, 1, capacity, capacity), -torch.inf).triu(diagonal=1)
+        mask = torch.full((1, 1, capacity, capacity), -torch.inf, dtype=torch.float32).triu(diagonal=1)
         self.register_buffer("mask", mask)
 
     def forward(self, ids, step, encoder_states):

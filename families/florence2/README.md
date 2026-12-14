@@ -16,7 +16,7 @@ strict loading. It uses the built-in Transformers implementation.
 For the local checkpoint test, set `TRTMC_FLORENCE2_MODEL_DIR` to the pinned
 Microsoft snapshot, including its three reference Python files. Set
 `TRTMC_FLORENCE2_REFERENCE_PYTHON` to a separate Python interpreter with
-`transformers==4.51.3`, `timm`, Pillow, PyTorch and safetensors. The test uses
+`transformers==4.51.3`, `timm`, `Pillow==13.0.0`, PyTorch and safetensors. The test uses
 that interpreter offline to run Microsoft's original implementation.
 
 ```sh

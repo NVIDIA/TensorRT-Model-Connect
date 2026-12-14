@@ -103,15 +103,20 @@ def build(request, writer):
     if sorted(vocab.values()) != list(range(vocab_size)):
         raise ValueError("Florence-2 tokenizer must cover the entire decoder vocabulary")
     ids = tokenizer(_CAPTION_TEXT, return_tensors="pt").input_ids
-    states = (1, preprocess["image_seq_length"] + ids.shape[1], text.d_model)
+    pixels = torch.zeros((1, 3, 768, 768), dtype=torch.float32)
+    encoder = Encoder(model, ids).eval()
+    with torch.inference_mode():
+        states = tuple(encoder(pixels).shape)
+    if states != (1, preprocess["image_seq_length"] + ids.shape[1], text.d_model):
+        raise ValueError("Florence-2 image_seq_length disagrees with the encoder output")
     writer.set_header(family="florence2", task=_TASK, backend="trt")
     with tempfile.TemporaryDirectory(prefix="florence2-") as temporary:
         root = Path(temporary)
         writer.add_bytes(
             "encoder.plan",
             build_plan(
-                Encoder(model, ids),
-                (torch.zeros((1, 3, 768, 768)),),
+                encoder,
+                (pixels,),
                 ["pixels"],
                 "encoder_states",
                 root / "encoder",
@@ -125,7 +130,7 @@ def build(request, writer):
                 (
                     torch.full((1, capacity), text.pad_token_id, dtype=torch.int32),
                     torch.zeros(1, dtype=torch.int32),
-                    torch.zeros(states),
+                    torch.zeros(states, dtype=torch.float32),
                 ),
                 ["ids", "step", "encoder_states"],
                 "logits",

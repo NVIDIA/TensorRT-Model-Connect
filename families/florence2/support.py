@@ -8,6 +8,8 @@ def describe(metadata):
     config = metadata.config
     text = config.get("text_config", {})
     vision = config.get("vision_config", {})
+    if not isinstance(text, dict) or not isinstance(vision, dict):
+        return None
     # The original Florence-2 Base storage layout and DaViT/BART topology.
     if (
         config.get("model_type") == "florence2"

@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 import torch
-from PIL import Image
+from PIL import Image, __version__ as pillow_version
 from transformers import AutoModelForCausalLM, AutoProcessor
 
 
@@ -22,6 +22,8 @@ SOURCE_HASHES = {
 
 def main():
     path, limit, *images = sys.argv[1:]
+    if pillow_version != "13.0.0":
+        raise RuntimeError(f"Florence-2 reference resize requires Pillow 13.0.0, got {pillow_version}")
     for name, digest in SOURCE_HASHES.items():
         if sha256((Path(path) / name).read_bytes()).hexdigest() != digest:
             raise ValueError(
