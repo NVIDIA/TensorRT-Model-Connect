@@ -38,7 +38,14 @@ A `supplementary` entry can name one model-owned check with
 `{family_contract: reference/accuracy.json}`. The JSON file lives inside the
 owning family and contains a single ordinary supplementary check mapping,
 including its `check` name. The qualifier reads it as data when resolving the
-profile. Scheduling and performance settings stay in the application profile.
+profile.
+
+Set `performance.family_contract` to a family-relative JSON path such as
+`reference/output.json` to select a family-owned output check. The file contains
+exactly `output_grader` and `output_grader_params`. Use an empty object for a
+grader without parameters. The two fields replace the Task defaults together.
+A profile cannot combine this reference with inline grading settings. The
+application profile still selects the workload and measurement settings.
 
 ### Accuracy
 

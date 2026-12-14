@@ -77,3 +77,51 @@ def test_reference_cannot_load_a_file_outside_the_family(catalog):
     (family / "reference" / "check.json").symlink_to(outside)
     assert_invalid(catalog, {"family_contract": str(outside)})
     assert_invalid(catalog, {"family_contract": "reference/check.json"})
+
+
+def test_output_check_replaces_task_grader_and_params_together(catalog):
+    family, config, env = catalog
+    tasks = config / "tasks.yaml"
+    settings = yaml.safe_load(tasks.read_text())
+    settings["tasks"]["text_continuation"]["performance"] = {
+        "output_grader": "parity_edit_distance", "output_grader_params": {"max_distance": 0.1}
+    }
+    tasks.write_text(yaml.safe_dump(settings))
+    check = {"output_grader": "parity_token_exact", "output_grader_params": {"min_prefix": 3}}
+    (family / "reference" / "output.json").write_text(json.dumps(check))
+    (config / "models" / "example.yaml").write_text(yaml.safe_dump({
+        "performance": {"family_contract": "reference/output.json", "suite": "catalog"},
+    }))
+    for name in ("example", "example-fp16"):
+        policy = resolve_model(name, env, config)["performance"]
+        assert policy["output_grader"] == check["output_grader"]
+        assert policy["output_grader_params"] == check["output_grader_params"]
+        assert "family_contract" not in policy
+        assert policy["measurement"] == {"requests": 1}
+        assert policy["suite"]["source"]["profile"] == name
+
+
+@pytest.mark.parametrize("document", [
+    [], {}, {"output_grader": " "}, {"output_grader": "grade", "output_grader_params": []},
+    {"output_grader": "grade", "output_grader_params": {}, "measurement": {"runs": 0}},
+])
+def test_invalid_family_output_check(catalog, document):
+    family, config, env = catalog
+    (family / "reference" / "output.json").write_text(json.dumps(document))
+    (config / "models" / "example.yaml").write_text("performance: {family_contract: reference/output.json}")
+    with pytest.raises(ConfigError, match="family_contract"):
+        resolve_model("example", env, config)
+
+
+def test_output_check_rejects_cross_family_symlinks_and_mixed_declarations(catalog):
+    family, config, env = catalog
+    outside = family.parent / "other.json"
+    outside.write_text('{"output_grader":"parity_top1","output_grader_params":{}}')
+    (family / "reference" / "other.json").symlink_to(outside)
+    (family / "reference" / "own.json").write_text(outside.read_text())
+    for policy in ({"family_contract": "reference/other.json"},
+                   {"family_contract": "reference/own.json", "output_grader": "parity_top1"},
+                   {"family_contract": "reference/own.json", "output_grader_params": {}}):
+        (config / "models" / "example.yaml").write_text(yaml.safe_dump({"performance": policy}))
+        with pytest.raises(ConfigError, match="family_contract"):
+            resolve_model("example", env, config)
