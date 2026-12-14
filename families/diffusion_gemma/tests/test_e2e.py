@@ -204,7 +204,7 @@ def test_checkpoint_native_and_reference_e2e(case_name: str, tmp_path: Path) -> 
     consumer = native_build / "test_diffusion_gemma_sdk_cpp"
     assert diagnostic.is_file() and consumer.is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
-    artifacts = Path(os.environ.get("TRTMC_E2E_ARTIFACT_DIR", tmp_path)) / FAMILY / case_name
+    artifacts = tmp_path / FAMILY / case_name
     artifacts.mkdir(parents=True, exist_ok=True)
     if os.environ.get("TRTMC_DIFFUSION_GEMMA_BUNDLE"):
         bundle = _path("TRTMC_DIFFUSION_GEMMA_BUNDLE")
