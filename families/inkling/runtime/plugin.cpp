@@ -34,10 +34,12 @@ using Json = nlohmann::json;
 using Names = std::unordered_map<std::string, std::string>;
 
 const internal::ConfigField kFields[] = {
-    {"max_new_tokens", internal::ConfigKind::I64, std::nullopt, "Maximum greedy continuation tokens."},
+    {"max_new_tokens", internal::ConfigKind::I64, std::nullopt,
+     "Maximum greedy continuation tokens."},
 };
 
-template <typename T> T read(const char* data) {
+template <typename T>
+T read(const char* data) {
     T result;
     std::memcpy(&result, data, sizeof(result));
     return result;
@@ -113,7 +115,8 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         stops_ = meta.at("stops").get<std::vector<int>>();
         fragments_ = meta.at("prompt_fragments").get<std::array<std::string, 4>>();
         if (image_rows_ != ((height_ + patch_ - 1) / patch_) * (width_ / patch_ + 1) ||
-            std::any_of(deviation_.begin(), deviation_.end(), [](float x) { return !std::isfinite(x) || x <= 0; }))
+            std::any_of(deviation_.begin(), deviation_.end(),
+                        [](float x) { return !std::isfinite(x) || x <= 0; }))
             throw std::runtime_error("invalid Inkling image preprocessing metadata");
 
         const auto vocab = bundle_.read_section("tokenizer.json");
@@ -123,9 +126,11 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
             Weight weight{item.at("shard"), item.at("offset"), item.at("length"), item.at("shape"),
                           item.at("dtype")};
             const auto* part = bundle_.find_section(weight.shard);
-            if (!part || weight.offset > part->length || weight.length > part->length - weight.offset ||
-                weight.shape.empty() || weight.shape.size() > 3 ||
-                std::any_of(weight.shape.begin(), weight.shape.end(), [](auto n) { return n <= 0 || n > 262144; }))
+            if (!part || weight.offset > part->length ||
+                weight.length > part->length - weight.offset || weight.shape.empty() ||
+                weight.shape.size() > 3 ||
+                std::any_of(weight.shape.begin(), weight.shape.end(),
+                            [](auto n) { return n <= 0 || n > 262144; }))
                 throw std::runtime_error("invalid Inkling tensor view " + key);
             weights_.emplace(key, std::move(weight));
         }
@@ -135,8 +140,8 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         }
         if (layers_.empty() || layers_.size() > 128)
             throw std::runtime_error("invalid Inkling layer inventory");
-        for (const std::string name : {"media", "embed", "local", "global", "route", "expert", "residual",
-                                       "dense", "head"}) {
+        for (const std::string name : {"media", "embed", "local", "global", "route", "expert",
+                                       "residual", "dense", "head"}) {
             const auto plan = bundle_.read_section(name + ".plan");
             auto module = context.backend.create_module(plan.data(), plan.size(), {});
             if (!module || !module->ok())
@@ -145,13 +150,16 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         }
     }
 
-    const char* task() const noexcept override { return internal::IImageAudioTextToText::kTask.data(); }
+    const char* task() const noexcept override {
+        return internal::IImageAudioTextToText::kTask.data();
+    }
 
     std::vector<internal::TaskInstance> task_bindings() override {
         return {internal::bind<internal::IImageAudioTextToText>(*this, kFields)};
     }
 
-    TextResult run(const internal::ImageAudioTextToTextRequest& request, internal::ConfigView config) override {
+    TextResult run(const internal::ImageAudioTextToTextRequest& request,
+                   internal::ConfigView config) override {
         std::scoped_lock lock(mutex_);
         const auto input = media_request(request);
         const auto bodies = condition(*input.image, *input.audio);
@@ -171,7 +179,8 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         if (count >= static_cast<std::size_t>(capacity_))
             throw std::invalid_argument("Inkling input exceeds context capacity");
         const auto room = capacity_ - static_cast<int>(count);
-        const auto requested = internal::config_get<std::int64_t>(config, kFields, "max_new_tokens");
+        const auto requested =
+            internal::config_get<std::int64_t>(config, kFields, "max_new_tokens");
         if (requested && (*requested <= 0 || *requested > room))
             throw internal::ConfigError("max_new_tokens exceeds Inkling's remaining context");
         const auto limit = requested.value_or(std::min(128, room));
@@ -182,8 +191,9 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         while (position < static_cast<std::int64_t>(count)) {
             const auto rows = std::min<std::int64_t>(chunk_, count - position);
             const auto* first = prompt.data() + position * row_bytes();
-            last = evaluate({{first, first + rows * row_bytes()}, {rows, hidden_}, DType::kBFloat16},
-                            static_cast<int>(position), states);
+            last =
+                evaluate({{first, first + rows * row_bytes()}, {rows, hidden_}, DType::kBFloat16},
+                         static_cast<int>(position), states);
             position += rows;
         }
         TextResult result;
@@ -217,14 +227,15 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         const auto* audio = std::get_if<internal::AudioView>(&parts[1]);
         const auto* text = std::get_if<internal::TextPartView>(&parts[2]);
         if (!image || !audio || !text || text->text.empty())
-            throw std::invalid_argument("Inkling expects image, audio and text parts in that order");
+            throw std::invalid_argument(
+                "Inkling expects image, audio and text parts in that order");
         return {image, audio, text->text};
     }
 
     std::size_t row_bytes() const { return static_cast<std::size_t>(hidden_) * 2; }
 
     std::pair<HostTensor, HostTensor> condition(const internal::ImageView& image,
-                                               const internal::AudioView& audio) {
+                                                const internal::AudioView& audio) {
         if (image.height != static_cast<std::uint32_t>(height_) ||
             image.width != static_cast<std::uint32_t>(width_) || image.channels != 3 || !image.data)
             throw std::invalid_argument("Inkling takes an 80 by 120 RGB image");
@@ -248,9 +259,11 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
                                 else
                                     value = read<float>(pixels + offset * sizeof(float));
                                 if (!std::isfinite(value) || value < 0.0F || value > 1.0F)
-                                    throw std::invalid_argument("Inkling RGB values must lie in [0, 1]");
+                                    throw std::invalid_argument(
+                                        "Inkling RGB values must lie in [0, 1]");
                             }
-                            const auto target = (((index * 2 + frame) * patch_ + y) * patch_ + x) * 3 + c;
+                            const auto target =
+                                (((index * 2 + frame) * patch_ + y) * patch_ + x) * 3 + c;
                             patches[target] = (value - mean_[c]) / deviation_[c];
                         }
                     }
@@ -262,7 +275,8 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         if (audio.sample_rate.value_or(rate_) != static_cast<std::uint32_t>(rate_) ||
             audio.samples.empty() || audio.samples.size() % channels != 0 ||
             audio.samples.size() / channels > static_cast<std::size_t>(max_samples_))
-            throw std::invalid_argument("Inkling requires a nonempty 16 kHz clip of at most 20 seconds");
+            throw std::invalid_argument(
+                "Inkling requires a nonempty 16 kHz clip of at most 20 seconds");
         const auto samples = audio.samples.size() / channels;
         const auto frames = (samples + hop_ - 1) / hop_;
         std::vector<float> padded(audio_pad_ + frames * hop_, 0.0F);
@@ -277,7 +291,8 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
             padded[audio_pad_ + frame] = static_cast<float>(value / channels);
         }
         const auto encoded = engines_.at("media")->forward({
-            {"padded_wave", {padded.data(), {1, 1, static_cast<std::int64_t>(padded.size())}, DType::kFloat32}},
+            {"padded_wave",
+             {padded.data(), {1, 1, static_cast<std::int64_t>(padded.size())}, DType::kFloat32}},
             {"patches", {patches.data(), {image_rows_, 2, patch_, patch_, 3}, DType::kFloat32}},
         });
         auto audio_result = copy(encoded.at("audio"));
@@ -295,7 +310,8 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         auto offset = source.offset;
         auto length = source.length;
         if (slice >= 0) {
-            if (shape.size() != info.shape.size() + 1 || slice >= shape.front() || length % shape.front())
+            if (shape.size() != info.shape.size() + 1 || slice >= shape.front() ||
+                length % shape.front())
                 throw std::runtime_error("invalid Inkling expert index");
             length /= shape.front();
             offset += static_cast<std::uint64_t>(slice) * length;
@@ -304,15 +320,16 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         if (shape != info.shape)
             throw std::runtime_error("Inkling engine weight shape mismatch " + name);
         const Tensor tensor{nullptr, shape, info.dtype};
-        if (tensor.nbytes() != length ||
-            (source.dtype != "BF16" && source.dtype != "F32") ||
+        if (tensor.nbytes() != length || (source.dtype != "BF16" && source.dtype != "F32") ||
             (source.dtype == "BF16" && info.dtype != DType::kBFloat16) ||
             (source.dtype == "F32" && info.dtype != DType::kFloat32))
             throw std::runtime_error("Inkling engine weight type mismatch " + name);
-        return {bundle_.read_section_range(source.shard, offset, length), std::move(shape), info.dtype};
+        return {bundle_.read_section_range(source.shard, offset, length), std::move(shape),
+                info.dtype};
     }
 
-    TensorMap forward(const std::string& name, const Names& names, TensorMap input, int slice = -1) {
+    TensorMap forward(const std::string& name, const Names& names, TensorMap input,
+                      int slice = -1) {
         auto& engine = *engines_.at(name);
         std::vector<HostTensor> storage;
         storage.reserve(names.size());
@@ -338,12 +355,15 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
             const auto offset = static_cast<std::size_t>(tokens[i]) * row_bytes();
             if (offset + row_bytes() > data.length)
                 throw std::runtime_error("truncated Inkling token embedding table");
-            const auto raw = bundle_.read_section_range(data.shard, data.offset + offset, row_bytes());
+            const auto raw =
+                bundle_.read_section_range(data.shard, data.offset + offset, row_bytes());
             std::memcpy(embeddings.data() + i * row_bytes(), raw.data(), row_bytes());
         }
-        return copy(forward("embed", {{"weight", names_.at("embed_norm")}}, {
-            {"values", {embeddings.data(), {count, hidden_}, DType::kBFloat16}},
-        }).at("values_out"));
+        return copy(forward("embed", {{"weight", names_.at("embed_norm")}},
+                            {
+                                {"values", {embeddings.data(), {count, hidden_}, DType::kBFloat16}},
+                            })
+                        .at("values_out"));
     }
 
     void append_text(std::vector<HostTensor>& blocks, const std::string& text) {
@@ -356,9 +376,10 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
 
     HostTensor initial(const std::string& engine, const std::string& name) {
         const auto& module = *engines_.at(engine);
-        auto shape = module.input_is_dynamic(name)
-                         ? module.input_profile_shape(name, module.profile_idx(), ProfileShapeSelector::kMin)
-                         : module.tensor_shape(name);
+        auto shape =
+            module.input_is_dynamic(name)
+                ? module.input_profile_shape(name, module.profile_idx(), ProfileShapeSelector::kMin)
+                : module.tensor_shape(name);
         Tensor result{nullptr, shape, DType::kFloat32};
         return {Bytes(result.nbytes()), std::move(shape), result.dtype};
     }
@@ -379,15 +400,24 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
                 state.key_history = initial(engine, "k_history");
                 state.value_history = initial(engine, "v_history");
                 state.attn_history = initial(engine, "attn_history");
-                state.mlp_history = initial(layer.experts.empty() ? "dense" : "residual", "history");
+                state.mlp_history =
+                    initial(layer.experts.empty() ? "dense" : "residual", "history");
             }
-            const auto attention = forward(engine, layer.attention, {
-                {"hidden", hidden.view()}, {"past_key", state.keys.view()}, {"past_value", state.values.view()},
-                {"k_history", state.key_history.view()}, {"v_history", state.value_history.view()},
-                {"attn_history", state.attn_history.view()}, {"q_pos", {query.data(), {count}, DType::kInt32}},
-                {"k_pos", {keys.data(), {static_cast<std::int64_t>(keys.size())}, DType::kInt32}},
-                {"valid_keys", {valid.data(), {static_cast<std::int64_t>(valid.size())}, DType::kInt32}},
-            });
+            const auto attention = forward(
+                engine, layer.attention,
+                {
+                    {"hidden", hidden.view()},
+                    {"past_key", state.keys.view()},
+                    {"past_value", state.values.view()},
+                    {"k_history", state.key_history.view()},
+                    {"v_history", state.value_history.view()},
+                    {"attn_history", state.attn_history.view()},
+                    {"q_pos", {query.data(), {count}, DType::kInt32}},
+                    {"k_pos",
+                     {keys.data(), {static_cast<std::int64_t>(keys.size())}, DType::kInt32}},
+                    {"valid_keys",
+                     {valid.data(), {static_cast<std::int64_t>(valid.size())}, DType::kInt32}},
+                });
             hidden = copy(attention.at("next_hidden"));
             state.keys = copy(attention.at("next_key"));
             state.values = copy(attention.at("next_value"));
@@ -395,9 +425,11 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
             state.value_history = copy(attention.at("next_v_hist"));
             state.attn_history = copy(attention.at("next_attn_hist"));
             if (layer.experts.empty()) {
-                const auto result = forward("dense", layer.mlp, {
-                    {"hidden", hidden.view()}, {"history", state.mlp_history.view()},
-                });
+                const auto result = forward("dense", layer.mlp,
+                                            {
+                                                {"hidden", hidden.view()},
+                                                {"history", state.mlp_history.view()},
+                                            });
                 hidden = copy(result.at("next_hidden"));
                 state.mlp_history = copy(result.at("next_history"));
             } else {
@@ -415,10 +447,10 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         const auto& normalized = routing.at("normalized");
         const auto& shared = routing.at("shared");
         const auto selected_count = count * routed_;
-        if (ids.dtype != DType::kInt32 || ids.numel() != selected_count || probs.dtype != DType::kFloat32 ||
-            probs.numel() != selected_count || normalized.dtype != DType::kFloat32 ||
-            normalized.numel() != count * hidden_ || shared.dtype != DType::kFloat32 ||
-            shared.numel() != normalized.numel())
+        if (ids.dtype != DType::kInt32 || ids.numel() != selected_count ||
+            probs.dtype != DType::kFloat32 || probs.numel() != selected_count ||
+            normalized.dtype != DType::kFloat32 || normalized.numel() != count * hidden_ ||
+            shared.dtype != DType::kFloat32 || shared.numel() != normalized.numel())
             throw std::runtime_error("invalid Inkling routing output");
 
         using Route = std::pair<std::size_t, float>;
@@ -441,33 +473,50 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
             Bytes work(rows.size() * bytes);
             for (std::size_t row = 0; row < rows.size(); ++row)
                 std::memcpy(work.data() + row * bytes,
-                            static_cast<const char*>(normalized.data) + rows[row].first * bytes, bytes);
-            const auto result = forward("expert", layer.experts, {
-                {"x", {work.data(), {static_cast<std::int64_t>(rows.size()), hidden_}, DType::kFloat32}},
-            }, static_cast<int>(id)).at("contribution");
+                            static_cast<const char*>(normalized.data) + rows[row].first * bytes,
+                            bytes);
+            const auto result = forward("expert", layer.experts,
+                                        {
+                                            {"x",
+                                             {work.data(),
+                                              {static_cast<std::int64_t>(rows.size()), hidden_},
+                                              DType::kFloat32}},
+                                        },
+                                        static_cast<int>(id))
+                                    .at("contribution");
             if (result.dtype != DType::kFloat32 || result.nbytes() != work.size())
                 throw std::runtime_error("invalid Inkling expert output");
             const auto* data = static_cast<const char*>(result.data);
             for (std::size_t row = 0; row < rows.size(); ++row) {
                 const auto [index, probability] = rows[row];
                 for (int k = 0; k < hidden_; ++k)
-                    routed[index * hidden_ + k] += probability * read<float>(data + row * bytes + k * 4);
+                    routed[index * hidden_ + k] +=
+                        probability * read<float>(data + row * bytes + k * 4);
             }
         }
-        const auto result = forward("residual", {{"weight", layer.residual}}, {
-            {"hidden", hidden.view()}, {"routed", {routed.data(), hidden.shape, DType::kFloat32}},
-            {"shared", shared}, {"history", state.mlp_history.view()},
-        });
+        const auto result = forward("residual", {{"weight", layer.residual}},
+                                    {
+                                        {"hidden", hidden.view()},
+                                        {"routed", {routed.data(), hidden.shape, DType::kFloat32}},
+                                        {"shared", shared},
+                                        {"history", state.mlp_history.view()},
+                                    });
         hidden = copy(result.at("next_hidden"));
         state.mlp_history = copy(result.at("next_history"));
     }
 
     int choose(HostTensor& hidden) {
         const auto* last = hidden.bytes.data() + hidden.bytes.size() - row_bytes();
-        const auto output = forward("head", {
-            {"weight", names_.at("head_norm")}, {"unembed", names_.at("unembed")},
-        }, {{"hidden", {const_cast<char*>(last), {1, hidden_}, DType::kBFloat16}}}).at("logits");
-        if (output.dtype != DType::kFloat32 || output.numel() != static_cast<std::size_t>(result_vocab_))
+        const auto output =
+            forward("head",
+                    {
+                        {"weight", names_.at("head_norm")},
+                        {"unembed", names_.at("unembed")},
+                    },
+                    {{"hidden", {const_cast<char*>(last), {1, hidden_}, DType::kBFloat16}}})
+                .at("logits");
+        if (output.dtype != DType::kFloat32 ||
+            output.numel() != static_cast<std::size_t>(result_vocab_))
             throw std::runtime_error("invalid Inkling logits");
         int token = -1;
         float maximum = -std::numeric_limits<float>::infinity();
@@ -486,7 +535,8 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
 
     BundleReader bundle_;
     Names names_;
-    int capacity_, hidden_, vocab_, result_vocab_, chunk_, routed_, patch_, height_, width_, image_rows_;
+    int capacity_, hidden_, vocab_, result_vocab_, chunk_, routed_, patch_, height_, width_,
+        image_rows_;
     int rate_, hop_, audio_pad_, max_samples_;
     std::array<float, 3> mean_{}, deviation_{};
     std::array<std::string, 4> fragments_;

@@ -12,7 +12,8 @@
 #include <trtmc/language.hpp>
 #include <vector>
 
-template <class T> std::vector<T> load(const char* path) {
+template <class T>
+std::vector<T> load(const char* path) {
     std::ifstream stream(path, std::ios::binary | std::ios::ate);
     const auto size = static_cast<std::streamoff>(stream.tellg());
     if (size <= 0 || size % sizeof(T) != 0)
@@ -39,12 +40,16 @@ int main(int argc, char** argv) {
             trtmc::AudioView{{audio.data(), audio.size()}, 16000U, 1U},
             trtmc::TextPart{argv[5]},
         });
-        const auto result = task.run(input, {{"max_new_tokens", static_cast<std::int64_t>(std::stoll(argv[6]))}});
+        const auto result =
+            task.run(input, {{"max_new_tokens", static_cast<std::int64_t>(std::stoll(argv[6]))}});
         auto ids = result.token_ids();
-        std::cout << nlohmann::json({
-            {"text", std::string(result.text())},
-            {"token_ids", std::vector<std::int32_t>(ids.begin(), ids.end())},
-        }).dump() << '\n';
+        std::cout << nlohmann::json(
+                         {
+                             {"text", std::string(result.text())},
+                             {"token_ids", std::vector<std::int32_t>(ids.begin(), ids.end())},
+                         })
+                         .dump()
+                  << '\n';
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
