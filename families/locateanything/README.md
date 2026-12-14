@@ -88,6 +88,10 @@ with a recipe that keeps the KL within about 2x of FP8.
 
 ### Stable Task SDK
 
+Image builds default to a 384-token context and check that the tokenizer's
+image prefix fits. Text builds default to 256. Text inputs are limited to
+256 KiB before tokenization and RGB images to 8192 pixels per side.
+
 `images_text_to_text` accepts one user message containing a packed RGB image
 and its text instruction. The native processor accepts UInt8 or normalized
 Float32 RGB, formats the checkpoint's image prefix and runs slow autoregressive

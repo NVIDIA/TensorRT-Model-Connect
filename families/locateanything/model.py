@@ -355,6 +355,23 @@ def _native_tokenizer(model_dir: Path):
     return tokenizer.backend_tokenizer
 
 
+def _sequence_length(request, config, vl, tokenizer) -> int:
+    image = request.task != "text_continuation"
+    requested = request.max_sequence_length
+    maximum = config.max_position_embeddings
+    length = min(maximum, 384 if image else 256) if requested is None else int(requested)
+    if not 1 <= length <= maximum:
+        raise ValueError("LocateAnything sequence length must fit the checkpoint context")
+    if image:
+        prefix = vl["vl_prompt_template"].format(
+            image_pads=vl["image_token_str"] * vl["num_image_pad_tokens"], prompt=""
+        )
+        ids = tokenizer.encode(prefix).ids
+        if ids.count(vl["image_token_id"]) != vl["num_image_pad_tokens"] or len(ids) >= length:
+            raise ValueError("LocateAnything context must fit the framed image and a generated token")
+    return length
+
+
 def _tokenizer_runtime_contract(tokenizer) -> dict[str, object]:
     """Resolve this family's exact native-tokenizer framing."""
 
@@ -423,9 +440,12 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if str(config.model_type).lower() != "locateanything":
         raise ValueError(f"LocateAnything does not support model_type={config.model_type!r}")
     precision = str(request.precision).lower()
-    max_length = int(request.max_sequence_length or min(config.max_position_embeddings, 256))
     config.raw["_model_dir"] = str(model_dir)
     model = _LocateAnythingModel()
+    vl = model.get_vl_config(config)
+    if not vl:
+        raise ValueError("LocateAnything requires the checkpoint vision configuration")
+    max_length = _sequence_length(request, config, vl, tokenizer)
     quant_ctx = calibrate_locateanything(model_dir, graph_ops, "fp8", config) if quantized else None
     weights = model.load_weights(str(model_dir), config, quant_ctx=quant_ctx)
     config.raw["_decoder_engine_role"] = "prefill"
@@ -454,7 +474,6 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     )
     if vision is None:
         raise RuntimeError("LocateAnything vision build returned no engine")
-    vl = model.get_vl_config(config) or {}
     runtime = {
         "tensor_parallel_size": 1,
         "num_layers": config.num_hidden_layers,

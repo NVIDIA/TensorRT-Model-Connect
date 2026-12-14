@@ -36,7 +36,8 @@ class State final : public LocateanythingInferenceState {
 
 class Tokenizer final : public ITokenizer {
   public:
-    std::size_t max_input_bytes_per_token() const noexcept override { return 10; }
+    std::size_t width = 10;
+    std::size_t max_input_bytes_per_token() const noexcept override { return width; }
     std::vector<std::int32_t> encode(const std::string& text) const override {
         if (text == "USER: <image><image>\ncolor? ASSISTANT:")
             return {1, 6, 6, 2};
@@ -237,8 +238,9 @@ void exercise() {
     prep.num_image_pad_tokens = 2;
     prep.image_token_id = 6;
     prep.vision_output_dim = 2;
+    auto tokenizer = std::make_shared<Tokenizer>();
     LocateAnythingPipeline model(std::move(decoder), std::move(vision), std::move(state), config,
-                                 prep, nullptr, std::make_shared<Tokenizer>());
+                                 prep, nullptr, tokenizer);
     auto bindings = model.task_bindings();
     using Visual = internal::IImagesTextToText;
     using Text = internal::ITextContinuation;
@@ -287,6 +289,26 @@ void exercise() {
         internal::ImageView{vals.data(), sizeof(vals), 2, 2, 3, internal::ImageFormat::Float32};
     reject();
     parts[0] = image;
+    const std::vector<uint8_t> wide(8193 * 3);
+    parts[0] =
+        internal::ImageView{wide.data(), wide.size(), 1, 8193, 3, internal::ImageFormat::UInt8};
+    reject();
+    parts[0] = image;
+    const std::string oversized(256 * 1024 + 1, 'x');
+    tokenizer->width = 0;
+    parts[1] = internal::TextPartView{oversized};
+    reject();
+    parts[1] = internal::TextPartView{"color?"};
+    try {
+        (void)text.run({std::string_view{oversized}}, {});
+        throw std::runtime_error("oversized input accepted without a tokenizer width bound");
+    } catch (const internal::ConfigError&) {
+    }
+    const internal::ConfigEntry mode{"generation_mode", std::string_view{oversized}};
+    reject({&mode, 1});
+    const internal::ConfigEntry chat{"use_chat_template", true};
+    reject({&chat, 1});
+    tokenizer->width = 10;
     const internal::ConfigEntry too_large{"max_new_tokens", std::int64_t{INT64_MAX}};
     reject({&too_large, 1});
     alignas(int32_t) unsigned char storage[sizeof(int32_t) + 1]{};
@@ -328,6 +350,9 @@ void exercise() {
     check(rejected_vision && encoder->calls == 0 && dec->calls == before,
           "overlong image prompt must report capacity before inference");
     parts[1] = internal::TextPartView{"color?"};
+    const internal::ConfigEntry server{"use_chat_template", false};
+    check(text.run({std::string_view{"prefix"}}, {&server, 1}).token_ids == simple.token_ids,
+          "raw text completion server setting changed generation");
     const internal::ConfigEntry one{"max_new_tokens", std::int64_t{1}};
     const auto result = visual.run(req, {&one, 1});
     check(result.token_ids == std::vector<int32_t>{6} && result.text == "<321>" &&

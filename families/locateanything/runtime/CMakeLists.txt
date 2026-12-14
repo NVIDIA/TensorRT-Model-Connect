@@ -74,6 +74,7 @@ if(TRTMC_BUILD_TESTS)
   set_tests_properties(test_locateanything_task_contract PROPERTIES LABELS cpu)
 
   add_executable(test_locateanything_sdk ${test_directory}/sdk_consumer.c ${test_directory}/sdk_consumer.cpp)
+  add_dependencies(test_locateanything_task_contract test_locateanything_sdk)
   target_include_directories(test_locateanything_sdk SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
   target_link_libraries(test_locateanything_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
   set_target_properties(test_locateanything_sdk PROPERTIES

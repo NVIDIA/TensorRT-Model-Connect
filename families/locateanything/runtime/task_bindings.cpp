@@ -26,6 +26,8 @@ const internal::ConfigField fields[] = {
      "Native sampler seed. Negative selects the default."},
     {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
      "Override the checkpoint end token. Negative selects the checkpoint default."},
+    {"use_chat_template", ConfigKind::Bool, false,
+     "Only the fixed grounding prompt or raw continuation is supported."},
     {"generation_mode", ConfigKind::String, std::string_view("auto"),
      "Autoregressive decoding (auto, ar, slow, autoregressive)."},
     {"repetition_penalty", ConfigKind::F64, 1.0,
@@ -35,6 +37,8 @@ const internal::ConfigField fields[] = {
 TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
                               int32_t default_budget) {
     internal::validate_config(fields, options);
+    if (*internal::config_get<bool>(options, fields, "use_chat_template"))
+        throw internal::ConfigError("LocateAnything cannot apply a second chat template");
     const auto integer = [&](std::string_view name, int32_t fallback = 0) {
         const auto value = internal::config_get<int64_t>(options, fields, name).value_or(fallback);
         if (value < INT32_MIN || value > INT32_MAX)
@@ -62,9 +66,11 @@ TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
     cfg.min_p = number("min_p", 1);
     if (number("repetition_penalty", std::numeric_limits<float>::max()) <= 0)
         throw internal::ConfigError("repetition_penalty must be positive");
+    const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    if (mode.size() > std::string_view{"autoregressive"}.size())
+        throw internal::ConfigError("unsupported LocateAnything generation mode");
     try {
-        cfg.text_generation_mode = locateanything_resolve_generation_mode(std::string(
-            *internal::config_get<std::string_view>(options, fields, "generation_mode")));
+        cfg.text_generation_mode = locateanything_resolve_generation_mode(std::string(mode));
     } catch (const std::runtime_error& ex) {
         throw internal::ConfigError(ex.what());
     }
@@ -75,13 +81,19 @@ TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
 
 std::vector<internal::TaskInstance> LocateAnythingPipeline::task_bindings() {
     std::vector<internal::TaskInstance> bindings;
-    if (vision_encoder_)
+    if (vision_encoder_ &&
+        (primary_task_ != internal::ITextContinuation::kTask ||
+         (tokenizer_ &&
+          tokenizer_->encode(locateanything_format_prompt("", vl_preprocess_)).size() <
+              static_cast<std::size_t>(config_.prefill_max_length))))
         bindings.push_back(internal::bind<internal::IImagesTextToText>(*this, fields));
     bindings.push_back(internal::bind<internal::ITextContinuation>(*this, fields));
     return bindings;
 }
 
 void LocateAnythingPipeline::validate_text_size(std::size_t bytes) const {
+    if (bytes > 256 * 1024)
+        throw internal::ConfigError("LocateAnything text exceeds 256 KiB");
     const auto width = tokenizer_ ? tokenizer_->max_input_bytes_per_token() : 0;
     const auto capacity = state_->max_length();
     if (width && bytes && capacity >= 0 &&
@@ -134,8 +146,8 @@ TextResult LocateAnythingPipeline::run(const internal::ImagesTextToTextRequest& 
     const auto* image = std::get_if<internal::ImageView>(&parts[0]);
     const auto* text = std::get_if<internal::TextPartView>(&parts[1]);
     if (!image || !text || (!text->text.empty() && !text->text.data()) || !image->data ||
-        !image->width || !image->height || image->channels != 3 || image->width > INT32_MAX / 3 ||
-        image->height > INT32_MAX || image->height > PTRDIFF_MAX / image->width / 3)
+        !image->width || !image->height || image->channels != 3 || image->width > 8192 ||
+        image->height > 8192)
         throw std::invalid_argument(
             "LocateAnything requires packed RGB and a grounding instruction");
     const auto cfg = controls(options, config_.vocab_size, 128);
