@@ -1,0 +1,100 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Read the exact audio and vision tensors from a pinned safetensors index."""
+
+import argparse
+import hashlib
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+
+REPO = "thinkingmachines/Inkling"
+PIN = "828496eeae4c243ff1a22f7f28ff83694f2f7bc9"
+
+
+def read_range(shard, first, last):
+    import requests
+
+    url = f"https://huggingface.co/{REPO}/resolve/{PIN}/{shard}"
+    with requests.get(
+        url, headers={"Range": f"bytes={first}-{last}"}, timeout=(15, 135), stream=True
+    ) as response:
+        response.raise_for_status()
+        assert response.status_code == 206, (response.status_code, shard)
+        assert response.headers["Content-Range"].startswith(f"bytes {first}-{last}/")
+        assert int(response.headers["Content-Length"]) == last - first + 1
+        hashes = [source.headers.get("X-Linked-Etag", "").strip('"') for source in response.history]
+        sha = next(candidate for candidate in hashes if re.fullmatch("[0-9a-f]{64}", candidate))
+        return response.content, sha
+
+
+def fetch(checkpoint, output):
+    import torch
+    from safetensors.torch import save_file
+
+    if checkpoint.name != PIN:
+        raise ValueError(f"expected checkpoint directory named {PIN}")
+    dtype = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16}
+    index = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
+    keys = sorted(name for name in index if name.startswith(("model.audio.", "model.visual.")))
+    assert len(keys) == 10
+
+    def read_tensor(key):
+        shard = index[key]
+        if not re.fullmatch(r"model-[0-9]+-of-[0-9]+\.safetensors", shard):
+            raise ValueError(f"invalid safetensors shard for {key}")
+        offset, shard_sha = read_range(shard, 0, 7)
+        count = int.from_bytes(offset, "little")
+        assert 0 < count < 10_000_000
+        raw_header, header_sha = read_range(shard, 8, 7 + count)
+        assert shard_sha == header_sha
+        tensor = json.loads(raw_header)[key]
+        first, last = tensor["data_offsets"]
+        assert 0 < last - first < 500_000_000
+        buffer, data_sha = read_range(shard, 8 + count + first, 7 + count + last)
+        assert shard_sha == data_sha
+        array = torch.frombuffer(bytearray(buffer), dtype=dtype[tensor["dtype"]]).reshape(
+            tensor["shape"]
+        )
+        receipt = {
+            "tensor": key,
+            "shard": shard,
+            "upstream_shard_sha256": shard_sha,
+            "tensor_sha256": hashlib.sha256(buffer).hexdigest(),
+            "byte_range": [8 + count + first, 7 + count + last],
+            "dtype": tensor["dtype"],
+            "shape": tensor["shape"],
+        }
+        print(json.dumps(receipt), flush=True)
+        return key, array, receipt
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        retrieved = list(pool.map(read_tensor, keys))
+    save_file({key: array for key, array, _ in retrieved}, output / "towers.safetensors")
+    (output / "checkpoint-receipt.json").write_text(
+        json.dumps(
+            {
+                "hf_id": REPO,
+                "revision": PIN,
+                "scope": "audio and visual tensor ranges",
+                "tensors": [receipt for _, _, receipt in retrieved],
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    fetch(args.checkpoint, args.output)
+
+
+if __name__ == "__main__":
+    main()
