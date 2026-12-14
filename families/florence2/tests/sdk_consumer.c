@@ -123,10 +123,9 @@ int main(int argc, char** argv) {
         core->config_field_info(model, text(TRTMC_TASK_IMAGES_TEXT_TO_TEXT), 1, 0, 0, &field,
                                 &error) != TRTMC_OK ||
         !same(field.name, "max_new_tokens") || field.kind != TRTMC_CONFIG_I64 ||
-        field.has_fixed_default) {
+        !field.has_fixed_default || field.default_value.kind != TRTMC_CONFIG_I64) {
         if (!error)
-            fprintf(stderr,
-                    "Florence-2 must expose exactly max_new_tokens without a fixed default\n");
+            fprintf(stderr, "Florence-2 must expose its bundle's max_new_tokens default\n");
         goto cleanup;
     }
     if (max_new_tokens) {
@@ -174,7 +173,8 @@ int main(int argc, char** argv) {
         fputs("{\"task\":\"images_text_to_text\",\"token_ids\":[", stdout);
         for (i = 0; i < view.token_ids.size; ++i)
             printf("%s%" PRId32, i ? "," : "", view.token_ids.data[i]);
-        fputs("],\"text_hex\":\"", stdout);
+        printf("],\"default_max_new_tokens\":%" PRId64 ",\"text_hex\":\"",
+               field.default_value.as.i64);
         for (i = 0; i < view.text.size; ++i)
             printf("%02x", (unsigned)(unsigned char)view.text.data[i]);
         puts("\"}");

@@ -26,10 +26,6 @@ using Clock = std::chrono::steady_clock;
 using internal::IImagesTextToText;
 
 constexpr std::int64_t kImageSize = 768;
-const internal::ConfigField kFields[] = {
-    {"max_new_tokens", internal::ConfigKind::I64, std::nullopt,
-     "Maximum caption tokens, including the beginning and end tokens."},
-};
 
 double milliseconds(Clock::time_point from, Clock::time_point to) {
     return std::chrono::duration<double, std::milli>(to - from).count();
@@ -125,15 +121,14 @@ class Captioner final : public internal::IModel, public IImagesTextToText {
     const char* task() const noexcept override { return IImagesTextToText::kTask.data(); }
 
     std::vector<internal::TaskInstance> task_bindings() override {
-        return {internal::bind<IImagesTextToText>(*this, {kFields, std::size(kFields)})};
+        return {internal::bind<IImagesTextToText>(*this, {&max_tokens_, 1})};
     }
 
     TextResult run(const internal::ImagesTextToTextRequest& request,
                    internal::ConfigView config) override {
         const auto started = Clock::now();
-        const auto limit = internal::config_get<std::int64_t>(config, {kFields, std::size(kFields)},
-                                                              "max_new_tokens")
-                               .value_or(profile_.capacity);
+        const auto limit =
+            *internal::config_get<std::int64_t>(config, {&max_tokens_, 1}, "max_new_tokens");
         if (limit < 2 || limit > profile_.capacity)
             throw internal::ConfigError(
                 "Florence-2 max_new_tokens must be at least 2 and fit the bundle");
@@ -173,6 +168,9 @@ class Captioner final : public internal::IModel, public IImagesTextToText {
 
   private:
     Profile profile_;
+    const internal::ConfigField max_tokens_{
+        "max_new_tokens", internal::ConfigKind::I64, std::int64_t{profile_.capacity},
+        "Maximum caption tokens, including the beginning and end tokens."};
     std::unique_ptr<ITrtModule> encoder_, decoder_;
     ByteLevelDetokenizer vocabulary_;
     std::mutex mutex_;

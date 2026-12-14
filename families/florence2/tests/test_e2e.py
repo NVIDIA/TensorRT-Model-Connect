@@ -80,6 +80,8 @@ def _sdk(bundle, runtime, images, tmp_path, max_new_tokens=0):
             if line.startswith("{"):
                 result = json.loads(line)
                 assert result["task"] == "images_text_to_text"
+                if language == "c":
+                    assert result["default_max_new_tokens"] == MANIFEST["max_sequence_length"]
                 output[language].append(
                     {
                         "text": bytes.fromhex(result["text_hex"]).decode("utf-8"),
