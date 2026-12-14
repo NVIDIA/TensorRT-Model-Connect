@@ -15,9 +15,9 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/uchar.h>
 #include <unordered_map>
 #include <unordered_set>
-#include <unicode/uchar.h>
 #include <utility>
 #include <vector>
 
@@ -1303,11 +1303,10 @@ class BpeTokenizer final : public ITokenizer {
             const auto& stages = pt.at("pretokenizers");
             if (!stages.empty()) {
                 const auto& first = stages.front();
-                mIsolateDigitGroups =
-                    first.value("type", "") == "Split" &&
-                    first.value("behavior", "") == "Isolated" &&
-                    !first.value("invert", false) &&
-                    first.at("pattern").value("Regex", "") == "\\p{N}{1,3}";
+                mIsolateDigitGroups = first.value("type", "") == "Split" &&
+                                      first.value("behavior", "") == "Isolated" &&
+                                      !first.value("invert", false) &&
+                                      first.at("pattern").value("Regex", "") == "\\p{N}{1,3}";
             }
         } else if (is_space_split_pre_tokenizer(pt, pt_type)) {
             // Gemma SentencePiece-BPE tokenizers use a direct Split(" ")
