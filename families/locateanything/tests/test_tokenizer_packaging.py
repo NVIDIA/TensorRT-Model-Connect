@@ -45,16 +45,15 @@ def test_default_image_context_has_room_for_the_tokenizer_frame():
 
     config = SimpleNamespace(max_position_embeddings=4096, hidden_size=2048, raw={"vision_config": {}})
     vl = _LocateAnythingModel().get_vl_config(config)
-    request = SimpleNamespace(task="images_text_to_text", max_sequence_length=None)
 
     def encode(prompt):
         assert prompt.count("<IMG_CONTEXT>") == 256
         return SimpleNamespace(ids=[1, 2] + [vl["image_token_id"]] * 256 + [3])
 
     tokenizer = SimpleNamespace(encode=encode)
-    assert _sequence_length(request, config, vl, tokenizer) == 384
-    request.max_sequence_length = 256
+    limit = config.max_position_embeddings
+    assert _sequence_length("images_text_to_text", None, limit, vl, tokenizer) == 384
+    assert _sequence_length("images_text_to_text", 512, limit, vl, tokenizer) == 512
     with pytest.raises(ValueError, match="framed image"):
-        _sequence_length(request, config, vl, tokenizer)
-    request.task = "text_continuation"
-    assert _sequence_length(request, config, vl, tokenizer) == 256
+        _sequence_length("images_text_to_text", 256, limit, vl, tokenizer)
+    assert _sequence_length("text_continuation", 256, limit, vl, tokenizer) == 256

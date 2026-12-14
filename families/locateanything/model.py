@@ -355,10 +355,8 @@ def _native_tokenizer(model_dir: Path):
     return tokenizer.backend_tokenizer
 
 
-def _sequence_length(request, config, vl, tokenizer) -> int:
-    image = request.task != "text_continuation"
-    requested = request.max_sequence_length
-    maximum = config.max_position_embeddings
+def _sequence_length(task: str, requested: int | None, maximum: int, vl, tokenizer) -> int:
+    image = task != "text_continuation"
     length = min(maximum, 384 if image else 256) if requested is None else int(requested)
     if not 1 <= length <= maximum:
         raise ValueError("LocateAnything sequence length must fit the checkpoint context")
@@ -445,7 +443,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     vl = model.get_vl_config(config)
     if not vl:
         raise ValueError("LocateAnything requires the checkpoint vision configuration")
-    max_length = _sequence_length(request, config, vl, tokenizer)
+    max_length = _sequence_length(
+        request.task, request.max_sequence_length, config.max_position_embeddings, vl, tokenizer
+    )
     quant_ctx = calibrate_locateanything(model_dir, graph_ops, "fp8", config) if quantized else None
     weights = model.load_weights(str(model_dir), config, quant_ctx=quant_ctx)
     config.raw["_decoder_engine_role"] = "prefill"
