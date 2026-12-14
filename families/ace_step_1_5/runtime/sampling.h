@@ -77,7 +77,7 @@ inline float round_bf16(float value) {
     return rounded;
 }
 
-// SplitMix64 by Sebastiano Vigna (2015), public domain / CC0 1.0 (see ../NOTICE).
+// SplitMix64 by Sebastiano Vigna (2015), public domain (see ../NOTICE).
 inline std::uint64_t splitmix64(std::uint64_t& state) {
     std::uint64_t word = (state += 0x9e3779b97f4a7c15ULL);
     word = (word ^ (word >> 30)) * 0xbf58476d1ce4e5b9ULL;

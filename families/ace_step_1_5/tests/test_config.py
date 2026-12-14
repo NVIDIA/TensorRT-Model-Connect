@@ -430,6 +430,17 @@ def test_e2e_selector_and_per_channel_attenuation_controls(monkeypatch):
                 items=both,
             ),
         )
+    # Selecting one case via --e2e-model while requesting both via --e2e-testcase must fail, not skip the excluded one.
+    for case in both:
+        with pytest.raises(pytest.fail.Exception):
+            _require_selected(
+                case,
+                _Req(
+                    models=("acestep-1-5-turbo-jazz",),
+                    cases=both,
+                    items=both,
+                ),
+            )
     # Valid mixed multi-family selection runs the matched ACE-Step case and skips the other.
     _require_selected(
         "acestep-1-5-turbo-jazz",

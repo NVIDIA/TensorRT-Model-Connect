@@ -2,7 +2,8 @@ Third-party notices for families/ace_step_1_5:
 
 1. SplitMix64 (runtime/sampling.h, tests/test_e2e.py)
    The SplitMix64 pseudorandom step follows the public-domain reference by
-   Sebastiano Vigna (2015), dedicated to the public domain under CC0 1.0:
+   Sebastiano Vigna (2015; see source header for public-domain dedication and
+   permission terms):
    https://prng.di.unimi.it/splitmix64.c
 
 2. Qwen3 pre-tokenizer regular expression (runtime/bpe_tokenizer.cpp, tokenizer_layout.py)

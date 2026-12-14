@@ -63,8 +63,11 @@ def _require_selected(case_name: str, request) -> None:
         if (not families or bool(families & {"ace_step_1_5", _NAME, name}))
         and (not cases or name in cases)
     }
-    if (families & own_names or cases & set(_CASES)) and (
-        not matched_cases or (collected and bool(cases - collected))
+    requested_own = cases & set(_CASES)
+    if (families & own_names or requested_own) and (
+        not matched_cases
+        or bool(requested_own - matched_cases)
+        or (collected and bool(cases - collected))
     ):
         pytest.fail(
             f"ACE-Step 1.5 E2E selection matched no cases: models={sorted(families)}, "
@@ -84,7 +87,7 @@ def pytest_generate_tests(metafunc):
 
 
 def _noise(seed: int) -> np.ndarray:
-    """Public seed contract using SplitMix64 (Sebastiano Vigna, 2015, CC0 1.0; see ../NOTICE)."""
+    """Public seed contract using SplitMix64 (Sebastiano Vigna, 2015, public domain; see ../NOTICE)."""
     modulus = (1 << 64) - 1
 
     def uniform():
