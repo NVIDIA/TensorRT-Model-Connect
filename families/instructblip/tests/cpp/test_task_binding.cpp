@@ -150,6 +150,10 @@ int main() {
             }
             check(rejected && counter->encodes == 0, "invalid request reached the encoder");
         };
+        for (const auto& bad :
+             {ConfigEntry{"temperature", -0.1}, ConfigEntry{"top_p", 1.1},
+              ConfigEntry{"min_p", -0.1}, ConfigEntry{"seed", std::int64_t{INT32_MAX} + 1}})
+            expect_rejection({&bad, 1});
         const std::string bad_mode(65536, 'x');
         const ConfigEntry mode{"generation_mode", std::string_view{bad_mode}};
         expect_rejection({&mode, 1});
@@ -179,6 +183,14 @@ int main() {
         check(counter->encodes == 1 && result.text == "blue" &&
                   result.token_ids == std::vector<int32_t>{2, 1},
               "decoded output or EOS lost");
+        const ConfigEntry server[] = {
+            {"max_new_tokens", std::int64_t{4}}, {"temperature", 1.0}, {"top_k", std::int64_t{1}}};
+        check(task.run(input, server).token_ids == result.token_ids,
+              "vision server defaults must preserve greedy generation");
+        const ConfigEntry greedy[] = {
+            {"seed", std::int64_t{42}}, {"temperature", 0.0}, {"top_p", 0.9}, {"min_p", 0.1}};
+        check(task.run(input, greedy).token_ids == result.token_ids,
+              "greedy generation must be deterministic");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

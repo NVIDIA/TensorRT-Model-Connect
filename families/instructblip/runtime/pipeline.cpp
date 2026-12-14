@@ -94,6 +94,13 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& input,
     config.top_k = integer(options, fields_, "top_k", 1);
     if (*internal::config_get<double>(options, fields_, "repetition_penalty") != 1.0)
         throw internal::ConfigError("instructblip requires a neutral repetition penalty");
+    const auto temperature = *internal::config_get<double>(options, fields_, "temperature");
+    const auto top_p = *internal::config_get<double>(options, fields_, "top_p");
+    const auto min_p = *internal::config_get<double>(options, fields_, "min_p");
+    if (!std::isfinite(temperature) || temperature < 0.0 || !(top_p >= 0.0 && top_p <= 1.0) ||
+        !(min_p >= 0.0 && min_p <= 1.0))
+        throw internal::ConfigError("instructblip invalid temperature or probability cutoff");
+    (void)integer(options, fields_, "seed", -1);
     const auto mode = *internal::config_get<std::string_view>(options, fields_, "generation_mode");
     if (mode != "auto" && mode != "raw")
         throw internal::ConfigError("instructblip supports only auto and raw generation modes");

@@ -52,13 +52,21 @@ class Pipeline final : public internal::IModel,
     Config config_;
     const std::int32_t default_limit_ =
         std::min(config_.decoder_capacity, TextGenerationConfig{}.max_new_tokens);
-    const internal::ConfigField fields_[6] = {
+    const internal::ConfigField fields_[10] = {
         {"max_new_tokens", internal::ConfigKind::I64, std::int64_t{default_limit_},
          "Omitted uses min(128, decoder capacity); nonpositive uses the family fallback of 32."},
         {"eos_token_id", internal::ConfigKind::I64, std::nullopt,
          "A negative or omitted value selects the bundle EOS."},
         {"top_k", internal::ConfigKind::I64, std::int64_t{1},
          "Greedy decoding requires one candidate."},
+        {"temperature", internal::ConfigKind::F64, 1.0,
+         "Nonnegative temperature. Greedy decoding selects the highest logit."},
+        {"top_p", internal::ConfigKind::F64, 1.0,
+         "Cutoff in [0,1]. Greedy decoding does not sample."},
+        {"min_p", internal::ConfigKind::F64, 0.0,
+         "Cutoff in [0,1]. Greedy decoding does not sample."},
+        {"seed", internal::ConfigKind::I64, std::int64_t{-1},
+         "Signed 32-bit seed. Greedy decoding does not sample."},
         {"repetition_penalty", internal::ConfigKind::F64, 1.0,
          "Greedy decoding uses a neutral repetition penalty."},
         {"generation_mode", internal::ConfigKind::String, std::string_view{"auto"},
