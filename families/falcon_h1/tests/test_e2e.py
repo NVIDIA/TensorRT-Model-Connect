@@ -99,13 +99,13 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime)).resolve()
     if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
-        helper_build = ["cmake", "--build", str(native_build), "--target", "falcon_h1_e2e"]
+        helper_build = ["cmake", "--build", str(native_build), "--target", "test_falcon_h1_sdk_cpp"]
         with evidence_stage("native_helpers"):
             record_evidence("commands", {"argv": helper_build})
             subprocess.run(helper_build, check=True, timeout=1800)
     binary = Path(os.environ.get("TRTMC_BINARY", native_build / "trtmc")).resolve()
-    consumer = native_build / "falcon_h1_e2e"
-    for executable in (consumer, native_build / "falcon_h1_sdk_c", native_build / "falcon_h1_tokenizer", binary):
+    consumer = native_build / "test_falcon_h1_sdk_cpp"
+    for executable in (consumer, native_build / "test_falcon_h1_sdk_c", native_build / "falcon_h1_tokenizer", binary):
         assert executable.is_file() and os.access(executable, os.X_OK), f"missing native executable: {executable}"
     _check_native_tokenizer(model_dir, native_build, tmp_path)
     assert (runtime / "libtrtmc_model_falcon_h1.so").is_file()
@@ -149,7 +149,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert native == reference
         assert actual[0] == actual[-1]
         for prompt, reference in zip(prompts[:2], expected[:2], strict=True):
-            command = [str(native_build / "falcon_h1_sdk_c"), str(bundle), str(runtime),
+            command = [str(native_build / "test_falcon_h1_sdk_c"), str(bundle), str(runtime),
                        prompt, str(case["max_new_tokens"])]
             result = subprocess.run(command, check=True, capture_output=True, timeout=180)
             ids, text = result.stdout.split(b"\n", 1)

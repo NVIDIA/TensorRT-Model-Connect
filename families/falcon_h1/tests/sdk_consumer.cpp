@@ -12,7 +12,8 @@
 int main(int argc, char** argv) {
     try {
         if (argc != 4)
-            throw std::invalid_argument("usage: falcon_h1_e2e BUNDLE RUNTIME_ROOT REQUESTS_JSON");
+            throw std::invalid_argument(
+                "usage: test_falcon_h1_sdk_cpp BUNDLE RUNTIME_ROOT REQUESTS_JSON");
         std::ifstream input(argv[3]);
         const auto requests = nlohmann::json::parse(input);
         trtmc::LoadOptions options;

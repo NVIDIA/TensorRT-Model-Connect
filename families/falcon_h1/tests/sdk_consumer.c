@@ -14,7 +14,7 @@ static trtmc_string_view text(const char* s) {
 
 int main(int argc, char** argv) {
     if (argc != 5) {
-        fprintf(stderr, "usage: falcon_h1_sdk_c BUNDLE RUNTIME_ROOT SOURCE MAX_NEW_TOKENS\n");
+        fprintf(stderr, "usage: test_falcon_h1_sdk_c BUNDLE RUNTIME_ROOT SOURCE MAX_NEW_TOKENS\n");
         return 2;
     }
     char* end;
