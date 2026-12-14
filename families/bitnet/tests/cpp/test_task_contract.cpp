@@ -128,6 +128,12 @@ void test() {
                 binding.implementation == static_cast<ITextContinuation*>(&model),
             "invalid v1.0 binding");
     auto& task = *static_cast<ITextContinuation*>(binding.implementation);
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)task.run({std::string_view{oversized}}, {});
+        throw std::runtime_error("oversized text reached the model");
+    } catch (const std::invalid_argument&) {
+    }
     auto run_ids = [&](const std::vector<std::int32_t>& ids, trtmc::internal::ConfigView cfg = {}) {
         return task.run({trtmc::Span<const std::int32_t>{ids.data(), ids.size()}}, cfg);
     };

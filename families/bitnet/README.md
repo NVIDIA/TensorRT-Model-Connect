@@ -4,6 +4,8 @@ Native ByteLevel tokenization uses ICU. Install the ICU development package
 (`libicu-dev` on Debian and Ubuntu) for a default CMake build or a build that
 selects BitNet.
 
+Raw UTF-8 prefixes are limited to 256 KiB before tokenization. The bundle’s token capacity still applies to both raw text and prepared token IDs.
+
 The supported checkpoint is `microsoft/bitnet-b1.58-2B-4T` at revision
 `04c3b9ad9361b824064a1f25ea60a8be9599b127`. The builder reads Safetensors
 with packed two-bit ternary projections and the published scales. It expands
