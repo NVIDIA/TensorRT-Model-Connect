@@ -376,6 +376,10 @@ def test_personaplex_profiles_enable_response_parity_with_the_same_gate():
     )
 
     assert base_parity["metric"] == fp8_parity["metric"] == "audio_parity"
+    assert base_parity["suite_definition"]["request"] == fp8_parity["suite_definition"]["request"] == {
+        "max_new_tokens": 300,
+        "tail_frames": 125,
+    }
     assert base_parity["suite_definition"]["suite"] == "librispeech-test-clean-speech-20"
     assert fp8_parity["suite_definition"] == base_parity["suite_definition"]
     assert (

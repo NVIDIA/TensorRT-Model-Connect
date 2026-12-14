@@ -2645,10 +2645,7 @@ def _entrypoint_evidence_fields(tree, entrypoint):
 # before the entrypoint guard landed on main. Every entry must link to a tracking
 # issue and must be removed as soon as the family records official E2E evidence.
 _TEMPORARY_EVIDENCE_ENTRYPOINT_WAIVERS: dict[str, str] = {
-    "bamba": "#3865",
     "efficientloftr": "#3865",
-    "funnel": "#3865",
-    "groupvit": "#3865",
     "hiera": "#3865",
     "hyperclovax_vision": "#3865",
     "janus": "#3865",
