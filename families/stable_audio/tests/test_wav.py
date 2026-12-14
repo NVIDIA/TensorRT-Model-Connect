@@ -37,6 +37,21 @@ def test_read_float_wav_rejects_truncated_data_chunk(tmp_path) -> None:
         read_float_wav(path)
 
 
+def test_read_float_wav_rejects_data_chunk_past_riff_boundary(tmp_path) -> None:
+    contents, _ = _wav_fixture()
+    path = tmp_path / "overrun.wav"
+    riff_size = len(contents) - 16
+    path.write_bytes(contents[:4] + riff_size.to_bytes(4, "little") + contents[8:])
+    with pytest.raises(AssertionError, match="WAV chunk exceeds its RIFF container"):
+        read_float_wav(path)
+
+
 def test_relative_l2_rejects_broadcastable_shapes() -> None:
     with pytest.raises(AssertionError, match="shape"):
         relative_l2(np.zeros((2, 1)), np.zeros((2, 2)))
+
+
+@pytest.mark.parametrize("actual,expected", [(np.nan, 0), (0, np.inf)])
+def test_relative_l2_rejects_nonfinite_samples(actual, expected) -> None:
+    with pytest.raises(AssertionError, match="non-finite"):
+        relative_l2(np.array([actual]), np.array([expected]))

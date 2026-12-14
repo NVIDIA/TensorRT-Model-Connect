@@ -448,6 +448,7 @@ def relative_l2(actual: np.ndarray, expected: np.ndarray) -> float:
     actual = np.asarray(actual, dtype=np.float64)
     expected = np.asarray(expected, dtype=np.float64)
     assert actual.shape == expected.shape, f"reference shape mismatch: {actual.shape} != {expected.shape}"
+    assert np.isfinite(actual).all() and np.isfinite(expected).all(), "non-finite samples in reference comparison"
     return float(np.linalg.norm(actual - expected) / max(np.linalg.norm(expected), 1e-30))
 
 
