@@ -5,6 +5,7 @@
 
 #include "families/allegro/runtime/request_config.h"
 
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
@@ -16,18 +17,30 @@
 namespace trtmc::allegro {
 namespace {
 
-int tile_dimension(const nlohmann::json& root, const char* key, int tile, int stride, int max) {
+int read_dimension(const nlohmann::json& root, const char* key) {
     const auto& value = root.at(key);
-    if (!value.is_number_unsigned() || value < tile || value > max)
+    if (!value.is_number_unsigned() || value > std::numeric_limits<int>::max())
         throw std::invalid_argument(std::string("Invalid Allegro bundle dimension: ") + key);
-    const int result = value.get<int>();
-    if ((result - tile) % stride != 0)
+    return value.get<int>();
+}
+
+void validate_dimension(int value, const char* key, int tile, int stride, int maximum) {
+    if (value < tile || value > maximum)
+        throw std::invalid_argument(std::string("Invalid Allegro bundle dimension: ") + key);
+    if ((value - tile) % stride != 0)
         throw std::invalid_argument(
             std::string("Allegro bundle dimension leaves a partial tile: ") + key);
-    return result;
 }
 
 } // namespace
+
+void validate_geometry(const Geometry& geometry) {
+    validate_dimension(geometry.frames, "frames", kTileFrames, kStrideFrames, 88);
+    validate_dimension(geometry.height, "height", kTileSide, kStrideHeight, 720);
+    validate_dimension(geometry.width, "width", kTileSide, kStrideWidth, 1280);
+    if (geometry.height % 16 != 0 || geometry.width % 16 != 0)
+        throw std::invalid_argument("Allegro tiles must cover full transformer patches");
+}
 
 Geometry parse_runtime_config(std::string_view json) {
     if (json.size() > 4096 || json.find('\0') != std::string_view::npos)
@@ -44,12 +57,11 @@ Geometry parse_runtime_config(std::string_view json) {
     if (!root.is_object() || root.size() != 3)
         throw std::invalid_argument("Invalid Allegro runtime geometry");
     const Geometry geometry{
-        tile_dimension(root, "frames", kTileFrames, kStrideFrames, 88),
-        tile_dimension(root, "height", kTileSide, kStrideHeight, 720),
-        tile_dimension(root, "width", kTileSide, kStrideWidth, 1280),
+        read_dimension(root, "frames"),
+        read_dimension(root, "height"),
+        read_dimension(root, "width"),
     };
-    if (geometry.height % 16 != 0 || geometry.width % 16 != 0)
-        throw std::invalid_argument("Allegro tiles must cover full transformer patches");
+    validate_geometry(geometry);
     return geometry;
 }
 

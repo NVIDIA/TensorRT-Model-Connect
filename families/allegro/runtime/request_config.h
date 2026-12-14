@@ -22,6 +22,7 @@ struct Geometry {
     int width;
 };
 
+void validate_geometry(const Geometry& geometry);
 Geometry parse_runtime_config(std::string_view json);
 std::string normalize_prompt(std::string_view prompt);
 

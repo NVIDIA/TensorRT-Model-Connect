@@ -4,6 +4,7 @@
 find_package(ICU REQUIRED COMPONENTS uc)
 
 add_library(trtmc_model_allegro SHARED
+  frame_assembly.cpp
   pipeline.cpp
   plugin.cpp
   request_config.cpp
@@ -48,6 +49,7 @@ install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE
 if(TRTMC_BUILD_TESTS)
   add_executable(test_allegro_host
     ${PROJECT_SOURCE_DIR}/families/allegro/tests/cpp/test_allegro_host.cpp
+    frame_assembly.cpp
     request_config.cpp
     sampling.cpp
     t5_tokenizer.cpp
@@ -55,6 +57,7 @@ if(TRTMC_BUILD_TESTS)
   )
   target_include_directories(test_allegro_host PRIVATE
     ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/core/runtime/include
   )
   target_link_libraries(test_allegro_host PRIVATE
     nlohmann_json::nlohmann_json

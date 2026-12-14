@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "families/allegro/runtime/frame_assembly.h"
 #include "families/allegro/runtime/request_config.h"
 #include "families/allegro/runtime/sampling.h"
 #include "families/allegro/runtime/t5_tokenizer.h"
 #include "families/allegro/runtime/torch_random.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <fstream>
@@ -55,6 +57,70 @@ void check_tokenizer(const char* tokenizer_path, const char* cases_path) {
     std::cout << actual.dump() << '\n';
 }
 
+void test_frame_assembly() {
+    using namespace trtmc::allegro;
+    const auto geometry = parse_runtime_config(R"({"frames":40,"height":720,"width":560})");
+    const TileDecoder unexpected_decode = [](float*) -> std::vector<float> {
+        throw std::logic_error("Unexpected VAE invocation for malformed frame assembly input");
+    };
+    require_rejection([&] { assemble_frames({8, 320, 320}, {}, unexpected_decode); }, "dimension");
+    require_rejection([&] { assemble_frames(geometry, {}, unexpected_decode); }, "latent size");
+    std::vector<float> latents(4 * 10 * 90 * 70);
+    for (std::size_t i = 0; i < latents.size(); ++i)
+        latents[i] = static_cast<float>(i);
+    const auto pixel = [](int t, int y, int x, int c) -> std::size_t {
+        return ((t * 720 + y) * 560 + x) * 3 + c;
+    };
+
+    // Zero VAE samples are mid-grey. Sparse asymmetric markers cover every
+    // tile, the first and last video pixels, and a three-axis overlap.
+    std::vector<float> expected(40 * 720 * 560 * 3, 0.5F);
+    int calls = 0;
+    auto actual = assemble_frames(geometry, latents, [&](float* input) {
+        require(calls < 12);
+        const int t = calls / 6;
+        const int y = (calls / 2) % 3;
+        const int x = calls % 2;
+        const auto latent_start = (t * 4 * 90 + y * 25) * 70 + x * 30;
+        require(input[0] == latents[latent_start] / 0.13F);
+        constexpr int packed_last = 4 * 6 * 40 * 40 - 1;
+        const auto latent_end = latent_start + ((3 * 10 + 5) * 90 + 39) * 70 + 39;
+        require(input[packed_last] == latents[latent_end] / 0.13F);
+
+        std::vector<float> decoded(3 * 24 * 320 * 320);
+        const auto sample = [&](int c, int f, int row, int column, float value) {
+            decoded[((c * 24 + f) * 320 + row) * 320 + column] = value;
+        };
+        const float marker = static_cast<float>(calls + 1) / 16.0F;
+        sample(calls % 3, 10, 121, 83, marker);
+        expected[pixel(t * 16 + 10, y * 200 + 121, x * 240 + 83, calls % 3)] = 0.5F + marker * 0.5F;
+        if (calls == 0) {
+            sample(1, 0, 0, 0, -2.0F);
+            sample(2, 18, 230, 300, 0.5F);
+        }
+        if (calls == 9)
+            sample(2, 2, 30, 60, -0.5F);
+        if (calls == 11)
+            sample(0, 23, 319, 319, 2.0F);
+        ++calls;
+        return decoded;
+    });
+    expected[pixel(0, 0, 0, 1)] = 0.0F;
+    expected[pixel(39, 719, 559, 0)] = 1.0F;
+    // At (18, 230, 300), the two marked tiles contribute 9/64 and 3/64.
+    expected[pixel(18, 230, 300, 2)] = 0.5F + 3.0F / 128.0F;
+    require(calls == 12);
+    require(actual.num_frames == 40 && actual.height == 720 && actual.width == 560 &&
+            actual.channels == 3);
+    require(actual.pixels == expected);
+
+    // The same full-frame oracle must reject a cyclic right shift of four pixels.
+    constexpr int row_size = 560 * 3;
+    for (auto row = actual.pixels.begin(); row != actual.pixels.end(); row += row_size)
+        std::rotate(row, row + row_size - 4 * 3, row + row_size);
+    require(actual.pixels != expected);
+}
+
 void write_noise(std::string_view seed_text, std::string_view count_text,
                  std::string_view steps_text) {
     using namespace trtmc::allegro;
@@ -100,6 +166,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     require(argc == 1);
+    test_frame_assembly();
     using namespace trtmc::allegro;
     const auto geometry = parse_runtime_config(R"({"frames":88,"height":720,"width":1280})");
     require(geometry.height == 720 && geometry.width == 1280 && geometry.frames == 88);
