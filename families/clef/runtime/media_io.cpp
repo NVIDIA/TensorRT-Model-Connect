@@ -21,12 +21,19 @@ StructuredDecisionRequest read_request(const std::filesystem::path& path) {
     if (length <= 0 || length > static_cast<std::streamoff>(kMaxRecordBytes))
         throw std::invalid_argument("Clef requires a decision record of at most 4 MiB");
     std::string document(static_cast<std::size_t>(length), '\0');
-    if (!source.seekg(0).read(document.data(), static_cast<std::streamsize>(document.size())))
+    if (!source.seekg(0).read(document.data(), static_cast<std::streamsize>(document.size())) ||
+        source.peek() != std::char_traits<char>::eof())
         throw std::invalid_argument("cannot read complete Clef record");
-    auto record = Json::parse(document, validate_record_depth);
+    validate_record_bytes(document);
+    auto record = Json::parse(document, validate_record_depth, false);
+    if (!record.is_object())
+        throw std::invalid_argument("Clef requires a JSON object as the decision record");
     StructuredDecisionRequest request;
     auto image = [&](const Json& name) {
-        const auto image_path = path.parent_path() / name.get<std::string>();
+        const auto& filename = name.get_ref<const std::string&>();
+        if (filename.find('\0') != std::string::npos)
+            throw std::invalid_argument("Clef image path contains a NUL byte");
+        const auto image_path = path.parent_path() / filename;
         ImageResult result;
         int channels;
         std::unique_ptr<unsigned char, decltype(&stbi_image_free)> data(

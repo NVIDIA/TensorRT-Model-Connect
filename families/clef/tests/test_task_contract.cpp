@@ -202,6 +202,8 @@ void check_provider(const std::filesystem::path& path, bool visual) {
               "expected a record nesting error");
     }
     rejects<std::invalid_argument>([&] { (void)plain.run({oversized}, {}); });
+    const auto trailing = record + std::string("\0{}", 3);
+    rejects<std::invalid_argument>([&] { (void)plain.run({trailing}, {}); });
     const auto scored = plain.run({record}, {});
     check(scored.input_tokens > 0 && scored.scores.size() == 2, "missing scores or usage");
     const auto& first = scored.scores.at(0);
@@ -235,6 +237,15 @@ void check_provider(const std::filesystem::path& path, bool visual) {
         std::vector<internal::ImageView> frames(128, frame);
         frames.back().data = white.data();
         internal::VideoView repeated{{frames.data(), frames.size()}, {}};
+        rejects<std::invalid_argument>(
+            [&] { (void)with_media.run({trailing, {}, {&repeated, 1}}, {}); });
+        for (const auto* field : {"num_frames", "min_pixels", "max_pixels"}) {
+            auto fractional = visual_doc;
+            fractional["media_kwargs"][field] = 2.5;
+            const auto invalid_count = fractional.dump();
+            rejects<std::invalid_argument>(
+                [&] { (void)with_media.run({invalid_count, {}, {&repeated, 1}}, {}); });
+        }
         auto result = with_media.run({text, {}, {&repeated, 1}}, {});
         check(result.scores.size() == scored.scores.size() &&
                   result.input_tokens > scored.input_tokens,

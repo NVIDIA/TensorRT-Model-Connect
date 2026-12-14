@@ -161,6 +161,7 @@ class Pipeline final : public IStructuredDecision,
             (typed->images.size() > static_cast<size_t>(max_length_) ||
              typed->videos.size() > static_cast<size_t>(max_length_) - typed->images.size()))
             throw internal::ConfigError("Clef media exceeds the bundle sequence capacity");
+        validate_record_bytes(request.document);
         const auto document = Json::parse(request.document, validate_record_depth, false);
         if (!document.is_object())
             throw std::invalid_argument("Clef requires a JSON object as the decision record");

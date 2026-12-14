@@ -270,8 +270,8 @@ MediaRecord preprocess_media(const ITokenizer& tokenizer, const StructuredDecisi
             if (!value.is_number())
                 throw std::invalid_argument("Clef media count must be numeric");
             const double n = value.get<double>();
-            if (!std::isfinite(n) || n < 1.0 || n > INT32_MAX)
-                throw std::invalid_argument("Clef media count is outside int32 capacity");
+            if (!std::isfinite(n) || n < 1.0 || n > INT32_MAX || std::trunc(n) != n)
+                throw std::invalid_argument("Clef media count must be a positive int32");
             return static_cast<int>(n);
         };
         double source_fps = 24;
