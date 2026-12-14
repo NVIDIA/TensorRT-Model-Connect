@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/llava_next_video/reference/adapter.py
+  requirements: families/llava_next_video/requirements.txt
+
+# Run the same OCRBench questions as two-frame clips on both sides.
+absolute:
+  - name: ocrbench
+    request: {enable_thinking: null, num_frames: 2, temperature: 1.0}
+    letterbox: {image: [336, 336]}
