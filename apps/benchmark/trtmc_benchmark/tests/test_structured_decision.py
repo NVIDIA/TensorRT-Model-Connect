@@ -50,6 +50,23 @@ def test_record_task_keeps_the_document_and_only_explicit_config(tmp_path):
     assert resolve_task_case("decision_record_to_scored_answers", case, tmp_path).request["max_state_tokens"] == 0
 
 
+@pytest.mark.parametrize("visual", [False, True])
+def test_semantic_decision_config_is_forwarded_once(tmp_path, visual):
+    task = "decision_record_to_scored_answers"
+    case = {"document": "{}", "config": {"max_state_tokens": 5}}
+    if visual:
+        task = "visual_decision_record_to_scored_answers"
+        (tmp_path / "image.ppm").write_text("P3\n1 1\n255\n0 0 0\n")
+        case["image_paths"] = ["image.ppm"]
+    request = resolve_task_case(task, case, tmp_path).request
+    assert request["config"] == {"max_state_tokens": 5}
+    assert "max_state_tokens" not in request
+    with pytest.raises(BenchmarkError, match="duplicate flat/nested"):
+        resolve_task_case(task, {**case, "max_state_tokens": 0}, tmp_path)
+    with pytest.raises(BenchmarkError, match="testcase.config"):
+        resolve_task_case(task, {**case, "inputs": {"config": {}}}, tmp_path)
+
+
 def test_decision_task_selection_requires_matching_operands(tmp_path):
     (tmp_path / "image.ppm").write_text("P3\n1 1\n255\n0 0 0\n")
     with pytest.raises(BenchmarkError, match="record-only"):

@@ -189,6 +189,7 @@ _SEMANTIC_REMAINING = frozenset({
     "text_prediction_positions_to_token_scores",
     "text_to_head_scores", "points_to_embedding",
     "spatial_features_to_class_scores", "structured_ranking",
+    "decision_record_to_scored_answers", "visual_decision_record_to_scored_answers",
 })
 
 
@@ -272,6 +273,8 @@ def resolve_task_case(
 
 def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     if task in {"structured_decision", "decision_record_to_scored_answers", "visual_decision_record_to_scored_answers"}:
+        if task != "structured_decision" and "config" in _inputs(case):
+            raise BenchmarkError("family Config belongs in testcase.config, not inputs.config")
         inputs = _inputs(case) if task == "structured_decision" else {
             key: value for key in ("document", "document_path", "max_state_tokens", "image_paths", "video_frame_paths")
             if (value := _explicit(case, key)) is not _MISSING
