@@ -1,0 +1,10 @@
+# Independent CPU reference environment. Install PyTorch before building NATTEN.
+torch==2.5.1
+torchvision==0.20.1
+transformers==4.45.2
+numpy<2
+cmake==3.20.3
+# NATTEN CMake imports distutils in a fresh interpreter. Pin setuptools here
+# so its distutils shim is installed in the reference venv and loaded at startup.
+setuptools==84.2.1
+wheel

@@ -2,9 +2,8 @@
 title: Gemma4 with Edge-LLM
 ---
 
-Gemma uses the Edge-LLM SDK selected when Model Connect is built. Enabling Edge
-selects 0.12.0 by default during migration. To test 0.12.1, configure with
-`-DTRTMC_EDGELLM_RELEASE=0.12.1`. Standalone
+Gemma uses the Edge-LLM SDK selected when Model Connect is built. Enable Edge with
+`-DTRTMC_ENABLE_EDGELLM=ON` to use 0.12.1. Standalone
 builds can include the checkpoint's image or audio towers. Speculative builds
 are text-only and require the matching local draft checkpoint.
 

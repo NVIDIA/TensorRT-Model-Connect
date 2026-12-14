@@ -38,6 +38,7 @@ TextResult transcript(std::string text, const AudioView& audio, std::vector<std:
 }
 
 class AudioFixture final : public IModel,
+                           public IAudioToAudio,
                            public ISpectrogramToAudio,
                            public ITextToAudio,
                            public ITextAudioTokenHistoryToAudio,
@@ -59,6 +60,9 @@ class AudioFixture final : public IModel,
     explicit AudioFixture(std::string mode) : mode_(std::move(mode)) {}
     const char* task() const noexcept override { return mode_.c_str(); }
     std::vector<TaskInstance> task_bindings() override {
+        if (mode_ == "audio_to_audio" || mode_ == "audio_to_audio_nonfinite_output" ||
+            mode_ == "audio_to_audio_empty_output")
+            return {bind<IAudioToAudio>(*this, fields_for(IAudioToAudio::kTask))};
         if (mode_ == "spectrogram_only")
             return {bind<ISpectrogramToAudio>(*this)};
         if (mode_ == "asr_only" || mode_ == "asr_new_tokens")
@@ -126,9 +130,9 @@ class AudioFixture final : public IModel,
                 {"normalize", ConfigKind::Bool, ConfigValue{true}, "Text normalization"}};
             return declared;
         }
-        if (task == ISpeechToSpeechResponse::kTask) {
+        if (task == IAudioToAudio::kTask || task == ISpeechToSpeechResponse::kTask) {
             static const ConfigField declared[] = {
-                {"gain", ConfigKind::F64, ConfigValue{1.0}, "Response gain"}};
+                {"gain", ConfigKind::F64, ConfigValue{1.0}, "Output gain"}};
             return declared;
         }
         if (task == IAudioToTimedLabels::kTask) {
@@ -156,6 +160,24 @@ class AudioFixture final : public IModel,
                                                 ConfigValue{std::string_view{"!"}},
                                                 "Transcript suffix"}};
         return declared;
+    }
+
+    AudioResult run(const AudioToAudioRequest& input, ConfigView config) override {
+        ++audio_conversion_calls_;
+        const auto options = parse(config, IAudioToAudio::kTask);
+        const auto& audio = input.audio;
+        AudioResult result;
+        for (float sample : audio.samples)
+            result.samples.push_back(static_cast<float>(sample * options.gain));
+        if (mode_ == "audio_to_audio_nonfinite_output")
+            result.samples.front() = std::numeric_limits<float>::infinity();
+        if (mode_ == "audio_to_audio_empty_output")
+            result.samples.clear();
+        result.sample_rate = 24000;
+        result.channels = audio.channels;
+        result.setup_ms = audio.sample_rate.value() / 1000.0;
+        result.inference_ms = audio_conversion_calls_;
+        return result;
     }
 
     AudioResult run(const SpectrogramToAudioRequest& input, ConfigView config) override {
@@ -606,7 +628,42 @@ class AudioFixture final : public IModel,
     std::int32_t single_asr_{0}, single_translation_{0}, batch_asr_{0}, batch_translation_{0},
         mixed_calls_{0};
     std::int32_t single_audio_{0}, single_speech_{0}, batch_audio_{0}, batch_speech_{0};
+    std::int32_t audio_conversion_calls_{0};
     std::int32_t history_single_{0}, history_batch_{0};
+};
+class FrameFeaturesFixture final : public IModel, public IAudioToFrameFeatures {
+  public:
+    explicit FrameFeaturesFixture(std::string mode) : mode_(std::move(mode)) {}
+    const char* task() const noexcept override { return mode_.c_str(); }
+    std::vector<TaskInstance> task_bindings() override {
+        return {bind<IAudioToFrameFeatures>(*this)};
+    }
+    AudioFrameFeaturesResult run(const AudioToFrameFeaturesRequest& request, ConfigView) override {
+        if (request.audio.samples.empty())
+            throw std::invalid_argument("fixture needs PCM");
+        AudioFrameFeaturesResult result;
+        result.features = {{request.audio.samples[0] + static_cast<float>(++calls_),
+                            static_cast<float>(request.audio.channels),
+                            request.audio.samples[request.audio.samples.size() - 1], 4, 5, 6},
+                           2,
+                           3};
+        result.sample_rate = request.audio.sample_rate.value_or(16000);
+        result.frame_stride_samples = 80;
+        result.first_frame_center_samples = 39.5;
+        if (mode_ == "frame_features_bad_shape")
+            result.features.values.pop_back();
+        if (mode_ == "frame_features_bad_grid")
+            result.frame_stride_samples = 0;
+        if (mode_ == "frame_features_bad_rate")
+            result.sample_rate = 0;
+        if (mode_ == "frame_features_nonfinite")
+            result.features.values[0] = std::numeric_limits<float>::infinity();
+        return result;
+    }
+
+  private:
+    std::string mode_;
+    unsigned calls_{0};
 };
 class DeclaredHistoryOnly final : public IModel {
   public:
@@ -620,5 +677,7 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::invalid_argument("unexpected audio fixture family");
     if (context.reader.info().task == "history_declared_only")
         return new DeclaredHistoryOnly;
+    if (context.reader.info().task.find("frame_features") == 0)
+        return new FrameFeaturesFixture(context.reader.info().task);
     return new AudioFixture(context.reader.info().task);
 }

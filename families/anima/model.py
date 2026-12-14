@@ -90,11 +90,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("anima does not support dynamic_kv_cache")
     if (
-        request.task != "image_generation"
+        request.task != "text_to_image"
         or request.precision != "fp32"
         or request.backend != "trt"
     ):
-        raise ValueError("anima requires FP32 image_generation with backend=trt")
+        raise ValueError("anima requires FP32 text_to_image with backend=trt")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1

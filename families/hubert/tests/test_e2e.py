@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence, record_reference_comparison
 
 FAMILY = "hubert"
 TASKS = frozenset({"speech_transcription"})
@@ -279,6 +280,7 @@ def _assert_parity(native: dict, reference_text: str, reference_ids: list[int]) 
 def test_e2e(tmp_path: Path, case_name: str) -> None:
     manifest_path, manifest, case = CASES[case_name]
     assert manifest_path.is_file()
+    record_evidence("inputs", {"manifest": manifest, "case": case, "audio": TEST_ROOT / case["test_input_audio"]})
     binary, runtime_root = _runtime()
     model_dir = _model_dir(manifest)
     bundle = tmp_path / str(manifest["bundle"])
@@ -286,7 +288,20 @@ def test_e2e(tmp_path: Path, case_name: str) -> None:
     assert bundle.is_file(), f"{FAMILY} bundle was not produced: {bundle}"
 
     native = _native(binary, runtime_root, bundle, case)
+    record_evidence("native", {"operation": "transcribe", **native})
     sdk = _sdk(_sdk_consumer(), runtime_root, bundle, case, tmp_path)
+    record_evidence("native", {"operation": "C++ SDK transcription", **sdk})
     reference_text, reference_ids = _official_reference(model_dir, case)
+    oracle = {"mode": "Transformers HubertForCTC", "text": reference_text, "token_ids": reference_ids}
+    record_evidence("reference", oracle)
     _assert_parity(native, reference_text, reference_ids)
     _assert_parity(sdk, reference_text, reference_ids)
+    for route, output in (("CLI", native), ("C++ SDK", sdk)):
+        record_reference_comparison(
+            f"{route} CTC transcript and token IDs", output, oracle,
+            [{"name": "transcript", "scope": "independent_reference", "actual": output["text"],
+              "operator": "==", "expected": reference_text, "passed": True},
+             {"name": "CTC token ID sequence", "scope": "independent_reference",
+              "actual": json.dumps([int(token) for token in output["token_ids"]]),
+              "operator": "==", "expected": json.dumps(reference_ids), "passed": True}],
+        )

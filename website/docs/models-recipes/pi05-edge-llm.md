@@ -16,10 +16,9 @@ trtmc inspect libero.bundle
 Edge execution requires Model Connect's Pi0.5 C++ add-on **for the same Edge release as the Python builder**;
 installing the Python wheel alone is not sufficient. In a
 [Model Connect source build](../getting-started/source-build.md), select
-`-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.12.1 -DTRTMC_EDGELLM_POLICY_SDK=ON`
-to select the patch release and provision or validate its native components. A
-0.12.0 build requires the 0.12.0 Python builder; do not reuse its engines with
-the 0.12.1 runner. If the add-on is absent
+`-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_POLICY_SDK=ON`
+to provision or validate the native 0.12.1 policy components. Rebuild any
+0.12.0 engines before using the 0.12.1 runner. If the add-on is absent
 or the eligible Edge build fails, the family warns and builds the same openpi
 policy with native TensorRT. It does not switch to LeRobot preprocessing.
 The bundle's sections distinguish Edge (`edge_llm.json`) from native

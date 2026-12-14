@@ -4,6 +4,7 @@
  */
 #include "families/emu3/runtime/tokenizer.h"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <unicode/utf8.h>
@@ -25,15 +26,21 @@ Tokenizer::Tokenizer(const nlohmann::json& description) {
     pieces_.resize(184622);
     special_.resize(184622);
     added_id_.resize(184622);
-    for (const auto& [piece, id] : vocab_)
+    for (const auto& [piece, id] : vocab_) {
+        if (piece.empty())
+            throw std::invalid_argument("emu3 empty BPE piece");
         pieces_.at(id) = piece;
+        max_piece_bytes_ = std::max(max_piece_bytes_, piece.size());
+    }
     for (const auto& added : description.at("added_tokens")) {
         if (added.at("single_word").get<bool>() || added.at("normalized").get<bool>() ||
             added.at("lstrip").get<bool>() || added.at("rstrip").get<bool>())
             throw std::invalid_argument("emu3 unsupported added-token policy");
         const auto id = added.at("id").get<int>();
         const auto content = added.at("content").get<std::string>();
-        added_[content] = id;
+        if (content.empty() || !added_.emplace(content, id).second)
+            throw std::invalid_argument("emu3 invalid added token");
+        max_piece_bytes_ = std::max(max_piece_bytes_, content.size());
         pieces_.at(id) = content;
         added_id_.at(id) = true;
         special_.at(id) = added.at("special");
@@ -141,10 +148,15 @@ std::vector<std::int32_t> Tokenizer::encode(const std::string& text) const {
     return result;
 }
 
-std::vector<std::int32_t> Tokenizer::encode_prompt(const std::string& prompt) const {
+std::vector<std::int32_t> Tokenizer::encode_prompt(std::string_view prompt) const {
+    // Only 320 text slots remain after inserting the image block. The encoded UTF-8
+    // spelling of a byte-level BPE piece is at least as long as the input bytes it covers.
+    if (prompt.size() > static_cast<std::size_t>(INT32_MAX - 128) ||
+        (!prompt.empty() && (prompt.size() - 1) / 320 >= max_piece_bytes_))
+        throw std::invalid_argument("emu3 user text exceeds its token profile");
     auto result = encode("<|extra_203|>USER: <|image start|>64*64<|image token|>");
     result.insert(result.end(), 4160, added_.at("<image>"));
-    const auto suffix = encode("<|extra_201|><|image end|>" + prompt + " ASSISTANT:");
+    const auto suffix = encode("<|extra_201|><|image end|>" + std::string(prompt) + " ASSISTANT:");
     result.insert(result.end(), suffix.begin(), suffix.end());
     return result;
 }

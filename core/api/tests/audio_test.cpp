@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 
 namespace {
 int failures;
@@ -76,6 +77,49 @@ void test_spectrogram(const std::filesystem::path& root, const trtmc::LoadOption
     values.clear();
     check(owned.samples()[0] == -2 && owned.samples()[5] == 1,
           "spectrogram audio owns PCM after request and temporary model destruction");
+    std::filesystem::remove(path);
+}
+
+void test_audio_to_audio(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
+    using namespace trtmc;
+    const auto path = root / "audio-to-audio.bundle";
+    write_bundle(path, "audio_to_audio");
+    const float pcm[] = {-0.25F, 0.5F, 0.75F, -0.5F};
+    const AudioView input{{pcm, 4}, 16000, 2};
+    const auto model = Model::load(path.string(), options);
+    const auto task = model.task<AudioToAudio>();
+    const auto fields = task.config_fields();
+    check(model.tasks().size() == 1 && !model.supports<SpeechToSpeechResponse>() &&
+              fields.size() == 1 && fields[0].name == "gain",
+          "audio conversion advertises its own contract and declared config");
+    auto output =
+        Model::load(path.string(), options).task<AudioToAudio>().run({input}, {{"gain", 0.5}});
+    const float expected[] = {-0.125F, 0.25F, 0.375F, -0.25F};
+    check(output.sample_rate() == 24000 && output.channels() == 2 && output.frame_count() == 2 &&
+              output.setup_ms() == 16 && output.inference_ms() == 1 &&
+              std::equal(std::begin(expected), std::end(expected), output.samples().begin()),
+          "audio conversion preserves channel order and returns owned PCM and actual metadata");
+    const float nan_pcm[] = {std::numeric_limits<float>::quiet_NaN(), 0.0F};
+    const float inf = std::numeric_limits<float>::infinity();
+    const float positive_inf_pcm[] = {inf, 0.0F};
+    const float negative_inf_pcm[] = {-inf, 0.0F};
+    for (const AudioView invalid :
+         {AudioView{{pcm, 3}, 16000, 2}, AudioView{{pcm, 4}, std::nullopt, 2},
+          AudioView{{}, 16000, 2}, AudioView{{nan_pcm, 2}, 16000, 2},
+          AudioView{{positive_inf_pcm, 2}, 16000, 2}, AudioView{{negative_inf_pcm, 2}, 16000, 2}}) {
+        check(rejects([&] { (void)task.run({invalid}); }, TRTMC_INVALID_ARGUMENT),
+              "audio conversion rejects invalid PCM before dispatch");
+    }
+    check(rejects([&] { (void)task.run({input}, {{"unknown", true}}); }, TRTMC_INVALID_CONFIG),
+          "audio conversion rejects undeclared config");
+    check(task.run({input}).inference_ms() == 1, "invalid requests never reach the family");
+    for (const char* mode : {"audio_to_audio_nonfinite_output", "audio_to_audio_empty_output"}) {
+        const auto bad_path = root / (std::string{mode} + ".bundle");
+        write_bundle(bad_path, mode);
+        const auto bad_task = Model::load(bad_path.string(), options).task<AudioToAudio>();
+        check(rejects([&] { (void)bad_task.run({input}); }, TRTMC_INTERNAL_ERROR), mode);
+        std::filesystem::remove(bad_path);
+    }
     std::filesystem::remove(path);
 }
 
@@ -572,10 +616,62 @@ void test_generated_modes(const std::filesystem::path& root, const trtmc::LoadOp
 }
 } // namespace
 
+void test_frame_features(const std::filesystem::path& root) {
+    using namespace trtmc;
+    const auto path = root / "audio-frame-features.bundle";
+    write_bundle(path, "frame_features");
+    LoadOptions options;
+    options.runtime_root = root.string();
+    auto model = Model::load(path.string(), options);
+    auto task = model.task<AudioToFrameFeatures>();
+    float samples[]{.5F, 1, -1, .25F};
+    AudioToFrameFeaturesRequest request{{{samples, 4}, 44100, 2}};
+    auto result = task.run(request);
+    check(result.features().rows == 2 && result.features().columns == 3 &&
+              result.features().values[0] == 1.5F && result.features().values[1] == 2 &&
+              result.features().values[2] == .25F,
+          "frame features preserve interleaved PCM and channels through the C ABI");
+    check(result.sample_rate() == 44100 && result.frame_stride_samples() == 80 &&
+              result.first_frame_center_samples() == 39.5,
+          "frame features retain the family timing grid without resampling");
+    auto bad = request;
+    bad.audio.channels = 0;
+    check(rejects([&] { (void)task.run(bad); }, TRTMC_INVALID_ARGUMENT),
+          "zero frame-feature channels rejected");
+    bad = request;
+    bad.audio.samples = {samples, 3};
+    check(rejects([&] { (void)task.run(bad); }, TRTMC_INVALID_ARGUMENT),
+          "incomplete PCM frames rejected");
+    bad = request;
+    bad.audio.sample_rate = 0;
+    check(rejects([&] { (void)task.run(bad); }, TRTMC_INVALID_ARGUMENT),
+          "invalid explicit rate rejected");
+    check(rejects([&] { (void)task.run(request, {{"unknown", 1}}); }, TRTMC_INVALID_CONFIG),
+          "undeclared feature config rejected");
+    request.audio.sample_rate = std::nullopt;
+    auto next = task.run(request);
+    check(next.features().values[0] == 2.5F && next.sample_rate() == 16000,
+          "invalid requests do not enter provider and absent input rate reaches family");
+    samples[0] = 99;
+    check(result.features().values[0] == 1.5F,
+          "feature result snapshot survives input mutation and later run");
+    auto retained = Model::load(path.string(), options).task<AudioToFrameFeatures>().run(request);
+    check(retained.features().values[0] == 100,
+          "feature result retains storage after public owners release");
+    for (const auto* mode : {"frame_features_bad_shape", "frame_features_bad_grid",
+                             "frame_features_bad_rate", "frame_features_nonfinite"}) {
+        write_bundle(path, mode);
+        auto malformed = Model::load(path.string(), options).task<AudioToFrameFeatures>();
+        check(rejects([&] { (void)malformed.run(request); }, TRTMC_INTERNAL_ERROR),
+              "malformed family feature matrices and timing cannot escape C ABI");
+    }
+    std::filesystem::remove(path);
+}
 int main(int argc, char** argv) {
     if (argc != 2)
         return 2;
     const std::filesystem::path root(argv[1]);
+    test_frame_features(root);
     const auto full = root / "audio-full.bundle";
     const auto restricted = root / "audio-asr.bundle";
     const auto explicit_language = root / "audio-explicit.bundle";
@@ -595,6 +691,9 @@ int main(int argc, char** argv) {
     const auto model = trtmc::Model::load(full.string(), options);
     test_stateless(model, audio);
     test_spectrogram(root, options);
+    test_audio_to_audio(root, options);
+    check(!model.supports<trtmc::AudioToAudio>(),
+          "a family without an advertised PCM conversion Task does not expose it");
     check(!model.supports<trtmc::SpectrogramToAudio>(),
           "a family without an advertised spectrogram Task does not expose it");
     test_history(full.string(), options);
