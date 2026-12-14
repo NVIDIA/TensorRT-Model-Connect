@@ -304,7 +304,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if not vl:
         raise ValueError("Lance requires vision configuration")
     tokenizer_contract = _tokenizer_runtime_contract(
-        llm_dir, image_profile=None if request.task == "text_continuation" else (vl, max_length)
+        llm_dir, image_profile=(vl, max_length) if request.task == "images_text_to_text" else None
     )
     weights = model.load_weights(str(llm_dir), config)
     quant_ctx = None
