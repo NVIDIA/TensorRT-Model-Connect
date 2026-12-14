@@ -19,7 +19,7 @@ set_target_properties(trtmc_model_inkling PROPERTIES
 install(TARGETS trtmc_model_inkling LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 if(TRTMC_BUILD_TESTS)
-  add_executable(test_inkling_sdk ${PROJECT_SOURCE_DIR}/families/inkling/tests/sdk_consumer.cpp)
-  target_link_libraries(test_inkling_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
-  set_target_properties(test_inkling_sdk PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_executable(test_inkling_sdk_cpp ${PROJECT_SOURCE_DIR}/families/inkling/tests/sdk_consumer.cpp)
+  target_link_libraries(test_inkling_sdk_cpp PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_inkling_sdk_cpp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()

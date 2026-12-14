@@ -552,8 +552,9 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
 } // namespace trtmc::inkling
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
-    if (context.reader.info().task != trtmc::internal::IImageAudioTextToText::kTask ||
-        context.kv_cache_size_bytes != 0)
-        throw std::invalid_argument("unsupported Inkling task or cache override");
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("inkling does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::internal::IImageAudioTextToText::kTask)
+        throw std::invalid_argument("unsupported Inkling task");
     return new trtmc::inkling::Model(context);
 }

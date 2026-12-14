@@ -252,7 +252,9 @@ def build(request, writer):
         raise ValueError("Inkling requires image_audio_text_to_text, TensorRT and bf16")
     if request.max_batch_size != 1 or request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
         raise ValueError("Inkling supports one conversation and one device per bundle")
-    if request.quantization not in (None, "none") or request.fp32_layers or request.dynamic_kv_cache:
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("inkling does not support dynamic_kv_cache")
+    if request.quantization not in (None, "none") or request.fp32_layers:
         raise ValueError("unsupported Inkling quantization or cache options")
     if request.image_height not in (None, IMAGE_HEIGHT) or request.image_width not in (None, IMAGE_WIDTH):
         raise ValueError("Inkling's initial image profile is 80 by 120 pixels")
@@ -269,7 +271,7 @@ def build(request, writer):
     shards, weights, layers, media = directory_inventory(checkpoint, text)
     processor = AutoProcessor.from_pretrained(checkpoint, local_files_only=True, trust_remote_code=False)
     media, media_geometry = media_plan(checkpoint, config, processor, media)
-    writer.set_header(family="inkling", task=TASK, backend="trt")
+    writer.set_header(family="inkling", task=request.task, backend=request.backend)
     for name, definition in {"media": media, **decoder_plans(text, rows)}.items():
         with TemporaryDirectory(prefix=f"trtmc-inkling-{name}-") as folder, writer.open_section(
             name + ".plan"

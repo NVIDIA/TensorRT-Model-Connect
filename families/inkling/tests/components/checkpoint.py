@@ -3,7 +3,6 @@
 """Read the exact audio and vision tensors from a pinned safetensors index."""
 
 import argparse
-import hashlib
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -83,8 +82,7 @@ def fetch(checkpoint, output, *, decoder=False):
         receipt = {
             "tensor": key,
             "shard": shard,
-            "upstream_shard_sha256": shard_sha,
-            "tensor_sha256": hashlib.sha256(buffer).hexdigest(),
+            "upstream_shard_oid": shard_sha,
             "byte_range": [8 + count + first, 7 + count + last],
             "dtype": tensor["dtype"],
             "shape": tensor["shape"],

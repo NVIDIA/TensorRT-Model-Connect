@@ -67,9 +67,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         ))
     with evidence_stage("native"):
         native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-        subprocess.run(["cmake", "--build", str(native_build), "--target", "test_inkling_sdk"],
+        subprocess.run(["cmake", "--build", str(native_build), "--target", "test_inkling_sdk_cpp"],
                        check=True, capture_output=True, text=True, timeout=1800)
-        command = [str(native_build / "test_inkling_sdk"), str(bundle), os.environ["TRTMC_RUNTIME_ROOT"],
+        command = [str(native_build / "test_inkling_sdk_cpp"), str(bundle), os.environ["TRTMC_RUNTIME_ROOT"],
                    str(image_file), str(audio_file), prompt, str(maximum)]
         record_evidence("commands", {"argv": command})
         run = subprocess.run(command, check=True, capture_output=True, text=True, timeout=3600)
@@ -81,7 +81,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         chat = processor.apply_chat_template([{"role": "user", "content": [
             {"type": "image"}, {"type": "audio"}, {"type": "text", "text": prompt},
         ]}], tokenize=False, add_generation_prompt=True, reasoning_effort="none")
-        inputs = processor(text=chat, images=[Image.fromarray(image)], audio=[audio], return_tensors="pt")
+        inputs = processor(
+            text=chat, images=[Image.fromarray(image)], audio=[audio], sampling_rate=16000, return_tensors="pt"
+        )
         reference = Reference(checkpoint, InklingConfig.from_pretrained(checkpoint, local_files_only=True))
         expected = reference.greedy(processor, inputs, maximum)
         record_evidence("reference", {"token_ids": expected, "text": processor.tokenizer.decode(expected)})
