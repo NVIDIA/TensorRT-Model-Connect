@@ -109,8 +109,10 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& input,
     cfg.top_k = integer_option(options, "top_k");
     cfg.eos_token_id = integer_option(options, "eos_token_id");
     cfg.seed = integer_option(options, "seed");
-    cfg.text_generation_mode =
-        *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    if (mode != "auto" && mode != "raw")
+        throw internal::ConfigError("BioGPT supports only auto and raw generation modes");
+    cfg.text_generation_mode = mode;
     cfg.use_chat_template = *internal::config_get<bool>(options, fields, "use_chat_template");
     return continuation(input.prefix, cfg);
 }

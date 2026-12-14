@@ -219,6 +219,7 @@ void validate() {
           {"max_new_tokens", std::int64_t{capacity}},
           {"eos_token_id", std::int64_t{8}},
           {"top_k", std::int64_t{2}},
+          {"generation_mode", std::string_view{long_text}},
           {"use_chat_template", true},
           {"repetition_penalty", 1.1}}) {
         rejected = false;
