@@ -318,3 +318,16 @@ def test_legacy_forecast_allows_an_empty_mask(tmp_path, capsys):
     cases = [{"name": "case", "inputs": {"past_values": [3, 4]}}]
     row, = resolve_records(tmp_path, capsys, "time_series_forecast", cases, [{"observed_mask": []}])
     assert row["request"]["observed_mask"] == []
+
+
+@pytest.mark.parametrize("key", ["seeds", "batch_seeds"])
+def test_single_video_rejects_batch_seeds_instead_of_using_a_template_seed(tmp_path, capsys, key):
+    task = "initial_image_text_to_video"
+    cases = [{"name": "clip", "initial_image": True, "seed": 12}]
+    with pytest.raises(SystemExit):
+        resolve_records(tmp_path, capsys, task, cases, [{key: [7]}])
+    assert "seed" in capsys.readouterr().err
+    supplied, omitted = resolve_records(tmp_path, capsys, task, cases, [{"seed": 0}, {}])
+    assert supplied["request"]["seed"] == 0
+    assert supplied["sources"]["seed"].startswith("data file ")
+    assert omitted["request"]["seed"] == 12

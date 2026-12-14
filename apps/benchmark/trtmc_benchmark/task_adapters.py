@@ -1423,6 +1423,8 @@ def _initial_image_video_request(case: Mapping[str, Any], root: Path) -> dict[st
         or any(case.get(key) for key in ("prompt", "test_prompt", "prompt_file", "prompt_repeat"))
         or any(_inputs(case).get(key) for key in ("prompt", "source_text"))
     )
+    if _explicit(case, "seeds", "batch_seeds") is not _MISSING:
+        raise BenchmarkError("initial_image_text_to_video accepts a single seed, not a batch of seeds")
     base = _image_generation_request("image_generation", case, root, image_only=not stated)
     request: dict[str, Any] = {"prompt": base["prompt"]}
     if base["negative_prompt"]:
