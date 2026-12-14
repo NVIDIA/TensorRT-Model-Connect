@@ -258,6 +258,10 @@ void exercise() {
               bindings[0].key.id == Visual::kTask && bindings[1].key.id == Text::kTask &&
               bindings[0].key.major == 1 && bindings[1].key.major == 1,
           "task inventory");
+    for (const auto& task : bindings)
+        check(internal::config_get<std::int64_t>({}, task.fields, "max_new_tokens") ==
+                  config.prefill_max_length,
+              "the worker must discover the loaded bundle's token budget");
     for (const auto* primary : {"text_continuation", "vision_language_generation"}) {
         for (const auto length : {1, 2, 4}) {
             auto small = config;

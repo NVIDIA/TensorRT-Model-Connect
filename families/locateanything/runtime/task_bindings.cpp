@@ -12,30 +12,8 @@
 namespace trtmc {
 namespace {
 
-using internal::ConfigKind;
-const internal::ConfigField fields[] = {
-    {"max_new_tokens", ConfigKind::I64, std::nullopt,
-     "Defaults to 128 for grounding or the text profile length for continuation. Nonpositive "
-     "values select 128."},
-    {"temperature", ConfigKind::F64, 1.0, "Nonnegative native sampling temperature."},
-    {"top_k", ConfigKind::I64, std::int64_t{1},
-     "Top-k sampling cutoff. Nonpositive values leave the vocabulary unrestricted when sampling."},
-    {"top_p", ConfigKind::F64, 1.0, "Nucleus sampling cutoff."},
-    {"min_p", ConfigKind::F64, 0.0, "Minimum relative token probability."},
-    {"seed", ConfigKind::I64, std::int64_t{-1},
-     "Native sampler seed. Negative selects the default."},
-    {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
-     "Override the checkpoint end token. Negative selects the checkpoint default."},
-    {"use_chat_template", ConfigKind::Bool, false,
-     "Only the fixed grounding prompt or raw continuation is supported."},
-    {"generation_mode", ConfigKind::String, std::string_view("auto"),
-     "Autoregressive decoding (auto, ar, slow, autoregressive)."},
-    {"repetition_penalty", ConfigKind::F64, 1.0,
-     "Accepted for compatibility. This native sampler does not apply a repetition penalty."},
-};
-
 TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
-                              int32_t default_budget) {
+                              Span<const internal::ConfigField> fields) {
     internal::validate_config(fields, options);
     if (*internal::config_get<bool>(options, fields, "use_chat_template"))
         throw internal::ConfigError("LocateAnything cannot apply a second chat template");
@@ -55,7 +33,7 @@ TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
         return single;
     };
     TextGenerationConfig cfg;
-    cfg.max_new_tokens = integer("max_new_tokens", default_budget);
+    cfg.max_new_tokens = integer("max_new_tokens");
     cfg.eos_token_id = integer("eos_token_id");
     if (cfg.eos_token_id >= vocabulary)
         throw internal::ConfigError("EOS token is outside the vocabulary");
@@ -89,10 +67,10 @@ std::vector<internal::TaskInstance> LocateAnythingPipeline::task_bindings() {
                      std::count(ids.begin(), ids.end(), config_.image_token_id) == pads;
     }
     if (image_fits)
-        bindings.push_back(internal::bind<internal::IImagesTextToText>(*this, fields));
+        bindings.push_back(internal::bind<internal::IImagesTextToText>(*this, fields_));
     else if (primary_task_ == internal::IImagesTextToText::kTask)
         throw std::invalid_argument("LocateAnything image prefix does not fit the primary profile");
-    bindings.push_back(internal::bind<internal::ITextContinuation>(*this, fields));
+    bindings.push_back(internal::bind<internal::ITextContinuation>(*this, fields_));
     return bindings;
 }
 
@@ -118,7 +96,7 @@ void LocateAnythingPipeline::validate_prefix(const std::vector<int32_t>& ids) co
 
 TextResult LocateAnythingPipeline::run(const internal::TextContinuationRequest& request,
                                        internal::ConfigView options) {
-    const auto cfg = controls(options, config_.vocab_size, config_.prefill_max_length);
+    const auto cfg = controls(options, config_.vocab_size, fields_);
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
         if (!text->empty() && !text->data())
             throw std::invalid_argument("LocateAnything prefix text is missing");
@@ -155,7 +133,7 @@ TextResult LocateAnythingPipeline::run(const internal::ImagesTextToTextRequest& 
         image->height > 8192)
         throw std::invalid_argument(
             "LocateAnything requires packed RGB and a grounding instruction");
-    const auto cfg = controls(options, config_.vocab_size, 128);
+    const auto cfg = controls(options, config_.vocab_size, fields_);
     if (!vision_encoder_ || !tokenizer_)
         throw std::runtime_error(
             "LocateAnything grounding requires the vision encoder and tokenizer");

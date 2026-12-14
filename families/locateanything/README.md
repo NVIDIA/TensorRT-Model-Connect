@@ -103,9 +103,11 @@ or a box.
 The same bundle exposes `text_continuation` for raw UTF-8 or token-ID prefixes.
 A `trtmc run` request with only a prompt uses the text decoder directly. Both
 Tasks retain the native sampling controls and accept the `auto`, `ar`,
-`autoregressive` and `slow` modes. The omitted output budget is 128 tokens
-for grounding and the built text profile length for continuation. Explicit
-nonpositive budgets select 128. Decoding stops at EOS or a full KV cache.
+`autoregressive` and `slow` modes. Both Tasks use the built prefill length
+when the token budget is omitted, preserving the server's profile default.
+The legacy image CLI defaults to 128 tokens. To keep that budget after a
+rebuild, pass `--max-new-tokens 128`. Explicit nonpositive budgets select
+128. Decoding stops at EOS or a full KV cache.
 Existing vision-language bundles retain their legacy entry point. A text
 or legacy bundle exposes the image Task only when its framed image prefix
 fits. Rebuild shorter profiles with a 384-token context for grounding.
