@@ -84,18 +84,27 @@ def test_e2e_require_selected_checks_model_and_testcase_intersection() -> None:
             _request((), ("unknown-case",), items),
         )
 
-    # Excluded family's testcase must FAIL even when multiple --e2e-model values are given.
+    # Another family's testcase must FAIL when --e2e-model selects only Nanbeige.
     with pytest.raises(pytest.fail.Exception):
         test_e2e._require_selected(
             "nanbeige4.3-3b",
-            _request(("nanbeige,llama",), ("qwen-case",), items),
+            _request(("nanbeige",), ("qwen-case",), items),
         )
 
-    # Testcase belonging to another INCLUDED family skips cleanly without reading sibling modules.
+    # Another collected E2E testcase skips cleanly when --e2e-model also names another model
+    # (family-neutral collection metadata only; Nanbeige never reads sibling files or modules).
     with pytest.raises(pytest.skip.Exception):
         test_e2e._require_selected(
             "nanbeige4.3-3b",
             _request(("nanbeige,llama",), ("llama3-case",), items),
+        )
+
+    # Sibling manifest alias selected via --e2e-model also skips Nanbeige cleanly without
+    # inspecting sibling manifests.
+    with pytest.raises(pytest.skip.Exception):
+        test_e2e._require_selected(
+            "nanbeige4.3-3b",
+            _request(("nanbeige,other-alias",), ("qwen-case",), items),
         )
 
     # Testcase selected by name alone (no --e2e-model) skips Nanbeige cleanly.
@@ -110,65 +119,6 @@ def test_e2e_require_selected_checks_model_and_testcase_intersection() -> None:
         "nanbeige4.3-3b",
         _request(("nanbeige,llama",), ("nanbeige4.3-3b",), items),
     )
-
-
-def test_e2e_testcase_selection_matches_sibling_manifest_aliases(tmp_path: Path) -> None:
-    import json
-    from types import SimpleNamespace
-
-    from families.nanbeige.tests import test_e2e
-
-    other_tests = tmp_path / "families" / "other_family" / "tests"
-    manifests_dir = other_tests / "manifests"
-    manifests_dir.mkdir(parents=True)
-    (manifests_dir / "other-alias.json").write_text(
-        json.dumps(
-            {
-                "family": "other_family",
-                "name": "other-alias",
-                "testcases": [{"name": "other-alias-case"}],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    items = [
-        SimpleNamespace(
-            originalname="test_e2e",
-            callspec=SimpleNamespace(params={"case_name": "nanbeige4.3-3b"}),
-            path=Path("families/nanbeige/tests/test_e2e.py"),
-        ),
-        SimpleNamespace(
-            originalname="test_e2e",
-            callspec=SimpleNamespace(params={"case_name": "other-alias-case"}),
-            path=other_tests / "test_e2e.py",
-        ),
-    ]
-
-    def _request(models: tuple[str, ...], testcases: tuple[str, ...]):
-        options = {
-            "--e2e-model": models,
-            "--e2e-testcase": testcases,
-            "--e2e-models-file": None,
-        }
-        return SimpleNamespace(
-            config=SimpleNamespace(getoption=lambda key: options[key]),
-            session=SimpleNamespace(items=items),
-        )
-
-    # Sibling manifest alias selected via --e2e-model skips Nanbeige cleanly.
-    with pytest.raises(pytest.skip.Exception):
-        test_e2e._require_selected(
-            "nanbeige4.3-3b",
-            _request(("nanbeige,other-alias",), ("other-alias-case",)),
-        )
-
-    # Unrelated alias fails cleanly instead of treating the sibling testcase as selected.
-    with pytest.raises(pytest.fail.Exception):
-        test_e2e._require_selected(
-            "nanbeige4.3-3b",
-            _request(("nanbeige,wrong-alias",), ("other-alias-case",)),
-        )
 
 
 def test_resolve_checkpoint_skips_incomplete_snapshot(
@@ -198,6 +148,7 @@ def test_resolve_checkpoint_skips_incomplete_snapshot(
     )
     (complete_snap / "model-00001-of-00002.safetensors").write_bytes(b"")
 
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "empty_user_home")
     monkeypatch.setenv("HF_HUB_CACHE", str(partial_hub))
     monkeypatch.setenv("HF_HOME", str(complete_home))
     assert test_e2e._resolve_checkpoint() == complete_snap

@@ -18,31 +18,8 @@ MANIFEST = json.loads((ROOT / "manifests/nanbeige4.3-3b.json").read_text(encodin
 CASE = MANIFEST["testcases"][0]
 
 
-def _manifest_aliases(item_path: Path, case: str) -> set[str]:
-    aliases: set[str] = set()
-    manifests_dir = item_path.parent / "manifests"
-    if not manifests_dir.is_dir():
-        return aliases
-    for manifest_path in sorted(manifests_dir.glob("*.json")):
-        try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        testcases = data.get("testcases")
-        if not isinstance(testcases, list):
-            continue
-        if any(isinstance(tc, dict) and tc.get("name") == case for tc in testcases):
-            for key in ("family", "name"):
-                val = data.get(key)
-                if isinstance(val, str) and val:
-                    aliases.add(val)
-    return aliases
-
-
-def _selected_e2e_cases(items, model_filters: set[str], testcase_filters: set[str]) -> set[str]:
-    matched: set[str] = set()
+def _collected_other_e2e_cases(items, case_name: str) -> set[str]:
+    cases: set[str] = set()
     for item in items:
         if not (getattr(item, "originalname", "") or "").endswith("e2e"):
             continue
@@ -50,23 +27,9 @@ def _selected_e2e_cases(items, model_filters: set[str], testcase_filters: set[st
         if "case_name" not in params:
             continue
         case = str(params["case_name"])
-        if testcase_filters and case not in testcase_filters:
-            continue
-        if model_filters:
-            item_path = Path(str(getattr(item, "path", "")))
-            names = {case}
-            parts = item_path.parts
-            if "families" in parts:
-                idx = parts.index("families")
-                if idx + 1 < len(parts):
-                    names.add(parts[idx + 1])
-            names.update(_manifest_aliases(item_path, case))
-            if case == CASE["name"]:
-                names.update({MANIFEST["family"], MANIFEST["name"]})
-            if not (model_filters & names):
-                continue
-        matched.add(case)
-    return matched
+        if case != case_name:
+            cases.add(case)
+    return cases
 
 
 def _require_selected(case_name: str, request) -> None:
@@ -96,7 +59,8 @@ def _require_selected(case_name: str, request) -> None:
     if model_filters and not model_filters & own_ids:
         pytest.skip(f"{case_name} was not selected")
     if testcase_filters and case_name not in testcase_filters:
-        if not _selected_e2e_cases(request.session.items, model_filters, testcase_filters):
+        collected_other = _collected_other_e2e_cases(request.session.items, case_name)
+        if not (testcase_filters & collected_other) or (model_filters and model_filters <= own_ids):
             pytest.fail(
                 f"Requested testcase does not match any selected E2E case: {testcase_filters}"
             )
