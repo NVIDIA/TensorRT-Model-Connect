@@ -11,15 +11,7 @@ import tensorrt as trt
 import torch
 
 from .networks import Denoiser, ImageDecoder, TextEncoder
-
-
-class _Writer(trt.IStreamWriter):
-    def __init__(self, output):
-        super().__init__()
-        self.output = output
-
-    def write(self, data):
-        return self.output.write(data)
+from .plan_stream import PlanWriter
 
 
 def _write_engine(builder, logger, model, inputs, names, output, section, writer, root, *, dynamo):
@@ -37,10 +29,10 @@ def _write_engine(builder, logger, model, inputs, names, output, section, writer
         issues = "\n".join(str(parser.get_error(index)) for index in range(parser.num_errors))
         raise RuntimeError(f"cannot convert Krea 2 {section} to TensorRT:\n{issues}")
     config = builder.create_builder_config()
-    config.clear_flag(trt.BuilderFlag.TF32)
     config.builder_optimization_level = 1
+    config.clear_flag(trt.BuilderFlag.TF32)
     with writer.open_section(section + ".plan") as plan:
-        stream = _Writer(plan)
+        stream = PlanWriter(plan)
         if not builder.build_serialized_network_to_stream(network, config, stream):
             raise RuntimeError(f"failed to serialize Krea 2 {section}")
 
@@ -87,8 +79,10 @@ def build(request, writer):
 
     if (request.task, request.backend, request.precision) != ("text_to_image", "trt", "bf16"):
         raise ValueError("Krea 2 requires BF16 TensorRT text_to_image")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("krea2 does not support dynamic_kv_cache")
     if (request.max_batch_size != 1 or request.tensor_parallel_size != 1
-            or request.context_parallel_size != 1 or request.dynamic_kv_cache
+            or request.context_parallel_size != 1
             or request.quantization not in (None, "none") or request.fp32_layers
             or request.video_num_frames or request.mtp_seq_len):
         raise ValueError("Krea 2 requires single-image unquantized inference")

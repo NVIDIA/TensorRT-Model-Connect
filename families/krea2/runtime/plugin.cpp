@@ -237,9 +237,10 @@ ImageResult Pipeline::run(const internal::TextToImageRequest& request,
 } // namespace trtmc::krea2
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("krea2 does not support --kv-cache-size");
     if (context.reader.info().family != "krea2" ||
-        context.reader.info().task != trtmc::internal::ITextToImage::kTask ||
-        context.kv_cache_size_bytes != 0)
+        context.reader.info().task != trtmc::internal::ITextToImage::kTask)
         throw std::invalid_argument("Krea 2 requires its distilled text_to_image bundle");
     return new trtmc::krea2::Pipeline(context);
 }

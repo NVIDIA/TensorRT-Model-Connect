@@ -58,7 +58,7 @@ def test_checkpoint_e2e(request, tmp_path, case_name):
     case = CASES[case_name]
     path = Path(snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], allow_patterns=FILES))
     assert path.name == MANIFEST["hf_revision"]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": MANIFEST, "case": case, "seed": case["seed"]})
     record_evidence("checkpoint", {"revision": path.name, "hf_id": MANIFEST["hf_id"]})
     record_evidence("thresholds", {key: case[key] for key in ("minimum_psnr_db", "maximum_mean_absolute_error")})
     case_file = tmp_path / "case.json"
@@ -71,6 +71,7 @@ def test_checkpoint_e2e(request, tmp_path, case_name):
     record_evidence("reference", {"image": tmp_path / "reference.png", "initial_latents": initial})
     with evidence_stage("build"):
         build(BuildRequest(path, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"],
+                           tensor_parallel_size=MANIFEST["tensor_parallel_size"],
                            max_sequence_length=MANIFEST["max_sequence_length"]))
     image = tmp_path / "native.png"
     native = [os.environ["TRTMC_BINARY"], "generate-image", str(bundle), "--runtime-root",
