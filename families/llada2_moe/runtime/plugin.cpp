@@ -8,6 +8,9 @@
 
 #include <stdexcept>
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    const auto& task = context.reader.info().task;
+    if (task != trtmc::ITextGeneration::kTask && task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("llada2_moe requires a text continuation bundle");
     if (context.kv_cache_size_bytes)
         throw std::invalid_argument("llada2_moe does not support --kv-cache-size");
     auto section = [&](const std::string& name) {
@@ -35,6 +38,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     load("embedding.plan");
     load("decoder.plan");
     load("head.plan");
-    return new trtmc::llada2_moe::Pipeline(std::move(modules),
-                                           trtmc::llada2_moe::BpeTokenizer(json("tokenizer.json")));
+    return new trtmc::llada2_moe::Pipeline(
+        std::move(modules), trtmc::llada2_moe::BpeTokenizer(json("tokenizer.json")), task);
 }

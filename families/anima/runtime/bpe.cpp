@@ -23,6 +23,10 @@ BpeTokenizer::BpeTokenizer(const nlohmann::json& description) {
         description.at("normalizer").at("type") != "NFC")
         throw std::invalid_argument("anima unsupported BPE model");
     vocab_ = model.at("vocab").get<decltype(vocab_)>();
+    for (const auto& entry : vocab_) {
+        if (entry.second < 0 || entry.second >= 151936)
+            throw std::invalid_argument("anima BPE token outside text encoder vocabulary");
+    }
     for (const auto& added : description.at("added_tokens")) {
         if (added.at("single_word").get<bool>() || added.at("normalized").get<bool>() ||
             added.at("lstrip").get<bool>() || added.at("rstrip").get<bool>())
@@ -31,7 +35,8 @@ BpeTokenizer::BpeTokenizer(const nlohmann::json& description) {
         const auto content = added.at("content").get<std::string>();
         if (id < 0 || id >= 151936)
             throw std::invalid_argument("anima added token outside vocabulary");
-        added_[content] = id;
+        if (content.empty() || !added_.emplace(content, id).second)
+            throw std::invalid_argument("anima invalid BPE added token");
     }
     int extra = 0;
     for (int byte = 0; byte < 256; ++byte) {

@@ -188,6 +188,28 @@ trtmc_status TRTMC_CALL edit_masked_image(
     });
 }
 
+trtmc_status TRTMC_CALL generate_class_image(trtmc_model* model,
+                                             const trtmc_class_id_to_image_request_v1* request,
+                                             const trtmc_config_view_v1* config, trtmc_result** out,
+                                             trtmc_error** error) noexcept {
+    if (out)
+        *out = nullptr;
+    return guarded(error, [&] {
+        require(request != nullptr && out != nullptr,
+                "class image request or result output is null");
+        const internal::ClassIdToImageRequest input{
+            request->class_id,
+            checked_span(request->initial_latents.data, request->initial_latents.size)};
+        const ConvertedConfig options(config);
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        auto& family =
+            require_interface<internal::IClassIdToImage>(model, internal::IClassIdToImage::kTask);
+        validate_task_config(model_owner(model),
+                             internal::contract_key<internal::IClassIdToImage>(), options.view());
+        *out = make_result<ImageStorage>(family.run(input, options.view()));
+    });
+}
+
 trtmc_status TRTMC_CALL generate_batch(trtmc_model* model,
                                        const trtmc_batch_text_to_image_request_v1* request,
                                        trtmc_result** out, trtmc_error** error) noexcept {
@@ -244,6 +266,8 @@ trtmc_status TRTMC_CALL batch_item(const trtmc_result* result, std::uint64_t ind
     });
 }
 
+const trtmc_class_id_to_image_api_v1 class_generate_api{
+    {1, 0, sizeof(trtmc_class_id_to_image_api_v1)}, generate_class_image, image_result_view};
 const trtmc_text_to_image_api_v1 generate_api{
     {1, 0, sizeof(trtmc_text_to_image_api_v1)}, generate_image, image_result_view};
 const trtmc_embedding_to_image_api_v1 embedding_generate_api{
@@ -256,6 +280,7 @@ const trtmc_batch_text_to_image_api_v1 batch_api{
     {1, 0, sizeof(trtmc_batch_text_to_image_api_v1)}, generate_batch, batch_count, batch_item};
 
 const TaskBinding bindings[] = {
+    {internal::IClassIdToImage::kTask, 1, 0, &class_generate_api.header},
     {internal::ITextToImage::kTask, 1, 0, &generate_api.header},
     {internal::IEmbeddingToImage::kTask, 1, 0, &embedding_generate_api.header},
     {internal::IImagesTextToImageEdit::kTask, 1, 0, &edit_api.header},

@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Run both public consumers through the real family with deterministic CPU engines."""
+
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+
+def main():
+    family, backend, c_client, cpp_client = map(Path, sys.argv[1:])
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "libtrtmc_model_mt5.so").symlink_to(family)
+        (root / "libtrtmc_backend_mt5_test.so").symlink_to(backend)
+        runtime = {
+            "vocab_size": 4, "hidden_size": 1, "bos_token_id": -1, "eos_token_id": 1,
+            "pad_token_id": 0, "encoder_layers": 1, "decoder_layers": 1,
+            "max_source_positions": 4, "max_target_positions": 4, "has_vision_engine": True,
+            "is_encoder_decoder": True, "d_kv": 1, "num_attention_heads": 1, "d_ff": 2,
+            "relative_attention_num_buckets": 2, "precision": "fp32", "max_cache_length": 4,
+            "decoder_engine_layout": "single", "tensor_parallel_size": 1, "tensor_parallel_mode": "single",
+        }
+        tokenizer = {
+            "model": {"type": "Unigram", "unk_id": 0, "vocab": [["<unk>", 0], ["</s>", 0], ["▁a", -1], ["b", -1]]},
+            "added_tokens": [{"id": 1, "content": "</s>", "special": True}],
+        }
+        sections = {
+            "encoder.plan": b"encoder", "engine.plan": b"decoder",
+            "runtime.json": json.dumps(runtime).encode(), "tokenizer.json": json.dumps(tokenizer).encode(),
+        }
+        header = {"format": 1, "family": "mt5", "backend": "mt5_test", "task": "conditional_text_generation", "sections": {}}
+        payload = bytearray()
+        for name, data in sections.items():
+            header["sections"][name] = {"offset": len(payload), "length": len(data)}
+            payload.extend(data)
+        metadata = json.dumps(header).encode()
+        bundle = root / "mt5.bundle"
+        bundle.write_bytes(b"BUNDLE\x01\x00" + struct.pack("<Q", len(metadata)) + metadata + payload)
+        env = {**os.environ, "LD_PRELOAD": str(backend), "CUDA_VISIBLE_DEVICES": ""}
+        # Text and already-tokenized sources must send the same encoder IDs.
+        for client, source in [(c_client, "a"), (cpp_client, "[2]"), (cpp_client, "[2,1]")]:
+            for limit, expected in [("1", b"3\nb"), ("4", b"3 1\nb")]:
+                run = subprocess.run([client, bundle, root, source, limit], env=env,
+                                     capture_output=True, check=True, timeout=10)
+                assert run.stdout == expected, (run.stdout, expected)
+        for options, expected in [
+            (["default"], b"3 1\nb"),  # min(128, 4), stopped by the checkpoint EOS.
+            (["0"], b"3 1\nb"),        # The native nonpositive default sentinel.
+            (["4", "3"], b"3\nb"),    # Override only the target EOS.
+        ]:
+            run = subprocess.run([cpp_client, bundle, root, "[2]", *options], env=env,
+                                 capture_output=True, check=True, timeout=10)
+            assert run.stdout == expected, (run.stdout, expected)
+
+
+if __name__ == "__main__":
+    main()

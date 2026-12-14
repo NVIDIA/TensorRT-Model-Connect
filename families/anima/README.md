@@ -13,12 +13,15 @@ text encoders directly. Overlong inputs fail explicitly.
 
 ```bash
 python -m tensorrt_model_connect build CHECKPOINT -o anima.bundle \
-  --family anima --task image_generation --precision fp32 \
+  --family anima --task text_to_image --precision fp32 \
   --image-height 64 --image-width 64 --max-sequence-length 64
 trtmc generate-image anima.bundle --prompt 'a red house in a green field' \
   --num-steps 4 --guidance-scale 4 --seed 417 --output image.png
 pytest families/anima/tests --e2e-model anima
 ```
+
+Rebuild legacy `image_generation` bundles for the `text_to_image` v1.0 Task.
+C11 and C++17 callers may pass initial latents as a typed request input.
 
 Native seeded generation produces reproducible Gaussian initial latents. Supply
 1024 finite float32 values with `--initial-latents-raw` to replay the same latent

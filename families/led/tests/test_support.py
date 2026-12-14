@@ -10,5 +10,5 @@ def test_led_owner():
                              model_index={})
     family, support = resolve_family(metadata)
     assert family == "led"
-    assert support.default_task == "text_generation"
+    assert support.default_task == "conditional_text_generation"
     assert describe(ModelMetadata(config={"model_type": "bart"}, model_index={})) is None

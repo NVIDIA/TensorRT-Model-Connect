@@ -16,7 +16,7 @@ def test_unsupported_profiles(tmp_path):
             model_dir=tmp_path,
             output_path=tmp_path / "model.bundle",
             family="granite_speech_plus",
-            task="transcription",
+            task="speech_transcription",
             precision="fp32",
         )
         args.update(extra)
