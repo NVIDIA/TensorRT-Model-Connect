@@ -27,6 +27,7 @@ class TestTokenizer final : public trtmc::ITokenizer {
   public:
     mutable std::string last_text;
     std::vector<int32_t> encode(const std::string& text) const override {
+        require(text.size() <= 256 * 1024, "oversized prefix reached the tokenizer");
         last_text = text;
         return {2, 3};
     }
@@ -214,6 +215,12 @@ void exercise(bool graphs) {
     const trtmc::internal::ConfigEntry controls[] = {
         {"max_new_tokens", int64_t{2}}, {"temperature", 0.0}, {"seed", int64_t{42}}};
     const std::vector<int32_t> prefix{2, 3};
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)task.run({std::string_view{oversized}}, controls);
+        throw std::runtime_error("oversized text reached the model");
+    } catch (const std::invalid_argument&) {
+    }
     const trtmc::internal::ConfigEntry defaults[] = {{"max_new_tokens", std::int64_t{0}},
                                                      {"eos_token_id", std::int64_t{-5}}};
     const auto default_result = task.run({std::string_view{"prompt"}}, {});
@@ -245,7 +252,8 @@ void exercise(bool graphs) {
          {trtmc::internal::ConfigEntry{"eos_token_id", int64_t{kVocabulary}},
           trtmc::internal::ConfigEntry{"top_p", 1e-100},
           trtmc::internal::ConfigEntry{"seed", int64_t{INT32_MAX} + 1},
-          trtmc::internal::ConfigEntry{"generation_mode", std::string_view("diffusion")}}) {
+          trtmc::internal::ConfigEntry{"generation_mode", std::string_view("diffusion")},
+          trtmc::internal::ConfigEntry{"generation_mode", std::string_view{oversized}}}) {
         try {
             (void)task.run({std::string_view("prompt")}, {&entry, 1});
             throw std::runtime_error("accepted invalid InternLM configuration");

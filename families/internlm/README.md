@@ -2,6 +2,8 @@
 
 InternLM exposes `text_continuation` v1.0 for raw UTF-8 text, a single user prompt rendered with a recognized bundle chat template, or pretokenized prefixes. C11 and C++17 callers receive the generated token IDs and decoded continuation. A token-ID request supplies the already rendered prefix. The family keeps the existing 128-token default, EOS override, sampling controls and optional boxed-answer stopping. The runtime accepts earlier `text_generation` bundles as well as newly built `text_continuation` bundles.
 
+Raw UTF-8 prefixes are limited to 256 KiB before tokenization. The bundle’s token capacity applies after prompt formatting and tokenization.
+
 This family builds InternLM2 decoders for `text_continuation` with pre-RMSNorm, a
 fused group-interleaved `wqkv` projection (split into q, k and v at load),
 SwiGLU MLP, RoPE and GQA. The manifests cover

@@ -64,8 +64,10 @@ inline TextGenerationConfig generation_config(internal::ConfigView options, int3
     config.eos_token_id = integer("eos_token_id");
     if (config.eos_token_id >= vocabulary)
         throw internal::ConfigError("internlm EOS token is outside the model vocabulary");
-    config.text_generation_mode =
-        *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
+    if (mode.size() > std::string_view{"autoregressive"}.size())
+        throw internal::ConfigError("internlm unsupported generation mode");
+    config.text_generation_mode = mode;
     config.use_chat_template = flag("use_chat_template");
     config.enable_thinking = flag("enable_thinking");
     config.stop_on_boxed_answer = flag("stop_on_boxed_answer");
