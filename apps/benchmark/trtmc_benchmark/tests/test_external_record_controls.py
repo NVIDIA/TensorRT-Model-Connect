@@ -331,3 +331,31 @@ def test_single_video_rejects_batch_seeds_instead_of_using_a_template_seed(tmp_p
     assert supplied["request"]["seed"] == 0
     assert supplied["sources"]["seed"].startswith("data file ")
     assert omitted["request"]["seed"] == 12
+
+
+@pytest.mark.parametrize("task", ["image_generation", "image_generation_batch", "initial_image_text_to_video"])
+@pytest.mark.parametrize("has_defaults", [False, True])
+def test_legacy_image_controls_keep_numeric_types_through_overrides(tmp_path, capsys, task, has_defaults):
+    inputs = {"batch_prompts": ["hello"]} if task == "image_generation_batch" else {}
+    case = {"name": "sample", "prompt": "hello", "inputs": inputs}
+    values = {"seed": 7, "height": 16, "width": 32, "guidance_scale": 2.5, "cfg_scale": 1.25, "num_steps": 8}
+    if has_defaults:
+        case.update(dict.fromkeys(values, 1))
+    row = {key: str(value) for key, value in values.items()}
+    resolved = resolve_records(tmp_path, capsys, task, [case], [row],
+                               "--set", "request.seed=12", "--sweep", "request.width=48,64")
+    for item in resolved:
+        for name, expected in values.items():
+            assert item["request"][name] == expected
+            assert type(item["request"][name]) is type(expected)
+            assert item["sources"][name].startswith("data file ")
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("seed", False), ("height", 1.5), ("width", None), ("guidance_scale", "nan"), ("cfg_scale", []),
+])
+def test_bad_legacy_image_controls_are_reported_at_resolution(tmp_path, capsys, name, value):
+    with pytest.raises(SystemExit):
+        resolve_records(tmp_path, capsys, "image_generation",
+                        [{"name": "sample", "prompt": "hello"}], [{name: value}])
+    assert name in capsys.readouterr().err

@@ -1368,6 +1368,26 @@ def _text_controls(case: Mapping[str, Any], *, include_defaults: bool) -> dict[s
     return request
 
 
+def _image_control(case: Mapping[str, Any], name: str, default: int | float, *aliases: str) -> int | float:
+    fallback = _inputs(case).get(name, default) if name in {"guidance_scale", "cfg_scale"} else default
+    value = _record_value(case, name, *aliases, default=case.get(name, fallback))
+    if isinstance(default, int):
+        if type(value) in (str, int):
+            try:
+                return int(value)
+            except ValueError:
+                pass
+        raise BenchmarkError(f"{name} must be an integer")
+    if type(value) in (str, int, float):
+        try:
+            number = float(value)
+            if math.isfinite(number):
+                return number
+        except (ValueError, OverflowError):
+            pass
+    raise BenchmarkError(f"{name} must be a finite number")
+
+
 def _image_generation_request(task: str, case: Mapping[str, Any], root: Path, *, image_only: bool = False) -> dict[str, Any]:
     inputs = _inputs(case)
     prompts = inputs.get("batch_prompts")
@@ -1386,16 +1406,16 @@ def _image_generation_request(task: str, case: Mapping[str, Any], root: Path, *,
     if step_source is case:
         steps = int(case.get("num_inference_steps", inputs.get("num_sampling_steps", -1)))
     else:
-        steps = _explicit(step_source, *_MEDIA_STEP_SOURCES)
+        steps = _image_control(case, "num_steps", -1, "num_sampling_steps", "num_inference_steps")
     request: dict[str, Any] = {
         "prompt": prompt_value,
         "negative_prompt": str(case.get("negative_prompt", "")),
-        "seed": int(case.get("seed", -1)),
+        "seed": _image_control(case, "seed", -1),
         "num_steps": steps,
-        "guidance_scale": float(case.get("guidance_scale", inputs.get("guidance_scale", -1.0))),
-        "cfg_scale": float(case.get("cfg_scale", inputs.get("cfg_scale", -1.0))),
-        "height": int(case.get("height", 0)),
-        "width": int(case.get("width", 0)),
+        "guidance_scale": _image_control(case, "guidance_scale", -1.0),
+        "cfg_scale": _image_control(case, "cfg_scale", -1.0),
+        "height": _image_control(case, "height", 0),
+        "width": _image_control(case, "width", 0),
         "batch_size": len(prompt_value) if isinstance(prompt_value, list) else 1,
     }
     if task == "image_edit":
@@ -1444,6 +1464,10 @@ def _initial_image_video_request(case: Mapping[str, Any], root: Path) -> dict[st
             request[name] = base[name]
     if base["guidance_scale"] >= 0:
         request["guidance_scale"] = base["guidance_scale"]
+    if isinstance(case, ExternalRecordCase):
+        # Keep explicit sentinels and unsupported controls for native Task validation.
+        for name in case.record.keys() & {"seed", "height", "width", "guidance_scale", "cfg_scale"}:
+            request[name] = base[name]
     if _explicit(case, "image_path", "test_image", "image") is not _MISSING:
         request["image_path"] = _image_path(case, root)
     return request
