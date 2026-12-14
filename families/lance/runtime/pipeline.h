@@ -91,6 +91,26 @@ class LancePipeline final : public ITextGeneration,
     std::unique_ptr<LanceInferenceState> state_;
     double last_setup_ms_{0.0};
     LanceConfig config_;
+    const internal::ConfigField fields_[10] = {
+        {"max_new_tokens", internal::ConfigKind::I64, std::int64_t{config_.prefill_max_length},
+         "Defaults to the bundle's prefill limit. Explicit nonpositive values select 128."},
+        {"temperature", internal::ConfigKind::F64, 1.0, "Nonnegative native sampling temperature."},
+        {"top_k", internal::ConfigKind::I64, std::int64_t{1},
+         "Top-k sampling cutoff. Nonpositive values leave the vocabulary unrestricted when "
+         "sampling."},
+        {"top_p", internal::ConfigKind::F64, 1.0, "Nucleus sampling cutoff."},
+        {"min_p", internal::ConfigKind::F64, 0.0, "Minimum relative token probability."},
+        {"seed", internal::ConfigKind::I64, std::int64_t{-1},
+         "Native sampler seed. Negative selects the default."},
+        {"eos_token_id", internal::ConfigKind::I64, std::int64_t{-1},
+         "Override the checkpoint end token. Negative selects the checkpoint default."},
+        {"generation_mode", internal::ConfigKind::String, std::string_view("auto"),
+         "Autoregressive decoding (auto, raw, ar, autoregressive)."},
+        {"repetition_penalty", internal::ConfigKind::F64, 1.0,
+         "Accepted for compatibility. This native sampler does not apply a repetition penalty."},
+        {"use_chat_template", internal::ConfigKind::Bool, false,
+         "Require false for raw text. The image Task uses the bundle's image prompt."},
+    };
     LancePreprocessConfig vl_preprocess_;
     cudaStream_t stream_;
     std::shared_ptr<ITokenizer> tokenizer_;

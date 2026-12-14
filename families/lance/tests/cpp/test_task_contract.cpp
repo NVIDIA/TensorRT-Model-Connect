@@ -245,6 +245,10 @@ void exercise() {
           "task inventory");
     auto& visual = *static_cast<Visual*>(bindings[0].implementation);
     auto& text = *static_cast<Text*>(bindings[1].implementation);
+    for (const auto& binding : bindings)
+        check(internal::config_get<std::int64_t>({}, binding.fields, "max_new_tokens") ==
+                  config.prefill_max_length,
+              "server must see the bundle's token budget");
     const auto simple = text.run({std::string_view{"prefix"}}, {});
     check(simple.token_ids == std::vector<std::int32_t>{4} && simple.text == "4" && !encoder->calls,
           "text-only path or bundled EOS");
@@ -286,6 +290,23 @@ void exercise() {
         internal::ImageView{vals.data(), sizeof(vals), 2, 2, 3, internal::ImageFormat::Float32};
     reject();
     parts[0] = image;
+    std::vector<float> wide(8193 * 3, 0.5F);
+    parts[0] = internal::ImageView{wide.data(), wide.size() * sizeof(float),   1, 8193,
+                                   3,           internal::ImageFormat::Float32};
+    reject();
+    parts[0] = image;
+    const internal::ConfigEntry chat{"use_chat_template", true};
+    try {
+        (void)text.run({std::string_view{"prefix"}}, {&chat, 1});
+        throw std::runtime_error("unexpected chat formatting");
+    } catch (const internal::ConfigError&) {
+    }
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)text.run({std::string_view{oversized}}, {});
+        throw std::runtime_error("oversized input reached the decoder");
+    } catch (const internal::ConfigError&) {
+    }
     const internal::ConfigEntry too_large{"max_new_tokens", std::int64_t{INT64_MAX}};
     reject({&too_large, 1});
     alignas(int32_t) unsigned char storage[sizeof(int32_t) + 1]{};
@@ -316,6 +337,9 @@ void exercise() {
     check(text.run({Span<const int32_t>{raw}}, {}).token_ids == simple.token_ids &&
               encoder->calls == 1,
           "text request after image state");
+    const internal::ConfigEntry server{"use_chat_template", false};
+    check(text.run({std::string_view{"prefix"}}, {&server, 1}).token_ids == simple.token_ids,
+          "raw completion server default changed generation");
     const internal::ConfigEntry ar[] = {{"generation_mode", std::string_view{"autoregressive"}},
                                         {"repetition_penalty", 1.2},
                                         {"max_new_tokens", std::int64_t{INT32_MAX}}};

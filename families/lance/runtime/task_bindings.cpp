@@ -12,28 +12,8 @@
 namespace trtmc {
 namespace {
 
-using internal::ConfigKind;
-const internal::ConfigField fields[] = {
-    {"max_new_tokens", ConfigKind::I64, std::nullopt,
-     "Defaults to 128 for image prompts or the text profile length for continuation. Nonpositive "
-     "values select 128."},
-    {"temperature", ConfigKind::F64, 1.0, "Nonnegative native sampling temperature."},
-    {"top_k", ConfigKind::I64, std::int64_t{1},
-     "Top-k sampling cutoff. Nonpositive values leave the vocabulary unrestricted when sampling."},
-    {"top_p", ConfigKind::F64, 1.0, "Nucleus sampling cutoff."},
-    {"min_p", ConfigKind::F64, 0.0, "Minimum relative token probability."},
-    {"seed", ConfigKind::I64, std::int64_t{-1},
-     "Native sampler seed. Negative selects the default."},
-    {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
-     "Override the checkpoint end token. Negative selects the checkpoint default."},
-    {"generation_mode", ConfigKind::String, std::string_view("auto"),
-     "Autoregressive decoding (auto, raw, ar, autoregressive)."},
-    {"repetition_penalty", ConfigKind::F64, 1.0,
-     "Accepted for compatibility. This native sampler does not apply a repetition penalty."},
-};
-
 TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
-                              int32_t default_budget) {
+                              Span<const internal::ConfigField> fields) {
     internal::validate_config(fields, options);
     const auto integer = [&](std::string_view name, int32_t fallback = 0) {
         const auto value = internal::config_get<int64_t>(options, fields, name).value_or(fallback);
@@ -51,7 +31,9 @@ TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
         return single;
     };
     TextGenerationConfig cfg;
-    cfg.max_new_tokens = integer("max_new_tokens", default_budget);
+    if (*internal::config_get<bool>(options, fields, "use_chat_template"))
+        throw internal::ConfigError("Lance cannot apply a chat template to a raw prefix");
+    cfg.max_new_tokens = integer("max_new_tokens");
     cfg.eos_token_id = integer("eos_token_id");
     if (cfg.eos_token_id >= vocabulary)
         throw internal::ConfigError("EOS token is outside the vocabulary");
@@ -73,12 +55,14 @@ TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
 std::vector<internal::TaskInstance> LancePipeline::task_bindings() {
     std::vector<internal::TaskInstance> bindings;
     if (vision_encoder_)
-        bindings.push_back(internal::bind<internal::IImagesTextToText>(*this, fields));
-    bindings.push_back(internal::bind<internal::ITextContinuation>(*this, fields));
+        bindings.push_back(internal::bind<internal::IImagesTextToText>(*this, fields_));
+    bindings.push_back(internal::bind<internal::ITextContinuation>(*this, fields_));
     return bindings;
 }
 
 void LancePipeline::validate_text_size(std::size_t bytes) const {
+    if (bytes > 256 * 1024)
+        throw internal::ConfigError("Lance text exceeds 256 KiB");
     const auto width = tokenizer_ ? tokenizer_->max_input_bytes_per_token() : 0;
     const auto capacity = state_->max_length();
     if (width && bytes && capacity >= 0 &&
@@ -98,7 +82,7 @@ void LancePipeline::validate_prefix(const std::vector<int32_t>& ids) const {
 
 TextResult LancePipeline::run(const internal::TextContinuationRequest& request,
                               internal::ConfigView options) {
-    const auto cfg = controls(options, config_.vocab_size, config_.prefill_max_length);
+    const auto cfg = controls(options, config_.vocab_size, fields_);
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
         if (!text->empty() && !text->data())
             throw std::invalid_argument("Lance prefix text is missing");
@@ -130,10 +114,11 @@ TextResult LancePipeline::run(const internal::ImagesTextToTextRequest& request,
     const auto* image = std::get_if<internal::ImageView>(&parts[0]);
     const auto* text = std::get_if<internal::TextPartView>(&parts[1]);
     if (!image || !text || (!text->text.empty() && !text->text.data()) || !image->data ||
-        !image->width || !image->height || image->channels != 3 || image->width > INT32_MAX / 3 ||
-        image->height > INT32_MAX || image->height > PTRDIFF_MAX / image->width / 3)
-        throw std::invalid_argument("Lance requires packed RGB and a text instruction");
-    const auto cfg = controls(options, config_.vocab_size, 128);
+        !image->width || !image->height || image->channels != 3 || image->width > 8192 ||
+        image->height > 8192)
+        throw std::invalid_argument(
+            "Lance requires packed RGB up to 8192 pixels per side and a text instruction");
+    const auto cfg = controls(options, config_.vocab_size, fields_);
     if (!vision_encoder_ || !tokenizer_)
         throw std::runtime_error(
             "Lance image understanding requires the vision encoder and tokenizer");
