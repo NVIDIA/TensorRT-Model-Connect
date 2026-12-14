@@ -242,3 +242,34 @@ def test_explicit_video_steps_reach_worker_before_cli_or_sweep(tmp_path, capsys,
                            "--set", "request.num_steps=15", "--sweep", "request.num_steps=3,8")
     assert [r["request"]["num_steps"] for r in runs] == [-1, 0, 4, 3, -1, 0, 4, 8]
     assert all(runs[i]["sources"]["num_steps"].startswith("data file ") for i in (0, 1, 2, 4, 5, 6))
+
+
+@pytest.mark.parametrize(("task", "bad"), [
+    ("document_words_to_token_features", {"words": []}),
+    ("document_words_to_token_features", {"words": None}),
+    ("image_trimap_to_alpha", {"trimap_path": None}),
+    ("image_trimap_to_alpha", {"trimap": ""}),
+    ("image_text_to_points", {"prompt": 3}),
+    ("text_image_to_relevance", {"queries": ["cat"], "query": "dog"}),
+])
+def test_explicit_invalid_record_never_becomes_a_template_input(tmp_path, task, bad):
+    from trtmc_benchmark.task_adapters import ExternalRecordCase, resolve_task_case
+    from trtmc_benchmark.types import BenchmarkError
+
+    (tmp_path / "example.png").touch()
+    case = ExternalRecordCase({"image_path": "example.png"}, bad)
+    with pytest.raises(BenchmarkError):
+        resolve_task_case(task, case, tmp_path)
+
+
+def test_relevance_record_owns_the_resolved_query_array(tmp_path, capsys):
+    image = tmp_path / "sample.png"
+    image.touch()
+    cases = [{"name": "case", "image_path": str(image), "queries": ["template"]}]
+    rows = [{"query": "row"}, {"query": "positive", "negative_query": "negative"}]
+    resolved = resolve_records(tmp_path, capsys, "text_image_to_relevance", cases, rows,
+                               "--set", 'request.queries=["cli"]')
+    assert [row["request"]["queries"] for row in resolved] == [["row"], ["positive", "negative"]]
+    for item in resolved:
+        assert item["sources"]["queries"].startswith("data file ")
+        assert "query" not in item["request"] and "negative_query" not in item["request"]

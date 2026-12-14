@@ -380,10 +380,13 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         }
     if task == "text_image_to_relevance":
         # Every query of the case against the one image: a zero-shot choice scores one image against each class.
-        queries = _explicit(case, "queries")
+        source = _operand_source(case, "queries", "queries", "query", "negative_query")
+        queries = _explicit(source, "queries")
         if queries is _MISSING:
-            queries = [value for value in (_explicit(case, "query"), _explicit(case, "negative_query"))
+            queries = [value for value in (_explicit(source, "query"), _explicit(source, "negative_query"))
                        if value is not _MISSING]
+        elif any(_explicit(source, name) is not _MISSING for name in ("query", "negative_query")):
+            raise BenchmarkError("supply either queries or individual relevance queries")
         if not isinstance(queries, list) or not queries or not all(isinstance(q, str) and q for q in queries):
             raise BenchmarkError("relevance requires a query (and optional negative_query) or a queries array")
         return {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image"),
@@ -1140,7 +1143,9 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
     elif task == "document_words_to_token_features":
         request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
         words = _explicit(case, "words")
-        if isinstance(words, list) and words:
+        if words is not _MISSING:
+            if not isinstance(words, list) or not words:
+                raise BenchmarkError("document words must be a nonempty list")
             request["words"] = words
             _copy_explicit(request, case, "normalized_boxes")
         else:
@@ -1157,16 +1162,17 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
         request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
         if task == "image_trimap_to_alpha":
             trimap = _explicit(case, "trimap_path", "trimap")
-            if isinstance(trimap, str) and trimap:
+            if trimap is not _MISSING:
+                if not isinstance(trimap, str) or not trimap:
+                    raise BenchmarkError("trimap must be a nonempty path")
                 request["trimap_path"] = str(_asset(trimap, root))
         elif task == "image_state_to_action_chunk":
             request["state_path"] = _semantic_asset(case, root, "state_path", "state")
         elif task == "image_text_to_points":
             prompt = _explicit(case, "prompt", "test_prompt", "query")
-            if isinstance(prompt, str):
-                request["prompt"] = prompt
-            else:
-                request["prompt"] = ""
+            if prompt is not _MISSING and not isinstance(prompt, str):
+                raise BenchmarkError("point detection requires a string prompt")
+            request["prompt"] = "" if prompt is _MISSING else prompt
         elif task in {"image_points_to_masks", "image_text_to_instance_masks",
                       "image_text_to_boxes"}:
             prompt = _explicit(case, "prompt", "test_prompt", "source_text", "prompt_file", "prompt_repeat")
