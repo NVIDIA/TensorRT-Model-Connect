@@ -1418,6 +1418,15 @@ def _image_generation_request(task: str, case: Mapping[str, Any], root: Path, *,
         "width": _image_control(case, "width", 0),
         "batch_size": len(prompt_value) if isinstance(prompt_value, list) else 1,
     }
+    if task != "initial_image_text_to_video":
+        # The legacy image worker reads int32 and float controls. Semantic
+        # video uses the selected Task's own configuration types instead.
+        for name in ("seed", "height", "width", "num_steps"):
+            if not -(1 << 31) <= request[name] < (1 << 31):
+                raise BenchmarkError(f"{name} must fit a signed 32-bit integer")
+        for name in ("guidance_scale", "cfg_scale"):
+            if abs(request[name]) > float.fromhex("0x1.fffffep+127"):
+                raise BenchmarkError(f"{name} exceeds the float32 range")
     if task == "image_edit":
         request["image_path"] = _image_path(case, root)
     seeds = _record_value(case, "seeds", "batch_seeds", default=inputs.get("batch_seeds", _MISSING))
@@ -1445,7 +1454,7 @@ def _initial_image_video_request(case: Mapping[str, Any], root: Path) -> dict[st
     )
     if _explicit(case, "seeds", "batch_seeds") is not _MISSING:
         raise BenchmarkError("initial_image_text_to_video accepts a single seed, not a batch of seeds")
-    base = _image_generation_request("image_generation", case, root, image_only=not stated)
+    base = _image_generation_request("initial_image_text_to_video", case, root, image_only=not stated)
     request: dict[str, Any] = {"prompt": base["prompt"]}
     if base["negative_prompt"]:
         request["negative_prompt"] = base["negative_prompt"]

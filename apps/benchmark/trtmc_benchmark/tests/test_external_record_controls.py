@@ -353,6 +353,7 @@ def test_legacy_image_controls_keep_numeric_types_through_overrides(tmp_path, ca
 
 @pytest.mark.parametrize(("name", "value"), [
     ("seed", False), ("height", 1.5), ("width", None), ("guidance_scale", "nan"), ("cfg_scale", []),
+    ("seed", "4294967303"), ("height", -2**31 - 1), ("num_steps", 2**31), ("cfg_scale", "1e100"),
 ])
 def test_bad_legacy_image_controls_are_reported_at_resolution(tmp_path, capsys, name, value):
     with pytest.raises(SystemExit):
@@ -378,3 +379,9 @@ def test_zero_dimensions_from_a_record_are_not_replaced_by_the_build_profile(tmp
     assert row.sources["height"] == row.sources["width"] == "external record"
     inherited = resolve_case(model, bundle, case_name="case", external_request={})
     assert (inherited.request["height"], inherited.request["width"]) == (320, 576)
+
+
+def test_video_preserves_seed_outside_the_legacy_image_range(tmp_path, capsys):
+    video, = resolve_records(tmp_path, capsys, "initial_image_text_to_video",
+                             [{"name": "clip", "initial_image": True}], [{"seed": "4294967295"}])
+    assert video["request"]["seed"] == 2**32 - 1
