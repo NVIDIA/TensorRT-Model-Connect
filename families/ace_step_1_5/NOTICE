@@ -1,0 +1,68 @@
+Third-party notices for families/ace_step_1_5:
+
+1. SplitMix64 (runtime/sampling.h, tests/test_e2e.py)
+   The SplitMix64 pseudorandom step follows the public-domain reference by
+   Sebastiano Vigna (2015), dedicated to the public domain under CC0 1.0:
+   https://prng.di.unimi.it/splitmix64.c
+
+2. Qwen3 pre-tokenizer regular expression (runtime/bpe_tokenizer.cpp, tokenizer_layout.py)
+   The Split pattern constant matches the ByteLevel BPE pre-tokenizer layout
+   published with Qwen/Qwen3-Embedding-0.6B (Apache License, Version 2.0,
+   https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) and Hugging Face
+   transformers (src/transformers/convert_slow_tokenizer.py, Apache License,
+   Version 2.0, https://github.com/huggingface/transformers).
+
+3. ACE-Step 1.5 instruction and caption prompt template (runtime/sampling.h, tests/test_e2e.py)
+   The conditioning instruction and caption metadata prompt template follow
+   ACE-Music/ACE-Step-1.5 (https://github.com/ACE-Music/ACE-Step-1.5, MIT License):
+   - Default instruction string ("Fill the audio semantic mask based on the given
+     conditions:") and section template ("# Instruction\n...\n\n# Caption\n...\n\n"
+     "# Metas\n...\n<|endoftext|>\n"): acestep/constants.py
+     (https://github.com/ACE-Music/ACE-Step-1.5/blob/main/acestep/constants.py).
+   - Metadata block fields ("- bpm", "- timesignature", "- keyscale", "- duration"):
+     acestep/handler.py
+     (https://github.com/ACE-Music/ACE-Step-1.5/blob/main/acestep/handler.py).
+   - Upstream license:
+     https://github.com/ACE-Music/ACE-Step-1.5/blob/main/LICENSE
+
+   MIT License
+
+   Copyright (c) 2026 ACEStep
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+4. ACE-Step 1.5 eager reference (tests/reference/)
+   The configuration and model in tests/reference/ are derived from the
+   ACE-Music/Ace-Step1.5 checkpoint repository at immutable revision
+   19671f406d603126926c1b7e2adc169acbcade22, under the Apache License, Version 2.0.
+
+   Configuration (Copyright 2024 The Qwen team, Alibaba Group and the HuggingFace Inc. team):
+   https://huggingface.co/ACE-Music/Ace-Step1.5/blob/19671f406d603126926c1b7e2adc169acbcade22/acestep-v15-turbo/configuration_acestep_v15.py
+
+   Model (Copyright 2025 The ACESTEO Team):
+   https://huggingface.co/ACE-Music/Ace-Step1.5/blob/19671f406d603126926c1b7e2adc169acbcade22/acestep-v15-turbo/modeling_acestep_v15_turbo.py
+
+   Upstream license:
+   https://huggingface.co/ACE-Music/Ace-Step1.5/blob/19671f406d603126926c1b7e2adc169acbcade22/LICENSE
+
+   Local modifications: added repository SPDX headers, omitted the standalone
+   test_forward / __main__ smoke script, replaced the unused ResidualFSQ import
+   with a shape-compatible guard stub that raises if called during text-to-music
+   reference evaluation, translated non-English comments to English, and formatted
+   to satisfy repository linting. The project root LICENSE contains Apache License 2.0.
