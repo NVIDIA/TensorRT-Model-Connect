@@ -215,6 +215,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             )
         )
+        inspect = [str(binary), "inspect", str(bundle)]
+        header = json.loads(subprocess.run(inspect, check=True, capture_output=True, text=True,
+                                           timeout=60).stdout)
+        record_evidence("commands", {"argv": inspect})
+        assert header["family"] == MANIFEST["family"]
+        assert header["task"] == MANIFEST["task"] == "audio_to_codec_tokens"
     requests = []
     for i, values in enumerate(audio):
         path = tmp_path / f"input-{i}.f32"
