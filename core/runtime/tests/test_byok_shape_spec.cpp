@@ -123,6 +123,24 @@ nvinfer1::IPluginV2Ext* create(const std::string& spec, bool terminated = false)
     return plugin;
 }
 
+void test_onnx_char_terminators(const std::string& spec) {
+    auto* plugin = create(spec);
+    auto* from_onnx = create(spec, true);
+    check(plugin != nullptr, "direct CHAR fields accepted");
+    check(from_onnx != nullptr, "ONNX CHAR terminators accepted");
+    if (plugin != nullptr && from_onnx != nullptr) {
+        std::vector<char> direct(plugin->getSerializationSize());
+        std::vector<char> onnx(from_onnx->getSerializationSize());
+        plugin->serialize(direct.data());
+        from_onnx->serialize(onnx.data());
+        check(onnx == direct, "ONNX CHAR terminators are excluded from serialized fields");
+    }
+    if (from_onnx != nullptr)
+        from_onnx->destroy();
+    if (plugin != nullptr)
+        plugin->destroy();
+}
+
 void require_rejected(const std::string& spec, const char* name) {
     auto* plugin = create(spec);
     check(plugin == nullptr, name);
@@ -143,17 +161,7 @@ int main(int argc, char** argv) {
         R"({"num_inputs":1,"num_outputs":1,"outputs":[{"dims":"same_as_input_0","dtype":"float32"}],"workspace_bytes":0})";
     auto* plugin = create(valid);
     check(plugin != nullptr, "valid shape spec accepted");
-    auto* onnx_plugin = create(valid, true);
-    check(onnx_plugin != nullptr, "ONNX CHAR terminators accepted");
-    if (plugin != nullptr && onnx_plugin != nullptr) {
-        std::vector<char> direct(plugin->getSerializationSize());
-        std::vector<char> onnx(onnx_plugin->getSerializationSize());
-        plugin->serialize(direct.data());
-        onnx_plugin->serialize(onnx.data());
-        check(onnx == direct, "ONNX CHAR terminators are excluded from serialized fields");
-    }
-    if (onnx_plugin != nullptr)
-        onnx_plugin->destroy();
+    test_onnx_char_terminators(valid);
     if (plugin != nullptr) {
         const nvinfer1::DataType half_input[] = {nvinfer1::DataType::kHALF};
         check(plugin->getOutputDataType(0, half_input, 1) == nvinfer1::DataType::kFLOAT,
