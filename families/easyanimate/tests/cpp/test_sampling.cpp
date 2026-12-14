@@ -29,8 +29,8 @@ int main() {
       ]},
       "decoder": {"type": "ByteLevel"}
     })json";
-    const auto tokenizer = trtmc::easyanimate::CreateBpeTokenizer(
-        tokenizer_json.data(), tokenizer_json.size(), false);
+    const auto tokenizer =
+        trtmc::easyanimate::CreateBpeTokenizer(tokenizer_json.data(), tokenizer_json.size(), false);
     if (tokenizer->encode("lake\t}\n") != std::vector<int32_t>{1, 2, 3, 4, 5, 9})
         return 1;
 
