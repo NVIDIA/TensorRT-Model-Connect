@@ -98,7 +98,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path, pytestconfig):
         for raw in pytestconfig.getoption(option, default=[]) or []
         for value in raw.split(",")
     }
-    if not selected.intersection({"florence2", case_name}):
+    if not selected.intersection({MANIFEST["family"], MANIFEST["name"], case_name}):
         pytest.skip("The official Florence-2 checkpoint test requires explicit selection")
     from huggingface_hub import snapshot_download
 
