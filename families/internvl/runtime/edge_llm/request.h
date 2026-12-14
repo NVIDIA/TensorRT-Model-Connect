@@ -33,7 +33,8 @@ inline void validate_borrowed_text(std::string_view value, bool image) {
 // Edge replaces one image placeholder with the visual rows and two delimiter tokens.
 inline bool image_profile_fits(int formatted, int visual, int input_limit, int capacity) {
     const auto minimum = int64_t{formatted} + visual + 1;
-    return formatted > 0 && visual > 0 && minimum <= input_limit && minimum < capacity;
+    return formatted > 0 && visual > 0 && minimum <= input_limit &&
+           minimum + kDecodeHeadroom < capacity;
 }
 
 inline bool input_too_long(std::string_view message) {

@@ -273,7 +273,7 @@ def sequence_limit(request, maximum: int, modern: bool) -> int:
     if limit is None:
         default = 256 if request.task == "text_continuation" else (4096 if modern else 384)
         limit = min(maximum, default)
-    if type(limit) is not int or not 1 < limit <= maximum:
+    if type(limit) is not int or not 2 < limit <= maximum:
         raise ValueError("Invalid InternVL Edge sequence capacity")
     return limit
 
@@ -378,10 +378,11 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path) -> 
     min_image_tokens, max_image_tokens, per_image_tokens = _visual_profile(
         checkpoint_input, limit, modern
     )
-    if request.task == "images_text_to_text" and _minimum_visual_input(
-        checkpoint_input, min_image_tokens
-    ) >= limit:
-        raise ValueError("InternVL Edge needs room for a framed image and a generated token")
+    # The plain Edge decoder reserves one additional KV row for its next step.
+    if request.task == "images_text_to_text":
+        minimum = _minimum_visual_input(checkpoint_input, min_image_tokens)
+        if minimum + 2 > limit:
+            raise ValueError("InternVL Edge needs a framed image, an output token and a spare KV row")
     engine = staging / "edge_llm/engine"
     if onnx_flow:
         onnx = staging / "onnx"
@@ -535,7 +536,6 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path) -> 
         "component_weight_formats": {"llm": weight_format, "visual": "fp16"},
         **({"int4_gemm_plugin_version": plugin_version} if plugin_version is not None else {}),
         "visual_image_tokens": 256,
-        "visual_min_image_tokens": min_image_tokens,
         "visual_max_image_tokens": max_image_tokens,
         "visual_max_tokens_per_image": per_image_tokens,
         "max_sequence_length": limit,

@@ -16,10 +16,12 @@
 #include <dlfcn.h>
 #ifdef TRTMC_INTERNVL_EDGE_012
 #include <tensorrt_edgellm/common/trtInterop.h>
+#include <tensorrt_edgellm/multimodal/common/imageUtils.h>
 #include <tensorrt_edgellm/runtime/llmInferenceRuntime.h>
 #include <tensorrt_edgellm/runtime/streaming.h>
 #else
 #include <edgellm/cpp/common/logger.h>
+#include <edgellm/cpp/multimodal/common/imageUtils.h>
 #include <edgellm/cpp/runtime/llmInferenceRuntime.h>
 #include <edgellm/cpp/runtime/streaming.h>
 #endif
@@ -207,18 +209,20 @@ class EdgeTask final : public ITextGeneration,
           capacity_(capacity), input_limit_(limit), vocabulary_(vocabulary),
           primary_(bundle.info().task) {
         validate_bundle_tokenizer(bundle);
-        const auto minimum = marker.contains("visual_min_image_tokens")
-                                 ? positive_integer(marker, "visual_min_image_tokens")
-                                 : 256;
-        if (minimum < 256 || minimum % 256 != 0)
+        const auto bytes = bundle.read_section("edge_llm/engine/visual/config.json");
+        const auto visual = nlohmann::json::parse(bytes.begin(), bytes.end()).at("builder_config");
+        min_visual_ = positive_integer(visual, "min_image_tokens");
+        max_visual_ = positive_integer(visual, "max_image_tokens_per_image");
+        if (min_visual_ % 256 || max_visual_ % 256 || max_visual_ < min_visual_ ||
+            max_visual_ > 13 * 256)
             throw std::runtime_error("Invalid InternVL Edge visual profile");
-        if (minimum < capacity_ && minimum < input_limit_) {
+        if (min_visual_ < capacity_ && min_visual_ < input_limit_) {
             // Count the template with its image placeholder before attaching pixels.
             const auto frame = make_request("", TextGenerationConfig{}, true);
             const auto counts = runtime_.countPromptTokens(frame);
             if (counts.size() != 1 || counts.front() <= 0)
                 throw std::runtime_error("InternVL Edge returned an invalid template length");
-            image_fits_ = image_profile_fits(counts.front(), minimum, input_limit_, capacity_);
+            image_fits_ = image_profile_fits(counts.front(), min_visual_, input_limit_, capacity_);
         }
         if (!image_fits_ && primary_ == internal::IImagesTextToText::kTask)
             throw std::invalid_argument("InternVL Edge image prefix does not fit the profile");
@@ -255,14 +259,11 @@ class EdgeTask final : public ITextGeneration,
         auto request = make_request(std::string(operands.prompt), cfg, true);
         std::vector<uint8_t> owned;
         const auto bytes = rgb_bytes(operands.image, owned);
-        attach_image(request, bytes, static_cast<int32_t>(operands.image.height),
-                     static_cast<int32_t>(operands.image.width));
-        return complete(request);
+        return complete(request, bytes, static_cast<int32_t>(operands.image.height),
+                        static_cast<int32_t>(operands.image.width));
     }
     std::int32_t default_max_new_tokens() const override {
-        // Some profiles allow inputs up to the entire KV capacity. Reserve one
-        // output token there; a prompt occupying every slot still fails validation.
-        return std::max(1, capacity_ - input_limit_);
+        return std::max(1, capacity_ - input_limit_ - kDecodeHeadroom);
     }
 
     /// Drain work from failed requests before destroying the runtime and its weight buffers.
@@ -278,9 +279,7 @@ class EdgeTask final : public ITextGeneration,
                         std::int32_t width, const TextGenerationConfig& config) override {
         auto bytes = image_bytes(pixels, height, width);
         auto request = make_request(prompt, config, !bytes.empty());
-        if (!bytes.empty())
-            attach_image(request, {bytes.data(), bytes.size()}, height, width);
-        return complete(request);
+        return complete(request, {bytes.data(), bytes.size()}, height, width);
     }
 
   private:
@@ -291,10 +290,30 @@ class EdgeTask final : public ITextGeneration,
         std::memcpy(tensor.rawPointer(), pixels.data(), pixels.size());
         request.requests.front().imageBuffers.emplace_back(std::move(tensor));
     }
-    TextResult complete(trt_edgellm::rt::LLMGenerationRequest& request) {
+    TextResult complete(trt_edgellm::rt::LLMGenerationRequest& request,
+                        Span<const uint8_t> pixels = {}, int32_t height = 0, int32_t width = 0) {
         const auto requested_budget = request.maxGenerateLength;
         std::lock_guard<std::mutex> lock(mutex_);
         try {
+            if (request.preTokenizedInputIds.empty()) {
+                // Count the formatted request before attaching pixels, then use Edge's own grid.
+                const auto counts = runtime_.countPromptTokens(request);
+                if (counts.size() != 1 || counts.front() <= 0)
+                    throw std::runtime_error("InternVL Edge returned an invalid prompt length");
+                int64_t length = counts.front();
+                if (!pixels.empty()) {
+                    const auto [h, w] = trt_edgellm::rt::imageUtils::computeBestBlockGridForResize(
+                        height, width, min_visual_, max_visual_, 448, 448, 256);
+                    if (h <= 0 || w <= 0 || h % 448 || w % 448 || h > 12 * 448 || w > 12 * 448)
+                        throw std::runtime_error("Invalid InternVL Edge image grid");
+                    const auto blocks = (h / 448) * (w / 448);
+                    const auto views = blocks + (blocks > 1 || min_visual_ > 256 ? 1 : 0);
+                    length += views * 256 + 1;
+                }
+                validate_capacity(length, input_limit_, capacity_, requested_budget);
+                if (!pixels.empty())
+                    attach_image(request, pixels, height, width);
+            }
             trt_edgellm::rt::LLMGenerationResponse response{};
             if (!runtime_.handleRequest(request, response, stream_.get()))
                 throw std::runtime_error("InternVL Edge generation failed");
@@ -328,6 +347,7 @@ class EdgeTask final : public ITextGeneration,
     int vocabulary_;
     const TaskFields task_fields_{default_max_new_tokens()};
     std::string primary_;
+    int min_visual_{}, max_visual_{};
     bool image_fits_{false};
     std::mutex mutex_;
 };
@@ -353,8 +373,9 @@ ITask* create(const BundleReader& bundle) {
 #endif
     const auto capacity = positive_integer(marker, "max_sequence_length"),
                input_limit = positive_integer(marker, "max_input_length");
-    if (marker.at("version") != 1 || !compatible || capacity <= 1 || input_limit > capacity ||
-        marker.at("max_batch_size") != 1 || marker.at("precision") != "fp16" ||
+    if (marker.at("version") != 1 || !compatible || capacity <= 1 + kDecodeHeadroom ||
+        input_limit > capacity || marker.at("max_batch_size") != 1 ||
+        marker.at("precision") != "fp16" ||
         (marker.at("weight_format") != "fp16" && !language_fp8 &&
          !(marker.at("weight_format") == "int4_awq" && packed_flow)) ||
         marker.at("component_weight_formats").at("llm") != marker.at("weight_format") ||

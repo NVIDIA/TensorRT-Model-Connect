@@ -29,8 +29,8 @@ are used directly. Results contain the generated text and token IDs, including a
 end-of-sequence token.
 
 For either Task the native default output budget is the prefill length. Edge uses
-the remaining capacity after its maximum input length, with a minimum of one
-token. This preserves the server limits. Pass `--max-new-tokens 128` to keep the
+the remaining capacity after its maximum input length and one reserved decode
+row, with a minimum of one token. This preserves the server limits. Pass `--max-new-tokens 128` to keep the
 legacy image CLI budget after rebuilding. Explicit nonpositive budgets select 128.
 The native decoder stops at the cache limit.
 

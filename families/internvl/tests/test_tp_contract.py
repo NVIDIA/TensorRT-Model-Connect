@@ -170,6 +170,9 @@ def test_edge_image_context_includes_system_turn_and_image_delimiters(tmp_path):
     assert sequence_limit(request, 8192, True) == 256
     request.max_sequence_length = 8
     assert sequence_limit(request, 8192, True) == 8
+    request.max_sequence_length = 2
+    with pytest.raises(ValueError, match="sequence capacity"):
+        sequence_limit(request, 8192, True)
 
 
 def test_swiglu_weights_are_sharded_for_each_rank() -> None:

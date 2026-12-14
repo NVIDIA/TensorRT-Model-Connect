@@ -33,7 +33,8 @@ int main() {
         const auto cfg = task_config({}, fields, 100, true);
         if (internal::config_get<int64_t>({}, fields.entries, "max_new_tokens") != 32)
             throw std::runtime_error("Edge token budget missing from the Task fields");
-        if (!edge_llm::image_profile_fits(21, 256, 278, 279) ||
+        if (!edge_llm::image_profile_fits(21, 256, 278, 280) ||
+            edge_llm::image_profile_fits(21, 256, 278, 279) ||
             edge_llm::image_profile_fits(21, 256, 277, 300) ||
             edge_llm::image_profile_fits(21, 256, 278, 278) ||
             edge_llm::image_profile_fits(21, INT32_MAX, INT32_MAX, INT32_MAX))
@@ -57,6 +58,12 @@ int main() {
             visual.requests[0].messages[1].contents.size() != 2)
             throw std::runtime_error(
                 "raw and image Edge requests must preserve their released framing");
+        edge_llm::validate_capacity(278, 278, 280, 1);
+        try {
+            edge_llm::validate_capacity(278, 278, 279, 1);
+            throw std::runtime_error("Edge must reserve one additional KV row");
+        } catch (const internal::ConfigError&) {
+        }
         int32_t ids[] = {7, 9};
         const auto prepared = edge_llm::make_token_request(ids, cfg, 64, 96, 100);
         if (prepared.applyChatTemplate ||
