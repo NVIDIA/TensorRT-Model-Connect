@@ -3,7 +3,15 @@
 
 import pytest
 
-from families.informer.tests.test_e2e import _native_paths
+from families.informer.tests.test_e2e import MANIFEST, _native_paths, fixtures
+
+
+def test_forecast_inputs_match_the_manifest_and_shifted_window():
+    first, masked, shifted, repeated = fixtures()
+    assert MANIFEST["testcases"][0]["inputs"] == first == repeated
+    assert sum(masked["observed_mask"]) == 52
+    assert shifted["future_time_features"][:-3] == first["future_time_features"][3:]
+    assert shifted["static_categorical_features"] == [365]
 
 
 def test_separate_prebuilt_helpers_and_cli(tmp_path, monkeypatch):

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pinned conditioned point forecasts through native Task and CLI."""
 
+from copy import deepcopy
 import gc
 import json
 import os
@@ -54,33 +55,26 @@ def checkpoint():
 
 
 def fixtures():
-    def features(start, length):
-        index = np.arange(start, start + length, dtype=np.float32)
-        return np.stack(
-            [(index % 12) / np.float32(11) - np.float32(0.5), np.log10(index + np.float32(2))], -1
-        ).tolist()
-
-    t = np.arange(61, dtype=np.float32)
-    values = (
-        np.float32(100)
-        + np.float32(10) * np.sin(t * np.float32(2 * np.pi / 12))
-        + np.float32(1.3) * t
-    ).astype(np.float32)
+    # Pin the original FP32 seasonal series and calendar features. Recomputing the
+    # sine and logarithm on each CPU can change the last bits of the inputs.
+    series = json.loads((Path(__file__).parent / "data/forecast-series.json").read_text())
+    features = series["time_features"]
+    assert len(series["past_values"]) == 61 and len(features) == 88
     first = dict(
-        past_values=values.tolist(),
-        past_time_features=features(0, 61),
-        future_time_features=features(61, 24),
+        past_values=series["past_values"],
+        past_time_features=features[:61],
+        future_time_features=features[61:85],
         static_categorical_features=[0],
     )
-    missing = json.loads(json.dumps(first))
+    missing = deepcopy(first)
     missing["observed_mask"] = [0 if i % 7 == 0 else 1 for i in range(61)]
     missing["past_values"] = [
-        v * m for v, m in zip(missing["past_values"], missing["observed_mask"])
+        v * m for v, m in zip(missing["past_values"], missing["observed_mask"], strict=True)
     ]
-    other = json.loads(json.dumps(first))
+    other = deepcopy(first)
     other["static_categorical_features"] = [365]
-    other["future_time_features"] = features(64, 24)
-    return [first, missing, other, json.loads(json.dumps(first))]
+    other["future_time_features"] = features[64:88]
+    return [first, missing, other, deepcopy(first)]
 
 
 def reference(root, requests, case):
