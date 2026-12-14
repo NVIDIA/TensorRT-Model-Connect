@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the reference input contract without fetching a model."""
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -46,15 +48,19 @@ def test_reference_frame_order_and_greedy_suffix(adapter):
         "text": "answer",
         "token_ids": [9, 2],
         "prompt_tokens": 2,
-        "generated_tokens": 2,
+        "output_tokens": 2,
     }
     options = adapter.model.generate.call_args.kwargs
     assert not options["do_sample"] and not options["use_cache"] and options["max_new_tokens"] == 2
 
 
 def test_repeated_image(adapter):
-    clip = adapter._video({"image_path": "light", "num_frames": 2})
-    assert clip.shape == (2, 336, 336, 3) and np.all(clip == 255)
+    catalog = Path(__file__).parent / "manifests/llava-next-video-7b.json"
+    case = json.loads(catalog.read_text())["testcases"][0]
+    assert "frame_paths" not in case and case["num_frames"] == 2
+    for image, value in (("light", 255), ("dark", 0)):
+        clip = adapter._video({**case, "image_path": image})
+        assert clip.shape == (2, 336, 336, 3) and np.all(clip == value)
 
 
 @pytest.mark.parametrize(

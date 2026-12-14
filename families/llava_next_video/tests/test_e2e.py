@@ -203,7 +203,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     processor = LlavaNextVideoProcessor.from_pretrained(root, trust_remote_code=False)
     videos = fixtures()
     assert case["prompt"] == case["prompts"][2]
-    for frame, relative in zip(videos[2], case["frame_paths"], strict=True):
+    assert case["num_frames"] == len(videos[2])
+    pair = [case["image_path"], "data/checker-flipped.png"]
+    for frame, relative in zip(videos[2], pair, strict=True):
         with Image.open(Path(__file__).parent / relative) as sample:
             np.testing.assert_array_equal(frame, np.asarray(sample.convert("RGB")))
     check_inputs(root, native_build, tmp_path, processor, videos)

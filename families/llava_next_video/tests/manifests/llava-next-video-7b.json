@@ -19,7 +19,8 @@
       "reference_precision": "fp32",
       "max_new_tokens": 8,
       "prompt": "Describe the video.",
-      "frame_paths": ["data/checker.png", "data/checker-flipped.png"],
+      "image_path": "data/checker.png",
+      "num_frames": 2,
       "prompts": [
         "Describe the video in one sentence.",
         "What color is the car?",

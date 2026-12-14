@@ -60,7 +60,7 @@ class Adapter:
                 "text": self.processor.tokenizer.decode(ids, skip_special_tokens=True),
                 "token_ids": ids,
                 "prompt_tokens": length,
-                "generated_tokens": len(ids),
+                "output_tokens": len(ids),
             },
             elapsed,
         )

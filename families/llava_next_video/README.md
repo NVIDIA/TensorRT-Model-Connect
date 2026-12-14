@@ -27,7 +27,8 @@ and decoder boundaries, exact published tokenizer behavior, both frame formats,
 full-checkpoint greedy tokens and text, repeated and reversed inputs, invalid
 requests followed by recovery, and the command-line frame ordering contract.
 For OCRBench qualification each still image is letterboxed to 336×336 and
-repeated twice for both implementations. The performance case uses the two
-distinct frames from the manifest.
+repeated twice for both implementations. The catalog request likewise repeats a single
+image, so overriding the image replaces both frames. The direct checkpoint
+test also exercises distinct and reversed frame pairs.
 
 Native builds require ICU. The family reads the bundle’s SentencePiece BPE model directly.
