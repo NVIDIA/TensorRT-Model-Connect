@@ -5,6 +5,7 @@
   "bundle": "internvl3-2b-tp2-vl.bundle",
   "family": "internvl",
   "task": "images_text_to_text",
+  "compatible_bundle_tasks": ["vision_language_generation"],
   "testcases": [
     {
       "name": "internvl3-2b-tp2",

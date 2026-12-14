@@ -4,7 +4,9 @@ This family builds InternVL3 `-hf` checkpoints (`OpenGVLab/InternVL3-2B-hf` and
 `OpenGVLab/InternVL3-8B-hf` in the manifests) for the versioned `images_text_to_text`
 and `text_continuation` Tasks. New bundles default to the image Task. An explicit
 `vision_language_generation` build preserves the original header, and the updated
-family library can bind both Tasks on existing bundles.
+family library can bind both Tasks on existing bundles. The benchmark accepts an
+explicit legacy bundle with matching checkpoint and build provenance.
+Managed builds still use the primary Task of the selected manifest.
 A bundle holds the language-model decoder (one engine with a prefill and a decode
 profile that attend over the valid KV-cache rows), the InternViT vision engine
 (one 448x448 tile per call, attention and MLP blocks in fp16) and the runtime
