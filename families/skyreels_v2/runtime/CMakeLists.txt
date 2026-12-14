@@ -22,6 +22,7 @@ find_path(SKYREELS_CUDNN_INCLUDE_DIR cudnn.h HINTS "${_skyreels_cudnn_root}/incl
 find_library(SKYREELS_CUDNN_LIBRARY NAMES cudnn libcudnn.so.9
   HINTS "${_skyreels_cudnn_root}/lib" REQUIRED
 )
+get_filename_component(_skyreels_cudnn_lib_dir "${SKYREELS_CUDNN_LIBRARY}" DIRECTORY)
 
 add_library(trtmc_model_skyreels_v2 SHARED
   plugin.cpp
@@ -51,8 +52,8 @@ target_compile_options(trtmc_model_skyreels_v2 PRIVATE
 )
 set_target_properties(trtmc_model_skyreels_v2 PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-  BUILD_RPATH "\$ORIGIN"
-  INSTALL_RPATH "\$ORIGIN;\$ORIGIN/../../nvidia/cudnn/lib;\$ORIGIN/../../tvm_ffi/lib"
+  BUILD_RPATH "\$ORIGIN;${_skyreels_cudnn_lib_dir};${TRTMC_TVM_FFI_LIBRARY_DIR}"
+  INSTALL_RPATH "\$ORIGIN;\$ORIGIN/../../nvidia/cudnn/lib;\$ORIGIN/../../tvm_ffi/lib;${_skyreels_cudnn_lib_dir};${TRTMC_TVM_FFI_LIBRARY_DIR}"
 )
 install(TARGETS trtmc_model_skyreels_v2 LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
