@@ -356,11 +356,11 @@ def _native_tokenizer(model_dir: Path):
 
 
 def _sequence_length(task: str, requested: int | None, maximum: int, vl, tokenizer) -> int:
-    image = task != "text_continuation"
-    length = min(maximum, 384 if image else 256) if requested is None else int(requested)
+    default = 256 if task == "text_continuation" else 384
+    length = min(maximum, default) if requested is None else int(requested)
     if not 1 <= length <= maximum:
         raise ValueError("LocateAnything sequence length must fit the checkpoint context")
-    if image:
+    if task == "images_text_to_text":
         prefix = vl["vl_prompt_template"].format(
             image_pads=vl["image_token_str"] * vl["num_image_pad_tokens"], prompt=""
         )

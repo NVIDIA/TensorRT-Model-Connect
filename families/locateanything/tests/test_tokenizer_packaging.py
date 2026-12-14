@@ -57,3 +57,4 @@ def test_default_image_context_has_room_for_the_tokenizer_frame():
     with pytest.raises(ValueError, match="framed image"):
         _sequence_length("images_text_to_text", 256, limit, vl, tokenizer)
     assert _sequence_length("text_continuation", 256, limit, vl, tokenizer) == 256
+    assert _sequence_length("vision_language_generation", 256, limit, vl, tokenizer) == 256
