@@ -304,6 +304,8 @@ void exercise() {
         internal::ImageView{wide.data(), wide.size(), 1, 8193, 3, internal::ImageFormat::UInt8};
     reject();
     parts[0] = image;
+    const internal::ConfigEntry system{"system_prompt", std::string_view{"unexpected"}};
+    reject({&system, 1});
     const internal::ConfigEntry unsupported{"generation_mode", std::string_view{"unknown"}};
     reject({&unsupported, 1});
     try {

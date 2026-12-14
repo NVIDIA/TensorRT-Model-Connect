@@ -18,6 +18,7 @@ Native generation accepts `auto`, `ar`, `raw`, `slow` and `autoregressive`. Edge
 ## Public requests
 
 For image chat, send one user message with a packed RGB image followed by the question.
+The family owns the system turn and rejects nonempty `system_prompt` overrides.
 Both UInt8 pixels in [0, 255] and normalized Float32 pixels in [0, 1] are supported.
 The native decoder inserts the bundle's image tokens for each tile. The optional
 TensorRT Edge-LLM adapter keeps its existing system turn and image chat template.

@@ -39,7 +39,7 @@ if(TRTMC_BUILD_TESTS)
     ${PROJECT_SOURCE_DIR}/families/internvl/tests/cpp/test_edge_task_request.cpp)
   target_include_directories(test_internvl_edge_task_request PRIVATE
     ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
-  target_link_libraries(test_internvl_edge_task_request PRIVATE ${_internvl_sdk}::Core)
+  target_link_libraries(test_internvl_edge_task_request PRIVATE ${_internvl_sdk}::Core nlohmann_json::nlohmann_json)
   if(TARGET TensorRTEdgeLLM::Core)
     target_compile_definitions(test_internvl_edge_task_request PRIVATE TRTMC_INTERNVL_EDGE_012=1)
   endif()

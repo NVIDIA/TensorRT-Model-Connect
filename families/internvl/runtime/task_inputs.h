@@ -26,7 +26,7 @@ inline const internal::ConfigField sdk_fields[] = {
      "Compatibility flag. The family uses fixed image framing and raw text continuation."},
     {"enable_thinking", ConfigKind::Bool, true, "Compatibility flag for the fixed prompt format."},
     {"system_prompt", ConfigKind::String, std::string_view{},
-     "Compatibility option. The family owns its one-turn image prompt."},
+     "The family owns its one-turn prompt. Supply an empty system message."},
     {"generation_mode", ConfigKind::String, std::string_view{"auto"},
      "Native modes: auto, ar, raw, slow or autoregressive. Edge supports auto and "
      "autoregressive."}};
@@ -57,6 +57,8 @@ inline TextGenerationConfig task_config(internal::ConfigView options, int32_t de
     cfg.min_p = real("min_p", 1);
     cfg.top_p = real("top_p", 1);
     cfg.repetition_penalty = real("repetition_penalty", std::numeric_limits<float>::max());
+    if (!internal::config_get<std::string_view>(options, sdk_fields, "system_prompt")->empty())
+        throw internal::ConfigError("InternVL does not accept a separate system prompt");
     const auto mode =
         *internal::config_get<std::string_view>(options, sdk_fields, "generation_mode");
     if (mode != "auto" && mode != "autoregressive" &&
