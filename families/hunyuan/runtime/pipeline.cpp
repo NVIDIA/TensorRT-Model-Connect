@@ -112,6 +112,8 @@ TextResult HunyuanTextGenerationPipeline::run(const internal::TextContinuationRe
     if (resolve_generation_mode(cfg) != "ar" || cfg.eos_token_id >= config_.vocab_size)
         throw internal::ConfigError("unsupported Hunyuan autoregressive configuration");
     if (auto* text = std::get_if<std::string_view>(&input.prefix)) {
+        if (text->size() > hunyuan::kMaxRawPrefixBytes)
+            throw std::invalid_argument("Hunyuan raw prefix exceeds 256 KiB");
         if (!text->empty() && !text->data())
             throw std::invalid_argument("Hunyuan text prefix storage is missing");
         return generate(std::string(*text), cfg);

@@ -11,6 +11,7 @@
 #include <limits>
 
 namespace trtmc::hunyuan {
+inline constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
 inline Span<const internal::ConfigField> task_fields(bool native) {
     using internal::ConfigField;
     using internal::ConfigKind;

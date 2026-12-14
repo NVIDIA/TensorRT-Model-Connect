@@ -6,6 +6,8 @@ tied embeddings) through the `text_continuation` v1.0 Task (`tencent/Hy-MT2-1.8B
 `tencent/Hy-MT2-7B` and `tencent/HY-MT1.5-7B` in the manifests, fp16). A
 bundle holds a one-token decode engine and a prefill engine.
 
+Raw UTF-8 prefixes are limited to 256 KiB before tokenization. The bundle’s token capacity still applies after formatting.
+
 C11 and C++17 clients can pass raw UTF-8, optionally apply the checkpoint's one-turn chat template, or supply preformatted checkpoint token IDs. The native decoder returns the generated suffix and its decoded text. It supports sampling, a single EOS override or the checkpoint EOS list, and periodic answer stopping. The default output budget is 128. The explicit legacy `text_generation` build name is still accepted.
 
 Optional Edge bundles bind the same public Task with the controls supported by their linked SDK. Pretokenized IDs bypass template rendering and the family tokenizer. The native fallback retains the original build request.
