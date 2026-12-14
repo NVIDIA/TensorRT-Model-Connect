@@ -9,7 +9,8 @@ default. With the new C11 and C++17 Task and `trtmc run`, the default is 16;
 an explicit nonpositive signed 32-bit budget also selects 16. Pass 128 to
 request the direct interface’s default through the SDK. The SDK accepts UTF-8
 text or already-tokenized IDs, returns generated IDs and decoded text, and
-starts an empty prefix at the checkpoint BOS. Explicit `text_generation`
+starts an empty ID sequence at the checkpoint BOS. Empty UTF-8 text still
+uses the checkpoint tokenizer. Explicit `text_generation`
 builds and existing legacy bundles retain the original interface.
 Prompts are limited to 64 KiB of UTF-8 input before Moses and BPE processing.
 The tokenized prompt and requested generation must also fit the bundle cache.
