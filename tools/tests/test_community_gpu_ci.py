@@ -681,7 +681,6 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
         {
             "HF_HOME": str(tmp_path / "hf-home"),
             "HF_HUB_CACHE": str(tmp_path / "shared-hub-cache"),
-            "TRTMC_ALPHA_MODEL_DIR": "/unverified-alpha",
             "TRTMC_GPU_SCOPE": "families",
             "TRTMC_GPU_FAMILIES": json.dumps(["alpha"]),
             "TRTMC_GPU_DIRECT_FAMILIES": json.dumps(["alpha"]),
