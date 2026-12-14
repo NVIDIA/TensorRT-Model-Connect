@@ -34,7 +34,12 @@ std::string section_text(const BundleReader& bundle, const char* name) {
 std::int32_t require_int(const nlohmann::json& json, const char* key) {
     if (!json.contains(key) || !json.at(key).is_number_integer())
         throw std::runtime_error(std::string("LLaVA runtime.json requires integer ") + key);
-    return json.at(key).get<std::int32_t>();
+    const auto& value = json.at(key);
+    if (value.is_number_unsigned()
+            ? value.get<std::uint64_t>() > INT32_MAX
+            : value.get<std::int64_t>() < INT32_MIN || value.get<std::int64_t>() > INT32_MAX)
+        throw std::runtime_error(std::string("LLaVA runtime integer out of range: ") + key);
+    return value.get<std::int32_t>();
 }
 
 std::int32_t require_positive_int(const nlohmann::json& json, const char* key) {
@@ -148,6 +153,17 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto& io = config.at("io_map");
     model.present_k_pattern = io.at("present_k_pattern").get<std::string>();
     model.present_v_pattern = io.at("present_v_pattern").get<std::string>();
+    const auto side = llava_factory::require_positive_int(config, "fixed_image_size");
+    const auto rows = llava_factory::require_positive_int(config, "num_image_pad_tokens");
+    if (model.prefill_max_length > max_cache_length || rows >= model.prefill_max_length ||
+        side > 8192 || !vision.module->has_input("pixel_values") ||
+        vision.module->tensor_dtype("pixel_values") != DType::kFloat32 ||
+        vision.module->tensor_shape("pixel_values") != std::vector<int64_t>{1, 3, side, side} ||
+        !vision.module->has_output("image_features") ||
+        vision.module->tensor_dtype("image_features") != DType::kFloat32 ||
+        vision.module->tensor_shape("image_features") !=
+            std::vector<int64_t>{rows, model.vision_output_dim})
+        throw std::runtime_error("LLaVA image grid does not match the vision and decoder plans");
     auto preprocess = llava_parse_preprocess_config(runtime_text);
     return new LlavaPipeline(std::move(decode.module), std::move(vision.module), std::move(state),
                              std::move(model), std::move(preprocess), options.stream,

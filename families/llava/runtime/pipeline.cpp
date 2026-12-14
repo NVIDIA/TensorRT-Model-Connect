@@ -107,6 +107,10 @@ LlavaPipeline::LlavaPipeline(std::unique_ptr<ITrtModule> text_decoder,
       model_id_(std::move(model_id_str)) {
     validate_pipeline_components(text_decoder_.get(), state_.get(), prefill_.get());
     sync_vision_config(config_, vl_preprocess_);
+    if (vl_preprocess_.num_image_pad_tokens < 1 ||
+        vl_preprocess_.num_image_pad_tokens >= config_.prefill_max_length ||
+        vl_preprocess_.image_token_str != "<image>")
+        throw std::invalid_argument("LLaVA image placeholders do not fit the decoder profile");
 }
 
 std::vector<internal::TaskInstance> LlavaPipeline::task_bindings() {
@@ -171,9 +175,9 @@ runtime::adapters::io::DecodedImage convert_float_to_decoded(const float* pixels
     auto n = static_cast<std::size_t>(width) * height * 3;
     decoded.pixels.resize(n);
     for (std::size_t i = 0; i < n; ++i) {
-        if (!std::isfinite(pixels[i]))
-            throw std::invalid_argument("LLaVA image contains a nonfinite value");
-        float v = std::max(0.0F, std::min(255.0F, pixels[i] * 255.0F));
+        if (!(pixels[i] >= 0.0F && pixels[i] <= 1.0F))
+            throw std::invalid_argument("LLaVA requires finite RGB values in [0,1]");
+        const float v = pixels[i] * 255.0F;
         decoded.pixels[i] = static_cast<uint8_t>(v + 0.5F);
     }
     return decoded;

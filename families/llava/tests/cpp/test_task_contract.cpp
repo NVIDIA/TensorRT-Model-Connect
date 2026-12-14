@@ -151,6 +151,17 @@ void exercise() {
     prep.num_image_pad_tokens = 2;
     prep.image_token_id = 6;
     prep.vision_output_dim = 2;
+    for (const auto count : {0, 132, INT32_MAX}) {
+        auto invalid = prep;
+        invalid.num_image_pad_tokens = count;
+        try {
+            LlavaPipeline bad(std::make_unique<Engine>(false), std::make_unique<Engine>(true),
+                              std::make_unique<State>(), config, invalid, nullptr,
+                              std::make_shared<Tokenizer>());
+            throw std::runtime_error("invalid image placeholder count accepted");
+        } catch (const std::invalid_argument&) {
+        }
+    }
     LlavaPipeline model(std::move(decoder), std::move(vision), std::move(state), config, prep,
                         nullptr, std::make_shared<Tokenizer>());
     auto bindings = model.task_bindings();
@@ -207,6 +218,10 @@ void exercise() {
     parts[0] =
         internal::ImageView{vals.data(), sizeof(vals), 2, 2, 3, internal::ImageFormat::Float32};
     reject();
+    for (float invalid : {-0.01F, 1.01F}) {
+        vals[0] = invalid;
+        reject();
+    }
     parts[0] = image;
     const internal::ConfigEntry chat{"use_chat_template", true};
     reject({&chat, 1});
