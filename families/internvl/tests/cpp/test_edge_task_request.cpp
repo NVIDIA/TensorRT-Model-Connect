@@ -33,6 +33,21 @@ int main() {
         const auto cfg = task_config({}, fields, 100, true);
         if (internal::config_get<int64_t>({}, fields.entries, "max_new_tokens") != 32)
             throw std::runtime_error("Edge token budget missing from the Task fields");
+        if (!edge_llm::image_profile_fits(21, 256, 278, 279) ||
+            edge_llm::image_profile_fits(21, 256, 277, 300) ||
+            edge_llm::image_profile_fits(21, 256, 278, 278) ||
+            edge_llm::image_profile_fits(21, INT32_MAX, INT32_MAX, INT32_MAX))
+            throw std::runtime_error("Edge must reserve template and output space");
+        if (!edge_llm::input_too_long("EDGELLM_INPUT_TOO_LONG: input length") ||
+            edge_llm::input_too_long("engine failure"))
+            throw std::runtime_error("Edge error classification");
+        for (const auto* marker : {"question <IMG_CONTEXT>", "<video>"}) {
+            try {
+                (void)edge_llm::make_request(marker, cfg, true);
+                throw std::runtime_error("accepted a second media placeholder");
+            } catch (const internal::ConfigError&) {
+            }
+        }
         const auto raw = edge_llm::make_request("original", cfg, false);
         const auto visual = edge_llm::make_request("question", cfg, true);
         if (raw.applyChatTemplate || raw.requests[0].messages.size() != 1 ||

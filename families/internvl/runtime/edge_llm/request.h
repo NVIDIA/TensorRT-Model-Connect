@@ -30,6 +30,16 @@ inline void validate_borrowed_text(std::string_view value, bool image) {
     if (!value.empty() && !value.data())
         throw std::invalid_argument("InternVL Edge text has no storage");
 }
+// Edge replaces one image placeholder with the visual rows and two delimiter tokens.
+inline bool image_profile_fits(int formatted, int visual, int input_limit, int capacity) {
+    const auto minimum = int64_t{formatted} + visual + 1;
+    return formatted > 0 && visual > 0 && minimum <= input_limit && minimum < capacity;
+}
+
+inline bool input_too_long(std::string_view message) {
+    return message.find("EDGELLM_INPUT_TOO_LONG:") == 0;
+}
+
 /// ByteLevel postprocessing only changes offsets; reject unqualified token-ID framing.
 inline void validate_raw_tokenizer(const nlohmann::json& tokenizer,
                                    const nlohmann::json& config = nlohmann::json::object()) {
@@ -62,6 +72,9 @@ inline void validate_response(const trt_edgellm::rt::LLMGenerationResponse& resp
 inline trt_edgellm::rt::LLMGenerationRequest
 make_request(const std::string& prompt, const TextGenerationConfig& config, bool has_image) {
     validate_generation(config);
+    if (has_image && (prompt.find("<IMG_CONTEXT>") != std::string::npos ||
+                      prompt.find("<video>") != std::string::npos))
+        throw internal::ConfigError("InternVL question contains a reserved media placeholder");
     trt_edgellm::rt::LLMGenerationRequest request{};
     request.requests.resize(1);
     auto& messages = request.requests.front().messages;

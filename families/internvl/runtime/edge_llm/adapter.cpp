@@ -207,18 +207,38 @@ class EdgeTask final : public ITextGeneration,
           capacity_(capacity), input_limit_(limit), vocabulary_(vocabulary),
           primary_(bundle.info().task) {
         validate_bundle_tokenizer(bundle);
+        const auto minimum = marker.contains("visual_min_image_tokens")
+                                 ? positive_integer(marker, "visual_min_image_tokens")
+                                 : 256;
+        if (minimum < 256 || minimum % 256 != 0)
+            throw std::runtime_error("Invalid InternVL Edge visual profile");
+        if (minimum < capacity_ && minimum < input_limit_) {
+            // Count the template with its image placeholder before attaching pixels.
+            const auto frame = make_request("", TextGenerationConfig{}, true);
+            const auto counts = runtime_.countPromptTokens(frame);
+            if (counts.size() != 1 || counts.front() <= 0)
+                throw std::runtime_error("InternVL Edge returned an invalid template length");
+            image_fits_ = image_profile_fits(counts.front(), minimum, input_limit_, capacity_);
+        }
+        if (!image_fits_ && primary_ == internal::IImagesTextToText::kTask)
+            throw std::invalid_argument("InternVL Edge image prefix does not fit the profile");
     }
 
     const char* task() const noexcept override { return primary_.c_str(); }
     std::vector<internal::TaskInstance> task_bindings() override {
-        return {internal::bind<internal::IImagesTextToText>(*this, task_fields_.entries),
-                internal::bind<internal::ITextContinuation>(*this, task_fields_.entries)};
+        std::vector<internal::TaskInstance> out;
+        if (image_fits_)
+            out.push_back(internal::bind<internal::IImagesTextToText>(*this, task_fields_.entries));
+        out.push_back(internal::bind<internal::ITextContinuation>(*this, task_fields_.entries));
+        return out;
     }
     TextResult run(const internal::TextContinuationRequest& input,
                    internal::ConfigView options) override {
         const auto cfg = task_config(options, task_fields_, vocabulary_, true);
         if (const auto* text = std::get_if<std::string_view>(&input.prefix)) {
             validate_borrowed_text(*text, false);
+            if (text->empty())
+                return {};
             return generate(std::string(*text), cfg);
         }
         const auto ids = std::get<Span<const int32_t>>(input.prefix);
@@ -232,9 +252,9 @@ class EdgeTask final : public ITextGeneration,
         const auto cfg = task_config(options, task_fields_, vocabulary_, true);
         const auto operands = image_prompt(input);
         validate_borrowed_text(operands.prompt, true);
+        auto request = make_request(std::string(operands.prompt), cfg, true);
         std::vector<uint8_t> owned;
         const auto bytes = rgb_bytes(operands.image, owned);
-        auto request = make_request(std::string(operands.prompt), cfg, true);
         attach_image(request, bytes, static_cast<int32_t>(operands.image.height),
                      static_cast<int32_t>(operands.image.width));
         return complete(request);
@@ -285,6 +305,11 @@ class EdgeTask final : public ITextGeneration,
                 throw std::runtime_error("InternVL Edge returned an out-of-vocabulary token");
             check_cuda(cudaStreamSynchronize(stream_.get()));
             return {std::move(response.outputTexts.front()), std::move(response.outputIds.front())};
+        } catch (const std::runtime_error& error) {
+            check_cuda(cudaStreamSynchronize(stream_.get()));
+            if (input_too_long(error.what()))
+                throw internal::ConfigError("InternVL Edge prompt exceeds the loaded context");
+            throw;
         } catch (...) {
             // Image buffers must outlive outstanding DMA, including a failed request.
             cudaStreamSynchronize(stream_.get());
@@ -303,6 +328,7 @@ class EdgeTask final : public ITextGeneration,
     int vocabulary_;
     const TaskFields task_fields_{default_max_new_tokens()};
     std::string primary_;
+    bool image_fits_{false};
     std::mutex mutex_;
 };
 } // namespace

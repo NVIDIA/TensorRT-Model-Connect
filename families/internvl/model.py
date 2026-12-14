@@ -59,10 +59,14 @@ def _image_tiling(model_dir: str | None) -> dict[str, object]:
         path = Path(model_dir) / "preprocessor_config.json"
         if path.is_file():
             processor = json.loads(path.read_text())
+    minimum = processor.get("min_patches", _PROCESSOR_MIN_PATCHES)
+    maximum = processor.get("max_patches", _PROCESSOR_MAX_PATCHES)
+    if type(minimum) is not int or type(maximum) is not int or not 1 <= minimum <= maximum <= 12:
+        raise ValueError("InternVL requires a processor grid of 1 to 12 tiles")
     return {
         "preprocessor_type": "dynamic_tiles_chw",
-        "min_image_tiles": int(processor.get("min_patches", _PROCESSOR_MIN_PATCHES)),
-        "max_image_tiles": int(processor.get("max_patches", _PROCESSOR_MAX_PATCHES)),
+        "min_image_tiles": minimum,
+        "max_image_tiles": maximum,
         "use_thumbnail": True,
     }
 

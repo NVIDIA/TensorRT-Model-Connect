@@ -38,6 +38,9 @@ Native image builds default to 4,096 context tokens on one device or 384 for the
 single-tile tensor-parallel profile, capped by the checkpoint context. Text builds
 default to 256. A text or legacy profile that cannot fit a framed image and one
 output token advertises only continuation. Shorter contexts may need fewer tiles.
+Edge image builds default to 384 tokens for the single-tile 0.11 profile and
+4,096 for the tiled 0.12 profiles. The Edge system turn and image delimiters
+count toward the input budget. Keep reserved media markers out of questions.
 For the native checkpoint tokenizer, the family can reject text that exceeds the cache
 even at the largest possible token width. The optional Edge adapter uses the released
 SDK's 1 MiB raw tokenizer input limit and 128 KiB maximum per visual message content

@@ -119,9 +119,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if ((preprocess.preprocessor_type != "dynamic_tiles_chw" &&
          preprocess.preprocessor_type != "simple_chw") ||
         preprocess.fixed_image_size != 448 || preprocess.temporal_patch_size != 1 ||
-        preprocess.fixed_image_size % preprocess.patch_size ||
-        preprocess.max_image_tiles > max_cache_length || preprocess.image_token_str.empty() ||
-        preprocess.num_image_pad_tokens <= 0)
+        preprocess.fixed_image_size % preprocess.patch_size || preprocess.max_image_tiles > 12 ||
+        preprocess.image_token_str.empty() || preprocess.num_image_pad_tokens <= 0)
         throw std::runtime_error("InternVL requires a fixed RGB tile grid");
     const auto patch_grid = preprocess.fixed_image_size / preprocess.patch_size;
     const auto merged = patch_grid / preprocess.merge_size;

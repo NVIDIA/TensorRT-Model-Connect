@@ -142,7 +142,8 @@ def validate_execution_capacity(
         and config.get("num_hidden_layers") == 40 and config.get("hidden_size") == 5120
     ):
         return
-    profile = (release, target.get("tensorrt_version"), request.max_sequence_length, target.get("sm"))
+    limit = edge_llm.sequence_limit(request, config["max_position_embeddings"], release != "0.11.0")
+    profile = (release, target.get("tensorrt_version"), limit, target.get("sm"))
     minimum = {
         ("0.11.0", "11.1.0.106", 384, 80): 49_913_047_296,
         ("0.11.0", "11.1.0.106", 384, 86): 52_849_060_096,
@@ -154,7 +155,7 @@ def validate_execution_capacity(
         }.get((release, target.get("cuda_version")))
     if minimum is not None and device_memory_bytes() < minimum:
         raise UnavailableEdgeConfiguration(
-            f"InternVL3.5-14B Edge {release} FP16/context{request.max_sequence_length} "
+            f"InternVL3.5-14B Edge {release} FP16/context{limit} "
             f"is unavailable on this GPU: the recorded ONNX build requires a {minimum:,}-byte allocation."
         )
 

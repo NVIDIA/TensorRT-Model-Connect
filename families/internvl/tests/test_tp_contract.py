@@ -152,6 +152,26 @@ def test_image_context_accounts_for_framing_and_an_output_token(monkeypatch, tmp
     model._tokenizer_runtime_contract(tmp_path, image_profile=(vl, 260))
 
 
+def test_edge_image_context_includes_system_turn_and_image_delimiters(tmp_path):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from families.internvl.edge_llm.builder import _minimum_visual_input, sequence_limit
+
+    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.add_special_tokens(["<IMG_CONTEXT>"])
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    minimum = _minimum_visual_input(tmp_path, 256)
+    assert 256 < minimum < 384
+    assert _minimum_visual_input(tmp_path, 768) == minimum + 512
+    request = SimpleNamespace(task="images_text_to_text", max_sequence_length=None)
+    assert sequence_limit(request, 8192, True) == 4096
+    assert sequence_limit(request, 8192, False) == 384
+    request.task = "text_continuation"
+    assert sequence_limit(request, 8192, True) == 256
+    request.max_sequence_length = 8
+    assert sequence_limit(request, 8192, True) == 8
+
+
 def test_swiglu_weights_are_sharded_for_each_rank() -> None:
     config = SimpleNamespace(
         num_attention_heads=4,
