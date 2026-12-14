@@ -183,7 +183,9 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         assert metadata == {"height": 256, "width": 256, "channels": 3, "frames": 9}
         assert np.isfinite(actual).all() and np.isfinite(expected).all()
         pixel_atol = thresholds["absolute_pixel_error"]
-        np.testing.assert_allclose(actual, expected, atol=pixel_atol, rtol=0)
+        pixels_outside_tolerance = int(
+            np.count_nonzero(~np.isclose(actual, expected, atol=pixel_atol, rtol=0))
+        )
         error = actual.astype(np.float64) - expected.astype(np.float64)
         mean_absolute_error = float(np.abs(error).mean())
         psnr = float(-10 * np.log10(max(np.square(error).mean(), 1e-30)))
@@ -205,14 +207,13 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
                     "passed": passed,
                 }
                 for name, label, value, operator, limit, passed in (
-                    # The successful allclose assertion establishes zero out-of-tolerance pixels.
                     (
                         "pixels_outside_tolerance",
                         f"Values outside atol={pixel_atol:g}",
-                        0,
+                        pixels_outside_tolerance,
                         "==",
                         0,
-                        True,
+                        pixels_outside_tolerance == 0,
                     ),
                     (
                         "mean_absolute_error",
@@ -226,5 +227,6 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
                 )
             ],
         )
+        np.testing.assert_allclose(actual, expected, atol=pixel_atol, rtol=0)
         assert mae_passed, f"Mean absolute error {mean_absolute_error:g} exceeds {mae_limit:g}"
         assert psnr_passed, f"PSNR {psnr:g} dB is below {psnr_limit:g} dB"
