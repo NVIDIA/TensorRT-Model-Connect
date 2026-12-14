@@ -72,7 +72,7 @@ def decoder_plans(config, capacity):
         "embed": Plan(Embed(config.rms_norm_eps), {"values": hidden, "weight": Input((h,))}, ("values_out",)),
         "dense": Plan(
             Dense(config), {"hidden": hidden, "weight": Input((h,)), "packed": Input((2 * dense, h)),
-                            "down": Input((h, dense)), "scale": Input((1,), FP32),
+                            "down": Input((h, dense)), "scale": Input((1,)),
                             "conv": Input((h, 1, keep + 1)), "history": Input((keep, h), FP32)},
             ("next_hidden", "next_history"),
         ),

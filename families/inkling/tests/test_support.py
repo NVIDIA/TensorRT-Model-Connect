@@ -6,7 +6,7 @@ from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
 
 
 def test_pinned_checkpoint_exposes_owned_task():
-    metadata = ModelMetadata({"model_type": "inkling", "architectures": ["InklingForConditionalGeneration"]}, {})
+    metadata = ModelMetadata({"model_type": "inkling_mm_model", "architectures": ["InklingForConditionalGeneration"]}, {})
     family, support = resolve_family(metadata)
     assert family == "inkling"
     assert support.default_task == "image_audio_text_to_text"
