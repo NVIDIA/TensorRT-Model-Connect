@@ -182,9 +182,9 @@ ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     if (steps < 1 || steps > 64 || seed < 0)
         throw internal::ConfigError("Krea 2 requires 1 to 64 steps and a nonnegative seed");
 
-    const auto ids = tokenizer_.encode(prefix_ + std::string(request.prompt));
     const auto suffix_start = kTextInput - suffix_.size();
-    const auto count = std::min(ids.size(), suffix_start);
+    const auto ids = tokenizer_.encode(prefix_ + std::string(request.prompt), suffix_start);
+    const auto count = ids.size();
     std::vector<int64_t> input(kTextInput, pad_), positions(kTextInput);
     std::vector<int32_t> valid(kTextInput, 0);
     std::copy_n(ids.begin(), count, input.begin());

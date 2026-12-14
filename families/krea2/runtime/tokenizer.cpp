@@ -72,7 +72,8 @@ struct Tokenizer::Impl {
             const auto text = item.at("content").get<std::string>();
             const auto id = item.at("id").get<std::int32_t>();
             if (id < 0 || text.empty() || item.at("single_word") != false ||
-                item.at("lstrip") != false || item.at("rstrip") != false)
+                item.at("normalized") != false || item.at("lstrip") != false ||
+                item.at("rstrip") != false)
                 throw std::invalid_argument("Krea 2 tokenizer has an invalid added entry");
             added.emplace_back(text, id);
         }
@@ -92,8 +93,9 @@ struct Tokenizer::Impl {
         }
     }
 
-    void encode_base(std::string_view segment, std::vector<std::int32_t>& output) const {
-        if (segment.empty())
+    void encode_base(std::string_view segment, std::vector<std::int32_t>& output,
+                     std::size_t limit) const {
+        if (segment.empty() || output.size() == limit)
             return;
         UErrorCode status = U_ZERO_ERROR;
         const auto* nfc = icu::Normalizer2::getNFCInstance(status);
@@ -144,7 +146,10 @@ struct Tokenizer::Impl {
                 ids[best] = merge.token;
                 ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(best + 1));
             }
-            output.insert(output.end(), ids.begin(), ids.end());
+            const auto count = std::min(ids.size(), limit - output.size());
+            output.insert(output.end(), ids.begin(), ids.begin() + count);
+            if (output.size() == limit)
+                break;
         }
     }
 };
@@ -152,21 +157,22 @@ struct Tokenizer::Impl {
 Tokenizer::Tokenizer(std::string_view document) : impl_(std::make_unique<Impl>(document)) {}
 Tokenizer::~Tokenizer() = default;
 
-std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {
+std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t limit) const {
     std::vector<std::int32_t> ids;
-    while (!text.empty()) {
-        std::size_t start = text.size();
+    while (!text.empty() && ids.size() < limit) {
+        std::size_t start = 0;
         const std::pair<std::string, std::int32_t>* match = nullptr;
-        for (const auto& token : impl_->added) {
-            const auto position = text.find(token.first);
-            if (position < start ||
-                (position == start && match && token.first.size() > match->first.size())) {
-                match = &token;
-                start = position;
-            }
+        for (; start < text.size(); ++start) {
+            const auto remaining = text.substr(start);
+            for (const auto& token : impl_->added)
+                if (remaining.compare(0, token.first.size(), token.first) == 0 &&
+                    (!match || token.first.size() > match->first.size()))
+                    match = &token;
+            if (match)
+                break;
         }
-        impl_->encode_base(text.substr(0, start), ids);
-        if (!match)
+        impl_->encode_base(text.substr(0, start), ids, limit);
+        if (!match || ids.size() == limit)
             break;
         ids.push_back(match->second);
         text.remove_prefix(start + match->first.size());

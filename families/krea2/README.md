@@ -10,3 +10,7 @@ The pinned E2E test shares the initial latent tensor between Diffusers and the
 native CLI. Both paths encode the instruction, perform eight denoising steps,
 and decode the resulting image. The test records both images, numeric
 comparisons, seed, and input latents.
+
+Source builds for Krea 2 require the ICU development libraries for `uc` and
+`i18n` (`libicu-dev` on Ubuntu). Exporting the VAE attention requires PyTorch
+2.8 or newer.

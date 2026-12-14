@@ -4,11 +4,13 @@
 """Build the three TensorRT engines of the distilled Krea 2 image pipeline."""
 
 import gc
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import tensorrt as trt
 import torch
+from torch.torch_version import TorchVersion
 
 from .networks import Denoiser, ImageDecoder, TextEncoder
 from .plan_stream import PlanWriter
@@ -74,9 +76,27 @@ def _decompose_vae_attention(path):
     return destination
 
 
-def build(request, writer):
-    from diffusers import Krea2Pipeline
+def _tokenizer_document(path):
+    contents = path.read_bytes()
+    tokenizer = json.loads(contents)
+    model = tokenizer["model"]
+    stages = tokenizer["pre_tokenizer"]["pretokenizers"]
+    if (
+        model["type"] != "BPE" or model["byte_fallback"] or model["ignore_merges"]
+        or model["dropout"] is not None or tokenizer["normalizer"]["type"] != "NFC"
+        or tokenizer["decoder"]["type"] != "ByteLevel" or len(stages) != 2
+        or stages[0]["type"] != "Split" or stages[0]["behavior"] != "Isolated"
+        or stages[0]["invert"] or stages[1]["type"] != "ByteLevel"
+        or stages[1]["use_regex"] or stages[1]["add_prefix_space"]
+    ):
+        raise ValueError("Krea 2 expects an isolated-split ByteLevel BPE with NFC normalization")
+    if any(token["normalized"] or token["single_word"] or token["lstrip"] or token["rstrip"]
+           for token in tokenizer["added_tokens"]):
+        raise ValueError("Krea 2 requires raw added tokens without word or whitespace rules")
+    return contents
 
+
+def build(request, writer):
     if (request.task, request.backend, request.precision) != ("text_to_image", "trt", "bf16"):
         raise ValueError("Krea 2 requires BF16 TensorRT text_to_image")
     if request.dynamic_kv_cache:
@@ -90,7 +110,12 @@ def build(request, writer):
     length = request.max_sequence_length or 512
     if (height, width, length) != (1024, 1024, 512):
         raise ValueError("Krea 2 currently requires 1024 x 1024 images and 512 conditioning tokens")
+    if TorchVersion(torch.__version__) < "2.8":
+        raise ValueError("Krea 2 requires PyTorch 2.8 or newer for the ONNX VAE attention export")
+    from diffusers import Krea2Pipeline
+
     root = Path(request.model_dir)
+    tokenizer_contents = _tokenizer_document(root / "tokenizer/tokenizer.json")
     pipe = Krea2Pipeline.from_pretrained(
         root, torch_dtype=torch.bfloat16, local_files_only=True, use_safetensors=True,
     )
@@ -151,4 +176,4 @@ def build(request, writer):
         _write_engine(builder, logger, image, (latent,), ["latents"], "image", "image", writer,
                       Path(path), dynamo=True)
     writer.add_json("runtime.json", metadata)
-    writer.add_bytes("tokenizer.json", (root / "tokenizer/tokenizer.json").read_bytes())
+    writer.add_bytes("tokenizer.json", tokenizer_contents)
