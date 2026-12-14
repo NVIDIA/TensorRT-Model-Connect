@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "kosmos2_5"
 TASKS = frozenset({"image_to_spatial_features"})
@@ -26,6 +27,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from PIL import Image
     from transformers import Kosmos2_5ForConditionalGeneration, Kosmos2_5ImageProcessor
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_KOSMOS2_5_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -60,6 +62,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         image = Image.fromarray(source)
         path = tmp_path / f"input-{index}.png"
         image.save(path)
+        record_evidence("inputs", {"image": path})
         result = subprocess.run(
             [
                 str(binary),
@@ -97,11 +100,13 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         assert len(actual["maps"]) == len(expected) == 1
         for native, features in zip(actual["maps"], expected):
             features = features.numpy()[0]
+            record_evidence("reference", features)
             assert native["shape"] == list(features.shape)
             assert native["name"] == "document_features"
             assert native["axes"] == ["channel", "y", "x"]
             assert native["stride_y"] == native["stride_x"] == 16
             values = np.asarray(native["values"], dtype=np.float32).reshape(features.shape)
+            record_evidence("native", values)
             assert np.isfinite(values).all()
             np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
         transform = actual["source_to_processed"]

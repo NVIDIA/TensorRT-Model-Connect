@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "kolors"
 TASKS = frozenset({"text_to_token_features"})
@@ -47,6 +48,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from diffusers.pipelines.kolors.text_encoder import ChatGLMConfig, ChatGLMModel
     from safetensors import safe_open
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_KOLORS_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -91,6 +93,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         ids = [int((index * 71 + 2) % cfg.vocab_size) for index in range(length)]
         if length > 1:
             ids[1] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+        record_evidence("inputs", {"token_ids": ids})
         completed = subprocess.run(
             invocation(["--token-ids", json.dumps(ids)]),
             check=True,
@@ -102,6 +105,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         assert actual["shape"] == [length, 4096]
         assert actual["axes"] == ["token", "feature"]
         native = np.asarray(actual["values"], dtype=np.float32).reshape(length, 4096)
+        record_evidence("native", native)
         assert np.isfinite(native).all()
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
@@ -145,5 +149,6 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         # Diffusers uses [sequence, batch, hidden]. The CLI returns [token, feature].
         assert hidden.shape == (len(ids), 1, 4096)
         expected = hidden[:, 0, :]
+        record_evidence("reference", expected)
         assert np.isfinite(expected).all()
         np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
