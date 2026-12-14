@@ -14,6 +14,8 @@ namespace fm = trtmc::falcon_h1;
 class Tokenizer final : public fm::ITokenizer {
   public:
     std::vector<std::int32_t> encode(const std::string& text) const override {
+        if (text.size() > 256 * 1024)
+            throw std::runtime_error("oversized prefix reached tokenization");
         return text.empty() ? std::vector<std::int32_t>{} : std::vector<std::int32_t>{2, 3};
     }
     std::string decode(const std::vector<std::int32_t>& ids) const override {
@@ -125,6 +127,12 @@ void exercise() {
               bindings[0].key.major == 1 && bindings[0].key.minor == 0,
           "unexpected binding");
     auto& task = *static_cast<trtmc::internal::ITextContinuation*>(bindings[0].implementation);
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)task.run({std::string_view{oversized}}, {});
+        throw std::runtime_error("oversized text reached the model");
+    } catch (const std::invalid_argument&) {
+    }
     trtmc::internal::ConfigEntry options[] = {{"max_new_tokens", std::int64_t{3}},
                                               {"eos_token_id", std::int64_t{6}}};
     check(*trtmc::internal::config_get<std::int64_t>({}, bindings[0].fields, "max_new_tokens") ==

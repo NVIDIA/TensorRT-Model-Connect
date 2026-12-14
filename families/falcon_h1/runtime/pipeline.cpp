@@ -14,6 +14,7 @@
 
 namespace trtmc::falcon_h1 {
 namespace {
+constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
 Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
     Tensor value;
     value.data = data;
@@ -122,6 +123,8 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
     const auto capacity = static_cast<std::size_t>(config_.max_sequence_length - limit);
     std::vector<std::int32_t> ids;
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (text->size() > kMaxRawPrefixBytes)
+            throw std::invalid_argument("falcon_h1 raw prefix exceeds 256 KiB");
         if (!text->empty() && !text->data())
             throw std::invalid_argument("falcon_h1 text storage is missing");
         ids = tokenizer_->encode(std::string(*text));

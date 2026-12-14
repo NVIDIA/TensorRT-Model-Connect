@@ -55,6 +55,15 @@ int main(int argc, char** argv) {
     error = NULL;
     field.name = text("max_new_tokens");
     field.value.as.i64 = limit;
+    static char oversized[256 * 1024 + 1];
+    memset(oversized, 'x', sizeof(oversized));
+    trtmc_text_continuation_request_v1 large = {0};
+    large.prefix.kind = TRTMC_TEXT_UTF8;
+    large.prefix.as.text = (trtmc_string_view){oversized, sizeof(oversized)};
+    if (task->run(model, &large, &config, &result, &error) != TRTMC_INVALID_ARGUMENT || result)
+        goto done;
+    core->error_release(error);
+    error = NULL;
     if (task->run(model, &req, &config, &result, &error) != TRTMC_OK)
         goto done;
     core->model_release(model);
