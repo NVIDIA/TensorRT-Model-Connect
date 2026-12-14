@@ -63,6 +63,7 @@ class Registry:
         self.calls, self.paths = [], []
         self.retired, self.saturated, self.draining, self.submit_error = False, False, False, False
         self.closed = 0
+        self.default_tokens = None
 
     def start(self):
         pass
@@ -75,6 +76,11 @@ class Registry:
             raise ModelNotFoundError("model is not registered")
         return model == "asr" and capability == "audio_transcription"
 
+    def transcription_token_default(self, model):
+        if model == "missing":
+            raise ModelNotFoundError("model is not registered")
+        return self.default_tokens
+
     def acquire(self, model):
         if self.saturated:
             raise WorkerSaturatedError("busy")
@@ -83,9 +89,9 @@ class Registry:
         return Session(self)
 
 
-def client_for(registry, records=None, **limits):
+def client_for(registry, records=None, max_generation_tokens=128, **limits):
     return TestClient(create_app(registry, ServerConfig(max_body_bytes=16000, max_prompt_bytes=128,
-                      max_generation_tokens=128, records=records, **limits)))
+                      max_generation_tokens=max_generation_tokens, records=records, **limits)))
 
 
 def post(client, data=None, fields=None, **kwargs):
@@ -111,6 +117,15 @@ def test_complete_transcript_audio_identity_and_records(tmp_path, response_forma
     assert row["transcript_bytes"] == len(registry.result["text"].encode("utf-8"))
     assert row["model_call_ms"] == 1.5 and row["timing_scope"] == "public_task_call_wall"
     assert row["completion_tokens"] is None and "café" not in records.read_text()
+
+
+@pytest.mark.parametrize("default_tokens, expected", [(None, {}), (8, {}), (128, {"max_output_tokens": 16})])
+def test_omitted_transcription_limit_respects_server_cap(default_tokens, expected):
+    registry = Registry()
+    registry.default_tokens = default_tokens
+    with client_for(registry, max_generation_tokens=16) as client:
+        assert post(client).status_code == 200
+    assert registry.calls == [("transcribe", expected)]
 
 
 @pytest.mark.parametrize("fields", [{"stream": "true"}, {"language": "en"}, {"prompt": "words"},

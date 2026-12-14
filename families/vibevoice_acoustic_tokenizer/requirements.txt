@@ -1,0 +1,3 @@
+ml_dtypes>=0.4
+numpy>=1.24,<2.5
+safetensors>=0.7

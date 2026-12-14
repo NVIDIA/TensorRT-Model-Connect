@@ -1,0 +1,18 @@
+{
+  "name": "squeezebert-uncased-token-features",
+  "hf_id": "squeezebert/squeezebert-uncased",
+  "hf_revision": "7978b0c163f11850ec35d5cd541828159313ac41",
+  "bundle": "squeezebert-uncased-token-features.bundle",
+  "family": "squeezebert",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "squeezebert-uncased-token-features",
+      "premerge": true,
+      "input_text_file": "token-features.txt"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "name": "musicgen-melody-fp16",
+  "hf_id": "facebook/musicgen-melody",
+  "hf_revision": "68d653a95788ec0d2b0abccab22c0b3a200c2d90",
+  "bundle": "musicgen-melody-fp16.bundle",
+  "family": "musicgen_melody",
+  "task": "text_to_audio",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 54,
+  "testcases": [
+    {
+      "name": "musicgen-melody-fp16",
+      "premerge": true,
+      "prompts": [
+        "Energetic rock music with electric guitar.",
+        "Upbeat electronic dance music with heavy bassline and loud synths."
+      ],
+      "do_sample": false,
+      "guidance_scale": 3.0
+    }
+  ]
+}

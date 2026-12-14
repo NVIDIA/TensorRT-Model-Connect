@@ -1,0 +1,31 @@
+{
+  "name": "openai-gpt-fp16",
+  "hf_id": "openai-community/openai-gpt",
+  "hf_revision": "1e0d4f3028acbffb47fe933cea64619c5ec1a002",
+  "bundle": "openai-gpt-fp16.bundle",
+  "family": "openai_gpt",
+  "task": "text_continuation",
+  "precision": "fp16",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "openai-gpt-fp16-text",
+      "premerge": true,
+      "input": "text",
+      "oracle": "near_greedy",
+      "prompt": "The old harbor was quiet at dawn. A single fishing boat drifted past the breakwater while the gulls circled overhead, and the harbor master, still half asleep, walked down to the pier with his notebook.",
+      "max_new_tokens": 40,
+      "logit_margin": 1.0
+    },
+    {
+      "name": "openai-gpt-fp16-full-context",
+      "premerge": true,
+      "input": "token_ids",
+      "oracle": "near_greedy",
+      "filler": "The old lighthouse keeper climbed the spiral stairs every evening to light the lamp, and the ships passed safely through the narrow channel below.",
+      "max_new_tokens": 16,
+      "logit_margin": 1.0
+    }
+  ]
+}

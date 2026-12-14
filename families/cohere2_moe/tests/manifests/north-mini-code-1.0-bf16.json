@@ -1,0 +1,19 @@
+{
+  "name": "north-mini-code-1.0-bf16",
+  "hf_id": "CohereLabs/North-Mini-Code-1.0",
+  "hf_revision": "d11e61a842617a22dc328552fa5bb86231ee4f37",
+  "family": "cohere2_moe",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "bundle": "north-mini-code-1.0-bf16.bundle",
+  "testcases": [
+    {
+      "name": "north-mini-code-1.0-bf16-python-add",
+      "premerge": true,
+      "prompt_file": "python_add.txt",
+      "max_new_tokens": 4
+    }
+  ]
+}

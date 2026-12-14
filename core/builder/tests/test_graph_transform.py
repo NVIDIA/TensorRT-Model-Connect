@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+from io import BytesIO
 from contextvars import Context
 from types import SimpleNamespace
 
@@ -72,6 +73,53 @@ def test_transform_failure_prevents_serialization_and_restores_builder(monkeypat
 
     assert _Builder.calls == []
     assert fake_trt.Builder is _Builder
+
+
+def test_stream_transform_runs_before_serialization_with_shared_engine_indexes(monkeypatch) -> None:
+    events = []
+
+    class Builder:
+        def __init__(self, _logger):
+            pass
+
+        def build_serialized_network(self, network, config):
+            events.append(("serialize", network, config))
+            return b"engine"
+
+        def build_serialized_network_to_stream(self, network, config, writer, *, tag):
+            events.append(("stream", network, config, writer, tag))
+            return True
+
+    fake_trt = SimpleNamespace(Builder=Builder)
+    monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
+
+    def transform(network, engine_index):
+        events.append(("transform", network, engine_index))
+
+    writer = object()
+    with graph_transform(transform):
+        first = fake_trt.Builder("logger")
+        assert first.build_serialized_network("first", "config-0") == b"engine"
+        assert (
+            first.build_serialized_network_to_stream("second", "config-1", writer, tag="selected")
+            is True
+        )
+        assert (
+            fake_trt.Builder("logger").build_serialized_network_to_stream(
+                "third", "config-2", writer, tag="last"
+            )
+            is True
+        )
+
+    assert events == [
+        ("transform", "first", 0),
+        ("serialize", "first", "config-0"),
+        ("transform", "second", 1),
+        ("stream", "second", "config-1", writer, "selected"),
+        ("transform", "third", 2),
+        ("stream", "third", "config-2", writer, "last"),
+    ]
+    assert fake_trt.Builder is Builder
 
 
 def test_transform_can_replace_a_selected_region_by_rewiring_its_consumer(
@@ -145,10 +193,70 @@ def test_transform_does_not_leak_into_an_unrelated_context(monkeypatch) -> None:
 
     with graph_transform(lambda network, engine_index: transformed.append(network)):
         plan = Context().run(
-            lambda: fake_trt.Builder("logger").build_serialized_network(
-                "other-network", "config"
-            )
+            lambda: fake_trt.Builder("logger").build_serialized_network("other-network", "config")
         )
 
     assert plan == b"engine"
     assert transformed == []
+
+
+def test_streamed_and_memory_serializations_share_transform_order(monkeypatch) -> None:
+    events = []
+
+    class Builder(_Builder):
+        def build_serialized_network_to_stream(self, network, config, writer):
+            events.append(("stream", network.name, config))
+            writer.write(network.name.encode())
+            return True
+
+        def build_serialized_network(self, network, config):
+            events.append(("memory", network.name, config))
+            return network.name.encode()
+
+    fake_trt = SimpleNamespace(Builder=Builder)
+    monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
+
+    def transform(network, index):
+        events.append(("transform", index))
+        network.name = f"transformed-{index}"
+
+    stream = BytesIO()
+    with graph_transform(transform):
+        builder = fake_trt.Builder("logger")
+        assert (
+            builder.build_serialized_network(SimpleNamespace(name="old"), "config-0")
+            == b"transformed-0"
+        )
+        assert (
+            builder.build_serialized_network_to_stream(
+                SimpleNamespace(name="old"), "config-1", stream
+            )
+            is True
+        )
+    assert stream.getvalue() == b"transformed-1"
+    assert events == [
+        ("transform", 0),
+        ("memory", "transformed-0", "config-0"),
+        ("transform", 1),
+        ("stream", "transformed-1", "config-1"),
+    ]
+    assert fake_trt.Builder is Builder
+
+
+def test_transform_failure_prevents_streamed_serialization(monkeypatch) -> None:
+    class Builder(_Builder):
+        def build_serialized_network_to_stream(self, network, config, writer):
+            pytest.fail("serialization must not run after a failed graph transform")
+
+    fake_trt = SimpleNamespace(Builder=Builder)
+    monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
+
+    def fail(network, index):
+        raise ValueError("invalid streamed replacement")
+
+    with pytest.raises(ValueError, match="invalid streamed replacement"):
+        with graph_transform(fail):
+            fake_trt.Builder("logger").build_serialized_network_to_stream(
+                "net", "config", BytesIO()
+            )
+    assert fake_trt.Builder is Builder

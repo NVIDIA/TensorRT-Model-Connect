@@ -1,0 +1,26 @@
+{
+  "name": "minimax-m3.1-flash-bf16",
+  "hf_id": "MiniMaxAI/MiniMax-M3.1-Flash",
+  "hf_revision": "ce7f4df87d2e05262f5775f373dac4772f134041",
+  "bundle": "minimax-m3.1-flash-bf16.bundle",
+  "family": "minimax_m3",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "minimax-m3.1-flash-native",
+      "premerge": true,
+      "prompt": "The capital of France is",
+      "max_new_tokens": 1
+    },
+    {
+      "name": "minimax-m3.1-flash-default-continuation",
+      "premerge": true,
+      "prompt": "The capital of France is",
+      "max_new_tokens": 2,
+      "use_default_config": true
+    }
+  ]
+}

@@ -78,6 +78,38 @@ def _generated_media_metrics(
 
 
 _OPERATIONS = (
+    OperationSpec(name="classify_audio", rate_metrics=(RateMetric("classified_clips", "clips_per_s"),)),
+    OperationSpec(name="diarize", rate_metrics=(RateMetric("diarized_clips", "clips_per_s"),)),
+    OperationSpec(name="matte", rate_metrics=(RateMetric("matted_images", "images_per_s"),)),
+    OperationSpec(
+        name="vocode",
+        rate_metrics=(
+            RateMetric("output_audio_seconds", "audio_seconds_per_s", inverse_result_name="realtime_factor"),
+            RateMetric("output_samples", "audio_samples_per_s"),
+        ),
+    ),
+    OperationSpec(
+        name="decode_audio_codes",
+        rate_metrics=(
+            RateMetric("output_audio_seconds", "audio_seconds_per_s", inverse_result_name="realtime_factor"),
+            RateMetric("output_samples", "audio_samples_per_s"),
+        ),
+    ),
+    OperationSpec(name="encode_spectrogram", rate_metrics=(RateMetric("encoded_spectrograms", "spectrograms_per_s"),)),
+    OperationSpec(name="encode_document", rate_metrics=(RateMetric("encoded_documents", "documents_per_s"),)),
+    OperationSpec(name="encode_document_tokens", rate_metrics=(RateMetric("encoded_documents", "documents_per_s"),)),
+    OperationSpec(name="relevance", rate_metrics=(RateMetric("scored_pairs", "pairs_per_s"),)),
+    OperationSpec(name="video_relevance", rate_metrics=(RateMetric("scored_pairs", "pairs_per_s"),)),
+    OperationSpec(name="encode_video", rate_metrics=(RateMetric("encoded_videos", "videos_per_s"),)),
+    OperationSpec(name="masked_positions", rate_metrics=(RateMetric("scored_sequences", "sequences_per_s"),)),
+    OperationSpec(name="token_scores", rate_metrics=(RateMetric("scored_sequences", "sequences_per_s"),)),
+    OperationSpec(name="control_chunk", rate_metrics=(RateMetric("action_values", "action_values_per_s"),)),
+    OperationSpec(name="segment_points", rate_metrics=(RateMetric("segmented_points", "points_per_s"),)),
+    OperationSpec(name="embed_points", rate_metrics=(RateMetric("embedded_clouds", "clouds_per_s"),)),
+    OperationSpec(name="spatial_scores", rate_metrics=(RateMetric("scored_maps", "maps_per_s"),)),
+    OperationSpec(name="rank_structured", rate_metrics=(RateMetric("ranked_batches", "batches_per_s"),)),
+    OperationSpec(name="depth", rate_metrics=(RateMetric("depth_images", "images_per_s"),
+                                               RateMetric("depth_pixels", "depth_pixels_per_s"))),
     OperationSpec(
         name="decide",
         rate_metrics=(RateMetric("questions", "questions_per_s"), RateMetric("options", "options_per_s")),
@@ -129,6 +161,36 @@ _OPERATIONS = (
         ),
     ),
     OperationSpec(
+        name="speech_session",
+        rate_metrics=(
+            RateMetric(
+                "input_audio_seconds",
+                "input_audio_seconds_per_s",
+                inverse_result_name="input_realtime_factor",
+            ),
+            RateMetric("output_audio_seconds", "output_audio_seconds_per_s"),
+        ),
+    ),
+    OperationSpec(
+        name="codec_audio",
+        rate_metrics=(
+            RateMetric(
+                "input_audio_seconds",
+                "input_audio_seconds_per_s",
+                inverse_result_name="input_realtime_factor",
+            ),
+            RateMetric("output_audio_seconds", "output_audio_seconds_per_s"),
+        ),
+    ),
+    OperationSpec(
+        name="classify_video",
+        rate_metrics=(RateMetric("classified_videos", "videos_per_s"),),
+    ),
+    OperationSpec(
+        name="segment_video",
+        rate_metrics=(RateMetric("segmented_frames", "frames_per_s"),),
+    ),
+    OperationSpec(
         name="segment",
         rate_metrics=(
             RateMetric("segmented_images", "images_per_s"),
@@ -153,9 +215,23 @@ _OPERATIONS = (
                       RateMetric("detections", "detections_per_s")),
     ),
     OperationSpec(
+        name="analyze_layout",
+        rate_metrics=(RateMetric("detected_images", "images_per_s"),
+                      RateMetric("detections", "detections_per_s")),
+    ),
+    OperationSpec(
         name="detect_prompted",
         rate_metrics=(RateMetric("detected_images", "images_per_s"),
                       RateMetric("detections", "detections_per_s")),
+    ),
+    OperationSpec(
+        name="detect_points",
+        rate_metrics=(RateMetric("detected_images", "images_per_s"),
+                      RateMetric("keypoints", "keypoints_per_s")),
+    ),
+    OperationSpec(
+        name="relation_scores",
+        rate_metrics=(RateMetric("scored_relations", "relations_per_s"),),
     ),
     OperationSpec(
         name="predict_structure",

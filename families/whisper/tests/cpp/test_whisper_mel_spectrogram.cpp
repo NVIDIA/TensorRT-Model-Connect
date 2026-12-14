@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -112,13 +114,62 @@ void test_empty_and_single_sample(int mels) {
                  {{0, 0, 0.84948498F}, {0, 1, 0.33946735F}, {0, 2999, -1.15051508F}});
 }
 
+void test_nontriangular_filters(int mels) {
+    std::vector<float> filters(201 * mels, 0.0F);
+    filters[0] = 1.0F;
+    filters[10 * mels] = 0.25F;
+    filters[10 * mels + mels - 1] = 0.5F;
+    filters[8 * mels + 5] = -0.1F;
+    filters[200 * mels + mels - 1] = 2.0F;
+    const auto audio = tone(16000);
+    const auto result =
+        trtmc::whisper::extract_mel_spectrogram(audio.data(), static_cast<int32_t>(audio.size()),
+                                                filters.data(), 201, mels, 400, 160, 30, 16000);
+    check_values(result, {{0, 0, 1.24036145F},
+                          {mels - 1, 0, 1.13423932F},
+                          {0, 1, 0.69108212F},
+                          {mels - 1, 100, 1.08840609F},
+                          {5, 10, -0.75963855F},
+                          {1, 2999, -0.75963855F}});
+}
+
+void test_nonfinite_power_with_zero_filters(int mels) {
+    std::vector<float> filters(201 * mels, 0.0F);
+    for (const float value :
+         {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 1e30F}) {
+        std::vector<float> audio(16000, 0.0F);
+        audio[0] = value;
+        const auto result = trtmc::whisper::extract_mel_spectrogram(
+            audio.data(), static_cast<int32_t>(audio.size()), filters.data(), 201, mels, 400, 160,
+            30, 16000);
+        for (int m = 0; m < mels; ++m)
+            check(std::isnan(result.data[static_cast<std::size_t>(m) * result.n_frames]),
+                  "zero filters preserve nonfinite FFT power propagation");
+    }
+}
+
+void test_filterbank_fft_geometry_mismatch_rejected() {
+    std::vector<float> filters(200 * 80, 0.0F);
+    bool rejected = false;
+    try {
+        (void)trtmc::whisper::extract_mel_spectrogram(nullptr, 0, filters.data(), 200, 80, 400, 160,
+                                                      30, 16000);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "filterbank rows that do not match n_fft are rejected");
+}
+
 } // namespace
 
 int main() {
+    test_filterbank_fft_geometry_mismatch_rejected();
     for (const int mels : {80, 128}) {
         test_center_padding(mels);
         test_discarded_frame_does_not_set_log_floor(mels);
         test_empty_and_single_sample(mels);
+        test_nontriangular_filters(mels);
+        test_nonfinite_power_with_zero_filters(mels);
     }
     if (failures == 0) {
         std::printf("Whisper mel frontend tests passed\n");

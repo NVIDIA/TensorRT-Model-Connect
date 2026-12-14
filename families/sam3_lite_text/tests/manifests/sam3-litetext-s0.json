@@ -1,0 +1,33 @@
+{
+  "name": "sam3-litetext-s0",
+  "hf_id": "vil-uob/sam3-litetext-s0",
+  "hf_revision": "b09766e54f5d2eba021119ec7feff13e74c0f8fc",
+  "family": "sam3_lite_text",
+  "task": "text_prompted_segmentation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "image_height": 1008,
+  "image_width": 1008,
+  "max_sequence_length": 32,
+  "bundle": "sam3-litetext-s0.bundle",
+  "testcases": [
+    {
+      "name": "sam3-litetext-s0-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "score_threshold": 0.3,
+      "mask_threshold": 0.5,
+      "score_atol": 0.0005,
+      "score_rtol": 0.0002,
+      "box_atol": 1.0,
+      "mask_iou_min": 0.995,
+      "prompts": [
+        "car",
+        "sky",
+        "car",
+        "car"
+      ]
+    }
+  ]
+}

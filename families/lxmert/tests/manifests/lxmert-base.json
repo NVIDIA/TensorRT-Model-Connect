@@ -1,0 +1,17 @@
+{
+  "name": "lxmert-base-text-features",
+  "hf_id": "unc-nlp/lxmert-base-uncased",
+  "hf_revision": "628572c96242d1496147beec1c13a1bb7869605d",
+  "family": "lxmert",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "lxmert-base-text-features.bundle",
+  "testcases": [
+    {
+      "name": "lxmert-base-text-features",
+      "premerge": true
+    }
+  ]
+}

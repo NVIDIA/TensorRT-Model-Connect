@@ -1,0 +1,17 @@
+{
+  "name": "coco-panoptic-eomt-large-640",
+  "hf_id": "tue-mps/coco_panoptic_eomt_large_640",
+  "hf_revision": "dcd130bed9b1ebda7041fd660fddb16f905b9c3b",
+  "bundle": "coco-panoptic-eomt-large-640.bundle",
+  "family": "eomt",
+  "task": "image_to_semantic_segmentation",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "coco-panoptic-eomt-large-640",
+      "premerge": true,
+      "test_image": "data/test_img.png"
+    }
+  ],
+  "tensor_parallel_size": 1
+}

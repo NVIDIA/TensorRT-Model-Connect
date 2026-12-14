@@ -1,0 +1,15 @@
+{
+  "ffs-feature-704x704-d192-i8-c11-w1.6272e+03-2.2003e+03": {
+    "feature.stages.1.downsample.1": 0.009156899792807443,
+    "feature.stages.1.blocks.2.pos_embd.token_projection": 0.002232142857142857,
+    "feature.stages.2.downsample.1": 0.005901056740965162,
+    "feature.stages.3.downsample.1": 0.0076072801436696735,
+    "feature.deconv32_16.conv2.conv1": null,
+    "feature.deconv32_16.conv2.conv2": 0.014238630022321428,
+    "feature.deconv16_8.conv2.conv1": null,
+    "feature.deconv16_8.conv2.conv2": 0.013811383928571428,
+    "feature.deconv8_4.conv2.conv1": 0.034540389265332906,
+    "feature.deconv8_4.conv2.conv2": 0.032993861607142856,
+    "feature.conv4": 0.04603794642857143
+  }
+}

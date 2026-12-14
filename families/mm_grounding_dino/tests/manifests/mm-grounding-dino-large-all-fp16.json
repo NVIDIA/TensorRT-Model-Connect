@@ -1,0 +1,23 @@
+{
+  "name": "mm-grounding-dino-large-all-fp16",
+  "hf_id": "openmmlab-community/mm_grounding_dino_large_all",
+  "hf_revision": "0445d0a0ae5f0fa6be689cf7243d4d0ef4ba7de0",
+  "bundle": "mm-grounding-dino-large-all-fp16.bundle",
+  "family": "mm_grounding_dino",
+  "task": "image_text_to_boxes",
+  "precision": "fp16",
+  "image_height": 800,
+  "image_width": 800,
+  "testcases": [
+    {
+      "name": "mm-grounding-dino-large-all-fp16",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg",
+      "prompt": "a car. a mountain. the sky. the ocean.",
+      "box_threshold": 0.3,
+      "text_threshold": 0.25,
+      "max_score_error": 0.05
+    }
+  ],
+  "tensor_parallel_size": 1
+}

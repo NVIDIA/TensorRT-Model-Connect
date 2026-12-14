@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+candidate:
+  model_directory: trtmc-reference/dlrmv3
+
+reference:
+  requirements: families/hstu/requirements.txt
+  prepare: families/hstu/tests/reference/prepare.py
+  adapter: families/hstu/tests/reference/adapter.py
+  precision: fp32
+  mode: eager
+
+absolute: [ranking_score_parity]
+benchmarks:
+  ranking_score_parity:
+    suite: dlrmv3-ranking-parity
+    metric: vector_parity
+    gate: {min_cosine: 0.995, max_relative_l2: 0.05}
+    suite_definition:
+      suite: dlrmv3-synthetic-batches-20
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/hstu/tests/reference/inputs.py
+      selection: {method: first, count: 20}
+performance:
+  suite: {from_benchmark: dlrmv3-ranking-parity}

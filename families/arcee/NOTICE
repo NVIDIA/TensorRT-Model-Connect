@@ -1,0 +1,5 @@
+The letter and number tables in runtime/unicode_categories.h are derived from
+the Unicode Character Database 16.0.0 (UnicodeData.txt):
+https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt
+Copyright 1991-2026 Unicode, Inc.
+Licensed under the Unicode License v3; see UNICODE_LICENSE.txt.

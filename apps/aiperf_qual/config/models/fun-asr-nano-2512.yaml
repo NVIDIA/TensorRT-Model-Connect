@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/fun_asr_nano/reference/adapter.py
+  requirements: families/fun_asr_nano/tests/requirements.txt
+  mode: eager
+absolute:
+  - name: librispeech
+    suite: fun-asr-nano-2512-librispeech-short
+    suite_definition: fun-asr-nano-2512-librispeech-short
+performance:
+  suite: {from_benchmark: fun-asr-nano-2512-librispeech-short}

@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <iosfwd>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -33,9 +34,9 @@ struct BundleInfo {
     std::vector<BundleSectionInfo> sections;
 };
 
-// Validates a bundle once and reads named sections directly from the file.
-// The reader owns its path and metadata, so copies remain valid after the
-// caller that created them returns.
+// Validates a bundle once and reads named sections from the same open file.
+// Copies share the file handle. Publish updates by replacing the file, and
+// keep the contents of each opened bundle immutable.
 class BundleReader {
   public:
     explicit BundleReader(std::string bundle_path);
@@ -45,6 +46,11 @@ class BundleReader {
     const BundleSectionInfo* find_section(std::string_view name) const noexcept;
     std::vector<char> read_section(std::string_view name) const;
 
+    // Read a bounded range relative to one validated section. The range cannot
+    // cross into another section, including when offset + length overflows.
+    std::vector<char> read_section_range(std::string_view name, std::uint64_t offset,
+                                         std::uint64_t length) const;
+
     /// Copy a named section to an output stream using bounded working memory.
     /// @param name Validated bundle section name.
     /// @param output Caller-owned stream; may contain partial data on failure.
@@ -52,10 +58,12 @@ class BundleReader {
     void copy_section(std::string_view name, std::ostream& output) const;
 
   private:
+    struct File;
     std::string path_;
     BundleInfo info_;
     std::uint64_t data_offset_{0};
     std::uint64_t file_size_{0};
+    std::shared_ptr<File> file_;
 };
 
 // Read metadata without loading the engine.

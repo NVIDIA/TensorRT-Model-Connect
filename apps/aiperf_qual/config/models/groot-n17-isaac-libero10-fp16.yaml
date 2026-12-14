@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+candidate:
+  model_directory: trtmc-reference/isaac-libero10-root
+reference:
+  model_directory: trtmc-reference/isaac-libero10-root/isaac-libero10
+  requirements: families/lerobot_groot/requirements.txt
+  prepare: families/lerobot_groot/reference/prepare_isaac.py
+  adapter: families/lerobot_groot/reference/isaac_adapter.py
+  precision: fp32
+  timing_precision: fp32
+  mode: eager
+benchmarks:
+  action_chunk_parity:
+    suite_definition:
+      suite: isaac-libero-observations-50
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/lerobot_groot/reference/isaac_inputs.py
+      selection: {method: first, count: 50}
+    # All seven coordinates (including the unbinarized gripper) are checked by magnitude against the E2E
+    # FP16-vs-FP32 limit (0.03; 49/50 LIBERO-10 frames pass <= 0.0253 and arm max is 0.0037). At most one
+    # frame (2%) may reach 0.06 (observed 0.0589 on episode138/frame32, cosine 0.99989).
+    gate: {max_abs_error: 0.03,
+           outliers: {max_fraction: 0.02, gate: {max_abs_error: 0.06}}}
+performance:
+  suite: {from_benchmark: action-chunk-parity}

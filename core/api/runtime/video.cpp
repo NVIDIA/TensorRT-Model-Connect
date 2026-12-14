@@ -750,7 +750,46 @@ const trtmc_batch_initial_image_text_to_audio_video_api_v1
         batch_count<AudioVideoStorage>,
         batch_item<AudioVideoStorage, trtmc_audio_video_result_view_v1>};
 
+trtmc_status TRTMC_CALL temporal_span_run(trtmc_model* model,
+                                          const trtmc_text_video_to_temporal_span_request_v1* input,
+                                          const trtmc_config_view_v1* config,
+                                          trtmc_temporal_span_v1* out,
+                                          trtmc_error** error) noexcept {
+    if (out)
+        *out = {};
+    return guarded(error, [&] {
+        require(input && out, "video grounding request and output are required");
+        const auto query = string_view(input->query);
+        require(!query.empty(), "video grounding query must be nonempty");
+        const auto duration = input->duration_seconds;
+        require(std::isfinite(duration) && duration > 0,
+                "video duration must be finite and positive");
+        std::vector<internal::ImageView> frames;
+        const auto video = video_input(input->video, frames);
+        const auto times = video.timestamps_seconds;
+        require(times.empty() || (times[0] >= 0 && times[times.size() - 1] <= duration),
+                "frame timestamps must be within the clip duration");
+        const ConvertedConfig options(config);
+        using Interface = internal::ITextVideoToTemporalSpan;
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        auto& family = require_interface<Interface>(model, Interface::kTask);
+        validate_task_config(model_owner(model), internal::contract_key<Interface>(),
+                             options.view());
+        const auto span = family.run({video, query, duration}, options.view());
+        output_check(std::isfinite(span.start_seconds) && std::isfinite(span.end_seconds) &&
+                         span.start_seconds >= 0 && span.end_seconds <= duration &&
+                         span.start_seconds <= span.end_seconds,
+                     "family returned a temporal span outside the clip or in reverse order");
+        *out = {span.start_seconds, span.end_seconds};
+    });
+}
+
+const trtmc_text_video_to_temporal_span_api_v1 text_video_to_temporal_span_api = {
+    {1, 0, sizeof(trtmc_text_video_to_temporal_span_api_v1)}, temporal_span_run};
+static_assert(offsetof(trtmc_text_video_to_temporal_span_api_v1, header) == 0);
+
 const TaskBinding bindings[] = {
+    {internal::ITextVideoToTemporalSpan::kTask, 1, 0, &text_video_to_temporal_span_api.header},
     {internal::IBatchInitialImageTextToVideo::kTask, 1, 0,
      &batch_initial_image_text_to_video_api.header},
     {internal::IBatchVideoTextToFutureVideo::kTask, 1, 0,

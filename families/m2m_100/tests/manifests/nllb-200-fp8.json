@@ -1,0 +1,37 @@
+{
+  "name": "nllb-200-distilled-600m-fp8",
+  "hf_id": "facebook/nllb-200-distilled-600M",
+  "hf_revision": "f8d333a098d19b4fd9a8b18f94170487ad3f821d",
+  "bundle": "nllb-200-distilled-600m-fp8.bundle",
+  "family": "m2m_100",
+  "task": "text_generation",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "testcases": [
+    {
+      "name": "nllb-200-distilled-600m-fp8",
+      "premerge": true,
+      "reference_precision": "fp16",
+      "prompt": "The house is wonderful.",
+      "max_new_tokens": 32,
+      "source_language": "eng_Latn",
+      "source_language_token_id": 256047,
+      "target_language": "fra_Latn",
+      "forced_bos_token_id": 256057,
+      "max_mean_kl": 0.02,
+      "min_top1": 0.95,
+      "teacher_forced_inputs": [
+        {"text": "My name is Sarah and I love learning new languages.", "source_language": "eng_Latn", "target_language": "deu_Latn"},
+        {"text": "The weather in Paris was sunny yesterday, but it will rain tomorrow.", "source_language": "eng_Latn", "target_language": "spa_Latn"},
+        {"text": "Die Regierung hat am Dienstag einen neuen Plan für die Schulen vorgestellt.", "source_language": "deu_Latn", "target_language": "eng_Latn"},
+        {"text": "Le chat dort sur le canapé depuis ce matin.", "source_language": "fra_Latn", "target_language": "eng_Latn"},
+        {"text": "Scientists have discovered a new species of frog in the rainforest of Brazil.", "source_language": "eng_Latn", "target_language": "ita_Latn"},
+        {"text": "Please send me the report before the meeting on Friday.", "source_language": "eng_Latn", "target_language": "por_Latn"},
+        {"text": "The museum will be closed for renovation until the end of next year.", "source_language": "eng_Latn", "target_language": "rus_Cyrl"},
+        {"text": "Children learn faster when they can play and ask questions.", "source_language": "eng_Latn", "target_language": "zho_Hans"}
+      ]
+    }
+  ],
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256
+}

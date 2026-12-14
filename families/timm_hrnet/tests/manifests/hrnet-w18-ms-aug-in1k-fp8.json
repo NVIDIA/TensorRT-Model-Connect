@@ -1,0 +1,20 @@
+{
+  "name": "hrnet-w18-ms-aug-in1k-fp8",
+  "hf_id": "timm/hrnet_w18.ms_aug_in1k",
+  "hf_revision": "7e2c5583769f54514fd87e3ba9de408e33eaba0f",
+  "bundle": "hrnet-w18-ms-aug-in1k-fp8.bundle",
+  "family": "timm_hrnet",
+  "task": "classification",
+  "precision": "fp16",
+  "testcases": [
+    {
+      "name": "hrnet-w18-ms-aug-in1k-fp8",
+      "premerge": true,
+      "test_image": "data/stop.png",
+      "logit_cosine_floor": 0.958
+    }
+  ],
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1,
+  "quantization": "fp8"
+}

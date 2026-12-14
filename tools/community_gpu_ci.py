@@ -11,6 +11,10 @@ import importlib.util
 import os
 import re
 import sys
+import shutil
+import tempfile
+import urllib.request
+from urllib.parse import urlsplit
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +28,8 @@ from tools.ci.process import CiError
 
 FAMILY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 SHARED_SMOKE_FAMILIES = ("bert", "gpt2", "qwen", "timm_vit", "whisper")
+_HUB_TOKEN_ENV = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+_STAGED_FAMILIES_ENV = "TRTMC_GPU_STAGED_FAMILIES"
 
 
 @dataclass(frozen=True)
@@ -33,6 +39,7 @@ class FamilyPlan:
     family: str
     testcases: tuple[str, ...]
     checkpoints: tuple[tuple[str, str | None], ...]
+    external_files: tuple[tuple[str, str], ...] = ()
 
 
 def _family_list(raw: str, label: str) -> tuple[str, ...]:
@@ -85,6 +92,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
 
     cases: list[str] = []
     checkpoints: set[tuple[str, str | None]] = set()
+    external_files: dict[str, str] = {}
     manifests = sorted((root / "tests/manifests").glob("*.json"))
     for path in manifests:
         try:
@@ -111,6 +119,33 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                 if revision is not None and (not isinstance(revision, str) or not revision):
                     raise ValueError("hf_revision must be a non-empty string when present")
                 checkpoints.add((repo_id, revision))
+            if selected_cases:
+                entries = manifest.get("external_files", [])
+                if not isinstance(entries, list):
+                    raise ValueError("external_files must be a list")
+                for entry in entries:
+                    if not isinstance(entry, dict) or set(entry) != {"path", "url"}:
+                        raise ValueError("external file requires path and url")
+                    relative, url = entry["path"], entry["url"]
+                    if not isinstance(relative, str) or not all(
+                        re.fullmatch(r"[A-Za-z0-9_.-]+", part) and part not in {".", ".."}
+                        for part in relative.split("/")
+                    ):
+                        raise ValueError("invalid external file path")
+                    if not isinstance(url, str):
+                        raise ValueError("external file URL must be a string")
+                    parsed = urlsplit(url)
+                    if (
+                        parsed.scheme != "https"
+                        or not parsed.hostname
+                        or parsed.username is not None
+                        or parsed.password is not None
+                        or parsed.fragment
+                    ):
+                        raise ValueError("external file URL requires unauthenticated HTTPS")
+                    if relative in external_files and external_files[relative] != url:
+                        raise ValueError("conflicting external file paths")
+                    external_files[relative] = url
             cases.extend(selected_cases)
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as error:
             raise CiError(f"invalid GPU manifest {path}: {error}") from error
@@ -126,6 +161,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
         family=family,
         testcases=tuple(sorted(cases)),
         checkpoints=tuple(sorted(checkpoints, key=lambda item: (item[0], item[1] or ""))),
+        external_files=tuple(sorted(external_files.items())),
     )
 
 
@@ -153,9 +189,53 @@ def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
                 f"checkpoint revision changed while staging {repo_id}: "
                 f"resolved={resolved}, downloaded={snapshot.name}"
             )
-        if not (snapshot / "config.json").is_file():
-            raise CiError(f"staged checkpoint has no config.json: {repo_id}@{resolved}")
+        if not any((snapshot / name).is_file() for name in ("config.json", "model_index.json")):
+            raise CiError(
+                f"staged checkpoint has no config.json or model_index.json: {repo_id}@{resolved}"
+            )
         print(f"Staged checkpoint {repo_id}@{resolved}")
+
+
+class _HttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject a downgrade before urllib follows any redirect hop."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != "https":
+            raise CiError("external file redirected away from HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _stage_external_files(plan: FamilyPlan, parent: Path) -> dict[str, str]:
+    """Stage declared public assets before offline tests, without Hub credentials.
+
+    A fresh directory prevents reuse of stale files or contributor symlinks.
+    Downloads are atomic and failures never publish a model directory.
+    """
+    if not plan.external_files:
+        return {}
+    parent.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix=f"{plan.family}-", dir=parent))
+    opener = urllib.request.build_opener(_HttpsRedirectHandler())
+    try:
+        for relative, url in plan.external_files:
+            output = root / relative
+            output.parent.mkdir(parents=True, exist_ok=True)
+            temporary = output.with_name(output.name + ".part")
+            request = urllib.request.Request(url, headers={"User-Agent": "TRTMC-CI"})
+            with (
+                opener.open(request, timeout=120) as source,
+                temporary.open("wb") as target,
+            ):
+                if urlsplit(source.geturl()).scheme != "https":
+                    raise CiError("external file redirected away from HTTPS")
+                shutil.copyfileobj(source, target)
+            if temporary.stat().st_size == 0:
+                raise CiError(f"empty external file: {relative}")
+            temporary.replace(output)
+    except Exception:
+        shutil.rmtree(root)
+        raise
+    return {f"TRTMC_{plan.family.upper()}_MODEL_DIR": str(root)}
 
 
 def _install_family_requirements(context: CiContext, plans: tuple[FamilyPlan, ...]) -> None:
@@ -220,19 +300,58 @@ def _runtime_root(build: Path, plan: FamilyPlan, repository: Path | None = None)
     return runtime
 
 
-def run(repository: Path, env: dict[str, str]) -> None:
-    """Build native contracts, stage checkpoints, and execute selected E2E cases."""
-    repository = repository.resolve()
-    selected = selected_families(
+def _selection_from_env(env: dict[str, str]) -> tuple[str, ...]:
+    return selected_families(
         env.get("TRTMC_GPU_SCOPE", ""),
         env.get("TRTMC_GPU_FAMILIES", ""),
         env.get("TRTMC_GPU_DIRECT_FAMILIES", ""),
         env.get("TRTMC_GPU_ADDED_FAMILIES", ""),
     )
+
+
+def _checkpoint_env(env: dict[str, str]) -> dict[str, str]:
+    return {**env, "HF_HOME": env.get("HF_HOME", "/tmp/trtmc-community-huggingface")}
+
+
+def _stage_and_reexec(repository: Path, env: dict[str, str]) -> None:
+    """Replace the credentialed process before building or executing family code."""
+    staged = []
+    checkpoint_env = _checkpoint_env(env)
+    for family in _selection_from_env(env):
+        try:
+            plan = family_plan(repository, family)
+            _stage_checkpoints((plan,), Path(checkpoint_env["HF_HOME"]) / "hub")
+            staged.append(family)
+        except (CiError, OSError, ValueError, RuntimeError) as error:
+            print(f"Community GPU checkpoint staging failed for {family}: {type(error).__name__}",
+                  file=sys.stderr)
+    runtime_env = {
+        key: value
+        for key, value in checkpoint_env.items()
+        if key not in (*_HUB_TOKEN_ENV, "HF_TOKEN_PATH")
+    }
+    runtime_env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+    runtime_env[_STAGED_FAMILIES_ENV] = json.dumps(staged)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(sys.executable, [sys.executable, "-m", "tools.community_gpu_ci"], runtime_env)
+
+
+def run(repository: Path, env: dict[str, str]) -> None:
+    """Build native contracts, stage checkpoints, and execute selected E2E cases."""
+    repository = repository.resolve()
+    selected = _selection_from_env(env)
+    staged = (
+        _family_list(env[_STAGED_FAMILIES_ENV], _STAGED_FAMILIES_ENV)
+        if _STAGED_FAMILIES_ENV in env
+        else None
+    )
     failures: list[tuple[str, str]] = []
     plans: list[FamilyPlan] = []
     for family in selected:
         try:
+            if staged is not None and family not in staged:
+                raise CiError("checkpoint staging did not complete")
             plans.append(family_plan(repository, family))
         except (CiError, OSError, ValueError) as error:
             failures.append((family, str(error)))
@@ -290,10 +409,7 @@ def run(repository: Path, env: dict[str, str]) -> None:
         limit=env.get("CPP_BUILD_TIMEOUT", "30m"),
     )
 
-    checkpoint_env = {
-        **env,
-        "HF_HOME": env.get("HF_HOME", "/tmp/trtmc-community-huggingface"),
-    }
+    checkpoint_env = _checkpoint_env(env)
     for plan in plans:
         print(f"Running Community GPU E2E: {plan.family} ({', '.join(plan.testcases)})")
         try:
@@ -315,9 +431,12 @@ def run(repository: Path, env: dict[str, str]) -> None:
                 limit=env.get("CPP_BUILD_TIMEOUT", "30m"),
             )
             runtime_root = _runtime_root(build, plan, repository)
-            _stage_checkpoints((plan,), Path(checkpoint_env["HF_HOME"]) / "hub")
+            if staged is None:
+                _stage_checkpoints((plan,), Path(checkpoint_env["HF_HOME"]) / "hub")
+            external_env = _stage_external_files(plan, build.parent / "trtmc-community-external")
             runtime_env = {
                 **checkpoint_env,
+                **external_env,
                 "CMAKE_CUDA_ARCHITECTURES": build_env["CMAKE_CUDA_ARCHITECTURES"],
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
@@ -349,7 +468,11 @@ def run(repository: Path, env: dict[str, str]) -> None:
 def main() -> int:
     """Run the environment-driven Community GPU entrypoint."""
     try:
-        run(Path.cwd(), dict(os.environ))
+        env = dict(os.environ)
+        if any(env.get(key) for key in _HUB_TOKEN_ENV):
+            _stage_and_reexec(Path.cwd(), env)
+        else:
+            run(Path.cwd(), env)
     except (CiError, OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

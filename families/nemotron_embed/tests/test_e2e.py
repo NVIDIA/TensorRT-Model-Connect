@@ -323,6 +323,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             .to("cuda")
         )
     prompts = json.loads((directory / "config_sentence_transformers.json").read_text())["prompts"]
+    # 16-bit engines are compared with the same float32 reference at looser bounds.
+    cosine_min = float(case.get("cosine_min", 0.99999))
+    embedding_atol = float(case.get("embedding_atol", 1e-4))
     for item in case["inputs"]:
         prefix = {"default": "", "query": prompts["query"], "document": prompts["document"]}[
             item["role"]
@@ -354,7 +357,12 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         record_evidence("inputs", {"input": item, "token_ids": inputs["input_ids"].cpu().numpy()})
         record_evidence(
             "thresholds",
-            {"cosine_min": 0.99999, "embedding_atol": 1e-4, "embedding_rtol": 0, "norm_atol": 1e-5},
+            {
+                "cosine_min": cosine_min,
+                "embedding_atol": embedding_atol,
+                "embedding_rtol": 0,
+                "norm_atol": 1e-5,
+            },
         )
         record_evidence("native", {"role": item["role"], "text": item["text"], "values": actual})
         record_evidence(
@@ -374,10 +382,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             assert abs(np.linalg.norm(actual) - 1) <= 1e-5
         cosine = np.dot(actual, expected) / (np.linalg.norm(actual) * np.linalg.norm(expected))
         with evidence_stage("comparison"):
-            assert cosine >= 0.99999
+            assert cosine >= cosine_min
         with evidence_stage("comparison"):
-            np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=0)
-        mismatch = int(np.count_nonzero(~np.isclose(actual, expected, atol=1e-4, rtol=0)))
+            np.testing.assert_allclose(actual, expected, atol=embedding_atol, rtol=0)
+        mismatch = int(np.count_nonzero(~np.isclose(actual, expected, atol=embedding_atol, rtol=0)))
         record_evidence(
             "metrics",
             {
@@ -396,8 +404,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                     "name": "cosine",
                     "actual": float(cosine),
                     "operator": ">=",
-                    "expected": 0.99999,
-                    "passed": bool(cosine >= 0.99999),
+                    "expected": cosine_min,
+                    "passed": bool(cosine >= cosine_min),
                 },
                 {
                     "name": "values_outside_tolerance",

@@ -1,0 +1,19 @@
+{
+  "name": "segformer-b0-ade-fp8",
+  "hf_id": "nvidia/segformer-b0-finetuned-ade-512-512",
+  "hf_revision": "489d5cd81a0b59fab9b7ea758d3548ebe99677da",
+  "bundle": "segformer-b0-ade-fp8.bundle",
+  "family": "segformer",
+  "task": "segmentation",
+  "precision": "fp16",
+  "testcases": [
+    {
+      "name": "segformer-b0-ade-fp8",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg"
+    }
+  ],
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1,
+  "quantization": "fp8"
+}

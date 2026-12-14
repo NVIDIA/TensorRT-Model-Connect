@@ -1,0 +1,15 @@
+{
+  "name": "acestep-xl-turbo-bf16",
+  "hf_id": "ACE-Music/acestep-v15-xl-turbo-diffusers",
+  "hf_revision": "200ba991ae448051e14b0183157e35c2d27c9fb0",
+  "bundle": "acestep-xl-turbo-bf16.bundle",
+  "family": "ace_step",
+  "task": "text_to_audio",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "testcases": [
+    {"name": "acestep-xl-turbo-jazz", "premerge": true, "prompt_file": "jazz.txt", "seed": 42},
+    {"name": "acestep-xl-turbo-synthwave", "premerge": true, "prompt_file": "synthwave.txt", "seed": 42}
+  ]
+}

@@ -1,0 +1,2 @@
+# Pinned to match the exact Pillow 13.0.0 8-bit bicubic resampling pass order reproduced in C++.
+pillow==13.0.0

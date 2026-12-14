@@ -9,6 +9,7 @@
 #include "trtmc/runtime/trt_backend.h"
 
 #include <cmath>
+#include <iostream>
 #include <string>
 
 namespace {
@@ -129,6 +130,8 @@ class FixtureModel final : public IModel, public ITextContinuation {
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.reader.info().family != "api_fixture")
         throw std::runtime_error("unexpected API fixture family");
+    if (context.reader.find_section("fixture.log_on_load"))
+        std::cout << "fixture: loading model" << std::endl;
     const auto plan = context.reader.read_section("engine.plan");
     if (std::string(plan.begin(), plan.end()) != "PLAN")
         throw std::runtime_error("fixture bundle payload is wrong");

@@ -12,6 +12,7 @@ from .e2e import E2ERunner
 from .package import WheelPackageManager
 from .process import CiError
 from .quality import ImpactAnalyzer, SourceQualityChecks, UnitTestRunner
+from .environment import ReferenceEnvironment
 
 
 class CiPipeline:
@@ -25,11 +26,21 @@ class CiPipeline:
             "lint": (("Lint changed source files", quality.lint_changed_files),),
             "source-quality": (("Run new-architecture source checks", quality.run),),
             "premerge-unit": (("Run all CPU units", UnitTestRunner(context).premerge),),
+            "premerge-unit-python": (
+                ("Run Python CPU units", UnitTestRunner(context).python_units),
+            ),
+            "premerge-unit-cpp": (("Run C++ CPU units", UnitTestRunner(context).cpp_units),),
             "package": (
                 ("Build native wheel", package.build),
                 ("Install and verify native wheel", package.install_once),
             ),
-            "setup": (("Install and verify native wheel", package.install_once),),
+            "setup": (
+                ("Install and verify native wheel", package.install_once),
+                (
+                    "Prepare isolated family reference",
+                    ReferenceEnvironment(context).prepare_selected,
+                ),
+            ),
             "selective-e2e": (("Run impacted family E2E", E2ERunner(context).selective),),
         }
 

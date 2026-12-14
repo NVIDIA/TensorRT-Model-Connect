@@ -5,128 +5,105 @@ This family builds `nvidia/c-fast-foundationstereo` with the pinned
 engines: a feature engine (EdgeNeXt-style encoder, 704 x 704 input, fp32
 convolution accumulation) and a post engine (cost volume through the family
 plugins, 3-D cost aggregation, 8 GRU refinement iterations at 1/4 resolution,
-upsampling). The build is fp16, batch 1, at a fixed 704 x 704 input. The family
-has no quantized build.
+upsampling). The build is fp16, batch 1, at a fixed 704 x 704 input.
+`--quantization fp8` runs the eligible feature-engine convolutions in FP8 (see
+FP8 quantization); the default stays `none`.
 
-## FP8 quantization study (not shipped)
+## FP8 quantization
 
-FP8 self-quantization of the convolutions was built and measured on TensorRT
-11.4 (B200 and B300, and a TensorRT 11.1 check on B200). It is not shipped: every
-variant is within 0.6% of the fp16 pipeline (0.998x to 1.002x on B200 and B300
-with TensorRT 11.4, 0.998x to 1.006x on B200 with 11.1).
-This section records the recipe, the method and the numbers, so that the study
-does not have to be repeated. The FP8 code was not merged; this family has no
-FP8 build.
+`--quantization fp8` quantizes the original checkpoint at build time; no FP8 or
+NVFP4 checkpoint and no official quantization config exist for this model. The
+feature engine runs its eligible 2-D convolutions in FP8; the post engine is the
+default one.
 
-### Summary and decision
+### Summary
 
-| Item | fp16 (manifest) | Best FP8 variant | FP8 vs fp16 |
+TensorRT 11.4.0.106, batch 1, against the fp16 default (feature + post engine):
+
+| Item | default | FP8 | FP8 vs default |
 |---|---|---|---|
-| Feature + post latency, B200 (TensorRT 11.4) | 17.214 ms | 17.175 ms (feature engine in FP8) | 1.002x |
-| Feature + post latency, B300 (TensorRT 11.4) | 17.435 ms | 17.408 ms (feature engine in FP8) | 1.002x |
-| Plan size, feature + post, B200 | 71.4 MiB | 65.7 to 71.9 MiB | -8% to +0.7% |
-| EPE, 7 held-out Middlebury-Q scenes, B200 (PyTorch 0.343 px) | 0.342 px | 0.341 to 0.350 px | -0.001 to +0.008 px |
+| Feature + post latency, B200 / B300 | 11.092 / 10.865 ms | 11.109 / 10.872 ms | 0.998x / 0.999x |
+| Feature plan | 37.8 MiB | 33.5 MiB | -11% |
+| Feature + post plans | 72.7 MiB | 68.3 MiB | -6% |
+| EPE, 7 held-out Middlebury-Q scenes, B200 / B300 (PyTorch 0.343 px) | 0.342 / 0.342 px | 0.348 / 0.345 px | +0.006 / +0.004 px |
+| E2E office pair vs PyTorch, B200: mean abs difference / bad-2 | 0.154 px / 1.5% | 0.599 px / 5.6% | worse |
 | Non-finite outputs | 0 | 0 | none |
 
-Decision: do not ship FP8 for Fast-FoundationStereo.
+The gain is the smaller feature plan; the speed is unchanged. The quality loss
+is small on Middlebury-Q but clear on the office pair of the E2E case, whose
+disparities differ more from PyTorch (mean 0.6 px instead of 0.15 px).
 
-- Speed: the convolutions that TensorRT runs as convolution kernels are about
-  12% of the pipeline time (1.7 of 14.0 ms in the layer profile), and only
-  part of them can use FP8. The rest of the time is in fused element-wise and
-  recurrent kernels (GRU iterations, cost-volume processing) and in the family
-  plugins, which FP8 Q/DQ on convolutions does not change.
-- Quality is not the reason: the post-engine variants are within 0.002 px EPE
-  of the fp16 engine. The feature-engine variant loses 0.008 px.
-- Plan size gain is small (at most 5.6 MiB, feature engine only) and comes with
-  no speed gain.
-
-### Recipe that was measured
-
-No FP8 or NVFP4 checkpoint of this model exists, and no official quantization
-config exists for it. Each quantized convolution is built as
-`input -> Quantize -> Dequantize(fp16) -> Convolution(+bias)`, with the kernel
-`FP8 constant -> Dequantize(fp16, axis 0)`, in place of the family's fp16
-convolution (batch norm folded first, as in the fp16 build).
+### Recipe
 
 | Choice | Decision |
 |---|---|
-| Eligible convolutions | 2-D (and, in one variant, 3-D) convolutions with groups = 1 and input and output channels that are multiples of 16 |
-| fp16 | depthwise and grouped convolutions, convolutions with fewer than 16 or non-multiple-of-16 channels, deconvolutions, the convolutions inside the family plugins, GEMMs |
-| Weight scale | per output channel, amax / 448 of the batch-norm-folded kernel, at build time |
-| Activation scale | static, per tensor, max \|input\| / 448 (the statistic of ModelOpt max calibration), from forward pre-hooks on the official PyTorch model under fp16 autocast |
-| Dequantize type | fp16; no non-finite value, fp32 Dequantize was not needed |
-
-Variants:
-
-| Variant | Engine | FP8 convolutions | Not eligible (fp16) |
-|---|---|---|---|
-| feature 2-D | feature | 11 | 27 |
-| post 2-D | post | 7 | 54 |
-| post 2-D and 3-D | post | 12 | 49 |
-
-The engine inspector shows FP8 inputs on the quantized layers of each variant.
+| Quantized | 2-D convolutions of the feature engine (EdgeNeXt-style encoder, decoder, 2x stem) with groups = 1 and input and output channels that are multiples of 16: 11 eligible, 9 in FP8 |
+| Kept fp16 | 2 eligible convolutions with outlier inputs (`feature.deconv32_16.conv2.conv1`, `feature.deconv16_8.conv2.conv1`, input scale above 20x the median; `null` in the scale file), depthwise and grouped convolutions, convolutions with fewer than 16 or non-multiple-of-16 channels, deconvolutions, GEMMs, the whole post engine (cost volume, 3-D aggregation, GRU refinement, family plugins) |
+| Graph | `input -> Quantize -> Dequantize(fp16) -> Convolution(+bias)`, kernel `FP8 constant -> Dequantize(fp16, axis 0)`; batch norm folded first, as in the fp16 build |
+| Weight scale | per output channel, amax / 448 of the (folded) kernel, at build time; a channel scale is at least 2^-14 (the smallest normal fp16 value; no channel of this checkpoint needs it) |
+| Activation scale | static, per tensor, max \|input\| / 448 (the ModelOpt max-calibration statistic) from forward pre-hooks on the official PyTorch model under fp16 autocast, 8 iterations, on the 8 calibration scenes (`calibrate_fp8_scales.py`) |
+| Scale file | `fp8_activation_scales.json`, keyed by the build profile (704 x 704, 192 disparities, 8 iterations), the count of eligible convolutions and two kernel sums; a missing or extra convolution is an error |
+| Checks | an already-quantized checkpoint, formats other than `fp8` and tensor parallelism are refused |
 
 ### Method
 
-- GPUs: B200 and B300, one GPU per job, all variants built and timed in the
-  same job; TensorRT 11.4.0.106 (target) and 11.1.0.106 (B200 check); torch
-  2.14.0 (CUDA 13).
+- GPUs: B200 and B300, one GPU per job; TensorRT 11.4.0.106 (target) and
+  11.1.0.106 (B300 check). Both bundles are built through the family `build()`;
+  the feature engine is built three times per variant (11.4) and the median of
+  the per-build medians is reported.
 - Data: Middlebury v3 trainingQ, the 15 scenes of the 700 x 700 profile of
   `tests/prepare_middlebury_q.py`. Calibration: the first 8 scenes by name
   (Adirondack to Pipes). Held out: Playroom, Playtable, PlaytableP, Recycle,
-  Shelves, Teddy, Vintage.
-- Quality: end-point error (EPE) and bad-2 (error above 2 px) against the
-  ground truth on non-occluded pixels, and the mean absolute disparity
-  difference against the official PyTorch model (fp16 autocast, 8 iterations).
-  Non-finite check on the 7 held-out scenes.
-- Speed: feature engine, post engine and both back to back, median of 7
-  interleaved rounds of 20 calls (3 warmups), batch 1. The copy between the
-  two engines is not timed.
+  Shelves, Teddy, Vintage. The E2E office pair is in neither set.
+- Quality: end-point error (EPE) and bad-2 against the ground truth on
+  non-occluded pixels; mean absolute difference and cosine against the official
+  PyTorch model (fp16 autocast, 8 iterations).
+- Speed: feature engine and feature + post engines back to back, median of 9
+  interleaved rounds of 20 calls (3 warmups). The copy between the two engines
+  is not timed.
+- Non-finite scan: the 15 scenes, the office pair and four stress pairs
+  (uniform noise, all black, all white, a checkerboard; right image shifted by
+  7 px).
 
 ### Results
 
-Speed (ms per call; x is fp16 time over variant time for feature + post):
-
-| GPU | TensorRT | Variant | feature | post | feature + post | x |
+| GPU | TensorRT | default feature + post (ms) | FP8 (ms) | x | default feature (ms) | FP8 feature (ms) |
 |---|---|---|---|---|---|---|
-| B200 | 11.4 | fp16 | 4.268 | 12.893 | 17.214 | 1.000 |
-| B200 | 11.4 | feature 2-D | 4.253 | 12.885 | 17.175 | 1.002 |
-| B200 | 11.4 | post 2-D | 4.270 | 12.921 | 17.246 | 0.998 |
-| B200 | 11.4 | post 2-D and 3-D | 4.264 | 12.904 | 17.226 | 0.999 |
-| B300 | 11.4 | fp16 | 4.435 | 12.953 | 17.435 | 1.000 |
-| B300 | 11.4 | feature 2-D | 4.413 | 12.956 | 17.408 | 1.002 |
-| B300 | 11.4 | post 2-D | 4.434 | 12.977 | 17.462 | 0.998 |
-| B300 | 11.4 | post 2-D and 3-D | 4.432 | 12.982 | 17.461 | 0.998 |
-| B200 | 11.1 | fp16 | 4.337 | 11.824 | 16.201 | 1.000 |
-| B200 | 11.1 | feature 2-D | 4.228 | 11.824 | 16.107 | 1.006 |
-| B200 | 11.1 | post 2-D | 4.334 | 11.864 | 16.236 | 0.998 |
-| B200 | 11.1 | post 2-D and 3-D | 4.335 | 11.830 | 16.219 | 0.999 |
+| B200 | 11.4 | 11.092 | 11.109 | 0.998 | 1.850 | 1.861 |
+| B300 | 11.4 | 10.865 | 10.872 | 0.999 | 1.763 | 1.766 |
+| B300 | 11.1 | 9.987 | 10.038 | 0.995 | 1.644 | 1.656 |
 
-On B200 the fp16 post engine is faster with TensorRT 11.1 than with 11.4
-(11.824 against 12.893 ms, separate jobs); FP8 does not change the result on
-either version. Quality with TensorRT 11.1 matches 11.4 within 0.004 px EPE.
+Feature plan size (MiB): 37.8 to 33.5 (B200 and B300, 11.4), 36.5 to 29.2
+(B300, 11.1). The post plan is unchanged (34.7 to 34.9 MiB).
 
-Plan size (MiB, TensorRT 11.4):
+| GPU, TensorRT | Build | EPE held-out (px) | bad-2 held-out | EPE all 15 (px) | mean abs diff vs PyTorch, held-out (px) | office: cosine / mean abs diff / bad-2 vs PyTorch |
+|---|---|---|---|---|---|---|
+| B200, 11.4 | default | 0.342 | 2.25% | 0.440 | 0.011 | 0.99990 / 0.154 / 1.5% |
+| B200, 11.4 | FP8 | 0.348 | 2.44% | 0.443 | 0.069 | 0.99838 / 0.599 / 5.6% |
+| B300, 11.4 | default | 0.342 | 2.24% | 0.440 | 0.011 | 0.99993 / 0.157 / 1.6% |
+| B300, 11.4 | FP8 | 0.345 | 2.35% | 0.442 | 0.066 | 0.99850 / 0.593 / 5.3% |
+| B300, 11.1 | default | 0.342 | 2.25% | 0.440 | 0.011 | 0.99993 / 0.147 / 1.4% |
+| B300, 11.1 | FP8 | 0.344 | 2.30% | 0.440 | 0.067 | 0.99806 / 0.641 / 5.8% |
 
-| GPU | Engine | fp16 | FP8 variant |
-|---|---|---|---|
-| B200 | feature | 35.1 | 29.5 (feature 2-D) |
-| B200 | post | 36.3 | 36.8 (post 2-D), 35.4 (post 2-D and 3-D) |
-| B300 | feature | 35.3 | 29.5 (feature 2-D) |
-| B300 | post | 37.4 | 36.8 (post 2-D), 36.3 (post 2-D and 3-D) |
+PyTorch EPE on the held-out scenes: 0.343 px. No non-finite output in any build.
 
-Quality (7 held-out scenes, non-occluded pixels, TensorRT 11.4, B200; B300
-within 0.001 px; PyTorch EPE 0.343 px):
+The premerge case `fast-foundation-stereo-fp8` (office pair, native runtime
+against PyTorch) has its own thresholds (cosine >= 0.99, mean abs error <= 2.0
+px, bad-2 <= 15%), because the FP8 build does not meet the fp16 case's (0.999,
+0.5 px, 3%) on this pair. Native runs, B200 / B300 (TensorRT 11.4):
 
-| Engine | EPE (px) | bad-2 | Mean abs difference vs PyTorch (px) | Finite |
+| Build | cosine | mean abs error (px) | bad-2 | Result |
 |---|---|---|---|---|
-| fp16 | 0.342 | 2.24% | 0.011 | yes |
-| feature 2-D | 0.350 | 2.52% | 0.075 | yes |
-| post 2-D | 0.344 | 2.29% | 0.023 | yes |
-| post 2-D and 3-D | 0.341 | 2.22% | 0.033 | yes |
+| FP8 | 0.9980 to 0.9985 / 0.9986 to 0.9987 | 0.61 to 0.68 / 0.57 to 0.59 | 5.6% to 6.2% / 5.4% to 5.8% | pass |
+| FP8, activation scales x0.1 | 0.713 / 0.743 | 17.5 / 17.1 | 79% / 79% | fail |
+| FP8, activation scales x0.3 | 0.944 / 0.943 | 7.3 / 7.3 | 39% / 39% | fail |
+| FP8, activation scales x3 | 0.9988 / 0.9985 | 0.64 / 0.69 | 6.2% / 7.2% | pass (e4m3 keeps large values) |
 
-Kernel time per group, B200, TensorRT 11.4, fp16 (layer profiler, ms; the
-profiler serializes layers, so the sums differ from the latencies above):
+Why there is no speed gain: the convolutions that TensorRT runs as convolution
+kernels are a small part of the pipeline, and only part of them can use FP8.
+From the earlier study (B200, TensorRT 11.4, when the pipeline took 17.2 ms),
+kernel time per group of the fp16 engines (layer profiler, ms; the profiler
+serializes layers, so the sums differ from the latencies):
 
 | Engine | Fused element-wise kernels | Convolutions | Plugins | Deconvolution | GEMM | Other |
 |---|---|---|---|---|---|---|
@@ -135,7 +112,7 @@ profiler serializes layers, so the sums differ from the latencies above):
 
 With FP8, the post 2-D variant moves about 0.2 ms of convolution time into
 0.10 ms of FP8 kernels, and the fused element-wise time grows by about the
-same amount (8.34 to 8.47 ms); the feature 2-D variant runs 0.32 ms in FP8
+same amount (8.34 to 8.47 ms); the feature-engine variant runs 0.32 ms in FP8
 kernels and 1.63 ms in the other fused kernels (1.94 ms before). Net: no change.
 
 ### NVFP4 (not tried)
@@ -147,13 +124,14 @@ the time.
 
 | Item | Note |
 |---|---|
+| FP8 in the post engine (2-D and 3-D convolutions) | measured before this change: 0.998x to 0.999x, plan size -2% to +1%; not shipped |
 | FP8 on the plugin-owned convolutions or inside the plugins | needs plugin changes; plugins are about 9% of the post-engine profile |
-| Percentile or entropy calibration, more calibration scenes | not measured; could change quality, not speed |
-| Non-finite scan on many inputs (only the 7 held-out scenes), H100, native runtime with an FP8 bundle | not measured |
+| Percentile or entropy calibration, more or other calibration scenes | not measured; could lower the office-pair difference |
+| H100 | not measured |
 
 ### When to revisit
 
 - A larger input or batch in this family, where convolutions take a larger
   share of the time.
-- A TensorRT release that runs the GRU refinement and cost-volume element-wise
-  work in FP8, or fuses the Quantize into the producing kernels.
+- Calibration data closer to the office scene of the E2E case, if its
+  disparity difference matters more than the plan size.

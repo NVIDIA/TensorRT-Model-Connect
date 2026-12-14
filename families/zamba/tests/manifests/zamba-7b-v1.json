@@ -1,0 +1,20 @@
+{
+  "name": "zamba-7b-v1",
+  "hf_id": "Zyphra/Zamba-7B-v1",
+  "hf_revision": "b8c9e7ede2f60ef36c21328bcf578932318db771",
+  "trust_remote_code": false,
+  "family": "zamba",
+  "task": "text_continuation",
+  "bundle": "zamba-7b-v1.bundle",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [
+    {
+      "name": "zamba-7b-v1",
+      "premerge": true,
+      "input_fixture": "capital-of-france.txt",
+      "max_new_tokens": 8
+    }
+  ]
+}

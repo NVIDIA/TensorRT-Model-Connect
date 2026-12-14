@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+candidate:
+  # Load the pinned tokenizer without importing the model config in the planner.
+  tokenizer_json:
+    repo: inclusionAI/Ling-3.0-tiny
+    revision: 9a98e35fe1c9ee255f78dd64771c7ae15a799481
+
+reference:
+  adapter: families/bailing_hybrid/reference/adapter.py
+  requirements: families/bailing_hybrid/tests/requirements.txt
+  trust_remote_code: true

@@ -106,7 +106,7 @@ def test_fp8_weight_rejects_all_zero() -> None:
 
 
 def test_every_projection_is_quantized(tiny) -> None:
-    """Three projections per layer: attention output and both feed-forward projections."""
+    """Two projections per layer: both feed-forward projections."""
     weights, config, _ = tiny
     ctx = create_quant_context(weights, config, "fp8")
     assert len(ctx.projections) == LAYERS * len(LAYER_PROJECTIONS) == len(projections(LAYERS))
@@ -115,24 +115,23 @@ def test_every_projection_is_quantized(tiny) -> None:
     fc2 = ctx.projections["layer.1.ff.layer_2"].weights[0]
     assert (fc2.out_features, fc2.in_features) == (D, FFN)
     assert ctx.has_fp8_weights
-    assert ctx.should_quantize("layer.0.rel_attn.o")
-    # Query, key and value stay in the work type (heavy-tailed input), and so does r.
-    assert not any(ctx.should_quantize(f"layer.0.rel_attn.{p}") for p in ("q", "k", "v", "qkv"))
+    # Query, key and value stay in the work type (heavy-tailed input), and so do the attention
+    # output projection and r.
+    assert not any(
+        ctx.should_quantize(f"layer.0.rel_attn.{p}") for p in ("q", "k", "v", "qkv", "o")
+    )
     assert not ctx.should_quantize("layer.0.rel_attn.r")
     assert not ctx.should_quantize("word_embedding")
 
 
 def test_weights_are_stored_as_out_in(tiny) -> None:
-    """Feed-forward weights are transposed to [out, in]; the output projection already is."""
+    """Feed-forward weights are transposed to [out, in]."""
     weights, config, _ = tiny
     ctx = create_quant_context(weights, config, "fp8")
     (fc1,) = ctx.projections["layer.0.ff.layer_1"].weights
     assert fc1.weight_scale == pytest.approx(float(np.abs(weights["layer.0.w_fc1"]).max()) / 448.0)
     restored = fc1.packed.view(ml_dtypes.float8_e4m3fn).astype(np.float32) * fc1.weight_scale
     np.testing.assert_allclose(restored.T, weights["layer.0.w_fc1"], atol=0.07 * 0.25)
-    (o,) = ctx.projections["layer.0.rel_attn.o"].weights
-    restored = o.packed.view(ml_dtypes.float8_e4m3fn).astype(np.float32) * o.weight_scale
-    np.testing.assert_allclose(restored, weights["layer.0.w_o"], atol=0.07 * 0.25)
 
 
 def test_outlier_projection_stays_unquantized(tiny) -> None:
@@ -148,7 +147,7 @@ def test_outlier_projection_stays_unquantized(tiny) -> None:
 def test_projection_without_an_entry_is_an_error(tiny) -> None:
     """A projection missing from the table raises; there is no silent fallback."""
     weights, config, scales = tiny
-    del scales["layer.0.rel_attn.o"]
+    del scales["layer.0.ff.layer_1"]
     with pytest.raises(ValueError, match="calibrate_fp8_scales.py"):
         create_quant_context(weights, config, "fp8")
 
@@ -209,7 +208,7 @@ def test_committed_scales_cover_every_projection() -> None:
 
 
 def test_calibration_tool_maps_module_names_to_table_names() -> None:
-    """Linear inputs come from ModelOpt, the attention output input from a hook."""
+    """The quantized projections are the feed-forward ``nn.Linear`` modules."""
     name = calibrate_fp8_scales.projection_name
     assert name("layer.3.ff.layer_1") == "layer.3.ff.layer_1"
     assert name("layer.11.ff.layer_2") == "layer.11.ff.layer_2"
@@ -217,11 +216,7 @@ def test_calibration_tool_maps_module_names_to_table_names() -> None:
     assert name("layer.0.rel_attn") is None
     assert name("word_embedding") is None
     assert name("transformer.layer.0.ff.layer_1") is None
-    attention = calibrate_fp8_scales.attention_name
-    assert attention("layer.5.rel_attn") == "layer.5.rel_attn.o"
-    assert attention("layer.5.rel_attn.layer_norm") is None
-    assert attention("layer.5.ff") is None
-    assert set(LAYER_PROJECTIONS) == {"rel_attn.o", "ff.layer_1", "ff.layer_2"}
+    assert set(LAYER_PROJECTIONS) == {"ff.layer_1", "ff.layer_2"}
 
 
 def test_calibration_tool_frames_like_the_runtime() -> None:
@@ -271,6 +266,21 @@ def test_calibration_tool_cli_parses_both_commands(monkeypatch, tmp_path: Path) 
     assert calls == [(tmp_path / "t.json", 10, 5), (tmp_path, tmp_path, 800)]
 
 
+def _fp8_gemm_tactics(plan: bytes) -> list[str]:
+    """Return the tactic names of the plan's FP8 GEMMs; the plan needs DETAILED profiling."""
+    engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(plan)
+    assert engine is not None
+    info = json.loads(
+        engine.create_engine_inspector().get_engine_information(trt.LayerInformationFormat.JSON)
+    )
+    tactics = [
+        str(layer.get("TacticName") or "").lower()
+        for layer in info["Layers"]
+        if isinstance(layer, dict)
+    ]
+    return [tactic for tactic in tactics if "gemm" in tactic and "e4m3" in tactic]
+
+
 def _run(plan: bytes, torch, ids, mask):
     engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(plan)
     assert engine is not None
@@ -287,7 +297,7 @@ def _run(plan: bytes, torch, ids, mask):
 @pytest.mark.gpu
 @pytest.mark.trt
 def test_quantized_engine_builds_and_tracks_the_unquantized_one(tiny) -> None:
-    """The FP8 engine builds, is smaller, is finite and tracks the unquantized engine."""
+    """The FP8 engine runs its feed-forward GEMMs in FP8, is finite and tracks the plain one."""
     torch = pytest.importorskip("torch")
     weights, config, _ = tiny
     ctx = create_quant_context(weights, config, "fp8")
@@ -298,7 +308,10 @@ def test_quantized_engine_builds_and_tracks_the_unquantized_one(tiny) -> None:
     builder = model._XLNetModel()
     plain = builder.build_engine(config, weights, SEQ, precision="fp16")
     quant = builder.build_engine(config, weights, SEQ, precision="fp16", quant_ctx=ctx)
-    assert len(quant) < len(plain)
+    # Plan size proves nothing here: for this model's FP16 GEMMs, which both plans hold, TensorRT
+    # picks between kernels whose code differs by about 40 KB, more than FP8 saves on the weights.
+    fp8_gemms = _fp8_gemm_tactics(quant)
+    assert len(fp8_gemms) == len(ctx.projections), fp8_gemms
 
     reference = _run(plain, torch, ids, mask)[:real].reshape(-1)
     actual = _run(quant, torch, ids, mask)[:real].reshape(-1)

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,7 @@ from safetensors import safe_open
 from . import backbone_builder, checkpoint, config as config_module, decoder_builder
 from . import encoder_builder
 from . import graph as g, position_builder, projection_builder
+from .quantization import calibrate_deformable_detr, configure_fp8_build
 
 _DEFAULT_IMAGE_SIZE = 800
 _DEFAULT_THRESHOLD = 0.3
@@ -45,7 +47,7 @@ def _load_weights(model_dir: Path) -> dict:
     return weights
 
 
-def build_detector_engine(weights, cfg, *, precision, verbose=False) -> bytes:
+def build_detector_engine(weights, cfg, *, precision, verbose=False, quant_ctx=None) -> bytes:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(
@@ -69,11 +71,11 @@ def build_detector_engine(weights, cfg, *, precision, verbose=False) -> bytes:
         network, shapes, weights["model.level_embed"], work_np)
 
     memory = encoder_builder.build_encoder(
-        network, hidden, position, weights, shapes, cfg, dtype=work_np)
+        network, hidden, position, weights, shapes, cfg, dtype=work_np, quant=quant_ctx)
     hidden, reference = decoder_builder.build_decoder(
-        network, memory, weights, shapes, cfg, dtype=work_np)
+        network, memory, weights, shapes, cfg, dtype=work_np, quant=quant_ctx)
     logits, boxes = decoder_builder.build_heads(
-        network, hidden, reference, weights, cfg, dtype=work_np)
+        network, hidden, reference, weights, cfg, dtype=work_np, quant=quant_ctx)
 
     for tensor, name in ((logits, "logits"), (boxes, "boxes")):
         out = tensor if tensor.dtype == trt.float32 else network.add_cast(
@@ -83,6 +85,7 @@ def build_detector_engine(weights, cfg, *, precision, verbose=False) -> bytes:
 
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
+    configure_fp8_build(config, quant_ctx)
     profile = builder.create_optimization_profile()
     maximum = cfg["resize_longest_edge"]
     profile.set_shape("pixel_values", (1, 3, 1, 1), (1, 3, size, size),
@@ -112,8 +115,9 @@ def build(request, writer) -> None:
         raise NotImplementedError("deformable_detr does not support video_num_frames")
     if request.max_sequence_length is not None:
         raise NotImplementedError("deformable_detr does not support max_sequence_length")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("deformable_detr does not support quantization")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError(
+            f"deformable_detr supports quantization fp8 or none; got {request.quantization!r}")
     if request.fp32_layers:
         raise NotImplementedError("deformable_detr does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -133,10 +137,18 @@ def build(request, writer) -> None:
     model_dir = Path(request.model_dir)
     cfg = config_module.resolve(model_dir, image_size=height)
     weights = _load_weights(model_dir)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        # The projections are quantized from the original checkpoint; the weights above stay
+        # fp16 and only the Q/DQ constants of quantized projections are new.
+        if "quantization_config" in json.loads(
+                (model_dir / "config.json").read_text(encoding="utf-8")):
+            raise ValueError("fp8 self-quantization needs the original, unquantized checkpoint")
+        quant_ctx = calibrate_deformable_detr(cfg, weights, "fp8", precision=precision)
 
     writer.set_header(family="deformable_detr", task=request.task, backend=request.backend)
     writer.add_bytes("detector.plan", build_detector_engine(
-        weights, cfg, precision=precision, verbose=bool(request.verbose)))
+        weights, cfg, precision=precision, verbose=bool(request.verbose), quant_ctx=quant_ctx))
     writer.add_json(
         "runtime.json",
         {

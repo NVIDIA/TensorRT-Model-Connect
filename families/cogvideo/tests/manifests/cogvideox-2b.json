@@ -1,0 +1,26 @@
+{
+  "name": "cogvideox-2b",
+  "hf_id": "zai-org/CogVideoX-2b",
+  "hf_revision": "1137dacfc2c9c012bed6a0793f4ecf2ca8e7ba01",
+  "bundle": "cogvideox-2b.bundle",
+  "family": "cogvideo",
+  "task": "text_to_video",
+  "precision": "fp16",
+  "trust_remote_code": false,
+  "image_height": 480,
+  "image_width": 720,
+  "video_num_frames": 49,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "cogvideox-2b-fp16",
+      "premerge": true,
+      "prompt": "A panda, dressed in a small, red jacket and a tiny hat, sits on a wooden stool in a serene bamboo forest, strumming a miniature acoustic guitar as sunlight filters through the tall green bamboo.",
+      "negative_prompt": "",
+      "seed": 42,
+      "num_steps": 25,
+      "guidance_scale": 6.0,
+      "fps": 8
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/ibert/reference/adapter.py
+  precision: fp32
+  mode: eager
+benchmarks:
+  token_score_parity:
+    suite: ibert-roberta-base-masked-token-parity
+    truncate_tokens: null
+    suite_definition:
+      suite: ibert-roberta-base-masked-token-parity
+      version: 1
+      source:
+        kind: inline
+        records:
+          - {"id": "ibert-roberta-base-single-mask", "request": {"prompt": "Paris is the <mask> of France."}}
+          - {"id": "ibert-roberta-base-two-masks", "request": {"prompt": "Water freezes at <mask> degrees Celsius and boils at <mask> degrees."}}
+          - {"id": "ibert-roberta-base-unicode-no-mask", "request": {"prompt": "Café naïve — don't stop at Zürich or 東京!"}}
+          - {"id": "ibert-roberta-base-token-ids", "request": {"token_ids": [0, 133, 724, 9, 301, 16, 50264, 4, 2]}}
+      selection: {method: first, count: 4}
+      smoke_samples: 4
+performance:
+  suite: {from_benchmark: ibert-roberta-base-masked-token-parity}

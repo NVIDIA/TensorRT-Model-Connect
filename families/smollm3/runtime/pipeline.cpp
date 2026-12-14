@@ -8,6 +8,7 @@
 #include "families/smollm3/runtime/chat_templates.h"
 #include "families/smollm3/runtime/kv_cache.h"
 #include "families/smollm3/runtime/tensor_names.h"
+#include "trtmc/internal/config.h"
 
 #include <algorithm>
 #include <cctype>
@@ -22,6 +23,14 @@
 namespace trtmc {
 
 namespace {
+
+// The next decode step would store one more K/V row. A full cache ends the
+// generation, as max_new_tokens does, instead of dropping the prompt's rows.
+// A state without a length limit (max_length() < 0) never fills.
+bool kv_cache_full(const SmolLM3InferenceState& state) {
+    const int32_t max_length = state.max_length();
+    return max_length >= 0 && state.position() >= max_length;
+}
 
 bool contains_boxed_answer(const std::string& text) {
     const std::string marker = "\\boxed{";
@@ -180,8 +189,13 @@ void validate_generation_capacity(const std::vector<int32_t>& input_ids, int32_t
     if (input_ids.size() > capacity ||
         (max_new_tokens > 0 &&
          static_cast<std::size_t>(max_new_tokens) > capacity - input_ids.size())) {
-        throw std::runtime_error(
-            "SmolLM3 requested prompt and generation exceed the model's fixed KV cache capacity");
+        // A request error, not a runtime fault: the server answers ConfigError as
+        // an invalid request and keeps the worker. Keep the wording: AIPerf
+        // qualification matches "exceed ... KV cache" to find the capacity.
+        throw internal::ConfigError(
+            "SmolLM3 requested prompt and generation exceed the model's fixed KV cache capacity (" +
+            std::to_string(input_ids.size()) + " prompt + " + std::to_string(max_new_tokens) +
+            " new tokens > " + std::to_string(capacity) + " rows)");
     }
 }
 } // namespace
@@ -360,6 +374,8 @@ int32_t SmolLM3TextGenerationPipeline::run_decode_loop(
         if (should_stop_on_answer(output, prompt_token_count, cfg, steps, stop_interval, is_eos))
             break;
         if (is_eos)
+            break;
+        if (kv_cache_full(*state_))
             break;
         run_step(result.token_id, logits);
     }

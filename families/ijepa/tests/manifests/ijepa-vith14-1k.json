@@ -1,0 +1,17 @@
+{
+  "name": "ijepa-vith14-1k",
+  "hf_id": "facebook/ijepa_vith14_1k",
+  "hf_revision": "f157467ea509bc356ff9f61fd3c0d840eec5e04e",
+  "bundle": "ijepa-vith14-1k.bundle",
+  "family": "ijepa",
+  "task": "image_to_token_and_pooled_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "ijepa-vith14-1k",
+      "premerge": true,
+      "test_image": "data/test_img.png"
+    }
+  ]
+}

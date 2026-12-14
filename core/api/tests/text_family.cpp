@@ -34,6 +34,7 @@ TextResult result(std::string text, std::int32_t marker) {
 }
 
 class TextFixture final : public IModel,
+                          public IProteinTextToText,
                           public ITextContinuation,
                           public IConditionalTextGeneration,
                           public ICorruptedTextReconstruction,
@@ -50,6 +51,8 @@ class TextFixture final : public IModel,
                                                           : std::optional<std::string>{"en"}) {}
     const char* task() const noexcept override { return mode_.c_str(); }
     std::vector<TaskInstance> task_bindings() override {
+        if (mode_ == "protein_only")
+            return {bind<IProteinTextToText>(*this, fields_for(IProteinTextToText::kTask))};
         if (mode_ == "translation_only" || mode_ == "translation_explicit")
             return {bind<ITextTranslation>(*this, fields_for(ITextTranslation::kTask))};
         if (mode_ == "broken_batch")
@@ -78,6 +81,20 @@ class TextFixture final : public IModel,
         return declared;
     }
 
+    TextResult run(const ProteinTextToTextRequest& input, ConfigView config) override {
+        if (input.protein.amino_acids.empty())
+            throw std::invalid_argument("fixture protein sequence must be nonempty");
+        std::string structure = "absent";
+        if (input.protein.structure) {
+            if (input.protein.structure->tokens.size() != input.protein.amino_acids.size())
+                throw std::invalid_argument("fixture protein and structure must be aligned");
+            structure = std::string(input.protein.structure->encoding) + ":" +
+                        std::string(input.protein.structure->tokens);
+        }
+        return result(std::string(input.protein.amino_acids) + "|" + structure + "|" +
+                          std::string(input.prompt) + parse(config, IProteinTextToText::kTask),
+                      18);
+    }
     TextResult run(const TextContinuationRequest& input, ConfigView config) override {
         const auto suffix = parse(config, ITextContinuation::kTask);
         ++single_calls_;

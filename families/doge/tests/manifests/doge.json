@@ -1,0 +1,17 @@
+{
+  "name": "doge-320m-original-features",
+  "hf_id": "SmallDoge/Doge-320M",
+  "hf_revision": "2249aa221c3a526eeb261b7ded3f46b6211c3efa",
+  "family": "doge",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "doge-320m-original-features.bundle",
+  "testcases": [
+    {
+      "name": "doge-320m-original-features",
+      "premerge": true
+    }
+  ]
+}

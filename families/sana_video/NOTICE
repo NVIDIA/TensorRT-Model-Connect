@@ -1,0 +1,8 @@
+SANA-Video family
+
+The Diffusers SANA-Video implementation is copyright 2025 The HuggingFace Team
+and SANA-Video Team and licensed under the Apache License, Version 2.0:
+https://github.com/huggingface/diffusers/tree/v0.39.0
+
+The model weights are obtained separately from the Hugging Face model repository:
+https://huggingface.co/Efficient-Large-Model/SANA-Video_2B_480p_diffusers

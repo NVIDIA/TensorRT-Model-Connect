@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+from tools.e2e_evidence import evidence_stage, record_evidence, record_reference_comparison
+from families.grounding_dino.tests.reporting import record_detection_views
+
 import json
 import os
 import subprocess
@@ -190,8 +193,6 @@ def _asset(raw: str) -> Path:
     return path
 
 
-
-
 def _native(binary: Path, runtime_root: Path, bundle: Path, case: dict) -> dict:
     return _run_json(
         binary,
@@ -268,7 +269,17 @@ def _box_iou(left: list[float], right: list[float]) -> float:
     return inter_area / union_area if union_area > 0.0 else 0.0
 
 
-def _assert_parity(actual: dict, expected: list[dict]) -> None:
+def _assert_parity(actual: dict, expected: list[dict], case: dict | None = None) -> None:
+    """Match native detections to the reference.
+
+    The default bounds (box IoU 0.5, score error 0.05) are the fp16 contract. A
+    case may set its own (`min_box_iou`, `max_score_error`): the FP8 case does,
+    so that under-scaled FP8 activation scales, which move boxes and scores,
+    fail while the calibrated FP8 build passes.
+    """
+    case = case or {}
+    min_iou = float(case.get("min_box_iou", 0.5))
+    max_score_error = float(case.get("max_score_error", 0.05))
     boxes = actual.get("boxes", [])
     scores = actual.get("scores", [])
     labels = actual.get("labels", [])
@@ -314,7 +325,7 @@ def _assert_parity(actual: dict, expected: list[dict]) -> None:
         assert best_match is not None, (
             f"native detection {detection['label']} has no reference match"
         )
-        assert best_iou >= 0.5, (
+        assert best_iou >= min_iou, (
             f"native box={detection['box']} does not overlap "
             f"reference box={reference[best_match]['box']}"
         )
@@ -322,10 +333,36 @@ def _assert_parity(actual: dict, expected: list[dict]) -> None:
             f"phrase mismatch: native={detection['label']!r} "
             f"reference={reference[best_match]['label']!r}"
         )
-        assert abs(detection["score"] - reference[best_match]["score"]) <= 0.05
+        score_error = abs(float(detection["score"]) - float(reference[best_match]["score"]))
+        assert score_error <= max_score_error, (
+            f"score error {score_error:.4f} > {max_score_error} for label={detection['label']}"
+        )
         worst_iou = min(worst_iou, best_iou)
         worst_score = max(worst_score, abs(detection["score"] - reference[best_match]["score"]))
         matched.add(best_match)
+    record_reference_comparison(
+        "Matched detections",
+        actual,
+        {"detections": expected},
+        [
+            {
+                "name": "box_iou",
+                "scope": "independent_reference",
+                "actual": worst_iou,
+                "operator": ">=",
+                "expected": min_iou,
+                "passed": worst_iou >= min_iou,
+            },
+            {
+                "name": "score_error",
+                "scope": "independent_reference",
+                "actual": worst_score,
+                "operator": "<=",
+                "expected": max_score_error,
+                "passed": worst_score <= max_score_error,
+            },
+        ],
+    )
     print(
         f"{FAMILY} parity: {len(native)} detections, worst IoU {worst_iou:.4f}, "
         f"worst score delta {worst_score:.4f}"
@@ -334,10 +371,35 @@ def _assert_parity(actual: dict, expected: list[dict]) -> None:
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
+    record_evidence(
+        "inputs", {"manifest": manifest, "case": case, "image": TEST_ROOT / case["test_image"]}
+    )
+    record_evidence(
+        "thresholds",
+        {
+            "min_box_iou": case.get("min_box_iou", 0.5),
+            "max_score_error": case.get("max_score_error", 0.05),
+        },
+    )
     model_dir = _model_dir(manifest)
+    record_evidence(
+        "checkpoint",
+        {
+            "model_dir": str(model_dir),
+            "hf_id": manifest.get("hf_id"),
+            "hf_revision": manifest.get("hf_revision"),
+        },
+    )
     binary, runtime_root = _runtime()
     bundle = tmp_path / manifest["bundle"]
-    _build(model_dir, bundle, manifest)
-    actual = _native(binary, runtime_root, bundle, case)
-    expected = _official_reference(model_dir, manifest, case)
-    _assert_parity(actual, expected)
+    with evidence_stage("build"):
+        _build(model_dir, bundle, manifest)
+    with evidence_stage("native"):
+        actual = _native(binary, runtime_root, bundle, case)
+    record_evidence("native", actual)
+    with evidence_stage("reference"):
+        expected = _official_reference(model_dir, manifest, case)
+    record_evidence("reference", {"detections": expected})
+    record_detection_views(actual, expected, _asset(case["test_image"]), tmp_path / "detection-views")
+    with evidence_stage("compare"):
+        _assert_parity(actual, expected, case)
