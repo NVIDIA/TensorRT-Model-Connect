@@ -305,7 +305,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
         from_c = json.loads(result.stdout.strip().splitlines()[-1])
         assert (from_c["height"], from_c["width"]) == images[0].shape[:2]
-        compare_detections(from_c["boxes"], expected[0], case)
+        compare_detections(from_c["boxes"], expected[0], case, "C SDK")
         record_evidence("commands", {"argv": command})
     image_file = tmp_path / "input.png"
     Image.fromarray(images[0]).save(image_file)
