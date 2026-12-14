@@ -1,0 +1,3 @@
+Pillow==13.0.0
+timm
+transformers==4.51.3

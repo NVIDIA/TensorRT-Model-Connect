@@ -60,8 +60,8 @@ def build_plan(module, inputs, names, output, directory, verbose):
         errors = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
         raise RuntimeError(f"Florence-2 {output} ONNX import failed:\n{errors}")
     config = builder.create_builder_config()
-    config.clear_flag(trt.BuilderFlag.TF32)
     config.builder_optimization_level = 2
+    config.clear_flag(trt.BuilderFlag.TF32)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError(f"Florence-2 failed to build the {output} engine")

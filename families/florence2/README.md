@@ -13,13 +13,14 @@ The checkpoint must include the original `model.safetensors`, processor and
 tokenizer files. The exporter translates the parameter keys and requires
 strict loading. It uses the built-in Transformers implementation.
 
-For the local checkpoint test, set `TRTMC_FLORENCE2_MODEL_DIR` to the pinned
-Microsoft snapshot, including its three reference Python files. Set
-`TRTMC_FLORENCE2_REFERENCE_PYTHON` to a separate Python interpreter with
-`transformers==4.51.3`, `timm`, `Pillow==13.0.0`, PyTorch and safetensors. The test uses
-that interpreter offline to run Microsoft's original implementation.
+The checkpoint test reads the pinned Microsoft snapshot and its three reference
+Python files from the local Hugging Face cache. `TRTMC_FLORENCE2_MODEL_DIR` can
+point directly to that snapshot. Run the following setup to install the reference
+dependencies in a separate interpreter. For an existing interpreter with the
+same requirements, set `TRTMC_FLORENCE2_REFERENCE_PYTHON` to its path.
 
 ```sh
+MODEL=florence2 python -m tools.ci pipeline setup
 pytest families/florence2/tests --e2e-testcase florence-2-base-caption
 ```
 

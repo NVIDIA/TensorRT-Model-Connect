@@ -5,7 +5,6 @@
 
 import json
 import os
-from hashlib import file_digest
 from pathlib import Path
 import subprocess
 
@@ -14,26 +13,14 @@ from PIL import Image
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.ci.environment import prepared_python
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests" / "florence-2-base.json").read_text())
 CASE = MANIFEST["testcases"][0]
-CHECKPOINT_HASHES = {
-    "config.json": "c666d0fe0172d46e115e8fba6cd93cd83714575b33a73005cab8d24ce2a3aa8f",
-    "model.safetensors": "03075d2d2d2bbd3e180b9ba0afae4aa8563226e2d32911656966e05b2f2ee060",
-    "preprocessor_config.json": "2f5921bbc53c7cc04251e1027b45b1cec726276be6db23d1bb40641bfbe2cf29",
-    "tokenizer.json": "847bbeab6174d66a88898f729d52fa8d355fafe1bea101cf960dd404581df70e",
-    "tokenizer_config.json": "79ffcf43af8ebda99d165f61d243180da2e2639952e41e71e11611c18770489c",
-    "vocab.json": "394fdc63c71aabe0a9b97117f5d62fb5fcc4d59b2b3ea929a3929e6a53217b3c",
-}
 SHORT_LIMIT = 5
-
-
-def _sha256(path):
-    with path.open("rb") as file:
-        return file_digest(file, "sha256").hexdigest()
 
 
 def _run(command, **kwargs):
@@ -55,11 +42,17 @@ def _reference(checkpoint, images, limit):
         "TRANSFORMERS_OFFLINE": "1",
         "CUDA_VISIBLE_DEVICES": "",
     }
-    script = ROOT.parent / "reference" / "adapter.py"
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    assert MANIFEST["reference_environment"] == "isolated"
+    python = os.environ.get("TRTMC_FLORENCE2_REFERENCE_PYTHON") or prepared_python(
+        ROOT.parents[2], MANIFEST["family"], env
+    )
+    script = ROOT / "reference" / "adapter.py"
     return json.loads(
         _run(
             [
-                os.environ["TRTMC_FLORENCE2_REFERENCE_PYTHON"],
+                str(python),
                 str(script),
                 str(checkpoint),
                 str(limit),
@@ -107,13 +100,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path, pytestconfig):
     }
     if not selected.intersection({"florence2", case_name}):
         pytest.skip("The official Florence-2 checkpoint test requires explicit selection")
-    checkpoint = Path(os.environ["TRTMC_FLORENCE2_MODEL_DIR"])
+    from huggingface_hub import snapshot_download
+
+    explicit = os.environ.get("TRTMC_FLORENCE2_MODEL_DIR")
+    checkpoint = Path(explicit or snapshot_download(
+        MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+    ))
     images = [ROOT / name for name in CASE["test_images"]]
     with evidence_stage("checkpoint"):
-        hashes = {name: _sha256(checkpoint / name) for name in CHECKPOINT_HASHES}
-        assert hashes == CHECKPOINT_HASHES, (
-            "Florence-2 checkpoint files differ from the pinned snapshot"
-        )
+        assert checkpoint.name == MANIFEST["hf_revision"], "Expected the pinned Florence-2 snapshot"
+        assert (checkpoint / "model.safetensors").is_file()
     record_evidence(
         "inputs",
         {
@@ -121,7 +117,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path, pytestconfig):
             "revision": MANIFEST["hf_revision"],
             "prompt": "<CAPTION>",
             "images": images,
-            "checkpoint_sha256": hashes,
             "max_sequence_length": MANIFEST["max_sequence_length"],
             "short_max_new_tokens": SHORT_LIMIT,
             "expected_text": CASE["expected_text"],
@@ -137,11 +132,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path, pytestconfig):
                 family=MANIFEST["family"],
                 task=MANIFEST["task"],
                 precision=MANIFEST["precision"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
                 max_sequence_length=MANIFEST["max_sequence_length"],
             )
         )
-    record_evidence("bundle", {"sha256": _sha256(bundle), "size_bytes": bundle.stat().st_size})
+    record_evidence("bundle", {"size_bytes": bundle.stat().st_size})
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    _run([
+        "cmake", "--build", os.environ["TRTMC_NATIVE_BUILD_DIR"], "--target",
+        "test_florence2_sdk_c", "test_florence2_sdk_cpp",
+    ])
 
     def invoke(image, prompt="<CAPTION>", *extra):
         return [

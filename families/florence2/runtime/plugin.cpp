@@ -184,8 +184,9 @@ class Captioner final : public internal::IModel, public IImagesTextToText {
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     using namespace trtmc;
     using namespace trtmc::florence2;
-    if (context.reader.info().task != internal::IImagesTextToText::kTask ||
-        context.kv_cache_size_bytes)
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("florence2 does not support --kv-cache-size");
+    if (context.reader.info().task != internal::IImagesTextToText::kTask)
         throw std::invalid_argument("Florence-2 requires images_text_to_text and uses no KV cache");
     const auto metadata = read_json(context.reader, "runtime.json");
     Profile profile{};

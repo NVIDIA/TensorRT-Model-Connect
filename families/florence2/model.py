@@ -55,11 +55,9 @@ def build(request, writer):
         1,
     ):
         raise ValueError("Florence-2 captions one image on one GPU")
-    if (
-        request.dynamic_kv_cache
-        or request.quantization not in (None, "none")
-        or request.fp32_layers
-    ):
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("florence2 does not support dynamic_kv_cache")
+    if request.quantization not in (None, "none") or request.fp32_layers:
         raise ValueError("Florence-2 uses unquantized FP32 and a fixed decode capacity")
     if any(
         value is not None
@@ -109,7 +107,7 @@ def build(request, writer):
         states = tuple(encoder(pixels).shape)
     if states != (1, preprocess["image_seq_length"] + ids.shape[1], text.d_model):
         raise ValueError("Florence-2 image_seq_length disagrees with the encoder output")
-    writer.set_header(family="florence2", task=_TASK, backend="trt")
+    writer.set_header(family="florence2", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="florence2-") as temporary:
         root = Path(temporary)
         writer.add_bytes(

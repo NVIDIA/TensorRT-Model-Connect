@@ -8,10 +8,11 @@
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "max_sequence_length": 32,
+  "reference_environment": "isolated",
   "testcases": [
     {
       "name": "florence-2-base-caption",
-      "premerge": false,
+      "premerge": true,
       "test_images": ["data/street.jpeg", "data/person.jpg"],
       "expected_text": {
         "street.jpeg": "A white electric car parked on the side of a road.",
