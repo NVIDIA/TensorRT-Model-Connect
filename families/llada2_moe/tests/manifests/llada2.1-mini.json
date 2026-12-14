@@ -4,7 +4,7 @@
   "hf_revision": "20e64e2ad21644d0e5248586ed9c942cdd45de0f",
   "bundle": "llada2.1-mini.bundle",
   "family": "llada2_moe",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp32",
   "trust_remote_code": false,
   "tensor_parallel_size": 1,
@@ -21,23 +21,11 @@
         "Caf\u00e9",
         "Hello"
       ],
-      "use_chat_template": [
-        false,
-        true,
-        false,
-        false
-      ],
       "system_prompts": [
         "",
         "",
         "",
         ""
-      ],
-      "max_new_tokens": [
-        8,
-        8,
-        8,
-        8
       ],
       "modes": [
         "quality",
@@ -50,7 +38,28 @@
         0.7,
         0.5,
         0.7
-      ]
+      ],
+      "token_budgets": [
+        8,
+        8,
+        8,
+        8
+      ],
+      "chat_templates": [
+        false,
+        true,
+        false,
+        false
+      ],
+      "inputs": {
+        "prompt": "Hello",
+        "max_new_tokens": 8,
+        "temperature": 0,
+        "use_chat_template": false,
+        "generation_mode": "quality",
+        "block_length": 8,
+        "threshold": 0.7
+      }
     }
   ]
 }

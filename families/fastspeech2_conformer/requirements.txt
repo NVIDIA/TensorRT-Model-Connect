@@ -1,0 +1,6 @@
+torch>=2.12
+transformers==5.2.0
+onnx>=1.17
+g2p-en==2.1.0
+nltk==3.10.4
+inflect>=7
