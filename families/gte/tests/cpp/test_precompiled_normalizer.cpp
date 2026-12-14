@@ -60,6 +60,32 @@ int main(int argc, char** argv) {
         {"pretokenizers", {{{"type", "WhitespaceSplit"}}, identity["pre_tokenizer"]}},
     };
     check(*create(whitespace), u8"A\u0085B", {3, 4, 3, 5});
+    auto never = whitespace;
+    never["pre_tokenizer"]["pretokenizers"][1]["prepend_scheme"] = "never";
+    check(*create(never), "A B", {4, 5});
+
+    const auto check_rejected = [&](const nlohmann::json& config, const char* reason) {
+        try {
+            create(config);
+            std::cerr << "Accepted unsupported configuration: " << reason << '\n';
+            ++failures;
+        } catch (const std::runtime_error& error) {
+            if (std::string(error.what()).find(reason) == std::string::npos) {
+                std::cerr << "Unexpected configuration error: " << error.what() << '\n';
+                ++failures;
+            }
+        }
+    };
+    auto first = whitespace;
+    first["pre_tokenizer"]["pretokenizers"][1]["prepend_scheme"] = "first";
+    check_rejected(first, "prepend_scheme: first");
+    auto reversed = whitespace;
+    reversed["pre_tokenizer"]["pretokenizers"] = {identity["pre_tokenizer"],
+                                                  {{"type", "WhitespaceSplit"}}};
+    check_rejected(reversed, "WhitespaceSplit before Metaspace");
+    auto repeated = whitespace;
+    repeated["pre_tokenizer"]["pretokenizers"].push_back(identity["pre_tokenizer"]);
+    check_rejected(repeated, "a single Metaspace stage");
 
     auto added = fixture;
     added["added_tokens"].push_back({{"id", 12},

@@ -638,13 +638,24 @@ class UnigramTokenizer final : public ITokenizer {
         if (!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null())
             return;
         const auto& pt = j["pre_tokenizer"];
+        bool seen_metaspace = false;
         const auto configure = [&](const nlohmann::json& part) {
             const auto type = part.value("type", "");
-            if (type == "WhitespaceSplit")
+            if (type == "WhitespaceSplit") {
+                if (seen_metaspace)
+                    throw std::runtime_error(
+                        "GTE Unigram requires WhitespaceSplit before Metaspace");
                 mWhitespaceSplit = true;
+            }
             if (type == "Metaspace") {
-                mAddPrefixSpace = part.value("add_prefix_space", true) &&
-                                  part.value("prepend_scheme", "always") != "never";
+                if (seen_metaspace)
+                    throw std::runtime_error("GTE Unigram supports a single Metaspace stage");
+                const auto scheme = part.value("prepend_scheme", "always");
+                if (scheme != "always" && scheme != "never")
+                    throw std::runtime_error("Unsupported GTE Unigram Metaspace prepend_scheme: " +
+                                             scheme);
+                seen_metaspace = true;
+                mAddPrefixSpace = part.value("add_prefix_space", true) && scheme == "always";
                 mSplitMetaspace = part.value("split", true);
             }
         };

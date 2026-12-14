@@ -78,6 +78,10 @@ precompiled Unicode normalizer. These choices are retained in the family
 builder and native runtime. English GTE-v1.5 bundles retain their existing
 WordPiece tokenization and unnormalized CLS output.
 
+The Unigram runtime supports one Metaspace stage with the `always` or `never`
+prepend scheme. When present, `WhitespaceSplit` must precede Metaspace. Tokenizer
+initialization rejects other prepend schemes and the reverse stage order.
+
 The community checkpoint expresses the publisher's static NTK rotary cache
 as equivalent linear frequencies. The multilingual E2E case uses the original
 publisher configuration and the exact `Alibaba-NLP/new-impl` source revision
