@@ -17,6 +17,16 @@ from tools.e2e_evidence import record_evidence
 FAMILY = "kolors"
 TASKS = frozenset({"text_to_token_features"})
 MANIFEST = json.loads((Path(__file__).parent / "manifests/kolors.json").read_text())
+# The first request reads and deserializes the complete FP32 engine.
+BUNDLE_RUN_TIMEOUT_SECONDS = 600
+
+
+def _run_bundle(command):
+    record_evidence("commands", {"argv": command, "timeout_seconds": BUNDLE_RUN_TIMEOUT_SECONDS})
+    completed = subprocess.run(
+        command, check=True, capture_output=True, text=True, timeout=BUNDLE_RUN_TIMEOUT_SECONDS
+    )
+    return json.loads(completed.stdout)
 
 
 def _selected(config, case_name):
@@ -86,24 +96,36 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             *arguments,
         ]
 
-    # Each valid CLI invocation reads the full plan. Finish those reads before
-    # loading the reference weights so the plan can stay in the filesystem cache.
-    native_results = []
+    requests = []
     for length in (1, 5, 13, 32, 64, 5):
         ids = [int((index * 71 + 2) % cfg.vocab_size) for index in range(length)]
         if length > 1:
             ids[1] = 0  # All supplied IDs are valid; zero is not implicitly masked.
-        record_evidence("inputs", {"token_ids": ids})
-        completed = subprocess.run(
-            invocation(["--token-ids", json.dumps(ids)]),
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        actual = json.loads(completed.stdout)
+        requests.append(ids)
+    record_evidence("inputs", {"token_id_batches": requests})
+
+    def run_cli(ids):
+        result = _run_bundle(invocation(["--token-ids", json.dumps(ids)]))
+        assert result["axes"] == ["token", "feature"]
+        return result
+
+    if native_build := os.environ.get("TRTMC_NATIVE_BUILD_DIR"):
+        consumer = Path(native_build) / "test_kolors_sdk_cpp"
+        assert consumer.is_file(), f"Missing Kolors C++ SDK consumer at {consumer}"
+        request_file = tmp_path / "token_ids.json"
+        request_file.write_text(json.dumps(requests), encoding="utf-8")
+        # Exercise every shape on one model so subsequent requests reuse the loaded engine.
+        results = _run_bundle([str(consumer), str(bundle), str(runtime), str(request_file)])
+        cli = run_cli(requests[0])
+        assert cli["shape"] == results[0]["shape"] and cli["tokens"] == results[0]["tokens"]
+        np.testing.assert_allclose(cli["values"], results[0]["values"], atol=1e-6, rtol=1e-6)
+    else:
+        results = [run_cli(ids) for ids in requests]
+
+    native_results = []
+    for ids, actual in zip(requests, results, strict=True):
+        length = len(ids)
         assert actual["shape"] == [length, 4096]
-        assert actual["axes"] == ["token", "feature"]
         native = np.asarray(actual["values"], dtype=np.float32).reshape(length, 4096)
         record_evidence("native", native)
         assert np.isfinite(native).all()
