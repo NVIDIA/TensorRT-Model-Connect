@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "switch_transformers"
 TASKS = frozenset({"text_to_token_features"})
@@ -46,6 +47,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     import torch
     from transformers import SwitchTransformersEncoderModel
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_SWITCH_TRANSFORMERS_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -93,6 +95,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             ids[1] = reference.config.vocab_size - 1
         if length > 2:
             ids[2] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+        record_evidence("inputs", {"token_ids": ids})
         completed = subprocess.run(
             invocation(["--token-ids", json.dumps(ids)]),
             check=True,
@@ -108,6 +111,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             ).last_hidden_state.numpy()[0]
         assert actual["shape"] == list(expected.shape)
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
+        record_evidence("native", native)
+        record_evidence("reference", expected)
         assert np.isfinite(native).all()
         np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
         assert [token["token_id"] for token in actual["tokens"]] == ids

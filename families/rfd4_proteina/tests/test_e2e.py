@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "rfd4_proteina"
 TASKS = frozenset({"molecular_document_to_structure"})
@@ -47,6 +48,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from safetensors.torch import load_file
     from diffusers import RFD4ProteinaAutoencoder
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_RFD4_PROTEINA_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -103,6 +105,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         "UNK",
     ]
     for case, length in enumerate((1, 7, 32, 64, 7)):
+        record_evidence("inputs", {"fixture_index": case, "fixture_length": length})
         latent = rng.normal(0, 0.5, (1, length, 32)).astype(np.float32)
         ca = rng.normal(0, 0.1, (1, length, 3)).astype(np.float32)
         ca[:, :, 0] += np.arange(length, dtype=np.float32)[None] * np.float32(0.38)
@@ -173,6 +176,10 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 if slot == 1:
                     assert row[3] == "CA"
                 actual[residue, slot] = np.asarray(row[9:12], np.float32) / np.float32(10)
+        record_evidence("native", {"shape": actual.shape, "atom_count": len(rows)})
+        record_evidence(
+            "reference", {"shape": expected_coords.shape, "atom_count": int(expected.atom_mask.sum())}
+        )
         np.testing.assert_allclose(actual, expected_coords, atol=0.001, rtol=0.0001)
     for case, changes in enumerate(
         (dict(condition_sequence=[22]), dict(z_latent=[[0] * 31]), dict(format="cif"))
