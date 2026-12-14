@@ -11,7 +11,7 @@ import subprocess
 import numpy as np
 import pytest
 from tensorrt_model_connect import BuildRequest, build
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_stage, record_evidence, record_reference_comparison
 
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/easyanimate-v51-12b-fp32.json").read_text())
@@ -130,6 +130,10 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         data["initial_latents"] = noise.reshape(-1).tolist()
     source, destination = tmp_path / "input.json", tmp_path / "output.json"
     source.write_text(json.dumps(data))
+    record_evidence("inputs", {"request": source})
+    thresholds = record_evidence(
+        "thresholds", {"absolute_pixel_error": 0.002, "mean_absolute_error": 0.001, "psnr_db": 45.0}
+    )
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     with evidence_stage("native"):
         subprocess.run(
@@ -146,7 +150,9 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             timeout=300,
         )
         actual = np.fromfile(str(destination) + ".f32", dtype=np.float32).reshape(9, 256, 256, 3)
+        record_evidence("native", actual)
         metadata = json.loads(destination.read_text())
+        record_evidence("native_metadata", metadata)
     import torch
 
     with evidence_stage("reference"), torch.inference_mode():
@@ -167,21 +173,58 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
                 .frames[0]
                 .transpose(1, 2, 3, 0)
             )
+            record_evidence("reference", expected)
         finally:
             # Keep the checkpoint in host memory between cases so the native
             # consumer can load all three engines independently on this GPU.
             pipeline.to("cpu")
             torch.cuda.empty_cache()
-    record_evidence(
-        "thresholds", {"absolute_pixel_error": 0.002, "mean_absolute_error": 0.001, "psnr_db": 45.0}
-    )
     with evidence_stage("compare"):
         assert metadata == {"height": 256, "width": 256, "channels": 3, "frames": 9}
         assert np.isfinite(actual).all() and np.isfinite(expected).all()
-        np.testing.assert_allclose(actual, expected, atol=0.002, rtol=0)
+        pixel_atol = thresholds["absolute_pixel_error"]
+        np.testing.assert_allclose(actual, expected, atol=pixel_atol, rtol=0)
         error = actual.astype(np.float64) - expected.astype(np.float64)
-        assert np.abs(error).mean() <= 0.001
-        psnr = -10 * np.log10(max(np.square(error).mean(), 1e-30))
-        assert psnr >= 45.0
-    record_evidence("native", {"pixels": str(destination) + ".f32"})
-    record_evidence("reference", {"shape": list(expected.shape), "psnr_db": float(psnr)})
+        mean_absolute_error = float(np.abs(error).mean())
+        psnr = float(-10 * np.log10(max(np.square(error).mean(), 1e-30)))
+        mae_limit, psnr_limit = thresholds["mean_absolute_error"], thresholds["psnr_db"]
+        mae_passed = mean_absolute_error <= mae_limit
+        psnr_passed = psnr >= psnr_limit
+        record_reference_comparison(
+            "EasyAnimate video parity",
+            {"shape": list(actual.shape), "first_values": actual.flat[:8].tolist()},
+            {"shape": list(expected.shape), "first_values": expected.flat[:8].tolist()},
+            [
+                {
+                    "name": name,
+                    "label": label,
+                    "scope": "independent_reference",
+                    "actual": value,
+                    "operator": operator,
+                    "expected": limit,
+                    "passed": passed,
+                }
+                for name, label, value, operator, limit, passed in (
+                    # The successful allclose assertion establishes zero out-of-tolerance pixels.
+                    (
+                        "pixels_outside_tolerance",
+                        f"Values outside atol={pixel_atol:g}",
+                        0,
+                        "==",
+                        0,
+                        True,
+                    ),
+                    (
+                        "mean_absolute_error",
+                        "Mean absolute error",
+                        mean_absolute_error,
+                        "<=",
+                        mae_limit,
+                        mae_passed,
+                    ),
+                    ("psnr_db", "PSNR (dB)", psnr, ">=", psnr_limit, psnr_passed),
+                )
+            ],
+        )
+        assert mae_passed, f"Mean absolute error {mean_absolute_error:g} exceeds {mae_limit:g}"
+        assert psnr_passed, f"PSNR {psnr:g} dB is below {psnr_limit:g} dB"
