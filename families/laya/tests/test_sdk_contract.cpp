@@ -134,6 +134,16 @@ int main(int argc, char** argv) {
             throw std::runtime_error("invalid record passed");
         } catch (const std::invalid_argument&) {
         }
+        const auto nested = R"({"state":)" + std::string(64, '[') + "0" + std::string(64, ']') +
+                            R"(,"questions":{}})";
+        const auto oversized = std::string(request.document) + std::string(4 * 1024 * 1024, ' ');
+        for (const auto* invalid : {&nested, &oversized}) {
+            try {
+                (void)task.run({*invalid}, {});
+                throw std::runtime_error("record beyond the input limits passed");
+            } catch (const std::invalid_argument&) {
+            }
+        }
         for (const auto* id : {"42", "null"}) {
             const std::string invalid =
                 std::string(

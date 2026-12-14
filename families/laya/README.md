@@ -18,6 +18,9 @@ It preserves the released `laya==0.3.20` sequence construction, temperatures,
 option ordering, confidence fields, action head, and input-token accounting.
 Python and Torch are used for building and reference validation.
 
+The public Task accepts a JSON document up to 4 MiB with at most 64 nested
+objects and arrays, including the root. The model’s token budget still applies.
+
 ## Build and run
 
 Use the repository's [source-build environment](../../website/docs/getting-started/source-build.md)

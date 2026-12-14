@@ -17,9 +17,18 @@
 
 namespace trtmc::laya {
 namespace {
+constexpr std::size_t kMaxRecordBytes = 4 * 1024 * 1024;
+
+bool validate_record_depth(int depth, Json::parse_event_t event, Json&) {
+    if (depth >= 64 &&
+        (event == Json::parse_event_t::object_start || event == Json::parse_event_t::array_start))
+        throw std::invalid_argument("Laya decision record exceeds 64 nesting levels");
+    return true;
+}
+
 Json parse_record(const std::string& document) {
     try {
-        return Json::parse(document);
+        return Json::parse(document, validate_record_depth);
     } catch (const Json::exception&) {
         throw std::invalid_argument("Laya requires a valid JSON decision record");
     }
@@ -62,6 +71,9 @@ class DecisionModel : public IStructuredDecision,
                                  internal::ConfigView config) override {
         if (!config.empty())
             throw internal::ConfigError("Laya does not accept per-request configuration");
+        if (request.document.empty() || !request.document.data() ||
+            request.document.size() > kMaxRecordBytes)
+            throw std::invalid_argument("Laya requires a decision record of at most 4 MiB");
         return decide({std::string(request.document), {}, {}, -1});
     }
 
