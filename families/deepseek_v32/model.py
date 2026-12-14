@@ -13,8 +13,7 @@ from tempfile import TemporaryDirectory
 import torch
 
 from .graphs import Attention, DenseBlock, FeedForward, Head, Projection, RoutedBlock
-
-PREFILL_ROWS = 32
+from .plan import PREFILL_ROWS, compile_plan
 DEFAULT_ROWS = 2304
 BF16 = torch.bfloat16
 FP32 = torch.float32
@@ -144,51 +143,6 @@ def plans(config, capacity):
     return result
 
 
-def compile_plan(plan, destination, folder, *, verbose=False):
-    import tensorrt as trt
-
-    class StreamWriter(trt.IStreamWriter):
-        def __init__(self, output):
-            super().__init__()
-            self.output = output
-
-        def write(self, data):
-            return self.output.write(data)
-
-    onnx = Path(folder) / "network.onnx"
-    axes = {name: spec.dynamic for name, spec in plan.inputs.items() if spec.dynamic}
-    with torch.inference_mode():
-        torch.onnx.export(
-            plan.graph.eval(), tuple(torch.zeros(spec.shape, dtype=spec.dtype) for spec in plan.inputs.values()),
-            str(onnx), input_names=list(plan.inputs), output_names=list(plan.outputs),
-            dynamic_axes=axes, opset_version=18, dynamo=False,
-        )
-    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
-    builder = trt.Builder(logger)
-    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    parser = trt.OnnxParser(network, logger)
-    if not parser.parse_from_file(str(onnx)):
-        raise RuntimeError("\n".join(str(parser.get_error(i)) for i in range(parser.num_errors)))
-    options = builder.create_builder_config()
-    options.builder_optimization_level = 1
-    options.clear_flag(trt.BuilderFlag.TF32)
-    if axes:
-        profile = builder.create_optimization_profile()
-        for name, dimensions in axes.items():
-            optimum = plan.inputs[name].shape
-            lower = list(optimum)
-            upper = list(optimum)
-            for dim, symbol in dimensions.items():
-                if symbol == "cache":
-                    lower[dim], upper[dim] = plan.cache_min, plan.cache_max
-                else:
-                    lower[dim], upper[dim] = 1, PREFILL_ROWS
-            profile.set_shape(name, tuple(lower), optimum, tuple(upper))
-        options.add_optimization_profile(profile)
-    if not builder.build_serialized_network_to_stream(network, options, StreamWriter(destination)):
-        raise RuntimeError("DeepSeek V3.2 TensorRT plan compilation failed")
-
-
 def weight_inventory(checkpoint, config):
     index = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
     keys = {"model.embed_tokens.weight", "model.norm.weight", "lm_head.weight"}
@@ -246,7 +200,9 @@ def build(request, writer):
         raise ValueError("DeepSeek V3.2 requires text_generation, trt, and bf16 execution")
     if request.max_batch_size != 1 or request.tensor_parallel_size != 1 or request.context_parallel_size != 1:
         raise ValueError("DeepSeek V3.2 uses one device with host-streamed experts")
-    if request.quantization not in (None, "none") or request.fp32_layers or request.dynamic_kv_cache:
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("deepseek_v32 does not support dynamic_kv_cache")
+    if request.quantization not in (None, "none") or request.fp32_layers:
         raise ValueError("unsupported DeepSeek V3.2 build options")
     if any(value is not None for value in (
         request.image_height, request.image_width, request.video_num_frames, request.mtp_seq_len
@@ -260,7 +216,7 @@ def build(request, writer):
     if not 32 <= capacity <= 4096:
         raise ValueError("DeepSeek V3.2 bundle capacity must be between 32 and 4096 rows")
     shards, inventory, layers = weight_inventory(checkpoint, config)
-    writer.set_header(family="deepseek_v32", task="text_generation", backend="trt")
+    writer.set_header(family="deepseek_v32", task=request.task, backend=request.backend)
     for name, plan in plans(config, capacity).items():
         with TemporaryDirectory(prefix=f"trtmc-deepseek-{name}-") as folder, writer.open_section(
             name + ".plan"

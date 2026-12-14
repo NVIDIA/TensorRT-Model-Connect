@@ -7,7 +7,6 @@
   "task": "text_generation",
   "precision": "bf16",
   "max_sequence_length": 2304,
-  "tensor_parallel_size": 1,
   "testcases": [
     {
       "name": "deepseek-v3.2-greedy",

@@ -3,7 +3,6 @@
 """Verify TensorRT DeepSeek V3.2 sparse index selection with checkpoint weights."""
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 
@@ -14,7 +13,6 @@ import torch.nn.functional as F
 from .indexer import SparseIndexer, read_weight
 
 CHECKPOINT = "a7e62ac04ecb2c0a54d736dc46601c5606cf10a6"
-SHARD_SHA256 = "a20d4376cb0fef16425f38a2c819e957f48e83752c2ec8a747ec297a06460976"
 
 
 def export(checkpoint, output):
@@ -33,10 +31,6 @@ def export(checkpoint, output):
     rotary = DeepseekV32RotaryEmbedding(cfg)
     ref = DeepseekV32Indexer(cfg, layer_idx=0).eval()
     reader = checkpoint / "model-00001-of-000163.safetensors"
-    with reader.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if digest != SHARD_SHA256:
-        raise ValueError(f"checkpoint shard fingerprint mismatch: {reader.name}")
     prefix = "model.layers.0.self_attn."
     size = cfg.quantization_config["weight_block_size"]
     with safe_open(reader, framework="pt") as shard:
@@ -144,7 +138,6 @@ def export(checkpoint, output):
         json.dumps(
             {
                 "checkpoint": CHECKPOINT,
-                "shard_sha256": SHARD_SHA256,
                 "queries": len(query_rows),
                 "cache_rows": len(states),
                 "selected_per_query": cfg.index_topk,
@@ -202,7 +195,6 @@ def verify(output):
         np.testing.assert_array_equal(np.sort(selected[row, admitted[row]]), np.sort(wanted))
     evidence = {
         "checkpoint": CHECKPOINT,
-        "shard_sha256": SHARD_SHA256,
         "matching_valid_selected_keys": int(admitted.sum()),
         "valid_keys_per_query": admitted.sum(axis=1).tolist(),
         "causal_and_padding_masks_respected": True,

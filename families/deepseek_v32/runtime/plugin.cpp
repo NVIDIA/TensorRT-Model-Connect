@@ -486,8 +486,9 @@ class Decoder final : public ITextGeneration {
 } // namespace trtmc::deepseek_v32
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
-    if (context.reader.info().task != trtmc::ITextGeneration::kTask ||
-        context.kv_cache_size_bytes != 0)
-        throw std::invalid_argument("unsupported DeepSeek V3.2 task or cache override");
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("deepseek_v32 does not support --kv-cache-size");
+    if (context.reader.info().task != trtmc::ITextGeneration::kTask)
+        throw std::invalid_argument("unsupported DeepSeek V3.2 task");
     return new trtmc::deepseek_v32::Decoder(context);
 }

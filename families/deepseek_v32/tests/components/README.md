@@ -15,8 +15,10 @@ python -m families.deepseek_v32.tests.components.verify \
 ```
 
 The checkpoint directory must contain `config.json` and the pinned first
-safetensors shard. The comparison checks the selected key set for four
+safetensors shard from that revision. Verify the shard against the Hub LFS
+digest `a20d4376cb0fef16425f38a2c819e957f48e83752c2ec8a747ec297a06460976`
+before running the comparison. The comparison checks the selected key set for four
 queries over 2,113 positions. The short-prefix query verifies the validity
 flags used when fewer than 2,048 keys can be selected. The command writes the
-local plan, result, and replay inputs to the output directory. Full native
-text generation also requires the remaining decoder layers and runtime integration.
+local plan, result, and replay inputs to the output directory. The separate
+family E2E test compares native decoding with the full pinned checkpoint.
