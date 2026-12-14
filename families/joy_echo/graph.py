@@ -4,8 +4,10 @@
 """Full FP32 Gemma, LTX 2.3 DMD, causal video/audio VAEs and BWE vocoder."""
 
 import gc
+import json
 import math
 from pathlib import Path
+
 import torch
 
 
@@ -27,7 +29,20 @@ class _ExportFusedRmsNorm(torch.autograd.Function):
 
     @staticmethod
     def symbolic(graph, hidden, weight, epsilon):
-        output = graph.op("trtmc::JoyEchoRmsNorm", hidden, weight, epsilon_f=epsilon)
+        shape_spec = {
+            "num_inputs": 2,
+            "num_outputs": 1,
+            "outputs": [{"dims": "same_as_input_0", "dtype": "float32"}],
+            "workspace_bytes": 0,
+            "extra_args": [{"type": "float", "value": epsilon}],
+        }
+        output = graph.op(
+            "trtmc::TvmFfiKernel",
+            hidden,
+            weight,
+            kernel_name_s="joy_echo.rms_norm_fp32_v1",
+            shape_spec_s=json.dumps(shape_spec, separators=(",", ":")),
+        )
         return output.setType(hidden.type())
 
 

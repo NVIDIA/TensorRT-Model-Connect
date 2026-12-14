@@ -9,7 +9,42 @@
 
 #include <nlohmann/json.hpp>
 #include <stdexcept>
-extern "C" bool trtmc_joy_echo_register_rms_norm();
+#if TRTMC_JOY_ECHO_HAS_BYOK
+#include "trtmc/byok.h"
+
+#include <dlfcn.h>
+#include <filesystem>
+#include <mutex>
+#endif
+
+extern "C" const char* trtmc_joy_echo_register_rms_norm() noexcept {
+#if TRTMC_JOY_ECHO_HAS_BYOK
+    static std::once_flag once;
+    static thread_local std::string error;
+    try {
+        std::call_once(once, [] {
+            Dl_info info{};
+            if (!dladdr(reinterpret_cast<const void*>(&trtmc_joy_echo_register_rms_norm), &info) ||
+                !info.dli_fname)
+                throw std::runtime_error("Joy Echo could not locate its native model library");
+            trtmc::load_byok_kernel(std::filesystem::canonical(info.dli_fname).string(),
+                                    "joy_echo_rms_norm", "joy_echo.rms_norm_fp32_v1");
+        });
+        return nullptr;
+    } catch (const std::exception& exception) {
+        try {
+            error = exception.what();
+            return error.c_str();
+        } catch (...) {
+            return "Joy Echo RMSNorm registration failed";
+        }
+    } catch (...) {
+        return "Joy Echo RMSNorm registration failed";
+    }
+#else
+    return "Joy Echo's FP32 RMS normalization requires TVM-FFI BYOK";
+#endif
+}
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
@@ -29,8 +64,10 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
          {"text.plan", "denoiser.plan", "video_decoder.plan", "audio_decoder.plan"})
         if (!context.reader.find_section(name))
             throw std::invalid_argument("joy_echo missing component");
-    if (!trtmc_joy_echo_register_rms_norm())
-        throw std::runtime_error("joy_echo could not register its FP32 RMS normalization");
+#if TRTMC_JOY_ECHO_HAS_BYOK
+    if (const char* error = trtmc_joy_echo_register_rms_norm())
+        throw std::runtime_error(error);
+#endif
     auto load = [reader = context.reader, backend = &context.backend](const char* name) {
         auto plan = reader.read_section(name);
         return backend->create_module(plan.data(), plan.size(), {});

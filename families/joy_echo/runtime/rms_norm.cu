@@ -2,20 +2,16 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include <NvInferRuntime.h>
-#include <algorithm>
 #include <climits>
 #include <cmath>
-#include <cstring>
 #include <cuda_runtime.h>
-#include <mutex>
-#include <new>
+#include <stdexcept>
+#include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/extra/c_env_api.h>
+#include <tvm/ffi/function.h>
 
-namespace trtmc::joy_echo {
 namespace {
-using namespace nvinfer1;
-constexpr char kName[] = "JoyEchoRmsNorm";
-constexpr char kVersion[] = "1";
+using Tensor = tvm::ffi::TensorView;
 constexpr int kWarpSize = 32;
 constexpr int kThreads = 4 * kWarpSize;
 constexpr int kValuesPerVector = 4;
@@ -48,153 +44,48 @@ __global__ void normalize_rows(const float* input, const float* weight, float* o
         output[row + column] = (input[row + column] * inverse_rms) * weight[column];
 }
 
-int volume(const Dims& shape) noexcept {
-    if (shape.nbDims < 1 || shape.nbDims > Dims::MAX_DIMS)
-        return 0;
-    int size = 1;
-    for (int axis = 0; axis < shape.nbDims; ++axis) {
-        if (shape.d[axis] <= 0 || shape.d[axis] > INT_MAX / size)
-            return 0;
-        size *= static_cast<int>(shape.d[axis]);
+int validate(Tensor tensor, int device) {
+    const auto dtype = tensor.dtype();
+    if (tensor.ndim() < 1 || tensor.ndim() > 8 || tensor.device().device_type != kDLCUDA ||
+        tensor.device().device_id != device || dtype.code != kDLFloat || dtype.bits != 32 ||
+        dtype.lanes != 1 || !tensor.IsContiguous() || !tensor.data_ptr() ||
+        tensor.byte_offset() != 0)
+        throw std::invalid_argument("Joy Echo RMSNorm expects contiguous FP32 CUDA tensors");
+    int volume = 1;
+    for (int axis = 0; axis < tensor.ndim(); ++axis) {
+        const auto extent = tensor.shape()[axis];
+        if (extent <= 0 || extent > INT_MAX / volume)
+            throw std::invalid_argument("Joy Echo RMSNorm tensor has an unsupported shape");
+        volume *= static_cast<int>(extent);
     }
-    return size;
+    return volume;
 }
 
-bool valid_shape(const Dims& input, const Dims& weight, const Dims& output) noexcept {
-    if (volume(input) == 0 || weight.nbDims != 1 || output.nbDims != input.nbDims)
-        return false;
-    const auto width = input.d[input.nbDims - 1];
-    return width % kValuesPerVector == 0 && weight.d[0] == width &&
-           std::equal(input.d, input.d + input.nbDims, output.d);
+void check_cuda(cudaError_t status) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(cudaGetErrorString(status));
 }
 
-class RmsNorm final : public IPluginV3,
-                      public IPluginV3OneCore,
-                      public IPluginV3OneBuild,
-                      public IPluginV3OneRuntime {
-  public:
-    explicit RmsNorm(float epsilon) noexcept : epsilon_(epsilon) {}
+void rms_norm(Tensor input, Tensor weight, Tensor output, double epsilon) {
+    int device = -1;
+    check_cuda(cudaGetDevice(&device));
+    const int count = validate(input, device);
+    const int width = static_cast<int>(input.shape()[input.ndim() - 1]);
+    const float eps = static_cast<float>(epsilon);
+    if (validate(weight, device) != width || weight.ndim() != 1 ||
+        validate(output, device) != count || input.ndim() != output.ndim() ||
+        width % kValuesPerVector != 0 || !std::isfinite(eps) || eps <= 0.0F)
+        throw std::invalid_argument("Joy Echo RMSNorm width, shape, or epsilon is invalid");
+    for (int axis = 0; axis < input.ndim(); ++axis)
+        if (output.shape()[axis] != input.shape()[axis])
+            throw std::invalid_argument("Joy Echo RMSNorm output shape differs from its input");
 
-    IPluginCapability* getCapabilityInterface(PluginCapabilityType type) noexcept override {
-        switch (type) {
-        case PluginCapabilityType::kCORE:
-            return static_cast<IPluginV3OneCore*>(this);
-        case PluginCapabilityType::kBUILD:
-            return static_cast<IPluginV3OneBuild*>(this);
-        case PluginCapabilityType::kRUNTIME:
-            return static_cast<IPluginV3OneRuntime*>(this);
-        default:
-            return nullptr;
-        }
-    }
-
-    RmsNorm* clone() noexcept override { return new (std::nothrow) RmsNorm(epsilon_); }
-    const char* getPluginName() const noexcept override { return kName; }
-    const char* getPluginVersion() const noexcept override { return kVersion; }
-    const char* getPluginNamespace() const noexcept override { return ""; }
-    int32_t getNbOutputs() const noexcept override { return 1; }
-
-    int32_t getOutputDataTypes(DataType* output, int32_t outputs, const DataType* input,
-                               int32_t inputs) const noexcept override {
-        if (inputs != 2 || outputs != 1 || input[0] != DataType::kFLOAT ||
-            input[1] != DataType::kFLOAT)
-            return -1;
-        output[0] = DataType::kFLOAT;
-        return 0;
-    }
-
-    int32_t getOutputShapes(const DimsExprs* input, int32_t inputs, const DimsExprs*,
-                            int32_t shapes, DimsExprs* output, int32_t outputs,
-                            IExprBuilder&) noexcept override {
-        if (inputs != 2 || outputs != 1 || shapes != 0 || input[0].nbDims < 1 ||
-            input[1].nbDims != 1)
-            return -1;
-        output[0] = input[0];
-        return 0;
-    }
-
-    bool supportsFormatCombination(int32_t index, const DynamicPluginTensorDesc* tensors,
-                                   int32_t inputs, int32_t outputs) noexcept override {
-        return inputs == 2 && outputs == 1 && index >= 0 && index < 3 &&
-               tensors[index].desc.type == DataType::kFLOAT &&
-               tensors[index].desc.format == TensorFormat::kLINEAR;
-    }
-
-    int32_t configurePlugin(const DynamicPluginTensorDesc* input, int32_t inputs,
-                            const DynamicPluginTensorDesc* output,
-                            int32_t outputs) noexcept override {
-        return inputs == 2 && outputs == 1 &&
-                       valid_shape(input[0].desc.dims, input[1].desc.dims, output[0].desc.dims)
-                   ? 0
-                   : -1;
-    }
-
-    int32_t onShapeChange(const PluginTensorDesc* input, int32_t inputs,
-                          const PluginTensorDesc* output, int32_t outputs) noexcept override {
-        return inputs == 2 && outputs == 1 &&
-                       valid_shape(input[0].dims, input[1].dims, output[0].dims)
-                   ? 0
-                   : -1;
-    }
-
-    int32_t enqueue(const PluginTensorDesc* input_desc, const PluginTensorDesc* output_desc,
-                    const void* const* input, void* const* output, void*,
-                    cudaStream_t stream) noexcept override {
-        const auto& shape = input_desc[0].dims;
-        if (!valid_shape(shape, input_desc[1].dims, output_desc[0].dims) || !input[0] ||
-            !input[1] || !output[0])
-            return -1;
-        const int width = static_cast<int>(shape.d[shape.nbDims - 1]);
-        normalize_rows<<<volume(shape) / width, kThreads, 0, stream>>>(
-            static_cast<const float*>(input[0]), static_cast<const float*>(input[1]),
-            static_cast<float*>(output[0]), width, epsilon_);
-        return cudaGetLastError() == cudaSuccess ? 0 : -1;
-    }
-
-    RmsNorm* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    const PluginFieldCollection* getFieldsToSerialize() noexcept override { return &fields_; }
-
-  private:
-    float epsilon_;
-    PluginField epsilon_field_{"epsilon", &epsilon_, PluginFieldType::kFLOAT32, 1};
-    PluginFieldCollection fields_{1, &epsilon_field_};
-};
-
-class RmsNormCreator final : public IPluginCreatorV3One {
-  public:
-    const char* getPluginName() const noexcept override { return kName; }
-    const char* getPluginVersion() const noexcept override { return kVersion; }
-    const char* getPluginNamespace() const noexcept override { return ""; }
-    const PluginFieldCollection* getFieldNames() noexcept override { return &fields_; }
-
-    RmsNorm* createPlugin(const char*, const PluginFieldCollection* fields,
-                          TensorRTPhase) noexcept override {
-        if (!fields || fields->nbFields != 1 || !fields->fields)
-            return nullptr;
-        const auto& field = fields->fields[0];
-        if (!field.name || std::strcmp(field.name, "epsilon") != 0 || !field.data ||
-            field.type != PluginFieldType::kFLOAT32 || field.length != 1)
-            return nullptr;
-        float epsilon = 0.0F;
-        std::memcpy(&epsilon, field.data, sizeof(epsilon));
-        return std::isfinite(epsilon) && epsilon > 0.0F ? new (std::nothrow) RmsNorm(epsilon)
-                                                        : nullptr;
-    }
-
-  private:
-    PluginField epsilon_{"epsilon", nullptr, PluginFieldType::kFLOAT32, 1};
-    PluginFieldCollection fields_{1, &epsilon_};
-};
+    const auto stream = reinterpret_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, device));
+    normalize_rows<<<count / width, kThreads, 0, stream>>>(
+        static_cast<const float*>(input.data_ptr()), static_cast<const float*>(weight.data_ptr()),
+        static_cast<float*>(output.data_ptr()), width, eps);
+    check_cuda(cudaGetLastError());
+}
 } // namespace
 
-extern "C" bool trtmc_joy_echo_register_rms_norm() {
-    static std::mutex lock;
-    std::lock_guard guard(lock);
-    auto* registry = getPluginRegistry();
-    if (registry->getCreator(kName, kVersion, ""))
-        return true;
-    static RmsNormCreator creator;
-    return registry->registerCreator(creator, "") || registry->getCreator(kName, kVersion, "");
-}
-
-} // namespace trtmc::joy_echo
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(joy_echo_rms_norm, rms_norm);

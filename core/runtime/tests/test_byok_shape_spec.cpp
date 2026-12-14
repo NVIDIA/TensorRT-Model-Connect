@@ -8,6 +8,7 @@
 #include <NvInfer.h>
 #include <iostream>
 #include <string>
+#include <vector>
 
 extern "C" void tvm_ffi_plugin_force_link();
 
@@ -102,7 +103,7 @@ void test_symbolic_output_dimensions() {
     delete builder;
 }
 
-nvinfer1::IPluginV2Ext* create(const std::string& spec) {
+nvinfer1::IPluginV2Ext* create(const std::string& spec, bool terminated = false) {
     auto* creator = static_cast<nvinfer1::IPluginCreator*>(
         getPluginRegistry()->getCreator("TvmFfiKernel", "1", ""));
     if (creator == nullptr)
@@ -110,9 +111,9 @@ nvinfer1::IPluginV2Ext* create(const std::string& spec) {
     const std::string kernel = "test.kernel";
     nvinfer1::PluginField fields[] = {
         {"kernel_name", kernel.data(), nvinfer1::PluginFieldType::kCHAR,
-         static_cast<int32_t>(kernel.size())},
+         static_cast<int32_t>(kernel.size() + terminated)},
         {"shape_spec", spec.data(), nvinfer1::PluginFieldType::kCHAR,
-         static_cast<int32_t>(spec.size())},
+         static_cast<int32_t>(spec.size() + terminated)},
     };
     nvinfer1::PluginFieldCollection collection{2, fields};
     auto* base = creator->createPlugin("shape_spec_test", &collection);
@@ -142,6 +143,17 @@ int main(int argc, char** argv) {
         R"({"num_inputs":1,"num_outputs":1,"outputs":[{"dims":"same_as_input_0","dtype":"float32"}],"workspace_bytes":0})";
     auto* plugin = create(valid);
     check(plugin != nullptr, "valid shape spec accepted");
+    auto* onnx_plugin = create(valid, true);
+    check(onnx_plugin != nullptr, "ONNX CHAR terminators accepted");
+    if (plugin != nullptr && onnx_plugin != nullptr) {
+        std::vector<char> direct(plugin->getSerializationSize());
+        std::vector<char> onnx(onnx_plugin->getSerializationSize());
+        plugin->serialize(direct.data());
+        onnx_plugin->serialize(onnx.data());
+        check(onnx == direct, "ONNX CHAR terminators are excluded from serialized fields");
+    }
+    if (onnx_plugin != nullptr)
+        onnx_plugin->destroy();
     if (plugin != nullptr) {
         const nvinfer1::DataType half_input[] = {nvinfer1::DataType::kHALF};
         check(plugin->getOutputDataType(0, half_input, 1) == nvinfer1::DataType::kFLOAT,

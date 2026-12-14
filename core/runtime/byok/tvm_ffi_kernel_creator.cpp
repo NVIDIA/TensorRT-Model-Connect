@@ -18,6 +18,20 @@
 #include <vector>
 
 namespace trtmc {
+namespace {
+
+std::string read_char_field(const nvinfer1::PluginField& field) {
+    if (!field.data || field.length <= 0)
+        return {};
+    std::string value(static_cast<const char*>(field.data), static_cast<std::size_t>(field.length));
+    // The ONNX parser includes the terminator in CHAR lengths. Direct callers
+    // can pass the exact string length instead.
+    if (value.back() == '\0')
+        value.pop_back();
+    return value;
+}
+
+} // namespace
 
 class TvmFfiKernelCreator : public nvinfer1::IPluginCreator {
   public:
@@ -42,25 +56,20 @@ class TvmFfiKernelCreator : public nvinfer1::IPluginCreator {
 
     nvinfer1::IPluginV2* createPlugin(char const* /*name*/,
                                       nvinfer1::PluginFieldCollection const* fc) noexcept override {
-        std::string kernel_name;
-        std::string shape_spec;
-
-        if (fc != nullptr) {
-            for (int32_t i = 0; i < fc->nbFields; ++i) {
-                const auto& f = fc->fields[i];
-                if (std::strcmp(f.name, "kernel_name") == 0 &&
-                    f.type == nvinfer1::PluginFieldType::kCHAR) {
-                    kernel_name = std::string(static_cast<const char*>(f.data),
-                                              static_cast<std::size_t>(f.length));
-                } else if (std::strcmp(f.name, "shape_spec") == 0 &&
-                           f.type == nvinfer1::PluginFieldType::kCHAR) {
-                    shape_spec = std::string(static_cast<const char*>(f.data),
-                                             static_cast<std::size_t>(f.length));
+        try {
+            std::string kernel_name;
+            std::string shape_spec;
+            if (fc != nullptr && fc->fields != nullptr) {
+                for (int32_t i = 0; i < fc->nbFields; ++i) {
+                    const auto& field = fc->fields[i];
+                    if (!field.name || field.type != nvinfer1::PluginFieldType::kCHAR)
+                        continue;
+                    if (std::strcmp(field.name, "kernel_name") == 0)
+                        kernel_name = read_char_field(field);
+                    else if (std::strcmp(field.name, "shape_spec") == 0)
+                        shape_spec = read_char_field(field);
                 }
             }
-        }
-
-        try {
             return new TvmFfiKernelPlugin(kernel_name, shape_spec);
         } catch (const std::exception& error) {
             std::cerr << "[TvmFfiKernelCreator] Failed to create plugin: " << error.what() << '\n';
