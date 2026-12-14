@@ -666,6 +666,34 @@ void check_bad_output(Operation operation, const char* name) {
     check(false, name);
 }
 
+void test_sdk_noise_replay() {
+    using namespace trtmc::internal;
+    auto module = std::make_unique<FakeElfModule>();
+    auto* denoiser = module.get();
+    // This fixture expects two evaluations at the supplied timesteps.
+    module->require_zero_denoise_timestep = false;
+    auto tokenizer = std::make_shared<FakeTokenizer>();
+    trtmc::ElfFlowPipeline model(std::move(module), 3, 0, 4, 2, 4, 2.0F, -1.5F, 0.8F, 0.05F,
+                                 tokenizer, "fake-elf");
+    const auto tasks = model.task_bindings();
+    auto& replay = bound<ILatentReplayToText>(tasks);
+    const float z[] = {0.0F, 0.25F, 0.5F, 0.75F, 1.0F, 1.25F};
+    const auto before_noise = denoiser->denoise_calls;
+    const ConfigEntry ode[] = {{"num_steps", std::int64_t{2}}, {"sde_gamma", 0.0}};
+    check_invalid([&] { replay.run({{}, {}, z}, ode); },
+                  "ODE sampling must not discard replay noise");
+    check(denoiser->denoise_calls == before_noise, "incompatible replay noise ran the model");
+    const double steps[] = {0.0, 0.5, 1.0};
+    const ConfigEntry sde[] = {{"num_steps", std::int64_t{2}},
+                               {"sde_gamma", 1.0},
+                               {"guidance_scale", 1.0},
+                               {"sampling_steps", trtmc::Span<const double>{steps}}};
+    check(replay.run({{}, {}, z}, sde).token_ids == std::vector<int32_t>{1, 2, 3},
+          "noise replay must recover with positive SDE gamma");
+    check(denoiser->denoise_timesteps == std::vector<float>{0.0F, 0.5F},
+          "noise replay must execute both supplied intervals");
+}
+
 void test_task_bindings() {
     using namespace trtmc::internal;
     auto module = std::make_unique<FakeElfModule>();
@@ -730,14 +758,6 @@ void test_task_bindings() {
 
     auto& replay = bound<ILatentReplayToText>(tasks);
     check_invalid([&] { replay.run({}, cfg); }, "replay requires initial values or noise");
-    const auto before_noise = denoiser->denoise_calls;
-    const ConfigEntry ode[] = {{"num_steps", std::int64_t{2}}, {"sde_gamma", 0.0}};
-    check_invalid([&] { replay.run({{}, {}, z}, ode); },
-                  "ODE sampling must not discard replay noise");
-    check(denoiser->denoise_calls == before_noise, "incompatible replay noise ran the model");
-    const ConfigEntry sde[] = {{"num_steps", std::int64_t{2}}, {"sde_gamma", 1.0}};
-    check(replay.run({{}, {}, z}, sde).token_ids == std::vector<int32_t>{1, 2, 3},
-          "noise replay must recover with positive SDE gamma");
     const auto sample = replay.run({z, {}, {}}, cfg);
     auto& empty_source = bound<IUnconditionalTextGeneration>(tasks);
     const ConfigEntry wrong_mode[] = {{"generation_mode", std::string_view{"conditional"}}};
@@ -787,6 +807,7 @@ void test_task_bindings() {
 
 int main() {
     test_task_bindings();
+    test_sdk_noise_replay();
     test_generate_runs_upstream_shape_contract();
     test_conditional_generate_restores_prefix_and_strips_decoded_condition();
     test_conditional_defaults_match_upstream_sampling_config();
