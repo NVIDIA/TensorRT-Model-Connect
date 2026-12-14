@@ -19,6 +19,7 @@
 
 namespace trtmc {
 namespace {
+constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
 
 std::string normalized_generation_mode(std::string mode) {
     std::transform(mode.begin(), mode.end(), mode.begin(),
@@ -189,6 +190,8 @@ TextResult K2HorizonTextGenerationPipeline::run(const internal::TextContinuation
                                                 internal::ConfigView options) {
     const auto cfg = continuation_config(options, config_.vocab_size, config_.eos_token_ids);
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (text->size() > kMaxRawPrefixBytes)
+            throw std::invalid_argument("K2-Horizon raw prefix exceeds 256 KiB");
         if (!text->empty() && !text->data())
             throw std::invalid_argument("K2-Horizon UTF-8 prefix has no storage");
         return generate(std::string(*text), cfg);

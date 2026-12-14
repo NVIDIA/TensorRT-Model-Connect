@@ -19,6 +19,8 @@ void check(bool ok, const char* text) {
 class Tokens final : public ITokenizer {
   public:
     std::vector<int32_t> encode(const std::string& s) const override {
+        if (s.size() > 256 * 1024)
+            throw std::runtime_error("oversized prefix reached tokenization");
         return s.empty() ? std::vector<int32_t>{} : std::vector<int32_t>{1, 2, 3};
     }
     std::string decode(const std::vector<int32_t>& ids) const override {
@@ -126,6 +128,12 @@ void verify(bool dual) {
                                             {"top_k", std::int64_t{-1}},
                                             {"top_p", 0.75},
                                             {"generation_mode", std::string_view{"AR"}}};
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)task.run({std::string_view{oversized}}, greedy);
+        throw std::runtime_error("oversized raw prefix was accepted");
+    } catch (const std::invalid_argument&) {
+    }
     const auto answer = task.run({std::string_view{"prompt"}}, greedy);
     check(answer.token_ids == std::vector<int32_t>({4, 5}) && answer.text == "45",
           "native greedy suffix or secondary EOS");
