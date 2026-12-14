@@ -30,7 +30,7 @@ def test_bert_plan_checkpoint_and_environment_consumer(tmp_path: Path) -> None:
             }
         )
 
-    checkpoint_env, cache_dir = community_gpu_ci._resolve_checkpoint_cache(
+    checkpoint_env, _ = community_gpu_ci._resolve_checkpoint_cache(
         {
             "HF_HOME": str(tmp_path / "hf"),
             "HF_HUB_CACHE": str(tmp_path / "shared-cache"),
@@ -38,7 +38,7 @@ def test_bert_plan_checkpoint_and_environment_consumer(tmp_path: Path) -> None:
             "HF_TOKEN": "credential",
         }
     )
-    staged = community_gpu_ci._stage_checkpoints((plan,), tuple(raw_staged), cache_dir)
+    staged = community_gpu_ci._stage_checkpoints((plan,), tuple(raw_staged))
     e2e_env = community_gpu_ci._checkpoint_environment(
         plan.family,
         checkpoint_env,
