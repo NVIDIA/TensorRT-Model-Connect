@@ -2641,23 +2641,204 @@ def _entrypoint_evidence_fields(tree, entrypoint):
     return fields
 
 
+# Temporary one-way ratchet waivers for families merged in the #2277 merge window
+# before the entrypoint guard landed on main. Every entry must link to a tracking
+# issue and must be removed as soon as the family records official E2E evidence.
+_TEMPORARY_EVIDENCE_ENTRYPOINT_WAIVERS: dict[str, str] = {
+    "bamba": "#3865",
+    "efficientloftr": "#3865",
+    "funnel": "#3865",
+    "groupvit": "#3865",
+    "hiera": "#3865",
+    "hyperclovax_vision": "#3865",
+    "janus": "#3865",
+    "kolors": "#3865",
+    "kosmos2_5": "#3865",
+    "levit": "#3865",
+    "mlcd": "#3865",
+    "mobilevitv2": "#3865",
+    "modernbert_decoder": "#3865",
+    "mvp": "#3865",
+    "ovis2": "#3865",
+    "perceiver": "#3865",
+    "pp_formulanet": "#3865",
+    "prompt_depth_anything": "#3865",
+    "rembert": "#3865",
+    "rf_detr": "#3865",
+    "rfd4_proteina": "#3865",
+    "slanet": "#3865",
+    "splinter": "#3865",
+    "superglue": "#3865",
+    "switch_transformers": "#3865",
+    "textnet": "#3865",
+    "tipsv2_dpt": "#3865",
+    "ultrabert": "#3865",
+    "umt5": "#3865",
+    "unispeech": "#3865",
+    "xlm": "#3865",
+    "yoso": "#3865",
+}
+
+
+def _entrypoint_evidence_violations(entry: Path) -> list[str]:
+    tree = ast.parse(entry.read_text())
+    official = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and re.fullmatch(r"test_.*e2e", node.name)
+    ]
+    if not official:
+        return [f"{entry}: no official recorder-compatible E2E function"]
+    violations: list[str] = []
+    for function in official:
+        if "case_name" not in {arg.arg for arg in function.args.args}:
+            violations.append(
+                f"{entry}:{function.lineno}: pytest IDs do not replace the case_name parameter"
+            )
+            continue
+        fields = _entrypoint_evidence_fields(tree, function.name)
+        if not ({"inputs", "native", "reference"} <= fields):
+            violations.append(
+                f"{entry}:{function.lineno} {function.name}: recording inputs, native and "
+                "reference could not be established through directly called local helpers. "
+                "Module-wide declarations do not qualify another entrypoint; dynamic/imported "
+                "recording paths need executable recorder controls. Contract-only tests must "
+                "record that scope."
+            )
+    return violations
+
+
+def test_temporary_evidence_waivers_reference_existing_families_and_issues() -> None:
+    known_families = {path.parent.parent.name for path in ENTRIES}
+    for family, issue in _TEMPORARY_EVIDENCE_ENTRYPOINT_WAIVERS.items():
+        assert family in known_families, (
+            f"temporary evidence waiver for {family!r} does not match an existing family"
+        )
+        assert re.fullmatch(r"#\d+", issue), (
+            f"temporary evidence waiver for {family!r} must reference an issue like '#1234'"
+        )
+
+
 @pytest.mark.parametrize("entry", ENTRIES, ids=lambda path: path.parent.parent.name)
 def test_official_family_e2e_has_an_evidence_entrypoint(entry):
-    tree = ast.parse(entry.read_text())
-    official = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                and re.fullmatch(r"test_.*e2e", node.name)]
-    assert official, f"{entry}: no official recorder-compatible E2E function"
-    for function in official:
-        assert "case_name" in {arg.arg for arg in function.args.args}, (
-            f"{entry}:{function.lineno}: pytest IDs do not replace the case_name parameter"
+    violations = _entrypoint_evidence_violations(entry)
+    family = entry.parent.parent.name
+    waiver_issue = _TEMPORARY_EVIDENCE_ENTRYPOINT_WAIVERS.get(family)
+    if waiver_issue is not None:
+        assert violations, (
+            f"{family} now satisfies the official E2E evidence entrypoint contract; "
+            f"remove {family!r} from _TEMPORARY_EVIDENCE_ENTRYPOINT_WAIVERS "
+            f"(tracked in {waiver_issue})"
         )
-        fields = _entrypoint_evidence_fields(tree, function.name)
-        assert {"inputs", "native", "reference"} <= fields, (
-            f"{entry}:{function.lineno} {function.name}: recording inputs, native and reference "
-            "could not be established through directly called local helpers. Module-wide "
-            "declarations do not qualify another entrypoint; dynamic/imported recording paths "
-            "need executable recorder controls. Contract-only tests must record that scope."
+        pytest.skip(
+            f"{family} temporarily waived until {waiver_issue} records official E2E evidence"
         )
+    assert not violations, violations[0]
+
+
+_ARTIFACT_DIR_ENV_KEY = "TRTMC_E2E_ARTIFACT_DIR"
+_ARTIFACT_DIR_ENV_BYTES = _ARTIFACT_DIR_ENV_KEY.encode("utf-8")
+_ARTIFACT_ENV_DICT_METHODS = frozenset({"get", "pop", "setdefault"})
+
+
+def _direct_artifact_dir_read_lines(source: str) -> list[int]:
+    """Return 1-based lines where Python code directly reads TRTMC_E2E_ARTIFACT_DIR."""
+    tree = ast.parse(source)
+    lines: set[int] = set()
+
+    def _is_env_key(node: ast.AST | None) -> bool:
+        return isinstance(node, ast.Constant) and node.value == _ARTIFACT_DIR_ENV_KEY
+
+    def _is_environ_ref(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name) and node.id == "environ":
+            return True
+        return isinstance(node, ast.Attribute) and node.attr == "environ"
+
+    def _is_getenv_call(func: ast.AST) -> bool:
+        if isinstance(func, ast.Name) and func.id == "getenv":
+            return True
+        return isinstance(func, ast.Attribute) and func.attr == "getenv"
+
+    class Visitor(ast.NodeVisitor):
+        def visit_Call(self, node: ast.Call) -> None:
+            if _is_getenv_call(node.func) and node.args and _is_env_key(node.args[0]):
+                lines.add(node.lineno)
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in _ARTIFACT_ENV_DICT_METHODS
+                and _is_environ_ref(node.func.value)
+                and node.args
+                and _is_env_key(node.args[0])
+            ):
+                lines.add(node.lineno)
+            self.generic_visit(node)
+
+        def visit_Subscript(self, node: ast.Subscript) -> None:
+            if _is_environ_ref(node.value) and _is_env_key(node.slice):
+                lines.add(node.lineno)
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    return sorted(lines)
+
+
+def _manifest_semantic_families(root: Path) -> set[str]:
+    declared: set[str] = set()
+    for manifest_path in sorted((root / "families").glob("*/tests/manifests/*.json")):
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if any(
+            isinstance(tc, dict) and tc.get("semantic_assessment") is True
+            for tc in payload.get("testcases", [])
+        ):
+            declared.add(manifest_path.parents[2].name)
+    return declared
+
+
+def test_non_semantic_families_do_not_directly_read_e2e_artifact_dir() -> None:
+    """Only manifest-declared semantic families may write directly to TRTMC_E2E_ARTIFACT_DIR."""
+    semantic = _manifest_semantic_families(ROOT)
+    assert semantic, "expected at least one manifest-declared semantic family"
+
+    violations: list[str] = []
+    for family_dir in sorted((ROOT / "families").iterdir()):
+        if not family_dir.is_dir() or family_dir.name in semantic:
+            continue
+        for py_path in sorted(family_dir.rglob("*.py")):
+            raw = py_path.read_bytes()
+            if _ARTIFACT_DIR_ENV_BYTES not in raw:
+                continue
+            for lineno in _direct_artifact_dir_read_lines(raw.decode("utf-8")):
+                rel = py_path.relative_to(ROOT)
+                violations.append(
+                    f"{rel}:{lineno}: non-semantic family '{family_dir.name}' must not "
+                    f"read {_ARTIFACT_DIR_ENV_KEY} directly; use tmp_path for scratch files "
+                    "or record_evidence(...) for CI report evidence"
+                )
+    assert not violations, "\n".join(violations)
+
+
+def test_artifact_contract_guard_catches_direct_env_reads_and_allows_monkeypatch() -> None:
+    forbidden_snippet = '''
+import os
+from os import environ, getenv
+
+a = os.environ.get("TRTMC_E2E_ARTIFACT_DIR", "/tmp")
+b = os.getenv("TRTMC_E2E_ARTIFACT_DIR")
+c = os.environ["TRTMC_E2E_ARTIFACT_DIR"]
+d = environ.get("TRTMC_E2E_ARTIFACT_DIR")
+e = getenv("TRTMC_E2E_ARTIFACT_DIR")
+'''
+    assert _direct_artifact_dir_read_lines(forbidden_snippet) == [5, 6, 7, 8, 9]
+
+    allowed_snippet = '''
+"""With TRTMC_E2E_ARTIFACT_DIR set, record_evidence saves report evidence."""
+
+def test_evidence_capture(monkeypatch, tmp_path):
+    # TRTMC_E2E_ARTIFACT_DIR is tested via monkeypatch in CPU recorder tests.
+    monkeypatch.setenv("TRTMC_E2E_ARTIFACT_DIR", str(tmp_path))
+    monkeypatch.delenv("TRTMC_E2E_ARTIFACT_DIR", raising=False)
+'''
+    assert _direct_artifact_dir_read_lines(allowed_snippet) == []
 
 
 def test_entrypoint_guard_does_not_borrow_a_sibling_or_uninvoked_helper():

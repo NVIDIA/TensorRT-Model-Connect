@@ -24,8 +24,7 @@ def test_preview_records_the_input_file_and_both_predictions(tmp_path, monkeypat
     monkeypatch.setattr(test_e2e, "record_evidence", events.__setitem__)
     test_e2e._record_input_preview(image_path)
     labels = ["wall clock", "stopwatch"]
-    test_e2e._record_prediction_preview("native", np.array([4.0, 1.0]), labels)
-    test_e2e._record_prediction_preview("reference", np.array([1.0, 4.0]), labels)
+    test_e2e._record_prediction_previews(np.array([4.0, 1.0]), labels, np.array([1.0, 4.0]), labels)
 
     assert events["inputs"]["image"] == image_path
     assert events["inputs"]["prompt"]

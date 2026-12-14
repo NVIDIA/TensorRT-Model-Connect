@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "data2vec_vision"
 TASKS = frozenset({"image_to_token_features"})
@@ -43,8 +44,6 @@ def _selected(config, case_name):
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select data2vec_vision with an explicit E2E selector")
-    from tools.e2e_evidence import evidence_stage, record_evidence
-
     record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     import torch
     from PIL import Image
@@ -61,17 +60,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_data2vec_vision.so").is_file()
     bundle = tmp_path / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=Path(model_dir),
-                output_path=bundle,
-                family=FAMILY,
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=int(MANIFEST["tensor_parallel_size"]),
-            )
+    build(
+        BuildRequest(
+            model_dir=Path(model_dir),
+            output_path=bundle,
+            family=FAMILY,
+            task=MANIFEST["task"],
+            precision=MANIFEST["precision"],
+            tensor_parallel_size=int(MANIFEST["tensor_parallel_size"]),
         )
+    )
     processor = AutoImageProcessor.from_pretrained(model_dir, use_fast=False)
     reference = Data2VecVisionModel.from_pretrained(model_dir).eval()
     torch.set_num_threads(4)
@@ -84,45 +82,42 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         path = tmp_path / f"input-{index}.png"
         image.save(path)
         record_evidence("inputs", {"image": path})
-        with evidence_stage("native"):
-            result = subprocess.run(
-                [
-                    str(binary),
-                    "extract-features",
-                    str(bundle),
-                    "--runtime-root",
-                    str(runtime),
-                    "--task",
-                    MANIFEST["task"],
-                    "--image",
-                    str(path),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=180,
+        result = subprocess.run(
+            [
+                str(binary),
+                "extract-features",
+                str(bundle),
+                "--runtime-root",
+                str(runtime),
+                "--task",
+                MANIFEST["task"],
+                "--image",
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        actual = json.loads(result.stdout)
+        with torch.inference_mode():
+            expected = reference(
+                **processor(images=image, return_tensors="pt")
+            ).last_hidden_state.numpy()
+        record_evidence("reference", expected)
+        assert actual["last_hidden_state_shape"] == list(expected.shape)
+        native = np.asarray(actual["last_hidden_state"], dtype=np.float32).reshape(expected.shape)
+        record_evidence("native", native)
+        assert np.isfinite(native).all()
+        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+        tokens = actual["tokens"]
+        assert len(tokens) == 197 and tokens[0]["role"] == "class"
+        for position, token in enumerate(tokens[1:]):
+            row, column = divmod(position, 14)
+            assert token["role"] == "patch"
+            assert (token["grid_row"], token["grid_column"]) == (row, column)
+            np.testing.assert_allclose(
+                token["source_normalized_box"],
+                [column / 14, row / 14, (column + 1) / 14, (row + 1) / 14],
+                atol=1e-7,
             )
-            actual = json.loads(result.stdout)
-            record_evidence("native", actual)
-        with evidence_stage("reference"):
-            with torch.inference_mode():
-                expected = reference(
-                    **processor(images=image, return_tensors="pt")
-                ).last_hidden_state.numpy()
-            record_evidence("reference", expected)
-        with evidence_stage("compare"):
-            assert actual["last_hidden_state_shape"] == list(expected.shape)
-            native = np.asarray(actual["last_hidden_state"], dtype=np.float32).reshape(expected.shape)
-            assert np.isfinite(native).all()
-            np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
-            tokens = actual["tokens"]
-            assert len(tokens) == 197 and tokens[0]["role"] == "class"
-            for position, token in enumerate(tokens[1:]):
-                row, column = divmod(position, 14)
-                assert token["role"] == "patch"
-                assert (token["grid_row"], token["grid_column"]) == (row, column)
-                np.testing.assert_allclose(
-                    token["source_normalized_box"],
-                    [column / 14, row / 14, (column + 1) / 14, (row + 1) / 14],
-                    atol=1e-7,
-                )
