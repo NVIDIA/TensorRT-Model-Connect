@@ -9,7 +9,7 @@ From the repository root, run the checkpoint comparison with a local TensorRT
 environment and Transformers 5.22.2.
 
 ```bash
-python -m families._components.deepseek_v32.verify \
+python -m families.deepseek_v32.tests.components.verify \
   --checkpoint /path/to/a7e62ac04ecb2c0a54d736dc46601c5606cf10a6 \
   --output /path/to/local-results
 ```
