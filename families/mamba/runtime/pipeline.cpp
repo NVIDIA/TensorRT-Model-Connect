@@ -87,7 +87,7 @@ const internal::ConfigField fields[] = {
     {"repetition_penalty", ConfigKind::F64, 1.0,
      "Only the neutral repetition penalty is supported."},
     {"use_chat_template", ConfigKind::Bool, false,
-     "Render a single user message with a recognized bundle template."},
+     "Use the bundled template when available. Otherwise continue the raw text."},
     {"enable_thinking", ConfigKind::Bool, true, "Include the thinking prefix when rendering chat."},
 };
 
@@ -162,8 +162,8 @@ TextResult RecurrentPipeline::run(const internal::TextContinuationRequest& reque
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
         if (!text->empty() && !text->data())
             throw std::invalid_argument("Mamba text storage is missing");
-        if (cfg.use_chat_template && config_.chat_template_format.empty())
-            throw internal::ConfigError("Mamba bundle has no supported chat template");
+        if (text->size() > 256 * 1024)
+            throw std::invalid_argument("Mamba raw prefix exceeds 256 KiB");
         ids = encode_prompt(*tokenizer_, config_, std::string(*text), cfg);
     } else {
         if (cfg.use_chat_template)

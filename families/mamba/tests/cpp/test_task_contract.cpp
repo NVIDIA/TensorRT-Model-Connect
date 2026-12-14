@@ -143,6 +143,23 @@ void exercise() {
     const internal::ConfigEntry chat[] = {{"use_chat_template", true},
                                           {"enable_thinking", false},
                                           {"max_new_tokens", std::int64_t{0}}};
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)task.run({std::string_view{oversized}}, chat);
+        throw std::runtime_error("oversized prefix accepted");
+    } catch (const std::invalid_argument&) {
+    }
+    check(tokenizer->last_text.empty() && observed->resets == 0,
+          "oversized prefix reached the model");
+    auto base_cfg = cfg;
+    base_cfg.chat_template_format.clear();
+    auto raw_tokenizer = std::make_shared<Tokenizer>();
+    RecurrentPipeline base(std::make_unique<Engine>(), std::make_unique<State>(), base_cfg, nullptr,
+                           "mamba", raw_tokenizer, "", std::make_unique<Engine>());
+    const auto base_request = base.run({std::string_view{"question"}}, chat);
+    check(raw_tokenizer->last_text == "question" &&
+              base_request.token_ids == base.run({std::string_view{"question"}}, {}).token_ids,
+          "the base checkpoint uses raw text when no template is available");
     auto first = task.run({std::string_view{"question"}}, chat);
     check(first.token_ids == std::vector<int>{1} && first.text == "1", "checkpoint EOS output");
     check(pref->chunks == std::vector<std::vector<int>>{{0, 1}, {2, 3}, {4}} && observed->pos == 5,

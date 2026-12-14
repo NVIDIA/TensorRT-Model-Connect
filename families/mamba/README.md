@@ -18,7 +18,9 @@ EOS override. Nonpositive top-k values leave the vocabulary unrestricted when
 sampling. Negative EOS overrides select the checkpoint EOS. Only a neutral
 repetition penalty is supported. A bundle with
 a recognized chat template can format single-user text and its thinking
-prefix. The base 130M checkpoint accepts raw text or pretokenized input.
+prefix. With no recognized template, a single user message keeps the original
+text. The base 130M checkpoint accepts raw text or pretokenized input. Raw
+UTF-8 input is limited to 256 KiB before formatting and tokenization.
 
 ## FP8 quantization study (not shipped)
 
