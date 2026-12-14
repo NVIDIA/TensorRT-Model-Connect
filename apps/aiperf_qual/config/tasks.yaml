@@ -512,9 +512,11 @@ tasks:
     performance: {output_grader: parity_vector}
   structured_ranking:
     performance: {output_grader: parity_vector}
-  structured_decision:  # the family states its release implementation (reference.adapter)
+  structured_decision: &scored_decision  # the family states its release implementation (reference.adapter)
     absolute: [decision_parity]
     performance: {output_grader: parity_numeric}
+  decision_record_to_scored_answers: *scored_decision
+  visual_decision_record_to_scored_answers: *scored_decision
   reranking: &rerank_documents
     absolute: [rerank]
     performance: {output_grader: parity_scores}
