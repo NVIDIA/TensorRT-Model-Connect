@@ -482,6 +482,15 @@ void test_one_token_batched_prefill_does_not_touch_decoder() {
         }
     };
     reject_config({"generation_mode", std::string_view{"unsupported"}});
+    const std::string oversized(256 * 1024 + 1, 'x');
+    reject_config({"generation_mode", std::string_view{oversized}});
+    reject_config({"system_prompt", std::string_view{oversized}});
+    try {
+        (void)bound.run({std::string_view{oversized}}, {options, 2});
+        check(false, "oversized prefix accepted");
+    } catch (const std::invalid_argument&) {
+    }
+    check(prefill_stats->calls == calls, "oversized input reached prefill");
     for (const auto key : {"temperature", "top_p", "min_p"})
         reject_config({key, 1e-100});
     auto reject = [&](trtmc::Span<const std::int32_t> invalid) {
@@ -869,6 +878,16 @@ void test_gemma4_audio_contract() {
     check(trtmc::gemma4_media_prompt({{&message, 1}}, generation) ==
               "<bos><|turn>user\nListen<|audio|>and look<|image|><turn|>\n<|turn>model\n",
           "combined request preserves the relative audio, text and image order");
+    const std::string half(128 * 1024, 'x');
+    const ImageAudioTextPart split[]{TextPartView{half}, TextPartView{half}, TextPartView{"x"}};
+    const ImageAudioTextMessage over{MessageRole::User, {split, 3}};
+    rejected = false;
+    try {
+        (void)trtmc::gemma4_media_prompt({{&over, 1}}, generation);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "combined media text exceeds the prompt budget");
 }
 
 int main() {

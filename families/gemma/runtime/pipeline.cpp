@@ -228,6 +228,8 @@ TextResult GemmaTextGenerationPipeline::run(const internal::TextContinuationRequ
                                             internal::ConfigView supplied) {
     const auto config = request_config(supplied, false);
     if (const auto* text = std::get_if<std::string_view>(&input.prefix)) {
+        if (text->size() > kGemmaMaxPromptBytes - config.system_prompt.size())
+            throw std::invalid_argument("Gemma text and system prompt exceed 256 KiB");
         if (!text->empty() && !text->data())
             throw std::invalid_argument("Gemma requires valid UTF-8 prefix storage");
         return generate(std::string(*text), config);
@@ -285,14 +287,18 @@ TextGenerationConfig GemmaTextGenerationPipeline::request_config(internal::Confi
     config.eos_token_id = integer("eos_token_id", -1);
     if (config.eos_token_id >= config_.vocab_size)
         throw internal::ConfigError("Gemma EOS override is outside the vocabulary");
-    config.text_generation_mode =
-        *internal::config_get<std::string_view>(supplied, fields, "generation_mode");
+    const auto mode = *internal::config_get<std::string_view>(supplied, fields, "generation_mode");
+    if (mode.size() > std::string_view{"autoregressive"}.size())
+        throw internal::ConfigError("Gemma unsupported generation mode");
+    config.text_generation_mode = mode;
     if (resolve_generation_mode(config) != "ar")
         throw internal::ConfigError("Gemma native generation requires autoregressive mode");
     config.use_chat_template = *internal::config_get<bool>(supplied, fields, "use_chat_template");
     config.enable_thinking = *internal::config_get<bool>(supplied, fields, "enable_thinking");
-    config.system_prompt =
-        *internal::config_get<std::string_view>(supplied, fields, "system_prompt");
+    const auto system = *internal::config_get<std::string_view>(supplied, fields, "system_prompt");
+    if (system.size() > kGemmaMaxPromptBytes)
+        throw internal::ConfigError("Gemma system prompt exceeds 256 KiB");
+    config.system_prompt = system;
     if (media && !config.use_chat_template)
         throw std::invalid_argument("Gemma4 media requires its provider chat template");
     return config;

@@ -133,6 +133,15 @@ int main() {
         rejected = true;
     }
     check(rejected, "Typed media must reject bypassing the provider template");
+    const std::string long_system(256 * 1024 + 1, 'x');
+    const trtmc::internal::ConfigEntry system[]{{"system_prompt", std::string_view{long_system}}};
+    rejected = false;
+    try {
+        (void)trtmc::gemma::edge_llm::generation_config(system, true, 128);
+    } catch (const trtmc::internal::ConfigError&) {
+        rejected = true;
+    }
+    check(rejected, "Edge must reject oversized system messages");
     const trtmc::internal::ConfigEntry oversized_seed[]{{"seed", std::int64_t{2147483648}}};
     rejected = false;
     try {
