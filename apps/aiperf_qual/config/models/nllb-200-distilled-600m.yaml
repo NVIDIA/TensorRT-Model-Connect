@@ -10,5 +10,4 @@ reference:
   adapter: families/m2m_100/reference/adapter.py
 performance:
   suite: catalog
-  output_grader: parity_token_exact
-  output_grader_params: {min_prefix: 8, accept_equal_text: true}
+  family_contract: tests/output_check.json
