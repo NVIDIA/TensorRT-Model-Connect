@@ -166,16 +166,20 @@ def _definition(path: Path) -> Any:
         raise ConfigError(f"{path}: {error}") from error
 
 
-def _family_contract(reference: Any, families: Path, manifest: Path) -> Any:
+def _family_contract(reference: Any, families: Path, model: Any) -> Any:
     if not isinstance(reference, str):
         raise ConfigError("family_contract must name a relative JSON file")
     relative = Path(reference)
     if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".json":
         raise ConfigError("family_contract must name a JSON file inside the model family")
     try:
-        family = manifest.parents[2]
+        manifest = Path(model.manifest_path).resolve()
+        family = manifest.parent.parent.parent
+        if (family.parent != families.resolve() or family.name != model.family
+                or manifest.parent != family / "tests" / "manifests"):
+            raise ConfigError("family_contract requires a manifest in the declared model family")
         path = (family / relative).resolve()
-        if family.parent != families.resolve() or not path.is_relative_to(family) or not path.is_file():
+        if not path.is_relative_to(family) or not path.is_file():
             raise ConfigError("family_contract must resolve to a regular file inside the model family")
         return json.loads(path.read_text(encoding="utf-8"))
     except ConfigError:
@@ -184,14 +188,14 @@ def _family_contract(reference: Any, families: Path, manifest: Path) -> Any:
         raise ConfigError(f"cannot read family_contract {reference!r}: {error}") from error
 
 
-def _supplementary_check(entry: Mapping[str, Any], families: Path, manifest: Path) -> dict[str, Any]:
+def _supplementary_check(entry: Mapping[str, Any], families: Path, model: Any) -> dict[str, Any]:
     if not isinstance(entry, Mapping):
         raise ConfigError("supplementary checks must be mappings")
     if "family_contract" not in entry:
         return dict(entry)
     if set(entry) != {"family_contract"}:
         raise ConfigError("family_contract must be a single relative JSON file reference")
-    check = _family_contract(entry["family_contract"], families, manifest)
+    check = _family_contract(entry["family_contract"], families, model)
     if (not isinstance(check, dict) or not isinstance(check.get("check"), str)
             or not check["check"].strip() or "family_contract" in check):
         raise ConfigError("family_contract must contain one named supplementary check")
@@ -315,7 +319,7 @@ def resolve_model(profile: str, environment: Environment, root: Path = CONFIG_RO
                 if item.get(option):
                     suite = {**suite, option: item.pop(option)}
             item["suite_definition"] = suite
-    supplementary = [_supplementary_check(item, repository / "families", catalog_model.manifest_path)
+    supplementary = [_supplementary_check(item, repository / "families", catalog_model)
                      for item in config.get("supplementary", [])]
     if config.get("accuracy_source") not in (None, "none"):
         raise ConfigError(f"{profile}: accuracy_source may only be `none` (Perf only)")
@@ -333,8 +337,7 @@ def resolve_model(profile: str, environment: Environment, root: Path = CONFIG_RO
         keys = {"output_grader", "output_grader_params"}
         if keys.intersection(override.get("performance") or {}):
             raise ConfigError("performance.family_contract cannot be mixed with inline grading settings")
-        check = _family_contract(policy.pop("family_contract"), repository / "families",
-                                 catalog_model.manifest_path)
+        check = _family_contract(policy.pop("family_contract"), repository / "families", catalog_model)
         if (not isinstance(check, dict) or set(check) != keys
                 or not isinstance(check["output_grader"], str) or not check["output_grader"].strip()
                 or not isinstance(check["output_grader_params"], dict)):

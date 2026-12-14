@@ -36,7 +36,8 @@ an explicit `HF_MODULES_CACHE` takes precedence.
 
 A `supplementary` entry can name one model-owned check with
 `{family_contract: reference/accuracy.json}`. The JSON file lives inside the
-owning family and contains a single ordinary supplementary check mapping,
+owning family. The resolved manifest must be in that family's
+`tests/manifests` directory. The file contains a single supplementary check mapping,
 including its `check` name. The qualifier reads it as data when resolving the
 profile.
 

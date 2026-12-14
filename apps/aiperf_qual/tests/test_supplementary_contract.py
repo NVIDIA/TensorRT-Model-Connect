@@ -125,3 +125,27 @@ def test_output_check_rejects_cross_family_symlinks_and_mixed_declarations(catal
         (config / "models" / "example.yaml").write_text(yaml.safe_dump({"performance": policy}))
         with pytest.raises(ConfigError, match="family_contract"):
             resolve_model("example", env, config)
+
+
+@pytest.mark.parametrize("kind", ["performance", "supplementary"])
+@pytest.mark.parametrize("bad_owner", ["declared", "symlink"])
+def test_contract_requires_a_manifest_in_the_declared_family(catalog, kind, bad_owner):
+    family, config, env = catalog
+    manifest = family / "tests/manifests/example.json"
+    if bad_owner == "declared":
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "family": "another"}))
+    else:
+        outside = config / "other-manifest.json"
+        manifest.rename(outside)
+        manifest.symlink_to(outside)
+    ref = {"family_contract": "reference/own.json"}
+    if kind == "performance":
+        data = {"output_grader": "parity_top1", "output_grader_params": {}}
+    else:
+        data = {"check": "sample_output"}
+    (family / "reference" / "own.json").write_text(json.dumps(data))
+    (config / "models/example.yaml").write_text(yaml.safe_dump({
+        kind: ref if kind == "performance" else [ref],
+    }))
+    with pytest.raises(ConfigError, match="family_contract"):
+        resolve_model("example", env, config)
