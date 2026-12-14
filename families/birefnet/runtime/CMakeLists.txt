@@ -36,6 +36,8 @@ if(TRTMC_BUILD_TESTS)
     set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
   endforeach()
 
+  add_dependencies(trtmc_model_birefnet test_birefnet_sdk_c test_birefnet_sdk_cpp)
+
   add_executable(test_birefnet_task_binding ../tests/cpp/test_task_binding.cpp)
   target_include_directories(test_birefnet_task_binding PRIVATE
     ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)

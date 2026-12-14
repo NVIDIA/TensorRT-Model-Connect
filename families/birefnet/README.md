@@ -5,6 +5,10 @@ Pass a contiguous FP32 RGB image in [0, 1] to get an original-resolution binary
 label map (0 for background and 1 for foreground). Rebuild older `segmentation`
 bundles to use this Task. The CLI command remains `trtmc segment`.
 
+With `TRTMC_BUILD_TESTS=ON`, building `trtmc_model_birefnet` also builds
+the two checkpoint clients. For a prebuilt runtime, run
+`cmake --build "$TRTMC_NATIVE_BUILD_DIR" --target test_birefnet_sdk_c test_birefnet_sdk_cpp`
+before the family test.
 
 This family builds BiRefNet (`ZhengPeng7/BiRefNet_lite`) for `image_to_semantic_segmentation` as
 one TensorRT engine: a Swin-T backbone run at full and half resolution, then a
