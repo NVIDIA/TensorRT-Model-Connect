@@ -105,8 +105,7 @@ def test_vl_config_matches_official_x2t_image_framing() -> None:
 
 
 def test_default_image_context_fits_the_framed_grid():
-    request = SimpleNamespace(task="images_text_to_text", max_sequence_length=None)
-    capacity = model_module._sequence_length(request, 4096)
+    capacity = model_module._sequence_length("images_text_to_text", None, 4096)
     assert capacity == 384
     config = SimpleNamespace(raw={"vision_config": {}}, hidden_size=2048)
     vl = model_module._LanceModel().get_vl_config(config)
@@ -121,5 +120,5 @@ def test_default_image_context_fits_the_framed_grid():
         with pytest.raises(ValueError, match="image prompt"):
             model_module._validate_image_context(tokenizer, vl, length)
     model_module._validate_image_context(tokenizer, vl, 261)
-    request.task = "text_continuation"
-    assert model_module._sequence_length(request, 4096) == 256
+    assert model_module._sequence_length("text_continuation", None, 4096) == 256
+    assert model_module._sequence_length("images_text_to_text", 512, 4096) == 512

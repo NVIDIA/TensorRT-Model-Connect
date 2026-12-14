@@ -179,10 +179,9 @@ def _load_lance_vision_weights(model_dir: str) -> WeightDict:
     return weights
 
 
-def _sequence_length(request, position_limit: int) -> int:
-    default = 256 if request.task == "text_continuation" else 384
-    length = request.max_sequence_length
-    length = min(default, position_limit) if length is None else int(length)
+def _sequence_length(task: str, requested: int | None, position_limit: int) -> int:
+    default = 256 if task == "text_continuation" else 384
+    length = min(default, position_limit) if requested is None else int(requested)
     if not 1 <= length <= position_limit:
         raise ValueError("Lance sequence length must fit the checkpoint context")
     return length
@@ -296,7 +295,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if quantized and precision != "bf16":
         # Down-projection inputs reach 1e5 (massive activations), above the fp16 range.
         raise NotImplementedError("Lance fp8 quantization requires precision bf16")
-    max_length = _sequence_length(request, config.max_position_embeddings)
+    max_length = _sequence_length(
+        request.task, request.max_sequence_length, config.max_position_embeddings
+    )
     config.raw["_model_dir"] = str(llm_dir)
     model = _LanceModel()
     vl = model.get_vl_config(config) or {}
