@@ -28,7 +28,8 @@ inline const internal::ConfigField sdk_fields[] = {
     {"system_prompt", ConfigKind::String, std::string_view{},
      "Compatibility option. The family owns its one-turn image prompt."},
     {"generation_mode", ConfigKind::String, std::string_view{"auto"},
-     "Autoregressive generation."}};
+     "Native modes: auto, ar, raw, slow or autoregressive. Edge supports auto and "
+     "autoregressive."}};
 inline TextGenerationConfig task_config(internal::ConfigView options, int32_t default_limit,
                                         int32_t vocab, bool edge) {
     internal::validate_config(sdk_fields, options);
@@ -58,13 +59,15 @@ inline TextGenerationConfig task_config(internal::ConfigView options, int32_t de
     cfg.repetition_penalty = real("repetition_penalty", std::numeric_limits<float>::max());
     const auto mode =
         *internal::config_get<std::string_view>(options, sdk_fields, "generation_mode");
+    if (mode != "auto" && mode != "autoregressive" &&
+        (edge || (mode != "ar" && mode != "slow" && mode != "raw")))
+        throw internal::ConfigError("unsupported InternVL generation mode");
     if (cfg.eos_token_id >= vocab || cfg.repetition_penalty <= 0 ||
         (edge && (cfg.top_k < 0 || cfg.top_p <= 0 || cfg.min_p != 0 || cfg.seed != -1 ||
                   cfg.eos_token_id != -1 ||
-                  *internal::config_get<double>(options, sdk_fields, "repetition_penalty") != 1.0 ||
-                  (mode != "auto" && mode != "autoregressive"))))
+                  *internal::config_get<double>(options, sdk_fields, "repetition_penalty") != 1.0)))
         throw internal::ConfigError("unsupported InternVL decoding configuration");
-    // Native decoding is always autoregressive; the optional Edge request validates its mode label.
+    // Only the Edge request carries the mode spelling to the external runtime.
     if (edge)
         cfg.text_generation_mode = mode;
     cfg.use_chat_template = *internal::config_get<bool>(options, sdk_fields, "use_chat_template");
@@ -98,8 +101,7 @@ inline ImageQuestion image_prompt(const internal::ImagesTextToTextRequest& reque
     const auto* im = std::get_if<internal::ImageView>(&parts[0]);
     const auto* text = std::get_if<internal::TextPartView>(&parts[1]);
     if (!im || !text || (!text->text.empty() && !text->text.data()) || !im->data || !im->height ||
-        !im->width || im->height > INT32_MAX || im->width > INT32_MAX / 3 || im->channels != 3 ||
-        im->height > PTRDIFF_MAX / static_cast<size_t>(im->width) / 3)
+        !im->width || im->height > 8192 || im->width > 8192 || im->channels != 3)
         throw std::invalid_argument("InternVL requires packed RGB and a question");
     const auto count = static_cast<size_t>(im->height) * im->width * 3;
     if (im->format == internal::ImageFormat::UInt8 && im->byte_size == count)

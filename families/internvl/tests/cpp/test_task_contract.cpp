@@ -299,6 +299,18 @@ void exercise() {
         internal::ImageView{vals.data(), sizeof(vals), 2, 2, 3, internal::ImageFormat::Float32};
     reject();
     parts[0] = image;
+    const std::vector<uint8_t> wide(8193 * 3);
+    parts[0] =
+        internal::ImageView{wide.data(), wide.size(), 1, 8193, 3, internal::ImageFormat::UInt8};
+    reject();
+    parts[0] = image;
+    const internal::ConfigEntry unsupported{"generation_mode", std::string_view{"unknown"}};
+    reject({&unsupported, 1});
+    try {
+        (void)text.run({Span<const int32_t>{raw}}, {&unsupported, 1});
+        throw std::runtime_error("unknown generation mode was accepted");
+    } catch (const internal::ConfigError&) {
+    }
     const internal::ConfigEntry too_large{"max_new_tokens", std::int64_t{INT64_MAX}};
     reject({&too_large, 1});
     alignas(int32_t) unsigned char storage[sizeof(int32_t) + 1]{};

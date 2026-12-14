@@ -13,6 +13,8 @@ processor does. Batch is 1. The manifests build the 2B model in fp16, FP8 and fp
 with tensor parallelism (2 GPUs), and the 8B model in fp16 and fp32 with tensor
 parallelism (4 GPUs).
 
+Native generation accepts `auto`, `ar`, `raw`, `slow` and `autoregressive`. Edge supports `auto` and `autoregressive`. The native Task checks text up to 256 KiB before tokenization. Each input image is limited to 8192 pixels per side.
+
 ## Public requests
 
 For image chat, send one user message with a packed RGB image followed by the question.

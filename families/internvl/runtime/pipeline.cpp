@@ -69,6 +69,8 @@ std::vector<internal::TaskInstance> InternVlPipeline::task_bindings() {
     return out;
 }
 void InternVlPipeline::validate_text_size(std::size_t bytes) const {
+    if (bytes > 256 * 1024)
+        throw internal::ConfigError("InternVL input exceeds 256 KiB");
     const auto width = tokenizer_ ? tokenizer_->max_input_bytes_per_token() : 0;
     const auto capacity = state_->max_length();
     if (width && bytes && capacity >= 0 &&
