@@ -9,6 +9,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ...graphs import rms
+
 
 def rotate_interleaved(value, cosine, sine):
     """Use MLA's interleaved RoPE, whose output is packed as even then odd."""
@@ -53,7 +55,7 @@ class SparseMLA(nn.Module):
         latent, position = F.linear(hidden, self.kv_a_proj_with_mqa_weight).split(
             (self.key_rank, self.rope), dim=-1
         )
-        latent = F.rms_norm(latent, (self.key_rank,), self.kv_a_layernorm_weight, self.epsilon)
+        latent = rms(latent, self.kv_a_layernorm_weight, self.epsilon)
         return latent, rotate_interleaved(position, cosine, sine)
 
     def forward(self, query_residual, latent, key_rope, query_cos, query_sin, indices, selected_valid):
