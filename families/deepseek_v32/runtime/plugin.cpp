@@ -121,7 +121,7 @@ struct Cache {
     HostTensor index;
 };
 
-class Decoder final : public ITextGeneration {
+class Decoder final : public ITextGeneration, public ITextGenerationRequestDefaults {
   public:
     explicit Decoder(const FamilyContext& context) : bundle_(context.reader) {
         const auto bytes = bundle_.read_section("runtime.json");
@@ -183,6 +183,17 @@ class Decoder final : public ITextGeneration {
     std::int32_t default_max_new_tokens() const override { return 128; }
 
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override {
+        return generate_impl(prompt, config, false);
+    }
+
+    TextResult generate_with_default_limit(const std::string& prompt,
+                                           TextGenerationConfig config) override {
+        return generate_impl(prompt, config, true);
+    }
+
+  private:
+    TextResult generate_impl(const std::string& prompt, const TextGenerationConfig& config,
+                             bool use_default_limit) {
         std::scoped_lock lock(mutex_);
         if (config.top_k != 1 || config.top_p != 1.0F || config.min_p != 0.0F ||
             config.repetition_penalty != 1.0F || config.use_chat_template ||
@@ -194,8 +205,12 @@ class Decoder final : public ITextGeneration {
         auto tokens = tokenizer_->encode(prompt);
         if (tokens.empty() || tokens.front() != bos_)
             tokens.insert(tokens.begin(), bos_);
-        if (tokens.size() >= static_cast<std::size_t>(capacity_) ||
-            config.max_new_tokens > capacity_ - static_cast<int>(tokens.size()))
+        if (tokens.size() >= static_cast<std::size_t>(capacity_))
+            throw std::invalid_argument("DeepSeek request exceeds the bundle's context capacity");
+        const auto room = capacity_ - static_cast<int>(tokens.size());
+        const auto limit =
+            use_default_limit ? std::min(default_max_new_tokens(), room) : config.max_new_tokens;
+        if (limit > room)
             throw std::invalid_argument("DeepSeek request exceeds the bundle's context capacity");
 
         std::vector<Cache> cache(layers_.size());
@@ -207,19 +222,18 @@ class Decoder final : public ITextGeneration {
             last = run_rows(tokens.data() + first, static_cast<int>(end - first), position, cache);
             position += static_cast<int>(end - first);
         }
-        for (int i = 0; i < config.max_new_tokens; ++i) {
+        for (int i = 0; i < limit; ++i) {
             const auto next = next_token(last);
             if (next == stop)
                 break;
             result.token_ids.push_back(next);
-            if (i + 1 < config.max_new_tokens)
+            if (i + 1 < limit)
                 last = run_rows(&next, 1, position++, cache);
         }
         result.text = tokenizer_->decode(result.token_ids);
         return result;
     }
 
-  private:
     static int dimension(const Json& meta, const char* name, int maximum) {
         const auto value = meta.at(name).get<int>();
         if (value <= 0 || value > maximum)

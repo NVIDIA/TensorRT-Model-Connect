@@ -189,6 +189,9 @@ def weight_inventory(checkpoint, config):
                 "shard": shard, "offset": 8 + size + start, "length": end - start,
                 "shape": item["shape"], "dtype": item["dtype"],
             }
+    for name, item in inventory.items():
+        if item["dtype"] == "F8_E4M3" and name + "_scale_inv" not in inventory:
+            raise ValueError(f"missing FP8 inverse scale for {name}")
     return shards, inventory, layers
 
 
@@ -212,6 +215,14 @@ def build(request, writer):
     config = DeepseekV32Config.from_pretrained(checkpoint, local_files_only=True)
     if config.architectures != ["DeepseekV32ForCausalLM"] or config.hidden_act != "silu":
         raise ValueError("checkpoint is not DeepSeek V3.2")
+    eos = config.eos_token_id
+    if isinstance(eos, list) and len(eos) == 1:
+        eos = eos[0]
+    if any(
+        type(token) is not int or not 0 <= token < config.vocab_size
+        for token in (config.bos_token_id, eos)
+    ):
+        raise ValueError("DeepSeek V3.2 requires one valid BOS and one valid EOS token ID")
     capacity = request.max_sequence_length or DEFAULT_ROWS
     if not 32 <= capacity <= 4096:
         raise ValueError("DeepSeek V3.2 bundle capacity must be between 32 and 4096 rows")
@@ -235,7 +246,7 @@ def build(request, writer):
     writer.add_json("runtime.json", {
         "capacity": capacity, "prefill_rows": PREFILL_ROWS, "topk": config.index_topk,
         "rope_width": width, "hidden": config.hidden_size, "vocab": config.vocab_size,
-        "routed": config.num_experts_per_tok, "bos": config.bos_token_id, "eos": config.eos_token_id,
+        "routed": config.num_experts_per_tok, "bos": config.bos_token_id, "eos": eos,
         "block": config.quantization_config["weight_block_size"],
         "weights": inventory, "layers": layers,
     })

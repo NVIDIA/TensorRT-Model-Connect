@@ -6,6 +6,7 @@
   "family": "deepseek_v32",
   "task": "text_generation",
   "precision": "bf16",
+  "tensor_parallel_size": 1,
   "max_sequence_length": 2304,
   "testcases": [
     {

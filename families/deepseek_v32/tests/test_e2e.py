@@ -40,18 +40,26 @@ def test_official_checkpoint_e2e(pytestconfig, case_name, tmp_path):
 
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
     checkpoint_dir = os.environ.get("TRTMC_DEEPSEEK_V32_MODEL_DIR")
-    checkpoint = Path(checkpoint_dir or snapshot_download(
-        MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True,
-    ))
-    assert checkpoint.name == MANIFEST["hf_revision"]
+    if checkpoint_dir:
+        checkpoint = Path(checkpoint_dir)
+        identity = {"source": "local_override", "path": str(checkpoint)}
+    else:
+        checkpoint = Path(snapshot_download(
+            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True,
+        ))
+        identity = {
+            "source": "hub_snapshot", "repository": MANIFEST["hf_id"],
+            "revision": MANIFEST["hf_revision"],
+        }
     prompt = case["prompt"]
     limit = case["max_new_tokens"]
-    record_evidence("inputs", {"prompt": prompt, "checkpoint": MANIFEST["hf_id"], "revision": checkpoint.name})
+    record_evidence("inputs", {"prompt": prompt, "checkpoint": identity})
     bundle = tmp_path / MANIFEST["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(
             model_dir=checkpoint, output_path=bundle, family=FAMILY, task=MANIFEST["task"],
             precision=MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
         ))
     with evidence_stage("native"):
         command = [

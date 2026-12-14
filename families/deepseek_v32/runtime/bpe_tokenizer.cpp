@@ -17,6 +17,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <unicode/uchar.h>
 #include <utility>
 #include <vector>
 
@@ -541,6 +542,39 @@ std::vector<std::string> pre_tokenize(const std::string& text, Variant variant,
     return result;
 }
 
+std::vector<std::string> pre_tokenize_isolated_digits(const std::string& text, Variant variant) {
+    std::vector<std::string> result;
+    const char* segment = text.data();
+    const char* next = segment;
+    const char* end = segment + text.size();
+    const auto append_text = [&](const char* limit) {
+        auto pieces = pre_tokenize(std::string(segment, limit), variant);
+        for (auto& piece : pieces)
+            result.push_back(std::move(piece));
+    };
+    const auto is_number = [](char32_t codepoint) {
+        const auto category = u_charType(static_cast<UChar32>(codepoint));
+        return category == U_DECIMAL_DIGIT_NUMBER || category == U_LETTER_NUMBER ||
+               category == U_OTHER_NUMBER;
+    };
+    while (next < end) {
+        const char* start = next;
+        if (!is_number(read_utf8(next, end)))
+            continue;
+        append_text(start);
+        for (int count = 1; count < 3 && next < end; ++count) {
+            const char* peek = next;
+            if (!is_number(read_utf8(peek, end)))
+                break;
+            next = peek;
+        }
+        result.emplace_back(start, next);
+        segment = next;
+    }
+    append_text(end);
+    return result;
+}
+
 // Return the end of a BLOOM Split-regex match beginning at `start`.
 // The regex is " ?[^(\s|[.,!?...])]+": an optional ASCII space followed by
 // one or more non-whitespace, non-punctuation characters.
@@ -841,6 +875,8 @@ class BpeTokenizer final : public ITokenizer {
         std::vector<std::string> words;
         if (!mUsePreTokenizer) {
             words = fallback_pre_tokenize(text);
+        } else if (mIsolateDigitGroups) {
+            words = pretok::pre_tokenize_isolated_digits(text, mPreTokenizerVariant);
         } else if (mPreTokenizerVariant == pretok::Variant::kBloom) {
             words = pretok::bloom_pre_tokenize(text);
         } else {
@@ -1009,7 +1045,10 @@ class BpeTokenizer final : public ITokenizer {
                 result.append(text, start, pos - start);
             }
         }
-        return result;
+        // Generation can end between byte-level pieces of one UTF-8 character.
+        const auto encoded =
+            nlohmann::json(result).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        return nlohmann::json::parse(encoded).get<std::string>();
     }
 
     // Generic pre-tokenizer used when no GPT-2 pattern is declared.
@@ -1261,6 +1300,15 @@ class BpeTokenizer final : public ITokenizer {
             int digit_group = 0;
             mPreTokenizerVariant = detect_split_variant(pt, digit_group);
             mPreTokenizerDigitGroup = digit_group;
+            const auto& stages = pt.at("pretokenizers");
+            if (!stages.empty()) {
+                const auto& first = stages.front();
+                mIsolateDigitGroups =
+                    first.value("type", "") == "Split" &&
+                    first.value("behavior", "") == "Isolated" &&
+                    !first.value("invert", false) &&
+                    first.at("pattern").value("Regex", "") == "\\p{N}{1,3}";
+            }
         } else if (is_space_split_pre_tokenizer(pt, pt_type)) {
             // Gemma SentencePiece-BPE tokenizers use a direct Split(" ")
             // pre-tokenizer with spaces already normalized to U+2581.
@@ -1541,6 +1589,7 @@ class BpeTokenizer final : public ITokenizer {
     std::vector<int32_t> mPostEosIds;
     pretok::Variant mPreTokenizerVariant = pretok::Variant::kDeepseekV2;
     int mPreTokenizerDigitGroup = 0; // 0=unlimited, 3=\p{N}{1,3} (LLaMA 3.1/GLM-4)
+    bool mIsolateDigitGroups = false;
 
     DecoderType mDecoderType = DecoderType::kByteLevel;
 
