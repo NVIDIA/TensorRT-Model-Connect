@@ -36,6 +36,7 @@ import json
 import os
 import re
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -111,6 +112,13 @@ def _selected_cases(config) -> tuple[list[str], bool]:
                        or manifest["name"] in model_filters)
         if model_match and (not testcase_filters or name in testcase_filters):
             selected.append(name)
+    own_models = {FAMILY, *CASES, *(manifest["name"] for _, manifest, _ in CASES.values())}
+    own_paths = bool(config.args) and all(
+        Path(arg.split("::", 1)[0]).resolve().is_relative_to(TEST_ROOT.parent)
+        for arg in config.args
+    )
+    if not selected and (own_paths or model_filters & own_models or testcase_filters & CASES.keys()):
+        raise pytest.UsageError("Explicit selection matches no Stable Audio testcase")
     return sorted(selected), True
 
 
@@ -187,20 +195,28 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
 def read_float_wav(path: Path) -> tuple[np.ndarray, int]:
     """Read the CLI's IEEE-float WAV (format 3, 32 bit) as [frames, channels]."""
     data = path.read_bytes()
-    assert data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+    assert len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE", f"{path}: invalid WAV header"
+    end = 8 + int.from_bytes(data[4:8], "little")
+    assert 12 <= end <= len(data), f"{path}: invalid RIFF size"
     offset, fmt, samples = 12, None, None
-    while offset + 8 <= len(data):
+    while offset < end:
+        assert offset + 8 <= end, f"{path}: incomplete WAV chunk header"
         chunk, size = data[offset:offset + 4], int.from_bytes(data[offset + 4:offset + 8], "little")
-        body = data[offset + 8:offset + 8 + size]
+        body_end = offset + 8 + size
+        assert body_end + (size & 1) <= end, f"{path}: WAV chunk exceeds its RIFF container"
+        body = data[offset + 8:body_end]
         if chunk == b"fmt ":
+            assert len(body) >= 16, f"{path}: incomplete WAV format chunk"
             fmt = (int.from_bytes(body[0:2], "little"), int.from_bytes(body[2:4], "little"),
                    int.from_bytes(body[4:8], "little"), int.from_bytes(body[14:16], "little"))
         elif chunk == b"data":
+            assert size % 4 == 0, f"{path}: incomplete float PCM sample"
             samples = np.frombuffer(body, dtype="<f4")
-        offset += 8 + size + (size & 1)
+        offset = body_end + (size & 1)
     assert fmt is not None and samples is not None, f"{path} is not a complete WAV file"
     audio_format, channels, sample_rate, bits = fmt
     assert (audio_format, bits) == (3, 32), f"{path}: expected 32-bit float PCM, got {fmt}"
+    assert channels > 0 and samples.size % channels == 0, f"{path}: invalid channel count or sample frame"
     return samples.reshape(-1, channels).astype(np.float32), sample_rate
 
 
@@ -229,10 +245,13 @@ def _native(binary: Path, runtime_root: Path, bundle: Path, case: dict, tmp_path
     environment["TRTMC_STABLE_AUDIO_DEBUG_TOKENS"] = "1"
     command = [str(binary), "generate-audio", str(bundle), "--runtime-root", str(runtime_root),
                *_case_arguments(case), "--output", str(output)]
-    completed = subprocess.run(command, check=True, capture_output=True, text=True, env=environment,
+    completed = subprocess.run(command, check=False, capture_output=True, text=True, env=environment,
                                timeout=int(case.get("runtime_timeout_s", 1800)))
     record_evidence("commands", {"argv": command})
     record_evidence("native_log", {"stdout": completed.stdout, "stderr": completed.stderr})
+    assert completed.returncode == 0, (
+        f"native generate-audio exited {completed.returncode}\n{completed.stdout}\n{completed.stderr}"
+    )
     payloads = [json.loads(line[line.find("{"):]) for line in completed.stdout.splitlines() if "{" in line]
     assert payloads, f"native generate-audio returned no JSON: {completed.stdout[-1000:]}"
     audio, sample_rate = read_float_wav(output)
@@ -257,6 +276,21 @@ class _ReplayNoise:
         return torch.from_numpy(noise).to(device=self.like.device, dtype=self.like.dtype)
 
 
+@contextmanager
+def _reference_precision():
+    import torch
+
+    matmul, cudnn = torch.backends.cuda.matmul, torch.backends.cudnn
+    old_matmul, old_cudnn = matmul.allow_tf32, cudnn.allow_tf32
+    try:
+        matmul.allow_tf32 = False
+        cudnn.allow_tf32 = False
+        yield
+    finally:
+        matmul.allow_tf32 = old_matmul
+        cudnn.allow_tf32 = old_cudnn
+
+
 def _official_reference(model_dir: Path, case: dict, precision: str, recording: dict | None = None) -> dict:
     """Run the official pipeline with the native noise.
 
@@ -270,8 +304,6 @@ def _official_reference(model_dir: Path, case: dict, precision: str, recording: 
 
     from families.stable_audio.tests.reference_t5 import restore_t5_layer_norm
 
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
     dtype = {"fp32": torch.float32, "fp16": torch.float16}[precision]
     pipeline = StableAudioPipeline.from_pretrained(model_dir, torch_dtype=dtype, local_files_only=True).to("cuda")
     record_evidence(f"reference_{precision}_apex_norms_replaced", restore_t5_layer_norm(pipeline.text_encoder))
@@ -415,6 +447,7 @@ def _thresholds(case_name: str) -> dict:
 def relative_l2(actual: np.ndarray, expected: np.ndarray) -> float:
     actual = np.asarray(actual, dtype=np.float64)
     expected = np.asarray(expected, dtype=np.float64)
+    assert actual.shape == expected.shape, f"reference shape mismatch: {actual.shape} != {expected.shape}"
     return float(np.linalg.norm(actual - expected) / max(np.linalg.norm(expected), 1e-30))
 
 
@@ -485,10 +518,12 @@ def _assert_sdk_consumers(runtime_root: Path, bundle: Path) -> None:
     for language in ("c", "cpp"):
         consumer = native_build / f"test_{FAMILY}_sdk_{language}"
         assert consumer.is_file(), f"missing family SDK consumer: {consumer.name}"
-        completed = subprocess.run([str(consumer), str(bundle), str(runtime_root)], check=True,
+        completed = subprocess.run([str(consumer), str(bundle), str(runtime_root)], check=False,
                                    capture_output=True, text=True, env=environment, timeout=900)
-        assert "all tasks passed" in completed.stdout, completed.stdout
-        record_evidence(f"sdk_{language}", {"stdout": completed.stdout})
+        record_evidence(f"sdk_{language}", {"stdout": completed.stdout, "stderr": completed.stderr})
+        assert completed.returncode == 0 and "all tasks passed" in completed.stdout, (
+            f"{consumer.name} exited {completed.returncode}\n{completed.stdout}\n{completed.stderr}"
+        )
 
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
@@ -512,7 +547,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             "text": f"TensorRT {manifest['precision'].upper()} generated audio",
         })
     precision = str(manifest["precision"])
-    with evidence_stage("reference"):
+    with evidence_stage("reference"), _reference_precision():
         references = {"fp32": _official_reference(model_dir, case, "fp32")}
         reference = references["fp32"]
         reference_wav = tmp_path / "reference.wav"
@@ -528,20 +563,27 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     with evidence_stage("compare"):
         thresholds = record_evidence("thresholds", _thresholds(case_name))
         summary = _assert_contract(native, references, case, precision, thresholds)
-        distance, bound = summary["relative_l2_vs_official_fp32"], summary["bound"]
+        metrics = (
+            ("waveform_relative_l2", "Waveform relative L2", "relative_l2_vs_official_fp32", "bound"),
+            ("conditioner_relative_l2", "Conditioner maximum relative L2", "conditioner_max_relative_l2",
+             "conditioner_bound"),
+            ("denoiser_relative_l2", "Denoiser relative L2 on the call closest to its bound",
+             "teacher_forced_worst_relative_l2", "teacher_forced_bound"),
+            ("decoder_relative_l2", "Decoder relative L2", "decoder_relative_l2", "decoder_bound"),
+        )
         record_reference_comparison(
-            "Generated waveform under equal noise",
+            "Generated waveform and per-engine reference checks",
             native["wav_path"],
             reference_wav,
             [{
-                "name": "waveform_relative_l2",
-                "label": "Waveform relative L2",
+                "name": name,
+                "label": label,
                 "scope": "independent_reference",
-                "actual": distance,
+                "actual": summary[actual],
                 "operator": "<=",
-                "expected": bound,
-                "passed": distance <= bound,
-            }],
+                "expected": summary[bound],
+                "passed": summary[actual] <= summary[bound],
+            } for name, label, actual, bound in metrics],
         )
     with evidence_stage("sdk"):
         _assert_sdk_consumers(runtime_root, bundle)
