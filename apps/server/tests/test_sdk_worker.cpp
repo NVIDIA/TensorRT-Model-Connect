@@ -404,11 +404,14 @@ void test_vision_task(const std::filesystem::path& root, const trtmc::LoadOption
     auto invalid = valid;
     invalid["config"]["unknown"] = 1;
     const auto small = root / "server-sdk-wrong-size.png";
-    trtmc::cli::io::save_png(small.string(), std::vector<float>(3, 0.0F), 1, 1);
+    trtmc::cli::io::save_png(small.string(), std::vector<float>(4 * 3, 0.0F), 1, 4);
     auto wrong = valid;
     wrong["image_path"] = small.string();
-    if (primary == "vision_language_generation")
+    if (primary == "vision_language_generation") {
         wrong["config"]["fixed_image_width"] = 1;
+        // A valid header and no image data distinguish header rejection from decode failure.
+        std::filesystem::resize_file(small, 33);
+    }
     const auto shape = invoke(bundle, options, {wrong, valid});
     std::filesystem::remove(small);
     require(shape.status == 0 && shape.messages.size() == 3 &&
