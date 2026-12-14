@@ -29,6 +29,13 @@ def build(request, writer):
     from .vision import write_plans
 
     path = Path(request.model_dir)
+    index_path = path / "model.safetensors.index.json"
+    if not index_path.is_file():
+        raise ValueError(f"Unlimited-OCR requires {index_path.name}")
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    shards = set(index["weight_map"].values())
+    if len(shards) != 1 or any(Path(shard).name != shard for shard in shards):
+        raise ValueError("Unlimited-OCR requires its original single safetensors shard")
     checkpoint, loading = AutoModelForImageTextToText.from_pretrained(
         path, local_files_only=True, trust_remote_code=False, dtype=torch.float32,
         attn_implementation="eager", output_loading_info=True,
@@ -74,10 +81,6 @@ def build(request, writer):
     write_plans(checkpoint.model, writer, request.verbose)
     del checkpoint
     gc.collect()
-    index = json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))
-    shards = set(index["weight_map"].values())
-    if len(shards) != 1 or any(Path(shard).name != shard for shard in shards):
-        raise ValueError("Unlimited-OCR requires its original single safetensors shard")
     with safe_open(path / next(iter(shards)), framework="np") as weights:
         with writer.open_section("decoder.plan") as output:
             write_plan(output, weights, config, max_length, request.verbose)

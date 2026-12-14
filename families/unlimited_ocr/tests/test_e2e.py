@@ -121,6 +121,13 @@ def test_official_checkpoint_e2e(request, tmp_path, case_name):
     record_evidence("commands", {"argv": commands})
     record_evidence("reference", reference_observations)
     record_evidence("native", native_observations)
+    with evidence_stage("invalid_budget"):
+        rejected = subprocess.run(
+            [*commands[0][:-1], "max_new_tokens=9223372036854775807"],
+            capture_output=True, text=True, timeout=900,
+        )
+        assert rejected.returncode != 0
+        assert "prompt and generation exceed bundle capacity" in rejected.stderr
     with evidence_stage("compare"):
         assert {bool(item["local_tiles"]) for item in reference_observations} == {False, True}
         for native, expected in zip(native_observations, reference_observations, strict=True):
