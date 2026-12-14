@@ -112,8 +112,10 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
         ids = tokenizer_->encode(std::string(*text));
     } else {
         const auto tokens = std::get<Span<const std::int32_t>>(request.prefix);
-        if (!tokens.empty() && !tokens.data())
-            throw std::invalid_argument("bitnet token prefix has no storage");
+        if (!tokens.empty() &&
+            (!tokens.data() ||
+             reinterpret_cast<std::uintptr_t>(tokens.data()) % alignof(std::int32_t) != 0))
+            throw std::invalid_argument("bitnet token prefix requires aligned int32 storage");
         if (tokens.size() > max_prefix)
             throw internal::ConfigError("bitnet request exceeds the bundle cache capacity");
         if (!tokens.empty())
@@ -128,7 +130,7 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
         throw std::invalid_argument("bitnet input token ID is outside the vocabulary");
     const auto stop =
         internal::config_get<std::int64_t>(config, fields, "eos_token_id").value_or(-1);
-    if (stop >= config_.vocab_size)
+    if (stop < INT32_MIN || stop >= config_.vocab_size)
         throw internal::ConfigError("bitnet invalid EOS override");
     const auto width = config_.key_width;
     const auto value_width = config_.value_width;

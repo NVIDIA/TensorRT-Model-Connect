@@ -171,6 +171,16 @@ void test() {
     rejects<trtmc::internal::ConfigError>([&] { run_ids({1}, {&bad_cutoff, 1}); });
     rejects<std::invalid_argument>(
         [&] { task.run({trtmc::Span<const std::int32_t>{nullptr, 1}}, {}); });
+    alignas(std::int32_t) unsigned char bytes[sizeof(std::int32_t) + 1]{};
+    rejects<std::invalid_argument>([&] {
+        task.run(
+            {trtmc::Span<const std::int32_t>{reinterpret_cast<const std::int32_t*>(bytes + 1), 1}},
+            {});
+    });
+    for (const auto* key : {"max_new_tokens", "eos_token_id"}) {
+        const ConfigEntry invalid{key, std::int64_t{INT32_MIN} - 1};
+        rejects<trtmc::internal::ConfigError>([&] { run_ids({1}, {&invalid, 1}); });
+    }
     require(engine->calls == calls, "invalid requests reached the decoder");
     require(run_ids({1, 4}).text == "5", "token input and recovery must match text generation");
 }
