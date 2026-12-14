@@ -370,5 +370,5 @@ mask, past and future feature matrices, and static categorical and real-valued
 features. Matrices use one row per time step. The loaded model declares its
 input profile. The result owns its point values in `[horizon, channel]` order
 and the corresponding horizon offsets. Keep the result alive while reading
-its view. Use `forecast-conditioned --input request.json` with the existing
-flat univariate history and arrays of feature rows.
+its view. Use `trtmc forecast-conditioned BUNDLE --input request.json` with
+the existing flat univariate history and arrays of feature rows.
