@@ -4,7 +4,9 @@
  */
 #include "families/qwen3_next/runtime/diagnostics.h"
 #include "families/qwen3_next/runtime/pipeline.h"
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/trt_backend.h"
+#include "trtmc/task.h"
 
 #include <array>
 #include <iostream>
@@ -139,6 +141,16 @@ int main(int argc, char** argv) {
         Backend backend(probe);
         BundleReader reader(argv[1]);
         std::unique_ptr<ITask> pipeline(trtmc::qwen3_next::create_pipeline({reader, backend}));
+        auto* generator = dynamic_cast<ITextGeneration*>(pipeline.get());
+        check(generator != nullptr, "missing text generation task");
+        TextGenerationConfig oversized;
+        oversized.max_new_tokens = 16;
+        try {
+            generator->generate("a", oversized);
+            throw std::runtime_error("oversized request was accepted");
+        } catch (const internal::ConfigError&) {
+            check(probe.forwards == 0, "oversized request must not reach the backend");
+        }
         auto* diagnostics = dynamic_cast<trtmc::qwen3_next::Diagnostics*>(pipeline.get());
         check(diagnostics != nullptr, "missing pipeline diagnostics");
         const auto trace = diagnostics->trace_logits("a", 2);

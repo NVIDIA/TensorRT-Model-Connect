@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import tensorrt as trt
 
+from .checkpoint_files import open_checkpoint_file
 from .cli import coerce_request
 from .config import Config
 from .weights import Weights
@@ -46,7 +47,7 @@ def engine(weights, config, layer, limit, verbose=False):
 
 def build(request, writer):
     request = coerce_request(request)
-    directory = Path(request.model_dir)
+    directory = Path(request.model_dir).resolve(strict=True)
     config = Config.load(directory)
     limit = request.max_sequence_length
     if limit > config.max_position_embeddings:
@@ -65,11 +66,15 @@ def build(request, writer):
         },
     )
     for name in ("tokenizer.json", "tokenizer_config.json", "generation_config.json"):
-        with writer.open_section(name) as stream, (directory / name).open("rb") as source:
+        with open_checkpoint_file(directory, name) as source, writer.open_section(name) as stream:
             shutil.copyfileobj(source, stream)
-    template = directory / "chat_template.jinja"
-    if template.is_file():
-        writer.add_bytes("chat_template.jinja", template.read_bytes())
+    try:
+        template = open_checkpoint_file(directory, "chat_template.jinja")
+    except FileNotFoundError:
+        pass
+    else:
+        with template:
+            writer.add_bytes("chat_template.jinja", template.read())
     with writer.open_section("embedding.bf16") as stream:
         _, _, _, entry = weights.describe("model.embed_tokens.weight")
         if entry["dtype"] != "BF16" or entry["shape"] != [config.vocab_size, config.hidden_size]:

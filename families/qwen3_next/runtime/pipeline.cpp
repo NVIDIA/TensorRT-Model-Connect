@@ -6,6 +6,7 @@
 #include "families/qwen3_next/runtime/routing.h"
 #include "families/qwen3_next/runtime/sampler.h"
 #include "families/qwen3_next/runtime/tokenizer.h"
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
@@ -103,7 +104,7 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
 
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg) override {
         if (cfg.max_new_tokens < 0)
-            throw std::invalid_argument("negative Qwen3Next output budget");
+            throw internal::ConfigError("negative Qwen3Next output budget");
         if (cfg.repetition_penalty != 1.0F)
             throw std::invalid_argument("Qwen3Next does not support repetition penalties");
         if (!cfg.lora_adapter_id.empty() || cfg.stop_on_boxed_answer)
@@ -120,9 +121,10 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
         auto ids = tokenizer_->encode(text);
         if (ids.empty())
             throw std::invalid_argument("Qwen3Next requires a non-empty prompt");
-        if (ids.size() + static_cast<std::size_t>(cfg.max_new_tokens) >
-            static_cast<std::size_t>(limit_))
-            throw std::invalid_argument("Qwen3Next request exceeds the built context capacity");
+        const auto capacity = static_cast<std::size_t>(limit_);
+        if (ids.size() > capacity ||
+            static_cast<std::size_t>(cfg.max_new_tokens) > capacity - ids.size())
+            throw internal::ConfigError("Qwen3Next request exceeds the built context capacity");
         reset();
         TextResult result;
         if (cfg.max_new_tokens == 0)

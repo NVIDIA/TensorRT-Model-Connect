@@ -5,27 +5,37 @@
 from contextlib import contextmanager
 import json
 import mmap
+import os
 from pathlib import Path
 import struct
+
+from .checkpoint_files import open_checkpoint_file
 
 
 class Weights:
     def __init__(self, directory: Path):
-        self.directory = directory
-        index = json.loads((directory / "model.safetensors.index.json").read_text())
+        self.directory = directory.resolve(strict=True)
+        with open_checkpoint_file(self.directory, "model.safetensors.index.json") as stream:
+            index = json.load(stream)
         self.files = index["weight_map"]
         self.headers = {}
         self.consumed = set()
 
     def describe(self, name):
         filename = self.files[name]
-        if filename not in self.headers:
-            with (self.directory / filename).open("rb") as stream:
-                size = struct.unpack("<Q", stream.read(8))[0]
-                if size > 100 * 1024 * 1024:
-                    raise ValueError("oversized safetensors header")
-                self.headers[filename] = (8 + size, json.loads(stream.read(size)))
-        offset, header = self.headers[filename]
+        with open_checkpoint_file(self.directory, filename) as stream:
+            return self._describe(name, filename, stream)
+
+    def _describe(self, name, filename, stream):
+        info = os.fstat(stream.fileno())
+        identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        cached = self.headers.get(filename)
+        if cached is None or cached[0] != identity:
+            size = struct.unpack("<Q", stream.read(8))[0]
+            if size > 100 * 1024 * 1024:
+                raise ValueError("oversized safetensors header")
+            cached = self.headers[filename] = (identity, 8 + size, json.loads(stream.read(size)))
+        _, offset, header = cached
         entry = header[name]
         start, end = entry["data_offsets"]
         if entry["dtype"] not in {"BF16", "F32"}:
@@ -37,14 +47,15 @@ class Weights:
             elements *= dimension
         if end - start != elements * (2 if entry["dtype"] == "BF16" else 4):
             raise ValueError(f"invalid safetensors range for {name}")
-        if offset + end > (self.directory / filename).stat().st_size:
+        if offset + end > info.st_size:
             raise ValueError(f"truncated checkpoint shard for {name}")
         return filename, offset + start, end - start, entry
 
     @contextmanager
     def view(self, name):
-        filename, start, size, _ = self.describe(name)
-        with (self.directory / filename).open("rb") as stream:
+        filename = self.files[name]
+        with open_checkpoint_file(self.directory, filename) as stream:
+            _, start, size, _ = self._describe(name, filename, stream)
             with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as mapping:
                 view = memoryview(mapping)[start : start + size]
                 try:

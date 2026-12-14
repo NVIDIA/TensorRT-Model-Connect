@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+from .checkpoint_files import open_checkpoint_file
+
 
 @dataclass(frozen=True)
 class Config:
@@ -47,7 +49,8 @@ class Config:
 
     @classmethod
     def load(cls, directory: Path):
-        raw = json.loads((directory / "config.json").read_text())
+        with open_checkpoint_file(directory, "config.json") as stream:
+            raw = json.load(stream)
         required = {
             "model_type": "qwen3_next",
             "hidden_act": "silu",
