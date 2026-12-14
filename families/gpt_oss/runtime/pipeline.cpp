@@ -22,6 +22,7 @@
 namespace trtmc {
 
 namespace {
+constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
 
 // The next decode step would store one more K/V row. A full cache ends the
 // generation, as max_new_tokens does, instead of dropping the prompt's rows.
@@ -112,6 +113,8 @@ TextResult GptOssTextGenerationPipeline::run(const internal::TextContinuationReq
     if (resolve_generation_mode(controls) != "ar")
         throw internal::ConfigError("gpt_oss supports only autoregressive generation");
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (text->size() > kMaxRawPrefixBytes)
+            throw std::invalid_argument("gpt_oss raw prefix exceeds 256 KiB");
         if (!text->empty() && !text->data())
             throw std::invalid_argument("gpt_oss text storage is missing");
         return generate(std::string(*text), controls);
