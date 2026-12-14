@@ -359,3 +359,22 @@ def test_bad_legacy_image_controls_are_reported_at_resolution(tmp_path, capsys, 
         resolve_records(tmp_path, capsys, "image_generation",
                         [{"name": "sample", "prompt": "hello"}], [{name: value}])
     assert name in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("task", ["image_generation", "image_generation_batch", "initial_image_text_to_video"])
+def test_zero_dimensions_from_a_record_are_not_replaced_by_the_build_profile(tmp_path, task):
+    root = tmp_path / "families"
+    manifest = root / "sample/tests/manifests/model.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({
+        "family": "sample", "name": "model", "bundle": "model.bundle", "task": task,
+        "image_height": 320, "image_width": 576, "precision": "fp32",
+        "testcases": [{"name": "case", "prompt": "hello", "inputs": {"batch_prompts": ["hello"]}}],
+    }))
+    model = ManifestCatalog(root).resolve("model")
+    bundle = tmp_path / "model.bundle"
+    row = resolve_case(model, bundle, case_name="case", external_request={"height": 0, "width": "0"})
+    assert row.request["height"] == row.request["width"] == 0
+    assert row.sources["height"] == row.sources["width"] == "external record"
+    inherited = resolve_case(model, bundle, case_name="case", external_request={})
+    assert (inherited.request["height"], inherited.request["width"]) == (320, 576)

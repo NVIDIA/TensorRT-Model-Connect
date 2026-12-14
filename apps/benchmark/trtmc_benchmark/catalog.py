@@ -380,7 +380,8 @@ def resolve_case(
         sources=sources,
         selected_task=resolution.task if explicit_task or resolution.task != model.task else None,
     )
-    values = request_case.worker_overrides(resolved.request) if isinstance(request_case, ExternalRecordCase) else {}
+    # Preserve explicit zero dimensions before the build profile fills omitted fields.
+    values = request_case.worker_overrides(resolution.request) if isinstance(request_case, ExternalRecordCase) else {}
     resolved = apply_overrides(resolved, overrides or {})
     if values:
         resolved = resolved.with_values(
