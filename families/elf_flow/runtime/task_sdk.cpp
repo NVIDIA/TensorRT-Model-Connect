@@ -178,10 +178,12 @@ TextResult ElfFlowPipeline::generate_replay(Span<const float> condition, Span<co
     if (!initial.empty())
         c.initial_latents = copy_floats(initial, n);
     if (!noises.empty()) {
-        const auto intervals =
-            c.sampling_steps.empty()
-                ? static_cast<std::size_t>(resolve_sampling_options(c, has_condition).num_steps)
-                : c.sampling_steps.size() - 1;
+        const auto sampling = resolve_sampling_options(c, has_condition);
+        if (sampling.sde_gamma <= 0.0F)
+            throw internal::ConfigError("ELF replay noise requires positive SDE gamma");
+        const auto intervals = c.sampling_steps.empty()
+                                   ? static_cast<std::size_t>(sampling.num_steps)
+                                   : c.sampling_steps.size() - 1;
         if (noises.size() % n || noises.size() / n != intervals - 1)
             throw std::invalid_argument("ELF SDE noise count disagrees with the sampling schedule");
         c.sde_noises = copy_floats(noises, noises.size());

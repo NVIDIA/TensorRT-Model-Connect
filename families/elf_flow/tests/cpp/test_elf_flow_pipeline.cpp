@@ -730,6 +730,14 @@ void test_task_bindings() {
 
     auto& replay = bound<ILatentReplayToText>(tasks);
     check_invalid([&] { replay.run({}, cfg); }, "replay requires initial values or noise");
+    const auto before_noise = denoiser->denoise_calls;
+    const ConfigEntry ode[] = {{"num_steps", std::int64_t{2}}, {"sde_gamma", 0.0}};
+    check_invalid([&] { replay.run({{}, {}, z}, ode); },
+                  "ODE sampling must not discard replay noise");
+    check(denoiser->denoise_calls == before_noise, "incompatible replay noise ran the model");
+    const ConfigEntry sde[] = {{"num_steps", std::int64_t{2}}, {"sde_gamma", 1.0}};
+    check(replay.run({{}, {}, z}, sde).token_ids == std::vector<int32_t>{1, 2, 3},
+          "noise replay must recover with positive SDE gamma");
     const auto sample = replay.run({z, {}, {}}, cfg);
     auto& empty_source = bound<IUnconditionalTextGeneration>(tasks);
     const ConfigEntry wrong_mode[] = {{"generation_mode", std::string_view{"conditional"}}};
