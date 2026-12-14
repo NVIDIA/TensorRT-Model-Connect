@@ -53,6 +53,7 @@ const internal::ConfigField fields[] = {
     {"seed", ConfigKind::I64, std::int64_t{-1},
      "Signed int32 seed; greedy decoding does not sample"},
     {"repetition_penalty", ConfigKind::F64, 1.0, "Marian uses unpenalized logits"},
+    {"use_chat_template", ConfigKind::Bool, false, "Raw source translation requires false."},
     {"generation_mode", ConfigKind::String, std::string_view{"auto"},
      "Raw encoder-decoder translation (auto or raw)"},
 };
@@ -248,6 +249,8 @@ class MarianPipeline final : public internal::IModel, public internal::IConditio
                    internal::ConfigView config) override {
         using internal::config_get;
         internal::validate_config(fields, config);
+        if (*config_get<bool>(config, fields, "use_chat_template"))
+            throw internal::ConfigError("Marian translation expects an unformatted source");
         const auto requested = integer_option(config, "max_new_tokens");
         const auto max_new = requested > 0 ? requested : 128;
         const auto requested_eos =
@@ -269,6 +272,8 @@ class MarianPipeline final : public internal::IModel, public internal::IConditio
 
         std::vector<std::int32_t> input_ids;
         if (const auto* text = std::get_if<std::string_view>(&request.source)) {
+            if (text->size() > 256 * 1024 || (!text->empty() && !text->data()))
+                throw std::invalid_argument("Marian requires valid source text up to 256 KiB");
             input_ids = tokenizer_->encode(std::string(*text));
         } else {
             const auto ids = std::get<Span<const std::int32_t>>(request.source);

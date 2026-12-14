@@ -11,7 +11,9 @@ unquantized.
 
 The public C11 and C++17 `conditional_text_generation` v1.0 Task takes raw
 source text or encoder token IDs and returns generated target text and token
-IDs. Both source forms use the fixed encoder prefix, truncating longer inputs
+IDs. The Task accepts the server's raw completion setting
+`use_chat_template=false`. Raw text can contain up to 256 KiB of UTF-8 data.
+Both source forms use the fixed encoder prefix, truncating longer inputs
 to the bundle's source capacity. The checkpoint determines the translation direction. The default target
 limit is 128 tokens, and `eos_token_id` may override the target stop token.
 The decoder selects argmax and stops at EOS, the target limit or the fixed

@@ -186,7 +186,25 @@ int main(int argc, char** argv) {
                 {"seed", seed}, {"temperature", 0.0}, {"top_k", std::int64_t{1}}};
             check(task.run({Span<const int32_t>{ids}}, sampling).token_ids == result.token_ids);
         }
+        const ConfigEntry raw[] = {{"use_chat_template", false}, {"max_new_tokens", int64_t{2}}};
+        check(config_get<bool>({}, bindings[0].fields, "use_chat_template") == false);
+        check(task.run({Span<const int32_t>{ids}}, raw).token_ids == result.token_ids);
+        const auto translated = task.run({std::string_view{"b"}}, raw);
+        check(!translated.token_ids.empty() &&
+              translated.token_ids == task.run({std::string_view{"b"}}, greedy).token_ids);
         const auto calls = backend.encoder_->calls;
+        const ConfigEntry chat[] = {{"use_chat_template", true}};
+        try {
+            (void)task.run({std::string_view{"b"}}, chat);
+            return 1;
+        } catch (const ConfigError&) {
+        }
+        const std::string oversized(256 * 1024 + 1, 'x');
+        try {
+            (void)task.run({std::string_view{oversized}}, raw);
+            return 1;
+        } catch (const std::invalid_argument&) {
+        }
         const ConfigEntry invalid_seed[] = {{"seed", std::int64_t{INT32_MAX} + 1}};
         try {
             (void)task.run({Span<const int32_t>{ids}}, invalid_seed);
