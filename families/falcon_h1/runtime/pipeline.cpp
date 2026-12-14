@@ -52,15 +52,14 @@ Span<const internal::ConfigField> continuation_fields() {
     using internal::ConfigKind;
     static const std::vector<internal::ConfigField> fields = {
         {"max_new_tokens", ConfigKind::I64, std::int64_t{16}, "Maximum generated tokens"},
-        {"eos_token_id", ConfigKind::I64, std::int64_t{-1},
-         "EOS override, or -1 for the bundle EOS"},
+        {"eos_token_id", ConfigKind::I64, std::int64_t{-1}, "Negative selects the bundle EOS IDs"},
         {"generation_mode", ConfigKind::String, std::string_view{"auto"},
          "Raw text continuation (auto or raw)"},
         {"seed", ConfigKind::I64, std::int64_t{-1}, "Greedy decoding is independent of the seed"},
         {"top_k", ConfigKind::I64, std::int64_t{1}, "Requires greedy top-k 1"},
-        {"temperature", ConfigKind::F64, 1.0, "Greedy temperature: 0 or 1"},
-        {"top_p", ConfigKind::F64, 1.0, "Requires top-p 1"},
-        {"min_p", ConfigKind::F64, 0.0, "Requires min-p 0"},
+        {"temperature", ConfigKind::F64, 1.0, "Nonnegative temperature. Decoding remains greedy."},
+        {"top_p", ConfigKind::F64, 1.0, "Nucleus cutoff in [0,1]. Decoding remains greedy."},
+        {"min_p", ConfigKind::F64, 0.0, "Probability cutoff in [0,1]. Decoding remains greedy."},
         {"use_chat_template", ConfigKind::Bool, false, "Requires a raw prefix"},
         {"repetition_penalty", ConfigKind::F64, 1.0, "Requires the neutral repetition penalty"},
     };
@@ -99,9 +98,12 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
     internal::validate_config(fields, options);
     const auto mode = *internal::config_get<std::string_view>(options, fields, "generation_mode");
     const auto temperature = *internal::config_get<double>(options, fields, "temperature");
-    if ((mode != "raw" && mode != "auto") || (temperature != 0.0 && temperature != 1.0) ||
-        *internal::config_get<double>(options, fields, "top_p") != 1.0 ||
-        *internal::config_get<double>(options, fields, "min_p") != 0.0 ||
+    const auto top_p = *internal::config_get<double>(options, fields, "top_p");
+    const auto min_p = *internal::config_get<double>(options, fields, "min_p");
+    if (!std::isfinite(temperature) || temperature < 0.0 || !(top_p >= 0.0 && top_p <= 1.0) ||
+        !(min_p >= 0.0 && min_p <= 1.0))
+        throw internal::ConfigError("falcon_h1 invalid temperature or probability cutoff");
+    if ((mode != "raw" && mode != "auto") ||
         *internal::config_get<bool>(options, fields, "use_chat_template") ||
         *internal::config_get<std::int64_t>(options, fields, "top_k") != 1 ||
         *internal::config_get<double>(options, fields, "repetition_penalty") != 1.0)
@@ -118,7 +120,7 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
     const auto override_id = *internal::config_get<std::int64_t>(options, fields, "eos_token_id");
     if (limit < 1 || limit >= config_.max_sequence_length)
         throw internal::ConfigError("falcon_h1 generation limit is outside the bundle capacity");
-    if (override_id < -1 || override_id >= config_.vocab_size)
+    if (override_id < INT32_MIN || override_id >= config_.vocab_size)
         throw internal::ConfigError("falcon_h1 invalid EOS override");
     const auto capacity = static_cast<std::size_t>(config_.max_sequence_length - limit);
     std::vector<std::int32_t> ids;

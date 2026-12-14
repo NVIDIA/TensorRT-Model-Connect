@@ -156,6 +156,12 @@ void exercise() {
         check(task.run(empty, {&fallback, 1}).token_ids == default_ids,
               "nonpositive budget must select the default");
     }
+    const trtmc::internal::ConfigEntry greedy[] = {{"temperature", 0.6},
+                                                   {"top_p", 0.8},
+                                                   {"min_p", 0.1},
+                                                   {"eos_token_id", std::int64_t{INT32_MIN}}};
+    check(task.run({std::string_view{"prefix"}}, greedy).token_ids == default_stop.token_ids,
+          "greedy options must preserve the bundle stop list");
     const auto before = decoder->calls;
     alignas(std::int32_t) unsigned char bytes[sizeof(std::int32_t) + 1]{};
     const std::int32_t invalid[] = {-1};
@@ -172,6 +178,10 @@ void exercise() {
     for (trtmc::internal::ConfigEntry field :
          {trtmc::internal::ConfigEntry{"top_k", std::int64_t{2}},
           {"eos_token_id", std::int64_t{8}},
+          {"eos_token_id", std::int64_t{INT32_MIN} - 1},
+          {"temperature", -0.5},
+          {"top_p", 1.2},
+          {"min_p", -0.1},
           {"seed", std::numeric_limits<std::int64_t>::max()},
           {"max_new_tokens", std::int64_t{INT32_MIN} - 1},
           {"max_new_tokens", std::int64_t{INT32_MAX} + 1},
