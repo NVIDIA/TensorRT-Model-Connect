@@ -365,8 +365,21 @@ def test_e2e(case_name: str, tmp_path: Path, request) -> None:
             "initial_latents_file": latent_file.name,
         },
     )
-    record_evidence("native", {"video": native_path, "C_and_CXX_SDK_equal": True})
-    record_evidence("reference", {"video": reference_path})
+    record_evidence(
+        "native",
+        {
+            "video": native_path,
+            "text": "TensorRT video from the recorded prompt.",
+            "C_and_CXX_SDK_equal": True,
+        },
+    )
+    record_evidence(
+        "reference",
+        {
+            "video": reference_path,
+            "text": "Diffusers video from the same prompt and initial latents.",
+        },
+    )
     record_evidence(
         "reference_comparison",
         {

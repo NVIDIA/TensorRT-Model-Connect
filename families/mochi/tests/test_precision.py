@@ -146,3 +146,14 @@ def test_swiglu_uses_bf16_silu_output_for_the_product(gpu):
     x = np.array([[[0.375]]], np.float32)
     actual = _evaluate(gpu, x, lambda graph, z: _swiglu_product(graph, z, graph.scalar(0.75, z)))
     assert actual.item() == 0.1904296875
+
+
+def test_patch_projection_rounds_the_convolution_before_adding_bias(gpu):
+    from families.mochi.transformer_builder import _patch_projection
+
+    patches = np.array([[[1024.0, 3.0]]], dtype=np.float32)
+    kernel = np.array([[1.0, 1.0]], dtype=np.float32)
+    bias = np.array([-1024.0], dtype=np.float32)
+    expected = np.zeros((1, 1, 1), dtype=np.float32)
+    actual = _evaluate(gpu, patches, lambda graph, x: _patch_projection(graph, x, kernel, bias))
+    np.testing.assert_array_equal(actual, expected)

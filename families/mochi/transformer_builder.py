@@ -250,6 +250,17 @@ def _output_affine(
     return graph.cast(shifted, value.dtype)
 
 
+def _patch_projection(
+    graph: Graph, patches: trt.ITensor, kernel: np.ndarray, bias: np.ndarray
+) -> trt.ITensor:
+    # Diffusers' patch Conv2d rounds the convolution result before adding
+    # bias. Keep FP32 accumulation and make that BF16 boundary explicit.
+    projected = graph.linear(patches, kernel)
+    value = graph.cast(projected, trt.float32)
+    offset = graph.constant(bias.reshape(1, 1, -1), trt.float32)
+    return graph.cast(graph.add(value, offset), projected.dtype)
+
+
 def build_transformer(graph: Graph, weights: SafetensorsDirectory, profile: Profile) -> None:
     network = graph.network
     _, channels, frames, height, width = profile.latent_shape
@@ -265,7 +276,7 @@ def build_transformer(graph: Graph, weights: SafetensorsDirectory, profile: Prof
     patched = graph.transpose(patched, (0, 2, 3, 5, 1, 4, 6))
     patched = graph.reshape(patched, (1, tokens, channels * PATCH**2))
     patch_kernel = weights["patch_embed.proj.weight"].reshape(WIDTH, channels * PATCH**2)
-    video = graph.linear(patched, patch_kernel, weights["patch_embed.proj.bias"])
+    video = _patch_projection(graph, patched, patch_kernel, weights["patch_embed.proj.bias"])
     conditioning, text = _time_and_caption(graph, weights, time, text, mask)
     temb = graph.silu(conditioning)
     rope = tuple(
