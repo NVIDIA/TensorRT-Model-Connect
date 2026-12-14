@@ -106,6 +106,9 @@ class Capture {
             bindings[0].key.major != 1 || bindings[0].key.minor != 0 ||
             bindings[0].implementation != static_cast<Task*>(task_.get()))
             throw std::runtime_error("invalid GIT caption binding");
+        if (trtmc::internal::config_get<std::int64_t>({}, bindings[0].fields, "max_new_tokens") !=
+            std::min(16, capacity_ - 1))
+            throw std::runtime_error("caption default must fit the decoder");
         const trtmc::internal::ImagesTextPart parts[] = {image,
                                                          trtmc::internal::TextPartView{prefix}};
         const trtmc::internal::ImagesTextMessage message{trtmc::internal::MessageRole::User,
@@ -166,6 +169,13 @@ int fast_contract() {
         (void)capture.record("a", image, invalid);
         return 1;
     } catch (const ConfigError&) {
+    }
+    const std::vector<std::uint8_t> wide(8193 * 3);
+    const ImageView oversize{wide.data(), wide.size(), 1, 8193, 3, ImageFormat::UInt8};
+    try {
+        (void)capture.record("a", oversize, limit);
+        return 1;
+    } catch (const std::invalid_argument&) {
     }
     auto bad = image;
     bad.byte_size = 1;

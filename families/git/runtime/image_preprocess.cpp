@@ -171,11 +171,10 @@ void validate(const GitPreprocessConfig& config) {
 
 } // namespace
 
-std::vector<float> preprocess_git_image(const float* image_pixels, std::int32_t image_height,
-                                        std::int32_t image_width,
-                                        const GitPreprocessConfig& config) {
-    if (image_pixels == nullptr || image_height <= 0 || image_width <= 0)
-        throw std::invalid_argument("git source image must be non-empty");
+GitResizeShape git_resize_shape(std::int32_t image_height, std::int32_t image_width,
+                                const GitPreprocessConfig& config) {
+    if (image_height < 1 || image_width < 1 || image_height > 8192 || image_width > 8192)
+        throw std::invalid_argument("git expects an image with 1 to 8192 pixels per side");
     validate(config);
 
     const auto shortest = std::min(image_height, image_width);
@@ -191,6 +190,15 @@ std::vector<float> preprocess_git_image(const float* image_pixels, std::int32_t 
     if (resized_h < config.input_image_h || resized_w < config.input_image_w)
         throw std::invalid_argument("git resized image cannot cover its center crop");
 
+    return {resized_h, resized_w};
+}
+
+std::vector<float> preprocess_git_image(const float* image_pixels, std::int32_t image_height,
+                                        std::int32_t image_width,
+                                        const GitPreprocessConfig& config) {
+    if (image_pixels == nullptr || image_height <= 0 || image_width <= 0)
+        throw std::invalid_argument("git source image must be non-empty");
+    const auto [resized_h, resized_w] = git_resize_shape(image_height, image_width, config);
     const Axis rows{image_height, resized_h, config.input_image_h,
                     static_cast<std::size_t>(image_width) * 3};
     const Axis columns{image_width, resized_w, config.input_image_w, 3};

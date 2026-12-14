@@ -13,26 +13,6 @@
 
 namespace trtmc::git {
 namespace {
-using internal::ConfigField;
-using internal::ConfigKind;
-const ConfigField fields[] = {
-    {"max_new_tokens", ConfigKind::I64, std::nullopt,
-     "Target token limit. Omitted or nonpositive uses min(16, text capacity minus one)."},
-    {"eos_token_id", ConfigKind::I64, std::nullopt,
-     "Stop token override; omitted or negative uses checkpoint SEP."},
-    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
-     "Raw greedy captioning accepts auto or raw."},
-    {"use_chat_template", ConfigKind::Bool, false, "Caption prefixes use no chat template."},
-    {"top_k", ConfigKind::I64, std::int64_t{1}, "Greedy generation requires one candidate."},
-    {"repetition_penalty", ConfigKind::F64, 1.0,
-     "The checkpoint uses a neutral repetition penalty."},
-    {"temperature", ConfigKind::F64, 1.0,
-     "Nonnegative temperature; greedy decoding selects argmax."},
-    {"top_p", ConfigKind::F64, 1.0, "Nucleus cutoff in [0,1]; greedy decoding selects argmax."},
-    {"min_p", ConfigKind::F64, 0.0, "Probability cutoff in [0,1]; greedy decoding selects argmax."},
-    {"seed", ConfigKind::I64, std::int64_t{-1},
-     "Signed int32 seed; greedy output is deterministic."},
-};
 Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
     Tensor value;
     value.data = data;
@@ -73,7 +53,7 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModul
 }
 
 std::vector<internal::TaskInstance> Pipeline::task_bindings() {
-    return {internal::bind<internal::IImagesTextToText>(*this, fields)};
+    return {internal::bind<internal::IImagesTextToText>(*this, fields_)};
 }
 
 TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
@@ -101,36 +81,36 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
     const auto n = static_cast<std::size_t>(image->height) * image->width * 3;
     const auto height = static_cast<std::int32_t>(image->height),
                width = static_cast<std::int32_t>(image->width);
+    (void)git_resize_shape(height, width, config_.preprocess);
     if (!text)
         throw std::invalid_argument("git requires a caption text part, which may be empty");
     const auto prefix = text->text;
     if (prefix.size() > 16384)
         throw std::invalid_argument("git caption prefix exceeds the tokenizer byte budget");
     using internal::config_get;
-    internal::validate_config(fields, options);
-    const auto mode = *config_get<std::string_view>(options, fields, "generation_mode");
-    const auto temperature = *config_get<double>(options, fields, "temperature");
-    const auto top_p = *config_get<double>(options, fields, "top_p"),
-               min_p = *config_get<double>(options, fields, "min_p");
-    const auto seed = *config_get<std::int64_t>(options, fields, "seed");
+    internal::validate_config(fields_, options);
+    const auto mode = *config_get<std::string_view>(options, fields_, "generation_mode");
+    const auto temperature = *config_get<double>(options, fields_, "temperature");
+    const auto top_p = *config_get<double>(options, fields_, "top_p"),
+               min_p = *config_get<double>(options, fields_, "min_p");
+    const auto seed = *config_get<std::int64_t>(options, fields_, "seed");
     if ((mode != "auto" && mode != "raw") ||
-        *config_get<bool>(options, fields, "use_chat_template") ||
-        *config_get<std::int64_t>(options, fields, "top_k") != 1 ||
-        *config_get<double>(options, fields, "repetition_penalty") != 1.0 ||
+        *config_get<bool>(options, fields_, "use_chat_template") ||
+        *config_get<std::int64_t>(options, fields_, "top_k") != 1 ||
+        *config_get<double>(options, fields_, "repetition_penalty") != 1.0 ||
         !(temperature >= 0 && std::isfinite(temperature)) || !(top_p >= 0 && top_p <= 1) ||
         !(min_p >= 0 && min_p <= 1) || seed < INT32_MIN || seed > INT32_MAX)
         throw internal::ConfigError("git requires raw greedy image captioning");
     const auto capacity = config_.max_sequence_length;
-    const auto default_limit = std::min(16, capacity - 1);
     const auto requested =
-        config_get<std::int64_t>(options, fields, "max_new_tokens").value_or(default_limit);
+        config_get<std::int64_t>(options, fields_, "max_new_tokens").value_or(default_limit_);
     const auto override_eos =
-        config_get<std::int64_t>(options, fields, "eos_token_id").value_or(-1);
+        config_get<std::int64_t>(options, fields_, "eos_token_id").value_or(-1);
     if (requested < INT32_MIN || requested > capacity || override_eos < INT32_MIN ||
         override_eos >= config_.vocab_size)
         throw internal::ConfigError(
             "git generation limit or EOS override is outside the bundle profile");
-    const auto limit = requested > 0 ? static_cast<std::int32_t>(requested) : default_limit;
+    const auto limit = requested > 0 ? static_cast<std::int32_t>(requested) : default_limit_;
     const auto eos =
         override_eos >= 0 ? static_cast<std::int32_t>(override_eos) : config_.eos_token_id;
     auto ids = tokenizer_->encode(std::string(prefix));
