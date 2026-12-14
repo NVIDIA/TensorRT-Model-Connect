@@ -64,7 +64,8 @@ int main(int argc, char** argv) {
     }
     fclose(file);
     file = NULL;
-    if (trtmc_get_api(1, 0, &core) != TRTMC_OK || !core) {
+    if (trtmc_get_api(1, 0, &core) != TRTMC_OK || !core || core->header.major != 1 ||
+        core->header.minor != 0 || core->header.byte_size < sizeof(*core)) {
         fprintf(stderr, "unable to obtain the v1 C API\n");
         goto cleanup;
     }
@@ -75,7 +76,7 @@ int main(int argc, char** argv) {
     if (core->model_get_task_api(model, text(TRTMC_TASK_IMAGE_TO_SEMANTIC_SEGMENTATION), 1, 0,
                                  &header, &error) != TRTMC_OK)
         goto cleanup;
-    if (!header || header->byte_size < sizeof(*task)) {
+    if (!header || header->major != 1 || header->minor != 0 || header->byte_size < sizeof(*task)) {
         fprintf(stderr, "incomplete semantic segmentation C table\n");
         goto cleanup;
     }
@@ -89,6 +90,24 @@ int main(int argc, char** argv) {
     }
     request.image =
         (trtmc_image_input_v1){input, count * sizeof(float), height, width, 3, TRTMC_IMAGE_FLOAT32};
+    const float first = input[0];
+    input[0] = -1.0F;
+    if (task->run(model, &request, NULL, &result, &error) != TRTMC_INVALID_ARGUMENT || result ||
+        !error)
+        goto cleanup;
+    core->error_release(error);
+    error = NULL;
+    input[0] = first;
+    trtmc_config_entry_v1 field = {0};
+    field.name = text("unknown");
+    field.value.kind = TRTMC_CONFIG_I64;
+    field.value.as.i64 = 1;
+    const trtmc_config_view_v1 config = {&field, 1};
+    if (task->run(model, &request, &config, &result, &error) != TRTMC_INVALID_CONFIG || result ||
+        !error)
+        goto cleanup;
+    core->error_release(error);
+    error = NULL;
     if (task->run(model, &request, NULL, &result, &error) != TRTMC_OK)
         goto cleanup;
     free(input);

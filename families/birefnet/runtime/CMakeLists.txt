@@ -30,8 +30,11 @@ set_target_properties(trtmc_model_birefnet PROPERTIES
 
 if(TRTMC_BUILD_TESTS)
   add_executable(test_birefnet_sdk_c ../tests/sdk_consumer.c)
-  target_link_libraries(test_birefnet_sdk_c PRIVATE trtmc_c)
-  set_target_properties(test_birefnet_sdk_c PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_executable(test_birefnet_sdk_cpp ../tests/sdk_consumer.cpp)
+  foreach(target IN ITEMS test_birefnet_sdk_c test_birefnet_sdk_cpp)
+    target_link_libraries(${target} PRIVATE trtmc_c)
+    set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  endforeach()
 
   add_executable(test_birefnet_task_binding ../tests/cpp/test_task_binding.cpp)
   target_include_directories(test_birefnet_task_binding PRIVATE

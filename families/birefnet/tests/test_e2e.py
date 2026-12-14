@@ -301,16 +301,25 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     with evidence_stage("compare"):
         _assert_parity(actual, expected, case)
 
-    # Run the C11 consumer independently of the native CLI's C++17 wrapper.
+    # Both public consumers read the same pixels and retain their result after model release.
     import numpy as np
     from PIL import Image
 
     native_build = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
     rgb = np.asarray(Image.open(_asset(case["test_image"])).convert("RGB"), dtype=np.float32) / 255
-    raw, labels = tmp_path / "sdk-input.f32", tmp_path / "sdk-labels.i32"
+    raw = tmp_path / "sdk-input.f32"
     rgb.tofile(raw)
     height, width = rgb.shape[:2]
-    subprocess.run([str(native_build / "test_birefnet_sdk_c"), str(bundle), str(runtime_root), str(raw),
-                    str(height), str(width), str(labels)], check=True, timeout=600)
-    mask = np.fromfile(labels, dtype=np.int32)
-    _assert_parity({"height": height, "width": width, "mask": mask.tolist()}, expected, case)
+    maps = []
+    for language in ("c", "cpp"):
+        labels = tmp_path / f"sdk-{language}-labels.i32"
+        command = [
+            str(native_build / f"test_birefnet_sdk_{language}"), str(bundle), str(runtime_root),
+            str(raw), str(height), str(width), str(labels),
+        ]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=600)
+        mask = np.fromfile(labels, dtype=np.int32)
+        _assert_parity({"height": height, "width": width, "mask": mask.tolist()}, expected, case)
+        maps.append(mask)
+    np.testing.assert_array_equal(maps[0], maps[1])
