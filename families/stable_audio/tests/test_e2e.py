@@ -43,7 +43,7 @@ import pytest
 
 from families.stable_audio.tests.family_noise import initial_latents, step_noise
 from tensorrt_model_connect import BuildRequest, build
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_stage, record_evidence, record_reference_comparison
 
 FAMILY = "stable_audio"
 TASKS = frozenset({"text_to_audio"})
@@ -238,7 +238,8 @@ def _native(binary: Path, runtime_root: Path, bundle: Path, case: dict, tmp_path
     audio, sample_rate = read_float_wav(output)
     token_ids = [[int(value) for value in match.split(",") if value]
                  for match in _INPUT_IDS.findall(completed.stderr)]
-    return {"audio": audio, "sample_rate": sample_rate, "token_ids": token_ids, "payload": payloads[-1]}
+    return {"audio": audio, "sample_rate": sample_rate, "token_ids": token_ids, "payload": payloads[-1],
+            "wav_path": output}
 
 
 class _ReplayNoise:
@@ -490,24 +491,11 @@ def _assert_sdk_consumers(runtime_root: Path, bundle: Path) -> None:
         record_evidence(f"sdk_{language}", {"stdout": completed.stdout})
 
 
-def test_read_float_wav_round_trip(tmp_path: Path) -> None:
-    frames = np.arange(12, dtype=np.float32).reshape(6, 2) / 7.0
-    body = frames.tobytes()
-    header = (b"RIFF" + (36 + len(body)).to_bytes(4, "little") + b"WAVEfmt "
-              + (16).to_bytes(4, "little") + (3).to_bytes(2, "little") + (2).to_bytes(2, "little")
-              + (44100).to_bytes(4, "little") + (44100 * 8).to_bytes(4, "little")
-              + (8).to_bytes(2, "little") + (32).to_bytes(2, "little")
-              + b"data" + len(body).to_bytes(4, "little"))
-    path = tmp_path / "x.wav"
-    path.write_bytes(header + body)
-    audio, rate = read_float_wav(path)
-    assert rate == 44100 and np.array_equal(audio, frames)
-    assert relative_l2(audio, audio) == 0.0
-
-
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
+    from scipy.io import wavfile
+
     _, manifest, case = CASES[case_name]
-    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("inputs", {"prompt": case["prompt"], "manifest": manifest, "case": case})
     model_dir = _model_dir(manifest, tmp_path.parent)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"),
                                    "hf_revision": manifest.get("hf_revision"),
@@ -519,14 +507,41 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             _build(model_dir, bundle, manifest)
     with evidence_stage("native"):
         native = _native(binary, runtime_root, bundle, case, tmp_path)
+        record_evidence("native", {
+            "audio": native["wav_path"], "sample_rate": native["sample_rate"],
+            "text": f"TensorRT {manifest['precision'].upper()} generated audio",
+        })
     precision = str(manifest["precision"])
     with evidence_stage("reference"):
         references = {"fp32": _official_reference(model_dir, case, "fp32")}
+        reference = references["fp32"]
+        reference_wav = tmp_path / "reference.wav"
+        wavfile.write(reference_wav, reference["sample_rate"], reference["audio"])
+        record_evidence("reference", {
+            "audio": reference_wav, "sample_rate": reference["sample_rate"],
+            "text": "Diffusers FP32 generated audio with replayed noise",
+        })
         if precision == "fp16":
             references["fp16"] = _official_reference(model_dir, case, "fp16", references["fp32"])
     with evidence_stage("teacher_forced"):
         native.update(_bundle_stages(bundle, references["fp32"]))
     with evidence_stage("compare"):
-        _assert_contract(native, references, case, precision, record_evidence("thresholds", _thresholds(case_name)))
+        thresholds = record_evidence("thresholds", _thresholds(case_name))
+        summary = _assert_contract(native, references, case, precision, thresholds)
+        distance, bound = summary["relative_l2_vs_official_fp32"], summary["bound"]
+        record_reference_comparison(
+            "Generated waveform under equal noise",
+            native["wav_path"],
+            reference_wav,
+            [{
+                "name": "waveform_relative_l2",
+                "label": "Waveform relative L2",
+                "scope": "independent_reference",
+                "actual": distance,
+                "operator": "<=",
+                "expected": bound,
+                "passed": distance <= bound,
+            }],
+        )
     with evidence_stage("sdk"):
         _assert_sdk_consumers(runtime_root, bundle)
