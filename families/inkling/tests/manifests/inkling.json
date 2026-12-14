@@ -1,0 +1,20 @@
+{
+  "name": "inkling",
+  "hf_id": "thinkingmachines/Inkling",
+  "hf_revision": "828496eeae4c243ff1a22f7f28ff83694f2f7bc9",
+  "bundle": "inkling.bundle",
+  "family": "inkling",
+  "task": "image_audio_text_to_text",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1024,
+  "testcases": [
+    {
+      "name": "inkling-image-audio-greedy",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "prompt": "What color is the rectangle in this image? Answer in one word.",
+      "max_new_tokens": 2
+    }
+  ]
+}

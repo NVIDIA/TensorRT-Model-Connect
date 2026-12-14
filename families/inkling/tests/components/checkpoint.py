@@ -39,7 +39,7 @@ def read_range(shard, first, last):
         return response.content, sha
 
 
-def fetch(checkpoint, output):
+def fetch(checkpoint, output, *, decoder=False):
     import torch
     from safetensors.torch import save_file
 
@@ -47,9 +47,17 @@ def fetch(checkpoint, output):
         raise ValueError(f"expected checkpoint directory named {PIN}")
     dtype = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16}
     index = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
-    keys = sorted(name for name in index if name.startswith(("model.audio.", "model.visual.")))
-    if len(keys) != 10:
-        raise ValueError("expected ten Inkling conditioning tensors")
+    if decoder:
+        keys = sorted(name for name in index if name.startswith((
+            "model.llm.layers.0.attn.", "model.llm.layers.0.attn_norm.",
+            "model.llm.layers.0.attn_sconv.", "model.llm.layers.2.mlp.gate.",
+        )))
+        if len(keys) != 15:
+            raise ValueError("unexpected Inkling attention and router tensor inventory")
+    else:
+        keys = sorted(name for name in index if name.startswith(("model.audio.", "model.visual.")))
+        if len(keys) != 10:
+            raise ValueError("expected ten Inkling conditioning tensors")
 
     def read_tensor(key):
         shard = index[key]
@@ -86,13 +94,14 @@ def fetch(checkpoint, output):
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         retrieved = list(pool.map(read_tensor, keys))
-    save_file({key: array for key, array, _ in retrieved}, output / "towers.safetensors")
+    filename = "decoder.safetensors" if decoder else "towers.safetensors"
+    save_file({key: array for key, array, _ in retrieved}, output / filename)
     (output / "checkpoint-receipt.json").write_text(
         json.dumps(
             {
                 "hf_id": REPO,
                 "revision": PIN,
-                "scope": "audio and visual tensor ranges",
+                "scope": "layer 0 attention and layer 2 routing" if decoder else "audio and visual tensor ranges",
                 "tensors": [receipt for _, _, receipt in retrieved],
             },
             indent=2,
@@ -105,9 +114,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--decoder", action="store_true")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    fetch(args.checkpoint, args.output)
+    fetch(args.checkpoint, args.output, decoder=args.decoder)
 
 
 if __name__ == "__main__":

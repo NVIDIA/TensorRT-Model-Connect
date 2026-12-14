@@ -13,7 +13,7 @@ from PIL import Image
 
 
 from .checkpoint import PIN
-from .conditioning import Conditioning
+from ...conditioning import Conditioning
 
 
 def export(checkpoint, weights_path, wav_path, image_path, root):
