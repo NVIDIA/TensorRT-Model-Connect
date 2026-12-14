@@ -40,12 +40,12 @@ if(TRTMC_BUILD_TESTS)
   add_executable(test_mixtral_sdk ../tests/cpp/sdk_consumer.c ../tests/cpp/sdk_consumer.cpp)
   target_link_libraries(test_mixtral_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
   set_target_properties(test_mixtral_sdk PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-  add_dependencies(trtmc_model_mixtral test_mixtral_sdk)
 
   add_executable(test_mixtral_task_contract ../tests/cpp/test_task_contract.cpp)
   target_include_directories(test_mixtral_task_contract PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
   target_include_directories(test_mixtral_task_contract SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
   target_link_libraries(test_mixtral_task_contract PRIVATE trtmc_model_mixtral trtmc_core)
+  add_dependencies(test_mixtral_task_contract test_mixtral_sdk)
   add_test(NAME mixtral_task_contract COMMAND test_mixtral_task_contract)
   set_tests_properties(mixtral_task_contract PROPERTIES LABELS cpu)
 

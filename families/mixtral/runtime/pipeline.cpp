@@ -21,6 +21,7 @@
 namespace trtmc {
 
 namespace {
+constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
 
 // The next decode step would store one more K/V row. A full cache ends the
 // generation, as max_new_tokens does, instead of dropping the prompt's rows.
@@ -161,8 +162,10 @@ TextResult MixtralTextGenerationPipeline::run(const internal::TextContinuationRe
     cfg.temperature = numeric_option(opts, "temperature", std::numeric_limits<float>::max());
     cfg.top_p = numeric_option(opts, "top_p", 1.0);
     cfg.min_p = numeric_option(opts, "min_p", 1.0);
-    cfg.text_generation_mode =
-        *internal::config_get<std::string_view>(opts, fields, "generation_mode");
+    const auto mode = *internal::config_get<std::string_view>(opts, fields, "generation_mode");
+    if (mode.size() > std::string_view{"autoregressive"}.size())
+        throw internal::ConfigError("unsupported Mixtral generation mode");
+    cfg.text_generation_mode = mode;
     cfg.use_chat_template = *internal::config_get<bool>(opts, fields, "use_chat_template");
     cfg.enable_thinking = *internal::config_get<bool>(opts, fields, "enable_thinking");
     const auto penalty = *internal::config_get<double>(opts, fields, "repetition_penalty");
@@ -173,6 +176,8 @@ TextResult MixtralTextGenerationPipeline::run(const internal::TextContinuationRe
     const auto limit = static_cast<std::size_t>(capacity >= 0 ? capacity : INT32_MAX);
     std::vector<std::int32_t> input_ids;
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (text->size() > kMaxRawPrefixBytes)
+            throw std::invalid_argument("Mixtral raw prefix exceeds 256 KiB");
         if (!text->empty() && !text->data())
             throw std::invalid_argument("Mixtral text prefix storage is missing");
         input_ids = encode_prompt(*tokenizer_, config_, std::string(*text), cfg);

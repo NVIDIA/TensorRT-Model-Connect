@@ -38,6 +38,8 @@ class Tokenizer final : public ITokenizer {
     mutable std::string last;
     int answer_format = 0;
     std::vector<int32_t> encode(const std::string& text) const override {
+        if (text.size() > 256 * 1024)
+            throw std::runtime_error("oversized prefix reached tokenization");
         last = text;
         if (text == "prefix")
             return {1, 2};
@@ -135,6 +137,18 @@ void exercise() {
     auto& task = *static_cast<Task*>(binding[0].implementation);
     const int32_t prefix[] = {1, 2};
     auto ids = Span<const int32_t>{prefix};
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)task.run({std::string_view{oversized}}, {});
+        throw std::runtime_error("oversized raw prefix was accepted");
+    } catch (const std::invalid_argument&) {
+    }
+    const trtmc::internal::ConfigEntry long_mode{"generation_mode", std::string_view{oversized}};
+    try {
+        (void)task.run({std::string_view{"prefix"}}, {&long_mode, 1});
+        throw std::runtime_error("oversized mode was accepted");
+    } catch (const trtmc::internal::ConfigError&) {
+    }
     const auto first = task.run({std::string_view{"prefix"}}, {});
     check(first.token_ids == std::vector<int32_t>({4, 7}) && first.text == "47",
           "default continuation");

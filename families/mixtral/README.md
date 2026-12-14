@@ -11,6 +11,8 @@ one single-profile engine per rank. Quantized builds also feed one token per
 step. Precision is fp32, fp16 or bf16, batch 1, with
 optional tensor parallelism for unquantized builds.
 
+Raw UTF-8 prefixes are limited to 256 KiB before tokenization. The bundle’s token capacity still applies after formatting.
+
 The public C11 and C++17 SDKs accept raw UTF-8 or an already-tokenized prefix.
 Both return the generated suffix, decoded text and phase timings. Each call
 starts from fresh cache state. A bundle with a recognized chat template can
