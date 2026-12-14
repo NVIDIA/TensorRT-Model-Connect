@@ -347,6 +347,38 @@ void run_unit_tests() {
     const auto large_ids = large_tok.encode(long_unmatched, 4096, false);
     require(!large_ids.empty() && large_ids.back() == next_extra - 1,
             "large added-token matcher must match final added token accurately");
+
+    Json signed_byte_spec = spec;
+    const int signed_plus_id = total_tok;
+    const int lower_hex_id = total_tok + 1;
+    const int signed_minus_id = total_tok + 2;
+    signed_byte_spec["added_tokens"].push_back({{"id", signed_plus_id},
+                                                {"content", "<0x+A>"},
+                                                {"single_word", false},
+                                                {"lstrip", false},
+                                                {"rstrip", false},
+                                                {"normalized", false},
+                                                {"special", false}});
+    signed_byte_spec["added_tokens"].push_back({{"id", lower_hex_id},
+                                                {"content", "<0x0a>"},
+                                                {"single_word", false},
+                                                {"lstrip", false},
+                                                {"rstrip", false},
+                                                {"normalized", false},
+                                                {"special", false}});
+    signed_byte_spec["added_tokens"].push_back({{"id", signed_minus_id},
+                                                {"content", "<0x-A>"},
+                                                {"single_word", false},
+                                                {"lstrip", false},
+                                                {"rstrip", false},
+                                                {"normalized", false},
+                                                {"special", false}});
+    Tokenizer signed_tok(signed_byte_spec.dump(), total_tok + 4, im_start);
+    require(signed_tok.decode({3 + 0x0A}, true) == "\n", "<0x0A> must decode to newline");
+    require(signed_tok.decode({signed_plus_id}, true) == "\n", "<0x+A> must decode to newline");
+    require(signed_tok.decode({lower_hex_id}, true) == "\n", "<0x0a> must decode to newline");
+    require(signed_tok.decode({signed_minus_id}, true) == "<0x-A>",
+            "<0x-A> must remain literal text");
 }
 
 std::string read_file(const std::string& path) {

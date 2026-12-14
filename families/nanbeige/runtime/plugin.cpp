@@ -44,7 +44,7 @@ struct RuntimeConfig {
 
 const internal::ConfigField kFields[] = {
     {"max_new_tokens", internal::ConfigKind::I64, std::nullopt,
-     "Maximum generated tokens (default: min(32, capacity - 1))"},
+     "Maximum generated tokens (default: min(32, capacity - prefix_token_count))"},
 };
 
 std::vector<char> section(const BundleReader& reader, const char* name, std::uint64_t bound) {

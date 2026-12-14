@@ -44,6 +44,13 @@ bool parse_byte_token(std::string_view token, std::uint8_t& out) {
             return 10 + (ch - 'a');
         return -1;
     };
+    if (token[3] == '+') {
+        const int lo = hex_digit(token[4]);
+        if (lo < 0)
+            return false;
+        out = static_cast<std::uint8_t>(lo);
+        return true;
+    }
     const int hi = hex_digit(token[3]);
     const int lo = hex_digit(token[4]);
     if (hi < 0 || lo < 0)

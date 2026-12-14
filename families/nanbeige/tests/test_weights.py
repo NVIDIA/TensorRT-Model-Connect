@@ -2,9 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import sys
 from pathlib import Path
 
+import ml_dtypes
+import numpy as np
 import pytest
+from safetensors.numpy import save_file
 
 from families.nanbeige.config import read_config, tensor_shapes
 from families.nanbeige.weights import load_weights
@@ -33,12 +37,9 @@ def _tiny_cfg(tie: bool = True):
 
 
 def test_load_weights_single_and_sharded(tmp_path: Path) -> None:
-    torch = pytest.importorskip("torch")
-    from safetensors.torch import save_file
-
     cfg = _tiny_cfg(tie=True)
     shapes = tensor_shapes(cfg)
-    tensors = {name: torch.zeros(shape, dtype=torch.bfloat16) for name, shape in shapes.items()}
+    tensors = {name: np.zeros(shape, dtype=ml_dtypes.bfloat16) for name, shape in shapes.items()}
 
     single_dir = tmp_path / "single"
     single_dir.mkdir()
@@ -66,13 +67,10 @@ def test_load_weights_single_and_sharded(tmp_path: Path) -> None:
 
 
 def test_load_weights_rejects_wrong_dtype_and_bad_shard_name(tmp_path: Path) -> None:
-    torch = pytest.importorskip("torch")
-    from safetensors.torch import save_file
-
     cfg = _tiny_cfg(tie=True)
     shapes = tensor_shapes(cfg)
-    tensors = {name: torch.zeros(shape, dtype=torch.bfloat16) for name, shape in shapes.items()}
-    tensors["model.norm.weight"] = torch.zeros(shapes["model.norm.weight"], dtype=torch.float32)
+    tensors = {name: np.zeros(shape, dtype=ml_dtypes.bfloat16) for name, shape in shapes.items()}
+    tensors["model.norm.weight"] = np.zeros(shapes["model.norm.weight"], dtype=np.float32)
 
     bad_dtype_dir = tmp_path / "bad_dtype"
     bad_dtype_dir.mkdir()
@@ -88,3 +86,35 @@ def test_load_weights_rejects_wrong_dtype_and_bad_shard_name(tmp_path: Path) -> 
     )
     with pytest.raises(ValueError, match="Invalid Nanbeige shard filename"):
         load_weights(bad_shard_dir, shapes)
+
+
+def test_builder_loads_weights_and_rope_tables_without_torch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setitem(sys.modules, "torch", None)
+    cfg = _tiny_cfg(tie=True)
+    shapes = tensor_shapes(cfg)
+    tensors = {
+        name: np.full(shape, 1.5, dtype=ml_dtypes.bfloat16) for name, shape in shapes.items()
+    }
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    save_file(tensors, str(ckpt / "model.safetensors"))
+
+    loaded = load_weights(ckpt, shapes)
+    assert np.array_equal(
+        loaded["model.norm.weight"],
+        tensors["model.norm.weight"].view(np.uint16),
+    )
+
+    try:
+        from families.nanbeige.graph import _rope_tables
+    except ModuleNotFoundError as exc:
+        if exc.name == "tensorrt":
+            return
+        raise
+    cos, sin = _rope_tables(cfg)
+    assert cos.shape == (cfg.capacity, cfg.head_dim // 2)
+    assert sin.shape == (cfg.capacity, cfg.head_dim // 2)
+    assert cos.dtype == np.uint16
+    assert sin.dtype == np.uint16

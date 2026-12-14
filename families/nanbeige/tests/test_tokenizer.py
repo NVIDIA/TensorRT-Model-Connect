@@ -174,7 +174,7 @@ def _tokenizer_binary(tmp_path: Path) -> Path:
 
     build_dir = os.environ.get("TRTMC_NATIVE_BUILD_DIR")
     if build_dir:
-        binary = Path(build_dir) / "test_nanbeige_tokenizer"
+        binary = Path(build_dir).resolve() / "test_nanbeige_tokenizer"
         assert binary.is_file(), f"Missing native test_nanbeige_tokenizer binary: {binary}"
         return binary
     compiler = shutil.which("c++")
@@ -184,6 +184,7 @@ def _tokenizer_binary(tmp_path: Path) -> Path:
         [compiler, "-x", "c++", "-E", "-"],
         input="#include <nlohmann/json.hpp>\n",
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
     )
@@ -288,6 +289,7 @@ def test_cpp_tokenizer_handles_equal_model_and_tokenizer_vocab(tmp_path: Path) -
         [str(binary), "--bridge", str(tok_path), str(cases_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
         timeout=60,
     )
@@ -350,6 +352,7 @@ def test_cpp_tokenizer_matches_hf_tokenizers(tmp_path: Path) -> None:
         [str(binary), "--bridge", str(tok_path), str(cases_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
         timeout=60,
     )
@@ -411,6 +414,7 @@ def test_cpp_tokenizer_normalized_precedence_matches_hf(tmp_path: Path) -> None:
         [str(binary), "--bridge", str(tok_path), str(cases_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
         timeout=60,
     )
@@ -418,3 +422,92 @@ def test_cpp_tokenizer_normalized_precedence_matches_hf(tmp_path: Path) -> None:
     for text, entry in zip(prompts, got["encode"], strict=True):
         assert entry["with_special"] == hf.encode(text, add_special_tokens=True).ids
         assert entry["without_special"] == hf.encode(text, add_special_tokens=False).ids
+
+
+def test_tokenizer_binary_resolves_relative_build_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake = tmp_path / "test_nanbeige_tokenizer"
+    fake.write_bytes(b"")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TRTMC_NATIVE_BUILD_DIR", ".")
+    resolved = _tokenizer_binary(tmp_path)
+    assert resolved.is_absolute()
+    assert resolved == fake.resolve()
+
+
+def test_cpp_tokenizer_signed_byte_spellings_match_hf(tmp_path: Path) -> None:
+    from tokenizers import Tokenizer as HfTokenizer
+
+    binary = _tokenizer_binary(tmp_path)
+    spec = copy.deepcopy(_tokenizer())
+    spec["added_tokens"].extend(
+        [
+            {
+                "id": 270,
+                "content": "<0x+A>",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": False,
+            },
+            {
+                "id": 271,
+                "content": "<0x0a>",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": False,
+            },
+            {
+                "id": 272,
+                "content": "<0x-A>",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": False,
+            },
+            {
+                "id": 273,
+                "content": "<0x+0>",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": False,
+            },
+        ]
+    )
+    tok_path = tmp_path / "signed_byte_tokenizer.json"
+    tok_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+    hf = HfTokenizer.from_file(str(tok_path))
+
+    decode_cases = [[3 + 0x0A], [270], [271], [272], [273], [270, 260, 272]]
+    cases_path = tmp_path / "signed_byte_cases.json"
+    cases_path.write_text(
+        json.dumps(
+            {
+                "vocab_size": 512,
+                "bos_token_id": 266,
+                "encode": [],
+                "decode": decode_cases,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    run = subprocess.run(
+        [str(binary), "--bridge", str(tok_path), str(cases_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        timeout=60,
+    )
+    got = json.loads(run.stdout.strip().split("\n")[-1])
+    for ids, entry in zip(decode_cases, got["decode"], strict=True):
+        assert entry["skip"] == hf.decode(ids, skip_special_tokens=True)
+        assert entry["keep"] == hf.decode(ids, skip_special_tokens=False)

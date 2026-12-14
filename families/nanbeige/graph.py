@@ -281,16 +281,9 @@ def _attention(
 
     softmax = net.network.add_softmax(scores)
     softmax.axes = 1 << 4
-    probabilities = softmax.get_output(0)
-    bf16_max = net.scalar(3.38953138e38, 5)
-    bf16_min = net.scalar(-3.38953138e38, 5)
-    v_fp32 = net.binary(
-        net.binary(net.cast(values, trt.float32), bf16_max, trt.ElementWiseOperation.MIN),
-        bf16_min,
-        trt.ElementWiseOperation.MAX,
-    )
-    context = net.matmul(probabilities, v_fp32)
-    return net.reshape(net.cast(context, net.dtype), (1, cfg.heads, -1, head_dim))
+    probabilities = net.cast(softmax.get_output(0), net.dtype)
+    context = net.matmul(probabilities, values)
+    return net.reshape(context, (1, cfg.heads, -1, head_dim))
 
 
 def _rope(
@@ -367,13 +360,15 @@ def _last_row(net: _Network, tensor: trt.ITensor, width: int) -> trt.ITensor:
 
 
 def _rope_tables(cfg: Config) -> tuple[np.ndarray, np.ndarray]:
-    import torch
+    import ml_dtypes
 
-    exponents = torch.arange(0, cfg.head_dim, 2, dtype=torch.int64).float() / float(cfg.head_dim)
-    inverse = 1.0 / (float(cfg.theta) ** exponents)
-    angles = torch.arange(cfg.capacity, dtype=torch.float32)[:, None] * inverse[None, :]
-    cos = angles.cos().to(torch.bfloat16).view(torch.uint16).numpy()
-    sin = angles.sin().to(torch.bfloat16).view(torch.uint16).numpy()
+    exponents = np.arange(0, cfg.head_dim, 2, dtype=np.int64).astype(np.float32) / np.float32(
+        cfg.head_dim
+    )
+    inverse = (np.float32(1.0) / (np.float32(cfg.theta) ** exponents)).astype(np.float32)
+    angles = np.arange(cfg.capacity, dtype=np.float32)[:, None] * inverse[None, :]
+    cos = np.cos(angles).astype(ml_dtypes.bfloat16).view(np.uint16)
+    sin = np.sin(angles).astype(ml_dtypes.bfloat16).view(np.uint16)
     return np.ascontiguousarray(cos), np.ascontiguousarray(sin)
 
 

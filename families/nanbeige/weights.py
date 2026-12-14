@@ -24,9 +24,11 @@ def validate_shard(reader, shapes: dict[str, tuple[int, ...]]) -> None:
 
 
 def load_weights(directory: Path, shapes: dict[str, tuple[int, ...]]) -> dict:
-    import torch
+    import ml_dtypes
+    import numpy as np
     from safetensors import safe_open
 
+    bf16_dtype = np.dtype(ml_dtypes.bfloat16)
     single = directory / "model.safetensors"
     index = directory / "model.safetensors.index.json"
     if single.is_file() and not index.exists():
@@ -43,7 +45,7 @@ def load_weights(directory: Path, shapes: dict[str, tuple[int, ...]]) -> dict:
 
     with ExitStack() as stack:
         readers = {
-            name: stack.enter_context(safe_open(directory / name, framework="pt", device="cpu"))
+            name: stack.enter_context(safe_open(directory / name, framework="numpy"))
             for name in shards
         }
         for name, reader in readers.items():
@@ -53,5 +55,7 @@ def load_weights(directory: Path, shapes: dict[str, tuple[int, ...]]) -> dict:
         for name, tensors in shards.items():
             for tensor in tensors:
                 loaded = readers[name].get_tensor(tensor)
-                weights[tensor] = loaded.view(torch.uint16).numpy()
+                if loaded.dtype != bf16_dtype:
+                    raise ValueError(f"Nanbeige tensor {tensor} must load as BF16")
+                weights[tensor] = np.ascontiguousarray(loaded.view(np.uint16))
         return weights

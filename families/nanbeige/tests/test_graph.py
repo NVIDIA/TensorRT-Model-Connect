@@ -187,7 +187,9 @@ def test_tiny_trt_multichunk_prefill_and_max_cache_extent_matches_pytorch(monkey
     def rel_l2(got: np.ndarray, expected: np.ndarray) -> float:
         return float(np.linalg.norm(got - expected) / max(float(np.linalg.norm(expected)), 1e-12))
 
-    def assert_engine_matches(plan: bytes, all_rows: bool) -> None:
+    rel_l2_limit = 0.08
+
+    def run_engine(plan: bytes, all_rows: bool) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
         runtime = trt.Runtime(trt.Logger(trt.Logger.ERROR))
         engine = runtime.deserialize_cuda_engine(plan)
         assert engine is not None
@@ -248,12 +250,16 @@ def test_tiny_trt_multichunk_prefill_and_max_cache_extent_matches_pytorch(monkey
             assert np.all(np.isfinite(out))
             return out
 
-        # Multi-chunk prefill: 64 + 4 = 68 tokens (> PREFILL_CHUNK), then 4 decode steps to 72.
-        # BF16-vs-FP32 bound across 4 looped layers; the negative control below verifies that
-        # +/-1 TensorRT causal-mask mutations are rejected by this exact bound.
-        rel_l2_limit = 0.08
         out_c0 = run_step(prefill_ctx, tokens[:PREFILL_CHUNK], 0)
         out_c1 = run_step(prefill_ctx, tokens[PREFILL_CHUNK : PREFILL_CHUNK + 4], PREFILL_CHUNK)
+        decode_outs = [
+            run_step(decode_ctx, tokens[pos : pos + 1], pos)[0]
+            for pos in range(PREFILL_CHUNK + 4, capacity)
+        ]
+        return out_c0, out_c1, decode_outs
+
+    def assert_engine_matches(plan: bytes, all_rows: bool) -> None:
+        out_c0, out_c1, decode_outs = run_engine(plan, all_rows=all_rows)
         if all_rows:
             for row in range(PREFILL_CHUNK):
                 assert rel_l2(out_c0[row], ref_logits[row]) < rel_l2_limit
@@ -262,8 +268,8 @@ def test_tiny_trt_multichunk_prefill_and_max_cache_extent_matches_pytorch(monkey
         else:
             assert rel_l2(out_c0[0], ref_logits[PREFILL_CHUNK - 1]) < rel_l2_limit
             assert rel_l2(out_c1[0], ref_logits[PREFILL_CHUNK + 3]) < rel_l2_limit
-        for pos in range(PREFILL_CHUNK + 4, capacity):
-            out_dec = run_step(decode_ctx, tokens[pos : pos + 1], pos)[0]
+        for offset, out_dec in enumerate(decode_outs):
+            pos = PREFILL_CHUNK + 4 + offset
             assert rel_l2(out_dec, ref_logits[pos]) < rel_l2_limit
             assert int(np.argmax(out_dec)) == int(np.argmax(ref_logits[pos]))
 
@@ -274,7 +280,8 @@ def test_tiny_trt_multichunk_prefill_and_max_cache_extent_matches_pytorch(monkey
     monkeypatch.setattr(graph_mod, "_last_row", lambda net, tensor, width: tensor)
     assert_engine_matches(build_engine(cfg, weights_u16, verbose=False), all_rows=True)
 
-    # 3. Negative control: the exact same oracle rejects TensorRT engines with +/-1 causal mask shift.
+    # 3. Negative control: shifted TensorRT plans must execute cleanly with finite logits and
+    # exceed the shared rel_l2_limit on at least one prefill row.
     def make_shifted_masks(shift: int):
         def _shifted(net, token_id, cache_write_indices, key_value_lengths, key_positions):
             network = net.network
@@ -312,5 +319,86 @@ def test_tiny_trt_multichunk_prefill_and_max_cache_extent_matches_pytorch(monkey
         with monkeypatch.context() as mp:
             mp.setattr(graph_mod, "_attention_masks", make_shifted_masks(shift))
             bad_plan = build_engine(cfg, weights_u16, verbose=False)
-        with pytest.raises(AssertionError):
-            assert_engine_matches(bad_plan, all_rows=True)
+        bad_c0, bad_c1, _ = run_engine(bad_plan, all_rows=True)
+        prefill_errors = [rel_l2(bad_c0[row], ref_logits[row]) for row in range(PREFILL_CHUNK)]
+        prefill_errors.extend(
+            rel_l2(bad_c1[row], ref_logits[PREFILL_CHUNK + row]) for row in range(4)
+        )
+        assert max(prefill_errors) >= rel_l2_limit
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_attention_rounds_softmax_probabilities_to_bf16_before_value_matmul() -> None:
+    import ml_dtypes
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    trt = pytest.importorskip("tensorrt")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device not available")
+
+    from families.nanbeige.config import read_config
+    from families.nanbeige.graph import _attention, _Network
+
+    cfg = read_config(
+        {
+            "model_type": "nanbeige",
+            "architectures": ["NanbeigeForCausalLM"],
+            "hidden_size": 4,
+            "intermediate_size": 8,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "head_dim": 4,
+            "num_hidden_layers": 1,
+            "num_loops": 1,
+            "vocab_size": 16,
+            "max_position_embeddings": 16,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+        },
+        16,
+    )
+    builder = trt.Builder(trt.Logger(trt.Logger.ERROR))
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    settings = builder.create_builder_config()
+    settings.clear_flag(trt.BuilderFlag.TF32)
+    net = _Network(network)
+
+    q_in = network.add_input("q", trt.bfloat16, (1, 1, 1, 4))
+    k_in = network.add_input("k", trt.bfloat16, (1, 1, 3, 4))
+    v_in = network.add_input("v", trt.bfloat16, (1, 1, 3, 4))
+    mask_in = network.add_input("mask", trt.bool, (1, 1, 1, 1, 3))
+    rows_in = network.add_input("rows", trt.bool, (1, 1, 1, 3, 1))
+    out = _attention(net, cfg, q_in, k_in, v_in, (mask_in, rows_in))
+    out.name = "context"
+    network.mark_output(out)
+
+    plan = builder.build_serialized_network(network, settings)
+    assert plan is not None
+    runtime = trt.Runtime(trt.Logger(trt.Logger.ERROR))
+    engine = runtime.deserialize_cuda_engine(bytes(plan))
+    assert engine is not None
+    ctx = engine.create_execution_context()
+
+    stream = torch.cuda.current_stream()
+    q_gpu = torch.zeros((1, 1, 1, 4), dtype=torch.bfloat16, device="cuda")
+    k_gpu = torch.zeros((1, 1, 3, 4), dtype=torch.bfloat16, device="cuda")
+    v_host = np.zeros((1, 1, 3, 4), dtype=ml_dtypes.bfloat16)
+    v_host[0, 0, :, 0] = np.array([1.0, 1.0, 0.5], dtype=ml_dtypes.bfloat16)
+    v_gpu = torch.from_numpy(v_host.view(np.uint16)).view(torch.bfloat16).to("cuda")
+    mask_gpu = torch.ones((1, 1, 1, 1, 3), dtype=torch.bool, device="cuda")
+    rows_gpu = torch.ones((1, 1, 1, 3, 1), dtype=torch.bool, device="cuda")
+    out_gpu = torch.empty((1, 1, 1, 4), dtype=torch.bfloat16, device="cuda")
+
+    assert ctx.set_tensor_address("q", q_gpu.data_ptr())
+    assert ctx.set_tensor_address("k", k_gpu.data_ptr())
+    assert ctx.set_tensor_address("v", v_gpu.data_ptr())
+    assert ctx.set_tensor_address("mask", mask_gpu.data_ptr())
+    assert ctx.set_tensor_address("rows", rows_gpu.data_ptr())
+    assert ctx.set_tensor_address("context", out_gpu.data_ptr())
+    assert ctx.execute_async_v3(stream.cuda_stream)
+    stream.synchronize()
+
+    got = float(out_gpu[0, 0, 0, 0].float().item())
+    assert got == 0.8359375, f"Expected BF16-rounded softmax*V result 0.8359375, got {got}"

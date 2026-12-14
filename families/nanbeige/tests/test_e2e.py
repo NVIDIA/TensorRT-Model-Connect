@@ -18,47 +18,6 @@ MANIFEST = json.loads((ROOT / "manifests/nanbeige4.3-3b.json").read_text(encodin
 CASE = MANIFEST["testcases"][0]
 
 
-def _manifest_aliases_for_case(mod, item_path: Path, case: str) -> set[str]:
-    names: set[str] = set()
-    candidates: list[dict] = []
-    single = getattr(mod, "MANIFEST", None)
-    if isinstance(single, dict):
-        candidates.append(single)
-    many = getattr(mod, "MANIFESTS", None)
-    if isinstance(many, dict):
-        candidates.extend(v for v in many.values() if isinstance(v, dict))
-    elif isinstance(many, (list, tuple)):
-        candidates.extend(v for v in many if isinstance(v, dict))
-    cases_map = getattr(mod, "CASES", None)
-    if isinstance(cases_map, dict) and case in cases_map:
-        entry = cases_map[case]
-        if isinstance(entry, dict):
-            candidates.append(entry)
-        elif isinstance(entry, (list, tuple)):
-            for part in entry:
-                if isinstance(part, dict) and ("family" in part or "name" in part):
-                    candidates.append(part)
-    manifests_dir = item_path.parent / "manifests"
-    if manifests_dir.is_dir():
-        for mf_path in manifests_dir.glob("*.json"):
-            try:
-                loaded = json.loads(mf_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(loaded, dict):
-                candidates.append(loaded)
-    for manifest in candidates:
-        tcs = manifest.get("testcases")
-        if isinstance(tcs, (list, tuple)):
-            tc_names = {str(tc["name"]) for tc in tcs if isinstance(tc, dict) and "name" in tc}
-            if tc_names and case not in tc_names:
-                continue
-        for key in ("family", "name"):
-            if key in manifest:
-                names.add(str(manifest[key]))
-    return names
-
-
 def _selected_e2e_cases(items, model_filters: set[str], testcase_filters: set[str]) -> set[str]:
     matched: set[str] = set()
     for item in items:
@@ -72,14 +31,14 @@ def _selected_e2e_cases(items, model_filters: set[str], testcase_filters: set[st
             continue
         if model_filters:
             item_path = Path(str(getattr(item, "path", "")))
-            names = {case} | _manifest_aliases_for_case(
-                getattr(item, "module", None), item_path, case
-            )
+            names = {case}
             parts = item_path.parts
             if "families" in parts:
                 idx = parts.index("families")
                 if idx + 1 < len(parts):
                     names.add(parts[idx + 1])
+            if case == CASE["name"]:
+                names.update({MANIFEST["family"], MANIFEST["name"]})
             if not (model_filters & names):
                 continue
         matched.add(case)
@@ -109,7 +68,8 @@ def _require_selected(case_name: str, request) -> None:
         )
     if not model_filters and not testcase_filters and os.environ.get("TRTMC_E2E") != "1":
         pytest.skip("Nanbeige E2E has no explicit selection")
-    if model_filters and not model_filters & {MANIFEST["family"], MANIFEST["name"], case_name}:
+    own_ids = {MANIFEST["family"], MANIFEST["name"], case_name}
+    if model_filters and not model_filters & own_ids:
         pytest.skip(f"{case_name} was not selected")
     if testcase_filters and case_name not in testcase_filters:
         if not _selected_e2e_cases(request.session.items, model_filters, testcase_filters):
@@ -117,6 +77,32 @@ def _require_selected(case_name: str, request) -> None:
                 f"Requested testcase does not match any selected E2E case: {testcase_filters}"
             )
         pytest.skip(f"{case_name} was not selected")
+
+
+def _is_complete_snapshot(candidate: Path) -> bool:
+    from families.nanbeige.weights import SHARD_NAME
+
+    if not ((candidate / "config.json").is_file() and (candidate / "tokenizer.json").is_file()):
+        return False
+    single = candidate / "model.safetensors"
+    index = candidate / "model.safetensors.index.json"
+    if single.is_file() and not index.exists():
+        return True
+    if not index.is_file():
+        return False
+    try:
+        mapping = json.loads(index.read_text(encoding="utf-8")).get("weight_map")
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not isinstance(mapping, dict) or not mapping:
+        return False
+    shard_names = set(mapping.values())
+    return all(
+        isinstance(name, str)
+        and SHARD_NAME.fullmatch(name) is not None
+        and (candidate / name).is_file()
+        for name in shard_names
+    )
 
 
 def _resolve_checkpoint() -> Path:
@@ -129,7 +115,7 @@ def _resolve_checkpoint() -> Path:
     cache_roots.append(Path.home() / ".cache/huggingface/hub")
     for root in cache_roots:
         candidate = root / repo_dir / "snapshots" / MANIFEST["hf_revision"]
-        if (candidate / "config.json").is_file() and (candidate / "tokenizer.json").is_file():
+        if _is_complete_snapshot(candidate):
             return candidate
 
     from huggingface_hub import snapshot_download
@@ -146,13 +132,20 @@ def _resolve_checkpoint() -> Path:
 def _native_dir() -> Path:
     raw = os.environ.get("TRTMC_NATIVE_BUILD_DIR") or os.environ.get("TRTMC_RUNTIME_ROOT")
     assert raw, "selected Nanbeige E2E requires TRTMC_NATIVE_BUILD_DIR or TRTMC_RUNTIME_ROOT"
-    build_dir = Path(raw)
+    build_dir = Path(raw).resolve()
     assert build_dir.is_dir(), build_dir
     return build_dir
 
 
 def _run_json(command: list[str]) -> dict:
-    run = subprocess.run(command, capture_output=True, text=True, timeout=1800, check=False)
+    run = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=1800,
+        check=False,
+    )
     assert run.returncode == 0, run.stderr + run.stdout
     return json.loads(run.stdout.strip().split("\n")[-1])
 
@@ -500,6 +493,53 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         native_cli = _run_json(cli_cmd)
         record_evidence("commands", {"argv": cli_cmd})
 
+        cpp_lim1_cmd = [
+            str(consumer_cpp),
+            str(bundle),
+            str(runtime),
+            "text",
+            prompt,
+            "max_new_tokens=1",
+        ]
+        native_cpp_lim1 = _run_json(cpp_lim1_cmd)
+        record_evidence("commands", {"argv": cpp_lim1_cmd})
+
+        c_lim1_cmd = [
+            str(consumer_c),
+            str(bundle),
+            str(runtime),
+            "text",
+            prompt,
+            "max_new_tokens=1",
+        ]
+        native_c_lim1 = _run_json(c_lim1_cmd)
+        record_evidence("commands", {"argv": c_lim1_cmd})
+
+        c_tok_lim1_cmd = [
+            str(consumer_c),
+            str(bundle),
+            str(runtime),
+            "tokens",
+            str(token_file),
+            "max_new_tokens=1",
+        ]
+        native_c_tokens_lim1 = _run_json(c_tok_lim1_cmd)
+        record_evidence("commands", {"argv": c_tok_lim1_cmd})
+
+        cli_lim1_cmd = [
+            str(cli_binary),
+            "run",
+            str(bundle),
+            "--runtime-root",
+            str(runtime),
+            "--prompt",
+            prompt,
+            "--max-new-tokens",
+            "1",
+        ]
+        native_cli_lim1 = _run_json(cli_lim1_cmd)
+        record_evidence("commands", {"argv": cli_lim1_cmd})
+
     native_ids = native_cpp["token_ids"]
     native_text = native_cpp["text"]
     record_evidence("native", native_cpp)
@@ -558,6 +598,26 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     from tokenizers import Tokenizer as HfTokenizer
 
     raw_tok = HfTokenizer.from_file(str(directory / "tokenizer.json"))
+    ref_first_ids = reference_ids[:1]
+    ref_first_text = raw_tok.decode(ref_first_ids, skip_special_tokens=True)
+    lim1_path = tmp_path / "native_limit1.json"
+    ref_lim1_path = tmp_path / "reference_limit1.json"
+    lim1_path.write_text(
+        json.dumps(
+            {
+                "cpp_sdk": native_cpp_lim1,
+                "c_sdk_text": native_c_lim1,
+                "c_sdk_tokens": native_c_tokens_lim1,
+                "cli": native_cli_lim1,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    ref_lim1_path.write_text(
+        json.dumps({"token_ids": ref_first_ids, "text": ref_first_text}, ensure_ascii=False),
+        encoding="utf-8",
+    )
     norm_ref = _answer_before_eos(raw_tok, reference_ids, eos_id)
     norm_native = _answer_before_eos(raw_tok, native_ids, eos_id)
     norm_long_ref = _answer_before_eos(raw_tok, long_ref_ids, eos_id)
@@ -735,7 +795,83 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         },
     )
 
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Pre-EOS generation limit (max_new_tokens=1) across SDKs and CLI",
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": lim1_path,
+            "reference": ref_lim1_path,
+            "checks": [
+                {
+                    "label": "C++ SDK stops at max_new_tokens=1 before EOS",
+                    "name": "cpp_sdk_limit1",
+                    "scope": "independent_reference",
+                    "actual": int(
+                        native_cpp_lim1["token_ids"] == ref_first_ids
+                        and native_cpp_lim1["text"] == ref_first_text
+                    ),
+                    "operator": "==",
+                    "expected": 1,
+                    "passed": (
+                        native_cpp_lim1["token_ids"] == ref_first_ids
+                        and native_cpp_lim1["text"] == ref_first_text
+                    ),
+                },
+                {
+                    "label": "C SDK text prefix stops at max_new_tokens=1 before EOS",
+                    "name": "c_sdk_text_limit1",
+                    "scope": "independent_reference",
+                    "actual": int(
+                        native_c_lim1["token_ids"] == ref_first_ids
+                        and native_c_lim1["text"] == ref_first_text
+                    ),
+                    "operator": "==",
+                    "expected": 1,
+                    "passed": (
+                        native_c_lim1["token_ids"] == ref_first_ids
+                        and native_c_lim1["text"] == ref_first_text
+                    ),
+                },
+                {
+                    "label": "C SDK token-ID prefix stops at max_new_tokens=1 before EOS",
+                    "name": "c_sdk_tokens_limit1",
+                    "scope": "independent_reference",
+                    "actual": int(
+                        native_c_tokens_lim1["token_ids"] == ref_first_ids
+                        and native_c_tokens_lim1["text"] == ref_first_text
+                    ),
+                    "operator": "==",
+                    "expected": 1,
+                    "passed": (
+                        native_c_tokens_lim1["token_ids"] == ref_first_ids
+                        and native_c_tokens_lim1["text"] == ref_first_text
+                    ),
+                },
+                {
+                    "label": "Native CLI stops at max_new_tokens=1 before EOS",
+                    "name": "cli_limit1",
+                    "scope": "independent_reference",
+                    "actual": int(
+                        native_cli_lim1["token_ids"] == ref_first_ids
+                        and native_cli_lim1["text"] == ref_first_text
+                    ),
+                    "operator": "==",
+                    "expected": 1,
+                    "passed": (
+                        native_cli_lim1["token_ids"] == ref_first_ids
+                        and native_cli_lim1["text"] == ref_first_text
+                    ),
+                },
+            ],
+        },
+    )
+
     with evidence_stage("comparison"):
+        assert len(reference_ids) >= 2, (
+            f"Expected at least 2 reference tokens so max_new_tokens=1 stops before EOS: {reference_ids}"
+        )
         assert norm_ref == expected_answer, f"Unexpected reference answer: {reference_text!r}"
         assert norm_native == expected_answer, f"Unexpected native answer: {native_text!r}"
         assert native_ids == reference_ids
@@ -746,6 +882,14 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         assert native_c_tokens["text"] == reference_text
         assert native_cli["token_ids"] == reference_ids
         assert native_cli["text"] == reference_text
+        assert native_cpp_lim1["token_ids"] == ref_first_ids
+        assert native_cpp_lim1["text"] == ref_first_text
+        assert native_c_lim1["token_ids"] == ref_first_ids
+        assert native_c_lim1["text"] == ref_first_text
+        assert native_c_tokens_lim1["token_ids"] == ref_first_ids
+        assert native_c_tokens_lim1["text"] == ref_first_text
+        assert native_cli_lim1["token_ids"] == ref_first_ids
+        assert native_cli_lim1["text"] == ref_first_text
         assert norm_long_ref == expected_answer, f"Unexpected long reference: {long_ref_text!r}"
         assert norm_long_native == expected_answer, (
             f"Unexpected long native: {native_cpp_long['text']!r}"

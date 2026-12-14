@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from pathlib import Path
+
+import pytest
+
 from families.nanbeige import support as nanbeige_support
 from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
 
@@ -49,13 +53,11 @@ def test_e2e_require_selected_checks_model_and_testcase_intersection() -> None:
 
     from families.nanbeige.tests import test_e2e
 
-    def _item(family: str, case_name: str, manifest_name: str | None = None):
-        manifest = {"family": family, "name": manifest_name or case_name}
+    def _item(family: str, case_name: str):
         return SimpleNamespace(
             originalname="test_nanbeige_e2e" if family == "nanbeige" else f"test_{family}_e2e",
             callspec=SimpleNamespace(params={"case_name": case_name}),
             path=Path(f"families/{family}/tests/test_e2e.py"),
-            module=SimpleNamespace(MANIFEST=manifest),
         )
 
     def _request(models: tuple[str, ...], testcases: tuple[str, ...], items: list):
@@ -69,41 +71,18 @@ def test_e2e_require_selected_checks_model_and_testcase_intersection() -> None:
             session=SimpleNamespace(items=items),
         )
 
-    bigbird_item = SimpleNamespace(
-        originalname="test_bigbird_e2e",
-        callspec=SimpleNamespace(params={"case_name": "bigbird-roberta-base-short"}),
-        path=Path("families/bigbird/tests/test_e2e.py"),
-        module=SimpleNamespace(
-            MANIFESTS=[
-                {
-                    "family": "bigbird",
-                    "name": "bigbird-roberta-base",
-                    "testcases": [{"name": "bigbird-roberta-base-short"}],
-                }
-            ]
-        ),
-    )
-    bert_case_index_item = SimpleNamespace(
-        originalname="test_bert_e2e",
-        callspec=SimpleNamespace(params={"case_name": "multilingual-e5-small-query-en"}),
-        path=Path("families/bert/tests/test_e2e.py"),
-        module=SimpleNamespace(
-            CASES={
-                "multilingual-e5-small-query-en": (
-                    Path("families/bert/tests/manifests/multilingual-e5-small.json"),
-                    {"family": "bert", "name": "multilingual-e5-small"},
-                    {"name": "multilingual-e5-small-query-en"},
-                )
-            }
-        ),
-    )
     items = [
-        _item("nanbeige", "nanbeige4.3-3b", "nanbeige4.3-3b"),
-        _item("llama", "llama3-case", "llama3"),
-        _item("qwen", "qwen-case", "qwen"),
-        bigbird_item,
-        bert_case_index_item,
+        _item("nanbeige", "nanbeige4.3-3b"),
+        _item("llama", "llama3-case"),
+        _item("qwen", "qwen-case"),
     ]
+
+    # Unknown testcase fails cleanly.
+    with pytest.raises(pytest.fail.Exception):
+        test_e2e._require_selected(
+            "nanbeige4.3-3b",
+            _request((), ("unknown-case",), items),
+        )
 
     # Excluded family's testcase must FAIL even when multiple --e2e-model values are given.
     with pytest.raises(pytest.fail.Exception):
@@ -112,29 +91,18 @@ def test_e2e_require_selected_checks_model_and_testcase_intersection() -> None:
             _request(("nanbeige,llama",), ("qwen-case",), items),
         )
 
-    # Testcase belonging to another INCLUDED family skips cleanly.
+    # Testcase belonging to another INCLUDED family skips cleanly without reading sibling modules.
     with pytest.raises(pytest.skip.Exception):
         test_e2e._require_selected(
             "nanbeige4.3-3b",
             _request(("nanbeige,llama",), ("llama3-case",), items),
         )
 
-    # Testcase selected via a distinct MANIFESTS alias in another family skips cleanly.
+    # Testcase selected by name alone (no --e2e-model) skips Nanbeige cleanly.
     with pytest.raises(pytest.skip.Exception):
         test_e2e._require_selected(
             "nanbeige4.3-3b",
-            _request(("nanbeige,bigbird-roberta-base",), ("bigbird-roberta-base-short",), items),
-        )
-
-    # Testcase selected via a BERT-style CASES case-index alias skips cleanly.
-    with pytest.raises(pytest.skip.Exception):
-        test_e2e._require_selected(
-            "nanbeige4.3-3b",
-            _request(
-                ("nanbeige,multilingual-e5-small",),
-                ("multilingual-e5-small-query-en",),
-                items,
-            ),
+            _request((), ("llama3-case",), items),
         )
 
     # Matching model and testcase passes without skipping or failing.
@@ -142,6 +110,53 @@ def test_e2e_require_selected_checks_model_and_testcase_intersection() -> None:
         "nanbeige4.3-3b",
         _request(("nanbeige,llama",), ("nanbeige4.3-3b",), items),
     )
+
+
+def test_resolve_checkpoint_skips_incomplete_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+
+    from families.nanbeige.tests import test_e2e
+
+    repo_dir = "models--" + test_e2e.MANIFEST["hf_id"].replace("/", "--")
+    rev = test_e2e.MANIFEST["hf_revision"]
+
+    partial_hub = tmp_path / "partial_hub"
+    partial_snap = partial_hub / repo_dir / "snapshots" / rev
+    partial_snap.mkdir(parents=True)
+    (partial_snap / "config.json").write_text("{}", encoding="utf-8")
+    (partial_snap / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    complete_home = tmp_path / "complete_home"
+    complete_snap = complete_home / "hub" / repo_dir / "snapshots" / rev
+    complete_snap.mkdir(parents=True)
+    (complete_snap / "config.json").write_text("{}", encoding="utf-8")
+    (complete_snap / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (complete_snap / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model-00001-of-00002.safetensors"}}),
+        encoding="utf-8",
+    )
+    (complete_snap / "model-00001-of-00002.safetensors").write_bytes(b"")
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(partial_hub))
+    monkeypatch.setenv("HF_HOME", str(complete_home))
+    assert test_e2e._resolve_checkpoint() == complete_snap
+
+    # Also skip an indexed snapshot that is missing a referenced shard.
+    (partial_snap / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "w1": "model-00001-of-00002.safetensors",
+                    "w2": "model-00002-of-00002.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (partial_snap / "model-00001-of-00002.safetensors").write_bytes(b"")
+    assert test_e2e._resolve_checkpoint() == complete_snap
 
 
 def test_reference_padding_logits_mask_excludes_unused_rows() -> None:
