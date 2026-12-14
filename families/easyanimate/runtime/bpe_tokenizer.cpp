@@ -415,6 +415,10 @@ inline bool try_prefix_run(char32_t cp, const char*& p, const char* end, const c
         return true;
     }
     if (!is_whitespace(next_cp)) {
+        if (variant == Variant::kQwen3 && cp != ' ') {
+            p = after_prefix;
+            return false;
+        }
         scan_others(p, end);
         if (variant == Variant::kQwen3)
             scan_newlines(p, end);

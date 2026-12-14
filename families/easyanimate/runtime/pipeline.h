@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "families/easyanimate/runtime/sampling.h"
 #include "families/easyanimate/runtime/tokenizer.h"
 #include "trtmc/internal/model.h"
 #include "trtmc/internal/video.h"
@@ -12,9 +13,6 @@
 
 #include <memory>
 namespace trtmc::easyanimate {
-struct ScheduleStep {
-    float time{}, delta{};
-};
 struct RuntimeConfig {
     int height{}, width{}, latent_channels{}, latent_side{}, text_tokens{}, text_width{},
         pad_token_id{};

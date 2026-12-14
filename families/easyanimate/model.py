@@ -67,6 +67,8 @@ def build(request, writer):
     if (
         not isinstance(pipeline.scheduler, FlowMatchEulerDiscreteScheduler)
         or not pipeline.scheduler.config.use_dynamic_shifting
+        or pipeline.scheduler.config.num_train_timesteps != 1000
+        or pipeline.scheduler.config.get("invert_sigmas", False)
         or pipeline.scheduler.config.get("stochastic_sampling", False)
     ):
         raise NotImplementedError("easyanimate requires deterministic dynamically shifted flow Euler sampling")

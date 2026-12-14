@@ -25,7 +25,13 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     config.text_width = j.at("text_width");
     config.prompt_prefix = j.at("prompt_prefix");
     config.prompt_suffix = j.at("prompt_suffix");
-    config.pad_token_id = j.at("pad_token_id");
+    const auto& padding = j.at("pad_token_id");
+    if (!padding.is_number_integer())
+        throw std::invalid_argument("easyanimate pad_token_id must be an integer");
+    const auto padding_id = padding.get<std::int64_t>();
+    if (padding_id < 0 || padding_id >= 152064)
+        throw std::invalid_argument("easyanimate pad_token_id is outside the text vocabulary");
+    config.pad_token_id = static_cast<int>(padding_id);
     const auto& schedules = j.at("schedules");
     config.schedules.resize(schedules.size());
     for (size_t count = 1; count < schedules.size(); ++count) {

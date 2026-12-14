@@ -19,13 +19,14 @@ const std::array<internal::ConfigField, 3> fields{
       "Classifier-free guidance; at most one disables it"},
      {"seed", internal::ConfigKind::I64, int64_t{0},
       "Portable Gaussian initialization seed; replay supplies initial noise directly"}}};
-std::vector<float> output(const TensorMap& values, const char* key, size_t count) {
+std::vector<float> output(const TensorMap& values, const char* key,
+                          const std::vector<int64_t>& shape) {
     const auto found = values.find(key);
     if (found == values.end() || !found->second.data || found->second.dtype != DType::kFloat32 ||
-        found->second.numel() != count)
+        found->second.shape != shape)
         throw std::runtime_error("easyanimate invalid component output");
     const auto* p = static_cast<const float*>(found->second.data);
-    std::vector<float> result(p, p + count);
+    std::vector<float> result(p, p + found->second.numel());
     for (float value : result)
         if (!std::isfinite(value))
             throw std::runtime_error("easyanimate nonfinite component output");
@@ -43,14 +44,8 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> text, std::unique_ptr<ITrtModule>
         config_.text_width != 3584 || config_.schedules.size() != 1001)
         throw std::invalid_argument(
             "easyanimate requires its published components and fixed video profile");
-    for (size_t count = 1; count < config_.schedules.size(); ++count) {
-        if (config_.schedules[count].size() != count)
-            throw std::invalid_argument("easyanimate schedule length is invalid");
-        for (const auto& step : config_.schedules[count])
-            if (!std::isfinite(step.time) || step.time < 0 || step.time > 1000 ||
-                !std::isfinite(step.delta) || step.delta >= 0)
-                throw std::invalid_argument("easyanimate schedule coefficients are invalid");
-    }
+    for (size_t count = 1; count < config_.schedules.size(); ++count)
+        validate_schedule(config_.schedules[count], count);
 }
 std::vector<internal::TaskInstance> Pipeline::task_bindings() {
     return {internal::bind<internal::ITextToVideo>(*this, {fields.data(), fields.size()})};
@@ -111,7 +106,7 @@ internal::VideoResult Pipeline::run(const internal::TextToVideoRequest& request,
         mask.resize(256, 0);
         return output(text_->forward({{"input_ids", {ids.data(), {1, 256}, DType::kInt32}},
                                       {"attention_mask", {mask.data(), {1, 256}, DType::kInt32}}}),
-                      "conditioning", 256 * 3584);
+                      "conditioning", {1, 256, 3584});
     };
     auto condition = encode(request.prompt);
     auto negative = guidance > 1 ? encode("") : std::vector<float>();
@@ -123,7 +118,7 @@ internal::VideoResult Pipeline::run(const internal::TextToVideoRequest& request,
                     {{"sample", {latents.data(), {1, 16, 3, 32, 32}, DType::kFloat32}},
                      {"conditioning", {embedding.data(), {1, 256, 3584}, DType::kFloat32}},
                      {"timestep", {&time, {1}, DType::kFloat32}}}),
-                "prediction", latents.size());
+                "prediction", {1, 16, 3, 32, 32});
         };
         auto prediction = predict(condition);
         if (guidance > 1) {
@@ -141,7 +136,7 @@ internal::VideoResult Pipeline::run(const internal::TextToVideoRequest& request,
     result.frames.num_frames = 9;
     result.frames.pixels = output(
         decoder_->forward({{"latents", {latents.data(), {1, 16, 3, 32, 32}, DType::kFloat32}}}),
-        "video", 9 * 256 * 256 * 3);
+        "video", {1, 9, 256, 256, 3});
     return result;
 }
 } // namespace trtmc::easyanimate
