@@ -241,7 +241,7 @@ def resolve_task_case(
             "series_to_quantile_forecast", "series_to_point_and_quantile_forecast",
             "series_to_regression_distribution", "series_to_regression_values", "image_to_metric_geometry",
             "image_to_boxes", "molecular_document_to_structure",
-            "image_state_action_queue",
+            "image_state_action_queue", "audio_to_codec_tokens",
             "text_to_audio", "text_to_speech", "streaming_text_to_speech",
             "speech_to_speech_response", "speech_transcription", "speech_translation",
             "streaming_speech_transcription",
@@ -250,8 +250,14 @@ def resolve_task_case(
         if not isinstance(testcase["config"], Mapping):
             raise BenchmarkError("testcase config must be an object")
         request["config"] = dict(testcase["config"])
-    if task in _SEMANTIC_REMAINING:
+    if task in _SEMANTIC_REMAINING or task == "audio_to_codec_tokens":
         _check_semantic_duplicates(request)
+    if task == "audio_to_codec_tokens":
+        if "config" in _inputs(testcase):
+            raise BenchmarkError("family Config belongs in testcase.config, not inputs.config")
+        count = request.get("num_codebooks", request.get("config", {}).get("num_codebooks", _MISSING))
+        if count is not _MISSING and (type(count) is not int or not -(1 << 63) <= count < (1 << 63)):
+            raise BenchmarkError("num_codebooks must be a signed 64-bit integer")
     sources = {name: _MANIFEST for name in request}
     if task == "molecular_document_to_structure":
         if _explicit(testcase, "input_encoding", "encoding") is _MISSING:
@@ -672,7 +678,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             req["audio_path"] = str(_asset(audio, root))
         codebooks = _explicit(case, "num_codebooks", "codebooks")
         if codebooks is not _MISSING:
-            req["num_codebooks"] = int(codebooks)
+            req["num_codebooks"] = codebooks if task == "audio_to_codec_tokens" else int(codebooks)
         return req
     if task == "document_encoding":
         token_ids = _explicit(case, "token_ids")

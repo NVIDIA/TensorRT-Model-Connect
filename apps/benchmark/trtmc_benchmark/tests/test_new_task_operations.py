@@ -141,3 +141,22 @@ def test_pose_refinement_requests_carry_the_catalog_controls(tmp_path):
     resolved = resolve_task_case("pose_hypothesis_refinement", case, tmp_path)
     assert resolved.operation == "refine_pose"
     assert resolved.request == {"hypothesis_count": 3, "refinement_iterations": 2, "mesh_diameter_meters": 0.18}
+
+
+@pytest.mark.parametrize("count", [True, False, 2.9, "2", None, 2**63])
+@pytest.mark.parametrize("nested", [False, True])
+def test_codec_task_requires_an_integer_codebook_count(tmp_path, count, nested):
+    control = {"num_codebooks": count}
+    case = {"config": control} if nested else control
+    with pytest.raises(BenchmarkError, match="num_codebooks"):
+        resolve_task_case("audio_to_codec_tokens", case, tmp_path)
+
+
+def test_codec_task_accepts_nested_controls_without_flat_duplicates(tmp_path):
+    case = {"config": {"num_codebooks": 2}}
+    resolved = resolve_task_case("audio_to_codec_tokens", case, tmp_path)
+    assert resolved.request == case
+    with pytest.raises(BenchmarkError, match="duplicate"):
+        resolve_task_case("audio_to_codec_tokens", {**case, "codebooks": 3}, tmp_path)
+    with pytest.raises(BenchmarkError, match="testcase.config"):
+        resolve_task_case("audio_to_codec_tokens", {"inputs": case}, tmp_path)
