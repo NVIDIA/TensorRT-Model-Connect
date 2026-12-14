@@ -343,10 +343,12 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
                 result[name] = [[str(_asset(p, root)) for p in frames] for frames in paths]
         return result
     if task in _TRACKING:
-        frames = _explicit(case, "frame_paths", "frames")
+        source = _operand_source(case, "frame_paths", "frame_paths", "frames")
+        frames = _explicit(source, "frame_paths", "frames")
         if not isinstance(frames, list) or not frames or not all(isinstance(path, str) and path for path in frames):
             raise BenchmarkError("tracking requires nonempty frame_paths in complete clip order")
-        request = {"frame_paths": [str(_asset(path, root)) for path in frames]}
+        directory = source.directory if isinstance(source, DataFileInputs) else root
+        request = {"frame_paths": [str(_asset(path, directory)) for path in frames]}
         _copy_explicit(request, case, "timestamps_seconds", "device_masks", "segment_config")
         if task == "frames_to_detected_mask_tracks":
             if any(_explicit(case, name) is not _MISSING for name in ("prompt", "source_text", "prompt_file", "prompt_repeat")):
@@ -1207,11 +1209,8 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
     else:
         request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
         if task == "image_trimap_to_alpha":
-            trimap = _explicit(case, "trimap_path", "trimap")
-            if trimap is not _MISSING:
-                if not isinstance(trimap, str) or not trimap:
-                    raise BenchmarkError("trimap must be a nonempty path")
-                request["trimap_path"] = str(_asset(trimap, root))
+            if _explicit(case, "trimap_path", "trimap") is not _MISSING:
+                request["trimap_path"] = _semantic_asset(case, root, "trimap_path", "trimap")
         elif task == "image_state_to_action_chunk":
             request["state_path"] = _semantic_asset(case, root, "state_path", "state")
         elif task == "image_text_to_points":

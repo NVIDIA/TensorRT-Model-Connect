@@ -589,3 +589,19 @@ def test_record_asset_aliases_follow_the_data_directory(tmp_path, capsys, task, 
     assert original["request"][key] == str(catalog / "sample")
     assert row["request"][key] == str(tmp_path / "sample")
     assert row["sources"][key].startswith("data file ")
+
+
+def test_record_trimap_and_tracking_aliases_use_the_data_directory(tmp_path, capsys):
+    catalog = tmp_path / "catalog/example/tests"
+    catalog.mkdir(parents=True)
+    for root in (catalog, tmp_path):
+        (root / "first").touch()
+        (root / "second").touch()
+    cases = [{"name": "matte", "image_path": "first", "trimap_path": "second"}]
+    matte, = resolve_records(tmp_path, capsys, "image_trimap_to_alpha", cases, [{"trimap": "second"}])
+    assert matte["request"] == {"image_path": str(catalog / "first"), "trimap_path": str(tmp_path / "second")}
+    order = ["second", "first", "second"]
+    cases = [{"name": "clip", "frame_paths": ["first"]}]
+    tracked, = resolve_records(tmp_path, capsys, "frames_to_detected_mask_tracks", cases, [{"frames": order}])
+    assert tracked["request"]["frame_paths"] == [str(tmp_path / name) for name in order]
+    assert "frames" not in tracked["request"]
