@@ -15,6 +15,7 @@ from families.qwen3_next.tests.checkpoint import (
     resolve_checkpoint,
 )
 from families.qwen3_next.tests.native import native_test_binary
+from tools.e2e_evidence import evidence_stage, record_evidence
 
 
 @pytest.mark.parametrize("case_name", ["qwen3-next-bf16-logits"])
@@ -49,8 +50,14 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     thresholds = json.loads((directory / "thresholds" / (case["name"] + ".json")).read_text())[
         "threshold_overrides"
     ]
-    checkpoint = resolve_checkpoint(manifest, local_files_only=False)
-    assert_pinned_checkpoint(checkpoint, manifest)
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("thresholds", thresholds)
+    with evidence_stage("checkpoint"):
+        checkpoint = resolve_checkpoint(manifest, local_files_only=False)
+        assert_pinned_checkpoint(checkpoint, manifest)
+        record_evidence(
+            "checkpoint", {"hf_id": manifest["hf_id"], "revision": manifest["hf_revision"]}
+        )
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     binary = Path(os.environ["TRTMC_BINARY"])
     assert binary.is_file()
@@ -62,16 +69,17 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     supplied = os.environ.get("TRTMC_QWEN3_NEXT_BUNDLE")
     bundle = Path(supplied) if supplied else tmp_path / manifest["bundle"]
     if not supplied:
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=bundle,
-                family=family,
-                task=manifest["task"],
-                precision=manifest["precision"],
-                max_sequence_length=manifest["max_sequence_length"],
+        with evidence_stage("build"):
+            build(
+                BuildRequest(
+                    model_dir=checkpoint,
+                    output_path=bundle,
+                    family=family,
+                    task=manifest["task"],
+                    precision=manifest["precision"],
+                    max_sequence_length=manifest["max_sequence_length"],
+                )
             )
-        )
     assert bundle.is_file() and bundle.stat().st_size > 150_000_000_000
     inspected = subprocess.run(
         [str(binary), "inspect", str(bundle)], check=True, capture_output=True, text=True
@@ -85,38 +93,42 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         assert_bundle_checkpoint(info, manifest)
     trace_binary = native_test_binary("qwen3_next_logits_trace")
     prefix = tmp_path / "native"
-    subprocess.run(
-        [
-            str(trace_binary),
-            str(bundle),
-            str(runtime),
-            str(prefix),
-            case["prompt"],
-            str(case["max_new_tokens"]),
-        ],
-        check=True,
-    )
-    metadata = json.loads(prefix.with_suffix(".json").read_text())
-    assert metadata["request_replay"]
-    tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
-    ids = tokenizer.encode(case["prompt"], add_special_tokens=False).ids
-    assert ids == metadata["prompt_ids"], "native tokenization must match upstream exactly"
-    actual = np.fromfile(prefix.with_suffix(".f32"), dtype=np.float32).reshape(
-        metadata["rows"], metadata["columns"]
-    )
-    assert np.isfinite(actual).all()
+    with evidence_stage("native"):
+        subprocess.run(
+            [
+                str(trace_binary),
+                str(bundle),
+                str(runtime),
+                str(prefix),
+                case["prompt"],
+                str(case["max_new_tokens"]),
+            ],
+            check=True,
+        )
+        metadata = json.loads(prefix.with_suffix(".json").read_text())
+        actual = np.fromfile(prefix.with_suffix(".f32"), dtype=np.float32).reshape(
+            metadata["rows"], metadata["columns"]
+        )
+        record_evidence("native", {"trace": metadata, "logits": actual})
+        assert metadata["request_replay"]
+        tokenizer = Tokenizer.from_file(str(checkpoint / "tokenizer.json"))
+        ids = tokenizer.encode(case["prompt"], add_special_tokens=False).ids
+        assert ids == metadata["prompt_ids"], "native tokenization must match upstream exactly"
+        assert np.isfinite(actual).all()
     torch.set_num_threads(8)
-    reference = load_full_model(checkpoint)
-    rows = []
-    prefix_ids = torch.tensor([ids], dtype=torch.long)
-    cache = None
-    with torch.inference_mode():
-        for i in range(len(metadata["generated_ids"])):
-            output = reference(input_ids=prefix_ids, past_key_values=cache, use_cache=True)
-            rows.append(output.logits[0, -1].float().numpy().copy())
-            cache = output.past_key_values
-            prefix_ids = torch.tensor([[metadata["generated_ids"][i]]], dtype=torch.long)
-    expected = np.stack(rows)
+    with evidence_stage("reference"):
+        reference = load_full_model(checkpoint)
+        rows = []
+        prefix_ids = torch.tensor([ids], dtype=torch.long)
+        cache = None
+        with torch.inference_mode():
+            for token in metadata["generated_ids"]:
+                output = reference(input_ids=prefix_ids, past_key_values=cache, use_cache=True)
+                rows.append(output.logits[0, -1].float().numpy().copy())
+                cache = output.past_key_values
+                prefix_ids = torch.tensor([[token]], dtype=torch.long)
+        expected = np.stack(rows)
+        record_evidence("reference", {"logits": expected})
     assert tokenizer.decode(metadata["generated_ids"], skip_special_tokens=True) == metadata["text"]
     assert actual.shape == expected.shape
     relative = np.linalg.norm(actual - expected, axis=1) / np.maximum(
@@ -138,6 +150,8 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     }
     (tmp_path / "comparison.json").write_text(json.dumps(evidence, indent=2))
     print(json.dumps(evidence, indent=2), flush=True)
-    assert float(relative.max()) < thresholds["max_relative_l2"]
-    assert float(cosine.min()) > thresholds["min_cosine_similarity"]
-    assert top1 >= thresholds["min_top1_agreement"]
+    record_evidence("comparison", evidence)
+    with evidence_stage("compare"):
+        assert float(relative.max()) < thresholds["max_relative_l2"]
+        assert float(cosine.min()) > thresholds["min_cosine_similarity"]
+        assert top1 >= thresholds["min_top1_agreement"]
