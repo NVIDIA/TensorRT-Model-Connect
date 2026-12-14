@@ -29,13 +29,17 @@ using Bytes = std::vector<char>;
 using Json = nlohmann::json;
 using Names = std::unordered_map<std::string, std::string>;
 
-template <class T> T read(const char* source) {
+template <class T>
+T read(const char* source) {
     T value;
     std::memcpy(&value, source, sizeof(T));
     return value;
 }
 
-template <class T> void write(char* target, T value) { std::memcpy(target, &value, sizeof(T)); }
+template <class T>
+void write(char* target, T value) {
+    std::memcpy(target, &value, sizeof(T));
+}
 
 float expand_bf16(std::uint16_t value) {
     const auto bits = static_cast<std::uint32_t>(value) << 16;
@@ -44,7 +48,9 @@ float expand_bf16(std::uint16_t value) {
     return result;
 }
 
-float bf16(const char* source) { return expand_bf16(read<std::uint16_t>(source)); }
+float bf16(const char* source) {
+    return expand_bf16(read<std::uint16_t>(source));
+}
 
 std::uint16_t round_bf16(float value) {
     std::uint32_t bits;
@@ -60,7 +66,8 @@ float fp8(unsigned char bits) {
     const float sign = (bits & 0x80U) ? -1.0F : 1.0F;
     if (exponent == 0)
         return sign * std::ldexp(static_cast<float>(mantissa), -9);
-    return sign * std::ldexp(1.0F + static_cast<float>(mantissa) * 0.125F, static_cast<int>(exponent) - 7);
+    return sign *
+           std::ldexp(1.0F + static_cast<float>(mantissa) * 0.125F, static_cast<int>(exponent) - 7);
 }
 
 struct HostTensor {
@@ -116,8 +123,7 @@ struct Cache {
 
 class Decoder final : public ITextGeneration {
   public:
-    explicit Decoder(const FamilyContext& context)
-        : bundle_(context.reader) {
+    explicit Decoder(const FamilyContext& context) : bundle_(context.reader) {
         const auto bytes = bundle_.read_section("runtime.json");
         const auto meta = Json::parse(bytes.begin(), bytes.end());
         capacity_ = dimension(meta, "capacity", 4096);
@@ -142,17 +148,19 @@ class Decoder final : public ITextGeneration {
             const auto* part = bundle_.find_section(item.shard);
             if (!part || item.offset > part->length || item.length > part->length - item.offset ||
                 item.shape.empty() || item.shape.size() > 2 ||
-                std::any_of(item.shape.begin(), item.shape.end(), [](auto d) { return d <= 0 || d > 262144; }))
+                std::any_of(item.shape.begin(), item.shape.end(),
+                            [](auto d) { return d <= 0 || d > 262144; }))
                 throw std::runtime_error("invalid DeepSeek weight view " + name);
             weights_.emplace(name, std::move(item));
         }
         for (const auto& value : meta.at("layers")) {
-            layers_.push_back({value.at("project"), value.at("attention"), value.at("mlp"),
-                               value.at("experts")});
+            layers_.push_back(
+                {value.at("project"), value.at("attention"), value.at("mlp"), value.at("experts")});
         }
         if (layers_.empty() || layers_.size() > 128)
             throw std::runtime_error("invalid DeepSeek layer inventory");
-        for (const std::string name : {"project", "attention", "sparse", "dense", "router", "expert", "head"}) {
+        for (const std::string name :
+             {"project", "attention", "sparse", "dense", "router", "expert", "head"}) {
             if (name == "sparse" && capacity_ <= topk_)
                 continue;
             const auto serialized = bundle_.read_section(name + ".plan");
@@ -177,9 +185,11 @@ class Decoder final : public ITextGeneration {
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override {
         std::scoped_lock lock(mutex_);
         if (config.top_k != 1 || config.top_p != 1.0F || config.min_p != 0.0F ||
-            config.repetition_penalty != 1.0F || config.use_chat_template || !config.system_prompt.empty() ||
-            !config.lora_adapter_id.empty() || config.max_new_tokens <= 0)
-            throw std::invalid_argument("DeepSeek V3.2 supports greedy continuation with a raw prompt");
+            config.repetition_penalty != 1.0F || config.use_chat_template ||
+            !config.system_prompt.empty() || !config.lora_adapter_id.empty() ||
+            config.max_new_tokens <= 0)
+            throw std::invalid_argument(
+                "DeepSeek V3.2 supports greedy continuation with a raw prompt");
         const auto stop = config.eos_token_id >= 0 ? config.eos_token_id : eos_;
         auto tokens = tokenizer_->encode(prompt);
         if (tokens.empty() || tokens.front() != bos_)
@@ -217,7 +227,9 @@ class Decoder final : public ITextGeneration {
         return value;
     }
 
-    Bytes raw(const Weight& item) const { return bundle_.read_section_range(item.shard, item.offset, item.length); }
+    Bytes raw(const Weight& item) const {
+        return bundle_.read_section_range(item.shard, item.offset, item.length);
+    }
 
     float scale_at(const Weight& item, const Bytes& bytes, std::size_t index) const {
         if (item.dtype == "F32") {
@@ -237,9 +249,11 @@ class Decoder final : public ITextGeneration {
         auto raw_bytes = raw(item);
         Tensor shape{nullptr, item.shape, binding.dtype};
         const auto count = shape.numel();
-        if (item.dtype == "BF16" && binding.dtype == DType::kBFloat16 && raw_bytes.size() == count * 2)
+        if (item.dtype == "BF16" && binding.dtype == DType::kBFloat16 &&
+            raw_bytes.size() == count * 2)
             return {std::move(raw_bytes), item.shape, binding.dtype};
-        if (item.dtype == "F32" && binding.dtype == DType::kFloat32 && raw_bytes.size() == count * 4)
+        if (item.dtype == "F32" && binding.dtype == DType::kFloat32 &&
+            raw_bytes.size() == count * 4)
             return {std::move(raw_bytes), item.shape, binding.dtype};
 
         Bytes output(shape.nbytes());
@@ -256,8 +270,9 @@ class Decoder final : public ITextGeneration {
                 throw std::runtime_error("unexpected DeepSeek FP8 inverse scale grid");
             for (std::size_t row = 0; row < height; ++row) {
                 for (std::size_t column = 0; column < width; column += block_cols_) {
-                    const auto scale = scale_at(scales, scale_bytes,
-                                                (row / block_rows_) * scale_cols + column / block_cols_);
+                    const auto scale =
+                        scale_at(scales, scale_bytes,
+                                 (row / block_rows_) * scale_cols + column / block_cols_);
                     if (!std::isfinite(scale) || scale <= 0.0F)
                         throw std::runtime_error("invalid DeepSeek FP8 inverse scale");
                     const auto end = std::min(column + block_cols_, width);
@@ -268,10 +283,12 @@ class Decoder final : public ITextGeneration {
                     }
                 }
             }
-        } else if (item.dtype == "F32" && raw_bytes.size() == count * 4 && binding.dtype == DType::kBFloat16) {
+        } else if (item.dtype == "F32" && raw_bytes.size() == count * 4 &&
+                   binding.dtype == DType::kBFloat16) {
             for (std::size_t i = 0; i < count; ++i)
                 write(output.data() + i * 2, round_bf16(read<float>(raw_bytes.data() + i * 4)));
-        } else if (item.dtype == "BF16" && raw_bytes.size() == count * 2 && binding.dtype == DType::kFloat32) {
+        } else if (item.dtype == "BF16" && raw_bytes.size() == count * 2 &&
+                   binding.dtype == DType::kFloat32) {
             for (std::size_t i = 0; i < count; ++i)
                 write(output.data() + i * 4, bf16(raw_bytes.data() + i * 2));
         } else {
@@ -306,7 +323,8 @@ class Decoder final : public ITextGeneration {
             const auto offset = static_cast<std::size_t>(ids[i]) * row_bytes;
             if (offset > item.length || row_bytes > item.length - offset)
                 throw std::runtime_error("DeepSeek embeddings are truncated");
-            const auto row = bundle_.read_section_range(item.shard, item.offset + offset, row_bytes);
+            const auto row =
+                bundle_.read_section_range(item.shard, item.offset + offset, row_bytes);
             std::memcpy(result.bytes.data() + i * row_bytes, row.data(), row_bytes);
         }
         return result;
@@ -321,19 +339,24 @@ class Decoder final : public ITextGeneration {
             std::fill_n(mask.data() + row * keys, position + row + 1, 1);
         for (std::size_t i = 0; i < layers_.size(); ++i) {
             const auto& layer = layers_[i];
-            const auto projected = forward("project", layer.projection, {
-                {"hidden", hidden.view()},
-                {"cos", {cos_.data() + offset, {count, rope_width_}, DType::kFloat32}},
-                {"sin", {sin_.data() + offset, {count, rope_width_}, DType::kFloat32}},
-            });
+            const auto projected =
+                forward("project", layer.projection,
+                        {
+                            {"hidden", hidden.view()},
+                            {"cos", {cos_.data() + offset, {count, rope_width_}, DType::kFloat32}},
+                            {"sin", {sin_.data() + offset, {count, rope_width_}, DType::kFloat32}},
+                        });
             auto& context = cache[i];
             context.latent.append(projected.at("latent"));
             context.rope.append(projected.at("rope_k"));
             context.index.append(projected.at("ix_k_out"));
             TensorMap input{
-                {"hidden", hidden.view()}, {"content_q", projected.at("content_q")},
-                {"rope_q", projected.at("rope_q")}, {"latent", context.latent.view()},
-                {"rope_k", context.rope.view()}, {"valid_mask", {mask.data(), {count, keys}, DType::kInt32}},
+                {"hidden", hidden.view()},
+                {"content_q", projected.at("content_q")},
+                {"rope_q", projected.at("rope_q")},
+                {"latent", context.latent.view()},
+                {"rope_k", context.rope.view()},
+                {"valid_mask", {mask.data(), {count, keys}, DType::kInt32}},
             };
             const auto sparse = keys > topk_;
             if (sparse) {
@@ -341,10 +364,12 @@ class Decoder final : public ITextGeneration {
                 input.emplace("ix_k", context.index.view());
                 input.emplace("coefficient", projected.at("coefficient"));
             }
-            hidden = copy(forward(sparse ? "sparse" : "attention", layer.attention,
-                                  std::move(input)).at("next_hidden"));
+            hidden =
+                copy(forward(sparse ? "sparse" : "attention", layer.attention, std::move(input))
+                         .at("next_hidden"));
             if (layer.experts.empty()) {
-                hidden = copy(forward("dense", layer.mlp, {{"hidden", hidden.view()}}).at("next_hidden"));
+                hidden = copy(
+                    forward("dense", layer.mlp, {{"hidden", hidden.view()}}).at("next_hidden"));
             } else {
                 mix_experts(hidden, layer);
             }
@@ -370,8 +395,10 @@ class Decoder final : public ITextGeneration {
             for (int rank = 0; rank < routed_; ++rank) {
                 const auto index = row * routed_ + rank;
                 const auto id = read<std::int32_t>(static_cast<const char*>(ids.data) + index * 4);
-                const auto probability = read<float>(static_cast<const char*>(probabilities.data) + index * 4);
-                if (id < 0 || static_cast<std::size_t>(id) >= layer.experts.size() || !std::isfinite(probability))
+                const auto probability =
+                    read<float>(static_cast<const char*>(probabilities.data) + index * 4);
+                if (id < 0 || static_cast<std::size_t>(id) >= layer.experts.size() ||
+                    !std::isfinite(probability))
                     throw std::runtime_error("invalid DeepSeek expert assignment");
                 expert_rows[id].emplace_back(row, probability);
             }
@@ -383,12 +410,18 @@ class Decoder final : public ITextGeneration {
                 continue;
             Bytes activation(rows.size() * row_bytes);
             for (std::size_t j = 0; j < rows.size(); ++j) {
-                const auto* source = static_cast<const char*>(normalized.data) + rows[j].first * row_bytes;
+                const auto* source =
+                    static_cast<const char*>(normalized.data) + rows[j].first * row_bytes;
                 std::memcpy(activation.data() + j * row_bytes, source, row_bytes);
             }
-            const auto output = forward("expert", layer.experts[id], {
-                {"hidden", {activation.data(), {static_cast<std::int64_t>(rows.size()), hidden_}, DType::kBFloat16}},
-            }).at("value");
+            const auto output = forward("expert", layer.experts[id],
+                                        {
+                                            {"hidden",
+                                             {activation.data(),
+                                              {static_cast<std::int64_t>(rows.size()), hidden_},
+                                              DType::kBFloat16}},
+                                        })
+                                    .at("value");
             if (output.dtype != DType::kBFloat16 || output.nbytes() != activation.size())
                 throw std::runtime_error("invalid DeepSeek expert result");
             for (std::size_t j = 0; j < rows.size(); ++j) {
@@ -403,17 +436,23 @@ class Decoder final : public ITextGeneration {
         }
         for (std::size_t i = 0; i < mixture.size(); ++i) {
             auto* out = hidden.bytes.data() + i * 2;
-            const auto summed = expand_bf16(round_bf16(expand_bf16(mixture[i]) +
-                                                       bf16(static_cast<const char*>(shared.data) + i * 2)));
+            const auto summed = expand_bf16(round_bf16(
+                expand_bf16(mixture[i]) + bf16(static_cast<const char*>(shared.data) + i * 2)));
             write(out, round_bf16(bf16(out) + summed));
         }
     }
 
     int next_token(HostTensor& last) {
         const auto width = static_cast<std::size_t>(hidden_) * 2;
-        const auto output = forward("head", {{"norm", "model.norm.weight"}, {"weight", "lm_head.weight"}}, {
-            {"hidden", {last.bytes.data() + last.bytes.size() - width, {1, hidden_}, DType::kBFloat16}},
-        }).at("logits");
+        const auto output =
+            forward("head", {{"norm", "model.norm.weight"}, {"weight", "lm_head.weight"}},
+                    {
+                        {"hidden",
+                         {last.bytes.data() + last.bytes.size() - width,
+                          {1, hidden_},
+                          DType::kBFloat16}},
+                    })
+                .at("logits");
         if (output.dtype != DType::kFloat32 || output.numel() != static_cast<std::size_t>(vocab_))
             throw std::runtime_error("invalid DeepSeek logits");
         const auto* values = static_cast<const char*>(output.data);
@@ -433,7 +472,8 @@ class Decoder final : public ITextGeneration {
 
     BundleReader bundle_;
     std::unique_ptr<ITokenizer> tokenizer_;
-    int capacity_, chunk_, topk_, rope_width_, hidden_, vocab_, routed_, bos_, eos_, block_rows_, block_cols_;
+    int capacity_, chunk_, topk_, rope_width_, hidden_, vocab_, routed_, bos_, eos_, block_rows_,
+        block_cols_;
     std::unordered_map<std::string, Weight> weights_;
     std::unordered_map<std::string, std::unique_ptr<ITrtModule>> modules_;
     std::vector<Layer> layers_;
@@ -446,7 +486,8 @@ class Decoder final : public ITextGeneration {
 } // namespace trtmc::deepseek_v32
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
-    if (context.reader.info().task != trtmc::ITextGeneration::kTask || context.kv_cache_size_bytes != 0)
+    if (context.reader.info().task != trtmc::ITextGeneration::kTask ||
+        context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("unsupported DeepSeek V3.2 task or cache override");
     return new trtmc::deepseek_v32::Decoder(context);
 }
