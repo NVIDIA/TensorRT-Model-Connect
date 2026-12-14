@@ -171,7 +171,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path, pytestconfig):
         )
         sdk = _sdk(bundle, runtime, [*images, images[0]], tmp_path)
         sdk_limited = _sdk(bundle, runtime, images[:1], tmp_path, SHORT_LIMIT)
-    record_evidence("actual", native)
+    record_evidence("native", native)
     record_evidence("sdk", sdk)
     record_evidence("sdk limited", sdk_limited)
     with evidence_stage("compare"):
