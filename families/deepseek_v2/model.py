@@ -62,6 +62,7 @@ from . import graph_blocks
 from .parallel import normalize_parallel_config
 from .default_decoder import _apply_norm, _mark_debug_output
 from .quantization import configure_fp8_build, quantize_deepseek_v2_experts
+from .plan_stream import PlanWriter
 
 
 def _validate_router_score_bias(
@@ -101,15 +102,6 @@ def _keep_fp16_attention_mask(trt_config) -> bool:
 if TYPE_CHECKING:
     from tensorrt_model_connect.build import BuildRequest
     from tensorrt_model_connect.bundle_writer import BundleWriter
-
-
-class _PlanWriter(trt.IStreamWriter):
-    def __init__(self, output: BinaryIO) -> None:
-        super().__init__()
-        self.output = output
-
-    def write(self, data: bytes) -> int:
-        return self.output.write(data)
 
 
 class _DeepSeekV2Model:
@@ -684,7 +676,7 @@ class _DeepSeekV2Model:
             # TensorRT retains its constant buffers. Release the loader's arrays
             # before optimization and serialize directly to the bundle section.
             weights.clear()
-            writer = _PlanWriter(plan_output)
+            writer = PlanWriter(plan_output)
             if not builder.build_serialized_network_to_stream(network, trt_config, writer):
                 raise RuntimeError("TensorRT streaming engine build failed")
             return None
