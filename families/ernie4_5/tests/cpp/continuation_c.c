@@ -35,6 +35,15 @@ int verify_ernie_c(const char* bundle, const char* runtime, trtmc_i32_view prefi
     trtmc_config_entry_v1 max_tokens = {text("max_new_tokens"),
                                         {.kind = TRTMC_CONFIG_I64, .as.i64 = limit}};
     const trtmc_config_view_v1 config = {&max_tokens, 1};
+    static char oversized[256 * 1024 + 1];
+    memset(oversized, 'x', sizeof(oversized));
+    trtmc_text_continuation_request_v1 large = {0};
+    large.prefix.kind = TRTMC_TEXT_UTF8;
+    large.prefix.as.text = (trtmc_string_view){oversized, sizeof(oversized)};
+    if (task->run(model, &large, &config, &result, &error) != TRTMC_INVALID_ARGUMENT || result)
+        goto done;
+    core->error_release(error);
+    error = NULL;
     if (task->run(model, &input, &config, &result, &error) != TRTMC_OK)
         goto done;
     core->model_release(model);

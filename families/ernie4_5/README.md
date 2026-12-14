@@ -7,6 +7,8 @@ IDs. An empty prefix uses the checkpoint BOS token. The result owns both the
 generated token IDs and decoded continuation. If generation reaches EOS, the
 token IDs include EOS and the tokenizer omits special tokens from the text.
 
+Raw UTF-8 prefixes are limited to 256 KiB before tokenization. The bundle’s token capacity still applies to both raw text and prepared token IDs.
+
 The runtime runs one greedy request at a time. The default limit is 16 new
 tokens. `max_new_tokens` overrides the limit, and `eos_token_id` overrides the
 checkpoint EOS. The prompt and requested limit must fit the bundle's sequence

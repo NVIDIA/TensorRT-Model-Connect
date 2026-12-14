@@ -11,6 +11,7 @@
 
 namespace trtmc::ernie4_5 {
 namespace {
+constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
 
 Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
     Tensor value;
@@ -105,6 +106,8 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
     const auto available = static_cast<std::size_t>(capacity - limit);
     std::vector<std::int32_t> ids;
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (text->size() > kMaxRawPrefixBytes)
+            throw std::invalid_argument("ernie4_5 raw prefix exceeds 256 KiB");
         ids = tokenizer_->encode(std::string(*text));
     } else {
         const auto tokens = std::get<Span<const std::int32_t>>(request.prefix);

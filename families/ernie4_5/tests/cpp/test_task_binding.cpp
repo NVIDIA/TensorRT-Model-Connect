@@ -12,6 +12,8 @@ namespace {
 class Tokens final : public trtmc::ernie4_5::ITokenizer {
   public:
     std::vector<std::int32_t> encode(const std::string& text) const override {
+        if (text.size() > 256 * 1024)
+            throw std::runtime_error("oversized prefix reached tokenization");
         return text.empty() ? std::vector<std::int32_t>{} : std::vector<std::int32_t>{1, 4};
     }
     std::string decode(const std::vector<std::int32_t>& ids) const override {
@@ -100,6 +102,12 @@ int main() {
           bindings[0].key.major == 1 && bindings[0].key.minor == 0 &&
           bindings[0].implementation == static_cast<ITextContinuation*>(&model));
     auto& task = *static_cast<ITextContinuation*>(bindings[0].implementation);
+    const std::string oversized(256 * 1024 + 1, 'x');
+    try {
+        (void)task.run({std::string_view{oversized}}, {});
+        throw std::runtime_error("oversized text reached the model");
+    } catch (const std::invalid_argument&) {
+    }
     const TextContinuationRequest prompt{std::string_view("prompt")};
     const auto result = task.run(prompt, {});
     check(result.token_ids == std::vector<std::int32_t>{5, 6} && result.text == "56" &&
