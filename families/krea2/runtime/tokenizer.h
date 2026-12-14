@@ -18,8 +18,9 @@ class Tokenizer {
   public:
     explicit Tokenizer(std::string_view document);
     ~Tokenizer();
-    std::vector<std::int32_t> encode(
-        std::string_view text, std::size_t limit = std::numeric_limits<std::size_t>::max()) const;
+    std::vector<std::int32_t>
+    encode(std::string_view text,
+           std::size_t limit = std::numeric_limits<std::size_t>::max()) const;
 
   private:
     struct Impl;
