@@ -14,10 +14,16 @@
 
 namespace trtmc::clef {
 StructuredDecisionRequest read_request(const std::filesystem::path& path) {
-    std::ifstream source(path);
+    std::ifstream source(path, std::ios::binary | std::ios::ate);
     if (!source)
         throw std::invalid_argument("cannot read Clef record: " + path.string());
-    auto record = Json::parse(source);
+    const auto length = source.tellg();
+    if (length <= 0 || length > static_cast<std::streamoff>(kMaxRecordBytes))
+        throw std::invalid_argument("Clef requires a decision record of at most 4 MiB");
+    std::string document(static_cast<std::size_t>(length), '\0');
+    if (!source.seekg(0).read(document.data(), static_cast<std::streamsize>(document.size())))
+        throw std::invalid_argument("cannot read complete Clef record");
+    auto record = Json::parse(document, validate_record_depth);
     StructuredDecisionRequest request;
     auto image = [&](const Json& name) {
         const auto image_path = path.parent_path() / name.get<std::string>();

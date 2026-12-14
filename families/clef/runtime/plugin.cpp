@@ -17,15 +17,6 @@
 
 namespace trtmc::clef {
 namespace {
-constexpr std::size_t kMaxRecordBytes = 4 * 1024 * 1024;
-
-bool validate_record_depth(int depth, Json::parse_event_t event, Json&) {
-    if (depth >= 64 &&
-        (event == Json::parse_event_t::object_start || event == Json::parse_event_t::array_start))
-        throw std::invalid_argument("Clef decision record exceeds 64 nesting levels");
-    return true;
-}
-
 float to_float(std::uint16_t value) {
     std::uint32_t bits = static_cast<std::uint32_t>(value) << 16;
     float result;
