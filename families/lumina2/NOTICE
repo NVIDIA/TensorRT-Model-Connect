@@ -1,0 +1,10 @@
+Lumina 2's model semantics were implemented from the following Apache-2.0
+reference implementations:
+
+Copyright 2025 Alpha-VLLM Authors and The HuggingFace Team.
+
+- Hugging Face Diffusers 0.39.0, Lumina2Pipeline, Lumina2Transformer2DModel,
+  and AutoencoderKL.
+- Hugging Face Transformers 5.2.0, Gemma2Model.
+
+The checkpoint and its tokenizer assets are fetched separately from Hugging Face.

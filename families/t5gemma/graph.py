@@ -1,0 +1,150 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Strongly typed FP32 TensorRT operations for the T5Gemma equations."""
+
+import numpy as np
+import tensorrt as trt
+
+from .geometry import rotary_tables
+
+
+EW = trt.ElementWiseOperation
+MM = trt.MatrixOperation
+
+
+class Graph:
+    def __init__(self, network, weights):
+        self.network = network
+        self.weights = weights
+        # TensorRT borrows NumPy constant buffers until serialization returns.
+        self.constants = []
+
+    def constant(self, value, dtype=np.float32):
+        array = np.ascontiguousarray(value, dtype=dtype)
+        self.constants.append(array)
+        return self.network.add_constant(array.shape, array).get_output(0)
+
+    def scalar(self, value, rank=2, dtype=np.float32):
+        return self.constant(np.full((1,) * rank, value, dtype=dtype), dtype=dtype)
+
+    def binary(self, left, right, op):
+        return self.network.add_elementwise(left, right, op).get_output(0)
+
+    def add(self, left, right):
+        return self.binary(left, right, EW.SUM)
+
+    def multiply(self, left, right):
+        return self.binary(left, right, EW.PROD)
+
+    def reshape(self, value, shape, *, before=None, after=None):
+        layer = self.network.add_shuffle(value)
+        if before is not None:
+            layer.first_transpose = before
+        layer.reshape_dims = shape
+        if after is not None:
+            layer.second_transpose = after
+        return layer.get_output(0)
+
+    def gather(self, values, index, axis=0):
+        return self.network.add_gather(values, index, axis).get_output(0)
+
+    def matmul(self, left, right, *, transpose=False):
+        rhs_op = MM.TRANSPOSE if transpose else MM.NONE
+        return self.network.add_matrix_multiply(left, MM.NONE, right, rhs_op).get_output(0)
+
+    def weight(self, name):
+        return self.weights[name].get_tensor(name).float().numpy()
+
+    def linear(self, value, stem):
+        return self.matmul(value, self.constant(self.weight(f"{stem}.weight")), transpose=True)
+
+    def output(self, value, name):
+        value.name = name
+        self.network.mark_output(value)
+
+    def tanh(self, value):
+        return self.network.add_activation(value, trt.ActivationType.TANH).get_output(0)
+
+    def softcap(self, value, cap):
+        if cap is None:
+            return value
+        rank = len(value.shape)
+        divisor = self.scalar(cap, rank)
+        scaled = self.binary(value, divisor, EW.DIV)
+        return self.multiply(self.tanh(scaled), divisor)
+
+    def rms_norm(self, value, prefix, epsilon):
+        square = self.multiply(value, value)
+        mean = self.network.add_reduce(square, trt.ReduceOperation.AVG, 1 << 1, True).get_output(0)
+        variance = self.add(mean, self.scalar(epsilon))
+        root = self.network.add_unary(variance, trt.UnaryOperation.SQRT).get_output(0)
+        unit = self.binary(value, root, EW.DIV)
+        weight = self.constant(1.0 + self.weight(f"{prefix}.weight")[None, :])
+        return self.multiply(unit, weight)
+
+    def gelu(self, value):
+        cubic_factor = self.multiply(self.multiply(value, self.scalar(0.044715)), value)
+        polynomial = self.multiply(value, self.add(self.scalar(1.0), cubic_factor))
+        tanh = self.tanh(self.multiply(polynomial, self.scalar(np.sqrt(2.0 / np.pi))))
+        return self.multiply(
+            self.multiply(value, self.scalar(0.5)), self.add(self.scalar(1.0), tanh)
+        )
+
+    def feed_forward(self, value, prefix):
+        gate = self.gelu(self.linear(value, f"{prefix}.gate_proj"))
+        up = self.linear(value, f"{prefix}.up_proj")
+        return self.linear(self.multiply(gate, up), f"{prefix}.down_proj")
+
+    def rotate(self, value, head_dim, position_embeddings):
+        cos, sin = position_embeddings
+        rows, width = tuple(value.shape)
+        heads = width // head_dim
+        half = head_dim // 2
+        shaped = self.reshape(value, (rows, heads, head_dim))
+        lower = self.network.add_slice(shaped, (0, 0, 0), (rows, heads, half), (1, 1, 1))
+        upper = self.network.add_slice(shaped, (0, 0, half), (rows, heads, half), (1, 1, 1))
+        neg = self.network.add_unary(upper.get_output(0), trt.UnaryOperation.NEG).get_output(0)
+        parts = self.network.add_concatenation([neg, lower.get_output(0)])
+        parts.axis = 2
+        rotated = self.add(self.multiply(shaped, cos), self.multiply(parts.get_output(0), sin))
+        return self.reshape(rotated, (rows, width))
+
+    def position_embeddings(self, module, capacity, position=None):
+        result = []
+        for array in rotary_tables(capacity, module.head_dim, module.theta):
+            table = self.constant(array[:, None, :])
+            result.append(table if position is None else self.gather(table, position))
+        return tuple(result)
+
+    def attention(self, module, query, key, value, visible):
+        query_len, key_len = query.shape[0], key.shape[0]
+        groups = module.heads // module.kv_heads
+        dims = (module.kv_heads, module.head_dim)
+        query = self.reshape(query, (query_len, dims[0], groups, dims[1]), after=(1, 2, 0, 3))
+        key = self.reshape(key, (key_len, dims[0], 1, dims[1]), after=(1, 2, 0, 3))
+        value = self.reshape(value, (key_len, dims[0], 1, dims[1]), after=(1, 2, 0, 3))
+        scores = self.multiply(
+            self.matmul(query, key, transpose=True), self.scalar(module.scale, 4)
+        )
+        scores = self.softcap(scores, module.attention_cap)
+        scores = self.network.add_select(
+            visible, scores, self.scalar(np.finfo(np.float32).min, 4)
+        ).get_output(0)
+        softmax = self.network.add_softmax(scores)
+        softmax.axes = 1 << 3
+        context = self.matmul(softmax.get_output(0), value)
+        return self.reshape(
+            context, (query_len, module.heads * module.head_dim), before=(2, 0, 1, 3)
+        )
+
+
+def network_builder(verbose):
+    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    options = builder.create_builder_config()
+    options.builder_optimization_level = 1
+    options.clear_flag(trt.BuilderFlag.TF32)
+    options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
+    return logger, builder, network, options

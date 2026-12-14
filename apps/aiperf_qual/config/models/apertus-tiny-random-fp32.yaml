@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+candidate:
+  model_directory: trtmc-reference/apertus-tiny
+reference:
+  prepare: families/apertus/reference/prepare.py
+  prepare_inputs:
+    - families/apertus/generated.py
+    - families/apertus/tests/manifests/apertus-tiny-random-fp32.json
+  model_directory: trtmc-reference/apertus-tiny
+accuracy_source: none
+accuracy_note: Seeded random weights validate conversion and deterministic execution.
+absolute: []
+# Time a reproducible text request on the generated tokenizer.
+performance:
+  suite:
+    suite: apertus-tiny-continuation
+    version: 1
+    source:
+      kind: inline
+      records:
+        - {id: river, prompt: "The river runs quietly through the town."}
+    selection: {method: first, count: 1}
+    fields: {prompt: prompt}
+    request: {max_new_tokens: 48}

@@ -1,0 +1,17 @@
+{
+  "name": "vit-msn-small-wbc-fp32",
+  "hf_id": "Melo1512/vit-msn-small-wbc-classifier-lowlr-500",
+  "hf_revision": "d52c4b7175dc5e12d7d18f5127f3e1500df8eae8",
+  "bundle": "vit-msn-small-wbc-fp32.bundle",
+  "family": "vit",
+  "task": "image_to_class_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "vit-msn-small-wbc-fp32",
+      "premerge": true,
+      "test_image": "data/test_img.png"
+    }
+  ]
+}

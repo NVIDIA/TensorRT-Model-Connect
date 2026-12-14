@@ -1,0 +1,29 @@
+{
+  "name": "trinity-mini",
+  "hf_id": "arcee-ai/Trinity-Mini",
+  "hf_revision": "e7fa016763d03089ab547c9ee19044980073669b",
+  "bundle": "trinity-mini-bf16.bundle",
+  "family": "afmoe",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "reference_precision": "bf16",
+  "max_sequence_length": 4096,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "trinity-mini-planet",
+      "premerge": true,
+      "prompt": "The largest planet in our solar system is",
+      "max_new_tokens": 2,
+      "expected_answer": "Jupiter"
+    },
+    {
+      "name": "trinity-mini-chunked-prefill",
+      "premerge": true,
+      "prompt": "A train leaves London in the morning and crosses beneath the English Channel. A guidebook describes the city that passengers will see at the end of the trip. It is known for the Louvre, the Eiffel Tower, and the banks of the Seine. The capital of France is",
+      "max_new_tokens": 2,
+      "min_prompt_tokens": 33,
+      "expected_answer": "Paris"
+    }
+  ]
+}

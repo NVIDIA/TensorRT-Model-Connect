@@ -35,6 +35,7 @@ import numpy as np
 import tensorrt as trt
 
 from .graph import model as graph_ops
+from .quantization import calibrate_timm_mobilenetv4, configure_fp8_build
 from .weights import (
     WeightDict,
     _load_tensor,
@@ -296,8 +297,16 @@ class _TimmMobilenetv4Model:
         stride: int = 1,
         depthwise: bool = False,
         activated: bool,
+        quant_ctx=None,
     ):
         """One convolution, its norm, and the activation the reference uses."""
+        module = conv_key.removesuffix(".weight")
+        if quant_ctx is not None and quant_ctx.should_quantize(module):
+            # FP8 1x1 convolution; its norm is folded into the weight and bias.
+            hidden = quant_ctx.convolution(network, hidden, module)
+            if activated:
+                hidden = graph_ops.add_relu(network, hidden)
+            return hidden
         weight = weights[conv_key]
         kernel = int(weight.shape[2])
         hidden = graph_ops.add_conv2d(
@@ -324,7 +333,10 @@ class _TimmMobilenetv4Model:
         *,
         precision: str,
         verbose: bool = False,
+        quant_ctx=None,
     ) -> bytes:
+        if quant_ctx is not None and precision != "fp16":
+            raise ValueError("timm_mobilenetv4 FP8 builds need precision fp16")
         if precision == "fp16":
             work_np_dtype, work_trt_dtype = np.float16, trt.float16
         elif precision == "fp32":
@@ -371,6 +383,7 @@ class _TimmMobilenetv4Model:
         trt_config.max_aux_streams = 0
         trt_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
         trt_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+        configure_fp8_build(trt_config, quant_ctx)
 
         pixel_values = network.add_input("pixel_values", trt.float32, (1, 3, image_h, image_w))
         hidden = pixel_values
@@ -411,6 +424,7 @@ class _TimmMobilenetv4Model:
                     work_np_dtype,
                     stride=stride,
                     activated=_ACTIVATED[(kind, "bn1")],
+                    quant_ctx=quant_ctx,
                 )
             elif kind == "edge_residual":
                 hidden = self._conv_norm(
@@ -422,6 +436,7 @@ class _TimmMobilenetv4Model:
                     work_np_dtype,
                     stride=stride,
                     activated=_ACTIVATED[(kind, "bn1")],
+                    quant_ctx=quant_ctx,
                 )
                 hidden = self._conv_norm(
                     network,
@@ -431,6 +446,7 @@ class _TimmMobilenetv4Model:
                     f"{prefix}.bn2",
                     work_np_dtype,
                     activated=_ACTIVATED[(kind, "bn2")],
+                    quant_ctx=quant_ctx,
                 )
             else:
                 # The stride sits on the middle depthwise convolution, the only
@@ -453,6 +469,7 @@ class _TimmMobilenetv4Model:
                         stride=stride if leaf == "dw_mid" else 1,
                         depthwise=leaf.startswith("dw_"),
                         activated=_ACTIVATED[(kind, leaf)],
+                        quant_ctx=quant_ctx,
                     )
 
             cur_h, cur_w = cur_h // stride, cur_w // stride
@@ -545,8 +562,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_mobilenetv4 does not support context parallelism")
     if request.task != "image_to_class_scores":
         raise ValueError("timm_mobilenetv4 supports only task=image_to_class_scores")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("timm_mobilenetv4 does not support quantization")
+    quantization = None if request.quantization in {None, "none"} else str(request.quantization)
+    if quantization not in {None, "fp8"}:
+        raise NotImplementedError(
+            f"timm_mobilenetv4 supports quantization fp8 or none, got {quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("timm_mobilenetv4 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -561,11 +581,24 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     precision = str(request.precision).lower()
     model = _TimmMobilenetv4Model()
     weights = model.load_weights(str(model_dir), config, precision=precision)
+    quant_ctx = None
+    if quantization is not None:
+        cfg = config.raw["_timm_mobilenetv4_config"]
+        quant_ctx = calibrate_timm_mobilenetv4(
+            config.architecture,
+            (cfg["image_size_h"], cfg["image_size_w"]),
+            cfg["blocks"],
+            weights,
+            quantization,
+            precision=precision,
+            eps=_BN_EPS,
+        )
     plan = model.build_engine(
         config,
         weights,
         precision=precision,
         verbose=bool(request.verbose),
+        quant_ctx=quant_ctx,
     )
     writer.set_header(family="timm_mobilenetv4", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)

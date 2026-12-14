@@ -1,0 +1,23 @@
+{
+  "name": "encodec-24khz",
+  "hf_id": "facebook/encodec_24khz",
+  "hf_revision": "c1dbe2ae3f1de713481a3b3e7c47f357092ee040",
+  "family": "encodec",
+  "task": "audio_codec",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "bundle": "encodec-24khz.bundle",
+  "testcases": [{
+    "name": "encodec-24khz-fp32",
+    "premerge": true,
+    "reference_precision": "fp32",
+    "sample_rate": 24000,
+    "codebooks": 2,
+    "hop_length": 320,
+    "bandwidth": 1.5,
+    "waveform_atol": 0.0005,
+    "waveform_rtol": 0.0001,
+    "sample_lengths": [6400,6400,6400,6400,6400]
+  }]
+}

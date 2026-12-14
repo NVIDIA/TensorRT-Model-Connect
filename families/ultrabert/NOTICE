@@ -1,0 +1,17 @@
+Ultrabert eager reference
+
+The configuration and encoder in tests/reference/ are derived from the
+Ultrabert source distributed by the vllm-sr/vela3-fast authors at immutable
+revision fa60e3aa41132c60bf05a84cabfdced39cb6d4f7, under the Apache License, Version 2.0.
+
+Configuration:
+https://huggingface.co/vllm-sr/vela3-fast/blob/fa60e3aa41132c60bf05a84cabfdced39cb6d4f7/configuration_ultrabert.py
+
+Model:
+https://huggingface.co/vllm-sr/vela3-fast/blob/fa60e3aa41132c60bf05a84cabfdced39cb6d4f7/modeling_ultrabert.py
+
+Upstream license:
+https://huggingface.co/vllm-sr/vela3-fast/blob/fa60e3aa41132c60bf05a84cabfdced39cb6d4f7/LICENSE
+
+The local model copy keeps the encoder and omits the task heads and optional
+Hub-kernel decorators. The project root LICENSE contains Apache License 2.0.

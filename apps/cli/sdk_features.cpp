@@ -4,6 +4,7 @@
  */
 
 #include "cli/sdk_dispatch.h"
+#include "trtmc/bundle.h"
 #include "trtmc/features.hpp"
 
 #include <algorithm>
@@ -18,6 +19,36 @@ using detail::has_option;
 using detail::require_option;
 using detail::text_source;
 using nlohmann::json;
+
+struct ImageInputLimits {
+    std::size_t max_pixels = 0;
+    std::size_t max_decode_bytes = 0;
+};
+
+std::size_t positive_size(const json& value, const char* name) {
+    if (!value.is_number_unsigned() || value == 0 ||
+        value.get<std::uint64_t>() > std::numeric_limits<std::size_t>::max())
+        throw std::invalid_argument(std::string(name) + " must be a positive integer");
+    return value.get<std::size_t>();
+}
+
+ImageInputLimits image_input_limits(const std::string& bundle_path) {
+    constexpr std::string_view name = "image_input_limits.json";
+    const BundleReader bundle(bundle_path);
+    const auto* section = bundle.find_section(name);
+    if (section == nullptr)
+        return {};
+    if (section->length > 256)
+        throw std::invalid_argument("image input limits section exceeds 256 bytes");
+    const auto bytes = bundle.read_section(name);
+    const auto limits = json::parse(bytes.begin(), bytes.end());
+    return {
+        positive_size(limits.at("max_decoded_pixels"), "max_decoded_pixels"),
+        limits.contains("max_decode_bytes")
+            ? positive_size(limits.at("max_decode_bytes"), "max_decode_bytes")
+            : 0,
+    };
+}
 
 json floats(Span<const float> values) {
     auto output = json::array();
@@ -401,7 +432,9 @@ bool dispatch_sdk_features(const Command& command, const Model& model, std::stri
             : task_id == ImageToClassScores::kTask ? CommandKind::kClassify
                                                    : CommandKind::kExtractFeatures;
         command_kind(command, expected, task_id);
-        const auto image = detail::read_image(require_option(command, "--image"));
+        const auto limits = image_input_limits(command.bundle);
+        const auto image = detail::read_image(require_option(command, "--image"), limits.max_pixels,
+                                              limits.max_decode_bytes);
         const auto view = image_view(image);
         if (task_id == ImageToTokenFeatures::kTask)
             return emit(invoke<ImageToTokenFeatures>(command, model, {view}, {"--image"}));

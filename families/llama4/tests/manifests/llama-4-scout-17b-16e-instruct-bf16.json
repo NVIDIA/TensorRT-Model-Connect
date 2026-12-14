@@ -1,0 +1,29 @@
+{
+  "name": "llama-4-scout-17b-16e-instruct-bf16",
+  "hf_id": "RedHatAI/Llama-4-Scout-17B-16E-Instruct",
+  "hf_revision": "5996646120a69f5f182866bb56a8f1573f367604",
+  "bundle": "llama-4-scout-17b-16e-instruct-bf16.bundle",
+  "family": "llama4",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "llama-4-scout-17b-16e-instruct-bf16-ocr",
+      "test_image": "data/stop.png",
+      "prompt": "What single word is written in this image? Reply with only that word.",
+      "max_new_tokens": 8,
+      "premerge": true,
+      "expected_answer": "stop."
+    },
+    {
+      "name": "llama-4-scout-17b-16e-instruct-bf16-color",
+      "test_image": "data/red_circle.png",
+      "prompt": "What color is the circle in this image? Reply with only the color name.",
+      "max_new_tokens": 8,
+      "premerge": true,
+      "expected_answer": "Red."
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+# Install only in the isolated upstream-reference environment.
+transformers==5.8.1

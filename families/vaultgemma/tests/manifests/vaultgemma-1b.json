@@ -1,0 +1,22 @@
+{
+  "name": "vaultgemma-1b",
+  "hf_id": "google/vaultgemma-1b",
+  "hf_revision": "f9624dafc1760cb2f6039e86e12055d6559d7abb",
+  "trust_remote_code": false,
+  "family": "vaultgemma",
+  "task": "text_continuation",
+  "bundle": "vaultgemma-1b.bundle",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1024,
+  "testcases": [
+    {
+      "name": "vaultgemma-1b",
+      "premerge": true,
+      "input_fixture": "france.json",
+      "expected_prompt_tokens": 96,
+      "max_new_tokens": 2,
+      "expected_answer": "Paris"
+    }
+  ]
+}

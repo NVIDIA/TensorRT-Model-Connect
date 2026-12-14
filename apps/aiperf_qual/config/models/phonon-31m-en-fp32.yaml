@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/phonon/reference/adapter.py
+  requirements: families/phonon/tests/requirements.txt
+  precision: fp32
+  mode: eager

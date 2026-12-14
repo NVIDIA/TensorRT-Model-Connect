@@ -4,7 +4,11 @@
  */
 #include "families/qwen3_5_moe/runtime/edge_llm/media.h"
 
+#ifdef TRTMC_QWEN35_MOE_EDGE_012
+#include <tensorrt_edgellm/chatTemplate/chatTemplate.h>
+#else
 #include <edgellm/cpp/chatTemplate/chatTemplate.h>
+#endif
 #include <functional>
 #include <iostream>
 namespace edge = trtmc::qwen3_5_moe::edge_llm;
@@ -28,7 +32,13 @@ int main() {
         for (const bool chat : {false, true}) {
             config.use_chat_template = chat;
             config.enable_thinking = chat;
+#ifdef TRTMC_QWEN35_MOE_EDGE_0121
+            config.repetition_penalty = 1.5F;
+#endif
             auto raw = edge::make_request("raw", config, false);
+#ifdef TRTMC_QWEN35_MOE_EDGE_0121
+            check(raw.requests.front().repetitionPenalty == config.repetition_penalty);
+#endif
             check(raw.applyChatTemplate == chat && raw.enableThinking == chat);
             check(raw.requests.front().messages.size() == 1);
             check(raw.requests.front().messages[0].contents[0].content == "raw");

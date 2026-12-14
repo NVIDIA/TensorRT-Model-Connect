@@ -72,6 +72,28 @@ def test_geometry_comes_from_the_tensors(tmp_path: Path) -> None:
     assert cfg["prefix"] == "vit."
 
 
+def test_msn_classifier_uses_model_specific_norm_default(tmp_path: Path) -> None:
+    directory = _model_dir(tmp_path, {
+        "model_type": "vit_msn", "architectures": "ViTMSNForImageClassification",
+    })
+    config_path = directory / "config.json"
+    config = json.loads(config_path.read_text())
+    config.pop("layer_norm_eps", None)
+    config_path.write_text(json.dumps(config))
+    assert config_module.resolve(directory, _weights())["eps"] == 1e-6
+
+
+def test_msn_classifier_uses_checkpoint_norm_and_image_statistics(tmp_path: Path) -> None:
+    cfg = config_module.resolve(_model_dir(tmp_path, {
+        "model_type": "vit_msn", "architectures": ["ViTMSNForImageClassification"],
+        "layer_norm_eps": 1e-6,
+    }, {"image_mean": [0.485, 0.456, 0.406], "image_std": [0.229, 0.224, 0.225]}), _weights())
+    assert cfg["eps"] == 1e-6
+    assert cfg["image_mean"] == [0.485, 0.456, 0.406]
+    assert cfg["image_std"] == [0.229, 0.224, 0.225]
+    assert cfg["prefix"] == "vit."
+
+
 def test_an_unprefixed_checkpoint_also_resolves(tmp_path: Path) -> None:
     # ViTModel checkpoints carry no "vit." prefix; the classifier ones do.
     cfg = config_module.resolve(_model_dir(tmp_path), _weights(prefix=""))

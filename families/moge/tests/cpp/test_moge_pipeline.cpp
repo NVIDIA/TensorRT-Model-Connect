@@ -231,6 +231,20 @@ std::vector<float> rgb_image(int32_t height, int32_t width) {
     return image;
 }
 
+trtmc::internal::MetricGeometryResult
+geometry(trtmc::MogePipeline& pipeline, const std::vector<float>& pixels, int32_t h, int32_t w) {
+    using Task = trtmc::internal::IImageToMetricGeometry;
+    const auto bindings = pipeline.task_bindings();
+    if (pipeline.task() != Task::kTask || bindings.size() != 1 ||
+        bindings[0].key.id != Task::kTask || bindings[0].key.major != 1 ||
+        bindings[0].key.minor != 0 || bindings[0].implementation != static_cast<Task*>(&pipeline))
+        throw std::runtime_error("MoGe metric geometry binding is missing");
+    return static_cast<Task*>(bindings[0].implementation)
+        ->run({{pixels.data(), pixels.size() * sizeof(float), static_cast<uint32_t>(h),
+                static_cast<uint32_t>(w), 3, trtmc::internal::ImageFormat::Float32}},
+              {});
+}
+
 void test_pipeline_recovers_metric_geometry_from_hwc_input() {
     constexpr int32_t height = 64;
     constexpr int32_t width = 80;
@@ -239,20 +253,20 @@ void test_pipeline_recovers_metric_geometry_from_hwc_input() {
     trtmc::MogePipeline pipeline(std::move(module));
     auto image = rgb_image(height, width);
 
-    const auto result = pipeline.estimate_geometry(image.data(), height, width);
+    const auto result = geometry(pipeline, image, height, width);
 
     check(result.height == height && result.width == width, "MoGe result dimensions");
     check(result.points.size() == static_cast<std::size_t>(height) * width * 3U,
           "MoGe point-map size");
     check(result.depth.size() == static_cast<std::size_t>(height) * width, "MoGe depth-map size");
-    check(result.mask.size() == result.depth.size(), "MoGe mask size");
-    check(close(result.intrinsics[0], 0.5122499F), "MoGe recovered normalized fx");
-    check(close(result.intrinsics[4], 0.6403124F), "MoGe recovered normalized fy");
+    check(result.valid.size() == result.depth.size(), "MoGe mask size");
+    check(close(result.normalized_intrinsics[0], 0.5122499F), "MoGe recovered normalized fx");
+    check(close(result.normalized_intrinsics[4], 0.6403124F), "MoGe recovered normalized fy");
     const std::size_t pixel = 7U * width + 11U;
     const float expected_depth = (0.8F + 0.03F * 11 + 0.02F * 7 + 1.25F) * 2.0F;
     check(close(result.depth[pixel], expected_depth), "MoGe applies shift and metric scale");
     check(close(result.points[pixel * 3U + 2U], result.depth[pixel]), "MoGe point z equals depth");
-    check(result.mask[pixel] == 1, "MoGe valid mask retained");
+    check(result.valid[pixel] == 1, "MoGe valid mask retained");
     check(module_ptr->input_shape == std::vector<int64_t>({1, height, width, 3}),
           "MoGe engine receives HWC input");
     check(module_ptr->input_values.size() == static_cast<std::size_t>(height) * width * 3U,
@@ -271,9 +285,10 @@ void test_narrow_depth_scene_recovers_the_optimal_shift() {
     trtmc::MogePipeline pipeline(std::move(module));
     auto image = rgb_image(height, width);
 
-    const auto result = pipeline.estimate_geometry(image.data(), height, width);
+    const auto result = geometry(pipeline, image, height, width);
 
-    check(close(result.intrinsics[0], 0.5122499F) && close(result.intrinsics[4], 0.6403124F),
+    check(close(result.normalized_intrinsics[0], 0.5122499F) &&
+              close(result.normalized_intrinsics[4], 0.6403124F),
           "MoGe recovers focal when depth barely varies");
     const std::size_t pixel = 7U * width + 11U;
     const float expected_depth = (1.0F + 0.002F * 11 + 0.001F * 7 + 1.25F) * 2.0F;
@@ -290,16 +305,17 @@ void test_constant_depth_scene_still_recovers_geometry() {
     auto image = rgb_image(height, width);
 
     bool recovered = true;
-    trtmc::GeometryResult result;
+    trtmc::internal::MetricGeometryResult result;
     try {
-        result = pipeline.estimate_geometry(image.data(), height, width);
+        result = geometry(pipeline, image, height, width);
     } catch (const std::exception&) {
         recovered = false;
     }
 
     check(recovered, "MoGe recovers geometry for a constant-depth scene");
-    check(recovered && std::isfinite(result.intrinsics[0]) && result.intrinsics[0] > 0.0F &&
-              std::isfinite(result.depth[0]) && result.depth[0] > 0.0F,
+    check(recovered && std::isfinite(result.normalized_intrinsics[0]) &&
+              result.normalized_intrinsics[0] > 0.0F && std::isfinite(result.depth[0]) &&
+              result.depth[0] > 0.0F,
           "MoGe constant-depth geometry is finite and positive");
 }
 
@@ -310,9 +326,9 @@ void test_invalid_mask_materializes_infinity() {
     trtmc::MogePipeline pipeline(std::move(module));
     auto image = rgb_image(size, size);
 
-    const auto result = pipeline.estimate_geometry(image.data(), size, size);
+    const auto result = geometry(pipeline, image, size, size);
 
-    check(result.mask[5] == 0, "MoGe invalid pixel mask cleared");
+    check(result.valid[5] == 0, "MoGe invalid pixel mask cleared");
     check(std::isinf(result.depth[5]), "MoGe invalid depth is infinity");
     check(std::isinf(result.points[15]), "MoGe invalid point is infinity");
     check(module_ptr->valid_bits(5) == 0x0000, "MoGe valid=false uses FP16 zero bits");
@@ -326,7 +342,7 @@ void test_legacy_int8_valid_contract_is_rejected() {
     auto image = rgb_image(size, size);
 
     try {
-        (void)pipeline.estimate_geometry(image.data(), size, size);
+        (void)geometry(pipeline, image, size, size);
         check(false, "MoGe rejects legacy INT8 valid output");
     } catch (const std::runtime_error& error) {
         check(std::string(error.what()).find("output contract mismatch for 'valid'") !=
@@ -343,7 +359,7 @@ void test_focal_recovery_failure_is_reported() {
     auto image = rgb_image(size, size);
 
     try {
-        (void)pipeline.estimate_geometry(image.data(), size, size);
+        (void)geometry(pipeline, image, size, size);
         check(false, "MoGe rejects geometry without valid focal samples");
     } catch (const std::runtime_error& error) {
         check(std::string(error.what()).find("recover camera focal") != std::string::npos,
@@ -366,7 +382,7 @@ void test_invalid_rgb_values_are_rejected() {
         auto image = rgb_image(size, size);
         image[0] = value;
         try {
-            (void)pipeline.estimate_geometry(image.data(), size, size);
+            (void)geometry(pipeline, image, size, size);
             check(false, "MoGe rejects non-finite or out-of-range RGB input");
         } catch (const std::invalid_argument& error) {
             check(std::string(error.what()).find("RGB input values") != std::string::npos,
@@ -391,7 +407,7 @@ void test_loaded_engine_profile_bounds_are_enforced_before_forward() {
           std::pair{height, 161}}) {
         auto image = rgb_image(input_height, input_width);
         try {
-            (void)pipeline.estimate_geometry(image.data(), input_height, input_width);
+            (void)geometry(pipeline, image, input_height, input_width);
             check(false, "MoGe rejects dimensions outside the loaded engine profile");
         } catch (const std::invalid_argument& error) {
             check(std::string(error.what()).find("outside the bundle profile") != std::string::npos,
@@ -426,11 +442,11 @@ void test_focal_sampling_excludes_mapped_image_edges() {
     trtmc::MogePipeline pipeline(std::move(module));
     auto image = rgb_image(size, size);
 
-    const auto result = pipeline.estimate_geometry(image.data(), size, size);
+    const auto result = geometry(pipeline, image, size, size);
 
-    check(close(result.intrinsics[0], 0.5656854F),
+    check(close(result.normalized_intrinsics[0], 0.5656854F),
           "MoGe focal sampling excludes mapped image-edge points");
-    check(close(result.intrinsics[4], 0.5656854F),
+    check(close(result.normalized_intrinsics[4], 0.5656854F),
           "MoGe image-edge exclusion preserves normalized fy");
 }
 
@@ -445,11 +461,11 @@ void test_focal_sampling_excludes_invalid_three_by_three_neighborhood() {
     trtmc::MogePipeline pipeline(std::move(module));
     auto image = rgb_image(size, size);
 
-    const auto result = pipeline.estimate_geometry(image.data(), size, size);
+    const auto result = geometry(pipeline, image, size, size);
 
     check(module_ptr->valid_bits(static_cast<std::size_t>(sample_y) * size + sample_x) == 0x3C00,
           "MoGe focal center remains valid when its neighbor is invalid");
-    check(close(result.intrinsics[0], 0.5656854F),
+    check(close(result.normalized_intrinsics[0], 0.5656854F),
           "MoGe focal sampling excludes a center with an invalid neighbor");
 }
 
@@ -464,11 +480,11 @@ void test_focal_sampling_retains_complete_interior_neighborhoods() {
     trtmc::MogePipeline pipeline(std::move(module));
     auto image = rgb_image(size, size);
 
-    const auto result = pipeline.estimate_geometry(image.data(), size, size);
+    const auto result = geometry(pipeline, image, size, size);
 
-    check(close(result.intrinsics[0], 0.5656854F),
+    check(close(result.normalized_intrinsics[0], 0.5656854F),
           "MoGe focal sampling retains complete interior neighborhoods");
-    check(result.mask[32U * size + 32U] == 1,
+    check(result.valid[32U * size + 32U] == 1,
           "MoGe retained interior focal center remains valid geometry");
 }
 

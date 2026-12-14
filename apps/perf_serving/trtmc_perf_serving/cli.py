@@ -94,6 +94,9 @@ def build_parser() -> argparse.ArgumentParser:
     env.add_argument("--no-build-isolation", action="store_true", help="pip install --no-build-isolation")
     env.add_argument("--prepare", type=Path, help="a script run once with the environment's interpreter after "
                                                     "installing (for example an upstream checkout)")
+    env.add_argument("--prepare-input", type=Path, action="append", default=[],
+                     help="a file or directory the --prepare script reads; its contents key the environment "
+                          "(repeatable)")
 
     payload = commands.add_parser("payload", help="write aiperf mooncake_trace payloads for /v1/tasks")
     _profile_arguments(payload)
@@ -132,7 +135,7 @@ def serve(arguments: argparse.Namespace) -> int:
     profile = resolve_profile(
         arguments.profile, manifest_root=arguments.manifest_root, testcase=arguments.testcase,
         operation=arguments.operation, selected_task=arguments.selected_task, bundle=arguments.bundle,
-        runtime_root=arguments.runtime_root, overrides=_overrides(arguments.sets))
+        runtime_root=arguments.runtime_root, overrides=_overrides(arguments.sets), request_optional=True)
     revision = profile.model.hf_revision or arguments.revision or None
     # The baseline must be taken before the backend loads its model.
     memory_probe = None
@@ -216,8 +219,8 @@ def reference_env(arguments: argparse.Namespace) -> int:
     from .environments import reference_python
 
     python = (reference_python(arguments.requirements, arguments.root, build_isolation=not arguments.no_build_isolation,
-                               prepare=arguments.prepare)
-              if arguments.requirements else Path(sys.executable))
+                               prepare=arguments.prepare, prepare_inputs=arguments.prepare_input)
+              if arguments.requirements or arguments.prepare else Path(sys.executable))
     print(json.dumps({"python": str(python), "requirements": str(arguments.requirements or "") or None}))
     return 0
 

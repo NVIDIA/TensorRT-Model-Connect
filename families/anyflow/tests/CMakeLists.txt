@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+add_executable(test_anyflow_sdk_cpp cpp/sdk_consumer.cpp)
+target_include_directories(test_anyflow_sdk_cpp SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
+target_link_libraries(test_anyflow_sdk_cpp PRIVATE trtmc_c)
+target_compile_features(test_anyflow_sdk_cpp PRIVATE cxx_std_20)
+set_target_properties(test_anyflow_sdk_cpp PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_executable(test_anyflow_prompt_parity cpp/test_prompt_parity.cpp ../runtime/prompt_cleaner.cpp)
+target_include_directories(test_anyflow_prompt_parity PRIVATE ${PROJECT_SOURCE_DIR})
+target_include_directories(test_anyflow_prompt_parity SYSTEM PRIVATE ${ANYFLOW_SENTENCEPIECE_INCLUDE_DIR})
+target_link_libraries(test_anyflow_prompt_parity PRIVATE nlohmann_json::nlohmann_json ICU::uc ICU::i18n ${ANYFLOW_SENTENCEPIECE_LIBRARY})
+target_compile_features(test_anyflow_prompt_parity PRIVATE cxx_std_20)
+set_target_properties(test_anyflow_prompt_parity PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+add_executable(test_anyflow_schedule cpp/test_anyflow_schedule.cpp)
+target_include_directories(test_anyflow_schedule PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(test_anyflow_schedule PRIVATE nlohmann_json::nlohmann_json)
+target_compile_features(test_anyflow_schedule PRIVATE cxx_std_20)
+target_compile_options(test_anyflow_schedule PRIVATE -Wall -Wextra -Wpedantic -Werror -ffp-contract=off)
+add_dependencies(test_anyflow_schedule test_anyflow_sdk_cpp test_anyflow_prompt_parity)
+add_test(NAME anyflow_schedule COMMAND test_anyflow_schedule)
+set_tests_properties(anyflow_schedule PROPERTIES LABELS "cpu")

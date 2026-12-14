@@ -1,0 +1,29 @@
+{
+  "name": "qwen4-35b-a3b-fp8",
+  "family": "qwen4_moe_fp8",
+  "hf_id": "Qwen/Qwen4-35B-A3B-FP8",
+  "hf_revision": "4d35041fcd017a5608bd83bb65388757919d029c",
+  "bundle": "qwen4-35b-a3b-fp8.bundle",
+  "task": "vision_language_generation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 256,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "qwen4-35b-a3b-fp8-text",
+      "premerge": true,
+      "prompt": "What is the capital of France? Answer with only the city name.",
+      "max_new_tokens": 8,
+      "expected": "Paris"
+    },
+    {
+      "name": "qwen4-35b-a3b-fp8-ocr",
+      "premerge": true,
+      "prompt": "Read the word in this image. Return only the word.",
+      "image": "tensor",
+      "max_new_tokens": 8,
+      "expected": "TENSOR"
+    }
+  ]
+}

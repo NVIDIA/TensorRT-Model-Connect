@@ -1,0 +1,33 @@
+{
+  "name": "hunyuan-image-2.1",
+  "hf_id": "hunyuanvideo-community/HunyuanImage-2.1-Diffusers",
+  "hf_revision": "7e7b7a177de58591aeaffca0929f4765003d7ced",
+  "family": "hunyuan_image",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "image_height": 2048,
+  "image_width": 2048,
+  "max_sequence_length": 1000,
+  "bundle": "hunyuan-image-2.1.bundle",
+  "testcases": [
+    {
+      "name": "hunyuan-image-2.1-landscape",
+      "consumer": "cpp",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompt": "A watercolor landscape with one red cabin beside a blue lake, dark pine trees on the far shore and a snow-covered mountain behind it.",
+      "num_inference_steps": 50,
+      "seed": 42
+    },
+    {
+      "name": "hunyuan-image-2.1-glyph",
+      "consumer": "c",
+      "premerge": true,
+      "reference_precision": "bf16",
+      "prompt": "A front-facing photograph of a white rectangular sign on a brick wall. The sign reads \"HELLO\" in large black capital letters centered on the sign.",
+      "num_inference_steps": 50,
+      "seed": 11
+    }
+  ]
+}

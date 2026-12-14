@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/gte/reference/adapter.py  # unnormalized CLS pooling with rebuilt rotary buffers
+  trust_remote_code: true
+  options: {max_sequence_length: 512}
+
+# Catalog testcase uses structured inputs without a plain prompt: time the first STS-B sentence.
+performance:
+  suite: {from_benchmark: stsb}

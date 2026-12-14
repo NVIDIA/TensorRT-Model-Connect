@@ -1,0 +1,20 @@
+{
+  "name": "hermes-4.3-36b",
+  "hf_id": "NousResearch/Hermes-4.3-36B",
+  "hf_revision": "3899db2b6c4b35f16bde3b570bb7dd2775d56161",
+  "trust_remote_code": false,
+  "family": "seed_oss",
+  "task": "text_continuation",
+  "bundle": "hermes-4.3-36b.bundle",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [
+    {
+      "name": "hermes-4.3-36b",
+      "premerge": true,
+      "input_fixture": "hermes-4.3-36b.json",
+      "max_new_tokens": 8
+    }
+  ]
+}

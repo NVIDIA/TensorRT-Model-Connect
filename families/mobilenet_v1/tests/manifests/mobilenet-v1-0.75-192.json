@@ -1,0 +1,17 @@
+{
+  "name": "mobilenet-v1-0.75-192",
+  "hf_id": "optimum-intel-internal-testing/mobilenet_v1_0.75_192",
+  "hf_revision": "36a4e3365dad99b3549ea32dfb9e1da014a90b19",
+  "bundle": "mobilenet-v1-0.75-192.bundle",
+  "family": "mobilenet_v1",
+  "task": "image_to_class_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "mobilenet-v1-0.75-192",
+      "premerge": true,
+      "test_image": "data/test_img.png"
+    }
+  ]
+}

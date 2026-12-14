@@ -65,3 +65,7 @@ not an options bag. Every family must either implement the requested value or
 reject it. Cosmos3 accepts context parallel size 1 or 2. FLUX and Wan accept
 1, 2, 4, or 8; their family-owned builders and runtimes reject simultaneous
 tensor and context parallelism. Other families require the default value 1.
+
+Local pipeline discovery reads `model_index.json`, falling back to
+`modular_model_index.json` when the standard pipeline index is absent. A present
+standard index takes precedence, and malformed selected metadata fails explicitly.

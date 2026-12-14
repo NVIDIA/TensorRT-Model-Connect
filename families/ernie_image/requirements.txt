@@ -1,0 +1,4 @@
+diffusers==0.38.0
+safetensors>=0.7
+numpy>=2.0
+transformers==5.3.0

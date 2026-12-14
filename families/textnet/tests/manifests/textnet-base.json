@@ -1,0 +1,16 @@
+{
+  "name": "textnet-base",
+  "hf_id": "czczup/textnet-base",
+  "hf_revision": "6d2531fd3c7cb367bbfd570ca94ea7a0784b3099",
+  "family": "textnet",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "textnet-base.bundle",
+  "testcases": [
+    {
+      "name": "textnet-base",
+      "premerge": true
+    }
+  ]
+}

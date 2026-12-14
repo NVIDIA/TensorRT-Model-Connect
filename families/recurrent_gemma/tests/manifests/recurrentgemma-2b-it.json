@@ -1,0 +1,29 @@
+{
+  "name": "recurrentgemma-2b-it",
+  "hf_id": "google/recurrentgemma-2b-it",
+  "hf_revision": "2766eb5d4264c6c0357803990791f9ab9cd50f8e",
+  "bundle": "recurrentgemma-2b-it.bundle",
+  "family": "recurrent_gemma",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "testcases": [
+    {
+      "name": "recurrentgemma-2b-it-raw",
+      "premerge": true,
+      "prompt": "The chemical symbol for oxygen is",
+      "expected_answer": "O",
+      "max_new_tokens": 4
+    },
+    {
+      "name": "recurrentgemma-2b-it-chat",
+      "premerge": true,
+      "prompt": "\u00a0What is the capital of France? Answer with only the city name.\u2003",
+      "expected_answer": "Paris",
+      "eos_token_id": 1,
+      "max_new_tokens": 6,
+      "use_chat_template": true
+    }
+  ]
+}

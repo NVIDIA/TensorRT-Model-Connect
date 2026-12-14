@@ -1,0 +1,17 @@
+{
+  "name": "sew-d-tiny-100k-ft-ls100h",
+  "hf_id": "optimum-intel-internal-testing/sew-d-tiny-100k-ft-ls100h",
+  "hf_revision": "65384f55f667b8af9669f2e2e661b34103b62a05",
+  "bundle": "sew-d-tiny-100k-ft-ls100h.bundle",
+  "family": "sew_d",
+  "task": "speech_transcription",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "sew-d-tiny-100k-ft-ls100h",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav"
+    }
+  ]
+}

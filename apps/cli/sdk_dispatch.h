@@ -29,7 +29,8 @@ bool parse_bool(const std::string&, const std::string&);
 TextSource text_source(const Command&, const char* text_option = "--text");
 std::int32_t int_option(const Command&, const std::string&, std::int32_t, std::int32_t);
 float float_option(const Command&, const std::string&, float);
-io::LoadedImage read_image(const std::string&);
+io::LoadedImage read_image(const std::string& path, std::size_t max_pixels = 0,
+                           std::size_t max_decode_bytes = 0);
 std::vector<std::string> image_paths(const Command&);
 std::vector<float> read_float32_file(const std::string&);
 std::string read_structure_document(const std::string&);

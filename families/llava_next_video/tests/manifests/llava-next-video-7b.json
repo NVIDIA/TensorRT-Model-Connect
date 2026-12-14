@@ -1,0 +1,29 @@
+{
+  "name": "llava-next-video-7b",
+  "hf_id": "llava-hf/LLaVA-NeXT-Video-7B-hf",
+  "hf_revision": "f417d9edeb69a9eaa88283780332d00ce3c66593",
+  "family": "llava_next_video",
+  "task": "video_language_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "video_num_frames": 2,
+  "image_height": 336,
+  "image_width": 336,
+  "trust_remote_code": false,
+  "bundle": "llava-next-video-7b.bundle",
+  "testcases": [
+    {
+      "name": "llava-next-video-7b-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 8,
+      "prompts": [
+        "Describe the video in one sentence.",
+        "What color is the car?",
+        "Describe the video.",
+        "Describe the video in one sentence."
+      ]
+    }
+  ]
+}

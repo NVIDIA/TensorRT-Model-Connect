@@ -34,6 +34,14 @@ typedef struct {
     uint32_t width;
 } trtmc_image_mask_v1;
 
+/* Class ordinal and optional replay in the loaded family's declared layout.
+ * Vocabulary bounds, latent shape, initialization and sampling belong to the
+ * family. Empty replay selects family initialization. */
+typedef struct {
+    uint64_t class_id;
+    trtmc_f32_view initial_latents;
+} trtmc_class_id_to_image_request_v1;
+
 typedef struct {
     trtmc_string_view prompt;
     /* Optional host float32 in the loaded family's documented latent layout.
@@ -41,6 +49,15 @@ typedef struct {
      * supported replay/batch combinations; shared code never creates noise. */
     trtmc_f32_view initial_latents;
 } trtmc_text_to_image_request_v1;
+
+/* Borrowed float32 vectors in the loaded family's declared embedding space.
+ * Empty negative conditioning selects family-defined unconditional behavior.
+ * The family validates vector dimensions, values and latent replay layout. */
+typedef struct {
+    trtmc_f32_view embedding;
+    trtmc_f32_view negative_embedding;
+    trtmc_f32_view initial_latents;
+} trtmc_embedding_to_image_request_v1;
 
 typedef struct {
     const trtmc_image_input_v1* images;
@@ -76,10 +93,20 @@ typedef struct {
     uint32_t channels;
 } trtmc_image_result_view_v1;
 
+#define TRTMC_TASK_CLASS_ID_TO_IMAGE "class_id_to_image"
 #define TRTMC_TASK_TEXT_TO_IMAGE "text_to_image"
+#define TRTMC_TASK_EMBEDDING_TO_IMAGE "embedding_to_image"
 #define TRTMC_TASK_IMAGES_TEXT_TO_IMAGE_EDIT "images_text_to_image_edit"
 #define TRTMC_TASK_MASKED_IMAGE_TEXT_TO_IMAGE "masked_image_text_to_image"
 #define TRTMC_TASK_BATCH_TEXT_TO_IMAGE "batch_text_to_image"
+
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_class_id_to_image_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_image_result_view_v1*,
+                                          trtmc_error**);
+} trtmc_class_id_to_image_api_v1;
 
 typedef struct {
     trtmc_api_header header;
@@ -88,6 +115,14 @@ typedef struct {
     trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_image_result_view_v1*,
                                           trtmc_error**);
 } trtmc_text_to_image_api_v1;
+
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_embedding_to_image_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_image_result_view_v1*,
+                                          trtmc_error**);
+} trtmc_embedding_to_image_api_v1;
 
 typedef struct {
     trtmc_api_header header;

@@ -1,0 +1,16 @@
+{
+  "name": "levit-128s",
+  "hf_id": "facebook/levit-128S",
+  "hf_revision": "46576b0c1bead4e89d89eb42e0a1ad4cb236fb20",
+  "family": "levit",
+  "task": "image_to_class_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "levit-128s.bundle",
+  "testcases": [
+    {
+      "name": "levit-128s",
+      "premerge": true
+    }
+  ]
+}

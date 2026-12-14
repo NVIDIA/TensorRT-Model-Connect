@@ -58,6 +58,11 @@ def matmul_constant(
     output = product.get_output(0)
     if bias is None:
         return output
+    return add_bias(network, output, bias, rank=rank, dtype=dtype)
+
+
+def add_bias(network, output, bias: np.ndarray, *, rank: int, dtype: np.dtype):
+    """Add a per-channel bias to the output of a matmul."""
     bias_shape = (1,) * (rank - 1) + (int(bias.shape[0]),)
     bias_layer = network.add_constant(
         bias_shape, trt.Weights(np.ascontiguousarray(bias.reshape(bias_shape), dtype=dtype))

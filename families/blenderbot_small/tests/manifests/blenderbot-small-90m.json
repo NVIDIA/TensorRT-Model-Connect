@@ -1,0 +1,25 @@
+{
+  "name": "blenderbot-small-90m",
+  "family": "blenderbot_small",
+  "hf_id": "facebook/blenderbot_small-90M",
+  "hf_revision": "bbf60f5f68fd8789ac04bd1c20712233f3dc899f",
+  "bundle": "blenderbot-small-90m.bundle",
+  "task": "conditional_text_generation",
+  "precision": "fp32",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "blenderbot-small-90m-books",
+      "premerge": true,
+      "input_file": "data/books.txt",
+      "max_new_tokens": 48
+    },
+    {
+      "name": "blenderbot-small-90m-pets",
+      "premerge": true,
+      "input_file": "data/pets.txt",
+      "max_new_tokens": 48
+    }
+  ]
+}

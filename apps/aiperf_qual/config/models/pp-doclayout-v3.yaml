@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/pp_doclayout_v3/reference/adapter.py
+  requirements: families/pp_doclayout_v3/requirements.txt
+
+# Validate document layout detection parity on 20 seeded COCO images against Transformers PP-DocLayoutV3.
+absolute: [doclayout_parity]
+benchmarks:
+  doclayout_parity:
+    suite: doclayout-parity
+    metric: family_parity
+    gate:
+      checker: families.pp_doclayout_v3.reference.validation:check_layout_parity
+      min_iou: 0.90
+      max_score_diff: 0.05
+    suite_definition:
+      suite: pp-doclayout-v3-coco-20
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 20}
+      fields: {image: image_path}
+performance:
+  suite: {from_benchmark: doclayout-parity}

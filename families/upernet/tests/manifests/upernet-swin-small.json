@@ -1,0 +1,22 @@
+{
+  "name": "upernet-swin-small",
+  "hf_id": "openmmlab/upernet-swin-small",
+  "hf_revision": "bbf0728d41ee1595c6add925c233c5780a26c126",
+  "family": "upernet",
+  "task": "segmentation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "upernet-swin-small.bundle",
+  "testcases": [
+    {
+      "name": "upernet-swin-small-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "image_sizes": [[373, 621], [773, 315]],
+      "pixel_atol": 0.000002,
+      "logit_atol": 0.001,
+      "logit_rtol": 0.0001,
+      "minimum_mask_agreement": 0.999
+    }
+  ]
+}

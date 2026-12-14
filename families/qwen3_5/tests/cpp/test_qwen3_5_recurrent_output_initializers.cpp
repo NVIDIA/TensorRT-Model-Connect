@@ -188,8 +188,15 @@ void test_edge_video_requests() {
     config.max_new_tokens = 8;
     config.use_chat_template = true;
     config.enable_thinking = false;
+#ifdef TRTMC_QWEN35_EDGE_0121
+    config.repetition_penalty = 1.25F;
+#endif
     const auto request = edge::media_request(input, config, 128);
     const auto& item = request.requests.front();
+#ifdef TRTMC_QWEN35_EDGE_0121
+    check(item.repetitionPenalty == config.repetition_penalty,
+          "edge forwards the per-request repetition penalty for media");
+#endif
     check(item.imageBuffers.size() == 1 && item.imageBuffers[0].isVideo,
           "edge video remains one video rather than independent images");
     check(item.messages[0].contents.size() == 3 && item.messages[0].contents[1].type == "video" &&

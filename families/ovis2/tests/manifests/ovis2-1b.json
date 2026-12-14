@@ -1,0 +1,16 @@
+{
+  "name": "ovis2-1b-image-features",
+  "hf_id": "thisisiron/Ovis2-1B-hf",
+  "hf_revision": "9d91fce00dd32ac9bc5b53bc93c5d4ef804e0c8b",
+  "family": "ovis2",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "ovis2-1b-image-features.bundle",
+  "testcases": [
+    {
+      "name": "ovis2-1b-image-features",
+      "premerge": true
+    }
+  ]
+}

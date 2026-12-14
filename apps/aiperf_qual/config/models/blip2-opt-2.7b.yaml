@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/blip2/reference/adapter.py
+
+absolute:
+  - name: ocrbench
+    prompt_prefix: "Question: "
+    prompt_suffix: " Answer:"
+    # BLIP-2 accepts a raw image question and a greedy generation budget.
+    request:
+      max_new_tokens: 16
+      do_sample: false
+      temperature: null
+      top_k: null
+      top_p: null
+      use_chat_template: null
+      enable_thinking: null

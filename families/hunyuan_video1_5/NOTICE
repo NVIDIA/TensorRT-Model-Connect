@@ -1,0 +1,20 @@
+This family incorporates and adapts reference behavior from the following Apache-2.0 licensed projects:
+
+1. Hugging Face Diffusers (v0.39.0)
+   https://github.com/huggingface/diffusers/tree/v0.39.0
+   Copyright 2025 The HunyuanVideo Team, The Hunyuan Team, and The HuggingFace Team.
+   Licensed under the Apache License, Version 2.0.
+   Referenced for HunyuanVideo15Pipeline system prompt framing, glyph extraction,
+   HunyuanVideo15Transformer3DModel, and AutoencoderKLHunyuanVideo15 topology.
+
+2. Hugging Face Transformers (v5.2.0) — Qwen2 / Qwen2.5-VL
+   https://github.com/huggingface/transformers/tree/v5.2.0
+   Copyright The Qwen team, Alibaba Group and The HuggingFace Inc. team.
+   Licensed under the Apache License, Version 2.0.
+   Referenced for Qwen2 BPE pretokenization pattern and Qwen2_5_VLTextModel.
+
+3. Hugging Face Transformers (v5.2.0) — T5 / ByT5
+   https://github.com/huggingface/transformers/blob/v5.2.0/src/transformers/models/t5/modeling_t5.py
+   Copyright 2018 Mesh TensorFlow authors, T5 Authors and HuggingFace Inc. team.
+   Licensed under the Apache License, Version 2.0.
+   Referenced for T5 relative-position bucketing (`relative_buckets`) and T5EncoderModel (ByT5).

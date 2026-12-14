@@ -1,0 +1,18 @@
+{
+  "name": "dab-detr-resnet-50",
+  "family": "dab_detr",
+  "task": "image_to_boxes",
+  "hf_id": "IDEA-Research/dab-detr-resnet-50",
+  "hf_revision": "d8e2856ee1f7a28088f0b8069ceebf2a44cb5042",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1,
+  "bundle": "dab-detr-resnet-50.bundle",
+  "testcases": [
+    {
+      "name": "dab-detr-resnet-50",
+      "premerge": true,
+      "test_image": "data/vehicle.jpeg"
+    }
+  ]
+}

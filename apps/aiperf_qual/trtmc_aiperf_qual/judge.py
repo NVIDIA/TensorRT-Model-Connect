@@ -13,6 +13,7 @@ from .compat import report as normalized_report
 from .noninferiority import t_quantile
 
 METRIC = "trtmc_model_call_time"
+CPU_REFERENCE_TIMING = "native CPU reference and TRTMC GPU timings are reported independently"
 
 
 def light_key(item: Mapping[str, Any]) -> str:
@@ -232,6 +233,8 @@ def judge_performance(candidate: Mapping[str, Any], reference: Mapping[str, Any]
                if stats.get("p50_ms") is None]
     if errors:
         return {**result, "notes": [], "light": "error", "reasons": errors}
+    if "cpu" in reference.get("reference_devices", ()):
+        return {**result, "notes": [], "light": "white", "reasons": [CPU_REFERENCE_TIMING]}
     reasons, notes = [], []
     if not_equivalent:  # the native reference times a different workload (configured per model)
         reasons.append(f"not the same workload: {not_equivalent}")

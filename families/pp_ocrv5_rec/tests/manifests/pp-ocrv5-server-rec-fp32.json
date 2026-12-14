@@ -1,0 +1,24 @@
+{
+  "name": "pp-ocrv5-server-rec-fp32",
+  "family": "pp_ocrv5_rec",
+  "hf_id": "PaddlePaddle/PP-OCRv5_server_rec_safetensors",
+  "hf_revision": "542979d7cc3791732bb12af35313a6840952d79f",
+  "task": "images_text_to_text",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "pp-ocrv5-rec.bundle",
+  "testcases": [
+    {
+      "name": "pp-ocrv5-hello",
+      "image": "fixtures/hello.png",
+      "expected_text": "HELLO WORLD",
+      "premerge": true
+    },
+    {
+      "name": "pp-ocrv5-connect",
+      "image": "fixtures/connect.png",
+      "expected_text": "Model Connect 2026",
+      "premerge": true
+    }
+  ]
+}

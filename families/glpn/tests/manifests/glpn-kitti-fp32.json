@@ -1,0 +1,11 @@
+{
+  "name": "glpn-kitti-fp32",
+  "hf_id": "vinvino02/glpn-kitti",
+  "hf_revision": "e9e84852cb27aa6347db0f98bf86e296505ac014",
+  "family": "glpn",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "glpn-kitti.bundle",
+  "testcases": [{"name": "glpn-kitti-vehicle", "premerge": true}]
+}

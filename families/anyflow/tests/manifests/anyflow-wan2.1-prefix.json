@@ -1,0 +1,24 @@
+{
+  "name": "anyflow-wan2.1-prefix",
+  "hf_id": "nvidia/AnyFlow-Wan2.1-T2V-1.3B-Diffusers",
+  "hf_revision": "4c2ec05c7fa4dbafbca131ad32430905c7ff2974",
+  "bundle": "anyflow-wan2.1-prefix.bundle",
+  "family": "anyflow",
+  "task": "video_text_to_video_edit",
+  "precision": "bf16",
+  "trust_remote_code": false,
+  "image_height": 256,
+  "image_width": 448,
+  "video_num_frames": 17,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "anyflow-wan2.1-prefix-four-step",
+      "premerge": true,
+      "prompt": "A red rubber ball is rolling from the left side of a light wooden tabletop toward the right.",
+      "seed": 7,
+      "num_steps": 4,
+      "fps": 16
+    }
+  ]
+}

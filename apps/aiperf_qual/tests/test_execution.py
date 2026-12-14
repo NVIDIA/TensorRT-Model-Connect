@@ -15,10 +15,11 @@ def same_work(mine, theirs):
                             {"work": [theirs] if theirs is not None else []}) is None
 
 
-def raw(index, ms, tokens=32, **extra):
+def raw(index, ms, tokens=32, *, reference_device=None, **extra):
     return {"metadata": {"session_num": index, "benchmark_phase": "profiling"}, "status": 200,
             "payload": {"request": {"prompt": str(index)}}, "responses": [{"text": json.dumps({
-                "trtmc_timing": {"model_call_ms": ms}, "trtmc_observation": {"output_tokens": tokens}})}], **extra}
+                "trtmc_timing": {"model_call_ms": ms, "reference_device": reference_device},
+                "trtmc_observation": {"output_tokens": tokens}})}], **extra}
 
 
 def identity(side, **extra):
@@ -34,6 +35,21 @@ def collect(session, side, rows, units=None, **extra):
 def new_session(tmp_path):
     return execution.Session(tmp_path, {"warmup": 1}, lambda: 0,
                              lambda obs: judge.work_signature("generate", obs), same_work)
+
+
+def test_cpu_reference_keeps_raw_timing_without_a_gpu_speedup(tmp_path):
+    evidence = new_session(tmp_path)
+    collect(evidence, "candidate", [raw(0, 10)])
+    collect(evidence, "reference", [raw(0, 20, reference_device="cpu")])
+
+    result, = evidence.natural_performance()
+    assert not result["comparable"] and "native CPU reference" in " ".join(result["reasons"])
+    assert result["candidate"]["p50_ms"] == 10 and result["reference"]["p50_ms"] == 20
+    assert not {"speedup", "natural_task_speedup", "total_time_speedup"} & result.keys()
+
+    timed = judge.judge_performance({"p50_ms": 10}, {"p50_ms": 20, "reference_devices": ["cpu"]},
+                                    margin_percent=5, max_ci_percent=5, outputs_match=True, output_reason="match")
+    assert timed["light"] == "white" and "speedup" not in timed
 
 
 @pytest.mark.parametrize("busy", [None, 20, 100])
@@ -213,6 +229,19 @@ def test_natural_timings_name_the_native_mode_that_answered(tmp_path):
     row, = evidence.natural_performance()
     assert row["reference_mode"] == "eager"
     assert any(note.startswith("Native torch.compile failed") and note.endswith("X") for note in row["notes"])
+    assert row["compile_fallback"] == "compile fp16: ServiceError: X"  # structured for the summary
+    evidence = new_session(tmp_path / "floor")  # a timed compile batch and an eager batch that answered nothing
+    collect(evidence, "candidate", [raw(0, 10)])
+    collect(evidence, "reference", [raw(0, 20)], mode="compile")
+    collect(evidence, "reference", [], mode="eager")
+    assert evidence.natural_performance()[0]["reference_mode"] == "compile"
+    evidence = new_session(tmp_path / "excluded")  # an eager batch of capacity-rejected samples names no mode
+    body = json.dumps({"error": {"message": "prompt exceeds the prefill profile", "code": "backend_rejected_request"}})
+    rejected = {**raw(1, 10), "status": 422, "responses": [], "error": {"code": 422, "message": body}}
+    collect(evidence, "candidate", [raw(0, 10), rejected])
+    collect(evidence, "reference", [raw(0, 20)], mode="compile")
+    collect(evidence, "reference", [raw(1, 20)], mode="eager")
+    assert evidence.natural_performance([{"suite": "evaluation", "out_of_capacity": 1}])[0]["reference_mode"] == "compile"
     evidence = new_session(tmp_path / "failed")  # no native mode answered: none is named
     collect(evidence, "candidate", [raw(0, 10)])
     row, = evidence.natural_performance()

@@ -1,0 +1,24 @@
+{
+  "name": "falcon-h1-tiny-90m",
+  "hf_id": "tiiuae/Falcon-H1-Tiny-90M-Instruct",
+  "hf_revision": "e6389502a0b12cd8da894b395ba5bf7436873b16",
+  "bundle": "falcon-h1-tiny-90m.bundle",
+  "family": "falcon_h1",
+  "task": "text_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "falcon-h1-tiny-90m-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 16,
+      "prompts": [
+        "\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n",
+        "\n<|im_start|>user\nAnswer briefly: what is 2+3?<|im_end|>\n<|im_start|>assistant\n",
+        "\n<|im_start|>user\nSay the word café.<|im_end|>\n<|im_start|>assistant\n"
+      ]
+    }
+  ]
+}

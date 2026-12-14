@@ -37,7 +37,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY, path
-        assert manifest["task"] == "monocular_geometry", path
+        assert manifest["task"] == "image_to_metric_geometry", path
         assert manifest["precision"] == "fp32", path
         assert manifest["tensor_parallel_size"] == 1, path
         for case in manifest["testcases"]:
@@ -126,7 +126,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
             model_dir=model_dir,
             output_path=bundle,
             family=_FAMILY,
-            task="monocular_geometry",
+            task="image_to_metric_geometry",
             precision=manifest["precision"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
         )
@@ -148,7 +148,7 @@ def _inspect_bundle(binary: Path, bundle: Path) -> None:
     )
     payload = json.loads(completed.stdout)
     assert payload["family"] == _FAMILY
-    assert payload["task"] == "monocular_geometry"
+    assert payload["task"] == "image_to_metric_geometry"
     assert "engine.plan" in payload["sections"]
 
 
@@ -220,6 +220,26 @@ def _run_native(
         {"argv": completed.args, "stdout": completed.stdout, "stderr": completed.stderr},
     )
     return _load_native_geometry(output_dir, completed.stdout)
+
+
+def _run_sdk(bundle: Path, runtime: Path, image: Path, work: Path) -> dict[str, np.ndarray]:
+    from PIL import Image
+
+    with Image.open(image) as source:
+        pixels = np.asarray(source.convert("RGB"), dtype=np.float32) / np.float32(255)
+    height, width = pixels.shape[:2]
+    raw = work / "sdk-input.f32"
+    pixels.tofile(raw)
+    output = work / "sdk"
+    build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    subprocess.run([str(build / "test_moge_sdk_cpp"), str(bundle), str(runtime), str(raw),
+                    str(height), str(width), str(output)], check=True, timeout=1800)
+    return {
+        "points": np.fromfile(output / "points.f32", dtype="<f4").reshape(height, width, 3),
+        "depth": np.fromfile(output / "depth.f32", dtype="<f4").reshape(height, width),
+        "mask": np.fromfile(output / "mask.u8", dtype=np.uint8).reshape(height, width),
+        "intrinsics": np.fromfile(output / "intrinsics.f32", dtype="<f4").reshape(3, 3),
+    }
 
 
 def _run_reference(
@@ -397,13 +417,16 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     record_evidence("reference", reference)
     thresholds = record_evidence("thresholds", _thresholds(case_name))
     record_evidence("thresholds", thresholds)
-    for name, value in _metrics(actual, reference).items():
-        threshold = float(thresholds[name])
-        with evidence_stage("compare"):
-            assert np.isfinite(value), name
-        if _OPERATORS[name] == "<=":
+    with evidence_stage("sdk"):
+        sdk = _run_sdk(bundle, runtime_root, image, tmp_path)
+    for candidate in (actual, sdk):
+        for name, value in _metrics(candidate, reference).items():
+            threshold = float(thresholds[name])
             with evidence_stage("compare"):
-                assert value <= threshold, f"{name}: {value} > {threshold}"
-        else:
-            with evidence_stage("compare"):
-                assert value >= threshold, f"{name}: {value} < {threshold}"
+                assert np.isfinite(value), name
+            if _OPERATORS[name] == "<=":
+                with evidence_stage("compare"):
+                    assert value <= threshold, f"{name}: {value} > {threshold}"
+            else:
+                with evidence_stage("compare"):
+                    assert value >= threshold, f"{name}: {value} < {threshold}"

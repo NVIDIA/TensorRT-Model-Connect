@@ -1,0 +1,27 @@
+{
+  "name": "tapas-base-finetuned-wtq",
+  "hf_id": "google/tapas-base-finetuned-wtq",
+  "hf_revision": "e3dde1905dea877b0df1a5c057533e48327dee77",
+  "bundle": "tapas-base-finetuned-wtq.bundle",
+  "family": "tapas",
+  "task": "context_question_answering",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "testcases": [
+    {
+      "name": "tapas-wtq-cell-lookup",
+      "premerge": true,
+      "context_file": "city-tickets.json",
+      "prompt": "Which country is Paris in?",
+      "expected_answer": "France"
+    },
+    {
+      "name": "tapas-wtq-sum",
+      "premerge": true,
+      "context_file": "city-tickets.json",
+      "prompt": "How many tickets were sold in total?",
+      "expected_answer": "SUM > 10, 20, 15"
+    }
+  ]
+}

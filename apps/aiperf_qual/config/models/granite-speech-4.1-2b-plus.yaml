@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/granite_speech_plus/reference/adapter.py
+  requirements: families/granite_speech_plus/tests/requirements.txt
+  mode: eager
+absolute:
+  - name: librispeech
+    suite: granite-speech-4.1-2b-plus-librispeech-short
+    suite_definition: granite-speech-4.1-2b-plus-librispeech-short
+performance:
+  suite: {from_benchmark: granite-speech-4.1-2b-plus-librispeech-short}

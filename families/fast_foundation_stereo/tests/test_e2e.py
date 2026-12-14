@@ -144,10 +144,14 @@ def _model_dir(manifest: dict, tmp_path: Path) -> Path:
     )
     assert checkpoint.is_file()
 
+    # Link the source tree but give the copy its own weights directory: a linked
+    # weights directory would place the checkpoint inside the shared source
+    # tree, and the next case in the same session would then collide with it.
     prepared = tmp_path / "fast-foundation-stereo-model"
     prepared.mkdir()
     for path in source.iterdir():
-        (prepared / path.name).symlink_to(path, target_is_directory=path.is_dir())
+        if path.name != "weights":
+            (prepared / path.name).symlink_to(path, target_is_directory=path.is_dir())
     weights = prepared / "weights/23-36-37"
     weights.mkdir(parents=True)
     (weights / "model_best_bp2_serialize.pth").symlink_to(checkpoint)

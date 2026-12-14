@@ -1,0 +1,26 @@
+{
+  "name": "sew-tiny-100k-fp32",
+  "family": "sew",
+  "task": "audio_to_frame_features",
+  "hf_id": "asapp/sew-tiny-100k",
+  "hf_revision": "085f3cbb05d02db02b7b4d575d4c9bb9d7689df9",
+  "bundle": "sew.bundle",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "sew-chirp",
+      "signal": "chirp",
+      "seed": 7,
+      "omit_sample_rate": false,
+      "premerge": true
+    },
+    {
+      "name": "sew-two-tones",
+      "signal": "tones",
+      "seed": 13,
+      "omit_sample_rate": true,
+      "premerge": true
+    }
+  ]
+}

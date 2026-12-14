@@ -6,8 +6,13 @@
 
 #include "families/qwen3_5_moe/runtime/edge_llm/contract.h"
 
+#ifdef TRTMC_QWEN35_MOE_EDGE_012
+#include <tensorrt_edgellm/runtime/llmRuntimeUtils.h>
+#include <tensorrt_edgellm/runtime/streaming.h>
+#else
 #include <edgellm/cpp/runtime/llmRuntimeUtils.h>
 #include <edgellm/cpp/runtime/streaming.h>
+#endif
 #include <nlohmann/json.hpp>
 
 namespace trtmc::qwen3_5_moe::edge_llm {
@@ -70,6 +75,9 @@ make_request(const std::string& prompt, const TextGenerationConfig& config, bool
     validate_generation(config);
     trt_edgellm::rt::LLMGenerationRequest request{};
     request.requests.resize(1);
+#ifdef TRTMC_QWEN35_MOE_EDGE_0121
+    request.requests.front().repetitionPenalty = config.repetition_penalty;
+#endif
     auto& messages = request.requests.front().messages;
     if (has_image) {
         // Edge 0.11 raw mode requires preformatted media content. Its provider

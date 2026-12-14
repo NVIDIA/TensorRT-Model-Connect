@@ -202,6 +202,8 @@ int run_qualification(int argc, char** argv) {
     const double minimum = *std::min_element(timings.begin(), timings.end());
     const double maximum = *std::max_element(timings.begin(), timings.end());
     const double jitter = maximum - minimum;
+    // cudaMemGetInfo observes the entire device, including allocations and releases by other
+    // processes. This is net device growth across the load, not this process's allocation.
     const double gpu_delta_mib =
         free_before > free_after ? static_cast<double>(free_before - free_after) / (1 << 20) : 0.0;
     std::cout << std::setprecision(9) << "{\"num_hypotheses\":" << result.num_hypotheses
@@ -210,6 +212,9 @@ int run_qualification(int argc, char** argv) {
               << ",\"tracking_jitter_ms\":" << jitter
               << ",\"tracking_throughput_hz\":" << (p50 > 0.0 ? 1000.0 / p50 : 0.0)
               << ",\"startup_ms\":" << startup_ms << ",\"gpu_memory_delta_mib\":" << gpu_delta_mib
+              << ",\"gpu_memory_measurement_scope\":\"device_global\""
+              << ",\"gpu_memory_free_before_mib\":" << static_cast<double>(free_before) / (1 << 20)
+              << ",\"gpu_memory_free_after_mib\":" << static_cast<double>(free_after) / (1 << 20)
               << ",\"gpu_memory_total_mib\":" << static_cast<double>(total_memory) / (1 << 20)
               << ",\"refinement_ms\":" << result.refinement_ms
               << ",\"scoring_ms\":" << result.scoring_ms
