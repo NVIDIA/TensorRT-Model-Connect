@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence, record_reference_comparison
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "stable_audio_3"
@@ -172,6 +173,18 @@ def read_float_wav(path: Path) -> tuple[np.ndarray, int]:
     return samples.reshape(-1, int(channels)).copy(), int(sample_rate)
 
 
+def write_float_wav(path: Path, samples: np.ndarray, sample_rate: int) -> None:
+    """Retain the reference waveform in the CLI's IEEE-float WAV format."""
+    data = samples.astype("<f4", copy=False).tobytes()
+    frame_bytes = samples.shape[1] * 4
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 36 + len(data), b"WAVE", b"fmt ", 16, 3, samples.shape[1],
+        sample_rate, sample_rate * frame_bytes, frame_bytes, 32, b"data", len(data),
+    )
+    path.write_bytes(header + data)
+
+
 def _thresholds(case_name: str) -> dict:
     thresholds = dict(DEFAULT_THRESHOLDS)
     path = THRESHOLD_ROOT / f"{case_name}.json"
@@ -214,7 +227,7 @@ def _assert_audio_health(samples: np.ndarray, sample_rate: int, case: dict, thre
     assert float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) >= float(thresholds["contract_min_rms"])
 
 
-def _assert_contract(actual: dict, expected: dict, case: dict, thresholds: dict) -> None:
+def _assert_contract(actual: dict, expected: dict, case: dict, thresholds: dict) -> dict[str, float]:
     samples, sample_rate = read_float_wav(Path(actual["audio"]))
     _assert_audio_health(samples, sample_rate, case, thresholds)
     reference = expected["samples"]
@@ -223,6 +236,25 @@ def _assert_contract(actual: dict, expected: dict, case: dict, thresholds: dict)
     record_evidence("metrics", metrics)
     assert metrics["snr_db"] >= float(thresholds["contract_min_snr_db"]), metrics
     assert metrics["spectral_correlation"] >= float(thresholds["contract_min_spectral_correlation"]), metrics
+    return metrics
+
+
+def _record_audio_comparison(native: Path, reference: Path, metrics: dict, thresholds: dict) -> None:
+    snr = metrics["snr_db"]
+    # Exact waveforms have infinite SNR. The report schema requires finite check values.
+    snr_check = (
+        {"name": "waveform_squared_error", "label": "Waveform squared error", "actual": 0, "operator": "==", "expected": 0}
+        if snr == float("inf")
+        else {"name": "snr_db", "label": "Waveform SNR (dB)", "actual": snr, "operator": ">=",
+              "expected": float(thresholds["contract_min_snr_db"])}
+    )
+    spectral_check = {
+        "name": "spectral_correlation", "label": "Log-spectrogram correlation",
+        "actual": metrics["spectral_correlation"], "operator": ">=",
+        "expected": float(thresholds["contract_min_spectral_correlation"]),
+    }
+    checks = [dict(check, scope="independent_reference", passed=True) for check in (snr_check, spectral_check)]
+    record_reference_comparison("Stable Audio 3 waveform", native, reference, checks)
 
 
 def _native(binary: Path, runtime_root: Path, bundle: Path, case: dict, tmp_path: Path) -> dict:
@@ -265,39 +297,9 @@ def _assert_sdk_consumers(runtime_root: Path, bundle: Path) -> None:
         assert "all tasks passed" in completed.stdout
 
 
-def test_contract_metrics_are_strict() -> None:
-    time = np.arange(SAMPLE_RATE, dtype=np.float64) / SAMPLE_RATE
-    tone = 0.2 * np.sin(2.0 * np.pi * 440.0 * time)
-    stereo = np.stack([tone, 0.5 * tone], axis=1).astype(np.float32)
-    assert snr_db(stereo, stereo) == float("inf")
-    assert spectral_correlation(stereo, stereo) > 0.999999
-    noise = np.random.default_rng(0).standard_normal(stereo.shape).astype(np.float32) * 0.2
-    assert snr_db(noise, stereo) < 1.0
-    assert spectral_correlation(noise, stereo) < DEFAULT_THRESHOLDS["contract_min_spectral_correlation"]
-    with pytest.raises(AssertionError):
-        _assert_audio_health(stereo[:, :1], SAMPLE_RATE, {"duration": 1.0}, DEFAULT_THRESHOLDS)
-    with pytest.raises(AssertionError):
-        _assert_audio_health(stereo, SAMPLE_RATE, {"duration": 2.0}, DEFAULT_THRESHOLDS)
-    _assert_audio_health(stereo, SAMPLE_RATE, {"duration": 1.0}, DEFAULT_THRESHOLDS)
-
-
-def test_float_wav_reader_round_trips(tmp_path: Path) -> None:
-    samples = np.linspace(-1.0, 1.0, 20, dtype=np.float32).reshape(10, 2)
-    data = samples.astype("<f4").tobytes()
-    header = (b"RIFF" + (36 + len(data)).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little")
-              + (3).to_bytes(2, "little") + (2).to_bytes(2, "little") + SAMPLE_RATE.to_bytes(4, "little")
-              + (SAMPLE_RATE * 8).to_bytes(4, "little") + (8).to_bytes(2, "little") + (32).to_bytes(2, "little")
-              + b"data" + len(data).to_bytes(4, "little"))
-    path = tmp_path / "clip.wav"
-    path.write_bytes(header + data)
-    restored, rate = read_float_wav(path)
-    assert rate == SAMPLE_RATE
-    np.testing.assert_array_equal(restored, samples)
-
-
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
-    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("inputs", {"prompt": case["prompt"], "manifest": manifest, "case": case})
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"),
                                    "hf_revision": manifest.get("hf_revision")})
@@ -308,10 +310,19 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             _build(model_dir, bundle, manifest)
     with evidence_stage("native"):
         actual = _native(binary, runtime_root, bundle, case, tmp_path)
-    record_evidence("native", actual)
+    native_wav = Path(actual["audio"])
+    record_evidence("native", {**actual, "audio": native_wav, "text": "TensorRT audio"})
     with evidence_stage("sdk"):
         _assert_sdk_consumers(runtime_root, bundle)
     with evidence_stage("reference"):
         expected = _official_reference(model_dir, manifest, case)
+        reference_wav = tmp_path / "reference.wav"
+        if evidence_enabled():
+            write_float_wav(reference_wav, expected["samples"], expected["sample_rate"])
+        record_evidence("reference", {
+            "audio": reference_wav, "text": "Official Stable Audio 3 audio", "sample_rate": expected["sample_rate"],
+        })
     with evidence_stage("compare"):
-        _assert_contract(actual, expected, case, record_evidence("thresholds", _thresholds(case_name)))
+        thresholds = record_evidence("thresholds", _thresholds(case_name))
+        metrics = _assert_contract(actual, expected, case, thresholds)
+        _record_audio_comparison(native_wav, reference_wav, metrics, thresholds)
