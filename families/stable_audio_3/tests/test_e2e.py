@@ -79,6 +79,16 @@ def _selected_cases(config) -> tuple[list[str], bool]:
                        or manifest["name"] in model_filters)
         if model_match and (not testcase_filters or name in testcase_filters):
             selected.append(name)
+    family_selectors = {FAMILY, *CASES, *(manifest["name"] for _, manifest, _ in CASES.values())}
+    if not selected:
+        family_only = bool(config.args) and all(
+            (config.invocation_params.dir / arg.split("::", 1)[0]).resolve().is_relative_to(TEST_ROOT.parent)
+            for arg in config.args
+        )
+        family_models = bool(model_filters) and model_filters <= family_selectors
+        family_cases = bool(testcase_filters) and testcase_filters <= CASES.keys()
+        if family_only or family_models or family_cases:
+            raise pytest.UsageError(f"no {FAMILY} E2E cases match the requested model and testcase selectors")
     return sorted(selected), True
 
 
@@ -144,10 +154,13 @@ def _environment(runtime_root: Path) -> dict:
 def _run_json(binary: Path, runtime_root: Path, bundle: Path, case: dict, *arguments: str) -> dict:
     completed = subprocess.run(
         [str(binary), "generate-audio", str(bundle), "--runtime-root", str(runtime_root), *arguments],
-        check=True, capture_output=True, text=True, env=_environment(runtime_root),
+        capture_output=True, text=True, env=_environment(runtime_root),
         timeout=int(case.get("runtime_timeout_s", 1800)))
-    record_evidence("commands", {"argv": getattr(completed, "args", None)})
+    record_evidence("commands", {"argv": completed.args, "returncode": completed.returncode})
     record_evidence("native", {"stdout": completed.stdout, "stderr": completed.stderr})
+    assert completed.returncode == 0, (
+        f"generate-audio exited with {completed.returncode}\n{completed.stdout}\n{completed.stderr}"
+    )
     payloads = []
     for line in completed.stdout.splitlines():
         start = line.find("{")
@@ -214,7 +227,11 @@ def spectral_correlation(actual: np.ndarray, expected: np.ndarray) -> float:
         for size in (512, 2048, 8192):
             a = _log_spectrogram(actual[:, channel].astype(np.float64), size).ravel()
             e = _log_spectrogram(expected[:, channel].astype(np.float64), size).ravel()
-            scores.append(float(np.corrcoef(a, e)[0, 1]))
+            with np.errstate(invalid="ignore", divide="ignore"):
+                score = float(np.corrcoef(a, e)[0, 1])
+            if not np.isfinite(score):
+                return -1.0
+            scores.append(score)
     return min(scores)
 
 
@@ -227,19 +244,22 @@ def _assert_audio_health(samples: np.ndarray, sample_rate: int, case: dict, thre
     assert float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) >= float(thresholds["contract_min_rms"])
 
 
-def _assert_contract(actual: dict, expected: dict, case: dict, thresholds: dict) -> dict[str, float]:
-    samples, sample_rate = read_float_wav(Path(actual["audio"]))
+def _assert_contract(actual: dict, expected: dict, case: dict, thresholds: dict, reference_wav: Path) -> None:
+    native_wav = Path(actual["audio"])
+    samples, sample_rate = read_float_wav(native_wav)
     _assert_audio_health(samples, sample_rate, case, thresholds)
     reference = expected["samples"]
-    assert reference.shape == samples.shape
     metrics = {"snr_db": snr_db(samples, reference), "spectral_correlation": spectral_correlation(samples, reference)}
     record_evidence("metrics", metrics)
-    assert metrics["snr_db"] >= float(thresholds["contract_min_snr_db"]), metrics
-    assert metrics["spectral_correlation"] >= float(thresholds["contract_min_spectral_correlation"]), metrics
-    return metrics
+    snr_passed = metrics["snr_db"] >= float(thresholds["contract_min_snr_db"])
+    spectral_passed = metrics["spectral_correlation"] >= float(thresholds["contract_min_spectral_correlation"])
+    _record_audio_comparison(native_wav, reference_wav, metrics, thresholds, snr_passed, spectral_passed)
+    assert snr_passed, metrics
+    assert spectral_passed, metrics
 
 
-def _record_audio_comparison(native: Path, reference: Path, metrics: dict, thresholds: dict) -> None:
+def _record_audio_comparison(native: Path, reference: Path, metrics: dict, thresholds: dict,
+                             snr_passed: bool, spectral_passed: bool) -> None:
     snr = metrics["snr_db"]
     # Exact waveforms have infinite SNR. The report schema requires finite check values.
     snr_check = (
@@ -253,7 +273,10 @@ def _record_audio_comparison(native: Path, reference: Path, metrics: dict, thres
         "actual": metrics["spectral_correlation"], "operator": ">=",
         "expected": float(thresholds["contract_min_spectral_correlation"]),
     }
-    checks = [dict(check, scope="independent_reference", passed=True) for check in (snr_check, spectral_check)]
+    checks = [
+        dict(snr_check, scope="independent_reference", passed=snr_passed),
+        dict(spectral_check, scope="independent_reference", passed=spectral_passed),
+    ]
     record_reference_comparison("Stable Audio 3 waveform", native, reference, checks)
 
 
@@ -266,7 +289,6 @@ def _native(binary: Path, runtime_root: Path, bundle: Path, case: dict, tmp_path
     assert output.is_file()
     assert payload["sample_rate"] == SAMPLE_RATE and payload["channels"] == CHANNELS
     payload["audio"] = str(output)
-    record_evidence("native_artifacts", {"files": [output]})
     return payload
 
 
@@ -279,10 +301,11 @@ def _official_reference(model_dir: Path, manifest: dict, case: dict) -> dict:
     try:
         samples = official_reference.generate(official, str(case["prompt"]), duration=float(case["duration"]),
                                               steps=int(case["steps"]), seed=int(case["seed"]))
+        sample_rate = int(official.model_config["sample_rate"])
     finally:
         del official
         torch.cuda.empty_cache()
-    return {"samples": samples, "sample_rate": SAMPLE_RATE}
+    return {"samples": samples, "sample_rate": sample_rate}
 
 
 def _assert_sdk_consumers(runtime_root: Path, bundle: Path) -> None:
@@ -290,11 +313,15 @@ def _assert_sdk_consumers(runtime_root: Path, bundle: Path) -> None:
     for language in ("c", "cpp"):
         consumer = native_build / f"test_{FAMILY}_sdk_{language}"
         assert consumer.is_file(), f"build the family-owned SDK consumer: {consumer.name}"
-        completed = subprocess.run([str(consumer), str(bundle), str(runtime_root)], check=True,
+        completed = subprocess.run([str(consumer), str(bundle), str(runtime_root)],
                                    capture_output=True, text=True, env=_environment(runtime_root),
                                    timeout=900)
-        record_evidence(f"sdk_{language}", {"stdout": completed.stdout})
-        assert "all tasks passed" in completed.stdout
+        record_evidence(f"sdk_{language}", {
+            "returncode": completed.returncode, "stdout": completed.stdout, "stderr": completed.stderr,
+        })
+        assert completed.returncode == 0 and "all tasks passed" in completed.stdout, (
+            f"{consumer.name} exited with {completed.returncode}\n{completed.stdout}\n{completed.stderr}"
+        )
 
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
@@ -314,8 +341,10 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("native", {**actual, "audio": native_wav, "text": "TensorRT audio"})
     with evidence_stage("sdk"):
         _assert_sdk_consumers(runtime_root, bundle)
+    thresholds = record_evidence("thresholds", _thresholds(case_name))
     with evidence_stage("reference"):
         expected = _official_reference(model_dir, manifest, case)
+        _assert_audio_health(expected["samples"], expected["sample_rate"], case, thresholds)
         reference_wav = tmp_path / "reference.wav"
         if evidence_enabled():
             write_float_wav(reference_wav, expected["samples"], expected["sample_rate"])
@@ -323,6 +352,4 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             "audio": reference_wav, "text": "Official Stable Audio 3 audio", "sample_rate": expected["sample_rate"],
         })
     with evidence_stage("compare"):
-        thresholds = record_evidence("thresholds", _thresholds(case_name))
-        metrics = _assert_contract(actual, expected, case, thresholds)
-        _record_audio_comparison(native_wav, reference_wav, metrics, thresholds)
+        _assert_contract(actual, expected, case, thresholds, reference_wav)

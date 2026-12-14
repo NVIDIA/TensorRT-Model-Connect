@@ -35,3 +35,13 @@ def test_float_wav_round_trips(tmp_path: Path) -> None:
     restored, rate = e2e.read_float_wav(path)
     assert rate == e2e.SAMPLE_RATE
     np.testing.assert_array_equal(restored, samples)
+
+
+def test_spectral_correlation_rejects_a_silent_channel() -> None:
+    time = np.arange(e2e.SAMPLE_RATE, dtype=np.float64) / e2e.SAMPLE_RATE
+    tone = (0.2 * np.sin(2.0 * np.pi * 440.0 * time)).astype(np.float32)
+    reference = np.stack([tone, tone], axis=1)
+    native = np.stack([tone, np.zeros_like(tone)], axis=1)
+    score = e2e.spectral_correlation(native, reference)
+    assert np.isfinite(score)
+    assert score < e2e.DEFAULT_THRESHOLDS["contract_min_spectral_correlation"]
