@@ -19,6 +19,7 @@
 
 namespace trtmc {
 namespace {
+constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
 
 constexpr int32_t kMaximumBlockLength = 8;
 constexpr int32_t kVocabSize = 250624;
@@ -87,6 +88,8 @@ TextResult K2HorizonUnoTextGenerationPipeline::run(const internal::TextContinuat
     if (cfg.eos_token_id >= kVocabSize || (cfg.use_chat_template && cfg.eos_token_id >= 0))
         throw internal::ConfigError("invalid Uno EOS override for the requested mode");
     if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (text->size() > kMaxRawPrefixBytes)
+            throw std::invalid_argument("Uno raw prefix exceeds 256 KiB");
         if (!text->empty() && !text->data())
             throw std::invalid_argument("Uno text prefix has no storage");
         return generate(std::string(*text), cfg);

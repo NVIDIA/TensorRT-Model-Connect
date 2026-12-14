@@ -19,6 +19,8 @@ void check(bool value, const char* message) {
 class Tokens final : public ITokenizer {
   public:
     std::vector<int32_t> encode(const std::string& text) const override {
+        if (text.size() > 256 * 1024)
+            throw std::runtime_error("oversized prefix reached tokenization");
         last = text;
         return text.empty() ? std::vector<int32_t>{} : std::vector<int32_t>{2, 3};
     }
@@ -160,6 +162,12 @@ int main() {
             {"generation_mode", std::string_view{"linear_spec_lora"}},
             {"block_length", int64_t{3}},
             {"use_chat_template", true}};
+        const std::string oversized(256 * 1024 + 1, 'x');
+        try {
+            (void)api.run({std::string_view{oversized}}, spec);
+            throw std::runtime_error("oversized raw prefix was accepted");
+        } catch (const std::invalid_argument&) {
+        }
         auto out = api.run({std::string_view{"question"}}, spec);
         check(out.token_ids == std::vector<int32_t>{4, 5, 6, 7} && out.text == "4567" &&
                   tokenizer->last ==

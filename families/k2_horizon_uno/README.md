@@ -5,6 +5,8 @@ chat template, or pretokenized IDs. Token-ID input must already include any
 prompt framing. The result contains the complete generated suffix and decoded
 text. The original `text_generation` bundles and native interface remain usable.
 
+Raw UTF-8 prefixes are limited to 256 KiB before tokenization. The bundle’s token capacity still applies after formatting.
+
 This family builds `IFM/K2-Horizon-7B-Uno` for `text_continuation` v1.0: the
 K2-Horizon-7B base (bf16) plus the Uno conditional LoRA adapter, as one dynamic
 TensorRT engine that takes 1 to 8 rows per call and a per-row `lora_mask`. Rows

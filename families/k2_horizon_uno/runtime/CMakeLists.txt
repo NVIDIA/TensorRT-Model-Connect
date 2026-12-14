@@ -48,6 +48,7 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(test_k2_horizon_uno_task_contract PRIVATE trtmc_model_k2_horizon_uno trtmc_core)
   target_compile_options(test_k2_horizon_uno_task_contract PRIVATE -Wall -Wextra -Wpedantic -Werror)
   set_target_properties(test_k2_horizon_uno_task_contract PROPERTIES ENABLE_EXPORTS ON)
+  add_dependencies(test_k2_horizon_uno_task_contract test_k2_horizon_uno_sdk)
   add_test(NAME k2_horizon_uno_task_contract COMMAND test_k2_horizon_uno_task_contract)
   set_tests_properties(k2_horizon_uno_task_contract PROPERTIES LABELS cpu)
   foreach(test_name IN ITEMS
