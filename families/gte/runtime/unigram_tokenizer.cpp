@@ -11,10 +11,13 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <unicode/ubrk.h>
 #include <unicode/uchar.h>
+#include <unicode/utext.h>
 #include <unicode/utf8.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -72,32 +75,37 @@ class PrecompiledNormalizer {
     }
 
     std::string normalize(const std::string& text) const {
+        UErrorCode status = U_ZERO_ERROR;
+        const std::unique_ptr<UText, decltype(&utext_close)> input(
+            utext_openUTF8(nullptr, text.data(), text.size(), &status), utext_close);
+        const std::unique_ptr<UBreakIterator, decltype(&ubrk_close)> boundaries(
+            ubrk_open(UBRK_CHARACTER, "root", nullptr, 0, &status), ubrk_close);
+        if (U_FAILURE(status))
+            throw std::runtime_error("Cannot initialize Unigram grapheme boundaries");
+        ubrk_setUText(boundaries.get(), input.get(), &status);
+        if (U_FAILURE(status))
+            throw std::runtime_error("Cannot assign Unigram grapheme boundaries");
+
         std::string result;
         result.reserve(text.size());
-        for (size_t pos = 0; pos < text.size();) {
-            size_t node = offset(mUnits[0]);
-            size_t matched = 0;
-            size_t replacement = 0;
-            for (size_t i = pos; i < text.size(); ++i) {
-                const auto byte = static_cast<unsigned char>(text[i]);
-                if (byte == 0)
-                    break;
-                node ^= byte;
-                const auto unit = mUnits[node];
-                if (label(unit) != byte)
-                    break;
-                node ^= offset(unit);
-                if ((unit & 256) != 0) {
-                    matched = i - pos + 1;
-                    replacement = mUnits[node] & 0x7fffffffU;
+        for (auto start = ubrk_first(boundaries.get()), end = ubrk_next(boundaries.get());
+             end != UBRK_DONE; start = end, end = ubrk_next(boundaries.get())) {
+            // Tokenizers consults the first trie match on short grapheme clusters,
+            // then falls back to individual Unicode scalars.
+            const std::string_view grapheme(text.data() + start, end - start);
+            if (grapheme.size() < 6) {
+                if (const auto* replacement = lookup(grapheme)) {
+                    result += replacement;
+                    continue;
                 }
             }
-            if (matched != 0) {
-                result.append(mReplacements.data() + replacement);
-                pos += matched;
-            } else {
-                const auto length = std::min(utf8_char_len(text, pos), text.size() - pos);
-                result.append(text, pos, length);
+            for (auto pos = static_cast<size_t>(start); pos < static_cast<size_t>(end);) {
+                const auto length = std::min(utf8_char_len(text, pos), end - pos);
+                const std::string_view scalar(text.data() + pos, length);
+                if (const auto* replacement = lookup(scalar))
+                    result += replacement;
+                else
+                    result += scalar;
                 pos += length;
             }
         }
@@ -105,6 +113,22 @@ class PrecompiledNormalizer {
     }
 
   private:
+    const char* lookup(std::string_view text) const {
+        size_t node = offset(mUnits[0]);
+        for (const unsigned char byte : text) {
+            if (byte == 0)
+                break;
+            node ^= byte;
+            const auto unit = mUnits[node];
+            if (label(unit) != byte)
+                break;
+            node ^= offset(unit);
+            if ((unit & 256) != 0)
+                return mReplacements.data() + (mUnits[node] & 0x7fffffffU);
+        }
+        return nullptr;
+    }
+
     static uint32_t label(uint32_t unit) { return unit & 0x800000ffU; }
     static uint32_t offset(uint32_t unit) { return (unit >> 10) << ((unit & 512) >> 6); }
 
@@ -185,11 +209,11 @@ std::vector<std::string> whitespace_split(const std::string& text) {
     return words;
 }
 
-[[maybe_unused]] std::string metaspace_pre_tokenize(const std::string& text,
-                                                    bool add_prefix_space) {
+std::string metaspace_pre_tokenize(std::string_view text, bool add_prefix_space) {
     std::string result;
     result.reserve(text.size() + 8);
-    if (add_prefix_space && !text.empty() && text[0] != ' ') {
+    if (add_prefix_space && !text.empty() && text[0] != ' ' &&
+        text.substr(0, kMetaspaceChar.size()) != kMetaspaceChar) {
         result += kMetaspaceChar;
     }
     for (size_t i = 0; i < text.size(); ++i) {
@@ -350,10 +374,28 @@ class UnigramTokenizer final : public ITokenizer {
         split_added(text, false, ids, [&](std::string_view raw) {
             const auto normalized = normalize(raw);
             split_added(normalized, true, ids, [&](std::string_view plain) {
-                for (const auto& word : whitespace_split(std::string(plain))) {
-                    const auto word_ids =
-                        viterbi_encode(kMetaspaceChar + word, mTrie, mUnkId, mUnkScore);
-                    ids.insert(ids.end(), word_ids.begin(), word_ids.end());
+                const auto encode_piece = [&](std::string_view word) {
+                    const auto marked = metaspace_pre_tokenize(word, mAddPrefixSpace);
+                    size_t begin = 0;
+                    while (begin < marked.size()) {
+                        // Keep each delimiter with the piece that follows it.
+                        const auto search = begin + (marked.compare(begin, kMetaspaceChar.size(),
+                                                                    kMetaspaceChar) == 0
+                                                         ? kMetaspaceChar.size()
+                                                         : 0);
+                        const auto end = mSplitMetaspace ? marked.find(kMetaspaceChar, search)
+                                                         : std::string::npos;
+                        const auto word_ids = viterbi_encode(marked.substr(begin, end - begin),
+                                                             mTrie, mUnkId, mUnkScore);
+                        ids.insert(ids.end(), word_ids.begin(), word_ids.end());
+                        begin = end;
+                    }
+                };
+                if (mWhitespaceSplit) {
+                    for (const auto& word : whitespace_split(std::string(plain)))
+                        encode_piece(word);
+                } else {
+                    encode_piece(plain);
                 }
             });
         });
@@ -595,21 +637,22 @@ class UnigramTokenizer final : public ITokenizer {
     void parse_pre_tokenizer(const nlohmann::json& j) {
         if (!j.contains("pre_tokenizer") || j["pre_tokenizer"].is_null())
             return;
-        auto& pt = j["pre_tokenizer"];
-        std::string ptype = pt.value("type", "");
-
-        if (ptype == "Metaspace") {
-            mAddPrefixSpace = pt.value("add_prefix_space", true);
-        } else if (ptype == "Sequence") {
-            // Look for Metaspace inside the sequence
-            if (pt.contains("pretokenizers")) {
-                for (auto& sub : pt["pretokenizers"]) {
-                    if (sub.value("type", "") == "Metaspace") {
-                        mAddPrefixSpace = sub.value("add_prefix_space", true);
-                        break;
-                    }
-                }
+        const auto& pt = j["pre_tokenizer"];
+        const auto configure = [&](const nlohmann::json& part) {
+            const auto type = part.value("type", "");
+            if (type == "WhitespaceSplit")
+                mWhitespaceSplit = true;
+            if (type == "Metaspace") {
+                mAddPrefixSpace = part.value("add_prefix_space", true) &&
+                                  part.value("prepend_scheme", "always") != "never";
+                mSplitMetaspace = part.value("split", true);
             }
+        };
+        if (pt.value("type", "") == "Sequence" && pt.contains("pretokenizers")) {
+            for (const auto& part : pt["pretokenizers"])
+                configure(part);
+        } else {
+            configure(pt);
         }
     }
 
@@ -719,6 +762,8 @@ class UnigramTokenizer final : public ITokenizer {
     std::unique_ptr<PrecompiledNormalizer> mPrecompiled;
     bool mLowercase = false;
     bool mAddPrefixSpace = true;
+    bool mWhitespaceSplit = false;
+    bool mSplitMetaspace = true;
 
     int32_t mBosId = -1;
     int32_t mEosId = -1;

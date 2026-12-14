@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
     check(*tokenizer, u8"① ﬁ", {3, 6, 3, 7});
     check(*tokenizer, u8"e\u0301", {3, 8});
     check(*tokenizer, u8"x\u0301", {3, 9});
-    check(*tokenizer, u8"x\u0301\u0327", {3, 10});
+    check(*tokenizer, u8"x\u0301\u0327", {3, 9});
     check(*tokenizer, u8"A\u200bB", {3, 4, 3, 5});
     check(*tokenizer, u8"A\u00adB", {3, 4, 5});
     check(*tokenizer, u8"éz", {3, 8, 11});
@@ -51,7 +51,15 @@ int main(int argc, char** argv) {
     check(*create(identity), u8"ＡＢ", {3, 0});
     auto identity_tokenizer = create(identity);
     check(*identity_tokenizer, "AB", {3, 4, 5});
-    check(*identity_tokenizer, u8"A\u0085B", {3, 4, 3, 5});
+    check(*identity_tokenizer, u8"▁A", {3, 4});
+    check(*identity_tokenizer, u8"A\u0085B", {3, 4, 0, 5});
+    check(*identity_tokenizer, "A  B", {3, 4, 3, 3, 5});
+    auto whitespace = identity;
+    whitespace["pre_tokenizer"] = {
+        {"type", "Sequence"},
+        {"pretokenizers", {{{"type", "WhitespaceSplit"}}, identity["pre_tokenizer"]}},
+    };
+    check(*create(whitespace), u8"A\u0085B", {3, 4, 3, 5});
 
     auto added = fixture;
     added["added_tokens"].push_back({{"id", 12},

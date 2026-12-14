@@ -251,7 +251,13 @@ def _normalize_embedding(model_dir: Path) -> bool:
     types = [entry["type"].rsplit(".", 1)[-1] for entry in entries]
     if types not in (["Transformer", "Pooling"], ["Transformer", "Pooling", "Normalize"]):
         raise NotImplementedError("gte requires CLS pooling with optional L2 normalization")
-    pooling = json.loads((model_dir / "1_Pooling/config.json").read_text())
+    pooling_dir = entries[1].get("path", "1_Pooling")
+    if not isinstance(pooling_dir, str) or not pooling_dir:
+        raise ValueError("gte requires a relative Pooling module path")
+    pooling_dir = Path(pooling_dir)
+    if pooling_dir.is_absolute() or ".." in pooling_dir.parts:
+        raise ValueError("gte requires a relative Pooling module path")
+    pooling = json.loads((model_dir / pooling_dir / "config.json").read_text())
     if not pooling.get("pooling_mode_cls_token") or any(
         value for key, value in pooling.items() if key.startswith("pooling_mode_") and key != "pooling_mode_cls_token"
     ):
