@@ -20,6 +20,35 @@ class RootMeanSquareNorm(torch.nn.Module):
         return result if self.weight is None else result * self.weight
 
 
+class _ExportFusedRmsNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, weight, epsilon):
+        return torch.nn.functional.rms_norm(hidden, (hidden.shape[-1],), weight, epsilon)
+
+    @staticmethod
+    def symbolic(graph, hidden, weight, epsilon):
+        output = graph.op("trtmc::JoyEchoRmsNorm", hidden, weight, epsilon_f=epsilon)
+        return output.setType(hidden.type())
+
+
+class FusedRootMeanSquareNorm(RootMeanSquareNorm):
+    def forward(self, hidden):
+        weight = self.weight
+        if weight is None and torch.onnx.is_in_onnx_export():
+            weight = torch.ones(hidden.shape[-1], dtype=hidden.dtype, device=hidden.device)
+        return _ExportFusedRmsNorm.apply(hidden, weight, self.eps)
+
+
+def lower_denoiser_norms(module):
+    from diffusers.models.normalization import RMSNorm
+
+    for name, child in list(module.named_children()):
+        if isinstance(child, (torch.nn.RMSNorm, RMSNorm)):
+            setattr(module, name, FusedRootMeanSquareNorm(child))
+        else:
+            lower_denoiser_norms(child)
+
+
 def lower_norms(module):
     for name, child in list(module.named_children()):
         if isinstance(child, torch.nn.RMSNorm):
@@ -194,7 +223,7 @@ class DenoisingGraph(torch.nn.Module):
         for child in model.modules():
             if hasattr(child, "time_proj") and child.time_proj.__class__.__name__ == "Timesteps":
                 child.time_proj = FixedTimesteps(child.time_proj)
-        lower_norms(model)
+        lower_denoiser_norms(model)
         lower_attention(model)
 
     def forward(self, video, audio, video_context, audio_context, attention_mask, sigma):
@@ -294,6 +323,10 @@ def lower_audio_filters(module):
 def export_plan(module, inputs, names, outputs, directory: Path, *, verbose=False):
     import tensorrt as trt
 
+    if any(isinstance(child, FusedRootMeanSquareNorm) for child in module.modules()):
+        from .native_kernels import register_rms_norm
+
+        register_rms_norm()
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "graph.onnx"
     with torch.inference_mode():

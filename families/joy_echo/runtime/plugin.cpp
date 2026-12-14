@@ -9,6 +9,8 @@
 
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+extern "C" bool trtmc_joy_echo_register_rms_norm();
+
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("joy_echo does not support --kv-cache-size");
@@ -27,6 +29,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
          {"text.plan", "denoiser.plan", "video_decoder.plan", "audio_decoder.plan"})
         if (!context.reader.find_section(name))
             throw std::invalid_argument("joy_echo missing component");
+    if (!trtmc_joy_echo_register_rms_norm())
+        throw std::runtime_error("joy_echo could not register its FP32 RMS normalization");
     auto load = [reader = context.reader, backend = &context.backend](const char* name) {
         auto plan = reader.read_section(name);
         return backend->create_module(plan.data(), plan.size(), {});

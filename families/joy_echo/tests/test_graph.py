@@ -7,7 +7,14 @@ import torch
 from diffusers import LTX2VideoTransformer3DModel
 from diffusers.pipelines.ltx2.vocoder import UpSample1d, DownSample1d
 from diffusers.pipelines.ltx2.connectors import LTX2TextConnectors
-from families.joy_echo.graph import ConnectorGraph, DenoisingGraph, StaticAudioFilter, split_rotary
+from families.joy_echo.graph import (
+    ConnectorGraph,
+    DenoisingGraph,
+    FusedRootMeanSquareNorm,
+    StaticAudioFilter,
+    export_plan,
+    split_rotary,
+)
 
 
 def test_exported_rotary_preserves_both_source_products(tmp_path):
@@ -140,3 +147,31 @@ def test_frozen_rotary_and_time_graph_preserves_complete_joint_block():
         assert len(actual) == len(expected) == 2
         for observed, gold in zip(actual, expected, strict=True):
             torch.testing.assert_close(observed, gold, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("width,affine", [(2048, False), (4096, True)])
+def test_fused_rms_norm_preserves_published_fp32_rounding(tmp_path, width, affine):
+    import tensorrt as trt
+
+    generator = torch.Generator(device="cuda").manual_seed(626)
+    hidden = torch.randn((1, 128, width), generator=generator, device="cuda")
+    hidden *= torch.logspace(-2, 2, width, device="cuda")
+    original = torch.nn.RMSNorm(width, eps=1e-6, elementwise_affine=affine).cuda()
+    with torch.inference_mode():
+        if affine:
+            original.weight.copy_(torch.rand(width, generator=generator, device="cuda"))
+        expected = original(hidden)
+    lowered = FusedRootMeanSquareNorm(original.cpu())
+    plan = export_plan(lowered, (hidden.cpu(),), ("hidden",), ("normalized",), tmp_path)
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    engine = runtime.deserialize_cuda_engine(plan)
+    context = engine.create_execution_context()
+    actual = torch.empty_like(hidden)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    assert context.set_tensor_address("hidden", hidden.data_ptr())
+    assert context.set_tensor_address("normalized", actual.data_ptr())
+    assert context.execute_async_v3(stream.cuda_stream)
+    stream.synchronize()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
