@@ -6,6 +6,7 @@
 #include "families/deepseek_v32/runtime/tokenizer.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <climits>
 #include <cstdio>
@@ -15,7 +16,9 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unicode/regex.h>
 #include <unicode/uchar.h>
+#include <unicode/utext.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -542,6 +545,75 @@ std::vector<std::string> pre_tokenize(const std::string& text, Variant variant,
     return result;
 }
 
+// Split stages from the pinned DeepSeek-V3.2 checkpoint tokenizer.
+constexpr std::array<std::string_view, 3> kDeepSeekV32Splits{
+    "\\p{N}{1,3}",
+    "[一-龥぀-ゟ゠-ヿ]+",
+    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|"
+    "[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|"
+    "\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+};
+
+bool is_deepseek_v32_split(const nlohmann::json& stages) {
+    if (!stages.is_array() || stages.size() != kDeepSeekV32Splits.size() + 1)
+        return false;
+    for (std::size_t i = 0; i < kDeepSeekV32Splits.size(); ++i) {
+        const auto& stage = stages[i];
+        if (stage.value("type", "") != "Split" || stage.value("behavior", "") != "Isolated" ||
+            stage.value("invert", false) || !stage.contains("pattern") ||
+            stage.at("pattern").value("Regex", "") != kDeepSeekV32Splits[i])
+            return false;
+    }
+    const auto& byte_level = stages.back();
+    return byte_level.value("type", "") == "ByteLevel" && !byte_level.value("use_regex", true) &&
+           !byte_level.value("add_prefix_space", true);
+}
+
+std::vector<std::string> pre_tokenize_deepseek_v32(std::string_view text) {
+    static const auto patterns = [] {
+        std::array<std::unique_ptr<icu::RegexPattern>, kDeepSeekV32Splits.size()> result;
+        UErrorCode status = U_ZERO_ERROR;
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            const auto pattern = icu::UnicodeString::fromUTF8(kDeepSeekV32Splits[i]);
+            result[i].reset(icu::RegexPattern::compile(pattern, 0, status));
+            if (!result[i] || U_FAILURE(status))
+                throw std::runtime_error("DeepSeek V3.2 tokenizer could not compile its split");
+        }
+        return result;
+    }();
+
+    std::vector<std::string_view> segments{text};
+    for (const auto& pattern : patterns) {
+        std::vector<std::string_view> next;
+        for (const auto segment : segments) {
+            UErrorCode status = U_ZERO_ERROR;
+            std::unique_ptr<UText, decltype(&utext_close)> input(
+                utext_openUTF8(nullptr, segment.data(), segment.size(), &status), utext_close);
+            std::unique_ptr<icu::RegexMatcher> matcher(pattern->matcher(status));
+            if (!input || !matcher || U_FAILURE(status))
+                throw std::runtime_error("DeepSeek V3.2 tokenizer could not initialize a split");
+            matcher->reset(input.get());
+            std::size_t previous = 0;
+            while (matcher->find(status)) {
+                const auto start = static_cast<std::size_t>(matcher->start64(status));
+                const auto end = static_cast<std::size_t>(matcher->end64(status));
+                if (U_FAILURE(status))
+                    break;
+                if (previous < start)
+                    next.push_back(segment.substr(previous, start - previous));
+                next.push_back(segment.substr(start, end - start));
+                previous = end;
+            }
+            if (U_FAILURE(status))
+                throw std::runtime_error("DeepSeek V3.2 tokenizer could not split the prompt");
+            if (previous < segment.size())
+                next.push_back(segment.substr(previous));
+        }
+        segments = std::move(next);
+    }
+    return {segments.begin(), segments.end()};
+}
+
 std::vector<std::string> pre_tokenize_isolated_digits(const std::string& text, Variant variant) {
     std::vector<std::string> result;
     const char* segment = text.data();
@@ -875,6 +947,8 @@ class BpeTokenizer final : public ITokenizer {
         std::vector<std::string> words;
         if (!mUsePreTokenizer) {
             words = fallback_pre_tokenize(text);
+        } else if (mUseDeepSeekV32Split) {
+            words = pretok::pre_tokenize_deepseek_v32(text);
         } else if (mIsolateDigitGroups) {
             words = pretok::pre_tokenize_isolated_digits(text, mPreTokenizerVariant);
         } else if (mPreTokenizerVariant == pretok::Variant::kBloom) {
@@ -1301,6 +1375,7 @@ class BpeTokenizer final : public ITokenizer {
             mPreTokenizerVariant = detect_split_variant(pt, digit_group);
             mPreTokenizerDigitGroup = digit_group;
             const auto& stages = pt.at("pretokenizers");
+            mUseDeepSeekV32Split = pretok::is_deepseek_v32_split(stages);
             if (!stages.empty()) {
                 const auto& first = stages.front();
                 mIsolateDigitGroups = first.value("type", "") == "Split" &&
@@ -1589,6 +1664,7 @@ class BpeTokenizer final : public ITokenizer {
     pretok::Variant mPreTokenizerVariant = pretok::Variant::kDeepseekV2;
     int mPreTokenizerDigitGroup = 0; // 0=unlimited, 3=\p{N}{1,3} (LLaMA 3.1/GLM-4)
     bool mIsolateDigitGroups = false;
+    bool mUseDeepSeekV32Split = false;
 
     DecoderType mDecoderType = DecoderType::kByteLevel;
 
