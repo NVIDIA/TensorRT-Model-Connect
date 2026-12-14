@@ -5,11 +5,10 @@
 
 * The library comes from a checkout of ``Stability-AI/stable-audio-3`` at the
   revision in ``reference-source.json`` (``TRTMC_REFERENCE_SOURCE_DIR``).
-* Stable Audio 3 Medium requires Flash Attention 2 (the library's README). Its
-  CUDA kernels do not cover every GPU this repository validates on, so the
-  ``flash_attn`` module is provided here with the same semantics on top of
-  PyTorch: FP32 accumulation of FP16/BF16 inputs, ``window_size`` bands and
-  variable-length (packed) sequences.
+* Stable Audio 3 Medium requires Flash Attention 2 (the library's README).
+  The reference transformer's attention functions use PyTorch here to carry
+  the same semantics across GPUs: FP32 accumulation of FP16/BF16 inputs,
+  ``window_size`` bands and variable-length (packed) sequences.
 * ``StableAudioModel.generate`` runs unmodified. Its two random draws -- the
   initial latent noise and the per-step noise of the sampler -- are taken from
   the family's own noise stream (``family_sampling.gaussian_noise``), the same
@@ -23,11 +22,9 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.machinery
 import json
 import os
 import sys
-import types
 from pathlib import Path
 
 import numpy as np
@@ -132,31 +129,27 @@ def unpad_input(hidden, attention_mask):
     return flat[indices], indices, cu_seqlens, int(seqlens.max())
 
 
-def install_flash_attn() -> None:
-    """Register the ``flash_attn`` module before the library imports it."""
-    module = types.ModuleType("flash_attn")
-    module.__spec__ = importlib.machinery.ModuleSpec("flash_attn", None)
-    module.__version__ = "2.6.3+trtmc-sdpa"
-    module.flash_attn_func = flash_attn_func
-    module.flash_attn_kvpacked_func = flash_attn_kvpacked_func
-    module.flash_attn_varlen_func = flash_attn_varlen_func
-    padding = types.ModuleType("flash_attn.bert_padding")
-    padding.__spec__ = importlib.machinery.ModuleSpec("flash_attn.bert_padding", None)
-    padding.pad_input = pad_input
-    padding.unpad_input = unpad_input
-    padding.index_first_axis = index_first_axis
-    module.bert_padding = padding
-    sys.modules["flash_attn"] = module
-    sys.modules["flash_attn.bert_padding"] = padding
+def reference_transformer():
+    """Supply PyTorch attention to the reference's transformer module."""
+    source = str(source_dir())
+    if source not in sys.path:
+        sys.path.insert(0, source)
+    from stable_audio_3.models import transformer
+
+    # Transformers discovers installed attention providers independently for T5Gemma.
+    transformer.flash_attn_func = flash_attn_func
+    transformer.flash_attn_kvpacked_func = flash_attn_kvpacked_func
+    transformer.flash_attn_varlen_func = flash_attn_varlen_func
+    transformer.pad_input = pad_input
+    transformer.unpad_input = unpad_input
+    transformer.index_first_axis = index_first_axis
+    return transformer
 
 
 # -- official model -------------------------------------------------------------
 def load_official(model_dir: Path, *, half: bool, device: str = "cuda"):
     """``StableAudioModel.from_pretrained`` for a local snapshot, decoder noise off."""
-    install_flash_attn()
-    source = str(source_dir())
-    if source not in sys.path:
-        sys.path.insert(0, source)
+    reference_transformer()
     from stable_audio_3.loading_utils import load_diffusion_cond
     from stable_audio_3.model import StableAudioModel
 

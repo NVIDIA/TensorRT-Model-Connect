@@ -41,13 +41,7 @@ PARITY_MAX_FREQ = 100.0  # Fourier embedders, Hz (see the module docstring)
 
 @pytest.fixture(scope="module", autouse=True)
 def reference():
-    official_reference.install_flash_attn()
-    source = str(official_reference.source_dir())
-    import sys
-
-    if source not in sys.path:
-        sys.path.insert(0, source)
-    from stable_audio_3.models import transformer
+    transformer = official_reference.reference_transformer()
 
     def apply_attn(self, q, k, v, causal=None, flex_attention_block_mask=None, flex_attention_score_mod=None,
                    flash_attn_sliding_window=None, padding_mask=None, varlen_metadata=None):
@@ -65,11 +59,17 @@ def reference():
         return official_reference._attention_bhnd(q, k, v, bool(causal), window, None).to(dtype)
 
     original = transformer.Attention.apply_attn
+    matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    cudnn_tf32 = torch.backends.cudnn.allow_tf32
     transformer.Attention.apply_attn = apply_attn
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    yield
-    transformer.Attention.apply_attn = original
+    try:
+        yield
+    finally:
+        transformer.Attention.apply_attn = original
+        torch.backends.cuda.matmul.allow_tf32 = matmul_tf32
+        torch.backends.cudnn.allow_tf32 = cudnn_tf32
 
 
 def _randomize(module, seed: int, scale: float = 0.05):
@@ -110,6 +110,7 @@ def _run(plan: bytes, inputs: dict) -> dict:
 
 
 def _relative_rms(actual, expected) -> float:
+    assert actual.shape == expected.shape
     actual, expected = actual.double(), expected.double()
     return float((actual - expected).pow(2).mean().sqrt() / expected.pow(2).mean().sqrt())
 
@@ -342,6 +343,7 @@ def test_conditioner_graph_is_exact_in_fp32():
         prompt = torch.where(keep, hidden, torch.from_numpy(padding).cuda()).float().cpu()
         number = numbers([seconds], device="cuda")[0][:, 0].float().cpu()
     assert encoder.config._attn_implementation == "sdpa"
+    assert actual["cross_attn_cond"].shape == (prompt.shape[0], tokens + 1, prompt.shape[-1])
     assert _relative_rms(actual["cross_attn_cond"][0, :tokens], prompt[0]) < TOLERANCE
     assert _relative_rms(actual["cross_attn_cond"][0, tokens], number[0]) < TOLERANCE
     assert _relative_rms(actual["global_cond"], number) < TOLERANCE
