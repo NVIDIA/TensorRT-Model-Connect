@@ -90,7 +90,9 @@ def test_successful_original_validator_records_its_exact_metrics(monkeypatch, tm
     case = {"name": "recorded", "num_register_tokens": register_count}
     monkeypatch.setattr(e2e, "CASES", {"recorded": (tmp_path, manifest, case)})
     monkeypatch.setattr(e2e, "_model_dir", lambda *args: tmp_path)
-    monkeypatch.setattr(e2e, "_runtime", lambda *args: (tmp_path, tmp_path))
+    monkeypatch.setattr(e2e, "_runtime", lambda *args: (tmp_path, tmp_path, tmp_path / "test_dinov3_sdk"))
+    sdk_calls = []
+    monkeypatch.setattr(e2e, "_check_sdk", lambda *args: sdk_calls.append(args[2]))
     monkeypatch.setattr(e2e, "_build", lambda *args: None)
     monkeypatch.setattr(e2e, "_native", lambda *args: actual)
     monkeypatch.setattr(e2e, "_official_reference", lambda *args: expected)
@@ -113,6 +115,7 @@ def test_successful_original_validator_records_its_exact_metrics(monkeypatch, tm
         recorder.finish("passed")
     finally:
         e2e_evidence._ACTIVE.reset(token)
+    assert sdk_calls == [tmp_path / "test_dinov3_sdk"]
     checks = {item["name"]: item for item in recorder.data["reference_comparison"]["checks"]}
     assert set(checks) == set(observed) | {"relative_frobenius"}
     for name, value in observed.items():

@@ -206,7 +206,7 @@ def _run_json(
         timeout=int(case.get("runtime_timeout_s", 3600)),
     )
     record_evidence("commands", {"argv": getattr(completed, "args", None)})
-    record_evidence("native", {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
+    record_evidence("native_process", {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
     payloads = []
     for line in completed.stdout.splitlines():
         start = line.find("{")
@@ -357,6 +357,35 @@ def test_register_token_count_must_match_case_contract() -> None:
         )
 
 
+def _check_sdk(binary, runtime_root, sdk, bundle, model_dir, manifest, case, expected, thresholds, tmp_path):
+    with evidence_stage("sdk"):
+        from PIL import Image
+
+        with Image.open(_asset(case["test_image"])) as source:
+            image = source.convert("RGB")
+            raw = tmp_path / "sdk.rgb"
+            raw.write_bytes(image.tobytes())
+            lossless = tmp_path / "sdk.png"
+            image.save(lossless)
+        # Both public clients and the CLI receive identical RGB bytes here.
+        same = _native(binary, runtime_root, bundle, model_dir, manifest,
+                       {**case, "test_image": str(lossless)}, tmp_path)
+        _assert_parity(same, expected, manifest, case, thresholds)
+        _, rows, width = same["last_hidden_state_shape"]
+        registers = case["num_register_tokens"]
+        grid = math.isqrt(rows - 1 - registers)
+        assert grid * grid + 1 + registers == rows and same["pooler_output_shape"] == [1, width]
+        fixture = tmp_path / "sdk-fixture.json"
+        fixture.write_text(json.dumps({
+            "rgb": str(raw), "height": image.height, "width": image.width, "registers": registers,
+            "grid": grid, "convnext": "convnext" in manifest["hf_id"],
+            "last_hidden_state": same["last_hidden_state"], "pooler_output": same["pooler_output"],
+        }))
+        command = [str(sdk), str(bundle), str(runtime_root), str(fixture)]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=300)
+
+
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
@@ -377,29 +406,4 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         thresholds = record_evidence("thresholds", _thresholds(case_name))
         _assert_parity(actual, expected, manifest, case, thresholds)
     record_validated_comparison(actual, expected, thresholds)
-    with evidence_stage("sdk"):
-        from PIL import Image
-
-        with Image.open(_asset(case["test_image"])) as source:
-            image = source.convert("RGB")
-            raw = tmp_path / "sdk.rgb"
-            raw.write_bytes(image.tobytes())
-            lossless = tmp_path / "sdk.png"
-            image.save(lossless)
-        # Both public clients and the CLI receive identical RGB bytes here.
-        same = _native(binary, runtime_root, bundle, model_dir, manifest,
-                       {**case, "test_image": str(lossless)}, tmp_path)
-        _assert_parity(same, expected, manifest, case, _thresholds(case_name))
-        _, rows, width = same["last_hidden_state_shape"]
-        registers = case["num_register_tokens"]
-        grid = math.isqrt(rows - 1 - registers)
-        assert grid * grid + 1 + registers == rows and same["pooler_output_shape"] == [1, width]
-        fixture = tmp_path / "sdk-fixture.json"
-        fixture.write_text(json.dumps({
-            "rgb": str(raw), "height": image.height, "width": image.width, "registers": registers,
-            "grid": grid, "convnext": "convnext" in manifest["hf_id"],
-            "last_hidden_state": same["last_hidden_state"], "pooler_output": same["pooler_output"],
-        }))
-        command = [str(sdk), str(bundle), str(runtime_root), str(fixture)]
-        record_evidence("commands", {"argv": command})
-        subprocess.run(command, check=True, timeout=300)
+    _check_sdk(binary, runtime_root, sdk, bundle, model_dir, manifest, case, expected, thresholds, tmp_path)
