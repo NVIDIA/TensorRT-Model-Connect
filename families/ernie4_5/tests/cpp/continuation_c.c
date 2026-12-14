@@ -20,14 +20,16 @@ int verify_ernie_c(const char* bundle, const char* runtime, trtmc_i32_view prefi
     trtmc_load_options_v1 options = {0};
     trtmc_text_result_view_v1 view = {0};
     int ok = 0;
-    if (trtmc_get_api(1, 0, &core) != TRTMC_OK)
+    if (trtmc_get_api(1, 0, &core) != TRTMC_OK || !core || core->header.major != 1 ||
+        core->header.minor != 0 || core->header.byte_size < sizeof(*core))
         return 0;
     options.struct_size = sizeof(options);
     options.runtime_root = text(runtime);
     if (core->model_load(text(bundle), &options, &model, &error) != TRTMC_OK ||
         core->model_get_task_api(model, text(TRTMC_TASK_TEXT_CONTINUATION), 1, 0, &table, &error) !=
             TRTMC_OK ||
-        !table || table->byte_size < sizeof(trtmc_text_continuation_api_v1))
+        !table || table->major != 1 || table->minor != 0 ||
+        table->byte_size < sizeof(trtmc_text_continuation_api_v1))
         goto done;
     const trtmc_text_continuation_api_v1* task = (const trtmc_text_continuation_api_v1*)table;
     trtmc_text_continuation_request_v1 input = {

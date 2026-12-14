@@ -155,5 +155,20 @@ int main() {
         return 1;
     } catch (const std::invalid_argument&) {
     }
+    alignas(std::int32_t) unsigned char bytes[sizeof(std::int32_t) + 1]{};
+    try {
+        (void)task.run(
+            {Span<const std::int32_t>{reinterpret_cast<const std::int32_t*>(bytes + 1), 1}}, {});
+        return 1;
+    } catch (const std::invalid_argument&) {
+    }
+    for (const auto* key : {"max_new_tokens", "eos_token_id"}) {
+        const ConfigEntry invalid[] = {{key, std::int64_t{INT32_MIN} - 1}};
+        try {
+            (void)task.run(prompt, invalid);
+            return 1;
+        } catch (const ConfigError&) {
+        }
+    }
     check(observed->steps == steps && task.run(prompt, {}).token_ids == result.token_ids);
 }

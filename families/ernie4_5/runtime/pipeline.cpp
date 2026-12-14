@@ -99,6 +99,8 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
         throw ConfigError("ernie4_5 requires finite nonnegative temperature and cutoffs in [0,1]");
 
     const auto requested = config_get<std::int64_t>(options, fields, "max_new_tokens").value();
+    if (requested < INT32_MIN || requested > INT32_MAX)
+        throw ConfigError("ernie4_5 max_new_tokens must fit signed int32");
     const auto limit = requested > 0 ? requested : 16;
     const auto capacity = config_.max_sequence_length;
     if (limit > capacity)
@@ -111,7 +113,10 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
         ids = tokenizer_->encode(std::string(*text));
     } else {
         const auto tokens = std::get<Span<const std::int32_t>>(request.prefix);
-        if (tokens.size() > available || (!tokens.empty() && !tokens.data()))
+        if (tokens.size() > available ||
+            (!tokens.empty() &&
+             (!tokens.data() ||
+              reinterpret_cast<std::uintptr_t>(tokens.data()) % alignof(std::int32_t) != 0)))
             throw std::invalid_argument("ernie4_5 invalid token prefix or cache capacity");
         if (!tokens.empty())
             ids.assign(tokens.begin(), tokens.end());
@@ -125,7 +130,7 @@ TextResult Pipeline::run(const internal::TextContinuationRequest& request,
         throw std::invalid_argument("ernie4_5 token ID is outside the vocabulary");
     const auto override_eos =
         config_get<std::int64_t>(options, fields, "eos_token_id").value_or(-1);
-    if (override_eos >= config_.vocab_size)
+    if (override_eos < INT32_MIN || override_eos >= config_.vocab_size)
         throw ConfigError("ernie4_5 invalid EOS override");
     const auto eos = override_eos >= 0 ? override_eos : config_.eos_token_id;
     const auto width = config_.kv_width;
