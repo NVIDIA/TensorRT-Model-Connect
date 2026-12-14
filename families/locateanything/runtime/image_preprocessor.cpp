@@ -427,7 +427,13 @@ locateanything_preprocess_decoded_image(const runtime::adapters::io::DecodedImag
 
 std::string locateanything_format_prompt(const std::string& user_prompt,
                                          const LocateAnythingPreprocessConfig& config) {
-    // Build image_pads string: repeat image_token_str num_image_pad_tokens times
+    // Check the bundle-supplied expansion before building the prefix during Task discovery.
+    constexpr std::size_t max_framing_bytes = 256 * 1024;
+    if (config.num_image_pad_tokens <= 0 || config.image_token_str.empty() ||
+        config.vl_prompt_template.size() > max_framing_bytes ||
+        config.image_token_str.size() > (max_framing_bytes - config.vl_prompt_template.size()) /
+                                            static_cast<std::size_t>(config.num_image_pad_tokens))
+        throw std::invalid_argument("LocateAnything invalid image prompt framing");
     std::string image_pads;
     image_pads.reserve(static_cast<std::size_t>(config.num_image_pad_tokens) *
                        config.image_token_str.size());

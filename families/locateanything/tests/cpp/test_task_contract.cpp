@@ -240,6 +240,14 @@ void exercise() {
     prep.num_image_pad_tokens = 2;
     prep.image_token_id = 6;
     prep.vision_output_dim = 2;
+    auto oversized_frame = prep;
+    oversized_frame.num_image_pad_tokens = 2;
+    oversized_frame.image_token_str.assign(128 * 1024, 'x');
+    try {
+        (void)locateanything_format_prompt("", oversized_frame);
+        throw std::runtime_error("oversized image template expansion was accepted");
+    } catch (const std::invalid_argument&) {
+    }
     auto tokenizer = std::make_shared<Tokenizer>();
     LocateAnythingPipeline model(std::move(decoder), std::move(vision), std::move(state), config,
                                  prep, nullptr, tokenizer);
@@ -262,6 +270,16 @@ void exercise() {
             check(available.size() == 1 && available.front().key.id == Text::kTask,
                   "short profiles expose only the usable continuation binding");
         }
+    }
+    auto short_config = config;
+    short_config.prefill_max_length = 4;
+    LocateAnythingPipeline inconsistent(std::make_unique<Engine>(false),
+                                        std::make_unique<Engine>(true), std::make_unique<State>(),
+                                        short_config, prep, nullptr, tokenizer);
+    try {
+        (void)inconsistent.task_bindings();
+        throw std::runtime_error("accepted an unusable primary image Task");
+    } catch (const std::invalid_argument&) {
     }
     auto& visual = *static_cast<Visual*>(bindings[0].implementation);
     auto& text = *static_cast<Text*>(bindings[1].implementation);

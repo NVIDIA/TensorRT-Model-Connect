@@ -81,15 +81,17 @@ TextGenerationConfig controls(internal::ConfigView options, int32_t vocabulary,
 
 std::vector<internal::TaskInstance> LocateAnythingPipeline::task_bindings() {
     std::vector<internal::TaskInstance> bindings;
-    const bool image_fits =
-        vision_encoder_ && tokenizer_ &&
-        vl_preprocess_.num_image_pad_tokens < config_.prefill_max_length &&
-        tokenizer_->encode(locateanything_format_prompt("", vl_preprocess_)).size() <
-            static_cast<std::size_t>(config_.prefill_max_length);
+    const auto pads = vl_preprocess_.num_image_pad_tokens;
+    bool image_fits = false;
+    if (vision_encoder_ && tokenizer_ && pads > 0 && pads < config_.prefill_max_length) {
+        const auto ids = tokenizer_->encode(locateanything_format_prompt("", vl_preprocess_));
+        image_fits = ids.size() < static_cast<std::size_t>(config_.prefill_max_length) &&
+                     std::count(ids.begin(), ids.end(), config_.image_token_id) == pads;
+    }
     if (image_fits)
         bindings.push_back(internal::bind<internal::IImagesTextToText>(*this, fields));
     else if (primary_task_ == internal::IImagesTextToText::kTask)
-        throw std::invalid_argument("LocateAnything image prefix exceeds the primary profile");
+        throw std::invalid_argument("LocateAnything image prefix does not fit the primary profile");
     bindings.push_back(internal::bind<internal::ITextContinuation>(*this, fields));
     return bindings;
 }
