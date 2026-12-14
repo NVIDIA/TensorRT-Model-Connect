@@ -32,7 +32,7 @@ float float_option(const Command&, const std::string&, float);
 io::LoadedImage read_image(const std::string& path, std::size_t max_pixels = 0,
                            std::size_t max_decode_bytes = 0);
 std::vector<std::string> image_paths(const Command&);
-std::vector<float> read_float32_file(const std::string&);
+std::vector<float> read_float32_file(const std::string&, std::uint64_t max_bytes = 0);
 std::string read_structure_document(const std::string&);
 std::vector<std::string> read_lines(const std::string&);
 std::vector<std::uint32_t> parse_seeds(const std::string&);

@@ -29,6 +29,7 @@ class VideoFixture final : public IModel,
                            public IBatchTextToAudioVideo,
                            public IBatchInitialImageTextToAudioVideo,
                            public IInitialImageTextToVideo,
+                           public IAudioImageTextToVideo,
                            public IBoundaryFramesTextToVideo,
                            public ITimedFramesTextToVideo,
                            public IVideoTextToVideoEdit,
@@ -74,6 +75,7 @@ class VideoFixture final : public IModel,
         return {
             bind<ITextToVideo>(*this, fields_for(ITextToVideo::kTask)),
             bind<IInitialImageTextToVideo>(*this, fields_for(IInitialImageTextToVideo::kTask)),
+            bind<IAudioImageTextToVideo>(*this, fields_for(IAudioImageTextToVideo::kTask)),
             bind<IBoundaryFramesTextToVideo>(*this, fields_for(IBoundaryFramesTextToVideo::kTask)),
             bind<ITimedFramesTextToVideo>(*this, fields_for(ITimedFramesTextToVideo::kTask)),
             bind<IVideoTextToVideoEdit>(*this, fields_for(IVideoTextToVideoEdit::kTask)),
@@ -221,6 +223,24 @@ class VideoFixture final : public IModel,
     VideoResult run(const InitialImageTextToVideoRequest& input, ConfigView config) override {
         ++single_calls;
         return video(2, pixel(input.initial_image), gain(config));
+    }
+    VideoResult run(const AudioImageTextToVideoRequest& input, ConfigView config) override {
+        ++single_calls;
+        if (mode_ == "check_stereo_24k") {
+            if (input.prompt != "p_stereo" || !input.audio.sample_rate ||
+                *input.audio.sample_rate != 24000 || input.audio.channels != 2 ||
+                input.audio.samples.size() != 4 ||
+                std::abs(input.audio.samples[0] - 0.1F) > 1e-3F ||
+                std::abs(input.audio.samples[1] - 0.25F) > 1e-3F ||
+                std::abs(input.audio.samples[2] - (-0.1F)) > 1e-3F ||
+                std::abs(input.audio.samples[3] - (-0.25F)) > 1e-3F) {
+                throw std::invalid_argument(
+                    "fixture expected prompt 'p_stereo' and 24kHz stereo interleaved audio");
+            }
+        }
+        const float sample = input.audio.samples.empty() ? 0.0F : input.audio.samples[0];
+        auto result = video(21, pixel(input.initial_image) + sample, gain(config));
+        return conditioned_replay(std::move(result), input.initial_image, input.initial_latents);
     }
     VideoResult run(const BoundaryFramesTextToVideoRequest& input, ConfigView config) override {
         ++single_calls;

@@ -193,6 +193,7 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/llava_next/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
 - `families/llava_next/tests/data/stop.png` — synthetic sign drawn with Pillow's default Aileron Regular font
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/longcat_video_avatar/tests/data/speaker_portrait.png` — procedural 832x480 RGB portrait scene generated for audio-image-text-to-video E2E parity testing
 - `families/mirage/tests/data/park-sign.png` — byte-identical copy of
   `families/deepseek_vl/tests/data/park-sign.png`
 - `families/timm_hrnet/tests/data/stop.png` — byte-identical copy of
@@ -670,3 +671,9 @@ Stereo*, CVPR 2007.
 ## SuperGlue image fixture
 
 The family owns the E2E fixture at `families/superglue/tests/data/astronaut.png`. It is NASA's photograph of astronaut Eileen Collins, distributed in the public domain with [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/astronaut.png). See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.astronaut).
+
+## LongCat-Video-Avatar 1.6 synthetic audio fixture
+
+The `longcat_video_avatar` family owns a deterministic, project-created synthetic audio fixture generated for TensorRT Model Connect E2E parity testing and distributed under the Apache License 2.0 with the rest of the project:
+
+- `families/longcat_video_avatar/tests/data/speech_sample.wav` — procedural 4.0 s, 16 kHz mono harmonic formant waveform
