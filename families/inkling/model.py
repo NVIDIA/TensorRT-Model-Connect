@@ -4,6 +4,7 @@
 """Build an Inkling image/audio-to-text bundle with streamed decoder weights."""
 
 import json
+import math
 import re
 import shutil
 from pathlib import Path
@@ -171,9 +172,18 @@ def directory_inventory(checkpoint, config):
             start, end = tensor["data_offsets"]
             if start < 0 or end <= start or end > payload:
                 raise ValueError(f"invalid Inkling tensor range for {key}")
+            shape, dtype = tensor["shape"], tensor["dtype"]
+            element_bytes = {"BF16": 2, "F32": 4}.get(dtype)
+            if (
+                element_bytes is None
+                or not 1 <= len(shape) <= 3
+                or any(type(dimension) is not int or not 0 < dimension <= 262144 for dimension in shape)
+                or end - start != math.prod(shape) * element_bytes
+            ):
+                raise ValueError(f"invalid Inkling tensor shape, dtype or byte length for {key}")
             views[key] = {
                 "shard": name, "offset": start + 8 + size, "length": end - start,
-                "shape": tensor["shape"], "dtype": tensor["dtype"],
+                "shape": shape, "dtype": dtype,
             }
     return shards, views, layers, {name: index[name] for name in media}
 
@@ -195,22 +205,24 @@ def media_plan(checkpoint, config, processor, names):
     geometry = config.audio_config
     tower = Conditioning(weights, geometry.n_mel_bins, geometry.mel_vocab_size, folds, eps)
     extractor = processor.feature_extractor
-    start = extractor.n_fft - extractor.hop_length
-    sample_min = start + extractor.hop_length
-    sample_max = start + MAX_AUDIO_SECONDS * extractor.sampling_rate
+    hop = extractor.hop_length
+    start = extractor.n_fft - hop
+    sample_min = start + hop
+    max_samples = MAX_AUDIO_SECONDS * extractor.sampling_rate
+    sample_max = start + ((max_samples + hop - 1) // hop) * hop
     patch = processor.image_processor.size["height"]
     image_rows = ((IMAGE_HEIGHT + patch - 1) // patch) * (IMAGE_WIDTH // patch + 1)
     graph = Media(extractor, processor.bin_centers, tower)
     plan = Plan(
-        graph, {"padded_wave": Input((1, 1, sample_min + extractor.hop_length), FP32, {2: "samples"}),
+        graph, {"padded_wave": Input((1, 1, sample_min + hop), FP32, {2: "samples"}),
                 "patches": Input((image_rows, 2, patch, patch, 3), FP32)},
         ("audio", "image"), cache_min=sample_min, cache_max=sample_max,
     )
     return plan, {
         "image_rows": image_rows, "patch": patch, "height": IMAGE_HEIGHT, "width": IMAGE_WIDTH,
         "image_mean": processor.image_processor.image_mean, "image_std": processor.image_processor.image_std,
-        "sample_rate": extractor.sampling_rate, "hop": extractor.hop_length, "audio_pad": start,
-        "max_samples": sample_max - start,
+        "sample_rate": extractor.sampling_rate, "hop": hop, "audio_pad": start,
+        "max_samples": max_samples,
     }
 
 

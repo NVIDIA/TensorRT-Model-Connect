@@ -64,6 +64,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         build(BuildRequest(
             model_dir=checkpoint, output_path=bundle, family="inkling", task=MANIFEST["task"],
             precision=MANIFEST["precision"], max_sequence_length=MANIFEST["max_sequence_length"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
         ))
     with evidence_stage("native"):
         native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])

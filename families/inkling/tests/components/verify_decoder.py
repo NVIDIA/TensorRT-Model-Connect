@@ -11,7 +11,7 @@ import numpy as np
 from safetensors.torch import load_file
 import torch
 
-from .checkpoint import PIN
+from .checkpoint import PIN, REPO
 from ...decoder import Router
 from ...graphs import Attention
 
@@ -31,6 +31,56 @@ ATTENTION_KEYS = {
 }
 
 
+def decoder_weights(path):
+    receipt = json.loads(path.with_name("checkpoint-receipt.json").read_text())
+    if (receipt["hf_id"], receipt["revision"], receipt["scope"]) != (
+        REPO, PIN, "layer 0 attention and layer 2 routing",
+    ):
+        raise ValueError("Inkling decoder receipt does not identify the pinned decoder subset")
+    weights = load_file(path)
+    dtypes = {torch.bfloat16: "BF16", torch.float16: "F16", torch.float32: "F32"}
+    declared = {item["tensor"]: (item["dtype"], tuple(item["shape"])) for item in receipt["tensors"]}
+    actual = {name: (dtypes.get(tensor.dtype), tuple(tensor.shape)) for name, tensor in weights.items()}
+    if len(declared) != len(receipt["tensors"]) or declared != actual:
+        raise ValueError("Inkling decoder receipt does not match the loaded tensors")
+    return weights
+
+
+def compare_attention(layer, native, hidden, tensors, continuation_rows):
+    count = hidden.shape[0]
+    position = torch.arange(count, dtype=torch.int32)
+    distance = position[:, None] - position[None, :]
+    visible = (distance >= 0) & (distance < native.extent)
+    additive = torch.zeros((1, 1, count, count)).masked_fill(~visible, float("-inf"))
+    normed = layer.input_layernorm(hidden[None])
+    expected = hidden + layer.attn_sconv(layer.self_attn(normed, additive)[0])[0]
+    width = native.kv_heads * native.dim
+    cache = (
+        torch.zeros((1, native.kv_heads, native.dim)),
+        torch.zeros((1, native.kv_heads, native.dim)),
+        torch.zeros(native.keep, width),
+        torch.zeros(native.keep, width),
+        torch.zeros(native.keep, hidden.shape[-1]),
+    )
+    sentinel = torch.tensor([-1], dtype=torch.int32)
+    keys = torch.cat((sentinel, position))
+    valid = torch.cat((torch.zeros(1, dtype=torch.int32), torch.ones(count, dtype=torch.int32)))
+    end = count - continuation_rows
+    output, *cache = native(
+        hidden[:end], position[:end], keys[:end + 1], *cache, valid[:end + 1], *tensors
+    )
+    outputs = [output]
+    for row in range(end, count):
+        output, *cache = native(
+            hidden[row:row + 1], position[row:row + 1], keys[:row + 2],
+            *cache, valid[:row + 2], *tensors,
+        )
+        outputs.append(output)
+    actual = torch.cat(outputs, dim=0)
+    torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.001)
+    return expected, (actual - expected).abs().max()
+
+
 def comparisons(checkpoint, weights_path, conditioning):
     from transformers import InklingConfig
     from transformers.models.inkling.modeling_inkling import InklingDecoderLayer, InklingTopkRouter
@@ -40,7 +90,7 @@ def comparisons(checkpoint, weights_path, conditioning):
     torch.set_num_threads(8)
     text = InklingConfig.from_pretrained(checkpoint, local_files_only=True).text_config
     text._attn_implementation = "eager"
-    weights = load_file(weights_path)
+    weights = decoder_weights(weights_path)
     attention = {
         mapped: weights["model.llm.layers.0." + source].float()
         for source, mapped in ATTENTION_KEYS.items()
@@ -67,38 +117,13 @@ def comparisons(checkpoint, weights_path, conditioning):
     native = Attention(text, local=True).eval()
     router = Router(text).eval()
     count = hidden.shape[0]
-    position = torch.arange(count, dtype=torch.int32)
-    causal = position[:, None] >= position[None, :]
-    additive = torch.zeros((1, 1, count, count)).masked_fill(~causal, float("-inf"))
-    width = native.kv_heads * native.dim
-    initial = (
-        torch.zeros((1, native.kv_heads, native.dim)),
-        torch.zeros((1, native.kv_heads, native.dim)),
-        torch.zeros(native.keep, width),
-        torch.zeros(native.keep, width),
-        torch.zeros(native.keep, text.hidden_size),
-    )
+    tensors = tuple(attention[mapped] for mapped in ATTENTION_KEYS.values())
     with torch.inference_mode():
-        normed = layer.input_layernorm(hidden[None])
-        expected = hidden + layer.attn_sconv(layer.self_attn(normed, additive)[0])[0]
-        sentinel = torch.tensor([-1], dtype=torch.int32)
-        before_positions = torch.cat((sentinel, position[:-1]))
-        after_positions = torch.cat((sentinel, position))
-        padding = torch.zeros(1, dtype=torch.int32)
-        valid = torch.ones(count, dtype=torch.int32)
-        tensors = tuple(attention[mapped] for mapped in ATTENTION_KEYS.values())
-        prefill = (
-            hidden[:-1], position[:-1], before_positions, *initial,
-            torch.cat((padding, valid[:-1])), *tensors,
-        )
-        output, *cache = native(*prefill)
-        continuation = (
-            hidden[-1:], position[-1:], after_positions, *cache,
-            torch.cat((padding, valid)), *tensors,
-        )
-        after = native(*continuation)[0]
-        actual = torch.cat((output, after), dim=0)
-        torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.001)
+        expected, attention_error = compare_attention(layer, native, hidden, tensors, 1)
+        boundary_rows = native.extent + 1
+        boundary = hidden.repeat((boundary_rows + count - 1) // count, 1)[:boundary_rows]
+        # The two cached queries retain key zero at distance extent - 1 and drop it at extent.
+        _, boundary_error = compare_attention(layer, native, boundary, tensors, 2)
 
         router_inputs = (
             expected, routed["weight"], routed["e_score_correction_bias"], routed["global_scale"]
@@ -115,13 +140,18 @@ def comparisons(checkpoint, weights_path, conditioning):
         torch.testing.assert_close(native_sorted[1], expected_sorted[1], atol=0.00001, rtol=0.001)
         torch.testing.assert_close(native_shared, shared, atol=0.00001, rtol=0.001)
     return {
-        "checkpoint": PIN,
+        "weights_checkpoint": {
+            "repository": REPO, "revision": PIN, "verification": "receipt_metadata",
+        },
+        "conditioning": {"path": str(conditioning), "source": "local_archive_unverified"},
         "scope": "layer 0 local attention and cached continuation, layer 2 routed and shared expert probabilities",
         "image_rows": image.shape[0],
         "audio_rows": audio.shape[0],
         "prefill_rows": count - 1,
         "decode_rows": 1,
-        "attention_max_abs": float((actual - expected).abs().max()),
+        "attention_max_abs": float(attention_error),
+        "sliding_window_rows": native.extent,
+        "sliding_window_boundary_max_abs": float(boundary_error),
         "routing_matches": int(indices.numel()),
     }
 

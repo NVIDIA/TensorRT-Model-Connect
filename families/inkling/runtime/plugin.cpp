@@ -163,19 +163,13 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         std::scoped_lock lock(mutex_);
         const auto input = media_request(request);
         const auto bodies = condition(*input.image, *input.audio);
-        std::vector<HostTensor> blocks;
-        append_text(blocks, fragments_[0]);
-        blocks.push_back(bodies.second);
-        append_text(blocks, fragments_[1]);
-        blocks.push_back(bodies.first);
-        append_text(blocks, fragments_[2] + std::string(input.text) + fragments_[3]);
-
-        std::size_t count = 0;
-        Bytes prompt;
-        for (const auto& block : blocks) {
-            count += static_cast<std::size_t>(block.shape.front());
-            prompt.insert(prompt.end(), block.bytes.begin(), block.bytes.end());
-        }
+        const auto before_image = tokenizer_->encode(fragments_[0]);
+        const auto before_audio = tokenizer_->encode(fragments_[1]);
+        const auto instruction =
+            tokenizer_->encode(fragments_[2] + std::string(input.text) + fragments_[3]);
+        const auto count = before_image.size() + before_audio.size() + instruction.size() +
+                           static_cast<std::size_t>(bodies.first.shape.front()) +
+                           static_cast<std::size_t>(bodies.second.shape.front());
         if (count >= static_cast<std::size_t>(capacity_))
             throw std::invalid_argument("Inkling input exceeds context capacity");
         const auto room = capacity_ - static_cast<int>(count);
@@ -184,6 +178,13 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
         if (requested && (*requested <= 0 || *requested > room))
             throw internal::ConfigError("max_new_tokens exceeds Inkling's remaining context");
         const auto limit = requested.value_or(std::min(128, room));
+        Bytes prompt;
+        prompt.reserve(count * row_bytes());
+        append_text(prompt, before_image);
+        prompt.insert(prompt.end(), bodies.second.bytes.begin(), bodies.second.bytes.end());
+        append_text(prompt, before_audio);
+        prompt.insert(prompt.end(), bodies.first.bytes.begin(), bodies.first.bytes.end());
+        append_text(prompt, instruction);
 
         std::vector<State> states(layers_.size());
         HostTensor last;
@@ -366,11 +367,11 @@ class Model final : public internal::IModel, public internal::IImageAudioTextToT
                         .at("values_out"));
     }
 
-    void append_text(std::vector<HostTensor>& blocks, const std::string& text) {
-        const auto ids = tokenizer_->encode(text);
+    void append_text(Bytes& prompt, const std::vector<std::int32_t>& ids) {
         for (std::size_t start = 0; start < ids.size(); start += chunk_) {
             const auto end = std::min(ids.size(), start + chunk_);
-            blocks.push_back(embed({ids.begin() + start, ids.begin() + end}));
+            const auto block = embed({ids.begin() + start, ids.begin() + end});
+            prompt.insert(prompt.end(), block.bytes.begin(), block.bytes.end());
         }
     }
 

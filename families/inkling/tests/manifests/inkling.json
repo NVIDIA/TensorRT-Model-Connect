@@ -6,6 +6,7 @@
   "family": "inkling",
   "task": "image_audio_text_to_text",
   "precision": "bf16",
+  "tensor_parallel_size": 1,
   "max_sequence_length": 1024,
   "testcases": [
     {
