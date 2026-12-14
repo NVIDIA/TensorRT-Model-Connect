@@ -284,7 +284,9 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         if document is not None and document_path is not None:
             raise BenchmarkError("provide document or document_path, not both")
         if document_path is not None:
-            document = _asset(str(document_path), root).read_text(encoding="utf-8")
+            if not isinstance(document_path, str) or not document_path or "\0" in document_path:
+                raise BenchmarkError("invalid decision document path")
+            document = _asset(document_path, root).read_text(encoding="utf-8")
         if not isinstance(document, str) or not document:
             raise BenchmarkError(f"{task} requires a JSON document string or document_path")
         result = {"document": document}
@@ -295,12 +297,12 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             if not isinstance(paths, list):
                 raise BenchmarkError(f"{name} must be an array")
             if name == "image_paths":
-                if not all(isinstance(p, str) and p for p in paths):
-                    raise BenchmarkError("image_paths must contain nonempty paths")
+                if not all(isinstance(p, str) and p and "\0" not in p for p in paths):
+                    raise BenchmarkError("image_paths must contain valid paths")
                 result[name] = [str(_asset(p, root)) for p in paths]
             else:
                 if not all(isinstance(frames, list) and frames and
-                           all(isinstance(p, str) and p for p in frames) for frames in paths):
+                           all(isinstance(p, str) and p and "\0" not in p for p in frames) for frames in paths):
                     raise BenchmarkError("video_frame_paths must contain nonempty arrays of frame paths")
                 result[name] = [[str(_asset(p, root)) for p in frames] for frames in paths]
         has_media = bool(result["image_paths"] or result["video_frame_paths"])

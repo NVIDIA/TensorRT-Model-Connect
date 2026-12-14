@@ -2200,13 +2200,22 @@ Json run_sdk_decide(const trtmc::Model& model, const Json& request, const Timing
     const auto config = config_for(task);
     const auto paths = request.value("image_paths", std::vector<std::string>{});
     const auto clips = request.value("video_frame_paths", std::vector<std::vector<std::string>>{});
+    const auto validate_paths = [](const std::vector<std::string>& names) {
+        for (const auto& path : names)
+            if (path.empty() || path.find('\0') != std::string::npos)
+                throw std::invalid_argument("invalid decision media path");
+    };
+    validate_paths(paths);
+    for (const auto& clip : clips) {
+        if (clip.empty())
+            throw std::invalid_argument("decision video requires ordered frames");
+        validate_paths(clip);
+    }
     auto load = [&] {
         DecisionImages data;
         for (const auto& path : paths)
             data.images.push_back(read_image(path));
         for (const auto& clip : clips) {
-            if (clip.empty())
-                throw std::invalid_argument("decision video requires ordered frames");
             auto& images = data.clips.emplace_back();
             for (const auto& frame : clip)
                 images.push_back(read_image(frame));

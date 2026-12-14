@@ -84,6 +84,9 @@ def test_decision_task_selection_requires_matching_operands(tmp_path):
         {"document": "{}", "document_path": "record.json"},
         {"document": "{}", "image_paths": "file.png"},
         {"document": "{}", "video_frame_paths": [[]]},
+        {"document_path": "prefix\0suffix"},
+        {"document": "{}", "image_paths": ["prefix\0suffix"]},
+        {"document": "{}", "video_frame_paths": [["prefix\0suffix"]]},
     ],
 )
 def test_invalid_decision_request_fails_before_execution(tmp_path, inputs):

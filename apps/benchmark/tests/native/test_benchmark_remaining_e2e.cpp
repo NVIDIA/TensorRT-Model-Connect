@@ -429,6 +429,17 @@ int main(int argc, char** argv) {
                   "selected Task is not bound by this model") != std::string::npos,
               "record-only bundle rejects an inferred visual Task");
         select(visual_task, "decision_fixture", "decide", media);
+        const auto invalid_path = a.string() + std::string("\0x", 2);
+        for (const bool video : {false, true}) {
+            if (video)
+                request["request"]["video_frame_paths"][0][0] = invalid_path;
+            else
+                request["request"]["image_paths"][1] = invalid_path;
+            check(run(false).at("error").get<std::string>().find("invalid decision media path") !=
+                      std::string::npos,
+                  "decision paths use the complete input string");
+            request["request"] = media;
+        }
         for (const auto include_assets : {false, true}) {
             request["measurement"]["asset_loading_included"] = include_assets;
             if (include_assets)
