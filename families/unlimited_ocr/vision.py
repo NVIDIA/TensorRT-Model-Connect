@@ -79,8 +79,8 @@ def write_plans(model, writer, verbose):
                 errors = "\n".join(str(parser.get_error(index)) for index in range(parser.num_errors))
                 raise RuntimeError(f"Unlimited-OCR {name} vision conversion failed:\n{errors}")
             config = builder.create_builder_config()
-            config.clear_flag(trt.BuilderFlag.TF32)
             config.builder_optimization_level = 1
+            config.clear_flag(trt.BuilderFlag.TF32)
             with writer.open_section(f"{name}.plan") as output:
                 stream = _Writer(output)
                 if not builder.build_serialized_network_to_stream(network, config, stream):

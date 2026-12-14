@@ -7,15 +7,16 @@ import gc
 import json
 from pathlib import Path
 
-import numpy as np
 from safetensors import safe_open
 
 
 def build(request, writer):
     if (request.task, request.backend, request.precision) != ("images_text_to_text", "trt", "fp32"):
         raise ValueError("Unlimited-OCR requires the FP32 TensorRT images_text_to_text task")
+    if request.dynamic_kv_cache:
+        raise NotImplementedError("unlimited_ocr does not support dynamic_kv_cache")
     if (request.max_batch_size != 1 or request.tensor_parallel_size != 1
-            or request.context_parallel_size != 1 or request.dynamic_kv_cache
+            or request.context_parallel_size != 1
             or request.quantization not in (None, "none") or request.fp32_layers
             or request.image_height or request.image_width or request.video_num_frames
             or request.mtp_seq_len):

@@ -83,6 +83,7 @@ def test_official_checkpoint_e2e(request, tmp_path, case_name):
     with evidence_stage("build"):
         build(BuildRequest(
             checkpoint, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"],
+            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
             max_sequence_length=MANIFEST["max_sequence_length"],
         ))
     settings = {"local_files_only": True, "trust_remote_code": False}

@@ -172,8 +172,8 @@ def write_plan(output, weights, config, capacity, verbose):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
-    settings.clear_flag(trt.BuilderFlag.TF32)
     settings.builder_optimization_level = 1
+    settings.clear_flag(trt.BuilderFlag.TF32)
     graph = _Graph(network, weights)
     _decoder(graph, config, capacity)
     stream = _Writer(output)

@@ -308,9 +308,10 @@ TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
 } // namespace trtmc::unlimited_ocr
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.kv_cache_size_bytes != 0)
+        throw std::invalid_argument("unlimited_ocr does not support --kv-cache-size");
     if (context.reader.info().family != "unlimited_ocr" ||
-        context.reader.info().task != trtmc::internal::IImagesTextToText::kTask ||
-        context.kv_cache_size_bytes != 0)
+        context.reader.info().task != trtmc::internal::IImagesTextToText::kTask)
         throw std::invalid_argument("Unlimited-OCR requires its fixed images_text_to_text bundle");
     return new trtmc::unlimited_ocr::Pipeline(context);
 }
