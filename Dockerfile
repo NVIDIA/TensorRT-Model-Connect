@@ -55,6 +55,7 @@ RUN python3.12 -m venv "$VIRTUAL_ENV" \
       "apache-tvm-ffi==0.1.12" \
       "clang-format==22.1.8" \
       "cuda-python==13.0.3" \
+      "hatchling==1.29.0" \
       "huggingface_hub==1.21.0" \
       "jsonschema==4.26.0" \
       "lizard==1.21.2" \
