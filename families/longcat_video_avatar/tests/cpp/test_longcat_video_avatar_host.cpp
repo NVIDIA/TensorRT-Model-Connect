@@ -103,7 +103,19 @@ int test_runtime_config() {
     REQUIRE(static_cast<std::size_t>(default_cfg.vae_decoder_caches) ==
             compute_vae_decoder_cache_shapes(default_cfg).size());
 
-    REQUIRE_THROWS(parse_runtime_config(R"({"schema_version": 1, "family": "other"})"));
+    // Family guard rejects non-longcat_video_avatar family on an otherwise valid config
+    {
+        auto bad_family = valid_json;
+        bad_family.replace(bad_family.find("\"family\": \"longcat_video_avatar\""), 32,
+                           "\"family\": \"other\"");
+        bool threw_family = false;
+        try {
+            (void)parse_runtime_config(bad_family);
+        } catch (const std::exception& ex) {
+            threw_family = std::string(ex.what()).find("family") != std::string::npos;
+        }
+        REQUIRE(threw_family);
+    }
     // Duplicate key rejection
     REQUIRE_THROWS(parse_strict_json(R"({"a": 1, "a": 2})", "dup"));
     // Raw NUL byte rejection
@@ -270,6 +282,24 @@ int test_tokenizer() {
     REQUIRE(fw_enc.ids[0] == 3 && fw_enc.ids[1] == 4 && fw_enc.ids[2] == 5 && fw_enc.ids[3] == 6 &&
             fw_enc.ids[4] == 1);
 
+    // Compatibility spelling "＜pad＞" must NOT emit literal-only added_token "<pad>" (id=0) even
+    // when "<pad>" also appears in the base vocabulary, while literal "<pad>" still emits id=0.
+    const std::string both_tries_nfkc = R"({
+      "normalizer": {"type": "NFKC"},
+      "pre_tokenizer": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always"},
+      "added_tokens": [{"id": 0, "content": "<pad>", "special": true, "normalized": false}],
+      "model": {"type": "Unigram", "unk_id": 2, "vocab": [
+        ["<pad>", 0.0],["</s>", 0.0],["<unk>", 0.0],
+        ["\u2581", -2.0],["<", -1.0],["pad", -1.0],[">", -1.0]
+      ]}
+    })";
+    const Umt5UnigramTokenizer both_tok(both_tries_nfkc, 1, 0, 7);
+    const auto lit_pad = both_tok.encode("<pad>", 8);
+    REQUIRE(lit_pad.ids[0] == 0 && lit_pad.ids[1] == 1);
+    const auto fw_pad = both_tok.encode("\xEF\xBC\x9Cpad\xEF\xBC\x9E", 8);
+    REQUIRE(fw_pad.ids[0] == 3 && fw_pad.ids[1] == 4 && fw_pad.ids[2] == 5 && fw_pad.ids[3] == 6 &&
+            fw_pad.ids[4] == 1);
+
     // Added token id aliasing a different base vocab piece must be rejected.
     const std::string alias_added = R"({
       "normalizer": {"type": "NFKC"},
@@ -320,43 +350,45 @@ int test_tokenizer() {
     })";
     REQUIRE_THROWS(Umt5UnigramTokenizer(wrap_unk, 1, 0, 3));
 
-    // 64-bit wrapping added_token id (4294967296 == 2^32) must be rejected before narrowing
+    // 64-bit wrapping added_token id (4294967299 == 2^32 + 3, where id 3 is a valid added-only id)
+    // must be rejected before narrowing rather than falling through to the base-vocab alias guard.
     const std::string wrap_added = R"({
       "normalizer": {"type": "NFKC"},
       "pre_tokenizer": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always"},
       "model": {"type": "Unigram", "unk_id": 2, "vocab": [["<pad>",0],["</s>",0],["<unk>",0]]},
-      "added_tokens": [{"id": 4294967296, "content": "<wrap>", "special": true}]
+      "added_tokens": [{"id": 4294967299, "content": "<wrap>", "special": true}]
     })";
-    REQUIRE_THROWS(Umt5UnigramTokenizer(wrap_added, 1, 0, 3));
+    REQUIRE_THROWS(Umt5UnigramTokenizer(wrap_added, 1, 0, 5));
 
-    // Duplicate added_token id and duplicate content rejected
+    // Duplicate added_token id and duplicate content rejected (added-only IDs >= vocab_size so
+    // each test reaches its target guard instead of failing the base-vocab alias check).
     const std::string dup_added_id = R"({
       "normalizer": {"type": "NFKC"},
       "pre_tokenizer": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always"},
       "model": {"type": "Unigram", "unk_id": 2, "vocab": [["<pad>",0],["</s>",0],["<unk>",0]]},
       "added_tokens": [
-        {"id": 1, "content": "</s>", "special": true},
-        {"id": 1, "content": "<eos>", "special": true}
+        {"id": 3, "content": "<a1>", "special": true},
+        {"id": 3, "content": "<a2>", "special": true}
       ]
     })";
-    REQUIRE_THROWS(Umt5UnigramTokenizer(dup_added_id, 1, 0, 3));
+    REQUIRE_THROWS(Umt5UnigramTokenizer(dup_added_id, 1, 0, 5));
     const std::string dup_added_content = R"({
       "normalizer": {"type": "NFKC"},
       "pre_tokenizer": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always"},
       "model": {"type": "Unigram", "unk_id": 2, "vocab": [["<pad>",0],["</s>",0],["<unk>",0]]},
       "added_tokens": [
-        {"id": 0, "content": "</s>", "special": true},
-        {"id": 1, "content": "</s>", "special": true}
+        {"id": 3, "content": "<dup>", "special": true},
+        {"id": 4, "content": "<dup>", "special": true}
       ]
     })";
-    REQUIRE_THROWS(Umt5UnigramTokenizer(dup_added_content, 1, 0, 3));
+    REQUIRE_THROWS(Umt5UnigramTokenizer(dup_added_content, 1, 0, 5));
     const std::string long_added_content =
         std::string(R"({"normalizer":{"type":"NFKC"},"pre_tokenizer":{"type":"Metaspace",)") +
         R"("replacement":"\u2581","prepend_scheme":"always"},"model":{"type":"Unigram",)" +
         R"("unk_id":2,"vocab":[["<pad>",0],["</s>",0],["<unk>",0]]},"added_tokens":[)" +
-        R"({"id":1,"content":")" +
+        R"({"id":3,"content":")" +
         std::string(Umt5UnigramTokenizer::kMaxAddedTokenBytes + 1U, 'x') + R"(","special":true}]})";
-    REQUIRE_THROWS(Umt5UnigramTokenizer(long_added_content, 1, 0, 3));
+    REQUIRE_THROWS(Umt5UnigramTokenizer(long_added_content, 1, 0, 5));
 
     // Special-token trie traversal must charge the shared per-request work budget
     const std::string prefix_added_json =
@@ -1441,6 +1473,26 @@ int test_review_regressions() {
         for (int k = 0; k < 12; ++k) {
             const float got = step_out[static_cast<std::size_t>(410 + k)];
             const float want = (static_cast<float>(want_seam[k]) / 127.5F) - 1.0F;
+            REQUIRE(std::abs(got - want) < 1e-5F);
+        }
+
+        // Multiply-before-divide crop parity: 1243x704 -> 832x480 has 1243*480/704 = 847.5 -> 848
+        // (crop_left=8), whereas 1243*(480.0/704) = 847.4999999999999 -> 847 (crop_left=7).
+        std::vector<std::uint8_t> step_1243(704U * 1243U * 3U, 0U);
+        for (int y = 0; y < 704; ++y) {
+            for (int x = 622; x < 1243; ++x) {
+                const std::size_t idx = static_cast<std::size_t>((y * 1243 + x) * 3);
+                step_1243[idx] = 255U;
+                step_1243[idx + 1U] = 255U;
+                step_1243[idx + 2U] = 255U;
+            }
+        }
+        const auto out_1243 =
+            preprocess_conditioning_image(step_1243.data(), 1243, 704, 3, 832, 480);
+        const std::uint8_t want_1243[10] = {0, 0, 0, 0, 167, 255, 255, 255, 255, 255};
+        for (int k = 0; k < 10; ++k) {
+            const float got = out_1243[static_cast<std::size_t>(412 + k)];
+            const float want = (static_cast<float>(want_1243[k]) / 127.5F) - 1.0F;
             REQUIRE(std::abs(got - want) < 1e-5F);
         }
 

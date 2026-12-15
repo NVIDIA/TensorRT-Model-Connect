@@ -74,6 +74,7 @@ def test_longcat_video_avatar_manifest_declares_profile_and_task() -> None:
     assert manifest["family"] == "longcat_video_avatar"
     assert manifest["task"] == "audio_image_text_to_video"
     assert manifest["precision"] == "bf16"
-    assert len(manifest["hf_revision"]) == 40
+    assert manifest["hf_id"] == "meituan-longcat/LongCat-Video-Avatar-1.6"
+    assert manifest["hf_revision"] == "acfc628244201fc53fb6fe8a8903c5bac9bdf68f"
     assert manifest["hf_dependencies"][0]["repo_id"] == "meituan-longcat/LongCat-Video"
-    assert len(manifest["hf_dependencies"][0]["revision"]) == 40
+    assert manifest["hf_dependencies"][0]["revision"] == "03b55529b1d1d4045f5fbe14d65c8c6e8116b278"

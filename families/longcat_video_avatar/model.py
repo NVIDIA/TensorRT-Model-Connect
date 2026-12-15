@@ -202,6 +202,8 @@ def _plan_chunk_ranges(total_layers: int, layers_per_chunk: int) -> list[tuple[i
 _MAX_BUNDLE_SECTIONS = 64
 _MAX_SINGLE_PLAN_BYTES = 8 * 1024 * 1024 * 1024
 _MAX_CUMULATIVE_BUNDLE_BYTES = 64 * 1024 * 1024 * 1024
+# The writer appends trtmc.provenance.json in finish(); the native loader caps it at 1 MiB.
+_PROVENANCE_RESERVE_BYTES = 1024 * 1024
 
 
 class _BundleByteBudget:
@@ -211,7 +213,7 @@ class _BundleByteBudget:
         self,
         *,
         max_plan_bytes: int = _MAX_SINGLE_PLAN_BYTES,
-        max_total_bytes: int = _MAX_CUMULATIVE_BUNDLE_BYTES,
+        max_total_bytes: int = _MAX_CUMULATIVE_BUNDLE_BYTES - _PROVENANCE_RESERVE_BYTES,
     ) -> None:
         self.max_plan_bytes = max_plan_bytes
         self.max_total_bytes = max_total_bytes

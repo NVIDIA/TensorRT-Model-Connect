@@ -96,6 +96,7 @@ int main(int argc, char** argv) {
             out.write(reinterpret_cast<const char*>(buf.data()),
                       static_cast<std::streamsize>(buf.size()));
         }
+        out.close();
         if (!out)
             throw std::runtime_error("Failed to write output video file");
 

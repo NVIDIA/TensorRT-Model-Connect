@@ -94,6 +94,40 @@ def _read_bounded_bytes(path: Path, *, max_bytes: int, label: str) -> bytes:
     return raw
 
 
+def _read_safetensors_index_weight_map(idx_path: Path) -> dict[str, str]:
+    raw_index = _read_bounded_bytes(
+        idx_path,
+        max_bytes=_MAX_SAFETENSORS_INDEX_JSON_BYTES,
+        label="Safetensors index JSON",
+    )
+    if b"\x00" in raw_index:
+        raise ValueError(f"Safetensors index JSON {idx_path} contains NUL byte")
+    idx = json.loads(
+        raw_index.decode("utf-8"),
+        object_pairs_hook=_strict_json_pairs_hook,
+        parse_constant=_reject_json_constant,
+    )
+    if not isinstance(idx, dict) or not isinstance(idx.get("weight_map"), dict):
+        raise ValueError(f"Malformed safetensors index: {idx_path}")
+    weight_map = idx["weight_map"]
+    if not weight_map:
+        raise ValueError(f"Empty safetensors weight_map in {idx_path}")
+    indexed_weight_map: dict[str, str] = {}
+    for tname, sname in weight_map.items():
+        if (
+            not isinstance(tname, str)
+            or not tname
+            or not isinstance(sname, str)
+            or not sname
+            or Path(sname).is_absolute()
+            or Path(sname).name != sname
+            or not sname.endswith(".safetensors")
+        ):
+            raise ValueError(f"Invalid weight_map entry ({tname!r} -> {sname!r}) in {idx_path}")
+        indexed_weight_map[tname] = sname
+    return indexed_weight_map
+
+
 class SafetensorsStore:
     """Memory-mapped reader for single or sharded safetensors directories."""
 
@@ -109,40 +143,7 @@ class SafetensorsStore:
         else:
             index_candidates = sorted(self.directory.glob("*.safetensors.index.json"))
             if index_candidates:
-                raw_index = _read_bounded_bytes(
-                    index_candidates[0],
-                    max_bytes=_MAX_SAFETENSORS_INDEX_JSON_BYTES,
-                    label="Safetensors index JSON",
-                )
-                if b"\x00" in raw_index:
-                    raise ValueError(
-                        f"Safetensors index JSON {index_candidates[0]} contains NUL byte"
-                    )
-                idx = json.loads(
-                    raw_index.decode("utf-8"),
-                    object_pairs_hook=_strict_json_pairs_hook,
-                    parse_constant=_reject_json_constant,
-                )
-                if not isinstance(idx, dict) or not isinstance(idx.get("weight_map"), dict):
-                    raise ValueError(f"Malformed safetensors index: {index_candidates[0]}")
-                weight_map = idx["weight_map"]
-                if not weight_map:
-                    raise ValueError(f"Empty safetensors weight_map in {index_candidates[0]}")
-                indexed_weight_map = {}
-                for tname, sname in weight_map.items():
-                    if (
-                        not isinstance(tname, str)
-                        or not tname
-                        or not isinstance(sname, str)
-                        or not sname
-                        or Path(sname).is_absolute()
-                        or Path(sname).name != sname
-                        or not sname.endswith(".safetensors")
-                    ):
-                        raise ValueError(
-                            f"Invalid weight_map entry ({tname!r} -> {sname!r}) in {index_candidates[0]}"
-                        )
-                    indexed_weight_map[tname] = sname
+                indexed_weight_map = _read_safetensors_index_weight_map(index_candidates[0])
                 shard_names = sorted(set(indexed_weight_map.values()))
                 paths = [self.directory / name for name in shard_names]
             else:
@@ -476,22 +477,13 @@ def _missing_component_weights(
     if len(index_files) == 1:
         idx_path = index_files[0]
         try:
-            idx_data = _read_json(idx_path)
-            weight_map = idx_data.get("weight_map")
-            if not isinstance(weight_map, dict) or not weight_map:
-                return [f"{rel_prefix}/{idx_path.name} (invalid weight_map)"]
+            weight_map = _read_safetensors_index_weight_map(idx_path)
             shards = sorted(set(weight_map.values()))
         except Exception:
             return [f"{rel_prefix}/{idx_path.name} (unreadable index)"]
-        missing: list[str] = []
-        for shard in shards:
-            if (
-                not isinstance(shard, str)
-                or Path(shard).name != shard
-                or not (component_dir / shard).is_file()
-            ):
-                missing.append(f"{rel_prefix}/{shard}")
-        return missing
+        return [
+            f"{rel_prefix}/{shard}" for shard in shards if not (component_dir / shard).is_file()
+        ]
     st_files = sorted(component_dir.glob("*.safetensors"))
     if not st_files:
         return [f"{rel_prefix}/*.safetensors"]
@@ -1425,7 +1417,7 @@ def validate_checkpoint_tensors(cfg: CheckpointConfig, stores: dict[str, Safeten
                 while lora_store.has(f"{pref}.lora_up.blocks.{idx}.weight"):
                     blk_key = f"{pref}.lora_up.blocks.{idx}.weight"
                     blk_dt, blk_shape = lora_store.meta(blk_key)
-                    if blk_dt not in _FLOATING_DTYPES or len(blk_shape) != 2:
+                    if blk_dt not in _FLOATING_DTYPES or len(blk_shape) != 2 or blk_shape[0] <= 0:
                         raise ValueError(
                             f"Invalid {lora_label} tensor {blk_key!r}: {blk_dt} {blk_shape}"
                         )

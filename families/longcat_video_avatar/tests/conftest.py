@@ -90,7 +90,7 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
                 f"--e2e-model {sorted(model_filters)}, --e2e-testcase {sorted(testcase_filters)}"
             )
 
-    if not testcase_filters or model_filters:
+    if not testcase_filters or (model_filters and not model_filters.issubset(own_names)):
         return
 
     missing = testcase_filters - set(case_to_model)

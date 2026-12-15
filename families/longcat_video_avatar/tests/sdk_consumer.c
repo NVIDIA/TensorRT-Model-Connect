@@ -179,13 +179,17 @@ int main(int argc, char** argv) {
                 row_u8[i] = (uint8_t)lroundf(v * 255.0F);
             }
             if (fwrite(row_u8, 1, frame_elems, out) != frame_elems) {
+                fprintf(stderr, "sdk_consumer.c error: failed to write %s\n", out_path);
                 free(row_u8);
                 fclose(out);
                 goto done;
             }
         }
         free(row_u8);
-        fclose(out);
+        if (fclose(out) != 0) {
+            fprintf(stderr, "sdk_consumer.c error: failed to close %s\n", out_path);
+            goto done;
+        }
         printf("{\"width\":%u,\"height\":%u,\"num_frames\":%llu,\"channels\":%u,"
                "\"conditioned_prefix_frames\":%llu,\"timestamps_seconds\":[",
                w, h, (unsigned long long)view.frame_count, ch,

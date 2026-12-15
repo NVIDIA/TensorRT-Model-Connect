@@ -109,27 +109,33 @@ def _runtime() -> tuple[Path, Path, Path]:
     runtime_env = os.environ.get("TRTMC_RUNTIME_ROOT", "").strip()
     native_env = os.environ.get("TRTMC_NATIVE_BUILD_DIR", "").strip()
     build_dir_env = os.environ.get("TRTMC_BUILD_DIR", "").strip()
-    candidates = [Path(native_env)] if native_env else []
+    candidates = [Path(native_env).resolve()] if native_env else []
     if build_dir_env:
-        candidates.append(Path(build_dir_env))
-    candidates.extend([REPO_ROOT / "build", REPO_ROOT / "build-release"])
+        candidates.append(Path(build_dir_env).resolve())
+    candidates.extend([(REPO_ROOT / "build").resolve(), (REPO_ROOT / "build-release").resolve()])
 
     if binary_env:
-        binary = Path(binary_env)
+        # Preserve bare command-name PATH lookup (e.g. TRTMC_BINARY=trtmc), while resolving any
+        # explicit path containing a directory separator (including "./trtmc") before execution.
+        has_sep = os.sep in binary_env or (os.altsep is not None and os.altsep in binary_env)
+        binary = Path(binary_env).resolve() if has_sep else Path(binary_env)
+        fallback_root = binary.parent if has_sep else candidates[0]
         runtime_root = (
-            Path(runtime_env)
+            Path(runtime_env).resolve()
             if runtime_env
-            else _find_plugin_root(candidates, fallback=binary.parent)
+            else _find_plugin_root(candidates, fallback=fallback_root).resolve()
         )
-        native_build = Path(native_env) if native_env else runtime_root
+        native_build = Path(native_env).resolve() if native_env else runtime_root
         return binary, runtime_root, native_build
     for cand in candidates:
-        binary = cand / "trtmc"
+        binary = (cand / "trtmc").resolve()
         if binary.is_file():
             runtime_root = (
-                Path(runtime_env) if runtime_env else _find_plugin_root(candidates, fallback=cand)
+                Path(runtime_env).resolve()
+                if runtime_env
+                else _find_plugin_root(candidates, fallback=cand).resolve()
             )
-            native_build = Path(native_env) if native_env else runtime_root
+            native_build = Path(native_env).resolve() if native_env else runtime_root
             return binary, runtime_root, native_build
     raise FileNotFoundError(f"Could not find trtmc binary in {[str(c) for c in candidates]}")
 
@@ -266,9 +272,15 @@ def _write_video_preview(
         proc = subprocess.run(
             cmd, input=frames_u8.tobytes(), env=_environment(), capture_output=True
         )
-        if proc.returncode != 0:
-            raise RuntimeError(f"ffmpeg failed: {proc.stderr.decode('utf-8', errors='replace')}")
-        return out_path
+        if proc.returncode == 0 and out_path.is_file():
+            return out_path
+        err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+        print(
+            f"Warning: ffmpeg preview encoding failed (rc={proc.returncode}); "
+            f"falling back to animated WebP: {err_msg}",
+            file=sys.stderr,
+        )
+        out_path.unlink(missing_ok=True)
 
     # Pure Pillow animated WebP preview (no bundled GPL FFmpeg wheels required).
     from PIL import Image
@@ -962,7 +974,7 @@ def test_longcat_video_avatar_e2e(case_name: str, tmp_path: Path, tmp_path_facto
     sdk_meta: dict[str, dict] = {}
     with evidence_stage("runtime_sdk"):
         for lang in ("c", "cpp"):
-            consumer = native_build / f"test_longcat_video_avatar_sdk_{lang}"
+            consumer = (native_build / f"test_longcat_video_avatar_sdk_{lang}").resolve()
             if not consumer.is_file():
                 pytest.fail(f"Missing SDK consumer binary: {consumer}")
             out_rgb = tmp_path / f"native_sdk_{lang}.rgb"

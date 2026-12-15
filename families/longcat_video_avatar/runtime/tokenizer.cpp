@@ -416,6 +416,13 @@ Umt5UnigramTokenizer::Umt5UnigramTokenizer(std::string_view tokenizer_json, std:
             }
             special_trie_[node].token_id = id;
         }
+        // Prevent NFKC compatibility spellings (e.g. fullwidth "＜pad＞" -> "<pad>") from
+        // emitting literal-only (normalized=false) added_tokens IDs via ordinary Viterbi matching.
+        for (auto& node : trie_) {
+            if (node.token_id >= 0 && seen_added_ids.count(node.token_id) != 0U) {
+                node.token_id = -1;
+            }
+        }
     }
 }
 

@@ -134,11 +134,13 @@ std::vector<float> preprocess_conditioning_image(const std::uint8_t* rgb_hwc, st
     if (target_ratio > src_ratio) {
         scaled_w = dst_w;
         scaled_h = std::max<std::int32_t>(
-            dst_h, round_ties_to_even(src_h * (static_cast<double>(dst_w) / src_w)));
+            dst_h, round_ties_to_even((static_cast<double>(src_h) * static_cast<double>(dst_w)) /
+                                      static_cast<double>(src_w)));
     } else {
         scaled_h = dst_h;
         scaled_w = std::max<std::int32_t>(
-            dst_w, round_ties_to_even(src_w * (static_cast<double>(dst_h) / src_h)));
+            dst_w, round_ties_to_even((static_cast<double>(src_w) * static_cast<double>(dst_h)) /
+                                      static_cast<double>(src_h)));
     }
     const std::int32_t crop_left = (scaled_w - dst_w) / 2;
     const std::int32_t crop_top = (scaled_h - dst_h) / 2;

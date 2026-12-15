@@ -963,6 +963,31 @@ def test_checkpoint_preflight_checks_vae_stats_umt5_bias_and_lora_rules(tmp_path
         for s in stores.values():
             s.close()
 
+    # Zero-row split lora_up block rejected at validation time before graph build
+    zero_pref = lora_key_prefix("blocks.0.attn.qkv")
+    _write_safetensors(
+        st_dir / "lora_a" / "lora.safetensors",
+        {
+            f"{zero_pref}.lora_down.weight": _f((4, 32)),
+            f"{zero_pref}.lora_up.blocks.0.weight": ("F32", np.zeros((0, 2), dtype=np.float32)),
+            f"{zero_pref}.lora_up.blocks.1.weight": _f((96, 2)),
+        },
+    )
+    stores = {
+        "umt5": SafetensorsStore(st_dir / "umt5"),
+        "whisper": SafetensorsStore(st_dir / "whisper"),
+        "vae": SafetensorsStore(st_dir / "vae"),
+        "dit": SafetensorsStore(st_dir / "dit"),
+        "lora_a": SafetensorsStore(st_dir / "lora_a", single_file="lora.safetensors"),
+        "lora_b": SafetensorsStore(st_dir / "lora_b", single_file="lora.safetensors"),
+    }
+    try:
+        with pytest.raises(ValueError, match="Invalid lora_a tensor"):
+            validate_checkpoint_tensors(ck, stores)
+    finally:
+        for s in stores.values():
+            s.close()
+
     # Non-canonical LoRA prefix with literal dots rejected
     bad_dot_pref = "lora___lorahyphen___blocks.0.ffn.w1"
     _write_safetensors(
@@ -1390,11 +1415,18 @@ def test_e2e_conftest_testcase_selection_and_markers(tmp_path: Path) -> None:
     with pytest.raises(pytest.UsageError, match="no-such-case"):
         e2e_conftest.pytest_collection_modifyitems(_cfg([], ["no-such-case"]), [])
     e2e_conftest.pytest_collection_modifyitems(_cfg([], ["longcat-video-avatar-1.6-480p-ai2v"]), [])
-    # Pure-Pillow animated WebP fallback works without system ffmpeg or bundled GPL wheels
+    # Explicit testcase typos are rejected even when a LongCat model filter is also set
+    with pytest.raises(pytest.UsageError, match="typo"):
+        e2e_conftest.pytest_collection_modifyitems(
+            _cfg(["longcat_video_avatar"], ["longcat-video-avatar-1.6-480p-ai2v,typo"]), [own_item]
+        )
+    # Pure-Pillow animated WebP fallback works without system ffmpeg or when ffmpeg lacks libx264
     import shutil
+    import subprocess
     from PIL import Image
 
     orig_which = shutil.which
+    orig_run = subprocess.run
     try:
         shutil.which = lambda _name: None  # type: ignore[assignment]
         frames = np.zeros((3, 16, 16, 3), dtype=np.uint8)
@@ -1404,8 +1436,18 @@ def test_e2e_conftest_testcase_selection_and_markers(tmp_path: Path) -> None:
         assert preview.suffix == ".webp" and preview.is_file()
         with Image.open(preview) as im:
             assert im.format == "WEBP" and getattr(im, "n_frames", 1) == 3
+
+        # Installed ffmpeg missing libx264 falls back cleanly to animated WebP
+        shutil.which = lambda _name: "/usr/bin/ffmpeg"  # type: ignore[assignment]
+        subprocess.run = lambda *_a, **_kw: SimpleNamespace(  # type: ignore[assignment]
+            returncode=1, stderr=b"Unknown encoder 'libx264'\n"
+        )
+        fb_preview = test_e2e._write_video_preview(frames, 25.0, tmp_path, "fallback_preview")
+        assert fb_preview.suffix == ".webp" and fb_preview.is_file()
+        assert not (tmp_path / "fallback_preview.mp4").exists()
     finally:
         shutil.which = orig_which
+        subprocess.run = orig_run
 
 
 def test_tokenizer_post_processor_and_whisper_activation_validation(tmp_path: Path) -> None:
@@ -1771,11 +1813,11 @@ def test_partial_companion_cache_triggers_online_refresh_and_pinned_e2e_ignores_
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("{}", encoding="utf-8")
 
-    calls: list[bool] = []
+    calls: list[tuple[bool, str | None, str | None]] = []
 
     def fake_snapshot_download(**kwargs):
         local_only = bool(kwargs.get("local_files_only", False))
-        calls.append(local_only)
+        calls.append((local_only, kwargs.get("repo_id"), kwargs.get("revision")))
         return str(partial if local_only else complete)
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
@@ -1786,13 +1828,18 @@ def test_partial_companion_cache_triggers_online_refresh_and_pinned_e2e_ignores_
     avatar_dir.mkdir()
     resolved = checkpoint.resolve_base_video_dir(avatar_dir, local_files_only=None)
     assert resolved == complete
-    assert calls == [True, False]
+    assert calls == [
+        (True, checkpoint.BASE_LONGCAT_VIDEO_REPO, checkpoint.BASE_LONGCAT_VIDEO_REVISION),
+        (False, checkpoint.BASE_LONGCAT_VIDEO_REPO, checkpoint.BASE_LONGCAT_VIDEO_REVISION),
+    ]
 
     # Strict offline (local_files_only=True): never triggers online download, raises FileNotFoundError.
     calls.clear()
     with pytest.raises(FileNotFoundError, match="incomplete"):
         checkpoint.resolve_base_video_dir(avatar_dir, local_files_only=True)
-    assert calls == [True]
+    assert calls == [
+        (True, checkpoint.BASE_LONGCAT_VIDEO_REPO, checkpoint.BASE_LONGCAT_VIDEO_REVISION)
+    ]
 
     # allow_local_fallback=False ignores adjacent ../LongCat-Video and resolves pinned snapshot!
     sibling_base = tmp_path / "LongCat-Video"
@@ -1811,7 +1858,28 @@ def test_partial_companion_cache_triggers_online_refresh_and_pinned_e2e_ignores_
         avatar_dir, local_files_only=None, allow_local_fallback=False
     )
     assert resolved_pinned == complete
-    assert calls == [True, False]
+    assert calls == [
+        (True, checkpoint.BASE_LONGCAT_VIDEO_REPO, checkpoint.BASE_LONGCAT_VIDEO_REVISION),
+        (False, checkpoint.BASE_LONGCAT_VIDEO_REPO, checkpoint.BASE_LONGCAT_VIDEO_REVISION),
+    ]
+
+    # Exercise E2E _resolve_checkpoint and assert exact pinned companion repo_id & revision
+    from families.longcat_video_avatar.tests import test_e2e
+
+    calls.clear()
+    manifest_path = (
+        Path(__file__).resolve().parent / "manifests" / "longcat-video-avatar-1.6-480p.json"
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    monkeypatch.setattr(test_e2e, "resolve_hf_snapshot", lambda *_a, **_kw: avatar_dir)
+    got_av, got_base, meta = test_e2e._resolve_checkpoint(manifest)
+    assert got_av == avatar_dir and got_base == complete
+    assert meta["base_hf_id"] == checkpoint.BASE_LONGCAT_VIDEO_REPO
+    assert meta["base_hf_revision"] == checkpoint.BASE_LONGCAT_VIDEO_REVISION
+    assert calls == [
+        (True, checkpoint.BASE_LONGCAT_VIDEO_REPO, checkpoint.BASE_LONGCAT_VIDEO_REVISION),
+        (False, checkpoint.BASE_LONGCAT_VIDEO_REPO, checkpoint.BASE_LONGCAT_VIDEO_REVISION),
+    ]
 
 
 def test_sdk_runtime_preserves_native_build_dir_when_trtmc_is_in_build_dir(
@@ -1833,9 +1901,26 @@ def test_sdk_runtime_preserves_native_build_dir_when_trtmc_is_in_build_dir(
     monkeypatch.delenv("TRTMC_BINARY", raising=False)
     monkeypatch.delenv("TRTMC_RUNTIME_ROOT", raising=False)
     cli, runtime_root, native_build = test_e2e._runtime()
-    assert cli == trtmc_bin
-    assert runtime_root == native_dir
-    assert native_build == native_dir
+    assert cli == trtmc_bin.resolve() and cli.is_absolute()
+    assert runtime_root == native_dir.resolve() and runtime_root.is_absolute()
+    assert native_build == native_dir.resolve() and native_build.is_absolute()
+
+    # Relative TRTMC_BUILD_DIR="." resolves to absolute paths rather than bare "trtmc"
+    monkeypatch.chdir(cli_dir)
+    monkeypatch.setenv("TRTMC_BUILD_DIR", ".")
+    monkeypatch.setenv("TRTMC_NATIVE_BUILD_DIR", ".")
+    rel_cli, rel_rt, rel_native = test_e2e._runtime()
+    assert rel_cli == trtmc_bin.resolve() and rel_cli.is_absolute()
+    assert rel_rt == cli_dir.resolve() and rel_native == cli_dir.resolve()
+
+    # Bare TRTMC_BINARY="trtmc" preserves PATH lookup even when ./trtmc exists in CWD,
+    # whereas explicit "./missing_trtmc" resolves to an absolute path and never falls back to PATH.
+    monkeypatch.setenv("TRTMC_BINARY", "trtmc")
+    bare_cli, _, _ = test_e2e._runtime()
+    assert bare_cli == Path("trtmc") and not bare_cli.is_absolute()
+    monkeypatch.setenv("TRTMC_BINARY", "./missing_trtmc")
+    explicit_cli, _, _ = test_e2e._runtime()
+    assert explicit_cli == (cli_dir / "missing_trtmc").resolve() and explicit_cli.is_absolute()
 
 
 def test_strict_json_dit_zero_pad_and_whisper_rate_ratio(tmp_path: Path) -> None:
@@ -2797,3 +2882,34 @@ def test_checkpoint_scheduler_and_numerical_regressions(
     out3d = vae_builder._wan_rms_norm_3d(ng, _NumTensor(x3d, "bf16"), "g", 4, "bf16")
     ref3d = ref2d.reshape(1, 4, 1, 1, 1)
     np.testing.assert_allclose(out3d.arr, ref3d, rtol=1e-3, atol=1e-4)
+
+    # All-zero vector exercises the 1e-12 denominator floor and returns finite zeros in both ranks
+    z2d = np.zeros((1, 4, 1, 1), dtype=np.float32)
+    zout2d = vae_builder._wan_rms_norm_2d(ng, _NumTensor(z2d, "bf16"), "g", 4, "bf16")
+    assert np.all(np.isfinite(zout2d.arr)) and np.all(zout2d.arr == 0.0)
+    z3d = np.zeros((1, 4, 1, 1, 1), dtype=np.float32)
+    zout3d = vae_builder._wan_rms_norm_3d(ng, _NumTensor(z3d, "bf16"), "g", 4, "bf16")
+    assert np.all(np.isfinite(zout3d.arr)) and np.all(zout3d.arr == 0.0)
+
+    # 5 MiB safetensors index accepted identically by discovery and SafetensorsStore (32 MiB cap)
+    big_idx_comp = tmp_path / "comp_5mib_idx"
+    big_idx_comp.mkdir()
+    _write_safetensors(
+        big_idx_comp / "shard-00001-of-00001.safetensors",
+        {"w0": ("F32", np.ones((2,), dtype=np.float32))},
+    )
+    pad_spaces = " " * (5 * 1024 * 1024)
+    (big_idx_comp / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"w0": "shard-00001-of-00001.safetensors"}' + pad_spaces + "}",
+        encoding="utf-8",
+    )
+    assert checkpoint._missing_component_weights(big_idx_comp, "text_encoder") == []
+
+    # Default _BundleByteBudget reserves 1 MiB for trtmc.provenance.json written in finish()
+    from families.longcat_video_avatar import model as lva_model
+
+    default_budget = lva_model._BundleByteBudget()
+    assert (
+        default_budget.max_total_bytes
+        == lva_model._MAX_CUMULATIVE_BUNDLE_BYTES - lva_model._PROVENANCE_RESERVE_BYTES
+    )
