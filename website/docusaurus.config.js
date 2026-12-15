@@ -20,7 +20,7 @@ const config = {
       onBrokenMarkdownLinks: 'warn'
     }
   },
-  plugins: [require.resolve('./plugins/model-support-inventory')],
+  plugins: ['./plugins/model-support-inventory'],
   themes: ['@docusaurus/theme-mermaid'],
   presets: [
     [

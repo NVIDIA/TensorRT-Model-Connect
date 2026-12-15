@@ -24,6 +24,21 @@ before(async () => {
 });
 after(() => fs.rmSync(generatedFilesDir, {recursive: true, force: true}));
 
+test('the public site configuration and route registry omit the checkout path', () => {
+  const {plugins} = require('../../docusaurus.config');
+  const routes = [];
+  inventoryPlugin({siteDir, baseUrl: '/docs/'}).contentLoaded({
+    content: inventory,
+    actions: {addRoute: (route) => routes.push(route)},
+  });
+  assert.equal(routes.length, inventory.familyRecipes.length + inventory.taskRecipes.length);
+  const modules = new Set([...plugins, ...routes.map((route) => route.component)]);
+  for (const entry of modules) {
+    const id = Array.isArray(entry) ? entry[0] : entry;
+    if (typeof id === 'string') assert.equal(path.isAbsolute(id), false, 'Use a site-relative module ID');
+  }
+});
+
 test('each manifest has a unique recipe with its own build, bundle and task interfaces', () => {
   assert.equal(catalog.recipes.length, inventory.manifestCount);
   assert.equal(profiles.size, inventory.manifestCount);

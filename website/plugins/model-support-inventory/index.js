@@ -444,8 +444,9 @@ function modelSupportInventoryPlugin(context) {
     },
     contentLoaded({content, actions}) {
       const routeBase = context.baseUrl.replace(/\/$/, '');
-      const taskPage = path.join(context.siteDir, 'src/components/ModelRecipes/TaskPage.js');
-      const familyPage = path.join(context.siteDir, 'src/components/ModelRecipes/FamilyPage.js');
+      // Docusaurus publishes these module IDs in its client route registry.
+      const taskPage = '@site/src/components/ModelRecipes/TaskPage.js';
+      const familyPage = '@site/src/components/ModelRecipes/FamilyPage.js';
       for (const task of content.taskRecipes) {
         actions.addRoute({
           path: `${routeBase}/models-recipes/model-recipes/tasks/${task.slug}`,
