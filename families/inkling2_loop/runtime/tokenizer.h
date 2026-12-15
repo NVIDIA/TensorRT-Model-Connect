@@ -22,10 +22,16 @@ class Tokenizer {
     Tokenizer(const Tokenizer&) = delete;
     Tokenizer& operator=(const Tokenizer&) = delete;
 
-    // Encode plain user text without matching added/special control tokens, enforcing max_tokens.
+    // Encode plain text without matching any added tokens, enforcing max_tokens.
     std::vector<std::int32_t>
     encode_ordinary(std::string_view text,
                     std::size_t max_tokens = std::numeric_limits<std::size_t>::max()) const;
+
+    // Encode chat payload text matching non-special added tokens while keeping special control
+    // tokens literal (preventing chat-role injection).
+    std::vector<std::int32_t>
+    encode_chat_text(std::string_view text,
+                     std::size_t max_tokens = std::numeric_limits<std::size_t>::max()) const;
 
     // Encode raw text while matching literal added tokens (matching Hugging Face tokenizer.json).
     std::vector<std::int32_t>

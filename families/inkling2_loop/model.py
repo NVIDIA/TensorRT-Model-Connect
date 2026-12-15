@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
+import re
 
 from .checkpoint import SafetensorsCheckpoint
 from .config import (
@@ -54,15 +56,148 @@ def _byte_unicode_tokens() -> list[str]:
     return tokens
 
 
-def validate_tokenizer_and_specials(
+def _validate_json_portable_values(doc: object) -> None:
+    """Reject lone UTF-16 surrogates and non-finite JSON numbers so native parsing matches."""
+    stack: list[object] = [doc]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            try:
+                node.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    "inkling2_loop tokenizer.json contains lone UTF-16 surrogate code point"
+                ) from exc
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                raise ValueError("inkling2_loop tokenizer.json contains non-finite number")
+        elif isinstance(node, int) and not isinstance(node, bool):
+            if node < -(1 << 63) or node >= (1 << 64):
+                raise ValueError("inkling2_loop tokenizer.json contains out-of-range integer")
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(node, list):
+            stack.extend(node)
+
+
+def _bpe_token_count(
+    chunks: tuple[str, ...],
+    vocab: dict[str, int],
+    merge_ranks: dict[tuple[str, str], int],
+    ignore_merges: bool,
+) -> int:
+    byte_map = _byte_unicode_tokens()
+    total = 0
+    for chunk in chunks:
+        symbols = [byte_map[b] for b in chunk.encode("utf-8")]
+        if ignore_merges and "".join(symbols) in vocab:
+            total += 1
+            continue
+        while len(symbols) >= 2:
+            best_rank: int | None = None
+            best_idx = -1
+            for i in range(len(symbols) - 1):
+                rank = merge_ranks.get((symbols[i], symbols[i + 1]))
+                if rank is not None and (best_rank is None or rank < best_rank):
+                    best_rank = rank
+                    best_idx = i
+            if best_idx < 0:
+                break
+            symbols[best_idx] = symbols[best_idx] + symbols[best_idx + 1]
+            del symbols[best_idx + 1]
+        total += len(symbols)
+    return total
+
+
+_ASCII_INKLING2_SPLIT_RE = re.compile(
+    r"[^\r\nA-Za-z0-9]?[A-Z]*[a-z]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[^\r\nA-Za-z0-9]?[A-Z]+[a-z]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[0-9]{1,3}"
+    r"| ?[^\sA-Za-z0-9]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+
+def _chat_text_token_count(
+    text: str,
+    vocab: dict[str, int],
+    merge_ranks: dict[tuple[str, str], int],
+    ignore_merges: bool,
+    non_special_added: tuple[str, ...],
+) -> int:
+    """Count tokens matching native Tokenizer::encode_chat_text (longest non-special added + BPE)."""
+    if not text:
+        return 0
+    if not non_special_added:
+        return _bpe_token_count(
+            tuple(_ASCII_INKLING2_SPLIT_RE.findall(text)), vocab, merge_ranks, ignore_merges
+        )
+    total = 0
+    pos = 0
+    scan = 0
+    n = len(text)
+    while scan < n:
+        best_len = 0
+        for literal in non_special_added:
+            if len(literal) > best_len and text.startswith(literal, scan):
+                best_len = len(literal)
+        if best_len == 0:
+            scan += 1
+            continue
+        if scan > pos:
+            total += _bpe_token_count(
+                tuple(_ASCII_INKLING2_SPLIT_RE.findall(text[pos:scan])),
+                vocab,
+                merge_ranks,
+                ignore_merges,
+            )
+        total += 1
+        pos = scan + best_len
+        scan = pos
+    if pos < n:
+        total += _bpe_token_count(
+            tuple(_ASCII_INKLING2_SPLIT_RE.findall(text[pos:])), vocab, merge_ranks, ignore_merges
+        )
+    return total
+
+
+def _min_multimodal_prompt_tokens(
+    vocab: dict[str, int],
+    merge_ranks: dict[tuple[str, str], int],
+    ignore_merges: bool,
+    non_special_added: tuple[str, ...] = (),
+) -> int:
+    """Worst-case token count for a 1-tile formatted multimodal prompt across supported efforts."""
+    effort_texts = (
+        "Thinking effort level: 0",
+        "Thinking effort level: 0.1",
+        "Thinking effort level: 0.2",
+        "Thinking effort level: 0.7",
+        "Thinking effort level: 0.9",
+        "Thinking effort level: 0.99",
+    )
+    max_effort = max(
+        _chat_text_token_count(text, vocab, merge_ranks, ignore_merges, non_special_added)
+        for text in effort_texts
+    )
+    # System effort message (3 control + effort text) + 1-tile user image message (4 tokens).
+    return 3 + max_effort + 4
+
+
+def _validate_tokenizer_doc(
     tokenizer_path: Path, cfg: Inkling2LoopConfig, *, raw_bytes: bytes | None = None
-) -> dict[str, int]:
-    """Validate tokenizer.json invariants expected by the C++ runtime and resolve control IDs."""
+) -> tuple[dict[str, int], int]:
+    """Validate tokenizer.json invariants expected by the C++ runtime and return (ids, min_mm_tokens)."""
     doc = (
         load_json_strict_bytes(raw_bytes, tokenizer_path)
         if raw_bytes is not None
         else load_json_strict(tokenizer_path)
     )
+    _validate_json_portable_values(doc)
     if doc.get("version") != "1.0":
         raise ValueError(f"Unsupported inkling2_loop tokenizer version: {doc.get('version')!r}")
     for null_field in ("truncation", "padding", "normalizer"):
@@ -108,8 +243,26 @@ def validate_tokenizer_and_specials(
     ):
         raise ValueError("Unsupported inkling2_loop ByteLevel pre_tokenizer configuration")
     decoder = doc.get("decoder")
-    if not isinstance(decoder, dict) or decoder.get("type") != "ByteLevel":
+    if (
+        not isinstance(decoder, dict)
+        or decoder.get("type") != "ByteLevel"
+        or any(
+            k in decoder and type(decoder[k]) is not bool
+            for k in ("add_prefix_space", "trim_offsets", "use_regex")
+        )
+    ):
         raise ValueError("Unsupported inkling2_loop ByteLevel decoder configuration")
+    post = doc.get("post_processor")
+    if post is not None:
+        if (
+            not isinstance(post, dict)
+            or post.get("type") != "ByteLevel"
+            or any(
+                k in post and type(post[k]) is not bool
+                for k in ("add_prefix_space", "trim_offsets", "use_regex")
+            )
+        ):
+            raise ValueError("Unsupported inkling2_loop tokenizer post_processor configuration")
 
     vocab = model.get("vocab")
     if not isinstance(vocab, dict) or not vocab or len(vocab) > cfg.text.unpadded_vocab_size:
@@ -134,8 +287,8 @@ def validate_tokenizer_and_specials(
     if not isinstance(merges, list):
         raise ValueError("inkling2_loop tokenizer.json merges must be a list")
     merge_kind: type | None = None
-    seen_merges: set[tuple[str, str]] = set()
-    for entry in merges:
+    merge_ranks: dict[tuple[str, str], int] = {}
+    for rank, entry in enumerate(merges):
         if isinstance(entry, str):
             if merge_kind is None:
                 merge_kind = str
@@ -158,9 +311,9 @@ def validate_tokenizer_and_specials(
         if a not in vocab or b not in vocab or (a + b) not in vocab:
             raise ValueError(f"inkling2_loop BPE merge references unknown token: {(a, b)!r}")
         pair = (a, b)
-        if pair in seen_merges:
+        if pair in merge_ranks:
             raise ValueError(f"Duplicate inkling2_loop BPE merge pair: {pair!r}")
-        seen_merges.add(pair)
+        merge_ranks[pair] = rank
 
     added = doc.get("added_tokens")
     if not isinstance(added, list):
@@ -226,6 +379,18 @@ def validate_tokenizer_and_specials(
             f"image_token_id={cfg.image_token_id}"
         )
     ids["image_token"] = cfg.image_token_id
+    non_special_added = tuple(item["content"] for item in added if not item["special"])
+    min_mm_input = _min_multimodal_prompt_tokens(
+        vocab, merge_ranks, bool(model["ignore_merges"]), non_special_added
+    )
+    return ids, min_mm_input
+
+
+def validate_tokenizer_and_specials(
+    tokenizer_path: Path, cfg: Inkling2LoopConfig, *, raw_bytes: bytes | None = None
+) -> dict[str, int]:
+    """Validate tokenizer.json invariants expected by the C++ runtime and resolve control IDs."""
+    ids, _ = _validate_tokenizer_doc(tokenizer_path, cfg, raw_bytes=raw_bytes)
     return ids
 
 
@@ -295,23 +460,30 @@ def build(request, writer) -> None:
     if resolved_tok is None:
         raise ValueError(f"inkling2_loop requires tokenizer.json in {model_dir}")
     tokenizer_bytes = resolved_tok.read_bytes()
-    special_ids = validate_tokenizer_and_specials(
+    special_ids, min_mm_input = _validate_tokenizer_doc(
         model_dir / "tokenizer.json", cfg, raw_bytes=tokenizer_bytes
     )
 
+    max_capacity = min(262144, cfg.text.max_position_embeddings)
     capacity = (
-        _DEFAULT_CAPACITY if request.max_sequence_length is None else request.max_sequence_length
+        min(_DEFAULT_CAPACITY, max_capacity)
+        if request.max_sequence_length is None
+        else request.max_sequence_length
     )
-    if (
-        type(capacity) is not int
-        or capacity < 16
-        or capacity > min(262144, cfg.text.max_position_embeddings)
-    ):
+    min_text_chat_input = min_mm_input - 1
+    min_chat_prompt = min_mm_input if request.task == "images_text_to_text" else min_text_chat_input
+    min_capacity = max(16, min_chat_prompt + 1)
+    if type(capacity) is not int or capacity < min_capacity or capacity > max_capacity:
         raise ValueError(
-            f"inkling2_loop max_sequence_length must be an integer in "
-            f"[16, {min(262144, cfg.text.max_position_embeddings)}], got {capacity!r}"
+            f"inkling2_loop max_sequence_length for task {request.task!r} must be an integer in "
+            f"[{min_capacity}, {max_capacity}], got {capacity!r}"
         )
     input_limit = min(4096, capacity - 1)
+    if input_limit < min_chat_prompt:
+        raise ValueError(
+            f"inkling2_loop max_input_length ({input_limit}) cannot fit a minimal formatted "
+            f"{request.task!r} prompt ({min_chat_prompt} tokens)"
+        )
     chunk = min(_DEFAULT_CHUNK, input_limit)
     verbose = bool(request.verbose)
 

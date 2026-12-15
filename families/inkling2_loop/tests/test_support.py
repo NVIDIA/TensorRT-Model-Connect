@@ -402,11 +402,20 @@ def test_pass3_hardening_config_tokenizer_mxfp8_visual_and_notices(
 
     bad_tok = json.loads(orig_tok)
     base_tok = next(iter(bad_tok["model"]["vocab"]))
-    bad_tok["added_tokens"].append(
-        {"id": cfg.text.unpadded_vocab_size - 1, "content": base_tok, "special": False}
-    )
+    # Mutate an existing added_tokens entry with a distinct ID (!= base vocab ID) so the
+    # base-vocab conflict check fires rather than the duplicate-ID check.
+    target_id = cfg.text.unpadded_vocab_size - 1
+    replaced = False
+    for entry in bad_tok["added_tokens"]:
+        if entry["id"] == target_id:
+            entry["content"] = base_tok
+            entry["special"] = False
+            replaced = True
+            break
+    if not replaced:
+        bad_tok["added_tokens"].append({"id": target_id, "content": base_tok, "special": False})
     tok_path.write_text(json.dumps(bad_tok), encoding="utf-8")
-    with pytest.raises(ValueError, match="Duplicate|Conflicting"):
+    with pytest.raises(ValueError, match="Conflicting"):
         validate_tokenizer_and_specials(tok_path, cfg)
 
     # Duplicate BPE merge pair separated by a competing rule must be rejected.
@@ -540,6 +549,23 @@ def test_pass3_hardening_config_tokenizer_mxfp8_visual_and_notices(
         with pytest.raises(ValueError, match="plain filename"):
             _validate_bundle_filename(bad_bundle)
 
+    child_env = {
+        k: os.environ[k]
+        for k in (
+            "PATH",
+            "PYTHONPATH",
+            "HOME",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "SYSTEMROOT",
+            "VIRTUAL_ENV",
+        )
+        if k in os.environ
+    }
     unmatched_proc = subprocess.run(
         [
             sys.executable,
@@ -554,6 +580,7 @@ def test_pass3_hardening_config_tokenizer_mxfp8_visual_and_notices(
         ],
         capture_output=True,
         text=True,
+        env=child_env,
         check=False,
     )
     assert unmatched_proc.returncode != 0, unmatched_proc.stdout + unmatched_proc.stderr
@@ -578,3 +605,366 @@ def test_pass3_hardening_config_tokenizer_mxfp8_visual_and_notices(
         with SafetensorsCheckpoint(bad_dir) as reader:
             with pytest.raises(ValueError, match="NaN FP8 weight"):
                 write_layer_experts(reader, _SinkWriter(), cfg.text, 1)
+
+
+def test_review_round1_validation_regressions(tmp_path: Path) -> None:
+    """Cover config, tokenizer, visual BF16, capacity, and quantized expert overflow checks."""
+    import io
+
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    from families.inkling2_loop.checkpoint import SafetensorsCheckpoint
+    from families.inkling2_loop.model import _bpe_token_count, _validate_tokenizer_doc
+    from families.inkling2_loop.moe import write_layer_experts
+
+    ckpt = write_synthetic_checkpoint(tmp_path / "ckpt")
+    cfg_path = ckpt / "config.json"
+    orig_cfg = cfg_path.read_text(encoding="utf-8")
+    cfg = Inkling2LoopConfig.from_dir(ckpt)
+
+    # 1. Discovery requires exact top-level model_type == "inkling2_loop", matching build().
+    other_cfg = json.loads(orig_cfg)
+    other_cfg["model_type"] = "other"
+    assert describe(ModelMetadata(config=other_cfg, model_index=None)) is None
+
+    # 1b. Broken fallback preprocessor_config.json symlink is ignored when processor_config.json
+    #     supplies image_processor.
+    outside_proc = tmp_path / "outside_proc.json"
+    outside_proc.write_text("{}", encoding="utf-8")
+    proc_path = ckpt / "processor_config.json"
+    preproc_path = ckpt / "preprocessor_config.json"
+    orig_preproc = preproc_path.read_text(encoding="utf-8") if preproc_path.exists() else None
+    proc_path.write_text(
+        json.dumps({"image_processor": {"rescale_factor": 1.0 / 255.0}}), encoding="utf-8"
+    )
+    preproc_path.unlink(missing_ok=True)
+    preproc_path.symlink_to(outside_proc)
+    try:
+        ip_cfg = Inkling2ImageProcessorConfig.from_dir(ckpt, cfg.vision)
+        assert ip_cfg.rescale_factor == pytest.approx(1.0 / 255.0)
+        # Explicit image_processor: null must fail rather than falling back.
+        proc_path.write_text(json.dumps({"image_processor": None}), encoding="utf-8")
+        with pytest.raises(ValueError, match="image_processor must be a JSON object"):
+            Inkling2ImageProcessorConfig.from_dir(ckpt, cfg.vision)
+    finally:
+        preproc_path.unlink(missing_ok=True)
+        if orig_preproc is not None:
+            preproc_path.write_text(orig_preproc, encoding="utf-8")
+        proc_path.unlink(missing_ok=True)
+
+    # 2. Visual normalization rejects >FLT_MAX constants, BF16 overflow, and BF16 range collapse.
+    proc_path = ckpt / "processor_config.json"
+    proc_path.write_text(
+        json.dumps(
+            {
+                "image_processor": {
+                    "rescale_factor": 1.0 / 255.0,
+                    "image_mean": [0.0, 0.0, 0.0],
+                    "image_std": [3.4028235e38, 1.0, 1.0],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="overflows FP32"):
+        Inkling2ImageProcessorConfig.from_dir(ckpt, cfg.vision)
+    proc_path.write_text(
+        json.dumps(
+            {
+                "image_processor": {
+                    "rescale_factor": float.fromhex("0x1.01p120"),
+                    "image_mean": [0.0, 0.0, 0.0],
+                    "image_std": [1.0, 1.0, 1.0],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="overflows BF16"):
+        Inkling2ImageProcessorConfig.from_dir(ckpt, cfg.vision)
+
+    proc_path.write_text(
+        json.dumps(
+            {
+                "image_processor": {
+                    "rescale_factor": 1.0 / 255.0,
+                    "image_mean": [1024.0, 1024.0, 1024.0],
+                    "image_std": [1.0, 1.0, 1.0],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="BF16 image normalization collapses"):
+        Inkling2ImageProcessorConfig.from_dir(ckpt, cfg.vision)
+    proc_path.unlink()
+
+    # 3. Lone UTF-16 surrogates in tokenizer.json must be rejected.
+    tok_path = ckpt / "tokenizer.json"
+    orig_tok = tok_path.read_text(encoding="utf-8")
+    bad_tok = json.loads(orig_tok)
+    bad_tok["added_tokens"].append(
+        {
+            "id": 999,
+            "content": "\ud800",
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": False,
+        }
+    )
+    tok_path.write_text(json.dumps(bad_tok), encoding="utf-8")
+    with pytest.raises(ValueError, match="lone UTF-16 surrogate"):
+        validate_tokenizer_and_specials(tok_path, cfg)
+
+    # Non-finite JSON numbers (e.g. 1e999 -> inf) and out-of-range integers must be rejected.
+    tok_path.write_text(orig_tok[:-1] + ',"extra_overflow":1e999}', encoding="utf-8")
+    with pytest.raises(ValueError, match="non-finite number"):
+        validate_tokenizer_and_specials(tok_path, cfg)
+    tok_path.write_text(orig_tok[:-1] + ',"extra_bigint":18446744073709551616}', encoding="utf-8")
+    with pytest.raises(ValueError, match="out-of-range integer"):
+        validate_tokenizer_and_specials(tok_path, cfg)
+
+    # ByteLevel post_processor is accepted (offset-only); TemplateProcessing is rejected.
+    ok_post = json.loads(orig_tok)
+    ok_post["post_processor"] = {
+        "type": "ByteLevel",
+        "add_prefix_space": True,
+        "trim_offsets": False,
+        "use_regex": True,
+    }
+    tok_path.write_text(json.dumps(ok_post), encoding="utf-8")
+    validate_tokenizer_and_specials(tok_path, cfg)
+
+    bad_post = json.loads(orig_tok)
+    bad_post["post_processor"] = {"type": "TemplateProcessing", "single": []}
+    tok_path.write_text(json.dumps(bad_post), encoding="utf-8")
+    with pytest.raises(ValueError, match="post_processor"):
+        validate_tokenizer_and_specials(tok_path, cfg)
+
+    # Malformed ByteLevel decoder flag rejected (matches reference Hugging Face tokenizers).
+    bad_dec = json.loads(orig_tok)
+    bad_dec["decoder"] = {"type": "ByteLevel", "use_regex": "false"}
+    tok_path.write_text(json.dumps(bad_dec), encoding="utf-8")
+    with pytest.raises(ValueError, match="ByteLevel decoder"):
+        validate_tokenizer_and_specials(tok_path, cfg)
+    tok_path.write_text(orig_tok, encoding="utf-8")
+
+    # Malformed generation_config.pad_token_id is rejected even when config.json has a valid one.
+    (ckpt / "generation_config.json").write_text(json.dumps({"pad_token_id": None}))
+    with pytest.raises(ValueError, match="generation_config.pad_token_id"):
+        Inkling2LoopConfig.from_dir(ckpt)
+    (ckpt / "generation_config.json").unlink()
+
+    # num_experts_per_tok > 3840 (TensorRT TopK K cap) is rejected even when n_routed_experts == 4096.
+    hi_k = json.loads(orig_cfg)
+    hi_k["text_config"]["n_routed_experts"] = 4096
+    hi_k["text_config"]["num_experts_per_tok"] = 3841
+    cfg_path.write_text(json.dumps(hi_k), encoding="utf-8")
+    with pytest.raises(ValueError, match="num_experts_per_tok"):
+        Inkling2LoopConfig.from_dir(ckpt)
+    cfg_path.write_text(orig_cfg, encoding="utf-8")
+
+    # text_continuation also enforces the tokenizer-derived minimum chat prompt budget.
+    with pytest.raises(ValueError, match="max_sequence_length for task 'text_continuation'"):
+        build_inkling2_loop(
+            BuildRequest(
+                model_dir=ckpt,
+                output_path=tmp_path / "tiny_text_cap.bundle",
+                family="inkling2_loop",
+                task="text_continuation",
+                backend="trt",
+                precision="bf16",
+                max_sequence_length=16,
+            ),
+            object(),
+        )
+
+    # generation_config.json eos_token_id takes precedence over distinct config.json eos_token_id.
+    (ckpt / "generation_config.json").write_text(json.dumps({"eos_token_id": [268]}))
+    cfg_gen_eos = Inkling2LoopConfig.from_dir(ckpt)
+    assert cfg.text.eos_token_ids != (268,)
+    assert cfg_gen_eos.text.eos_token_ids == (268,)
+    (ckpt / "generation_config.json").unlink()
+
+    # Omitting eos_token_id in both files validates default 200006 against unpadded_vocab_size.
+    no_eos_raw = json.loads(orig_cfg)
+    no_eos_raw["text_config"].pop("eos_token_id", None)
+    cfg_path.write_text(json.dumps(no_eos_raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="eos_token_id 200006 outside"):
+        Inkling2LoopConfig.from_dir(ckpt)
+    cfg_path.write_text(orig_cfg, encoding="utf-8")
+
+    # Non-special added tokens in tokenizer.json affect minimum multimodal prompt length identically
+    # to native Tokenizer::encode_chat_text.
+    ns_tok_doc = json.loads(orig_tok)
+    unused_entry = next(
+        a for a in ns_tok_doc["added_tokens"] if a["content"].startswith("<|unused_")
+    )
+    unused_entry["content"] = "Thinking effort level: "
+    unused_entry["special"] = False
+    ns_dir = tmp_path / "ns_added_min"
+    ns_dir.mkdir()
+    (ns_dir / "config.json").write_text(orig_cfg, encoding="utf-8")
+    (ns_dir / "tokenizer.json").write_text(json.dumps(ns_tok_doc), encoding="utf-8")
+    _, ns_min_mm = _validate_tokenizer_doc(ns_dir / "tokenizer.json", cfg)
+    # "Thinking effort level: " (1 added token) + "0" "." "9" "9" (4 byte tokens) + 7 control/image = 12.
+    assert ns_min_mm == 12
+    # A non-special added token that splits a merged BPE word increases the required minimum.
+    split_tok_doc = json.loads(orig_tok)
+    base_len = len(split_tok_doc["model"]["vocab"])
+    for idx, sym in enumerate(("Th", "in", "ink", "Think", "ng", "ing")):
+        split_tok_doc["model"]["vocab"][sym] = base_len + idx
+    split_tok_doc["model"]["merges"] = ["T h", "i n", "in k", "Th ink", "n g", "i ng"]
+    for a in split_tok_doc["added_tokens"]:
+        a["id"] += 6
+    split_cfg_raw = json.loads(orig_cfg)
+    split_cfg_raw["text_config"]["unpadded_vocab_size"] = cfg.text.unpadded_vocab_size + 6
+    split_cfg_raw["text_config"]["vocab_size"] = cfg.text.vocab_size + 16
+    split_cfg_raw["text_config"]["eos_token_id"] = [e + 6 for e in cfg.text.eos_token_ids]
+    split_cfg_raw["text_config"]["pad_token_id"] = cfg.text.pad_token_id + 6
+    split_cfg_raw["image_token_id"] = cfg.image_token_id + 6
+    split_dir = tmp_path / "ns_split_min"
+    split_dir.mkdir()
+    (split_dir / "config.json").write_text(json.dumps(split_cfg_raw), encoding="utf-8")
+    split_cfg = Inkling2LoopConfig.from_dir(split_dir)
+    (split_dir / "tokenizer.json").write_text(json.dumps(split_tok_doc), encoding="utf-8")
+    _, base_split_min = _validate_tokenizer_doc(split_dir / "tokenizer.json", split_cfg)
+    # Replacing an unused token with non-special "hi" splits "Thinking" into T + "hi" + n + k + "ing"
+    # (5 tokens) vs merged "Think" + "ing" (2 tokens) -> +3 tokens on the effort string.
+    split_unused = next(
+        a for a in split_tok_doc["added_tokens"] if a["content"].startswith("<|unused_")
+    )
+    split_unused["content"] = "hi"
+    split_unused["special"] = False
+    (split_dir / "tokenizer.json").write_text(json.dumps(split_tok_doc), encoding="utf-8")
+    _, added_split_min = _validate_tokenizer_doc(split_dir / "tokenizer.json", split_cfg)
+    assert added_split_min == base_split_min + 3
+    with pytest.raises(ValueError, match="max_sequence_length for task 'images_text_to_text'"):
+        build_inkling2_loop(
+            BuildRequest(
+                model_dir=split_dir,
+                output_path=tmp_path / "split_cap.bundle",
+                family="inkling2_loop",
+                task="images_text_to_text",
+                backend="trt",
+                precision="bf16",
+                max_sequence_length=added_split_min,
+            ),
+            object(),
+        )
+
+    # Non-finite FP32 and BF16 checkpoint tensors (e.g. router weights) must fail fast on load.
+    all_t = load_file(str(ckpt / "model.safetensors"))
+    for tag, tensor_name, bad_val in (
+        ("fp32_nan", "model.llm.layers.0.mlp.gate.weight", float("nan")),
+        ("bf16_inf", "model.llm.embed.weight", float("inf")),
+    ):
+        bad_t = dict(all_t)
+        mut = bad_t[tensor_name].clone()
+        mut.reshape(-1)[0] = bad_val
+        bad_t[tensor_name] = mut
+        bad_dir = tmp_path / f"nonfinite_{tag}"
+        bad_dir.mkdir()
+        (bad_dir / "config.json").write_text(orig_cfg, encoding="utf-8")
+        save_file(bad_t, str(bad_dir / "model.safetensors"))
+        with SafetensorsCheckpoint(bad_dir) as reader:
+            with pytest.raises(ValueError, match="Non-finite"):
+                if tag.startswith("fp32"):
+                    reader.fp32(tensor_name, tuple(mut.shape))
+                else:
+                    reader.bf16(tensor_name, tuple(mut.shape))
+
+    # 3b. BPE counter applies leftmost highest-priority merge one at a time, matching native runtime.
+    competing_vocab = {ch: i for i, ch in enumerate("Thinkg")}
+    competing_ranks = {("in", "k"): 0, ("ink", "i"): 1, ("ink", "in"): 2, ("i", "n"): 3}
+    assert _bpe_token_count(("Thinking",), competing_vocab, competing_ranks, False) == 5
+
+    # 4. Multimodal build rejects max_sequence_length too small for a 1-tile formatted prompt
+    #    across all supported reasoning efforts (including default 0.9 / 0.99);
+    #    default max_sequence_length clamps to max_position_embeddings when < 4096.
+    _, min_mm_input = _validate_tokenizer_doc(tok_path, cfg)
+    # Byte-only synthetic tokenizer: "Thinking effort level: 0.99" (27 bytes) + 7 control/image = 34.
+    assert min_mm_input == 34
+    with pytest.raises(ValueError, match="max_sequence_length for task 'images_text_to_text'"):
+        build_inkling2_loop(
+            BuildRequest(
+                model_dir=ckpt,
+                output_path=tmp_path / "tiny_cap.bundle",
+                family="inkling2_loop",
+                task="images_text_to_text",
+                backend="trt",
+                precision="bf16",
+                max_sequence_length=min_mm_input,
+            ),
+            object(),
+        )
+
+    small_pos_dir = tmp_path / "small_pos_ckpt"
+    small_pos_dir.mkdir()
+    small_cfg = json.loads(orig_cfg)
+    small_cfg["text_config"]["max_position_embeddings"] = 64
+    (small_pos_dir / "config.json").write_text(json.dumps(small_cfg), encoding="utf-8")
+    (small_pos_dir / "tokenizer.json").write_text(orig_tok, encoding="utf-8")
+
+    # Default max_sequence_length=None clamps to 64 instead of failing on default 4096 > 64.
+    class _StopAtHeaderWriter:
+        def set_header(self, **_kwargs):
+            raise RuntimeError("capacity_clamped_ok")
+
+    with pytest.raises(RuntimeError, match="capacity_clamped_ok"):
+        build_inkling2_loop(
+            BuildRequest(
+                model_dir=small_pos_dir,
+                output_path=tmp_path / "small_pos.bundle",
+                family="inkling2_loop",
+                task="text_continuation",
+                backend="trt",
+                precision="bf16",
+            ),
+            _StopAtHeaderWriter(),
+        )
+
+    # 5. Combined decoded weight overflow rejected for both MXFP8 (layer 1) and NVFP4 (layer 0).
+    class _SinkWriter:
+        def open_section(self, _name: str):
+            return io.BytesIO()
+
+    all_tensors = load_file(str(ckpt / "model.safetensors"))
+    ovf_mx = dict(all_tensors)
+    w = ovf_mx["model.llm.layers.1.mlp.experts.w13_weight"].view(torch.uint8).clone()
+    w.reshape(-1)[0] = 0x48  # FP8 E4M3 4.0
+    ovf_mx["model.llm.layers.1.mlp.experts.w13_weight"] = w.view(torch.float8_e4m3fn)
+    s = ovf_mx["model.llm.layers.1.mlp.experts.w13_weight_scale"].clone()
+    s.reshape(-1)[0] = 254  # E8M0 2^127 -> 4.0 * 2^127 = 2^129 overflows FP32/BF16
+    ovf_mx["model.llm.layers.1.mlp.experts.w13_weight_scale"] = s
+    ovf_mx_dir = tmp_path / "ovf_mxfp8"
+    ovf_mx_dir.mkdir()
+    (ovf_mx_dir / "config.json").write_text(orig_cfg, encoding="utf-8")
+    save_file(ovf_mx, str(ovf_mx_dir / "model.safetensors"))
+    with SafetensorsCheckpoint(ovf_mx_dir) as reader:
+        with pytest.raises(ValueError, match="Decoded MXFP8 w13 weights overflow"):
+            write_layer_experts(reader, _SinkWriter(), cfg.text, 1)
+
+    ovf_nv4 = dict(all_tensors)
+    q = ovf_nv4["model.llm.layers.0.mlp.experts.w2_weight"].clone()
+    q.reshape(-1)[0] = 0x07  # E2M1 +6.0
+    ovf_nv4["model.llm.layers.0.mlp.experts.w2_weight"] = q
+    sc = ovf_nv4["model.llm.layers.0.mlp.experts.w2_weight_scale"].view(torch.uint8).clone()
+    sc.reshape(-1)[0] = 0x38  # FP8 E4M3 1.0
+    ovf_nv4["model.llm.layers.0.mlp.experts.w2_weight_scale"] = sc.view(torch.float8_e4m3fn)
+    ovf_nv4["model.llm.layers.0.mlp.experts.w2_weight_amax"] = torch.full(
+        (cfg.text.n_routed_experts,), 1.0e38, dtype=torch.float32
+    )
+    ovf_nv4["model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator"] = torch.tensor(
+        [1.0], dtype=torch.float32
+    )
+    ovf_nv4_dir = tmp_path / "ovf_nvfp4"
+    ovf_nv4_dir.mkdir()
+    (ovf_nv4_dir / "config.json").write_text(orig_cfg, encoding="utf-8")
+    save_file(ovf_nv4, str(ovf_nv4_dir / "model.safetensors"))
+    with SafetensorsCheckpoint(ovf_nv4_dir) as reader:
+        with pytest.raises(ValueError, match="Decoded NVFP4 w2 weights overflow"):
+            write_layer_experts(reader, _SinkWriter(), cfg.text, 0)

@@ -88,6 +88,14 @@ std::string normalize_reasoning_effort(std::optional<bool> enable_thinking,
     return "0.9";
 }
 
+std::string resolve_reasoning_effort(bool use_chat_template, std::optional<bool> enable_thinking,
+                                     std::optional<std::string_view> reasoning_effort) {
+    if (!use_chat_template && (enable_thinking.has_value() || reasoning_effort.has_value()))
+        throw std::invalid_argument(
+            "Inkling2-Loop enable_thinking and reasoning_effort require use_chat_template=true");
+    return normalize_reasoning_effort(enable_thinking, reasoning_effort);
+}
+
 std::vector<std::int32_t> encode_chat_messages(const Tokenizer& tokenizer,
                                                const SpecialTokenIds& ids,
                                                const std::vector<ChatMessage>& messages,
@@ -100,7 +108,7 @@ std::vector<std::int32_t> encode_chat_messages(const Tokenizer& tokenizer,
         out.push_back(tok);
     };
     auto append_text = [&](std::string_view text) {
-        const auto sub = tokenizer.encode_ordinary(text, max_tokens - out.size());
+        const auto sub = tokenizer.encode_chat_text(text, max_tokens - out.size());
         out.insert(out.end(), sub.begin(), sub.end());
     };
     auto emit_effort = [&]() {
@@ -118,7 +126,7 @@ std::vector<std::int32_t> encode_chat_messages(const Tokenizer& tokenizer,
         }
         const std::int32_t rtok = role_token_id(msg.role, ids);
         for (const auto& part : msg.parts) {
-            if (part.is_image) {
+            if (part.kind == ChatPartKind::Image) {
                 if (msg.role != ChatRole::User && msg.role != ChatRole::Tool)
                     throw std::invalid_argument(
                         "Inkling2-Loop image content is only supported for user and tool messages");
@@ -130,6 +138,14 @@ std::vector<std::int32_t> encode_chat_messages(const Tokenizer& tokenizer,
                     throw std::invalid_argument(
                         "Inkling2-Loop formatted prompt exceeds max_input_length");
                 out.insert(out.end(), static_cast<std::size_t>(part.image_tokens), ids.image_token);
+                append(ids.end_message);
+            } else if (part.kind == ChatPartKind::Reasoning) {
+                if (msg.role != ChatRole::Assistant)
+                    throw std::invalid_argument(
+                        "Inkling2-Loop reasoning content is only supported for assistant messages");
+                append(rtok);
+                append(ids.content_thinking);
+                append_text(part.text);
                 append(ids.end_message);
             } else {
                 append(rtok);

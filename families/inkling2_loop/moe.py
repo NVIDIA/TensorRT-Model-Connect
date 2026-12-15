@@ -25,6 +25,97 @@ _E2M1_TABLE = np.array(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
     dtype=np.float32,
 )
+_BF16_OVERFLOW_THRESHOLD = float.fromhex("0x1.ffp127")
+_FP4_BYTE_MAX_ABS = np.maximum(
+    np.abs(_E2M1_TABLE[np.arange(256) & 0xF]),
+    np.abs(_E2M1_TABLE[np.arange(256) >> 4]),
+).astype(np.float64)
+
+
+def _build_fp8_e4m3_abs_lut() -> np.ndarray:
+    """(256,) FP64 LUT mapping raw FP8_E4M3 bytes (0..255) to abs magnitude (NaN for 0x7F/0xFF)."""
+    lut = np.empty(256, dtype=np.float64)
+    for b in range(256):
+        u = b & 0x7F
+        exp = (u >> 3) & 0xF
+        mant = u & 0x7
+        if exp == 0xF and mant == 0x7:
+            lut[b] = np.nan
+        elif exp == 0:
+            lut[b] = (mant / 8.0) * (2.0**-6)
+        else:
+            lut[b] = (1.0 + mant / 8.0) * (2.0 ** (exp - 7))
+    return lut
+
+
+_FP8_E4M3_ABS_LUT = _build_fp8_e4m3_abs_lut()
+_E8M0_U8_FP64_LUT = np.where(
+    np.arange(256) == 255,
+    np.nan,
+    np.ldexp(1.0, np.where(np.arange(256) == 255, 0, np.arange(256) - 127)),
+).astype(np.float64)
+
+
+def _validate_nvfp4_decoded_range(
+    packed: np.ndarray,
+    scale: np.ndarray,
+    factor: np.ndarray,
+    layer_idx: int,
+    name: str,
+) -> None:
+    """Reject NVFP4 blocks whose combined decoded weight `q * scale * factor` overflows FP32/BF16."""
+    f64 = factor.astype(np.float64)
+    suspect_experts = np.flatnonzero(f64 * (6.0 * 448.0) >= _BF16_OVERFLOW_THRESHOLD)
+    if suspect_experts.size == 0:
+        return
+    e, rows, blocks = scale.shape
+    packed_blk = packed.reshape(e, rows, blocks, 8)
+    for ei in suspect_experts:
+        fi = float(f64[ei])
+        blk_scale = _FP8_E4M3_ABS_LUT[scale[ei]]
+        sr, sb = np.nonzero(blk_scale * (6.0 * fi) >= _BF16_OVERFLOW_THRESHOLD)
+        if sr.size == 0:
+            continue
+        for start in range(0, sr.size, 4096):
+            r_slice = sr[start : start + 4096]
+            b_slice = sb[start : start + 4096]
+            max_q = _FP4_BYTE_MAX_ABS[packed_blk[ei, r_slice, b_slice]].max(axis=-1)
+            decoded_max = max_q * blk_scale[r_slice, b_slice] * fi
+            if not np.all(np.isfinite(decoded_max)) or np.any(
+                decoded_max >= _BF16_OVERFLOW_THRESHOLD
+            ):
+                raise ValueError(
+                    f"Decoded NVFP4 {name} weights overflow FP32/BF16 range in layer {layer_idx}"
+                )
+
+
+def _validate_mxfp8_decoded_range(
+    weight: np.ndarray,
+    scale: np.ndarray,
+    layer_idx: int,
+    name: str,
+) -> None:
+    """Reject MXFP8 blocks whose combined decoded weight `w * 2^(e8m0 - 127)` overflows FP32/BF16."""
+    # Any scale byte < 245 has 2^(scale - 127) * 448 <= 2^117 * 448 < 1e38 < _BF16_OVERFLOW_THRESHOLD.
+    e, rows, blocks = scale.shape
+    weight_blk = weight.reshape(e, rows, blocks, 32)
+    for ei in range(e):
+        scale_e = scale[ei]
+        if int(np.max(scale_e)) < 245:
+            continue
+        sr, sb = np.nonzero(scale_e >= 245)
+        for start in range(0, sr.size, 4096):
+            r_slice = sr[start : start + 4096]
+            b_slice = sb[start : start + 4096]
+            blk_max_w = _FP8_E4M3_ABS_LUT[weight_blk[ei, r_slice, b_slice]].max(axis=-1)
+            blk_scale = _E8M0_U8_FP64_LUT[scale_e[r_slice, b_slice]]
+            decoded_max = blk_max_w * blk_scale
+            if not np.all(np.isfinite(decoded_max)) or np.any(
+                decoded_max >= _BF16_OVERFLOW_THRESHOLD
+            ):
+                raise ValueError(
+                    f"Decoded MXFP8 {name} weights overflow FP32/BF16 range in layer {layer_idx}"
+                )
 
 
 def _signed_i8_to_u8() -> np.ndarray:
@@ -130,6 +221,7 @@ def write_layer_experts(
             raise ValueError(f"Non-finite or negative NVFP4 w13 factor in layer {layer_idx}")
         if np.any((w13_s & 0x7F) == 0x7F):
             raise ValueError(f"NaN FP8 scale byte in NVFP4 w13_weight_scale for layer {layer_idx}")
+        _validate_nvfp4_decoded_range(w13_q, w13_s, w13_factor, layer_idx, "w13")
 
         w2_q = checkpoint.raw_bytes_u8(
             f"{prefix}.w2_weight", (e, h, inter // 2), allowed_dtypes=("U8",)
@@ -149,6 +241,7 @@ def write_layer_experts(
             raise ValueError(f"Non-finite or negative NVFP4 w2 factor in layer {layer_idx}")
         if np.any((w2_s & 0x7F) == 0x7F):
             raise ValueError(f"NaN FP8 scale byte in NVFP4 w2_weight_scale for layer {layer_idx}")
+        _validate_nvfp4_decoded_range(w2_q, w2_s, w2_factor, layer_idx, "w2")
 
         with writer.open_section(f"experts.{layer_idx}") as sink:
             for idx in range(e):
@@ -185,6 +278,8 @@ def write_layer_experts(
         raise ValueError(f"NaN FP8 weight byte in MXFP8 experts for layer {layer_idx}")
     if np.any(w13_s == 0xFF) or np.any(w2_s == 0xFF):
         raise ValueError(f"Reserved 0xFF E8M0 scale byte in MXFP8 experts for layer {layer_idx}")
+    _validate_mxfp8_decoded_range(w13_q, w13_s, layer_idx, "w13")
+    _validate_mxfp8_decoded_range(w2_q, w2_s, layer_idx, "w2")
 
     with writer.open_section(f"experts.{layer_idx}") as sink:
         for idx in range(e):
@@ -294,9 +389,9 @@ def build_nvfp4_expert_engine(
         w13_bf16 = _dequantize_nvfp4_matrix(g, w13_packed, w13_scale, w13_factor, lut, 2 * inter, h)
         w2_bf16 = _dequantize_nvfp4_matrix(g, w2_packed, w2_scale, w2_factor, lut, h, inter)
 
-        gate_up = g.linear(tokens, w13_bf16, out_dtype=trt.bfloat16, fp32_accum=True)
+        gate_up = g.linear(tokens, w13_bf16, out_dtype=trt.bfloat16, fp32_accum=False)
         mid = _softcapped_swiglu(g, gate_up, cfg)
-        out = g.linear(mid, w2_bf16, out_dtype=trt.bfloat16, fp32_accum=True)
+        out = g.linear(mid, w2_bf16, out_dtype=trt.bfloat16, fp32_accum=False)
         g.output(out, "result")
 
     fixed = {
@@ -339,9 +434,9 @@ def build_mxfp8_expert_engine(
         w13_bf16 = _dequantize_mxfp8_matrix(g, w13_fp8, w13_scale, lut, 2 * inter, h)
         w2_bf16 = _dequantize_mxfp8_matrix(g, w2_fp8, w2_scale, lut, h, inter)
 
-        gate_up = g.linear(tokens, w13_bf16, out_dtype=trt.bfloat16, fp32_accum=True)
+        gate_up = g.linear(tokens, w13_bf16, out_dtype=trt.bfloat16, fp32_accum=False)
         mid = _softcapped_swiglu(g, gate_up, cfg)
-        out = g.linear(mid, w2_bf16, out_dtype=trt.bfloat16, fp32_accum=True)
+        out = g.linear(mid, w2_bf16, out_dtype=trt.bfloat16, fp32_accum=False)
         g.output(out, "result")
 
     fixed = {

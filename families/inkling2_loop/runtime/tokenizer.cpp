@@ -193,9 +193,86 @@ struct Tokenizer::Impl {
     struct TrieNode {
         std::vector<std::pair<unsigned char, std::int32_t>> edges;
         std::int32_t token_id{-1};
+        std::int32_t fail{0};
+        std::int32_t dict_link{-1};
+        std::size_t depth{0};
     };
-    std::vector<TrieNode> added_trie;
-    std::array<bool, 256> added_first_byte{};
+    struct AddedTrie {
+        std::vector<TrieNode> nodes;
+        bool empty{true};
+
+        void reset() {
+            nodes.clear();
+            nodes.emplace_back();
+            empty = true;
+        }
+
+        std::int32_t child(std::int32_t node, unsigned char byte) const noexcept {
+            for (const auto& [edge_byte, next] : nodes[static_cast<std::size_t>(node)].edges) {
+                if (edge_byte == byte)
+                    return next;
+            }
+            return -1;
+        }
+
+        void insert(std::string_view literal, std::int32_t tid) {
+            if (literal.empty())
+                return;
+            empty = false;
+            std::int32_t node = 0;
+            std::size_t d = 0;
+            for (const char ch : literal) {
+                const auto byte = static_cast<unsigned char>(ch);
+                std::int32_t next = child(node, byte);
+                if (next < 0) {
+                    next = static_cast<std::int32_t>(nodes.size());
+                    nodes[static_cast<std::size_t>(node)].edges.emplace_back(byte, next);
+                    TrieNode created;
+                    created.depth = d + 1U;
+                    nodes.push_back(std::move(created));
+                }
+                node = next;
+                ++d;
+            }
+            nodes[static_cast<std::size_t>(node)].token_id = tid;
+        }
+
+        void finalize() {
+            std::queue<std::int32_t> q;
+            for (const auto& [edge_byte, next] : nodes[0].edges) {
+                (void)edge_byte;
+                nodes[static_cast<std::size_t>(next)].fail = 0;
+                nodes[static_cast<std::size_t>(next)].dict_link = -1;
+                q.push(next);
+            }
+            while (!q.empty()) {
+                const std::int32_t u = q.front();
+                q.pop();
+                for (const auto& [byte, v] : nodes[static_cast<std::size_t>(u)].edges) {
+                    std::int32_t f = nodes[static_cast<std::size_t>(u)].fail;
+                    while (f != 0 && child(f, byte) < 0)
+                        f = nodes[static_cast<std::size_t>(f)].fail;
+                    const std::int32_t fn = child(f, byte);
+                    const std::int32_t fail_state = (fn >= 0 && fn != v) ? fn : 0;
+                    nodes[static_cast<std::size_t>(v)].fail = fail_state;
+                    nodes[static_cast<std::size_t>(v)].dict_link =
+                        (nodes[static_cast<std::size_t>(fail_state)].token_id >= 0)
+                            ? fail_state
+                            : nodes[static_cast<std::size_t>(fail_state)].dict_link;
+                    q.push(v);
+                }
+            }
+        }
+
+        std::int32_t step(std::int32_t state, unsigned char byte) const noexcept {
+            while (state != 0 && child(state, byte) < 0)
+                state = nodes[static_cast<std::size_t>(state)].fail;
+            const std::int32_t next = child(state, byte);
+            return (next >= 0) ? next : 0;
+        }
+    };
+    AddedTrie all_added_trie;
+    AddedTrie non_special_trie;
 
     std::vector<std::int32_t> encode_piece(std::string_view bytes) const {
         if (bytes.empty())
@@ -311,6 +388,20 @@ Tokenizer::Tokenizer(std::string_view serialized_json, std::int32_t vocab_limit)
     if (!doc.contains("decoder") || !doc.at("decoder").is_object() ||
         doc.at("decoder").value("type", "") != "ByteLevel")
         throw std::invalid_argument("Unsupported Inkling2-Loop decoder");
+    for (const char* flag : {"add_prefix_space", "trim_offsets", "use_regex"}) {
+        if (doc.at("decoder").contains(flag) && !doc.at("decoder").at(flag).is_boolean())
+            throw std::invalid_argument("Unsupported Inkling2-Loop decoder flag");
+    }
+    if (doc.contains("post_processor") && !doc.at("post_processor").is_null()) {
+        const auto& post = doc.at("post_processor");
+        if (!post.is_object() || post.value("type", "") != "ByteLevel")
+            throw std::invalid_argument("Unsupported Inkling2-Loop tokenizer post_processor");
+        for (const char* flag : {"add_prefix_space", "trim_offsets", "use_regex"}) {
+            if (post.contains(flag) && !post.at(flag).is_boolean())
+                throw std::invalid_argument(
+                    "Unsupported Inkling2-Loop tokenizer post_processor flag");
+        }
+    }
 
     UErrorCode status = U_ZERO_ERROR;
     UParseError parse_err{};
@@ -453,31 +544,15 @@ Tokenizer::Tokenizer(std::string_view serialized_json, std::int32_t vocab_limit)
     if (impl_->inverse.size() != static_cast<std::size_t>(vocab_limit))
         throw std::invalid_argument(
             "Inkling2-Loop tokenizer vocabulary has holes in [0, vocab_size)");
-    impl_->added_trie.clear();
-    impl_->added_trie.emplace_back();
-    impl_->added_first_byte.fill(false);
+    impl_->all_added_trie.reset();
+    impl_->non_special_trie.reset();
     for (const auto& [literal, tid] : impl_->added_by_content) {
-        impl_->added_first_byte[static_cast<unsigned char>(literal[0])] = true;
-        std::int32_t node = 0;
-        for (const char ch : literal) {
-            const auto byte = static_cast<unsigned char>(ch);
-            std::int32_t next = -1;
-            for (const auto& [edge_byte, child] :
-                 impl_->added_trie[static_cast<std::size_t>(node)].edges) {
-                if (edge_byte == byte) {
-                    next = child;
-                    break;
-                }
-            }
-            if (next < 0) {
-                next = static_cast<std::int32_t>(impl_->added_trie.size());
-                impl_->added_trie[static_cast<std::size_t>(node)].edges.emplace_back(byte, next);
-                impl_->added_trie.emplace_back();
-            }
-            node = next;
-        }
-        impl_->added_trie[static_cast<std::size_t>(node)].token_id = tid;
+        impl_->all_added_trie.insert(literal, tid);
+        if (impl_->special_ids.count(tid) == 0U)
+            impl_->non_special_trie.insert(literal, tid);
     }
+    impl_->all_added_trie.finalize();
+    impl_->non_special_trie.finalize();
     impl_->vocab_size = vocab_limit;
 }
 
@@ -524,8 +599,12 @@ std::vector<std::int32_t> Tokenizer::encode_ordinary(std::string_view text,
     return ids;
 }
 
-std::vector<std::int32_t> Tokenizer::encode_with_special(std::string_view text,
-                                                         std::size_t max_tokens) const {
+namespace {
+
+template <typename EncodeOrdinaryFn, typename AddedTrieT>
+std::vector<std::int32_t> encode_with_trie(const AddedTrieT& trie, std::size_t max_token_bytes,
+                                           std::string_view text, std::size_t max_tokens,
+                                           const EncodeOrdinaryFn& encode_ord) {
     if (text.empty())
         return {};
     constexpr std::size_t kMaxTokenizerInputBytes = 16U * 1024U * 1024U;
@@ -534,64 +613,88 @@ std::vector<std::int32_t> Tokenizer::encode_with_special(std::string_view text,
         throw std::invalid_argument("Inkling2-Loop tokenizer input exceeds maximum byte length");
     if (!is_valid_utf8(text))
         throw std::invalid_argument("Inkling2-Loop tokenizer input is not valid UTF-8");
-    if (impl_->added_by_content.empty())
-        return encode_ordinary(text, max_tokens);
+    if (trie.empty)
+        return encode_ord(text, max_tokens);
 
     std::vector<std::int32_t> ids;
     std::size_t pos = 0;
-    std::size_t scan = 0;
-    while (scan < text.size()) {
+    while (pos < text.size()) {
         const std::size_t remaining = max_tokens - ids.size();
-        if (remaining == 0U ||
-            (scan > pos &&
-             remaining <= std::numeric_limits<std::size_t>::max() / impl_->max_token_bytes &&
-             (scan - pos) > remaining * impl_->max_token_bytes))
+        if (remaining == 0U)
             throw std::invalid_argument("Inkling2-Loop prompt exceeds max_input_length");
 
+        // Linear-time Aho-Corasick scan with exact leftmost-longest match selection.
+        std::int32_t state = 0;
+        std::size_t earliest_start = std::numeric_limits<std::size_t>::max();
         std::size_t best_len = 0;
         std::int32_t best_id = -1;
-        if (impl_->added_first_byte[static_cast<unsigned char>(text[scan])]) {
-            std::int32_t node = 0;
-            for (std::size_t k = scan; k < text.size(); ++k) {
-                const auto byte = static_cast<unsigned char>(text[k]);
-                std::int32_t next = -1;
-                for (const auto& [edge_byte, child] :
-                     impl_->added_trie[static_cast<std::size_t>(node)].edges) {
-                    if (edge_byte == byte) {
-                        next = child;
-                        break;
-                    }
-                }
-                if (next < 0)
-                    break;
-                node = next;
-                const std::int32_t tid = impl_->added_trie[static_cast<std::size_t>(node)].token_id;
-                if (tid >= 0) {
-                    best_len = k - scan + 1U;
-                    best_id = tid;
+        for (std::size_t i = pos; i < text.size(); ++i) {
+            if (earliest_start == std::numeric_limits<std::size_t>::max() && i > pos &&
+                remaining <= std::numeric_limits<std::size_t>::max() / max_token_bytes &&
+                (i - pos) > remaining * max_token_bytes)
+                throw std::invalid_argument("Inkling2-Loop prompt exceeds max_input_length");
+
+            state = trie.step(state, static_cast<unsigned char>(text[i]));
+            const std::size_t active_start =
+                i + 1U - trie.nodes[static_cast<std::size_t>(state)].depth;
+            if (earliest_start != std::numeric_limits<std::size_t>::max() &&
+                active_start > earliest_start)
+                break;
+
+            const std::int32_t match_node =
+                (trie.nodes[static_cast<std::size_t>(state)].token_id >= 0)
+                    ? state
+                    : trie.nodes[static_cast<std::size_t>(state)].dict_link;
+            if (match_node >= 0) {
+                const auto& mn = trie.nodes[static_cast<std::size_t>(match_node)];
+                const std::size_t m_start = i + 1U - mn.depth;
+                if (m_start < earliest_start ||
+                    (m_start == earliest_start && mn.depth > best_len)) {
+                    earliest_start = m_start;
+                    best_len = mn.depth;
+                    best_id = mn.token_id;
                 }
             }
         }
-        if (best_id < 0) {
-            ++scan;
-            continue;
-        }
-        if (scan > pos) {
+        if (best_id < 0)
+            break;
+        if (earliest_start > pos) {
             const auto span =
-                encode_ordinary(text.substr(pos, scan - pos), max_tokens - ids.size());
+                encode_ord(text.substr(pos, earliest_start - pos), max_tokens - ids.size());
             ids.insert(ids.end(), span.begin(), span.end());
         }
         if (ids.size() >= max_tokens)
             throw std::invalid_argument("Inkling2-Loop prompt exceeds max_input_length");
         ids.push_back(best_id);
-        pos = scan + best_len;
-        scan = pos;
+        pos = earliest_start + best_len;
     }
     if (pos < text.size()) {
-        const auto tail = encode_ordinary(text.substr(pos), max_tokens - ids.size());
+        const auto tail = encode_ord(text.substr(pos), max_tokens - ids.size());
         ids.insert(ids.end(), tail.begin(), tail.end());
     }
     return ids;
+}
+
+} // namespace
+
+std::vector<std::int32_t> Tokenizer::encode_chat_text(std::string_view text,
+                                                      std::size_t max_tokens) const {
+    auto ids = encode_with_trie(
+        impl_->non_special_trie, impl_->max_token_bytes, text, max_tokens,
+        [this](std::string_view s, std::size_t lim) { return encode_ordinary(s, lim); });
+    for (const std::int32_t id : ids) {
+        if (impl_->special_ids.count(id) != 0U)
+            throw std::invalid_argument(
+                "Inkling2-Loop chat text produced a reserved special token ID");
+    }
+    return ids;
+}
+
+std::vector<std::int32_t> Tokenizer::encode_with_special(std::string_view text,
+                                                         std::size_t max_tokens) const {
+    return encode_with_trie(
+        impl_->all_added_trie, impl_->max_token_bytes, text, max_tokens,
+        [this](std::string_view s, std::size_t lim) { return encode_ordinary(s, lim); });
 }
 
 std::string Tokenizer::decode(const std::vector<std::int32_t>& ids,

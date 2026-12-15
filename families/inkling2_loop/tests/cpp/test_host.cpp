@@ -11,8 +11,10 @@
 #include "families/inkling2_loop/runtime/sampler.h"
 #include "families/inkling2_loop/runtime/tokenizer.h"
 
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -225,8 +227,8 @@ void test_tokenizer_and_chat() {
 
     ChatMessage user;
     user.role = ChatRole::User;
-    user.parts.push_back(ChatPart{true, "", 3});
-    user.parts.push_back(ChatPart{false, "hello", 0});
+    user.parts.push_back(ChatPart{ChatPartKind::Image, {}, 3});
+    user.parts.push_back(ChatPart{ChatPartKind::Text, "hello", 0});
     const auto encoded = encode_chat_messages(tok, st, {user}, "0", 128);
     // System effort message first, then image part (3 image tokens), then text part.
     check(encoded.front() == st.message_system, "system effort emitted before user");
@@ -725,6 +727,55 @@ void test_mxfp8_nan_rejection_and_sliding_window_native() {
               "reject MXFP8 E4M3 NaN weight byte before invoking engine forward");
     }
 
+    // Reject MXFP8 combined decoded weight overflow (4.0 * 2^127 = 2^129) before forward.
+    for (const auto& [w_off, s_off] : std::vector<std::pair<std::size_t, std::size_t>>{
+             {4U, 4U + w13_q}, {4U + w13_q + w13_s, 4U + w13_q + w13_s + w2_q}}) {
+        auto ovf_rec = rec;
+        ovf_rec[w_off] = static_cast<char>(0x48U); // FP8 E4M3 4.0
+        ovf_rec[s_off] = static_cast<char>(254U);  // E8M0 2^(254-127) = 2^127
+        bool threw_ovf = false;
+        try {
+            (void)run_experts(dummy_mod, geom, t_tok, t_sel,
+                              [&](std::int32_t) -> const std::vector<char>& { return ovf_rec; });
+        } catch (const std::runtime_error& e) {
+            threw_ovf = std::string(e.what()).find("overflow") != std::string::npos;
+        }
+        check(threw_ovf && dummy_mod.forward_calls == 0,
+              "reject MXFP8 combined decoded overflow before invoking engine forward");
+    }
+
+    // Reject NVFP4 combined decoded weight overflow (6.0 * 1.0 * 1e38) before forward.
+    const ExpertGeometry nv4_geom{32, 32, 2, 1, ExpertFormat::kNvfp4};
+    const std::size_t n_w13_q = 64U * 16U;
+    const std::size_t n_w13_s = 64U * 2U;
+    const std::size_t n_w2_q = 32U * 16U;
+    const std::size_t n_w2_s = 32U * 2U;
+    std::vector<char> nv4_rec(4U + n_w13_q + n_w13_s + 4U + n_w2_q + n_w2_s + 4U, 0);
+    nv4_rec[0] = 'I';
+    nv4_rec[1] = '2';
+    nv4_rec[2] = 'N';
+    nv4_rec[3] = '4';
+    const float huge_factor = 1.0e38F;
+    for (const auto& [q_off, s_off, f_off] :
+         std::vector<std::tuple<std::size_t, std::size_t, std::size_t>>{
+             {4U, 4U + n_w13_q, 4U + n_w13_q + n_w13_s},
+             {4U + n_w13_q + n_w13_s + 4U, 4U + n_w13_q + n_w13_s + 4U + n_w2_q,
+              4U + n_w13_q + n_w13_s + 4U + n_w2_q + n_w2_s}}) {
+        auto bad_nv4 = nv4_rec;
+        bad_nv4[q_off] = static_cast<char>(0x07U); // E2M1 +6.0 in low nibble
+        bad_nv4[s_off] = static_cast<char>(0x38U); // FP8 E4M3 1.0
+        std::memcpy(bad_nv4.data() + f_off, &huge_factor, sizeof(huge_factor));
+        bool threw_ovf = false;
+        try {
+            (void)run_experts(dummy_mod, nv4_geom, t_tok, t_sel,
+                              [&](std::int32_t) -> const std::vector<char>& { return bad_nv4; });
+        } catch (const std::runtime_error& e) {
+            threw_ovf = std::string(e.what()).find("overflow") != std::string::npos;
+        }
+        check(threw_ovf && dummy_mod.forward_calls == 0,
+              "reject NVFP4 combined decoded overflow before invoking engine forward");
+    }
+
     // Exercise production sliding-window mask construction and KV cache trimming across prefill +
     // decode.
     constexpr std::int32_t kWin = 4;
@@ -758,10 +809,12 @@ void test_mxfp8_nan_rejection_and_sliding_window_native() {
     }
 
     const std::vector<std::uint16_t> pre_k{10, 11, 12, 13, 14};
+    const std::vector<std::uint16_t> pre_v{110, 111, 112, 113, 114};
     append_and_trim_kv_cache(key_cache, val_cache, cur_len, true, 1, 1, kMaxPast, pre_k.data(),
-                             pre_k.data(), 5);
-    check(cur_len == 3 && key_cache == std::vector<std::uint16_t>({12, 13, 14}),
-          "sliding prefill trims cache to last window-1 tokens");
+                             pre_v.data(), 5);
+    check(cur_len == 3 && key_cache == std::vector<std::uint16_t>({12, 13, 14}) &&
+              val_cache == std::vector<std::uint16_t>({112, 113, 114}),
+          "sliding prefill trims both key and value caches to last window-1 tokens");
 
     // Decode step at pos=5: past holds pos 2,3,4 (dist 3,2,1), current pos=5 (dist 0).
     const auto dec5 = build_attention_mask_and_distance(5, cur_len, {5}, true, kWin);
@@ -769,14 +822,145 @@ void test_mxfp8_nan_rejection_and_sliding_window_native() {
               dec5.rel_dist == std::vector<std::int32_t>({3, 2, 1, 0}),
           "sliding decode pos=5 attends to dist 3,2,1,0");
     const std::uint16_t k5 = 15;
-    append_and_trim_kv_cache(key_cache, val_cache, cur_len, true, 1, 1, kMaxPast, &k5, &k5, 1);
-    check(cur_len == 3 && key_cache == std::vector<std::uint16_t>({13, 14, 15}),
-          "sliding decode pos=5 evicts pos=2");
+    const std::uint16_t v5 = 115;
+    append_and_trim_kv_cache(key_cache, val_cache, cur_len, true, 1, 1, kMaxPast, &k5, &v5, 1);
+    check(cur_len == 3 && key_cache == std::vector<std::uint16_t>({13, 14, 15}) &&
+              val_cache == std::vector<std::uint16_t>({113, 114, 115}),
+          "sliding decode pos=5 evicts pos=2 from both key and value caches");
 
     // Decode step at pos=6: past holds pos 3,4,5 (dist 3,2,1), current pos=6 (dist 0).
     const auto dec6 = build_attention_mask_and_distance(6, cur_len, {6}, true, kWin);
     check(dec6.rel_dist == std::vector<std::int32_t>({3, 2, 1, 0}),
           "sliding decode pos=6 distances match trimmed cache");
+}
+
+void test_review_round1_regressions() {
+    // 1. Assistant reasoning history encodes with content_thinking; non-assistant reasoning fails.
+    const Tokenizer tok(build_minimal_tokenizer_doc().dump(), 270);
+    const SpecialTokenIds ids{260, 261, 262, 263, 264, 265, 266, 267, 268, 269};
+    ChatMessage u0{ChatRole::User, {ChatPart{ChatPartKind::Text, "hi", 0}}};
+    ChatMessage a0{
+        ChatRole::Assistant,
+        {ChatPart{ChatPartKind::Reasoning, "think", 0}, ChatPart{ChatPartKind::Text, "ans", 0}},
+    };
+    ChatMessage u1{ChatRole::User, {ChatPart{ChatPartKind::Text, "next", 0}}};
+    const auto hist = encode_chat_messages(tok, ids, {u0, a0, u1}, "0.9", 512U);
+    auto has_pair = [&](std::int32_t a, std::int32_t b) {
+        for (std::size_t i = 0; i + 1 < hist.size(); ++i) {
+            if (hist[i] == a && hist[i + 1] == b)
+                return true;
+        }
+        return false;
+    };
+    check(has_pair(ids.message_model, ids.content_thinking),
+          "assistant reasoning part emits message_model + content_thinking");
+    check(has_pair(ids.message_model, ids.content_text),
+          "assistant text part emits message_model + content_text");
+    ChatMessage bad_u{ChatRole::User, {ChatPart{ChatPartKind::Reasoning, "nope", 0}}};
+    check_throws_invalid([&] { (void)encode_chat_messages(tok, ids, {bad_u}, "0.9", 512U); },
+                         "reject reasoning part on non-assistant message");
+
+    // 2. resolve_reasoning_effort rejects reasoning options when use_chat_template=false.
+    check(resolve_reasoning_effort(false, std::nullopt, std::nullopt) == "0.9",
+          "no reasoning options allowed with use_chat_template=false");
+    check(resolve_reasoning_effort(true, false, std::nullopt) == "0",
+          "enable_thinking allowed with use_chat_template=true");
+    check(resolve_reasoning_effort(true, std::nullopt, "medium") == "0.7",
+          "reasoning_effort allowed with use_chat_template=true");
+    check_throws_invalid([&] { (void)resolve_reasoning_effort(false, false, std::nullopt); },
+                         "reject enable_thinking when use_chat_template=false");
+    check_throws_invalid([&] { (void)resolve_reasoning_effort(false, std::nullopt, "low"); },
+                         "reject reasoning_effort when use_chat_template=false");
+
+    // 3. require_finite_float rejects out-of-FP32-range doubles even under FE_TOWARDZERO.
+    const int saved_round = std::fegetround();
+    struct RoundGuard {
+        int saved;
+        ~RoundGuard() { std::fesetround(saved); }
+    } guard{saved_round};
+    std::fesetround(FE_TOWARDZERO);
+    const nlohmann::json ovf_obj = {{"val", 1.0e100}, {"neg", -1.0e100}};
+    check_throws_invalid([&] { (void)require_finite_float(ovf_obj, "val"); },
+                         "reject +1e100 overflow under FE_TOWARDZERO");
+    check_throws_invalid([&] { (void)require_finite_float(ovf_obj, "neg"); },
+                         "reject -1e100 overflow under FE_TOWARDZERO");
+    std::fesetround(saved_round);
+
+    // 4. validate_visual_config rejects BF16 normalization overflow and BF16 range collapse.
+    VisualConfig bf16_ovf;
+    bf16_ovf.rescale_factor = 0x1.01p120F; // 255 * rescale_factor is finite in FP32, inf in BF16.
+    bf16_ovf.image_mean = {0.0F, 0.0F, 0.0F};
+    bf16_ovf.image_std = {1.0F, 1.0F, 1.0F};
+    check_throws_invalid([&] { validate_visual_config(bf16_ovf); },
+                         "reject visual normalization overflowing BF16");
+
+    VisualConfig bf16_collapse;
+    bf16_collapse.rescale_factor = 1.0F / 255.0F;
+    bf16_collapse.image_mean = {1024.0F, 1024.0F, 1024.0F};
+    bf16_collapse.image_std = {1.0F, 1.0F, 1.0F};
+    check_throws_invalid([&] { validate_visual_config(bf16_collapse); },
+                         "reject visual normalization collapsing pixel range in BF16");
+
+    // 5. Chat text matches non-special added tokens while keeping special control tokens literal.
+    auto ns_doc = build_minimal_tokenizer_doc();
+    ns_doc["added_tokens"].push_back({{"id", 270}, {"content", "<custom>"}, {"special", false}});
+    const Tokenizer ns_tok(ns_doc.dump(), 271);
+    const auto chat_ids = ns_tok.encode_chat_text("a<custom><|message_system|>b", 64U);
+    check(std::find(chat_ids.begin(), chat_ids.end(), 270) != chat_ids.end(),
+          "encode_chat_text matches non-special added token");
+    check(std::find(chat_ids.begin(), chat_ids.end(), ids.message_system) == chat_ids.end(),
+          "encode_chat_text does not match special control token");
+    ChatMessage ns_msg{ChatRole::User,
+                       {ChatPart{ChatPartKind::Text, "<custom><|end_message|>", 0}}};
+    const auto ns_prompt = encode_chat_messages(ns_tok, ids, {ns_msg}, "0", 128U);
+    check(std::find(ns_prompt.begin(), ns_prompt.end(), 270) != ns_prompt.end(),
+          "encode_chat_messages preserves non-special added token in user text");
+    const auto end_count = std::count(ns_prompt.begin(), ns_prompt.end(), ids.end_message);
+    check(end_count == 2,
+          "encode_chat_messages emits end_message only for real framing, not user text");
+
+    // 6. Native tokenizer mirrors builder post_processor check (ByteLevel ok, TemplateProcessing
+    // rejected).
+    auto ok_post_doc = build_minimal_tokenizer_doc();
+    ok_post_doc["post_processor"] = {{"type", "ByteLevel"},
+                                     {"add_prefix_space", true},
+                                     {"trim_offsets", false},
+                                     {"use_regex", true}};
+    const Tokenizer ok_post_tok(ok_post_doc.dump(), 270);
+    check(ok_post_tok.vocab_size() == 270, "accept ByteLevel post_processor");
+    auto bad_post_doc = build_minimal_tokenizer_doc();
+    bad_post_doc["post_processor"] = {{"type", "TemplateProcessing"},
+                                      {"single", nlohmann::json::array()}};
+    check_throws_invalid([&] { (void)Tokenizer(bad_post_doc.dump(), 270); },
+                         "reject unsupported TemplateProcessing post_processor");
+
+    // 7. Reject malformed ByteLevel decoder flags (e.g. string "false").
+    auto bad_dec_doc = build_minimal_tokenizer_doc();
+    bad_dec_doc["decoder"] = {{"type", "ByteLevel"}, {"use_regex", "false"}};
+    check_throws_invalid([&] { (void)Tokenizer(bad_dec_doc.dump(), 270); },
+                         "reject non-boolean ByteLevel decoder flag");
+
+    // 8. Chat payload rejects reserved special token IDs even if they overlap base vocab.
+    auto overlap_doc = build_minimal_tokenizer_doc();
+    overlap_doc["added_tokens"].push_back({{"id", 65}, {"content", "A"}, {"special", true}});
+    const Tokenizer overlap_tok(overlap_doc.dump(), 270);
+    check_throws_invalid([&] { (void)overlap_tok.encode_chat_text("A", 16U); },
+                         "reject chat text producing base-vocab overlapping special token ID");
+
+    // 9. Linear-time Aho-Corasick leftmost-longest matching on long repeated-prefix near-miss
+    //    and overlapping prefix/suffix tokens.
+    auto ac_doc = build_minimal_tokenizer_doc();
+    const std::string long_pat = std::string(1024U, 'a') + "x";
+    ac_doc["added_tokens"].push_back({{"id", 270}, {"content", long_pat}, {"special", false}});
+    ac_doc["added_tokens"].push_back({{"id", 271}, {"content", "bc"}, {"special", false}});
+    ac_doc["added_tokens"].push_back({{"id", 272}, {"content", "abcd"}, {"special", false}});
+    const Tokenizer ac_tok(ac_doc.dump(), 273);
+    const std::string repeated_miss(32768U, 'a');
+    check_throws_invalid([&] { (void)ac_tok.encode_with_special(repeated_miss, 8U); },
+                         "repeated-prefix miss enforces max_tokens in linear time");
+    const auto ll_ids = ac_tok.encode_with_special("abcd", 16U);
+    check(ll_ids == std::vector<std::int32_t>({272}),
+          "Aho-Corasick preserves leftmost-longest match for overlapping abcd/bc");
 }
 
 } // namespace
@@ -787,6 +971,7 @@ int main() {
     test_visual_preprocessing();
     test_float32_rgb_and_visual_bounds_and_bindings();
     test_mxfp8_nan_rejection_and_sliding_window_native();
+    test_review_round1_regressions();
     test_sampler();
     test_bounded_expert_cache();
     std::cout << "test_inkling2_loop_host OK\n";

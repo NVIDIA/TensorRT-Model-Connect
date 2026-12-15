@@ -297,7 +297,9 @@ def build_layer_attn_engine(
             v_in = g.rms_norm(v_h, v_norm, cfg.rms_norm_eps, out_dtype=trt.bfloat16)
 
         # 4. Q, K, V projections + short convolutions + norms
-        q_raw = g.reshape(g.linear(q_in, wq, out_dtype=trt.bfloat16), (-1, heads, hd))
+        q_raw = g.reshape(
+            g.linear(q_in, wq, out_dtype=trt.bfloat16, fp32_accum=False), (-1, heads, hd)
+        )
         if is_sliding:
             q_normed = g.scaled_l2_clip(
                 q_raw, q_clip_scale, cfg.qk_l2_clip_threshold, out_dtype=trt.bfloat16
@@ -314,8 +316,8 @@ def build_layer_attn_engine(
             )
         q_states = g.permute(q_normed, (1, 0, 2))  # (heads, T, hd)
 
-        k_lin = g.linear(k_in, wk, out_dtype=trt.bfloat16)
-        v_lin = g.linear(v_in, wv, out_dtype=trt.bfloat16)
+        k_lin = g.linear(k_in, wk, out_dtype=trt.bfloat16, fp32_accum=False)
+        v_lin = g.linear(v_in, wv, out_dtype=trt.bfloat16, fp32_accum=False)
         if is_sliding:
             k_conved, new_k_state = g.static_sconv(
                 k_lin, k_conv_state, k_sconv_w, k_sconv, out_dtype=trt.bfloat16
@@ -365,7 +367,9 @@ def build_layer_attn_engine(
         v_rep = _repeat_kv(g, full_val, kv_heads, n_rep, hd)
 
         # 5. Relative position bias: (heads, T, K) FP32
-        rel_raw = g.reshape(g.linear(q_in, wr, out_dtype=trt.bfloat16), (-1, heads, d_rel))
+        rel_raw = g.reshape(
+            g.linear(q_in, wr, out_dtype=trt.bfloat16, fp32_accum=False), (-1, heads, d_rel)
+        )
         if is_sliding:
             rel_states = g.scaled_l2_clip(
                 rel_raw, rel_clip_scale, cfg.rel_l2_clip_threshold, out_dtype=trt.bfloat16
@@ -426,7 +430,9 @@ def build_layer_attn_engine(
         attn_scores = g.add(attn_scores, pos_bias)
         attn_scores = g.add(attn_scores, g.unsqueeze0(attention_mask))
 
-        sinks = g.cast(g.linear(q_in, sink_w, out_dtype=trt.bfloat16), trt.float32)  # (T, heads)
+        sinks = g.cast(
+            g.linear(q_in, sink_w, out_dtype=trt.bfloat16, fp32_accum=False), trt.float32
+        )  # (T, heads)
         sinks_3d = g.reshape(g.permute(sinks, (1, 0)), (heads, -1, 1))
         combined = g.concat([attn_scores, sinks_3d], axis=2)  # (heads, T, K + 1)
         probs_all = g.softmax(combined, axis=2)
@@ -443,9 +449,11 @@ def build_layer_attn_engine(
         )  # (heads, T, hd) FP32
         attn_flat = g.reshape(g.permute(attn_out, (1, 0, 2)), (-1, heads * hd))
         # Gated output projection: sigmoid(gate_proj(q_in).float()) * attn_out -> bf16 -> o_proj
-        gate = g.sigmoid(g.cast(g.linear(q_in, gate_attn, out_dtype=trt.bfloat16), trt.float32))
+        gate = g.sigmoid(
+            g.cast(g.linear(q_in, gate_attn, out_dtype=trt.bfloat16, fp32_accum=False), trt.float32)
+        )
         gated_out = g.cast(g.mul(attn_flat, gate), trt.bfloat16)
-        o_out = g.linear(gated_out, wo, out_dtype=trt.bfloat16)
+        o_out = g.linear(gated_out, wo, out_dtype=trt.bfloat16, fp32_accum=False)
 
         # 7. Post-attention convolution + residual & block boundary update
         post_attn_bf16, new_post_attn_state = g.static_sconv(

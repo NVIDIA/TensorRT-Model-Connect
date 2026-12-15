@@ -23,6 +23,8 @@ _describe_bf16 = family_support(
 
 
 def describe(metadata: ModelMetadata) -> FamilySupport | None:
+    if metadata.config.get("model_type") != "inkling2_loop":
+        return None
     qc = metadata.config.get("quantization_config")
     if qc is not None:
         if not (

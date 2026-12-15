@@ -74,11 +74,15 @@ class BoundedExpertCache {
     std::unordered_map<std::uint32_t, List::iterator> index_;
 };
 
+// Validate a compressed NVFP4 or MXFP8 expert record (magic, size, non-NaN, finite decoded range).
+void validate_expert_record(const std::vector<char>& packed, const ExpertGeometry& geom,
+                            std::int32_t expert_id);
+
 // Execute all selected routed experts for a chunk of tokens using the shared NVFP4/MXFP8 TRT
-// engine.
-std::vector<std::uint16_t>
-run_experts(ITrtModule& module, const ExpertGeometry& geom, const Tensor& tokens,
-            const Tensor& selected,
-            const std::function<const std::vector<char>&(std::int32_t)>& load);
+// engine. Set prevalidated=true only when load() already validated records via
+// validate_expert_record on cache insertion.
+std::vector<std::uint16_t> run_experts(
+    ITrtModule& module, const ExpertGeometry& geom, const Tensor& tokens, const Tensor& selected,
+    const std::function<const std::vector<char>&(std::int32_t)>& load, bool prevalidated = false);
 
 } // namespace trtmc::inkling2_loop

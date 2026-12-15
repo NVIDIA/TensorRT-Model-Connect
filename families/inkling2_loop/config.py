@@ -233,14 +233,27 @@ def _req_float_triplet(
     return (vals[0], vals[1], vals[2])
 
 
+_FLT_MAX = struct.unpack("<f", struct.pack("<I", 0x7F7FFFFF))[0]
+
+
 def _to_fp32(val: float, name: str) -> float:
-    try:
-        packed = struct.pack("<f", val)
-    except OverflowError as exc:
-        raise ValueError(f"Config field {name!r} overflows FP32: {val!r}") from exc
+    if not math.isfinite(val) or abs(val) > _FLT_MAX:
+        raise ValueError(f"Config field {name!r} overflows FP32: {val!r}")
+    packed = struct.pack("<f", val)
     out = struct.unpack("<f", packed)[0]
     if not math.isfinite(out):
         raise ValueError(f"Config field {name!r} is not finite in FP32: {val!r}")
+    return out
+
+
+def _fp32_to_bf16(val: float, name: str) -> float:
+    f32 = _to_fp32(val, name)
+    bits = struct.unpack("<I", struct.pack("<f", f32))[0]
+    rounding_bias = 0x7FFF + ((bits >> 16) & 1)
+    bf16_bits = (bits + rounding_bias) & 0xFFFF0000
+    out = struct.unpack("<f", struct.pack("<I", bf16_bits))[0]
+    if not math.isfinite(out):
+        raise ValueError(f"Config field {name!r} overflows BF16: {val!r}")
     return out
 
 
@@ -260,14 +273,20 @@ def _validate_fp32_normalization(
         if s32 <= 0.0:
             raise ValueError(f"image_std[{c}] underflows to non-positive in FP32: {image_std[c]!r}")
         endpoints: list[float] = []
+        bf16_endpoints: list[float] = []
         for raw in (pad32, 0.0, 255.0):
             scaled = _to_fp32(raw * rf32, "normalized_pixel")
             shifted = _to_fp32(scaled - m32, "normalized_pixel")
             normed = _to_fp32(shifted / s32, "normalized_pixel")
             endpoints.append(normed)
+            bf16_endpoints.append(_fp32_to_bf16(normed, "normalized_pixel"))
         if endpoints[1] == endpoints[2]:
             raise ValueError(
                 f"FP32 image normalization collapses pixel range [0, 255] on channel {c}"
+            )
+        if bf16_endpoints[1] == bf16_endpoints[2]:
+            raise ValueError(
+                f"BF16 image normalization collapses pixel range [0, 255] on channel {c}"
             )
 
 
@@ -579,7 +598,9 @@ class Inkling2LoopTextConfig:
         n_routed_experts = _req_alias_int(
             raw, "n_routed_experts", "num_local_experts", 128, low=1, high=4096
         )
-        num_experts_per_tok = _req_int(raw, "num_experts_per_tok", 8, low=1, high=n_routed_experts)
+        num_experts_per_tok = _req_int(
+            raw, "num_experts_per_tok", 8, low=1, high=min(n_routed_experts, 3840)
+        )
         moe_intermediate_size = _req_alias_int(
             raw, "moe_intermediate_size", "intermediate_size", 1152, low=32, high=65536
         )
@@ -639,38 +660,56 @@ class Inkling2LoopTextConfig:
                 "loop span must cover more than one attention-residual block for cross-pass messages"
             )
 
-        if "eos_token_id" in raw:
-            eos_source = raw["eos_token_id"]
-            if eos_source is None:
-                raise ValueError("Invalid eos_token_id: None")
-        elif generation_cfg is not None and "eos_token_id" in generation_cfg:
-            eos_source = generation_cfg["eos_token_id"]
-            if eos_source is None:
-                raise ValueError("Invalid eos_token_id in generation_config: None")
-        else:
-            eos_source = 200006
-        if type(eos_source) is int:
-            eos_list = [eos_source]
-        elif (
-            isinstance(eos_source, list) and eos_source and all(type(x) is int for x in eos_source)
-        ):
-            if len(set(eos_source)) != len(eos_source):
-                raise ValueError(f"Duplicate entries in eos_token_id: {eos_source!r}")
-            eos_list = list(eos_source)
-        else:
-            raise ValueError(f"Invalid eos_token_id: {eos_source!r}")
-        for eid in eos_list:
-            if not 0 <= eid < unpadded_vocab_size:
-                raise ValueError(f"eos_token_id {eid} outside [0, {unpadded_vocab_size})")
+        def _parse_eos_ids(eos_source: Any, label: str) -> tuple[int, ...]:
+            if type(eos_source) is int:
+                eos_list = [eos_source]
+            elif (
+                isinstance(eos_source, list)
+                and eos_source
+                and all(type(x) is int for x in eos_source)
+            ):
+                if len(set(eos_source)) != len(eos_source):
+                    raise ValueError(f"Duplicate entries in {label}: {eos_source!r}")
+                eos_list = list(eos_source)
+            else:
+                raise ValueError(f"Invalid {label}: {eos_source!r}")
+            for eid in eos_list:
+                if not 0 <= eid < unpadded_vocab_size:
+                    raise ValueError(f"{label} {eid} outside [0, {unpadded_vocab_size})")
+            return tuple(eos_list)
 
-        if "pad_token_id" in raw:
-            pad_source = raw["pad_token_id"]
-        elif generation_cfg is not None and "pad_token_id" in generation_cfg:
-            pad_source = generation_cfg["pad_token_id"]
-        else:
-            pad_source = 199999
-        if type(pad_source) is not int or not 0 <= pad_source < unpadded_vocab_size:
-            raise ValueError(f"Invalid pad_token_id: {pad_source!r}")
+        raw_eos = (
+            _parse_eos_ids(raw["eos_token_id"], "eos_token_id") if "eos_token_id" in raw else None
+        )
+        gen_eos = (
+            _parse_eos_ids(generation_cfg["eos_token_id"], "generation_config.eos_token_id")
+            if generation_cfg is not None and "eos_token_id" in generation_cfg
+            else None
+        )
+        eos_list = list(
+            gen_eos
+            if gen_eos is not None
+            else (raw_eos if raw_eos is not None else _parse_eos_ids(200006, "eos_token_id"))
+        )
+
+        def _parse_pad_id(pad_val: Any, label: str) -> int:
+            if type(pad_val) is not int or not 0 <= pad_val < unpadded_vocab_size:
+                raise ValueError(f"Invalid {label}: {pad_val!r}")
+            return pad_val
+
+        raw_pad = (
+            _parse_pad_id(raw["pad_token_id"], "pad_token_id") if "pad_token_id" in raw else None
+        )
+        gen_pad = (
+            _parse_pad_id(generation_cfg["pad_token_id"], "generation_config.pad_token_id")
+            if generation_cfg is not None and "pad_token_id" in generation_cfg
+            else None
+        )
+        pad_source = (
+            gen_pad
+            if gen_pad is not None
+            else (raw_pad if raw_pad is not None else _parse_pad_id(199999, "pad_token_id"))
+        )
 
         return cls(
             vocab_size=vocab_size,
@@ -734,17 +773,18 @@ class Inkling2ImageProcessorConfig:
     ) -> Inkling2ImageProcessorConfig:
         raw: dict[str, Any] = {}
         proc_path = resolve_contained_checkpoint_file(model_dir, "processor_config.json")
-        preproc_path = resolve_contained_checkpoint_file(model_dir, "preprocessor_config.json")
+        has_primary_image_processor = False
         if proc_path is not None:
             proc = load_json_strict(proc_path)
-            if "image_processor" in proc and proc["image_processor"] is not None:
+            if "image_processor" in proc:
                 if not isinstance(proc["image_processor"], dict):
                     raise ValueError("processor_config.json image_processor must be a JSON object")
                 raw = proc["image_processor"]
-            elif preproc_path is not None:
+                has_primary_image_processor = True
+        if not has_primary_image_processor:
+            preproc_path = resolve_contained_checkpoint_file(model_dir, "preprocessor_config.json")
+            if preproc_path is not None:
                 raw = load_json_strict(preproc_path)
-        elif preproc_path is not None:
-            raw = load_json_strict(preproc_path)
 
         for flag in ("do_resize", "do_rescale", "do_normalize"):
             if flag in raw and type(raw[flag]) is not bool:

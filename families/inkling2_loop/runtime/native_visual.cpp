@@ -193,16 +193,23 @@ void validate_visual_config(const VisualConfig& cfg) {
             throw std::invalid_argument("Invalid Inkling2-Loop visual normalization constants");
         const float samples[3] = {cfg.pad_value, 0.0F, 255.0F};
         float norm[3] = {0.0F, 0.0F, 0.0F};
+        float norm_bf16[3] = {0.0F, 0.0F, 0.0F};
         for (int i = 0; i < 3; ++i) {
-            const float scaled = samples[i] * cfg.rescale_factor;
+            const float scaled = strict_fp32_mul(samples[i], cfg.rescale_factor);
             const float shifted = scaled - cfg.image_mean[c];
             norm[i] = shifted / cfg.image_std[c];
             if (!std::isfinite(scaled) || !std::isfinite(shifted) || !std::isfinite(norm[i]))
                 throw std::invalid_argument("Inkling2-Loop visual normalization overflows in FP32");
+            norm_bf16[i] = bf16_to_float(float_to_bf16(norm[i]));
+            if (!std::isfinite(norm_bf16[i]))
+                throw std::invalid_argument("Inkling2-Loop visual normalization overflows in BF16");
         }
         if (norm[1] == norm[2])
             throw std::invalid_argument(
                 "Inkling2-Loop visual normalization collapses pixel range in FP32");
+        if (norm_bf16[1] == norm_bf16[2])
+            throw std::invalid_argument(
+                "Inkling2-Loop visual normalization collapses pixel range in BF16");
     }
     const std::int32_t spatial_dim = cfg.head_dim / 2;
     const std::int32_t n_freq = spatial_dim / 2;
@@ -213,7 +220,11 @@ void validate_visual_config(const VisualConfig& cfg) {
         const double denom = std::pow(static_cast<double>(cfg.rope_theta), exponent);
         if (denom == 0.0 || !std::isfinite(denom))
             throw std::invalid_argument("Inkling2-Loop visual rope_theta produces invalid RoPE");
-        const float inv = static_cast<float>(1.0 / denom);
+        const double inv_d = 1.0 / denom;
+        if (!std::isfinite(inv_d) ||
+            std::fabs(inv_d) > static_cast<double>(std::numeric_limits<float>::max()))
+            throw std::invalid_argument("Inkling2-Loop visual rope_theta overflows FP32 angles");
+        const float inv = static_cast<float>(inv_d);
         const float max_angle = max_pos * inv;
         if (!std::isfinite(inv) || !std::isfinite(max_angle))
             throw std::invalid_argument("Inkling2-Loop visual rope_theta overflows FP32 angles");

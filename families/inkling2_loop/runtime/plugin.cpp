@@ -57,9 +57,11 @@ Span<const ConfigField> option_schema(bool multimodal) {
         {"seed", ConfigKind::I64, std::int64_t{-1}, "Sampling seed (-1 = default)"},
         {"use_chat_template", ConfigKind::Bool, false, "Wrap prompt with Inkling 2 chat template"},
         {"enable_thinking", ConfigKind::Bool, std::nullopt,
-         "Enable thinking mode (false -> effort 0, true -> effort 0.9)"},
+         "Enable thinking mode when use_chat_template is true (false -> effort 0, true -> effort "
+         "0.9)"},
         {"reasoning_effort", ConfigKind::String, std::nullopt,
-         "Inkling 2 reasoning effort: none, minimal, low, medium, high, xhigh, max"},
+         "Inkling 2 reasoning effort when use_chat_template is true: none, minimal, low, medium, "
+         "high, xhigh, max"},
     };
     static const std::vector<ConfigField> mm_fields{
         {"max_new_tokens", ConfigKind::I64, std::nullopt, "Generated token budget"},
@@ -99,11 +101,12 @@ RunOptions parse_options(ConfigView supplied, bool multimodal) {
     opts.sampling.seed = config_get<std::int64_t>(supplied, schema, "seed").value_or(-1);
     (void)Sampler(opts.sampling);
 
-    const auto enable_thinking = config_get<bool>(supplied, schema, "enable_thinking");
-    const auto effort_sv = config_get<std::string_view>(supplied, schema, "reasoning_effort");
-    opts.effort_literal = normalize_reasoning_effort(enable_thinking, effort_sv);
     opts.use_chat_template =
         multimodal ? true : *config_get<bool>(supplied, schema, "use_chat_template");
+    const auto enable_thinking = config_get<bool>(supplied, schema, "enable_thinking");
+    const auto effort_sv = config_get<std::string_view>(supplied, schema, "reasoning_effort");
+    opts.effort_literal =
+        resolve_reasoning_effort(opts.use_chat_template, enable_thinking, effort_sv);
     return opts;
 }
 
@@ -175,11 +178,28 @@ class Pipeline final : public IModel, public ITextContinuation, public IImagesTe
             decoder_->hidden_size() != hidden_size_)
             throw std::invalid_argument(
                 "Inkling2-Loop decoder dimensions disagree with runtime.json");
+        if (input_limit_ >= decoder_->capacity())
+            throw std::invalid_argument(
+                "Inkling2-Loop max_input_length must be strictly less than decoder capacity");
 
         const bool needs_visual = (task_ == IImagesTextToText::kTask);
         if (needs_visual && !meta_.contains("visual"))
             throw std::invalid_argument(
                 "Inkling2-Loop images_text_to_text bundle missing visual metadata");
+        {
+            const ChatMessage probe_msg =
+                needs_visual ? ChatMessage{ChatRole::User, {ChatPart{ChatPartKind::Image, {}, 1}}}
+                             : ChatMessage{ChatRole::User, {ChatPart{ChatPartKind::Text, {}, 0}}};
+            const std::vector<ChatMessage> probe_msgs{probe_msg};
+            const char* efforts[] = {"0", "0.1", "0.2", "0.7", "0.9", "0.99"};
+            for (const char* eff : efforts) {
+                const auto min_ids = encode_chat_messages(tokenizer_, special_ids_, probe_msgs, eff,
+                                                          static_cast<std::size_t>(input_limit_));
+                if (min_ids.size() >= static_cast<std::size_t>(decoder_->capacity()))
+                    throw std::invalid_argument(
+                        "Inkling2-Loop capacity cannot fit minimal formatted prompt plus 1 token");
+            }
+        }
         if (meta_.contains("visual")) {
             const auto& vis = meta_.at("visual");
             VisualConfig vc{};
@@ -205,8 +225,8 @@ class Pipeline final : public IModel, public ITextContinuation, public IImagesTe
             for (std::size_t c = 0; c < 3U; ++c) {
                 if (!mean[c].is_number() || !stdv[c].is_number())
                     throw std::invalid_argument("Inkling2-Loop visual mean/std must be numeric");
-                vc.image_mean[c] = static_cast<float>(mean[c].get<double>());
-                vc.image_std[c] = static_cast<float>(stdv[c].get<double>());
+                vc.image_mean[c] = narrow_finite_float(mean[c].get<double>(), "image_mean");
+                vc.image_std[c] = narrow_finite_float(stdv[c].get<double>(), "image_std");
             }
             validate_visual_config(vc);
             if (context.reader.find_section("visual.plan") == nullptr)
@@ -236,7 +256,7 @@ class Pipeline final : public IModel, public ITextContinuation, public IImagesTe
             if (opts.use_chat_template) {
                 ChatMessage user;
                 user.role = ChatRole::User;
-                user.parts.push_back(ChatPart{false, std::string(*prefix), 0});
+                user.parts.push_back(ChatPart{ChatPartKind::Text, *prefix, 0});
                 prompt_ids =
                     encode_chat_messages(tokenizer_, special_ids_, {user}, opts.effort_literal,
                                          static_cast<std::size_t>(input_limit_));
@@ -281,15 +301,33 @@ class Pipeline final : public IModel, public ITextContinuation, public IImagesTe
             std::int32_t height{0};
             std::int32_t num_tokens{0};
         };
+        const auto max_in = static_cast<std::size_t>(input_limit_);
+        std::size_t min_prompt_tokens = 3U; // system effort message overhead
         std::vector<PendingImage> pending_images;
         std::vector<ChatMessage> chat_messages;
+        if (req.messages.size() > max_in)
+            throw std::invalid_argument("Inkling2-Loop formatted prompt exceeds max_input_length");
         chat_messages.reserve(req.messages.size());
         for (const auto& msg : req.messages) {
             ChatMessage cm;
             cm.role = map_role(msg.role);
             for (const auto& part : msg.parts) {
                 if (const auto* text = std::get_if<TextPartView>(&part)) {
-                    cm.parts.push_back(ChatPart{false, std::string(text->text), 0});
+                    min_prompt_tokens += 3U;
+                    if (min_prompt_tokens > max_in)
+                        throw std::invalid_argument(
+                            "Inkling2-Loop formatted prompt exceeds max_input_length");
+                    cm.parts.push_back(ChatPart{ChatPartKind::Text, text->text, 0});
+                } else if (const auto* reasoning = std::get_if<ReasoningPartView>(&part)) {
+                    if (cm.role != ChatRole::Assistant)
+                        throw std::invalid_argument(
+                            "Inkling2-Loop reasoning content is only supported for assistant "
+                            "messages");
+                    min_prompt_tokens += 3U;
+                    if (min_prompt_tokens > max_in)
+                        throw std::invalid_argument(
+                            "Inkling2-Loop formatted prompt exceeds max_input_length");
+                    cm.parts.push_back(ChatPart{ChatPartKind::Reasoning, reasoning->text, 0});
                 } else if (const auto* img = std::get_if<ImageView>(&part)) {
                     const bool is_u8 = (img->format == ImageFormat::UInt8);
                     const bool is_f32 = (img->format == ImageFormat::Float32);
@@ -312,12 +350,24 @@ class Pipeline final : public IModel, public ITextContinuation, public IImagesTe
                     const auto w = static_cast<std::int32_t>(img->width);
                     const auto h = static_cast<std::int32_t>(img->height);
                     const std::int32_t n_tok = compute_image_token_count(w, h, visual_->config());
-                    cm.parts.push_back(ChatPart{true, {}, n_tok});
+                    if (static_cast<std::size_t>(n_tok) > max_in ||
+                        min_prompt_tokens + 3U + static_cast<std::size_t>(n_tok) > max_in)
+                        throw std::invalid_argument(
+                            "Inkling2-Loop formatted prompt exceeds max_input_length");
+                    min_prompt_tokens += 3U + static_cast<std::size_t>(n_tok);
+                    cm.parts.push_back(ChatPart{ChatPartKind::Image, {}, n_tok});
                     pending_images.push_back(PendingImage{img->data, is_f32, w, h, n_tok});
                 } else {
                     throw std::invalid_argument(
-                        "Inkling2-Loop images_text_to_text accepts only text and image parts");
+                        "Inkling2-Loop images_text_to_text accepts only text, image, and assistant "
+                        "reasoning parts");
                 }
+            }
+            if (cm.role == ChatRole::Assistant) {
+                min_prompt_tokens += 1U;
+                if (min_prompt_tokens > max_in)
+                    throw std::invalid_argument(
+                        "Inkling2-Loop formatted prompt exceeds max_input_length");
             }
             chat_messages.push_back(std::move(cm));
         }
@@ -325,6 +375,8 @@ class Pipeline final : public IModel, public ITextContinuation, public IImagesTe
         const auto prompt_ids =
             encode_chat_messages(tokenizer_, special_ids_, chat_messages, opts.effort_literal,
                                  static_cast<std::size_t>(input_limit_));
+        if (prompt_ids.size() >= static_cast<std::size_t>(decoder_->capacity()))
+            throw std::invalid_argument("Inkling2-Loop prompt leaves no room for generation");
 
         // Pass 2: run vision inference only after the full formatted prompt fits the budget.
         std::vector<EncodedImage> encoded_images;

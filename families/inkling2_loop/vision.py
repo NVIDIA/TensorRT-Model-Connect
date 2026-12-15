@@ -109,6 +109,27 @@ def load_vision_weights(
     return w
 
 
+def _add_patch_pos_embedding(
+    g: TrtGraph,
+    patches: trt.ITensor,
+    interp_indices: trt.ITensor,
+    interp_weights: trt.ITensor,
+    patch_embedding: np.ndarray,
+    position_embedding: np.ndarray,
+) -> trt.ITensor:
+    """Project patches in FP32, add interpolated position embeddings in FP32, then cast once to BF16."""
+    patch_emb = g.linear(patches, patch_embedding, out_dtype=trt.float32, fp32_accum=True)
+    pos_table = g.const(position_embedding)
+    gathered_pos = g.cast(g.gather(pos_table, interp_indices, axis=0), trt.float32)  # (N, 4, H)
+    pos_emb = g.reduce(
+        g.mul(gathered_pos, g.reshape(interp_weights, (-1, 4, 1))),
+        trt.ReduceOperation.SUM,
+        axis=1,
+        keep_dims=False,
+    )
+    return g.cast(g.add(patch_emb, pos_emb), trt.bfloat16)
+
+
 def build_vision_engine(
     cfg: Inkling2VisionConfig,
     weights: dict[str, np.ndarray],
@@ -131,19 +152,14 @@ def build_vision_engine(
         cos = g.input("cos", trt.float32, (-1, hd))
         sin = g.input("sin", trt.float32, (-1, hd))
 
-        patch_emb = g.linear(
-            patches, weights["patch_embedding"], out_dtype=trt.float32, fp32_accum=True
+        patch_emb = _add_patch_pos_embedding(
+            g,
+            patches,
+            interp_indices,
+            interp_weights,
+            weights["patch_embedding"],
+            weights["position_embedding"],
         )
-
-        pos_table = g.const(weights["position_embedding"])
-        gathered_pos = g.cast(g.gather(pos_table, interp_indices, axis=0), trt.float32)  # (N, 4, H)
-        pos_emb = g.reduce(
-            g.mul(gathered_pos, g.reshape(interp_weights, (-1, 4, 1))),
-            trt.ReduceOperation.SUM,
-            axis=1,
-            keep_dims=False,
-        )
-        patch_emb = g.cast(g.add(patch_emb, pos_emb), trt.bfloat16)
 
         cls_vec = (
             weights["class_embedding"].astype(np.float32)
@@ -228,9 +244,9 @@ def build_vision_engine(
         patch_states = sl.get_output(0)
 
         merged = g.reshape(patch_states, (-1, merge_unit * h))
-        feat = g.linear(merged, weights["merger_fc1"], out_dtype=trt.bfloat16)
+        feat = g.linear(merged, weights["merger_fc1"], out_dtype=trt.bfloat16, fp32_accum=False)
         feat = g.gelu_erf(feat, out_dtype=trt.bfloat16)
-        feat = g.linear(feat, weights["merger_fc2"], out_dtype=trt.bfloat16)
+        feat = g.linear(feat, weights["merger_fc2"], out_dtype=trt.bfloat16, fp32_accum=False)
         g.output(feat, "features")
 
     min_n = merge_unit

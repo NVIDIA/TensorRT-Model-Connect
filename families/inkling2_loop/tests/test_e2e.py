@@ -262,6 +262,10 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         rgb_arr = np.asarray(rgb, dtype=np.uint8)
         raw_rgb = tmp_path / "input.rgb"
         raw_rgb.write_bytes(rgb_arr.tobytes())
+        # Save a lossless PNG so stb_image (used by `trtmc run --image`) decodes the exact same
+        # RGB pixels as PIL (libjpeg-turbo), avoiding cross-decoder JPEG IDCT drift.
+        cli_image_path = tmp_path / "input.png"
+        rgb.save(cli_image_path)
         img_h, img_w = rgb.height, rgb.width
 
     req_json = tmp_path / "request.json"
@@ -343,7 +347,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
                 "--runtime-root",
                 str(runtime_root),
                 "--image",
-                str(image_path),
+                str(cli_image_path),
                 "--prompt",
                 case["prompt"],
                 "--set",

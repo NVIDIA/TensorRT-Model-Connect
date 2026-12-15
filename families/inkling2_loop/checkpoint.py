@@ -254,13 +254,22 @@ class SafetensorsCheckpoint:
 
     def bf16(self, name: str, expected_shape: tuple[int, ...]) -> np.ndarray:
         arr = self.raw_array(name, expected_shape, allowed_dtypes=("BF16", "F32"))
-        if arr.dtype == BF16:
-            return np.ascontiguousarray(arr)
-        return np.ascontiguousarray(arr.astype(BF16))
+        if arr.dtype != BF16:
+            if not np.isfinite(arr).all():
+                raise ValueError(f"Non-finite values in checkpoint tensor {name!r}")
+            out = np.ascontiguousarray(arr.astype(BF16))
+        else:
+            out = np.ascontiguousarray(arr)
+        if np.any((out.view(np.uint16) & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+            raise ValueError(f"Non-finite BF16 values in checkpoint tensor {name!r}")
+        return out
 
     def fp32(self, name: str, expected_shape: tuple[int, ...]) -> np.ndarray:
         arr = self.raw_array(name, expected_shape, allowed_dtypes=("F32", "BF16"))
-        return np.ascontiguousarray(arr.astype(np.float32))
+        out = np.ascontiguousarray(arr.astype(np.float32))
+        if not np.isfinite(out).all():
+            raise ValueError(f"Non-finite FP32 values in checkpoint tensor {name!r}")
+        return out
 
     def raw_bytes_u8(
         self,

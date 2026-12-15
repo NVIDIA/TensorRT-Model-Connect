@@ -35,9 +35,15 @@ enum class ChatRole {
     Tool,
 };
 
+enum class ChatPartKind {
+    Text,
+    Image,
+    Reasoning,
+};
+
 struct ChatPart {
-    bool is_image{false};
-    std::string text;
+    ChatPartKind kind{ChatPartKind::Text};
+    std::string_view text;
     std::int32_t image_tokens{0};
 };
 
@@ -53,6 +59,10 @@ void validate_special_token_ids(const Tokenizer& tokenizer, const SpecialTokenId
 // literal emitted by Inkling 2's chat_template.jinja ("0", "0.1", "0.2", "0.7", "0.9", "0.99").
 std::string normalize_reasoning_effort(std::optional<bool> enable_thinking,
                                        std::optional<std::string_view> reasoning_effort);
+
+// Validate and normalize reasoning options with respect to whether chat templating is enabled.
+std::string resolve_reasoning_effort(bool use_chat_template, std::optional<bool> enable_thinking,
+                                     std::optional<std::string_view> reasoning_effort);
 
 // Encode chat messages matching thinkingmachines/Inkling-2-Mini chat_template.jinja.
 std::vector<std::int32_t> encode_chat_messages(const Tokenizer& tokenizer,

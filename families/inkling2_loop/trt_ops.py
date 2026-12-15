@@ -177,6 +177,7 @@ class TrtGraph:
         w_const = self.const(weight) if isinstance(weight, np.ndarray) else weight
         use_bf16_tc = (
             bias is None
+            and not fp32_accum
             and x.dtype == trt.bfloat16
             and w_const.dtype == trt.bfloat16
             and target == trt.bfloat16
@@ -259,19 +260,22 @@ class TrtGraph:
         target = x.dtype if out_dtype is None else out_dtype
         xf = self.cast(x, trt.float32)
         rank = len(x.shape)
-        mean = self.reduce(xf, trt.ReduceOperation.AVG, -1, keep_dims=True)
-        centered = self.sub(xf, mean)
         max_abs = self.reduce(
-            self.unary(centered, trt.UnaryOperation.ABS),
+            self.unary(xf, trt.UnaryOperation.ABS),
             trt.ReduceOperation.MAX,
             -1,
             keep_dims=True,
         )
         one = self.scalar(1.0, trt.float32, rank)
         scale = self.maximum(max_abs, one)
-        cs = self.div(centered, scale)
+        xs = self.div(xf, scale)
+        mean_s = self.reduce(xs, trt.ReduceOperation.AVG, -1, keep_dims=True)
+        cs = self.sub(xs, mean_s)
         inv_scale = self.div(one, scale)
-        eps_scaled = self.mul(self.scalar(eps, trt.float32, rank), self.mul(inv_scale, inv_scale))
+        eps_scaled = self.maximum(
+            self.mul(self.scalar(eps, trt.float32, rank), self.mul(inv_scale, inv_scale)),
+            self.scalar(1.0e-30, trt.float32, rank),
+        )
         var = self.reduce(self.mul(cs, cs), trt.ReduceOperation.AVG, -1, keep_dims=True)
         std = self.unary(self.add(var, eps_scaled), trt.UnaryOperation.SQRT)
         normed = self.div(cs, std)

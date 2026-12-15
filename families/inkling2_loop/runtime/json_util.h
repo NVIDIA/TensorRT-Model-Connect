@@ -104,12 +104,14 @@ inline double require_finite_double(const nlohmann::json& obj, const char* name)
     return out;
 }
 
-inline float require_finite_float(const nlohmann::json& obj, const char* name) {
-    const double d = require_finite_double(obj, name);
-    const auto f = static_cast<float>(d);
-    if (!std::isfinite(f))
+inline float narrow_finite_float(double d, const char* name) {
+    if (!std::isfinite(d) || std::fabs(d) > static_cast<double>(std::numeric_limits<float>::max()))
         throw std::invalid_argument(std::string("Inkling2-Loop field overflows FP32: ") + name);
-    return f;
+    return static_cast<float>(d);
+}
+
+inline float require_finite_float(const nlohmann::json& obj, const char* name) {
+    return narrow_finite_float(require_finite_double(obj, name), name);
 }
 
 inline std::string require_string(const nlohmann::json& obj, const char* name) {

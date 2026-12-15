@@ -554,8 +554,11 @@ struct NativeDecoder::Impl {
             const std::uint64_t rec_len = static_cast<std::uint64_t>(
                 fmt == ExpertFormat::kNvfp4 ? nvfp4_rec_bytes : mxfp8_rec_bytes);
             const std::uint64_t offset = static_cast<std::uint64_t>(expert_id) * rec_len;
-            return reader.read_section_range("experts." + std::to_string(layer_idx), offset,
-                                             rec_len);
+            auto rec =
+                reader.read_section_range("experts." + std::to_string(layer_idx), offset, rec_len);
+            const ExpertGeometry geom{hidden, moe_inter, num_experts, top_k, fmt};
+            validate_expert_record(rec, geom, expert_id);
+            return rec;
         });
     }
 
@@ -660,10 +663,12 @@ struct NativeDecoder::Impl {
         auto& exp_pair = (fmt == ExpertFormat::kNvfp4) ? *expert_nvfp4 : *expert_mxfp8;
         auto& exp_mod = *(is_decode ? exp_pair.decode : exp_pair.prefill);
         const ExpertGeometry geom{hidden, moe_inter, num_experts, top_k, fmt};
-        auto expert_out = run_experts(exp_mod, geom, mlp_tokens.view(), topk_indices.view(),
-                                      [&](std::int32_t eid) -> const std::vector<char>& {
-                                          return get_expert_record(layer_idx, eid);
-                                      });
+        auto expert_out = run_experts(
+            exp_mod, geom, mlp_tokens.view(), topk_indices.view(),
+            [&](std::int32_t eid) -> const std::vector<char>& {
+                return get_expert_record(layer_idx, eid);
+            },
+            /*prevalidated=*/true);
 
         // Post-MLP combine + short conv + residual.
         TensorMap post_in;
