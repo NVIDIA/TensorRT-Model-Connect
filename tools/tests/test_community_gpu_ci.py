@@ -77,6 +77,7 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
                 "family": "alpha",
                 "hf_id": "example/alpha",
                 "hf_revision": "a" * 40,
+                "hf_dependencies": [{"repo_id": "example/reference", "revision": "b" * 40}],
                 "testcases": [
                     {"name": "alpha-smoke", "premerge": True},
                     {"name": "alpha-nightly", "premerge": False},
@@ -94,6 +95,7 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
     assert plan.family == "alpha"
     assert plan.testcases == ("alpha-local", "alpha-smoke")
     assert plan.checkpoints == (("example/alpha", "a" * 40),)
+    assert plan.dependencies == (("example/reference", "b" * 40),)
 
 
 def test_nonpremerge_checkpoint_config_is_ignored_when_hf_id_is_present(tmp_path: Path) -> None:
@@ -536,7 +538,7 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
         """Return one immutable revision for the requested model."""
 
         def model_info(self, _repo_id: str, revision: str | None):
-            assert revision is None
+            assert revision in (None, "a" * 40)
             return SimpleNamespace(sha=revision_value)
 
     def download(*, repo_id: str, revision: str | None, cache_dir: Path) -> str:
@@ -562,8 +564,16 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
     assert calls == [("example/alpha", None, tmp_path / "cache")]
 
     metadata.unlink()
+    (snapshot / "modeling_reference.py").write_text("# reference module\n", encoding="utf-8")
     with pytest.raises(CiError, match="no config.json or model_index.json"):
         community_gpu_ci._stage_checkpoints((plan,), staged)
+
+    dependency = community_gpu_ci.FamilyPlan(
+        "alpha", ("alpha-smoke",), (), dependencies=(("example/reference", revision),)
+    )
+    dependency_staged = community_gpu_ci._resolve_checkpoint_snapshots((dependency,), cache_dir)
+    community_gpu_ci._stage_checkpoints((dependency,), dependency_staged)
+    assert calls[-1] == ("example/reference", revision, tmp_path / "cache")
 
     revision_value = "b" * 40
     with pytest.raises(CiError, match="revision changed"):

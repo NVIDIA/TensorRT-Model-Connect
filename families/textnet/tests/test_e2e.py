@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "textnet"
 TASKS = frozenset({"image_to_spatial_features"})
@@ -26,6 +27,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from PIL import Image
     from transformers import TextNetBackbone, TextNetImageProcessor
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_TEXTNET_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -56,6 +58,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         image = Image.fromarray(source)
         path = tmp_path / f"input-{index}.png"
         image.save(path)
+        record_evidence("inputs", {"image": path})
         result = subprocess.run(
             [
                 str(binary),
@@ -89,6 +92,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             assert native["stride_y"] == native["stride_x"] == 2 ** (stage + 1)
             values = np.asarray(native["values"], dtype=np.float32).reshape(features.shape)
             assert np.isfinite(values).all()
+            record_evidence("native", values)
+            record_evidence("reference", features)
             np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
         transform = actual["source_to_processed"]
         assert transform["scale_y"] == pytest.approx(height / source.shape[0])

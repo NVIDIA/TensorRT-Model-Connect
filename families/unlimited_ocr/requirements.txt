@@ -1,0 +1,4 @@
+transformers==5.22.2
+onnx>=1.18
+onnxscript>=0.3
+ml_dtypes>=0.4

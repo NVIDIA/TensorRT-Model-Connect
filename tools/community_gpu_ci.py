@@ -41,6 +41,7 @@ class FamilyPlan:
     checkpoints: tuple[tuple[str, str | None], ...]
     external_files: tuple[tuple[str, str], ...] = ()
     checkpoint_config_files: tuple[tuple[str, str | None, str], ...] = ()
+    dependencies: tuple[tuple[str, str | None], ...] = ()
 
 
 def _family_list(raw: str, label: str) -> tuple[str, ...]:
@@ -94,6 +95,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
     cases: list[str] = []
     checkpoints: set[tuple[str, str | None]] = set()
     checkpoint_config_files: set[tuple[str, str | None, str]] = set()
+    dependency_snapshots: set[tuple[str, str | None]] = set()
     external_files: dict[str, str] = {}
     manifests = sorted((root / "tests/manifests").glob("*.json"))
     for path in manifests:
@@ -135,6 +137,21 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                         raise ValueError("checkpoint_config requires a safe safetensors_file")
                     checkpoint_config_files.add((repo_id, revision, config_file))
             if selected_cases:
+                dependencies = manifest.get("hf_dependencies", [])
+                if not isinstance(dependencies, list):
+                    raise ValueError("hf_dependencies must be a list")
+                for dependency in dependencies:
+                    if not isinstance(dependency, dict):
+                        raise ValueError("each hf_dependency must be an object")
+                    repo_id = dependency.get("repo_id")
+                    revision = dependency.get("revision")
+                    if not isinstance(repo_id, str) or not repo_id:
+                        raise ValueError("hf_dependency repo_id must be a non-empty string")
+                    if revision is not None and (
+                        not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None
+                    ):
+                        raise ValueError("hf_dependency revision must be an immutable commit")
+                    dependency_snapshots.add((repo_id, revision))
                 entries = manifest.get("external_files", [])
                 if not isinstance(entries, list):
                     raise ValueError("external_files must be a list")
@@ -180,6 +197,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
         checkpoint_config_files=tuple(
             sorted(checkpoint_config_files, key=lambda item: (item[0], item[1] or "", item[2]))
         ),
+        dependencies=tuple(sorted(dependency_snapshots, key=lambda item: (item[0], item[1] or ""))),
     )
 
 
@@ -187,15 +205,16 @@ def _resolve_checkpoint_snapshots(
     plans: tuple[FamilyPlan, ...], cache_dir: Path
 ) -> tuple[dict[str, str | None], ...]:
     """Resolve and cache selected Hugging Face revisions without loading family code."""
-    if not any(plan.checkpoints for plan in plans):
+    if not any(plan.checkpoints or plan.dependencies for plan in plans):
         return ()
     from huggingface_hub import HfApi, snapshot_download
 
     api = HfApi()
     resolved_checkpoints: dict[tuple[str, str | None], tuple[str, Path]] = {}
+    checkpoints = {snapshot for plan in plans for snapshot in plan.checkpoints}
+    dependencies = {snapshot for plan in plans for snapshot in plan.dependencies}
     for repo_id, requested_revision in sorted(
-        {checkpoint for plan in plans for checkpoint in plan.checkpoints},
-        key=lambda item: (item[0], item[1] or ""),
+        checkpoints | dependencies, key=lambda item: (item[0], item[1] or "")
     ):
         resolved = api.model_info(repo_id, revision=requested_revision).sha
         if not isinstance(resolved, str) or not re.fullmatch(r"[0-9a-f]{40}", resolved):
@@ -212,7 +231,8 @@ def _resolve_checkpoint_snapshots(
                 f"checkpoint revision changed while staging {repo_id}: "
                 f"resolved={resolved}, downloaded={snapshot.name}"
             )
-        print(f"Staged checkpoint {repo_id}@{resolved}")
+        kind = "checkpoint" if (repo_id, requested_revision) in checkpoints else "dependency"
+        print(f"Staged {kind} {repo_id}@{resolved}")
         resolved_checkpoints[(repo_id, requested_revision)] = (resolved, snapshot)
     return tuple(
         {

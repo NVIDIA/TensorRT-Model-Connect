@@ -64,6 +64,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/glpn/tests/data/vehicle.jpg`
 - `families/hyperclovax_vision/tests/data/vehicle.jpeg`
 - `families/internvl/tests/data/test_img.jpeg`
+- `families/kandinsky_imagesr/tests/data/test_img.jpeg`
 - `families/lance/tests/data/test_img.jpeg`
 - `families/llava_onevision/tests/data/test_img.jpeg`
 - `families/locateanything/tests/data/test_img.jpeg`
@@ -71,6 +72,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/marigold/tests/data/test_img.jpeg`
 - `families/metaclip_2/tests/data/test_img.jpeg`
 - `families/minicpmv4_6/tests/data/test_img.jpeg`
+- `families/mirage/tests/data/test_img.jpeg`
 - `families/mm_grounding_dino/tests/data/test_img.jpeg`
 - `families/moge/tests/data/test_img.jpeg`
 - `families/molmo2/tests/data/test_img.jpeg`
@@ -191,6 +193,8 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/llava_next/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
 - `families/llava_next/tests/data/stop.png` — synthetic sign drawn with Pillow's default Aileron Regular font
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/mirage/tests/data/park-sign.png` — byte-identical copy of
+  `families/deepseek_vl/tests/data/park-sign.png`
 - `families/timm_hrnet/tests/data/stop.png` — byte-identical copy of
   `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
   class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
@@ -258,6 +262,9 @@ distributed under the Apache License 2.0 with the rest of the project:
   `printed_tall.png` — printed text lines written by the checked-in
   `families/trocr/tests/data/generate.py` with Pillow's built-in default font,
   Aileron Regular (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/unlimited_ocr/tests/data/printed_total.png`, `printed_receipt.png`
+  and `printed_tall.png` — byte-identical copies of the corresponding
+  Apache-2.0 fixtures in `families/trocr/tests/data/`.
 - `families/vitpose/tests/data/person.png` — a 480 x 640 photograph-style image
   of a person in a yoga pose, generated for the ViTPose E2E with
   `black-forest-labs/FLUX.2-klein-4B` (Apache-2.0) at revision
@@ -338,6 +345,7 @@ stored at:
 
 - `families/granite_speech5/tests/data/maintainer-recording-16k-mono.wav`
 - `families/nemotron3_diarization/tests/data/maintainer-recording-16k-mono.wav`
+- `families/unispeech_sat/tests/data/maintainer-recording-16k-mono.wav`
 - `families/voxtral/tests/data/probe_02_clean_16k_mono_no_resample.wav`
 - `families/xcodec/tests/data/speech_16k_mono.wav`
 
@@ -376,12 +384,14 @@ The following files are byte-identical PCM WAV conversions of utterance
 distributes as FLAC in SLR12 under the Creative Commons Attribution 4.0
 International license:
 
+- `families/cohere_asr_v2/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/data2vec_audio/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/glmasr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/granite_speech5/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/higgs_audio_v2_tokenizer/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/hubert/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/kyutai_speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/lasr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/mimi/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/moonshine_streaming/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/nemotron3_diarization/tests/data/librispeech-test-clean-6930-75918-0003.wav`
@@ -391,15 +401,17 @@ International license:
 - `families/speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/univnet/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/unispeech/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/unispeech_sat/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_acoustic_tokenizer/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/voxtral/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/voxtral_realtime/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/wav2vec2_bert/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/wavlm/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/whisper/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 
-`families/wavlm/tests/data/librispeech-test-clean-6930-75918-0003.txt` is the
-utterance's transcript from the same LibriSpeech release.
+The matching `.txt` files in `families/voxtral_realtime/tests/data/` and
+`families/wavlm/tests/data/` hold the utterance's transcript from the same LibriSpeech release.
 
 LibriSpeech was prepared by Vassil Panayotov with the assistance of Daniel Povey
 and is derived from LibriVox public-domain audiobooks.

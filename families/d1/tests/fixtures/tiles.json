@@ -1,0 +1,11 @@
+{
+  "state": {"camera": "warehouse floor", "task": "Check the color layout of the panel."},
+  "images": ["tiles.png"],
+  "questions": {
+    "white_circle": {
+      "type": "noul",
+      "instructions": "Is there a white circle in the picture?",
+      "criteria": {"true": "A white disc is visible", "false": "No white disc is visible"}
+    }
+  }
+}

@@ -11,6 +11,10 @@ import tensorrt as trt
 from . import graph_ops
 
 
+def scoring_func_for_config(config: dict) -> str:
+    """Resolve checkpoints that imply sigmoid through the noaux_tc method."""
+    default = "sigmoid" if config.get("topk_method") == "noaux_tc" else "softmax"
+    return config.get("scoring_func", default)
 
 
 def validate_router_contract(
@@ -74,6 +78,7 @@ def _group_limited_topk(
     n_group: int,
     topk_group: int,
     group_score_topk: int,
+    excluded_score: float,
 ) -> trt.ITensor:
     """Select global expert IDs from the highest-scoring expert groups."""
     experts_per_group = n_routed_experts // n_group
@@ -113,7 +118,7 @@ def _group_limited_topk(
     masked_scores = graph_ops.add_constant(
         network,
         (1, n_routed_experts),
-        np.zeros((1, n_routed_experts), dtype=np.float32),
+        np.full((1, n_routed_experts), excluded_score, dtype=np.float32),
         dtype=np.float32,
     )
     for group_position in range(topk_group):
@@ -202,6 +207,7 @@ def add_router(
     else:
         choice_scores = scores
         group_score_topk = 1
+        excluded_score = 0.0
         if topk_method == "noaux_tc":
             if correction_bias is None:
                 correction_bias = np.zeros(
@@ -216,6 +222,8 @@ def add_router(
             choice_scores = network.add_elementwise(
                 scores, bias, trt.ElementWiseOperation.SUM).get_output(0)
             group_score_topk = 2
+            # Negative corrected scores are valid for selected experts.
+            excluded_score = -np.inf
 
         top_indices = _group_limited_topk(
             network,
@@ -225,6 +233,7 @@ def add_router(
             n_group=n_group,
             topk_group=topk_group,
             group_score_topk=group_score_topk,
+            excluded_score=excluded_score,
         )
         scores_1d = _reshape(network, scores, (n_routed_experts,))
         indices_1d = _reshape(

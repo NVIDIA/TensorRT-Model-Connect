@@ -68,3 +68,24 @@ TensorRT 11.4, batch 1):
 
 Most of the call is GEMM compute and attention, so 4-bit weights cannot pay
 here.
+
+## Multilingual GTE
+
+`alibaba-nlp-community/gte-multilingual-base` uses the `text_to_embedding`
+Task with its published CLS pooling and L2 normalization. Its encoder weights
+carry a `new.` prefix and a token-type row; its tokenizer uses Unigram with a
+precompiled Unicode normalizer. These choices are retained in the family
+builder and native runtime. English GTE-v1.5 bundles retain their existing
+WordPiece tokenization and unnormalized CLS output.
+
+The Unigram runtime supports one Metaspace stage with the `always` or `never`
+prepend scheme. When present, `WhitespaceSplit` must precede Metaspace. Tokenizer
+initialization rejects other prepend schemes and the reverse stage order.
+
+The community checkpoint expresses the publisher's static NTK rotary cache
+as equivalent linear frequencies. The multilingual E2E case uses the original
+publisher configuration and the exact `Alibaba-NLP/new-impl` source revision
+declared in its manifest as an independent reference. Its Chinese, Arabic,
+and English inputs check both embedding values and normalization. Cache the
+manifest's model and reference dependency before running the selected E2E
+case offline.

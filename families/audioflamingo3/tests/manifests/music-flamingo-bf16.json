@@ -1,0 +1,31 @@
+{
+  "name": "music-flamingo-bf16",
+  "hf_id": "nvidia/music-flamingo-hf",
+  "hf_revision": "e560c33247f20e2f735c87ce9adebb8e53befe69",
+  "bundle": "music-flamingo-bf16.bundle",
+  "family": "audioflamingo3",
+  "task": "audio_text_to_text",
+  "precision": "bf16",
+  "max_sequence_length": 2048,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "music-flamingo-bf16-describe",
+      "premerge": true,
+      "audio": "synthetic_song",
+      "audio_seconds": 12,
+      "prompt": "Describe this track in full detail - tell me the genre, tempo, and key, then dive into the instruments, production style, and overall mood it creates.",
+      "max_new_tokens": 160,
+      "oracle": "teacher_forced_near_tie"
+    },
+    {
+      "name": "music-flamingo-bf16-two-windows",
+      "premerge": true,
+      "audio": "synthetic_song",
+      "audio_seconds": 40,
+      "prompt": "What is the tempo of this song in BPM, and what key is it in?",
+      "max_new_tokens": 64,
+      "oracle": "teacher_forced_near_tie"
+    }
+  ]
+}

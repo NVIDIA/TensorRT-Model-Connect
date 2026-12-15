@@ -2645,27 +2645,6 @@ def _entrypoint_evidence_fields(tree, entrypoint):
 # before the entrypoint guard landed on main. Every entry must link to a tracking
 # issue and must be removed as soon as the family records official E2E evidence.
 _TEMPORARY_EVIDENCE_ENTRYPOINT_WAIVERS: dict[str, str] = {
-    "janus": "#3865",
-    "kosmos2_5": "#3865",
-    "mvp": "#3865",
-    "ovis2": "#3865",
-    "perceiver": "#3865",
-    "pp_formulanet": "#3865",
-    "prompt_depth_anything": "#3865",
-    "rembert": "#3865",
-    "rf_detr": "#3865",
-    "rfd4_proteina": "#3865",
-    "slanet": "#3865",
-    "splinter": "#3865",
-    "superglue": "#3865",
-    "switch_transformers": "#3865",
-    "textnet": "#3865",
-    "tipsv2_dpt": "#3865",
-    "ultrabert": "#3865",
-    "umt5": "#3865",
-    "unispeech": "#3865",
-    "xlm": "#3865",
-    "yoso": "#3865",
 }
 
 
