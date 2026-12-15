@@ -4,12 +4,17 @@
  */
 // CPU unit tests for families/d1/runtime/plugin.cpp using mock IBackend/ITrtModule.
 //   d1_plugin_test BUNDLE
+#include "families/d1/runtime/decision.h"
+#include "families/d1/runtime/prompt.h"
+#include "families/d1/runtime/tokenizer.h"
 #include "trtmc/bundle.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 #include "trtmc/task.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -22,6 +27,7 @@
 #include <string>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -446,6 +452,152 @@ int main(int argc, char** argv) {
                     std::unique_ptr<trtmc::ITask> task(
                         trtmc_create_family({bad_reader, backend, 0}));
                 });
+        }
+
+        // 9. Option probabilities are computed from max-pooled raw logits before
+        // vocabulary-relative log-prob rounding can collapse distinct options.
+        {
+            const auto tok_bytes = reader.read_section("tokenizer.json");
+            const trtmc::d1::Tokenizer tokenizer(std::string_view(
+                reinterpret_cast<const char*>(tok_bytes.data()), tok_bytes.size()));
+            trtmc::StructuredDecisionRequest req;
+            req.document =
+                R"({"state":"hello","questions":{"q":{"type":"choice","instructions":"Pick one","criteria":{"first":"first option","second":"second option"}}}})";
+            const auto record = trtmc::d1::parse_record(req.document);
+            const auto groups = trtmc::d1::readout_groups(tokenizer, record.questions.at(0));
+            const auto spaced_alias = tokenizer.encode(" B");
+            require(groups.size() == 2 && !groups[0].empty() && groups[1].size() >= 2 &&
+                        spaced_alias.size() == 1 && spaced_alias[0] != groups[1].front() &&
+                        std::find(groups[1].begin(), groups[1].end(), spaced_alias[0]) !=
+                            groups[1].end(),
+                    "choice readout groups include distinct spaced alias");
+            std::unordered_set<std::int32_t> used;
+            for (const auto& g : groups)
+                used.insert(g.begin(), g.end());
+            std::int32_t unrelated = -1;
+            for (std::int32_t id = 0; id < static_cast<std::int32_t>(d.vocab_size); ++id) {
+                if (used.find(id) == used.end()) {
+                    unrelated = id;
+                    break;
+                }
+            }
+            require(unrelated >= 0, "unrelated vocab token");
+
+            auto v = make_vision_spec(d, buf);
+            auto b = make_backbone_spec(d, buf);
+            const auto winning_alias = spaced_alias[0];
+            b.forward_fn = [&buf, d, groups, winning_alias,
+                            unrelated](const TensorMap&) -> TensorMap {
+                buf.logits_out.assign(static_cast<std::size_t>(d.vocab_size), 0.0F);
+                for (const auto id : groups[0])
+                    buf.logits_out.at(static_cast<std::size_t>(id)) = 0.0F;
+                for (const auto id : groups[1])
+                    buf.logits_out.at(static_cast<std::size_t>(id)) = -1.0F;
+                // Put the winning logit on the distinct spaced alias so max-pooling is tested.
+                buf.logits_out.at(static_cast<std::size_t>(winning_alias)) = 1.0F;
+                buf.logits_out.at(static_cast<std::size_t>(unrelated)) = 33554432.0F; // 2^25
+                return {
+                    {"logits", Tensor{buf.logits_out.data(), {1, d.vocab_size}, DType::kFloat32}}};
+            };
+            FakeBackend backend(std::move(v), std::move(b));
+            std::unique_ptr<trtmc::ITask> task(trtmc_create_family({reader, backend, 0}));
+            auto* model = dynamic_cast<trtmc::IStructuredDecision*>(task.get());
+            require(model != nullptr, "structured_decision interface");
+            const auto res = model->decide(req);
+            require(res.scores.size() == 1 && res.scores[0].probabilities.size() == 2 &&
+                        res.scores[0].logits.size() == 2,
+                    "large-logit decision scores shape");
+            const double expected_p1 = 1.0 / (1.0 + std::exp(-1.0));
+            require(std::fabs(res.scores[0].probabilities[1] - static_cast<float>(expected_p1)) <
+                        1e-4F,
+                    "second option probability preserves logit gap");
+            require(std::fabs(res.scores[0].probabilities[0] -
+                              static_cast<float>(1.0 - expected_p1)) < 1e-4F,
+                    "first option probability preserves logit gap");
+            const auto doc = nlohmann::json::parse(res.document);
+            require(doc.at("answers").at("q").at("choice") == "second", "second option wins");
+            require(std::isfinite(res.scores[0].logits[0]) && res.scores[0].logits[0] < -3.0e7F &&
+                        std::isfinite(res.scores[0].logits[1]) && res.scores[0].logits[1] < -3.0e7F,
+                    "vocabulary-relative log-probabilities preserved");
+
+            // 10. Vocabulary-relative log-probabilities preserve tail mass from thousands of tokens
+            // 17 logits below the maximum (double-precision log-sum-exp vs FP32 accumulation loss).
+            auto v10 = make_vision_spec(d, buf);
+            auto b10 = make_backbone_spec(d, buf);
+            b10.forward_fn = [&buf, d, groups](const TensorMap&) -> TensorMap {
+                buf.logits_out.assign(static_cast<std::size_t>(d.vocab_size), -17.0F);
+                buf.logits_out.at(static_cast<std::size_t>(groups[0].front())) = 0.0F;
+                buf.logits_out.at(static_cast<std::size_t>(groups[1].front())) = -17.0F;
+                return {
+                    {"logits", Tensor{buf.logits_out.data(), {1, d.vocab_size}, DType::kFloat32}}};
+            };
+            FakeBackend backend10(std::move(v10), std::move(b10));
+            std::unique_ptr<trtmc::ITask> task10(trtmc_create_family({reader, backend10, 0}));
+            auto* model10 = dynamic_cast<trtmc::IStructuredDecision*>(task10.get());
+            require(model10 != nullptr, "structured_decision interface (tail mass)");
+            const auto res10 = model10->decide(req);
+            require(res10.scores.size() == 1 && res10.scores[0].logits.size() == 2,
+                    "tail-mass decision scores shape");
+            const double expected_log_sum =
+                std::log(1.0 + static_cast<double>(d.vocab_size - 1) * std::exp(-17.0));
+            require(std::fabs(static_cast<double>(res10.scores[0].logits[0]) -
+                              (-expected_log_sum)) < 1e-5,
+                    "tail mass preserved in top option log-probability");
+            require(std::fabs(static_cast<double>(res10.scores[0].logits[1]) -
+                              (-17.0 - expected_log_sum)) < 1e-5,
+                    "tail mass preserved in second option log-probability");
+            const double s_top =
+                std::max<double>(res10.scores[0].logits[0], res10.scores[0].logits[1]);
+            const double e0 = std::exp(static_cast<double>(res10.scores[0].logits[0]) - s_top);
+            const double e1 = std::exp(static_cast<double>(res10.scores[0].logits[1]) - s_top);
+            require(
+                std::fabs(e0 / (e0 + e1) - static_cast<double>(res10.scores[0].probabilities[0])) <=
+                        1e-6 &&
+                    std::fabs(e1 / (e0 + e1) -
+                              static_cast<double>(res10.scores[0].probabilities[1])) <= 1e-6,
+                "probabilities match softmax of returned FP32 log-probabilities in normal range");
+
+            // 11. Non-finite BF16 vision features are rejected before invoking the decoder.
+            auto v11 = make_vision_spec(d, buf);
+            auto b11 = make_backbone_spec(d, buf);
+            auto b11_calls = b11.forward_calls;
+            v11.forward_fn = [&buf, d](const TensorMap& inputs) -> TensorMap {
+                const int64_t rows = inputs.at("patches").shape.at(0) / 4;
+                buf.vision_out.assign(static_cast<std::size_t>(rows * d.text_width), 0);
+                buf.vision_out.at(0) = 0x7FC0U; // BF16 quiet NaN
+                return {{"image_features",
+                         Tensor{buf.vision_out.data(), {rows, d.text_width}, DType::kBFloat16}}};
+            };
+            FakeBackend backend11(std::move(v11), std::move(b11));
+            std::unique_ptr<trtmc::ITask> task11(trtmc_create_family({reader, backend11, 0}));
+            auto* model11 = dynamic_cast<trtmc::IStructuredDecision*>(task11.get());
+            require(model11 != nullptr, "structured_decision interface (non-finite vision)");
+            expect_throw<std::runtime_error>("non-finite vision feature", "non-finite feature",
+                                             [&] { model11->decide(image_request()); });
+            require(*b11_calls == 0, "decoder must not run on non-finite vision features");
+
+            // 12. Multi-question record with attached images rejects literal <image> in a suffix.
+            trtmc::StructuredDecisionRequest bad_multi = image_request();
+            bad_multi.document =
+                R"({"state":"hello","questions":{"q1":{"type":"noul","instructions":"See <image>?"},"q2":{"type":"noul","instructions":"Ok?"}}})";
+            expect_throw<std::invalid_argument>("multi-question suffix image marker",
+                                                "more <image> markers than images",
+                                                [&] { model11->decide(bad_multi); });
+            require(*b11_calls == 0, "decoder must not run on invalid suffix image marker");
+
+            // 13. Non-finite BF16 embedding row is rejected before invoking the decoder.
+            const auto rt_bytes = reader.read_section("runtime.json");
+            auto rt = trtmc::d1::parse_runtime(
+                std::string_view(reinterpret_cast<const char*>(rt_bytes.data()), rt_bytes.size()),
+                std::string_view(reinterpret_cast<const char*>(tok_bytes.data()),
+                                 tok_bytes.size()));
+            rt.embedding.assign(static_cast<std::size_t>(rt.vocab_size * rt.text_width), 0);
+            const auto plan = trtmc::d1::plan_passes(rt, record, {});
+            rt.embedding.at(static_cast<std::size_t>(plan.passes[0].ids[0]) *
+                            static_cast<std::size_t>(rt.text_width)) = 0x7FC0U; // BF16 quiet NaN
+            expect_throw<std::runtime_error>(
+                "non-finite embedding row", "embedding table contains a non-finite value",
+                [&] { (void)trtmc::d1::embed(rt, plan.passes[0], plan.image_positions, {}); });
         }
 
         std::cout << "d1_plugin_test OK\n";

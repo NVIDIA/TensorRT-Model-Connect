@@ -101,15 +101,18 @@ RequestLimits parse_limits(const nlohmann::json& config) {
     const auto& grids = field(image, "grids");
     if (!grids.is_array() || grids.size() != kReleaseGrids.size())
         throw std::invalid_argument("runtime.json grids differs from the release tile grids");
+    const auto in_grid_range = [](const nlohmann::json& v) {
+        return v.is_number_unsigned() ? v.get<std::uint64_t>() >= 1 && v.get<std::uint64_t>() <= 10
+                                      : v.get<std::int64_t>() >= 1 && v.get<std::int64_t>() <= 10;
+    };
     for (const auto& grid : grids) {
         if (!grid.is_array() || grid.size() != 2 || !grid[0].is_number_integer() ||
             !grid[1].is_number_integer())
             throw std::invalid_argument("runtime.json grids must hold integer pairs");
-        const auto columns = grid[0].get<std::int64_t>(), rows = grid[1].get<std::int64_t>();
-        if (columns < 1 || rows < 1 || columns > 10 || rows > 10)
+        if (!in_grid_range(grid[0]) || !in_grid_range(grid[1]))
             throw std::invalid_argument("runtime.json grids differs from the release tile grids");
-        limits.image.grids.emplace_back(static_cast<std::int32_t>(columns),
-                                        static_cast<std::int32_t>(rows));
+        limits.image.grids.emplace_back(static_cast<std::int32_t>(grid[0].get<std::int64_t>()),
+                                        static_cast<std::int32_t>(grid[1].get<std::int64_t>()));
     }
     if (limits.image.grids != kReleaseGrids)
         throw std::invalid_argument("runtime.json grids differs from the release tile grids");
@@ -246,8 +249,10 @@ PassPlan plan_passes(const Runtime& runtime, const Record& record,
         const std::size_t remaining_tokens = budget - trunk.size();
         const std::size_t suffix_budget = bytes_for(remaining_tokens);
         for (const auto& question : record.questions) {
-            const auto branch =
-                tokenizer.encode(suffix_text(tokenizer, question, suffix_budget), remaining_tokens);
+            const auto suffix = suffix_text(tokenizer, question, suffix_budget);
+            if (!images.empty() && suffix.find("<image>") != std::string::npos)
+                throw std::invalid_argument("the prompt holds more <image> markers than images");
+            const auto branch = tokenizer.encode(suffix, remaining_tokens);
             Pass pass{trunk, trunk.size()};
             pass.ids.insert(pass.ids.end(), branch.begin(), branch.end());
             total += static_cast<std::int64_t>(branch.size());
@@ -330,10 +335,22 @@ std::vector<std::uint16_t> embed(const Runtime& runtime, const Pass& pass,
     if (runtime.embedding.size() != static_cast<std::size_t>(runtime.vocab_size) * width ||
         features.size() != image_positions.size() * width)
         throw std::invalid_argument("embedding or image features have the wrong size");
+    const auto is_finite_bf16 = [](std::uint16_t bits) noexcept {
+        return (bits & 0x7F80U) != 0x7F80U;
+    };
+    for (const auto bits : features) {
+        if (!is_finite_bf16(bits))
+            throw std::runtime_error("the vision encoder returned a non-finite feature");
+    }
     std::vector<std::uint16_t> hidden(pass.ids.size() * width);
-    for (std::size_t i = 0; i < pass.ids.size(); ++i)
-        std::copy_n(runtime.embedding.data() + static_cast<std::size_t>(pass.ids[i]) * width, width,
-                    hidden.data() + i * width);
+    for (std::size_t i = 0; i < pass.ids.size(); ++i) {
+        const auto* src = runtime.embedding.data() + static_cast<std::size_t>(pass.ids[i]) * width;
+        for (std::size_t j = 0; j < width; ++j) {
+            if (!is_finite_bf16(src[j]))
+                throw std::runtime_error("the embedding table contains a non-finite value");
+        }
+        std::copy_n(src, width, hidden.data() + i * width);
+    }
     for (std::size_t k = 0; k < image_positions.size(); ++k) {
         if (image_positions[k] >= pass.image_span)
             throw std::invalid_argument("an image position lies outside the shared state");
@@ -368,21 +385,29 @@ Decision read_decision(const Runtime& runtime, const Question& question,
             throw std::runtime_error("the decoder returned a non-finite logit");
         maximum = std::max(maximum, value);
     }
-    float sum = 0.0F;
+    double sum = 0.0;
+    const double max_logit = static_cast<double>(maximum);
     for (const auto value : logits)
-        sum += std::exp(value - maximum);
-    const float normalizer = maximum + std::log(sum);
+        sum += std::exp(static_cast<double>(value) - max_logit);
+    const double log_sum = std::log(sum);
     Decision decision;
+    std::vector<float> best_logits;
     for (const auto& group : readout_groups(*runtime.tokenizer, question)) {
-        float best = -std::numeric_limits<float>::infinity();
+        float best_logit = -std::numeric_limits<float>::infinity();
         for (const auto id : group)
-            best = std::max(best, logits.at(static_cast<std::size_t>(id)) - normalizer);
-        decision.scores.push_back(best);
+            best_logit = std::max(best_logit, logits.at(static_cast<std::size_t>(id)));
+        best_logits.push_back(best_logit);
+        decision.scores.push_back(
+            static_cast<float>((static_cast<double>(best_logit) - max_logit) - log_sum));
     }
-    const double top = *std::max_element(decision.scores.begin(), decision.scores.end());
+    // Option probabilities are computed from the unrounded max-pooled logits (mathematically equal
+    // to softmax of the vocabulary-relative log-probabilities, avoiding FP32 rounding collapse when
+    // an unrelated token dominates the normalizer). Decision::scores stores the FP32
+    // vocabulary-relative log-probabilities required by DecisionScores::logits.
+    const double top = *std::max_element(best_logits.begin(), best_logits.end());
     double total = 0.0;
-    for (const auto score : decision.scores) {
-        decision.probabilities.push_back(std::exp(static_cast<double>(score) - top));
+    for (const auto logit : best_logits) {
+        decision.probabilities.push_back(std::exp(static_cast<double>(logit) - top));
         total += decision.probabilities.back();
     }
     for (auto& p : decision.probabilities)

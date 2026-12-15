@@ -83,6 +83,7 @@ def _records(tmp_path):
 def test_host_pipeline_matches_the_reference(runtime_json, d1_record_probe, tmp_path):
     """Compare native C++ host pipeline against upstream AutoTokenizer + Lfm2VlProcessor (trust_remote_code=False)."""
     checkpoint, runtime = runtime_json
+    image_token_id = json.loads(runtime.read_text())["image_token_id"]
     checked = 0
     for name, record in _records(tmp_path):
         expected = capture(checkpoint, record)
@@ -94,6 +95,8 @@ def test_host_pipeline_matches_the_reference(runtime_json, d1_record_probe, tmp_
         native = json.loads(completed.stdout)
         assert native["input_tokens"] == expected["input_tokens"], name
         assert [p["ids"] for p in native["passes"]] == expected["chains"], name
+        expected_positions = [i for i, tok in enumerate(expected["chains"][0]) if tok == image_token_id]
+        assert native["image_positions"] == expected_positions, name
         assert [q["readout"] for q in native["questions"]] == expected["readout"], name
         assert [tuple(c) for c in native["crops"]] == [shape for shape, _ in expected["crops"]], name
         for index, (shape, pixels) in enumerate(expected["crops"]):
@@ -112,7 +115,8 @@ def _plan(probe, runtime, checkpoint, record):
 @pytest.mark.parametrize(("change", "message"), [
     (lambda config: config["text"].update(rope_theta=1e-100), "rope_theta"),
     (lambda config: config["text"].update(rope_theta=1e300), "rope_theta"),
-    (lambda config: config["image"].update(grids=[[4611686018427387904, 4]]), "grids"),
+    (lambda config: config["image"]["grids"][0].__setitem__(0, (1 << 32) + 1), "grids"),
+    (lambda config: config["image"]["grids"][0].__setitem__(0, (1 << 63) + 1), "grids"),
     (lambda config: config["image"].update(grids=[[1, 2], [1, 2]]), "grids"),
 ])
 def test_runtime_refuses_unsafe_configuration(runtime_json, d1_record_probe, tmp_path, change, message):
@@ -570,11 +574,11 @@ def test_record_image_paths_cannot_escape_record_directory(runtime_json, d1_reco
     (rec_dir / "escape.png").symlink_to(outside)
     (rec_dir / "subdir").mkdir()
 
-    for label, image_ref in (
-        ("absolute", str(outside)),
-        ("parent", "../outside.png"),
-        ("symlink_escape", "escape.png"),
-        ("directory", "subdir"),
+    for label, image_ref, expected_err in (
+        ("absolute", str(outside), "must be relative to the record directory"),
+        ("parent", "../outside.png", "must stay inside the record directory"),
+        ("symlink_escape", "escape.png", "cannot open d1 image inside record directory"),
+        ("directory", "subdir", "must refer to a regular file inside the record directory"),
     ):
         rec = rec_dir / f"{label}.json"
         rec.write_text(json.dumps({
@@ -583,7 +587,7 @@ def test_record_image_paths_cannot_escape_record_directory(runtime_json, d1_reco
         }))
         res = subprocess.run([str(d1_record_probe), "read", str(runtime), str(rec)],
                              capture_output=True, text=True)
-        assert res.returncode != 0, (label, res.stdout, res.stderr)
+        assert res.returncode != 0 and expected_err in res.stderr, (label, res.stdout, res.stderr)
         with pytest.raises((OSError, ValueError)):
             reference.read_record(rec)
 
@@ -596,7 +600,7 @@ def test_record_image_paths_cannot_escape_record_directory(runtime_json, d1_reco
     symlink_rec.symlink_to(outside_rec)
     res = subprocess.run([str(d1_record_probe), "read", str(runtime), str(symlink_rec)],
                          capture_output=True, text=True)
-    assert res.returncode != 0, ("symlink_record", res.stdout, res.stderr)
+    assert res.returncode != 0 and "cannot read d1 record" in res.stderr, ("symlink_record", res.stdout, res.stderr)
     with pytest.raises((OSError, ValueError)):
         reference.read_record(symlink_rec)
 
