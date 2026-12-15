@@ -1,0 +1,54 @@
+This family includes or restates material from the following upstream sources:
+
+1. OpenAI GPT-2 ByteLevel BPE byte-to-Unicode bijection
+   Source: https://github.com/openai/gpt-2/blob/0f97760ebe1ccad5778a6d5957b2be9800e4efd8/src/encoder.py
+   Revision: 0f97760ebe1ccad5778a6d5957b2be9800e4efd8
+   License: https://github.com/openai/gpt-2/blob/0f97760ebe1ccad5778a6d5957b2be9800e4efd8/LICENSE
+   Used in: checkpoint.py, runtime/tokenizer.cpp, tests/test_support.py,
+            tests/cpp/test_tokenizer_policy.cpp
+
+   Modified MIT License
+
+   Software Copyright (c) 2019 OpenAI
+
+   We don’t claim ownership of the content you create with GPT-2, so it is yours to do with as you please.
+   We only ask that you use GPT-2 responsibly and clearly indicate your content was created using GPT-2.
+
+   MIT License Copyright (c) 2019 OpenAI
+   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+   associated documentation files (the "Software"), to deal in the Software without restriction,
+   including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+   and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
+   subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included
+   in all copies or substantial portions of the Software.
+   The above copyright notice and this permission notice need not be included
+   with content created by the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+   BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+   OR OTHER DEALINGS IN THE SOFTWARE.
+
+2. OpenMOSS-Team MOSS-Image-SFT pipeline reference
+   Source: https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT/blob/f972bd4b4b9e3852133cc5da954d87bc32cd8fb9/pipeline_moss_image.py
+   Revision: f972bd4b4b9e3852133cc5da954d87bc32cd8fb9
+   Used in: tests/reference.py (restated as a standalone safetensors-only PyTorch reference
+   so E2E validation never executes downloaded checkpoint Python files), and mathematical
+   specification translated in transformer.py, text_encoder.py, vae.py, and runtime/sampling.cpp
+   Copyright OpenMOSS-Team.
+   Licensed under the Apache License, Version 2.0.
+
+3. Qwen3.5 chat template and Qwen2/Qwen3 pre-tokenizer split regex
+   Sources:
+   - https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT/blob/f972bd4b4b9e3852133cc5da954d87bc32cd8fb9/tokenizer/chat_template.jinja
+   - https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT/blob/f972bd4b4b9e3852133cc5da954d87bc32cd8fb9/tokenizer/tokenizer.json
+   Revision: f972bd4b4b9e3852133cc5da954d87bc32cd8fb9
+   Used in: chat_template.py (chat template embedded verbatim for static exact-string
+   validation and explicit reference rendering), checkpoint.py, runtime/tokenizer.cpp,
+   and tests/cpp/test_tokenizer_policy.cpp (pre-tokenizer split regex)
+   Copyright Qwen Team, Alibaba Cloud.
+   Licensed under the Apache License, Version 2.0.
