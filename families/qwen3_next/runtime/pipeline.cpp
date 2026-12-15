@@ -120,7 +120,7 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
         }
         auto ids = tokenizer_->encode(text);
         if (ids.empty())
-            throw std::invalid_argument("Qwen3Next requires a non-empty prompt");
+            throw internal::ConfigError("Qwen3Next requires a non-empty prompt");
         const auto capacity = static_cast<std::size_t>(limit_);
         if (ids.size() > capacity ||
             static_cast<std::size_t>(cfg.max_new_tokens) > capacity - ids.size())

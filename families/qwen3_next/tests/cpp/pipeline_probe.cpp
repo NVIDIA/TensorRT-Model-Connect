@@ -143,6 +143,14 @@ int main(int argc, char** argv) {
         std::unique_ptr<ITask> pipeline(trtmc::qwen3_next::create_pipeline({reader, backend}));
         auto* generator = dynamic_cast<ITextGeneration*>(pipeline.get());
         check(generator != nullptr, "missing text generation task");
+        TextGenerationConfig empty;
+        empty.use_chat_template = false;
+        try {
+            generator->generate("", empty);
+            throw std::runtime_error("empty raw request was accepted");
+        } catch (const internal::ConfigError&) {
+            check(probe.forwards == 0, "empty raw request must not reach the backend");
+        }
         TextGenerationConfig oversized;
         oversized.max_new_tokens = 16;
         try {
