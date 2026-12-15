@@ -11,11 +11,8 @@ Engine I/O (batch 1 or 2, the two classifier-free guidance branches):
   conditioning engine;
 * ``sample`` [B, C, T] float32, the model output.
 
-In an FP16 build the projection / attention operands are FP16 values; the projections
-multiply FP16-rounded weights as FP32 and accumulate in FP32 (see
-``Graph._fp32_operands``), and the residual stream, the layer norms, the rotary embedding,
-the timestep embedding and the 1x1 pre / post convolutions stay in FP32 (diffusers itself
-rotates queries and keys in FP32).
+The denoiser keeps its activations in FP32. For an FP16 bundle, each projection
+uses FP16 components for the activation and weight, with FP32 accumulation.
 """
 
 from __future__ import annotations
@@ -60,12 +57,40 @@ def _expand_kv(weight: np.ndarray, kv_heads: int, heads: int, head_dim: int) -> 
     return np.repeat(rows, heads // kv_heads, axis=0).reshape(heads * head_dim, weight.shape[1])
 
 
+class _SplitProjectionGraph(Graph):
+    """Use FP16 components for linear operands in the TF32-enabled denoiser."""
+
+    def _component(self, tensor: trt.ITensor) -> trt.ITensor:
+        return self.cast(self.cast(tensor, trt.float16), trt.float32)
+
+    def linear(self, tensor: trt.ITensor, weight, bias=None, *,
+               out_dtype: trt.DataType | None = None) -> trt.ITensor:
+        # Summing the leading product and both cross products retains the first-order
+        # residuals of x and W. The residual product is second order. Each component
+        # is exactly representable in TF32 and each matmul accumulates in FP32.
+        source = self.cast(tensor, trt.float32)
+        source_high = self._component(source)
+        source_low = self._component(self.sub(source, source_high))
+        weight = np.asarray(weight, dtype=np.float32)
+        weight_high = weight.astype(np.float16).astype(np.float32)
+        weight_low = (weight - weight_high).astype(np.float16).astype(np.float32)
+        rank = len(source.shape)
+        shape = (1,) * (rank - 2) + weight.T.shape
+        high = self.constant(weight_high.T, trt.float32, shape=shape)
+        low = self.constant(weight_low.T, trt.float32, shape=shape)
+        result = self.add(self.matmul(source_high, high), self.matmul(source_low, high))
+        result = self.add(result, self.matmul(source_high, low))
+        if bias is not None:
+            bias_shape = (1,) * (rank - 1) + (weight.shape[0],)
+            result = self.add(result, self.constant(bias, trt.float32, shape=bias_shape))
+        return self.cast(result, tensor.dtype if out_dtype is None else out_dtype)
+
+
 class _Denoiser:
-    def __init__(self, g: Graph, weights: dict, cfg: dict, work: trt.DataType) -> None:
+    def __init__(self, g: Graph, weights: dict, cfg: dict) -> None:
         self.g = g
         self.w = weights
         self.cfg = cfg
-        self.work = work
         self.heads = cfg["num_heads"]
         self.head_dim = cfg["head_dim"]
         self.inner = cfg["inner_dim"]
@@ -78,12 +103,8 @@ class _Denoiser:
         self.rotate_index = index
         self.rotate_sign = g.constant(sign, trt.float32, shape=(1, 1, 1, self.head_dim))
 
-    def linear(self, tensor, name: str, *, bias: bool = False, weight=None, out=None):
-        """A projection on ``work``-dtype operands; ``out`` FP32 for results that feed FP32 sums."""
-        g = self.g
-        source = g.cast(tensor, self.work)
-        return g.linear(source, self.w[f"{name}.weight"] if weight is None else weight,
-                        self.w[f"{name}.bias"] if bias else None, out_dtype=out)
+    def linear(self, tensor, name: str, *, weight=None):
+        return self.g.linear(tensor, self.w[f"{name}.weight"] if weight is None else weight)
 
     def split_heads(self, tensor, tokens: int):
         return self.g.reshape(tensor, (0, tokens, self.heads, self.head_dim), second=(0, 2, 1, 3))
@@ -91,9 +112,8 @@ class _Denoiser:
     def rotate(self, tensor):
         """Rotary embedding in FP32, as ``StableAudioAttnProcessor2_0`` applies it."""
         g = self.g
-        source = g.cast(tensor, trt.float32)
-        rotated = g.mul(g.gather(source, self.rotate_index, 3), self.rotate_sign)
-        return g.cast(g.add(g.mul(source, self.cos), g.mul(rotated, self.sin)), self.work)
+        rotated = g.mul(g.gather(tensor, self.rotate_index, 3), self.rotate_sign)
+        return g.add(g.mul(tensor, self.cos), g.mul(rotated, self.sin))
 
     def attend(self, query, key, value, tokens: int):
         context = self.g.attention(query, key, value, 1.0 / math.sqrt(self.head_dim))
@@ -109,8 +129,7 @@ class _Denoiser:
         query = self.rotate(self.split_heads(self.linear(normed, f"{prefix}.attn1.to_q"), tokens))
         key = self.rotate(self.split_heads(self.linear(normed, f"{prefix}.attn1.to_k"), tokens))
         value = self.split_heads(self.linear(normed, f"{prefix}.attn1.to_v"), tokens)
-        attended = self.linear(self.attend(query, key, value, tokens), f"{prefix}.attn1.to_out.0",
-                               out=trt.float32)
+        attended = self.linear(self.attend(query, key, value, tokens), f"{prefix}.attn1.to_out.0")
         hidden = g.add(hidden, attended)
 
         normed = g.layer_norm(hidden, self.w[f"{prefix}.norm2.weight"], self.w[f"{prefix}.norm2.bias"], eps)
@@ -121,8 +140,7 @@ class _Denoiser:
             self.w[f"{prefix}.attn2.to_k.weight"], kv_heads, self.heads, self.head_dim)), context_tokens)
         value = self.split_heads(self.linear(cross, "", weight=_expand_kv(
             self.w[f"{prefix}.attn2.to_v.weight"], kv_heads, self.heads, self.head_dim)), context_tokens)
-        attended = self.linear(self.attend(query, key, value, tokens), f"{prefix}.attn2.to_out.0",
-                               out=trt.float32)
+        attended = self.linear(self.attend(query, key, value, tokens), f"{prefix}.attn2.to_out.0")
         hidden = g.add(hidden, attended)
 
         normed = g.layer_norm(hidden, self.w[f"{prefix}.norm3.weight"], self.w[f"{prefix}.norm3.bias"], eps)
@@ -130,18 +148,16 @@ class _Denoiser:
         projection = np.asarray(self.w[f"{prefix}.ff.net.0.proj.weight"], dtype=np.float32)
         projection_bias = np.asarray(self.w[f"{prefix}.ff.net.0.proj.bias"], dtype=np.float32)
         width = projection.shape[0] // 2
-        source = g.cast(normed, self.work)
-        value_half = g.linear(source, projection[:width], projection_bias[:width])
-        gate_half = g.linear(source, projection[width:], projection_bias[width:])
+        value_half = g.linear(normed, projection[:width], projection_bias[:width])
+        gate_half = g.linear(normed, projection[width:], projection_bias[width:])
         mixed = g.mul(value_half, g.silu(gate_half))
-        out = g.linear(mixed, self.w[f"{prefix}.ff.net.2.weight"], self.w[f"{prefix}.ff.net.2.bias"],
-                       out_dtype=trt.float32)
+        out = g.linear(mixed, self.w[f"{prefix}.ff.net.2.weight"], self.w[f"{prefix}.ff.net.2.bias"])
         return g.add(hidden, out)
 
 
 def populate(network: trt.INetworkDefinition, weights: dict, cfg: dict, work: trt.DataType) -> Graph:
-    """Add the denoiser network; ``work`` is the projection / attention dtype."""
-    g = Graph(network, tf32_engine=work == trt.float16)
+    """Add the denoiser network for the requested bundle precision."""
+    g = _SplitProjectionGraph(network) if work == trt.float16 else Graph(network)
     dit = cfg["transformer"]
     channels, frames = dit["in_channels"], dit["sample_size"]
     context_tokens = cfg["tokenizer"]["max_length"] + 2
@@ -151,7 +167,7 @@ def populate(network: trt.INetworkDefinition, weights: dict, cfg: dict, work: tr
         "encoder_hidden_states", trt.float32, (-1, context_tokens, dit["cross_attention_input_dim"]))
     global_states = network.add_input(
         "global_hidden_states", trt.float32, (-1, 1, dit["global_states_input_dim"]))
-    model = _Denoiser(g, weights, dit, work)
+    model = _Denoiser(g, weights, dit)
 
     # GaussianFourierProjection(flip_sin_to_cos=True, log=False): [cos, sin] of t * w * 2 * pi.
     frequencies = np.asarray(weights["time_proj.weight"], dtype=np.float32)
@@ -162,8 +178,7 @@ def populate(network: trt.INetworkDefinition, weights: dict, cfg: dict, work: tr
     time_embedding = g.linear(g.silu(time_embedding), weights["timestep_proj.2.weight"],
                               weights["timestep_proj.2.bias"])
 
-    global_token = model.linear(g.silu(model.linear(global_states, "global_proj.0")), "global_proj.2",
-                                out=trt.float32)
+    global_token = model.linear(g.silu(model.linear(global_states, "global_proj.0")), "global_proj.2")
     global_token = g.add(global_token, g.reshape(time_embedding, (1, 1, dit["inner_dim"])))
     cross = model.linear(g.silu(model.linear(encoder_states, "cross_attention_proj.0")), "cross_attention_proj.2")
 
@@ -171,13 +186,13 @@ def populate(network: trt.INetworkDefinition, weights: dict, cfg: dict, work: tr
     frames_first = g.reshape(sample, None, first=(0, 2, 1))
     pre = np.asarray(weights["preprocess_conv.weight"], dtype=np.float32)[:, :, 0]
     frames_first = g.add(frames_first, g.linear(frames_first, pre))
-    hidden = model.linear(frames_first, "proj_in", out=trt.float32)
+    hidden = model.linear(frames_first, "proj_in")
     hidden = g.concat([global_token, hidden], axis=1)
 
     for index in range(dit["num_layers"]):
         hidden = model.block(hidden, cross, index)
 
-    out = model.linear(hidden, "proj_out", out=trt.float32)
+    out = model.linear(hidden, "proj_out")
     out = g.gather(out, np.arange(1, frames + 1), 1)  # drop the prepended global token
     post = np.asarray(weights["postprocess_conv.weight"], dtype=np.float32)[:, :, 0]
     out = g.add(out, g.linear(out, post))

@@ -17,14 +17,15 @@ Three TensorRT engines, built with the network API from the checkpoint's safeten
 | Section | Network | Precision |
 | --- | --- | --- |
 | `conditioner.plan` | T5 encoder, text projection, padding mask, start / end duration conditioners | FP32 always (runs once per prompt; T5 is prone to FP16 overflow) |
-| `transformer.plan` | `StableAudioDiTModel`, batch 1-2 (the guidance branches) | `fp32`, or `fp16`: FP16 projection / attention operands, projections accumulated in FP32 (FP16-rounded weights and FP16 activations multiplied as FP32 on TF32 tensor cores, which is exact; TensorRT's FP16 tactics may accumulate in FP16); residual stream, layer norms, rotary embedding, timestep embedding and the 1x1 pre / post convolutions in FP32 (without TF32 rounding) |
-| `vae_decoder.plan` | `AutoencoderOobleck` decoder, weight norm and Snake parameters folded | `fp32`, or `fp16`: FP16 activations, convolutions accumulated in FP32 like the denoiser's projections |
+| `transformer.plan` | `StableAudioDiTModel`, batch 1-2 (the guidance branches) | FP32 activations. For `fp16`, the denoiser splits both operands of each projection into FP16 components and accumulates the leading and cross products in FP32 |
+| `vae_decoder.plan` | `AutoencoderOobleck` decoder, weight norm and Snake parameters folded | `fp32`, or `fp16` with FP16 activations and FP32 convolution accumulation |
 
 plus `tokenizer.json` (the checkpoint's T5 tokenizer, used as is) and `runtime.json`
 (shapes, special token ids, duration range and the scheduler configuration).
 
-The FP16-rounded weights are stored as FP32 constants: the FP16 denoiser plan is 3.4 GB
-(2.1 GB with FP16 storage) and its matrix multiplies run at the TF32 rate.
+The FP16 denoiser stores the high and residual weight components as FP32 constants.
+TF32 tensor cores multiply these components exactly. Keeping the cross products reduces
+projection rounding error over the repeated denoising steps.
 
 ```bash
 trtmc build stabilityai/stable-audio-open-1.0 --revision f21265c1e2710b3bd2386596943f0007f55f802e \

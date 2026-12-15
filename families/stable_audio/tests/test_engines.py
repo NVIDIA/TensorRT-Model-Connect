@@ -74,19 +74,13 @@ def _run(plan: bytes, inputs: dict, outputs: list[str], torch) -> dict:
     return EngineRunner(plan)(inputs, outputs)
 
 
-def test_fp32_projections_stay_fp32_in_tf32_engines():
-    """FP16 engines enable TF32; their FP32-input projections must not be TF32-rounded.
-
-    The denoiser's 1x1 pre / post convolutions are such projections, at this shape. The
-    negative control is deterministic: the same product with TF32-rounded operands (NumPy)
-    is off by about 3e-4, so the 1e-6 bound rejects TF32 rounding. A graph that does not
-    know about TF32 is built too; whether TensorRT rounds it depends on its tactic choice,
-    so its error is only reported.
-    """
+def test_projection_residuals_in_tf32_engines():
+    """Check the direct FP32 and split projections at the denoiser's 1x1 convolution shape."""
     torch = pytest.importorskip("torch")
     trt = pytest.importorskip("tensorrt")
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")
+    from families.stable_audio.dit_builder import _SplitProjectionGraph
     from families.stable_audio.graph_ops import Graph
     from families.stable_audio.tests.trt_runner import EngineRunner
 
@@ -95,10 +89,10 @@ def test_fp32_projections_stay_fp32_in_tf32_engines():
     sample = generator.standard_normal((2, 1024, 64)).astype(np.float32)
     expected = sample.astype(np.float64) @ weight.T.astype(np.float64)
 
-    def error(tf32_engine: bool) -> float:
+    def error(make_graph) -> float:
         builder = trt.Builder(trt.Logger(trt.Logger.WARNING))
         network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-        graph = Graph(network, tf32_engine=tf32_engine)
+        graph = make_graph(network)
         out = graph.linear(network.add_input("x", trt.float32, sample.shape), weight)
         out.name = "y"
         network.mark_output(out)
@@ -110,8 +104,9 @@ def test_fp32_projections_stay_fp32_in_tf32_engines():
 
     emulated = _relative(_tf32(sample).astype(np.float64) @ _tf32(weight).T.astype(np.float64), expected)
     assert emulated > 1e-5, ("TF32 rounding must exceed the bound by far", emulated)
-    exact, unaware = error(True), error(False)
-    assert exact < 1e-6, {"fp32_path": exact, "tf32_emulated": emulated, "tf32_unaware_graph": unaware}
+    exact = error(lambda network: Graph(network, tf32_engine=True))
+    split = error(_SplitProjectionGraph)
+    assert max(exact, split) < 1e-6, {"fp32_path": exact, "split_path": split, "tf32_emulated": emulated}
 
 
 def test_conditioner_matches_encode_prompt_and_duration(stack):

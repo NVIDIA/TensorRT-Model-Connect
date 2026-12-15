@@ -42,9 +42,8 @@ def _compile(populate, *, verbose: bool, profile: dict | None = None, tf32: bool
     builder_config = builder.create_builder_config()
     builder_config.builder_optimization_level = 3
     if tf32:
-        # FP16 engines multiply FP16 operands as FP32 (Graph.linear / conv1d /
-        # conv_transpose1d): TF32 tensor cores form those products exactly and accumulate
-        # them in FP32.
+        # FP16 bundles use TF32 tensor cores to multiply FP16 components exactly with
+        # FP32 accumulation in denoiser projections and decoder convolutions.
         builder_config.set_flag(trt.BuilderFlag.TF32)
     else:
         # FP32 engines stay FP32 throughout.
