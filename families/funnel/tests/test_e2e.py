@@ -12,7 +12,6 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
-
 FAMILY = "funnel"
 TASKS = frozenset({"text_to_token_features"})
 MANIFEST = json.loads((Path(__file__).parent / "manifests/funnel.json").read_text())
@@ -49,6 +48,7 @@ def test_official_checkpoint_e2e(case_name, pytestconfig, tmp_path):
     import torch
     from transformers import FunnelModel
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_FUNNEL_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download

@@ -46,4 +46,13 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_kolors_pipeline PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME kolors_pipeline COMMAND test_kolors_pipeline)
   set_tests_properties(kolors_pipeline PROPERTIES LABELS "cpu")
+
+  add_executable(test_kolors_sdk_cpp
+    ${PROJECT_SOURCE_DIR}/families/kolors/tests/sdk_consumer.cpp
+  )
+  target_link_libraries(test_kolors_sdk_cpp PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  target_compile_options(test_kolors_sdk_cpp PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  set_target_properties(test_kolors_sdk_cpp PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
 endif()

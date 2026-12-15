@@ -12,7 +12,6 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
-
 FAMILY = "groupvit"
 TASKS = frozenset({"text_to_token_features"})
 MANIFEST = json.loads((Path(__file__).parent / "manifests/groupvit.json").read_text())
