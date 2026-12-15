@@ -399,12 +399,13 @@ International license:
 - `families/vibevoice_acoustic_tokenizer/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/voxtral/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/voxtral_realtime/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/wav2vec2_bert/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/wavlm/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/whisper/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 
-`families/wavlm/tests/data/librispeech-test-clean-6930-75918-0003.txt` is the
-utterance's transcript from the same LibriSpeech release.
+The matching `.txt` files in `families/voxtral_realtime/tests/data/` and
+`families/wavlm/tests/data/` hold the utterance's transcript from the same LibriSpeech release.
 
 LibriSpeech was prepared by Vassil Panayotov with the assistance of Daniel Povey
 and is derived from LibriVox public-domain audiobooks.
