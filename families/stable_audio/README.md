@@ -95,16 +95,13 @@ consumers, and runs the official diffusers pipeline with the native initial late
 step noise replayed into it. Each case checks the prompt token ids against the official
 tokenizer and these numeric criteria (relative L2):
 
-- waveform: FP32 bundles within 1e-2 of the official FP32 audio (the official pipeline
-  itself moves by about 1e-3 when only its attention kernel changes); FP16 bundles no
-  further from it than the official FP16 run with the same noise, and never beyond 0.5;
-- teacher forced, each engine of the bundle on the recorded inputs of the official FP32
-  run: the conditioning engine on every encoded prompt within 1e-4; the denoiser on
-  every denoiser call, FP32 within 1e-4 per call, FP16 within 1.25 times the official
-  FP16 denoiser's error on the same inputs; the decoder on the final latents, FP32
-  within 1e-4, FP16 within 1.25 times the official FP16 decoder's error. A whole
-  trajectory amplifies precision noise about a hundredfold (guidance multiplies the
-  branch difference every step), so these are the sharp criteria.
+- Waveform error against the official FP32 audio has a limit of 1e-2 for FP32 bundles.
+  For FP16 bundles, the limit is the larger of 1e-2 and the official FP16 run's error
+  with the same noise, capped at 0.5.
+- Each engine is compared on inputs recorded from the official FP32 run. The conditioner
+  limit is 1e-4 for each encoded prompt. The FP32 denoiser and decoder limits are 1e-4
+  per denoiser call and on the final latents, respectively. For FP16, each limit is the
+  larger of 1e-3 and 1.25 times the corresponding official FP16 error on the same inputs.
 
 | Manifest | Checkpoint | Precision |
 | --- | --- | --- |
