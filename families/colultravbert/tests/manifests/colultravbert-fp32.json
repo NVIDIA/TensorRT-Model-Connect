@@ -1,0 +1,24 @@
+{
+  "name": "colultravbert-fp32",
+  "family": "colultravbert",
+  "task": "text_image_to_relevance",
+  "hf_id": "athrael-soju/ColUltraVBERT",
+  "hf_revision": "486d2f2f1cf9b1cb23b250b0a04dc43a38971e80",
+  "bundle": "colultravbert.bundle",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "colultravbert-revenue",
+      "query": "What is the quarterly revenue?",
+      "fixture": "revenue.png",
+      "premerge": true
+    },
+    {
+      "name": "colultravbert-landmarks",
+      "query": "Where is the library on the map?",
+      "fixture": "map.png",
+      "premerge": true
+    }
+  ]
+}
