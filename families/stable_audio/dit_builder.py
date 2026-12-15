@@ -60,6 +60,8 @@ def _expand_kv(weight: np.ndarray, kv_heads: int, heads: int, head_dim: int) -> 
 class _SplitProjectionGraph(Graph):
     """Use FP16 components for linear operands in the TF32-enabled denoiser."""
 
+    _COMPONENT_LIMIT = 32768.0
+
     def _component(self, tensor: trt.ITensor) -> trt.ITensor:
         return self.cast(self.cast(tensor, trt.float16), trt.float32)
 
@@ -69,20 +71,35 @@ class _SplitProjectionGraph(Graph):
         # residuals of x and W. The residual product is second order. Each component
         # is exactly representable in TF32 and each matmul accumulates in FP32.
         source = self.cast(tensor, trt.float32)
+        rank = len(source.shape)
+        # Scale per input vector and per weight row so an otherwise finite FP32
+        # operand cannot overflow either FP16 component. Ordinary operands use scale 1.
+        magnitude = self.network.add_reduce(
+            self.unary(source, trt.UnaryOperation.ABS), trt.ReduceOperation.MAX, 1 << (rank - 1), True,
+        ).get_output(0)
+        source_scale = self.maximum(self.mul(magnitude, self.scalar(1.0 / self._COMPONENT_LIMIT, source)),
+                                    self.scalar(1.0, source))
+        source = self.div(source, source_scale)
         source_high = self._component(source)
         source_low = self._component(self.sub(source, source_high))
         weight = np.asarray(weight, dtype=np.float32)
+        if not np.isfinite(weight).all():
+            raise ValueError("stable_audio denoiser projection weights must be finite")
+        weight_scale = np.maximum(np.max(np.abs(weight), axis=1, keepdims=True) / self._COMPONENT_LIMIT, 1.0)
+        weight = weight / weight_scale
         weight_high = weight.astype(np.float16).astype(np.float32)
         weight_low = (weight - weight_high).astype(np.float16).astype(np.float32)
-        rank = len(source.shape)
         shape = (1,) * (rank - 2) + weight.T.shape
         high = self.constant(weight_high.T, trt.float32, shape=shape)
         low = self.constant(weight_low.T, trt.float32, shape=shape)
         result = self.add(self.matmul(source_high, high), self.matmul(source_low, high))
         result = self.add(result, self.matmul(source_high, low))
+        row_shape = (1,) * (rank - 1) + (weight.shape[0],)
+        if np.any(weight_scale != 1.0):
+            result = self.mul(result, self.constant(weight_scale, trt.float32, shape=row_shape))
+        result = self.mul(result, source_scale)
         if bias is not None:
-            bias_shape = (1,) * (rank - 1) + (weight.shape[0],)
-            result = self.add(result, self.constant(bias, trt.float32, shape=bias_shape))
+            result = self.add(result, self.constant(bias, trt.float32, shape=row_shape))
         return self.cast(result, tensor.dtype if out_dtype is None else out_dtype)
 
 

@@ -20,6 +20,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from families.stable_audio.tests.test_e2e import _reference_precision, relative_l2 as _relative
+
 T5_REVISION = "a9723ea7f1b39c1eae772870f3b547bf6ef7e6c1"
 
 
@@ -28,12 +30,6 @@ def _tf32(values) -> np.ndarray:
     bits = np.asarray(values, dtype=np.float32).view(np.uint32).astype(np.uint64)
     bits = (bits + ((bits >> 13) & 1) + 0xFFF) & ~np.uint64(0x1FFF)
     return bits.astype(np.uint32).view(np.float32)
-
-
-def _relative(actual, expected) -> float:
-    actual = np.asarray(actual, dtype=np.float64)
-    expected = np.asarray(expected, dtype=np.float64)
-    return float(np.linalg.norm(actual - expected) / max(np.linalg.norm(expected), 1e-30))
 
 
 @pytest.fixture(scope="module")
@@ -60,11 +56,10 @@ def stack(tmp_path_factory):
     model_dir = root / checkpoint_name("tiny", 0)
     if not is_current(model_dir, size="tiny", seed=0, t5_revision=T5_REVISION):
         write_random_checkpoint(model_dir, size="tiny", seed=0, t5_revision=T5_REVISION)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    pipeline = StableAudioPipeline.from_pretrained(model_dir, torch_dtype=torch.float32).to("cuda")
-    restore_t5_layer_norm(pipeline.text_encoder)
-    return torch, pipeline, model_dir, config_module.resolve(model_dir)
+    with _reference_precision():
+        pipeline = StableAudioPipeline.from_pretrained(model_dir, torch_dtype=torch.float32).to("cuda")
+        restore_t5_layer_norm(pipeline.text_encoder)
+        yield torch, pipeline, model_dir, config_module.resolve(model_dir)
 
 
 def _run(plan: bytes, inputs: dict, outputs: list[str], torch) -> dict:
@@ -74,7 +69,8 @@ def _run(plan: bytes, inputs: dict, outputs: list[str], torch) -> dict:
     return EngineRunner(plan)(inputs, outputs)
 
 
-def test_projection_residuals_in_tf32_engines():
+@pytest.mark.parametrize("magnitude", [1.0, 1e6])
+def test_projection_residuals_in_tf32_engines(magnitude):
     """Check the direct FP32 and split projections at the denoiser's 1x1 convolution shape."""
     torch = pytest.importorskip("torch")
     trt = pytest.importorskip("tensorrt")
@@ -85,8 +81,8 @@ def test_projection_residuals_in_tf32_engines():
     from families.stable_audio.tests.trt_runner import EngineRunner
 
     generator = np.random.default_rng(0)
-    weight = (generator.standard_normal((64, 64)) / 8.0).astype(np.float32)
-    sample = generator.standard_normal((2, 1024, 64)).astype(np.float32)
+    weight = (generator.standard_normal((64, 64)) * (magnitude / 8.0)).astype(np.float32)
+    sample = (generator.standard_normal((2, 1024, 64)) * magnitude).astype(np.float32)
     expected = sample.astype(np.float64) @ weight.T.astype(np.float64)
 
     def error(make_graph) -> float:
