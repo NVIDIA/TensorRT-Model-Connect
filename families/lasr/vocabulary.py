@@ -175,6 +175,17 @@ def _content(value, where: str) -> str:
     return str(value)
 
 
+def _deserialize_shadowed(value: object, where: str) -> object:
+    """Recursively validate tagged AddedToken objects inside a shadowed entry, matching Transformers 5.2.0."""
+    if isinstance(value, dict):
+        if value.get("__type") == "AddedToken":
+            return _content(value, where)
+        return {k: _deserialize_shadowed(v, where) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_deserialize_shadowed(v, where) for v in value]
+    return value
+
+
 def _extra_id_index(token: str) -> int | None:
     if not token.startswith("<extra_id_") or not token.endswith(">"):
         return None
@@ -329,6 +340,12 @@ def _resolve_special_state(config: dict, legacy: dict | None,
         elif key in ("extra_special_tokens", "additional_special_tokens") and value is not None:
             if not isinstance(value, (list, dict)):
                 raise ValueError(f"lasr {key} must be a list or object, not {value!r}")
+            if key == "additional_special_tokens" and isinstance(value, list) and explicit_extra_present:
+                # Shadowed legacy additional_special_tokens is validated by LasrTokenizer's constructor
+                # but does not override an explicit extra_special_tokens field (list or null) in Transformers 5.2.0.
+                for item in value:
+                    legacy_additional_tokens.append(str(_deserialize_shadowed(item, key)))
+                continue
             items = list(value.values()) if isinstance(value, dict) else value
             tokens = [_content(item, key) for item in items]
             special_tokens = (
@@ -338,10 +355,6 @@ def _resolve_special_state(config: dict, legacy: dict | None,
             )
             if key == "additional_special_tokens" and isinstance(value, list):
                 legacy_additional_tokens.extend(tokens)
-                # Shadowed legacy additional_special_tokens is validated by LasrTokenizer's constructor
-                # but does not override an explicit extra_special_tokens field (list or null) in Transformers 5.2.0.
-                if explicit_extra_present:
-                    continue
             registered_extra.update(special_tokens)
         elif key not in _NAMED_SPECIAL and key.endswith("_token") and _is_token(value):
             _content(value, key)
@@ -572,6 +585,9 @@ def _check_against_library(library, vocabulary: Vocabulary, by_id: dict[int, str
 
 def read_vocabulary(model_dir: Path, vocab_size: int, blank_id: int) -> Vocabulary:
     """Build and verify one decoding entry per CTC logit index [0, vocab_size)."""
+    vocab_size = _strict_int(vocab_size, "vocab_size")
+    if vocab_size <= 0:
+        raise ValueError(f"lasr vocab_size must be positive, got {vocab_size}")
     tokenizer = _tokenizer(model_dir)
     library = _library(model_dir)
     by_id, _, special = _token_table(tokenizer)

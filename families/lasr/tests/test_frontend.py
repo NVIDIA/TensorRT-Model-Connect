@@ -157,8 +157,12 @@ def test_e2e_wav_reader_rejects_truncated_riff_and_missing_odd_chunk_pad(tmp_pat
     body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body + data_chunk + odd_chunk
     odd_pad_outside = tmp_path / "odd_pad_outside_riff.wav"
     odd_pad_outside.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body + b"\x00")
+    reads_by_path[odd_pad_outside] = []
     with pytest.raises(ValueError, match="truncated WAV chunk"):
         _read_wav(odd_pad_outside)
+    odd_riff_end = 8 + len(body)
+    assert reads_by_path[odd_pad_outside] and (48, 8, 8) in reads_by_path[odd_pad_outside]
+    assert all(off + req <= odd_riff_end and off + got <= 56 for off, req, got in reads_by_path[odd_pad_outside])
 
     # Trailing partial chunk header inside the declared RIFF extent must be rejected.
     body_partial = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body + data_chunk + b"JUNK"
@@ -175,6 +179,9 @@ def test_e2e_wav_reader_rejects_truncated_riff_and_missing_odd_chunk_pad(tmp_pat
         + b"JUNK"
         + struct.pack("<I", 64)
         + (b"\x55" * 64)
+        + b"JUNK"
+        + struct.pack("<I", 3)
+        + b"abc\x00"
         + b"fmt "
         + struct.pack("<I", len(fmt_body))
         + fmt_body
@@ -188,7 +195,10 @@ def test_e2e_wav_reader_rejects_truncated_riff_and_missing_odd_chunk_pad(tmp_pat
     assert np.allclose(ancillary_samples[:, 0], [0.5, -0.5], atol=1e-6)
     assert reads_by_path[ancillary_wav]
     assert all(0 < req <= 16 for _, req, _ in reads_by_path[ancillary_wav])
-    assert all(off + got <= 20 or off >= 84 for off, _, got in reads_by_path[ancillary_wav])
+    assert all(
+        off + got <= 20 or (84 <= off and off + got <= 92) or off >= 96
+        for off, _, got in reads_by_path[ancillary_wav]
+    )
 
     oversized_body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body + b"data" + struct.pack("<I", 64) + (b"\x00" * 64)
     oversized = tmp_path / "oversized.wav"
@@ -208,8 +218,12 @@ def test_e2e_wav_reader_rejects_truncated_riff_and_missing_odd_chunk_pad(tmp_pat
     dup_body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body + data_chunk + data_chunk
     dup_wav = tmp_path / "dup_data.wav"
     dup_wav.write_bytes(b"RIFF" + struct.pack("<I", len(dup_body)) + dup_body)
+    reads_by_path[dup_wav] = []
     with pytest.raises(ValueError, match="duplicate WAV data chunk"):
         _read_wav(dup_wav)
+    assert reads_by_path[dup_wav]
+    assert (44, 4, 4) in reads_by_path[dup_wav] and (48, 8, 8) in reads_by_path[dup_wav]
+    assert all(off + got <= 56 for off, _, got in reads_by_path[dup_wav])
 
     reads_by_path[valid] = []
     saved_riff_limit = e2e_mod.MAX_WAV_RIFF_BYTES

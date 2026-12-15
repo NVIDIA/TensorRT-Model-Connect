@@ -346,7 +346,9 @@ def test_rejects_bad_version_decoder_and_conflicting_added_tokens(tmp_path: Path
     with pytest.raises(NotImplementedError, match="clean_up_tokenization_spaces"):
         read_vocabulary(d_cleanup, vocab_size=9, blank_id=0)
 
-    # Shadowed legacy additional_special_tokens=['s'] with explicit extra_special_tokens=[] and extra_ids=0 is ignored.
+    # Shadowed legacy additional_special_tokens=['s'] with explicit extra_special_tokens=[] and extra_ids=0 is ignored,
+    # including untagged dicts that do not register tokens, while active legacy lists still reject untagged dicts
+    # and shadowed sentinel-count mismatches or malformed tagged AddedToken entries are still rejected.
     d_shadowed_legacy = tmp_path / "shadowed_legacy_additional"
     d_shadowed_legacy.mkdir()
     _write_unigram_tokenizer(
@@ -354,7 +356,7 @@ def test_rejects_bad_version_decoder_and_conflicting_added_tokens(tmp_path: Path
         tok_cfg={"tokenizer_class": "LasrTokenizer", "pad_token": "<epsilon>", "extra_ids": 0, "extra_special_tokens": []},
     )
     (d_shadowed_legacy / "special_tokens_map.json").write_text(
-        json.dumps({"additional_special_tokens": ["s"]}), encoding="utf-8")
+        json.dumps({"additional_special_tokens": ["s", {"content": "s"}]}), encoding="utf-8")
     assert len(read_vocabulary(d_shadowed_legacy, vocab_size=9, blank_id=0).entries) == 9
     try:
         from transformers import LasrTokenizer
@@ -362,6 +364,71 @@ def test_rejects_bad_version_decoder_and_conflicting_added_tokens(tmp_path: Path
         assert "s" not in LasrTokenizer.from_pretrained(str(d_shadowed_legacy)).all_special_tokens
     except ImportError:
         pass
+
+    d_shadowed_mismatch = tmp_path / "shadowed_legacy_mismatch"
+    d_shadowed_mismatch.mkdir()
+    _write_unigram_tokenizer(
+        d_shadowed_mismatch,
+        tok_cfg={"tokenizer_class": "LasrTokenizer", "pad_token": "<epsilon>", "extra_ids": 2, "extra_special_tokens": []},
+    )
+    (d_shadowed_mismatch / "special_tokens_map.json").write_text(
+        json.dumps({"additional_special_tokens": [{"content": "<extra_id_0>"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="declares 1 <extra_id_\\*> tokens"):
+        read_vocabulary(d_shadowed_mismatch, vocab_size=9, blank_id=0)
+
+    d_shadowed_bad_tagged = tmp_path / "shadowed_legacy_bad_tagged"
+    d_shadowed_bad_tagged.mkdir()
+    _write_unigram_tokenizer(
+        d_shadowed_bad_tagged,
+        tok_cfg={"tokenizer_class": "LasrTokenizer", "pad_token": "<epsilon>", "extra_ids": 0, "extra_special_tokens": []},
+    )
+    (d_shadowed_bad_tagged / "special_tokens_map.json").write_text(
+        json.dumps({"additional_special_tokens": [{"__type": "AddedToken", "content": "s", "lstrip": 123}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="must be a boolean"):
+        read_vocabulary(d_shadowed_bad_tagged, vocab_size=9, blank_id=0)
+
+    d_shadowed_nested_valid = tmp_path / "shadowed_legacy_nested_valid"
+    d_shadowed_nested_valid.mkdir()
+    _write_unigram_tokenizer(
+        d_shadowed_nested_valid,
+        tok_cfg={"tokenizer_class": "LasrTokenizer", "pad_token": "<epsilon>", "extra_ids": 0, "extra_special_tokens": []},
+    )
+    (d_shadowed_nested_valid / "special_tokens_map.json").write_text(
+        json.dumps({"additional_special_tokens": [{"token": {"__type": "AddedToken", "content": "s"}}]}),
+        encoding="utf-8",
+    )
+    assert len(read_vocabulary(d_shadowed_nested_valid, vocab_size=9, blank_id=0).entries) == 9
+
+    d_shadowed_nested_bad_tagged = tmp_path / "shadowed_legacy_nested_bad_tagged"
+    d_shadowed_nested_bad_tagged.mkdir()
+    _write_unigram_tokenizer(
+        d_shadowed_nested_bad_tagged,
+        tok_cfg={"tokenizer_class": "LasrTokenizer", "pad_token": "<epsilon>", "extra_ids": 0, "extra_special_tokens": []},
+    )
+    (d_shadowed_nested_bad_tagged / "special_tokens_map.json").write_text(
+        json.dumps({"additional_special_tokens": [{"token": {"__type": "AddedToken", "content": 123}}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"is not a valid token: 123"):
+        read_vocabulary(d_shadowed_nested_bad_tagged, vocab_size=9, blank_id=0)
+
+    with pytest.raises(TypeError, match="vocab_size must be an integer, not bool"):
+        read_vocabulary(d_shadowed_nested_valid, vocab_size=True, blank_id=0)
+    with pytest.raises(ValueError, match="vocab_size must be positive"):
+        read_vocabulary(d_shadowed_nested_valid, vocab_size=0, blank_id=0)
+
+    d_active_untagged = tmp_path / "active_legacy_untagged"
+    d_active_untagged.mkdir()
+    _write_unigram_tokenizer(
+        d_active_untagged,
+        tok_cfg={"tokenizer_class": "LasrTokenizer", "pad_token": "<epsilon>", "extra_ids": 0},
+    )
+    (d_active_untagged / "special_tokens_map.json").write_text(
+        json.dumps({"additional_special_tokens": [{"content": "s"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="is not a valid token"):
+        read_vocabulary(d_active_untagged, vocab_size=9, blank_id=0)
 
     # Named special token overridden by extra_special_tokens dict replaces the old value.
     d_named_override = tmp_path / "named_token_override"
