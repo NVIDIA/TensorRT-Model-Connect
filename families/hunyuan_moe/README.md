@@ -43,10 +43,12 @@ the checkpoint, staged plans and final bundle.
 
 The reference is the built-in `HunYuanMoEV1ForCausalLM` in Transformers 5.19.0,
 with eager attention and the checkpoint's disabled token-dropping configuration.
-Tests cover raw BF16 decoder and head outputs, exact selected expert IDs, FP32
-routing, multilingual tokenization and chat formatting, and exact full-model
-generated token IDs and text through the public Task and CLI. They also check
-repeated requests and recovery after invalid requests.
+The math check asserts BF16 attention, decoder and head outputs, exact selected
+expert IDs and FP32 routing. Its intermediate attention-boundary differences
+are diagnostic. The native Task checks exact generated token IDs and text for
+all manifest requests, including multilingual tokenization, chat formatting,
+repeated requests and recovery after invalid requests. The CLI checks the first
+raw manifest prompt against the same reference.
 
 ```bash
 PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
@@ -54,7 +56,11 @@ PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
 ```
 
 Set `TRTMC_HUNYUAN_MOE_MODEL_DIR` to the pinned checkpoint,
-`TRTMC_RUNTIME_ROOT` to the native build and `TRTMC_BINARY` to its `trtmc`.
+`TRTMC_RUNTIME_ROOT` to the runtime libraries, and `TRTMC_BINARY` to the
+`trtmc` executable. Set `TRTMC_NATIVE_BUILD_DIR` to the configured CMake
+build directory for the two native test helpers. Local builds that store the
+runtime libraries and helpers in the same build directory can use
+`TRTMC_RUNTIME_ROOT` for both.
 The original reference can use Accelerate CPU offload. The published custom-code
 implementation and other library versions are not claimed equivalent by this
 profile. Other checkpoints and precisions require separate qualification.

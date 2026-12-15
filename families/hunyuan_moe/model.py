@@ -74,8 +74,6 @@ def weights_for(root, prefixes):
 
 
 def build(request, writer):
-    from transformers import AutoTokenizer
-
     if request.dynamic_kv_cache:
         raise NotImplementedError("hunyuan_moe does not support dynamic_kv_cache")
     if request.task != "text_generation" or request.precision != "bf16" or request.backend != "trt":
@@ -146,6 +144,8 @@ def build(request, writer):
     )
     if any(c.get(k) != v for k, v in expected.items()):
         raise ValueError("hunyuan_moe requires the published Hunyuan-A13B-Instruct topology")
+    from transformers import AutoTokenizer
+
     tokenizer = AutoTokenizer.from_pretrained(root, trust_remote_code=False, local_files_only=True)
     description = json.loads(tokenizer.backend_tokenizer.to_str())
     if (
