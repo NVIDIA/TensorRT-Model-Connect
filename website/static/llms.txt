@@ -11,7 +11,7 @@ Repository: https://github.com/NVIDIA/TensorRT-Model-Connect
 - [Get Started](https://nvidia.github.io/TensorRT-Model-Connect/getting-started/overview)
 - [Quick Start](https://nvidia.github.io/TensorRT-Model-Connect/getting-started/quick-start)
 - [Models and Recipes](https://nvidia.github.io/TensorRT-Model-Connect/models-recipes/overview)
-- [CLI Commands](https://nvidia.github.io/TensorRT-Model-Connect/models-recipes/overview?view=commands)
+- [CLI Commands](https://nvidia.github.io/TensorRT-Model-Connect/models-recipes/commands)
 - [User Guides](https://nvidia.github.io/TensorRT-Model-Connect/user-guides/overview)
 - [Tutorials](https://nvidia.github.io/TensorRT-Model-Connect/learning-path)
 - [Case Studies](https://nvidia.github.io/TensorRT-Model-Connect/tutorials/case-studies)

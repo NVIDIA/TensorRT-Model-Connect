@@ -7,5 +7,8 @@
       "args": "--frame frame-01.png --frame frame-02.png --prompt \"What moves?\"",
       "note": "Pass PNG or JPEG frames in presentation order."
     }
-  ]
+  ],
+  "illustration": {
+    "images_text_to_text": "ocr"
+  }
 }

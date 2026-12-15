@@ -3,5 +3,6 @@
     "Read a departure time",
     "--image ticket.png --prompt \"Question answering. When does the train leave?\" --set 'ocr_words_json=[[\"Lisbon\",[90,300,550,440]],[\"09:30\",[95,500,520,640]]]'",
     "Replace the image and recognized words together. The boxes use coordinates normalized to the 0–1000 range."
-  ]
+  ],
+  "illustration": "doc-question"
 }

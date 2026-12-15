@@ -88,8 +88,8 @@ const shared = {
   'predict-structure': [
     'Scientific',
     'Predict a structure',
-    '--input protein.fasta --output prediction.cif',
-    'Use the input format required by the structure model.',
+    '--input request.json --output prediction.cif',
+    'Use a JSON request accepted by the selected bundle. For models that require a prepared request, run the preparation step in the recipe and pass its .b2rq file.',
   ],
   disparity: [
     'Vision',

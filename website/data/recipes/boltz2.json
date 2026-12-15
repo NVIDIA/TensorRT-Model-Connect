@@ -11,5 +11,11 @@
     "Run the prepared request",
     "--input request.b2rq --output prediction.cif",
     "Read the prediction from the output file."
-  ]
+  ],
+  "cards": {
+    "boltz-community/boltz-2": {
+      "title": "Boltz-2",
+      "rank": 8
+    }
+  }
 }

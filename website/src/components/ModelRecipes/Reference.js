@@ -6,15 +6,14 @@ import React, {useState} from 'react';
 import {ArrowRight, ChevronDown} from 'lucide-react';
 import {commands, families, matchText, recipePath, recipeTasks, taskLabel, tasks, unique} from './data';
 import {Code, Empty, Jump, Repo, SearchBox, useRoute} from './ui';
-import {ArgumentTable, argName, describe} from './Options';
+import {ArgumentTable, matchesArgument} from './Options';
 
 function pythonBuild(r) {
   const fields = [
     ['family', r.family],
     ['task', r.task],
     ...Object.entries(r.build).filter(
-      ([key]) =>
-        !['task', 'variant', 'pi05_policy_config', 'fp32_layers'].includes(key) && !r.omit?.includes(key),
+      ([key]) => !['task', 'fp32_layers'].includes(key) && !r.omit?.includes(key),
     ),
   ];
   const values = fields.map(
@@ -49,7 +48,8 @@ export function SdkSnippet({r, name}) {
 function Interface({r, name, examples, optional}) {
   const task = tasks[name];
   const sdk = task?.sdk;
-  const legacy = task?.legacy;
+  const native = families[r.family].nativeInterface;
+  const legacy = native?.task === name ? native : task?.legacy;
   const binder = families[r.family].bindings[name];
   const more = examples.filter((api) => api.task === name);
   const id = 'api-' + name;
@@ -105,6 +105,11 @@ function Interface({r, name, examples, optional}) {
               language="cpp"
               name={legacy.name + ' signature'}
             />
+          )}
+          {legacy.exampleSource && (
+            <p>
+              {legacy.note} <Repo path={legacy.exampleSource}>Native example</Repo>
+            </p>
           )}
         </>
       )}
@@ -184,7 +189,7 @@ export function Interfaces({r}) {
           Use the model directory for this revision. The Python builder writes a bundle for the selected
           task and device.
         </p>
-        {!r.build.variant && !r.build.pi05_policy_config && !r.needsEdge && (
+        {r.showPythonBuild && (
           <Code language="python" name="Python build example" syntax={pythonBuild(r)} />
         )}
         <Jump to="/api/python-builder">
@@ -207,9 +212,7 @@ export function Parameters({r, controls}) {
   const results = controls
     .filter((c) => matchText([c.name, c.accepted, c.type, c.scope].join(' '), query))
     .sort((a, b) => Number(a.accepted.startsWith('Omit')) - Number(b.accepted.startsWith('Omit')));
-  const cmds = sections.filter((id) =>
-    commands[id].args.some((arg) => matchText(id + ' ' + argName(arg) + ' ' + describe(arg), query)),
-  );
+  const cmds = sections.filter((id) => commands[id].args.some((arg) => matchesArgument(id, arg, query)));
   return (
     <section>
       <div className="mh-panel-title">
@@ -297,12 +300,7 @@ export function Parameters({r, controls}) {
                   {id}
                   <ChevronDown size={17} />
                 </summary>
-                <ArgumentTable
-                  id={id}
-                  syntax={step.syntax}
-                  controls={controls}
-                  initialQuery={id.includes(query) ? '' : query}
-                />
+                <ArgumentTable id={id} syntax={step.syntax} controls={controls} initialQuery={query} />
               </details>
             );
           })}

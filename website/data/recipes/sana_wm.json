@@ -1,7 +1,38 @@
 {
+  "profiles": {
+    "sana-wm-bidirectional": {
+      "exampleFor": "trtmc generate-world"
+    }
+  },
   "run": [
     "Generate a world sequence",
-    "--image first.png --prompt \"Move the camera forward\" --action camera.f32 --intrinsics intrinsics.f32 --num-frames 321 --output frames",
-    "Supply the camera motion and intrinsics arrays for this fixed 321-frame profile."
+    "--image first.png --prompt \"Move the camera forward\" --action w-80,jw-40,w-40,lw-60,w-100 --intrinsics intrinsics.f32 --num-frames 321 --output frames",
+    "Each motion segment pairs control keys with a duration. These 320 steps follow the first frame. Supply raw float32 camera intrinsics in fx, fy, cx, cy order."
+  ],
+  "controls": [
+    {
+      "name": "--action",
+      "scope": "Inference",
+      "type": "string",
+      "default": "Required",
+      "accepted": "Separate key-duration pairs with commas. Use positive integer durations that add up to the frame count minus one.",
+      "source": "families/sana_wm/runtime/pipeline.cpp#L234-L296"
+    },
+    {
+      "name": "--intrinsics",
+      "scope": "Inference",
+      "type": "float32 file",
+      "default": "Required",
+      "accepted": "Supply four values (fx, fy, cx, cy), a row-major 3 × 3 matrix, or one row-major 3 × 3 matrix per frame.",
+      "source": "families/sana_wm/runtime/pipeline.cpp#L3335-L3358"
+    },
+    {
+      "name": "--num-frames",
+      "scope": "Inference",
+      "type": "integer",
+      "default": "Required",
+      "accepted": "Use the frame count selected at build time. This recipe builds 321 frames.",
+      "source": "families/sana_wm/runtime/pipeline.cpp#L1433-L1447"
+    }
   ]
 }

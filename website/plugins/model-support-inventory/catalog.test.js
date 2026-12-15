@@ -126,3 +126,42 @@ test('case studies stay in Tutorials and link back to a family reference', () =>
     }
   }
 });
+
+test('family documentation points to the right checkpoint and source revision', () => {
+  const lengths = new Map();
+  function checkSource(ref) {
+    const [file, anchor] = ref.split('#');
+    if (!lengths.has(file)) {
+      const content = fs.readFileSync(path.join(root, file), 'utf8');
+      lengths.set(file, content.trimEnd().split('\n').length);
+    }
+    if (!anchor) return;
+    assert.match(anchor, /^L\d+(?:-L\d+)?$/, ref);
+    const [first, last = first] = anchor.split('-').map((s) => Number(s.slice(1)));
+    assert.ok(first > 0 && first <= last && last <= lengths.get(file), ref);
+  }
+  for (const [family, info] of Object.entries(catalog.families)) {
+    for (const [id, card] of Object.entries(info.cards || {})) {
+      const matches = catalog.recipes.filter((r) => r.model === id && r.family === family);
+      assert.ok(matches.length, id);
+      if (card.preferred)
+        assert.ok(
+          matches.some((r) => r.name === card.preferred),
+          card.preferred,
+        );
+    }
+    for (const entry of [...info.controls, ...info.fields, ...info.apis]) checkSource(entry.source);
+    if (info.nativeInterface) {
+      checkSource(info.nativeInterface.header);
+      checkSource(info.nativeInterface.exampleSource);
+      const own = catalog.recipes.filter(
+        (r) => r.family === family && r.task === info.nativeInterface.task,
+      );
+      assert.ok(own.length, family);
+      for (const recipe of own) {
+        const shared = recipe.runs.some((s) => s.task === recipe.task && catalog.commands[s.id]?.native);
+        assert.equal(shared, false, recipe.name);
+      }
+    }
+  }
+});

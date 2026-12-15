@@ -9,8 +9,6 @@ const execFile = promisify(require('node:child_process').execFile);
 const {shared, commandTools, nativeVariations} = require('./command-examples');
 const {exampleFor, captions} = require('./task-previews');
 const signatures = require('../../data/task-signatures.json');
-const studies = require('../../data/recipe-case-studies.json');
-const overrides = require('../../data/illustration-overrides.json');
 const diagramText = require('../../data/task-preview-alt.json');
 
 async function getRevision(root) {
@@ -43,8 +41,6 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
     'fp32_layers',
     'dynamic_kv_cache',
     'backend',
-    'variant',
-    'pi05_policy_config',
   ];
   const sharedCli = 'apps/cli/cli.cpp';
   const buildCli = 'core/builder/tensorrt_model_connect/build_cli.py';
@@ -133,7 +129,6 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
   for (const [family, meta] of Object.entries(contracts.families)) {
     const examples = 'website/data/recipes/' + family + '.json';
     const guide = fs.existsSync(path.join(root, examples)) ? read(examples) : {};
-    guide.illustration = overrides[family];
     // Until a recipe supplies an invocation, show the family's own help and arguments.
     for (const d of meta.declarations) {
       const id = 'trtmc ' + family + ' ' + d.name;
@@ -172,7 +167,10 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
       controls: [...ownerControls, ...choices, ...inherited],
       fields: meta.fields.filter((field) => !documented.has(field.name)),
       apis: guide.apis || [],
-      studies: studies[family] || [],
+      studies: guide.studies || [],
+      cards: guide.cards,
+      localTitle: guide.localTitle,
+      nativeInterface: guide.nativeInterface,
       guide,
       owner: meta.declarations.map((cmd) => 'trtmc ' + family + ' ' + cmd.name),
     };
@@ -240,7 +238,7 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
       }
     }
     const values = {family: m.family, revision, source_revision: revision, ...m.build, output: m.bundle};
-    for (const key of ['revision', 'source_revision', 'family', ...properties, 'output']) {
+    for (const key of ['revision', 'source_revision', 'family', ...Object.keys(m.build), 'output']) {
       const spec = args.find((a) => a.name === key || (key === 'fp32_layers' && a.name === 'fp32_layer'));
       const value = values[key];
       if (
@@ -304,8 +302,9 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
     const family = families[raw.family];
     const guide = family.guide;
     const overrides = guide.profiles?.[name] || {};
+    const cliFields = (guide.cliBuildFields || []).filter((key) => raw[key] != null);
     const build = Object.fromEntries(
-      properties.filter((key) => raw[key] !== undefined).map((key) => [key, raw[key]]),
+      [...properties, ...cliFields].filter((key) => raw[key] !== undefined).map((key) => [key, raw[key]]),
     );
     const m = {...raw, build, sourcePath: profile.sourcePath};
     const model = overrides.model || raw.hf_id || guide.local || './checkpoint';
@@ -328,6 +327,8 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
     const runs = matching.map(toStep);
     if (runs.length === 0) {
       for (const task of profile.tasks) {
+        // A family can own a distinct native interface for the same task ID.
+        if (guide.nativeInterface?.task === task) continue;
         for (const verb of executionNames(task, profile.videoNumFrames))
           runs.push(sharedStep(m, task, verb, guide));
       }
@@ -377,6 +378,7 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
       runs,
       optional,
       needsEdge: !!m.require_edge_llm,
+      showPythonBuild: !m.require_edge_llm && cliFields.length === 0,
       omit: overrides.omit,
     };
     recipe.preview = exampleFor(recipe, guide);
@@ -384,7 +386,7 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
       if (!step.id) continue;
       const cmd = commands[step.id];
       if (!cmd) throw new Error('Unknown command: ' + step.id);
-      if (cmd.family && !cmd.example) {
+      if ((cmd.family || overrides.exampleFor === step.id) && !cmd.example) {
         cmd.syntax = step.syntax;
         cmd.example = name;
         cmd.note = step.note;

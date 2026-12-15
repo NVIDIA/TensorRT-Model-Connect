@@ -132,5 +132,13 @@
       "accepted": "Choose positive bytes with ratio 0, or bytes 0 with a finite ratio in (0,1]. Both zero select the engine’s scratch allocation. Effective budget must cover the full engine profile.",
       "source": "families/hstu/runtime/staged_pipeline.cpp#L89-L103"
     }
-  ]
+  ],
+  "cards": {
+    "/tmp/dlrmv3/model": {
+      "title": "HSTU · DLRMv3",
+      "rank": 5,
+      "preferred": "dlrmv3-bf16",
+      "publisher": "MLCommons"
+    }
+  }
 }

@@ -1,0 +1,8 @@
+{
+  "cards": {
+    "google/vit-base-patch16-224": {
+      "title": "ViT Base",
+      "rank": 11
+    }
+  }
+}

@@ -13,16 +13,22 @@
       "scope": "Build",
       "type": "choice",
       "default": "none",
-      "accepted": "FP8 requires FP16 precision. Mixed-precision layer overrides are unavailable.",
-      "source": "families/albert/model.py#L306-L316"
+      "accepted": "FP8 requires FP16 precision and tensor-parallel size 1. Omit mixed-precision layer overrides.",
+      "source": "families/albert/model.py#L306-L322"
     },
     {
       "name": "--tensor-parallel-size",
       "scope": "Build",
       "type": "integer",
       "default": "1",
-      "accepted": "1, 2, 4 or 8.",
-      "source": "families/albert/parallel.py#L30-L37"
+      "accepted": "1, 2, 4 or 8. FP8 requires 1. The attention head count and intermediate width must be divisible by this size.",
+      "source": "families/albert/parallel.py#L32-L36"
     }
-  ]
+  ],
+  "cards": {
+    "albert/albert-base-v2": {
+      "title": "ALBERT Base v2",
+      "rank": 13
+    }
+  }
 }

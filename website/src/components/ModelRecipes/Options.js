@@ -119,7 +119,7 @@ const notes = {
   trunk: 'Raw float32 input to the trunk network.',
   frequency: 'Frequency identifier for the time series.',
   state: 'Raw float32 observation state vector.',
-  action: 'Action sequence for the world model.',
+  action: 'Motion expression for the selected world model.',
   camera_trajectory: 'Camera trajectory for a camera-conditioned model.',
   intrinsics: 'Raw float32 camera calibration values.',
   num_frames: 'Number of frames requested by the video profile.',
@@ -159,7 +159,7 @@ const nums = new Set(
   ),
 );
 const paths = new Set(
-  'action audio branch camera_trajectory condition_latents_raw condition_mask_raw frame image initial_latents_raw input intrinsics left lora_adapter mask output output_json prompts regions right runtime_cache runtime_root sampling_steps_raw sde_noise_raw state trunk byok_library'.split(
+  'audio branch camera_trajectory condition_latents_raw condition_mask_raw frame image initial_latents_raw input intrinsics left lora_adapter mask output output_json prompts regions right runtime_cache runtime_root sampling_steps_raw sde_noise_raw state trunk byok_library'.split(
     ' ',
   ),
 );
@@ -214,6 +214,9 @@ function Argument({arg, syntax, controls}) {
     </tr>
   );
 }
+export function matchesArgument(id, arg, query) {
+  return matchText([id, argName(arg), arg.name, describe(arg)].join(' '), query);
+}
 export function ArgumentTable({id, syntax, controls = [], initialQuery = ''}) {
   const [query, setQuery] = useState(initialQuery);
   const command = commands[id];
@@ -221,7 +224,7 @@ export function ArgumentTable({id, syntax, controls = [], initialQuery = ''}) {
   const tokens = syntax.split(/\s+/);
   const used = (arg) => !arg.flags || arg.flags.some((flag) => tokens.includes(flag));
   const args = all
-    .filter((a) => matchText(argName(a) + ' ' + a.name + ' ' + describe(a), query))
+    .filter((a) => matchesArgument(id, a, query))
     .sort((a, b) => Number(used(b)) - Number(used(a)));
   const relevant = command.native ? controls.filter((c) => !c.scope.startsWith('Build')) : controls;
   return (
