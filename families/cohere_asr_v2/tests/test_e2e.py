@@ -259,7 +259,7 @@ def _record_comparison(
             {
                 "name": f"sdk_{language}_text_match",
                 "label": f"{language.upper()} SDK transcript matches CLI",
-                "scope": "self_consistency",
+                "scope": "contract",
                 "actual": int(text_ok),
                 "operator": "==",
                 "expected": 1,
@@ -270,7 +270,7 @@ def _record_comparison(
             {
                 "name": f"sdk_{language}_token_ids_match",
                 "label": f"{language.upper()} SDK token IDs match CLI",
-                "scope": "self_consistency",
+                "scope": "contract",
                 "actual": int(ids_ok),
                 "operator": "==",
                 "expected": 1,
