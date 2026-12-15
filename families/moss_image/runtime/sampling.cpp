@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace trtmc::moss_image {
@@ -37,8 +39,8 @@ std::vector<float> shifted_grid(int64_t count, double shift) {
     const float step = (end - start) / static_cast<float>(count - 1);
     const int64_t halfway = count / 2;
     for (int64_t i = 0; i < count; ++i) {
-        const float vf = i < halfway ? start + step * static_cast<float>(i)
-                                     : end - step * static_cast<float>(count - i - 1);
+        const float vf = i < halfway ? std::fmaf(step, static_cast<float>(i), start)
+                                     : std::fmaf(-step, static_cast<float>(count - i - 1), end);
         out[static_cast<std::size_t>(i)] = (sf * vf) / (1.0F + (sf - 1.0F) * vf);
     }
     return out;
@@ -88,6 +90,17 @@ std::vector<float> time_sinusoid(float timestep) {
 std::vector<float> build_dit_rope(int64_t height, int64_t width, int64_t text_length) {
     if (height < 1 || width < 1 || text_length < 1)
         throw std::invalid_argument("MOSS-Image RoPE requires positive height, width, text_length");
+    const int64_t max_i64 = std::numeric_limits<int64_t>::max();
+    if (height > max_i64 / width)
+        throw std::overflow_error("MOSS-Image RoPE spatial dimensions overflow");
+    const int64_t image_tokens = height * width;
+    if (image_tokens > max_i64 - text_length)
+        throw std::overflow_error("MOSS-Image RoPE token count overflow");
+    const int64_t total_tokens = image_tokens + text_length;
+    if (total_tokens > max_i64 / kDitHeadDim ||
+        static_cast<uint64_t>(total_tokens) >
+            std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(kDitHeadDim))
+        throw std::overflow_error("MOSS-Image RoPE buffer size overflow");
 
     float bands[kDitRopeBands];
     for (int64_t b = 0; b < kDitRopeBands; ++b) {
@@ -95,9 +108,8 @@ std::vector<float> build_dit_rope(int64_t height, int64_t width, int64_t text_le
         bands[b] = static_cast<float>(1.0 / std::pow(kDitRopeBase, static_cast<double>(exponent)));
     }
 
-    const int64_t image_tokens = height * width;
-    const int64_t total_tokens = image_tokens + text_length;
-    std::vector<float> out(static_cast<std::size_t>(total_tokens * kDitHeadDim));
+    std::vector<float> out(static_cast<std::size_t>(total_tokens) *
+                           static_cast<std::size_t>(kDitHeadDim));
 
     const float h_center = 0.5F * static_cast<float>(height - 1);
     const float w_center = 0.5F * static_cast<float>(width - 1);
@@ -134,13 +146,20 @@ void build_text_rope(int64_t start_pos, int64_t count, std::vector<float>& cos_h
     if (start_pos < 0 || count < 1)
         throw std::invalid_argument(
             "MOSS-Image text RoPE requires non-negative start and count>=1");
+    const int64_t max_i64 = std::numeric_limits<int64_t>::max();
+    if (start_pos > max_i64 - (count - 1) || count > max_i64 / kTextRotaryHalf ||
+        static_cast<uint64_t>(count) >
+            std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(kTextRotaryHalf))
+        throw std::overflow_error("MOSS-Image text RoPE dimensions overflow");
     double inv_freq[kTextRotaryHalf];
     for (int64_t j = 0; j < kTextRotaryHalf; ++j) {
         inv_freq[j] = 1.0 / std::pow(kTextRopeTheta, static_cast<double>(2 * j) /
                                                          static_cast<double>(kTextRotaryDim));
     }
-    cos_half.resize(static_cast<std::size_t>(count * kTextRotaryHalf));
-    sin_half.resize(static_cast<std::size_t>(count * kTextRotaryHalf));
+    const std::size_t total_elems =
+        static_cast<std::size_t>(count) * static_cast<std::size_t>(kTextRotaryHalf);
+    cos_half.resize(total_elems);
+    sin_half.resize(total_elems);
     for (int64_t i = 0; i < count; ++i) {
         const double pos = static_cast<double>(start_pos + i);
         for (int64_t j = 0; j < kTextRotaryHalf; ++j) {
