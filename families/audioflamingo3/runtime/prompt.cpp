@@ -34,6 +34,9 @@ RenderedPrompt render_chat(const std::vector<PromptMessage>& messages,
     if (messages.front().role != PromptRole::System)
         *out += tokens.message_start + "system\n" + default_system + tokens.message_end + "\n";
     for (const auto& message : messages) {
+        if (message.text.find(tokens.audio) != std::string::npos)
+            throw std::invalid_argument(
+                "Audio Flamingo 3 text must not contain the audio placeholder " + tokens.audio);
         *out += tokens.message_start + role_name(message.role) + "\n";
         if (message.audio) {
             if (prompt.audio)

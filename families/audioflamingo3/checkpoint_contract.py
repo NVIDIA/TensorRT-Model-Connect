@@ -70,9 +70,14 @@ def tokenizer_bytes(model_dir: Path, *, vocab_size: int | None = None) -> bytes:
     model = tokenizer.get("model")
     _require(isinstance(model, dict) and isinstance(model.get("vocab"), dict),
              "tokenizer.json must declare a native tokenizer model and vocabulary")
-    pre_tokenizer = tokenizer.get("pre_tokenizer") or {}
-    steps = pre_tokenizer.get("pretokenizers") or []
-    split, byte_level = steps if len(steps) == 2 else ({}, {})
+    pre_tokenizer = tokenizer.get("pre_tokenizer")
+    decoder = tokenizer.get("decoder")
+    _require(isinstance(pre_tokenizer, dict) and isinstance(decoder, dict),
+             "tokenizer.json must declare the native tokenizer operators")
+    steps = pre_tokenizer.get("pretokenizers")
+    _require(isinstance(steps, list) and len(steps) == 2 and all(isinstance(step, dict) for step in steps),
+             "tokenizer.json must declare the native tokenizer Split and ByteLevel sequence")
+    split, byte_level = steps
     supported = (
         model.get("type") == "BPE" and model.get("byte_fallback", False) is False
         and model.get("ignore_merges", False) is False
@@ -83,14 +88,28 @@ def tokenizer_bytes(model_dir: Path, *, vocab_size: int | None = None) -> bytes:
         and split.get("behavior") == "Isolated" and split.get("invert") is False
         and byte_level.get("type") == "ByteLevel" and byte_level.get("use_regex") is False
         and byte_level.get("add_prefix_space") is False
-        and (tokenizer.get("decoder") or {}).get("type") == "ByteLevel")
+        and decoder.get("type") == "ByteLevel")
     _require(supported, "tokenizer.json must declare the NFC normalizer, the Qwen Split pattern and byte-level BPE, "
                         "the pipeline the native tokenizer implements")
+    added = tokenizer.get("added_tokens", [])
+    _require(isinstance(added, list) and all(isinstance(token, dict) for token in added),
+             "tokenizer.json added_tokens must be a list of objects")
+    vocab = model["vocab"]
+    added_ids: set[int] = set()
+    contents: set[str] = set()
+    for token in added:
+        content, token_id = token.get("content"), token.get("id")
+        _require(isinstance(content, str) and bool(content) and content not in vocab
+                 and content not in contents, "tokenizer.json has invalid or duplicate added token content")
+        _require(type(token_id) is int and len(vocab) <= token_id < len(vocab) + len(added)
+                 and token_id not in added_ids, "tokenizer.json has an invalid or duplicate added token id")
+        _require(all(token.get(flag, False) is False for flag in ("lstrip", "rstrip", "single_word", "normalized")),
+                 "tokenizer.json has an unsupported added token flag")
+        _require(type(token.get("special", False)) is bool, "tokenizer.json has an invalid added token flag")
+        contents.add(content)
+        added_ids.add(token_id)
     if vocab_size is not None:
-        added = tokenizer.get("added_tokens", [])
-        _require(isinstance(added, list) and all(isinstance(token, dict) for token in added),
-                 "tokenizer.json added_tokens must be a list of objects")
-        ids = list(model["vocab"].values()) + [token.get("id") for token in added]
+        ids = list(vocab.values()) + list(added_ids)
         _require(all(type(i) is int and 0 <= i < vocab_size for i in ids),
                  "tokenizer.json has a token id outside the decoder vocabulary")
     return data
@@ -133,12 +152,13 @@ def audio_settings(model_dir: Path) -> dict:
              f"max_audio_len must be {MAX_AUDIO_SECONDS} seconds")
     extractor = processor.get("feature_extractor")
     _require(isinstance(extractor, dict), "processor_config.json must declare a feature extractor")
+    _require("feature_size" in extractor, "processor_config.json must explicitly declare feature_size=128")
     for key, value in FEATURE_EXTRACTOR.items():
         actual = extractor.get(key, value)
         same_type = type(actual) is type(value) or (type(value) is float and type(actual) is int)
         _require(same_type and actual == value,
                  f"feature extractor {key}={extractor.get(key)!r} is not supported (expected {value!r})")
-    _require(not extractor.get("do_normalize", False), "feature normalization is not supported")
+    _require(extractor.get("do_normalize", False) is False, "feature normalization is not supported")
     return {
         "sampling_rate": FEATURE_EXTRACTOR["sampling_rate"],
         "n_fft": FEATURE_EXTRACTOR["n_fft"],

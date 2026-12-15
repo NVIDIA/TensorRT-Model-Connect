@@ -356,11 +356,6 @@ class AudioFlamingo3Model final : public api::IModel, public trtmc::internal::IA
                     [&](const auto& value) {
                         using T = std::decay_t<decltype(value)>;
                         if constexpr (std::is_same_v<T, api::TextPartView>) {
-                            if (value.text.find(config_.tokens.audio) != std::string_view::npos)
-                                throw std::invalid_argument(
-                                    "Audio Flamingo 3 text must not contain the audio "
-                                    "placeholder " +
-                                    config_.tokens.audio);
                             item.text += value.text;
                         } else {
                             if (item.role != PromptRole::User)
@@ -388,34 +383,33 @@ class AudioFlamingo3Model final : public api::IModel, public trtmc::internal::IA
                                         " Hz (the checkpoint processor does not resample)");
         if (audio->samples.data() == nullptr || audio->samples.size() == 0)
             throw std::invalid_argument("Audio Flamingo 3 audio must have samples");
-        for (std::size_t i = 0; i < audio->samples.size(); ++i)
-            if (!std::isfinite(audio->samples.data()[i]))
-                throw std::invalid_argument("Audio Flamingo 3 audio samples must be finite");
-
-        // Windows of the first max_windows * 30 s, as the processor keeps; their row count is the
-        // placeholder count.
+        // The processor keeps at most max_windows windows. Only retained
+        // samples affect features or the audio placeholder count.
         const auto windows = split_windows(audio->samples.size(), frontend);
         int64_t audio_count = 0;
-        for (const auto& window : windows)
+        for (const auto& window : windows) {
+            const auto* samples = audio->samples.data() + window.offset;
+            if (!std::all_of(samples, samples + window.length,
+                             [](float sample) { return std::isfinite(sample); }))
+                throw std::invalid_argument("Audio Flamingo 3 audio samples must be finite");
             audio_count += audio_rows(valid_frames(window.length, frontend));
+        }
         const auto rendered = render_chat(messages, config_.default_system_prompt, config_.tokens);
         DecoderPrompt prompt;
+        std::size_t first_audio = 0;
         if (audio_count == 0) {
             prompt.token_ids = tokenizer_->encode(rendered.before + rendered.after);
         } else {
             prompt.token_ids = tokenizer_->encode(rendered.before);
+            first_audio = prompt.token_ids.size();
             prompt.token_ids.insert(prompt.token_ids.end(), static_cast<std::size_t>(audio_count),
                                     config_.audio_token_id);
             const auto after = tokenizer_->encode(rendered.after);
             prompt.token_ids.insert(prompt.token_ids.end(), after.begin(), after.end());
         }
         prompt.use_audio.assign(prompt.token_ids.size(), 0);
-        if (audio_count > 0) {
-            const auto first = std::find(prompt.token_ids.begin(), prompt.token_ids.end(),
-                                         config_.audio_token_id) -
-                               prompt.token_ids.begin();
-            std::fill_n(prompt.use_audio.begin() + first, static_cast<std::size_t>(audio_count), 1);
-        }
+        std::fill_n(prompt.use_audio.begin() + static_cast<std::ptrdiff_t>(first_audio),
+                    static_cast<std::size_t>(audio_count), 1);
 
         // The prompt length is known before any audio is encoded: a request that cannot fit is
         // refused here.

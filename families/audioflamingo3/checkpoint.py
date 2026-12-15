@@ -74,8 +74,8 @@ def _read_json(path: Path) -> dict:
 
 
 def _positive_int(value: object, name: str) -> int:
-    if type(value) is not int or value <= 0:
-        raise ValueError(f"audioflamingo3: {name} must be a positive integer")
+    if type(value) is not int or not 0 < value <= 0x7FFFFFFF:
+        raise ValueError(f"audioflamingo3: {name} must be a positive 32-bit integer")
     return value
 
 
@@ -114,8 +114,16 @@ def _text_config(raw: dict) -> TextConfig:
     layers = _positive_int(raw["num_hidden_layers"], "decoder layers")
     _require(layer_types is None or layer_types == ["full_attention"] * layers,
              "every decoder layer must use full attention")
-    rope = raw.get("rope_parameters") or {"rope_type": "default", "rope_theta": raw.get("rope_theta")}
-    _require(rope.get("rope_type", "default") == "default", "only default RoPE is supported")
+    rope = raw.get("rope_parameters")
+    if rope is None:
+        rope = {}
+    legacy_rope = raw.get("rope_scaling")
+    _require(legacy_rope is None or (
+        isinstance(legacy_rope, dict)
+        and legacy_rope.get("rope_type", legacy_rope.get("type", "default")) == "default"
+    ), "only default RoPE is supported")
+    _require(isinstance(rope, dict) and rope.get("rope_type", rope.get("type", "default")) == "default",
+             "only default RoPE is supported")
     heads = _positive_int(raw["num_attention_heads"], "decoder attention heads")
     hidden = _positive_int(raw["hidden_size"], "decoder hidden size")
     head_dim = _positive_int(raw.get("head_dim", hidden // heads), "decoder head size")
@@ -127,7 +135,7 @@ def _text_config(raw: dict) -> TextConfig:
         num_heads=heads,
         num_kv_heads=_positive_int(raw.get("num_key_value_heads", heads), "key/value heads"),
         head_dim=head_dim,
-        rope_theta=_positive_real(rope["rope_theta"], "rope_theta"),
+        rope_theta=_positive_real(rope.get("rope_theta", raw.get("rope_theta")), "rope_theta"),
         rms_norm_eps=_positive_real(raw["rms_norm_eps"], "rms_norm_eps"),
         vocab_size=_positive_int(raw["vocab_size"], "decoder vocabulary size"),
         max_position_embeddings=_positive_int(raw["max_position_embeddings"], "decoder position capacity"),

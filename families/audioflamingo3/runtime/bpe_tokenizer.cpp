@@ -1170,8 +1170,8 @@ class BpeTokenizer final : public ITokenizer {
         mVocab.resize(base_size + added.size());
         std::unordered_set<std::string> seen;
         for (const auto& tok : added) {
-            std::string content = tok["content"].get<std::string>();
-            const auto id = token_id(tok["id"]);
+            std::string content = tok.at("content").get<std::string>();
+            const auto id = token_id(tok.at("id"));
             const auto index = static_cast<size_t>(id);
             if (content.empty() || !seen.insert(content).second || mTokenToId.count(content) ||
                 index < base_size || index >= mVocab.size() || !mVocab[index].empty() ||

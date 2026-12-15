@@ -140,6 +140,7 @@ void test_fft() {
     const auto power = af3::detail::rfft_power(frame);
     double worst = 0.0;
     for (std::size_t k = 0; k < power.size(); ++k) {
+        check(std::isfinite(power[k]), "FFT power is finite");
         std::complex<long double> sum = 0;
         for (std::size_t n = 0; n < frame.size(); ++n)
             sum += static_cast<long double>(frame[n]) *
@@ -208,6 +209,16 @@ void test_prompts() {
         refused = true;
     }
     check(refused, "a second audio clip is refused");
+    refused = false;
+    try {
+        const std::string joined = std::string("<sou") + "nd>";
+        af3::render_chat(
+            {{af3::PromptRole::System, false, joined}, {af3::PromptRole::User, true, "Key?"}},
+            system, tokens);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused, "the joined text may not introduce another audio placeholder");
     check(af3::replace_invalid_utf8("ok \xe2\x82") == "ok \xef\xbf\xbd",
           "a cut-off character becomes U+FFFD");
 }
@@ -236,8 +247,8 @@ std::vector<char> wav_bytes(uint16_t format, uint16_t channels, uint32_t rate, u
         put(bits, 2);
         put(0, 4);
         put(format, 2);
-        for (int i = 0; i < 14; ++i)
-            out.push_back(0);
+        for (const auto byte : {0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71})
+            out.push_back(static_cast<char>(byte));
     }
     text("data");
     put(static_cast<uint32_t>(data.size()), 4);
@@ -274,6 +285,15 @@ void test_wav() {
         refused = true;
     }
     check(refused, "data must fit in the declared RIFF container");
+    auto corrupted_subtype = wav_bytes(3, 2, 48000, 32, ieee, true);
+    corrupted_subtype[59] = 0;
+    refused = false;
+    try {
+        af3::parse_wav(corrupted_subtype);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused, "the WAV subtype must match the full GUID");
 }
 
 } // namespace

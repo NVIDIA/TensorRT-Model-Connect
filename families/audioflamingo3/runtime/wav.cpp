@@ -60,9 +60,18 @@ WavAudio parse_wav(const std::vector<char>& bytes) {
             rate = le32(bytes, body + 4);
             bits = le16(bytes, body + 14);
             if (format == kExtensible) {
-                if (size < 26)
+                if (size < 40)
                     throw std::invalid_argument("WAVE extensible fmt chunk is too short");
-                format = le16(bytes, body + 24); // the sub-format GUID starts with the format tag
+                const auto extension = le16(bytes, body + 16);
+                if (extension < 22 || extension > size - 18)
+                    throw std::invalid_argument("WAVE extensible fmt chunk has an invalid cbSize");
+                constexpr unsigned char guid_tail[] = {0, 0, 0,    0, 0x10, 0,    0x80,
+                                                       0, 0, 0xaa, 0, 0x38, 0x9b, 0x71};
+                format = le16(bytes, body + 24);
+                if ((format != kPcm && format != kFloat) ||
+                    std::memcmp(bytes.data() + body + 26, guid_tail, sizeof(guid_tail)) != 0)
+                    throw std::invalid_argument(
+                        "WAVE extensible fmt chunk has an unsupported subtype");
             }
         } else if (tag(bytes, at, "data")) {
             data = bytes.data() + body;

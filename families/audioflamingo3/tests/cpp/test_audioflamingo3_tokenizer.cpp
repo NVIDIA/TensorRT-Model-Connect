@@ -136,6 +136,21 @@ int main() {
         }
         if (!refused)
             throw std::runtime_error("unsupported decoder was accepted");
+        for (const auto* missing : {"content", "id"}) {
+            auto incomplete = nlohmann::json::parse(json);
+            nlohmann::json token = {{"content", "<example>"}, {"id", 265}};
+            token.erase(missing);
+            incomplete["added_tokens"].push_back(token);
+            const auto token_json = incomplete.dump();
+            refused = false;
+            try {
+                trtmc::audioflamingo3::CreateBpeTokenizer(token_json.data(), token_json.size());
+            } catch (const nlohmann::json::out_of_range&) {
+                refused = true;
+            }
+            if (!refused)
+                throw std::runtime_error("an incomplete added token was accepted");
+        }
         for (const auto& c : cases) {
             if (tokenizer->encode(c.text) != c.ids) {
                 ++failures;

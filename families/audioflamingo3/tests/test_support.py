@@ -178,3 +178,43 @@ def test_quantized_derivatives_are_refused(config: dict) -> None:
 
 def test_the_bf16_release_is_not_refused() -> None:
     require_unquantized(_CONFIG)
+
+def test_a_missing_mel_count_does_not_describe_the_native_frontend(tmp_path: Path) -> None:
+    processor = json.loads(json.dumps(_PROCESSOR))
+    del processor["feature_extractor"]["feature_size"]
+    with pytest.raises(ValueError, match="feature_size"):
+        audio_settings(_model_dir(tmp_path, processor=processor))
+
+
+@pytest.mark.parametrize("tokens", [
+    [{"id": 1, "content": "<sound>", "normalized": True}],
+    [{"id": 1, "content": ""}],
+    [{"id": 1, "content": "a"}],
+    [{"id": 2, "content": "<sound>"}],
+    [{"id": 1, "content": "<sound>"}, {"id": 1, "content": "<other>"}],
+    [{"id": 1, "content": "<sound>"}, {"id": 2, "content": "<sound>"}],
+])
+def test_unsupported_added_tokens_are_refused_before_build(tmp_path: Path, tokens: list[dict]) -> None:
+    config = _tokenizer(added_tokens=tokens)
+    config["model"]["vocab"] = {"a": 0}
+    with pytest.raises(ValueError, match="added token"):
+        tokenizer_bytes(_model_dir(tmp_path, config), vocab_size=3)
+
+
+def test_legacy_scaled_rope_is_rejected() -> None:
+    pytest.importorskip("ml_dtypes")
+    pytest.importorskip("numpy")
+    pytest.importorskip("safetensors")
+    from families.audioflamingo3.checkpoint import _text_config
+
+    config = {
+        "model_type": "qwen2", "hidden_size": 8, "intermediate_size": 16, "num_hidden_layers": 1,
+        "num_attention_heads": 2, "vocab_size": 16, "max_position_embeddings": 64,
+        "rope_theta": 10000.0, "rms_norm_eps": 1e-6,
+    }
+    assert _text_config(config).rope_theta == 10000.0
+    assert _text_config({**config, "rope_parameters": {"rope_type": "default"}}).rope_theta == 10000.0
+    with pytest.raises(ValueError, match="default RoPE"):
+        _text_config({**config, "rope_parameters": []})
+    with pytest.raises(ValueError, match="default RoPE"):
+        _text_config({**config, "rope_scaling": {"type": "linear", "factor": 2}})
