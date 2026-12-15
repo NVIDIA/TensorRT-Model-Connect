@@ -8,7 +8,35 @@
 
 #include <cmath>
 #include <iostream>
+
+namespace {
+bool query_uses_published_embedding_size() {
+    using namespace trtmc::colmodernvbert;
+    constexpr std::string_view json = R"({
+        "model": {"type": "BPE", "vocab": {"x": 0}, "merges": []},
+        "added_tokens": [
+            {"id": 50405, "content": "<end_of_utterance>", "special": true},
+            {"id": 50408, "content": "<out-of-range>", "special": true}
+        ]
+    })";
+    const auto tokenizer = CreateBpeTokenizer(json.data(), json.size());
+    RuntimeConfig config;
+    config.max_query_length = 512;
+    config.query_suffix = "<end_of_utterance>";
+    if (query_tokens(*tokenizer, config, "x") != std::vector<int32_t>{0, 50405})
+        return false;
+    try {
+        query_tokens(*tokenizer, config, "<out-of-range>");
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+} // namespace
+
 int main() {
+    if (!query_uses_published_embedding_size())
+        return 1;
     std::vector<float> query(256), document(384);
     query[0] = 1;
     query[128 + 1] = 1;

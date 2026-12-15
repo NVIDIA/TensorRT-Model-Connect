@@ -10,6 +10,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <list>
 #include <nlohmann/json.hpp>
 #include <queue>
@@ -1153,8 +1154,8 @@ class BpeTokenizer final : public ITokenizer {
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok["content"].get<std::string>();
             const auto& raw_id = tok.at("id");
-            const uint64_t vocab_limit = 50368;
-            if (!raw_id.is_number_integer() || raw_id.get<uint64_t>() >= vocab_limit)
+            if (!raw_id.is_number_integer() ||
+                raw_id.get<uint64_t>() > std::numeric_limits<int32_t>::max())
                 throw std::invalid_argument("invalid added token ID");
             const auto id = raw_id.get<int32_t>();
             mAddedIdToToken[id] = content;

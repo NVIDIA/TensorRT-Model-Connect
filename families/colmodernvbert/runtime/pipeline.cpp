@@ -28,6 +28,8 @@ std::vector<float> output(const TensorMap& values, const char* name, size_t coun
 } // namespace
 std::vector<int32_t> query_tokens(const ITokenizer& tokenizer, const RuntimeConfig& config,
                                   std::string_view query) {
+    // The publisher ONNX table includes the added markers above config.json's vocab_size.
+    constexpr int32_t query_vocab_size = 50408;
     constexpr std::string_view whitespace = " \t\r\n\f\v";
     // Added tokens can strip whitespace. Counting ordinary bytes gives a
     // conservative lower bound without rejecting valid framed queries.
@@ -44,6 +46,10 @@ std::vector<int32_t> query_tokens(const ITokenizer& tokenizer, const RuntimeConf
     auto ids = tokenizer.encode(config.query_prefix + std::string(query) + config.query_suffix);
     if (ids.empty() || ids.size() > static_cast<size_t>(config.max_query_length))
         throw std::invalid_argument("colmodernvbert query exceeds the 512-token prefix profile");
+    if (std::any_of(ids.begin(), ids.end(),
+                    [](int32_t id) { return id < 0 || id >= query_vocab_size; }))
+        throw std::invalid_argument(
+            "colmodernvbert query contains a token outside the text vocabulary");
     return ids;
 }
 float maxsim(const std::vector<float>& query, const std::vector<float>& document) {
