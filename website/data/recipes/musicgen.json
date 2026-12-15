@@ -5,7 +5,7 @@
       "type": "tokens",
       "default": "256",
       "accepted": "11 through 1,504 inclusive.",
-      "source": "families/musicgen/model.py#L250-L266",
+      "source": "families/musicgen/model.py#L264-L266",
       "scope": "Build"
     },
     {
@@ -13,7 +13,7 @@
       "type": "choice",
       "default": "fp16",
       "accepted": "FP16 or FP32 on one GPU.",
-      "source": "families/musicgen/model.py#L250-L266",
+      "source": "families/musicgen/model.py#L252-L257",
       "scope": "Build"
     },
     {
@@ -21,7 +21,7 @@
       "type": "integer",
       "default": "1",
       "accepted": "Use a single input per request.",
-      "source": "families/musicgen/model.py#L250-L266",
+      "source": "families/musicgen/model.py#L258-L259",
       "scope": "Build"
     },
     {
@@ -29,7 +29,7 @@
       "type": "choice",
       "default": "none",
       "accepted": "Use the original weights without quantization.",
-      "source": "families/musicgen/model.py#L250-L266",
+      "source": "families/musicgen/model.py#L260-L261",
       "scope": "Build"
     }
   ]

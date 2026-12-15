@@ -1,0 +1,13 @@
+{
+  "localTitle": "OpenFold3",
+  "nativeInterface": {
+    "task": "structure_prediction",
+    "name": "openfold3::IStructurePrediction",
+    "header": "families/openfold3/include/trtmc/openfold3/structure_prediction.h#L19-L24",
+    "methods": [
+      "StructurePredictionResult predict_structure(const std::string& input)"
+    ],
+    "exampleSource": "examples/models/openfold3/README.md#L70-L82",
+    "note": "Use the family’s native interface with the exact request stored at build time. The shared prediction CLI expects a different interface."
+  }
+}

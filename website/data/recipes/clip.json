@@ -14,7 +14,7 @@
       "type": "pixels",
       "default": "Checkpoint image size",
       "accepted": "Use the same height and width as the checkpoint’s square training grid.",
-      "source": "families/clip/model.py#L162-L172"
+      "source": "families/clip/model.py#L163-L170"
     },
     {
       "name": "--image-width",
@@ -22,7 +22,13 @@
       "type": "pixels",
       "default": "Checkpoint image size",
       "accepted": "Width must equal the checkpoint image height.",
-      "source": "families/clip/model.py#L162-L172"
+      "source": "families/clip/model.py#L163-L170"
     }
-  ]
+  ],
+  "cards": {
+    "openai/clip-vit-base-patch32": {
+      "title": "CLIP ViT-B/32",
+      "rank": 9
+    }
+  }
 }

@@ -1,0 +1,8 @@
+{
+  "studies": [
+    {
+      "title": "Qwen3.8 Flash-Next NVFP4 with Edge-LLM",
+      "url": "/models-recipes/qwen-flash-next-edge-llm"
+    }
+  ]
+}

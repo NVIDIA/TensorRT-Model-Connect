@@ -13,7 +13,7 @@
       "type": "tokens",
       "default": "16384",
       "accepted": "512 to 16,384 inclusive, in multiples of 64.",
-      "source": "families/clef/cli.py#L21-L32",
+      "source": "families/clef/cli.py#L24-L30",
       "scope": "Build"
     },
     {

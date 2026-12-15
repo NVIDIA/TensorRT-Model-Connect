@@ -4,5 +4,12 @@
       "python": true,
       "note": "This mixed-precision recipe uses the Python BuildRequest API with a local SAM2 checkpoint."
     }
+  },
+  "cards": {
+    "facebook/sam2.1-hiera-small": {
+      "title": "SAM 2.1 Hiera Small",
+      "rank": 10,
+      "preferred": "sam2-public-core-l0-fp16"
+    }
   }
 }

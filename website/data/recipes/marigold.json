@@ -3,5 +3,6 @@
     "Estimate material appearance",
     "--image object.png --prompt '' --output albedo.png",
     "Use an RGB image that matches the built dimensions. The default output is the albedo map."
-  ]
+  ],
+  "illustration": "material"
 }

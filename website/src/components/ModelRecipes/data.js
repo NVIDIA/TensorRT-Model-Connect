@@ -8,7 +8,7 @@ import data from '@generated/model-recipes.json';
 export const {families, tasks, recipes, commands, revision, previews} = data;
 export const homePath = '/models-recipes/overview';
 export const taskPath = '/models-recipes/model-recipes';
-export const commandPath = homePath + '?view=commands';
+export const commandPath = '/models-recipes/commands';
 export const casePath = '/tutorials/case-studies';
 export const source = (path) =>
   'https://github.com/NVIDIA/TensorRT-Model-Connect/blob/' + revision + '/' + path;
@@ -51,42 +51,15 @@ export const taskLabel = (key) =>
   tasks[key]?.label ||
   key.replaceAll('_', ' ');
 
-const highlights = [
-  ['nvidia/Cosmos3-Edge', 'Cosmos3-Edge', 'cosmos3-edge-fp16'],
-  ['facebook/detr-resnet-50', 'DETR ResNet-50', 'detr-resnet-50'],
-  ['Qwen/Qwen3-0.6B', 'Qwen3-0.6B', 'qwen3-0.6b-fp16'],
-  ['google-bert/bert-base-uncased', 'BERT Base Uncased', 'bert-base-uncased'],
-  ['openai/whisper-small', 'Whisper Small', 'whisper-small-fp16'],
-  ['/tmp/dlrmv3/model', 'HSTU · DLRMv3', 'dlrmv3-bf16'],
-  ['black-forest-labs/FLUX.1-schnell', 'FLUX.1 Schnell', 'flux-schnell-l0'],
-  ['nvidia/GR00T-N1.7-LIBERO', 'GR00T N1.7'],
-  ['boltz-community/boltz-2', 'Boltz-2'],
-  ['openai/clip-vit-base-patch32', 'CLIP ViT-B/32'],
-  ['facebook/sam2.1-hiera-small', 'SAM 2.1 Hiera Small', 'sam2-public-core-l0-fp16'],
-  ['google/vit-base-patch16-224', 'ViT Base'],
-  ['openai-community/gpt2', 'GPT-2', 'gpt2-125m'],
-  ['albert/albert-base-v2', 'ALBERT Base v2'],
-  ['sentence-transformers/all-MiniLM-L6-v2', 'MiniLM L6 v2'],
-];
-const featured = new Map(
-  highlights.map(([key, title, preferred], rank) => [key, {title, preferred, rank}]),
-);
-const localNames = {
-  apertus: 'Apertus Tiny Random',
-  bevfusion: 'BEVFusion',
-  foundationpose: 'FoundationPose',
-  openfold3: 'OpenFold3',
-  pointnet: 'PointNet',
-  uni3d: 'Uni3D',
-};
 export const previewFor = (recipe) =>
   previews[recipe.preview] || {label: taskLabel(recipe.task), description: tasks[recipe.task].category};
 
 function makeModel(list) {
   const model = list[0].model;
   const family = list[0].family;
-  const special = featured.get(model);
-  const title = special?.title || (list[0].remote ? model.split('/').pop() : localNames[family] || family);
+  const special = families[family].cards?.[model];
+  const title =
+    special?.title || (list[0].remote ? model.split('/').pop() : families[family].localTitle || family);
   const publisher = model.split('/')[0];
   const displayName = {
     nvidia: 'NVIDIA',
@@ -97,11 +70,8 @@ function makeModel(list) {
     'openai-community': 'OpenAI Community',
     'black-forest-labs': 'Black Forest Labs',
   };
-  const owner = list[0].remote
-    ? displayName[publisher] || publisher
-    : family === 'hstu'
-      ? 'MLCommons'
-      : 'Local checkpoint';
+  const owner =
+    special?.publisher || (list[0].remote ? displayName[publisher] || publisher : 'Local checkpoint');
   const ordered = [...list].sort((a, b) => {
     if (special?.preferred === a.name) return -1;
     if (special?.preferred === b.name) return 1;

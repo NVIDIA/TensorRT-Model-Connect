@@ -108,7 +108,7 @@ function QuickStart({r, controls}) {
     }));
   }
   const group = steps.filter((s) => s.language !== 'python');
-  const script = group.map((s) => shellLines(s.syntax)).join('\n\n');
+  const script = group.map((s) => shellLines(s.syntax)).join(' &&\n');
   const sdk = tasks[r.task].sdk;
   const example = meta.apis.find((a) => a.task === r.task && a.example)?.example;
   const other = meta.owner.filter((id) => ![...steps, ...r.optional].some((s) => s.id === id));
@@ -150,7 +150,8 @@ function QuickStart({r, controls}) {
                     (example
                       ? 'Supply the inputs described in the API reference.'
                       : 'Check the interface and configuration on the loaded bundle.')
-                  : 'Use the family runtime for this task. The API reference lists its method signatures.'}
+                  : meta.nativeInterface?.note ||
+                    'Use the family runtime for this task. The API reference lists its method signatures.'}
               </p>
               {example ? (
                 <Code
@@ -189,7 +190,7 @@ function QuickStart({r, controls}) {
             return (
               <Jump
                 key={id}
-                to={target ? recipePath(target) : commandPath + '&q=' + encodeURIComponent(id)}
+                to={target ? recipePath(target) : commandPath + '?q=' + encodeURIComponent(id)}
                 className="mh-related"
               >
                 <span>

@@ -18,7 +18,7 @@
       "type": "tokens",
       "default": "Checkpoint dependent",
       "accepted": "Positive integer up to max_position_embeddings.",
-      "source": "families/qwen/model.py#L401-L414",
+      "source": "families/qwen/model.py#L405-L410",
       "primary": "text_continuation"
     },
     {
@@ -27,7 +27,7 @@
       "type": "choice",
       "default": "none",
       "accepted": "Dense Qwen3 supports FP8 with FP16 on one GPU or BF16 with TP4.",
-      "source": "families/qwen/README.md#L86-L95",
+      "source": "families/qwen/README.md#L87-L94",
       "primary": "text_continuation"
     },
     {
@@ -156,5 +156,16 @@
       "scope": "Build",
       "primary": "embedding"
     }
-  ]
+  ],
+  "illustration": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "cards": {
+    "Qwen/Qwen3-0.6B": {
+      "title": "Qwen3-0.6B",
+      "rank": 2,
+      "preferred": "qwen3-0.6b-fp16"
+    }
+  }
 }

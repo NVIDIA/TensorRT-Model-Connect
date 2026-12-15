@@ -6,7 +6,7 @@
       "type": "tokens",
       "default": "256",
       "accepted": "Positive decoder cache capacity.",
-      "source": "families/whisper/model.py#L1008-L1012"
+      "source": "families/whisper/model.py#L1010"
     },
     {
       "name": "--tensor-parallel-size",
@@ -24,5 +24,12 @@
       "accepted": "For FP8, use FP16 precision on one GPU and omit --fp32-layer.",
       "source": "families/whisper/model.py#L994-L1003"
     }
-  ]
+  ],
+  "cards": {
+    "openai/whisper-small": {
+      "title": "Whisper Small",
+      "rank": 4,
+      "preferred": "whisper-small-fp16"
+    }
+  }
 }

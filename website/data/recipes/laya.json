@@ -40,5 +40,8 @@
       "source": "families/laya/cli.py#L15-L32",
       "scope": "Build"
     }
+  ],
+  "cliBuildFields": [
+    "variant"
   ]
 }

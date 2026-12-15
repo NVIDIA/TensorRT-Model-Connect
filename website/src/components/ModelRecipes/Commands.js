@@ -18,7 +18,7 @@ import {
   Text,
   WandSparkles,
 } from 'lucide-react';
-import {commands, homePath, matchText, profileByName, recipePath} from './data';
+import {commandPath, commands, homePath, matchText, profileByName, recipePath} from './data';
 import {Code, Empty, Jump, Picker, SearchBox, useRoute} from './ui';
 import {argName, describe, Options} from './Options';
 
@@ -61,10 +61,12 @@ export default function Commands() {
     return candidates.filter(([id]) => matchText(searchData.get(id), needle));
   }, [query, group]);
   function update(text, category) {
-    const params = new URLSearchParams({view: 'commands'});
+    const onOverview = route.searchParams.get('view') === 'commands';
+    const params = new URLSearchParams();
+    if (onOverview) params.set('view', 'commands');
     if (text) params.set('q', text);
     if (category) params.set('group', category);
-    change(homePath + '?' + params, {replace: true, scroll: false});
+    change((onOverview ? homePath : commandPath) + (params.size ? '?' + params : ''), {replace: true});
   }
   return (
     <div className="mh-wrap mh-directory mh-command-directory">

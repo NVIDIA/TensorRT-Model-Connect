@@ -67,7 +67,7 @@ function TaskIndex() {
   );
 }
 
-export default function ModelRecipes({family, task}) {
+export default function ModelRecipes({family, task, defaultView}) {
   const history = useHistory();
   const location = useLocation();
   const base = useBaseUrl('/');
@@ -76,7 +76,7 @@ export default function ModelRecipes({family, task}) {
     hydrated ? location.pathname + location.search + location.hash : location.pathname,
     'https://docs.local',
   );
-  const view = route.searchParams.get('view');
+  const view = route.searchParams.get('view') || defaultView;
   const active = view === 'commands' || view === 'tasks' ? view : 'catalog';
   function change(to, {replace = false} = {}) {
     const href = base.replace(/\/$/, '') + to;

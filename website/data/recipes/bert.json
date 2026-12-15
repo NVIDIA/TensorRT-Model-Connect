@@ -48,15 +48,15 @@
       "type": "choice",
       "default": "fp32",
       "accepted": "fp16, bf16 or fp32. Tensor parallelism above one requires fp32.",
-      "source": "families/bert/model.py#L931-L952"
+      "source": "families/bert/model.py#L931-L937"
     },
     {
       "name": "--tensor-parallel-size",
       "scope": "Build",
       "type": "integer",
       "default": "1",
-      "accepted": "1, 2, 4 or 8. Multi-GPU builds require fp32.",
-      "source": "families/bert/model.py#L931-L952"
+      "accepted": "1, 2, 4 or 8. Multi-GPU builds require FP32. The attention head count and intermediate width must be divisible by this size.",
+      "source": "families/bert/model.py#L934-L937"
     },
     {
       "name": "--max-sequence-length",
@@ -64,7 +64,7 @@
       "type": "tokens",
       "default": "256",
       "accepted": "Positive integer up to the checkpoint’s max_position_embeddings. The bert-base-uncased FP16 recipe selects 128.",
-      "source": "families/bert/model.py#L931-L952"
+      "source": "families/bert/model.py#L939-L944"
     },
     {
       "name": "--quantization",
@@ -72,7 +72,7 @@
       "type": "choice",
       "default": "none",
       "accepted": "none or fp8. FP8 requires fp16 precision, TP1 and an empty fp32_layers list.",
-      "source": "families/bert/model.py#L931-L952"
+      "source": "families/bert/model.py#L945-L952"
     },
     {
       "name": "--backend",
@@ -98,5 +98,16 @@
       "accepted": "Single-item batches only.",
       "source": "families/bert/cli.py#L44-L55"
     }
-  ]
+  ],
+  "cards": {
+    "google-bert/bert-base-uncased": {
+      "title": "BERT Base Uncased",
+      "rank": 3,
+      "preferred": "bert-base-uncased"
+    },
+    "sentence-transformers/all-MiniLM-L6-v2": {
+      "title": "MiniLM L6 v2",
+      "rank": 14
+    }
+  }
 }

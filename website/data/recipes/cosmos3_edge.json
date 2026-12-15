@@ -165,5 +165,19 @@
       "accepted": "Optional system text. On Edge, enable chat formatting and supply the system message only once.",
       "source": "families/cosmos3_edge/runtime/edge_llm/request.h#L99-L110"
     }
-  ]
+  ],
+  "illustration": "visual-reasoning",
+  "studies": [
+    {
+      "title": "Cosmos3-Edge reasoning",
+      "url": "/models-recipes/cosmos3-edge-llm"
+    }
+  ],
+  "cards": {
+    "nvidia/Cosmos3-Edge": {
+      "title": "Cosmos3-Edge",
+      "rank": 0,
+      "preferred": "cosmos3-edge-fp16"
+    }
+  }
 }

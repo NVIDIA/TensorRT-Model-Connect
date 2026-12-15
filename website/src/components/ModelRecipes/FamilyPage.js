@@ -4,13 +4,27 @@
  */
 import React from 'react';
 import useBrokenLinks from '@docusaurus/useBrokenLinks';
+import Link from '@docusaurus/Link';
+import Layout from '@theme/Layout';
 import RecipePageLayout from './RecipePageLayout';
-import {byFamily, bySlug} from './data';
+import {byFamily, bySlug, homePath} from './data';
 
 export default function FamilyPage({familySlug}) {
-  const family = bySlug.get(familySlug);
+  const family = bySlug.get(familySlug) || familySlug;
   const {collectAnchor} = useBrokenLinks();
-  for (const recipe of byFamily.get(family)) {
+  const profiles = byFamily.get(family);
+  if (!profiles?.length) {
+    return (
+      <Layout title={family + ' model recipes'}>
+        <main className="container margin-vert--lg">
+          <h1>{family}</h1>
+          <p>This family has no published recipes yet.</p>
+          <Link to={homePath}>Browse available models</Link>
+        </main>
+      </Layout>
+    );
+  }
+  for (const recipe of profiles) {
     collectAnchor('recipe-' + recipe.name);
     for (const task of recipe.interfaces) collectAnchor('api-' + task);
   }

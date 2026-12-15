@@ -102,7 +102,9 @@ export function CopyButton({value, label = 'Copy', name, className = ''}) {
   const [status, setStatus] = useState('');
   const timer = useRef();
   useEffect(() => () => clearTimeout(timer.current), []);
-  useEffect(() => setStatus(''), [value]);
+  useEffect(() => {
+    setStatus('');
+  }, [value]);
   async function copy() {
     let result = 'Copied';
     try {

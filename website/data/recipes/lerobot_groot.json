@@ -4,5 +4,17 @@
       "model": "nvidia/GR00T-N1.7-LIBERO",
       "note": "The family command selects the Isaac LIBERO-10 policy from the pinned release."
     }
+  },
+  "studies": [
+    {
+      "title": "GR00T N1.7 on Isaac LIBERO-10",
+      "url": "/models-recipes/groot-isaac-libero10"
+    }
+  ],
+  "cards": {
+    "nvidia/GR00T-N1.7-LIBERO": {
+      "title": "GR00T N1.7",
+      "rank": 7
+    }
   }
 }
