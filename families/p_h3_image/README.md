@@ -8,7 +8,8 @@ eight-step checkpoint schedule and the complete tiled ViT image decoder.
 
 Build one image with sides divisible by 256 and an area of 2–9 megapixels.
 The default profile is 1024×2048, with up to 256 prompt tokens. The direct
-test builds a 128-token profile. Parallelism, quantization, editing and prompt
+test builds a 128-token profile. Native requests accept up to 8192 UTF-8 prompt
+bytes before tokenization. Parallelism, quantization, editing and prompt
 upsampling are outside this profile.
 
 The public Task accepts `seed` as an integer from 0 to 2^32−1. For exact input

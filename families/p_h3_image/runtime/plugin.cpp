@@ -99,7 +99,7 @@ class Pipeline final : public internal::IModel, public internal::ITextToImage {
         const auto seed = *internal::config_get<int64_t>(config, fields, "seed");
         if (seed < 0 || seed > std::numeric_limits<uint32_t>::max())
             throw std::invalid_argument("Invalid image noise seed");
-        auto ids = tokenizer_->encode(std::string(request.prompt));
+        auto ids = tokenizer_->encode(request.prompt);
         const int length = static_cast<int>(ids.size());
         if (!length || length > cfg_.at("max_prompt_tokens").get<int>())
             throw std::invalid_argument(
@@ -404,6 +404,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     }
     if (!std::all_of(scales.begin(), scales.end(), [](float x) { return x > 0; }))
         throw std::runtime_error("P-H3-Image VAE standard deviations must be positive");
+    const auto tokenizer_bytes = section(context.reader, "tokenizer.json");
+    auto tokenizer = CreateBpeTokenizer(tokenizer_bytes.data(), tokenizer_bytes.size(), false);
     auto load = [&](const std::string& name) {
         const auto plan = section(context.reader, name + ".plan");
         auto engine = context.backend.create_module(plan.data(), plan.size(), {});
@@ -431,8 +433,6 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::runtime_error("Invalid text sink");
     F32 sink(5120);
     std::memcpy(sink.data(), sink_bytes.data(), sink_bytes.size());
-    const auto tokenizer = section(context.reader, "tokenizer.json");
-    return new Pipeline(std::move(engines),
-                        CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), false),
-                        std::move(cfg), std::move(sink), std::move(means), std::move(scales));
+    return new Pipeline(std::move(engines), std::move(tokenizer), std::move(cfg), std::move(sink),
+                        std::move(means), std::move(scales));
 }

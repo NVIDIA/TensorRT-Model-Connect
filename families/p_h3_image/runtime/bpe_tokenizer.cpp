@@ -23,8 +23,10 @@
 #include <utility>
 #include <vector>
 
-namespace trtmc {
+namespace trtmc::p_h3_image {
 namespace {
+
+constexpr std::size_t kMaxPromptBytes = 8 * 1024;
 
 // ─── UTF-8 helpers ───
 
@@ -165,7 +167,9 @@ class BpeTokenizer final : public ITokenizer {
         encode_bytelevel(normalized, result);
     }
 
-    std::vector<int32_t> encode(const std::string& text) const override {
+    std::vector<int32_t> encode(std::string_view text) const override {
+        if (text.size() > kMaxPromptBytes)
+            throw std::invalid_argument("P-H3-Image prompts must be at most 8192 UTF-8 bytes");
         std::vector<int32_t> result;
         if (text.empty())
             return result;
@@ -175,7 +179,7 @@ class BpeTokenizer final : public ITokenizer {
                 result.push_back(bos_id);
         }
 
-        auto segments = split_added_tokens(text);
+        auto segments = split_added_tokens(std::string(text));
         for (const auto& seg : segments) {
             if (seg.added_id >= 0)
                 result.push_back(seg.added_id);
@@ -553,7 +557,8 @@ class BpeTokenizer final : public ITokenizer {
         parse_vocab(j);
         parse_merges(j);
         parse_added_tokens(j);
-        parse_post_processor(j);
+        if (mAddSpecialTokens)
+            parse_post_processor(j);
         if (j.at("normalizer").value("type", "") != "NFC")
             throw std::runtime_error("Expected P-H3-Image NFC normalizer");
         const auto& pretokenizer = j.at("pre_tokenizer");
@@ -690,4 +695,4 @@ std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
     return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
 }
 
-} // namespace trtmc
+} // namespace trtmc::p_h3_image
