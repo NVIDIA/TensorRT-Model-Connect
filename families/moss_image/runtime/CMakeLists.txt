@@ -3,6 +3,14 @@
 
 find_package(ICU REQUIRED COMPONENTS uc)
 
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties(
+    sampling.cpp
+    ${PROJECT_SOURCE_DIR}/families/moss_image/tests/cpp/test_sampling.cpp
+    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
+  )
+endif()
+
 add_library(trtmc_model_moss_image SHARED
   pipeline.cpp
   plugin.cpp
@@ -33,9 +41,6 @@ if(TRTMC_BUILD_TESTS)
   )
   target_include_directories(test_moss_image_sampling PRIVATE ${PROJECT_SOURCE_DIR})
   target_compile_options(test_moss_image_sampling PRIVATE -Wall -Wextra -Wpedantic)
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(test_moss_image_sampling PRIVATE -mfma -ffp-contract=fast)
-  endif()
   add_test(NAME moss_image_sampling COMMAND test_moss_image_sampling)
 
   add_executable(test_moss_image_tokenizer

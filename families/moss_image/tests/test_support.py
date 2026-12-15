@@ -382,16 +382,201 @@ def test_validate_snapshot_rejects_invalid_tokenizer_contracts(tmp_path: Path) -
         validate_snapshot(snap_payload_tpl)
 
 
-def test_reference_loader_never_executes_checkpoint_python() -> None:
-    ref_source = (Path(__file__).parent / "reference.py").read_text(encoding="utf-8")
-    e2e_source = (Path(__file__).parent / "test_e2e.py").read_text(encoding="utf-8")
-    assert "exec_module" not in ref_source
-    assert "trust_remote_code=True" not in ref_source
-    assert "trust_remote_code=False" in ref_source
-    assert "use_safetensors=True" in ref_source
-    assert "chat_template=QWEN3_5_CHAT_TEMPLATE" in ref_source
-    assert "chat_template=QWEN3_5_CHAT_TEMPLATE" in e2e_source
-    assert "trust_remote_code=False" in e2e_source
+def test_reference_loader_enforces_local_safetensors_and_no_remote_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ast
+    import sys
+    import types
+
+    from families.moss_image.tests import reference
+
+    calls: list[tuple[str, Path, dict[str, object]]] = []
+
+    class _FakeModule:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.eval_called = False
+
+        def eval(self):
+            self.eval_called = True
+            return self
+
+    def _make_loader(label: str):
+        class _Loader:
+            @classmethod
+            def from_pretrained(cls, path, **kwargs):
+                calls.append((label, Path(path), dict(kwargs)))
+                return _FakeModule(label)
+
+        return _Loader
+
+    class _FakePipeline:
+        def __init__(self, **components) -> None:
+            self.components = components
+            self.progress_disabled = False
+
+        def set_progress_bar_config(self, *, disable: bool) -> None:
+            self.progress_disabled = disable
+
+    fake_torch = types.SimpleNamespace(float32="fp32", bfloat16="bf16")
+    fake_transformers = types.SimpleNamespace(
+        AutoModel=_make_loader("text_encoder"),
+        AutoTokenizer=_make_loader("tokenizer"),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setattr(
+        reference,
+        "_build_reference_classes",
+        lambda: (
+            _make_loader("vae"),
+            _make_loader("transformer"),
+            _make_loader("scheduler"),
+            _FakePipeline,
+        ),
+    )
+
+    pipe = reference.load_reference_pipeline(tmp_path)
+    assert pipe.progress_disabled is True
+
+    by_label = {label: (path, kwargs) for label, path, kwargs in calls}
+    assert set(by_label) == {"vae", "text_encoder", "tokenizer", "transformer", "scheduler"}
+    assert by_label["vae"] == (
+        tmp_path / "vae",
+        {"local_files_only": True, "use_safetensors": True, "torch_dtype": "fp32"},
+    )
+    assert by_label["text_encoder"] == (
+        tmp_path / "text_encoder",
+        {
+            "local_files_only": True,
+            "trust_remote_code": False,
+            "use_safetensors": True,
+            "dtype": "bf16",
+        },
+    )
+    assert by_label["tokenizer"] == (
+        tmp_path / "tokenizer",
+        {"local_files_only": True, "trust_remote_code": False},
+    )
+    assert by_label["transformer"] == (
+        tmp_path / "transformer",
+        {"local_files_only": True, "use_safetensors": True, "torch_dtype": "bf16"},
+    )
+    assert by_label["scheduler"] == (
+        tmp_path / "scheduler",
+        {"local_files_only": True},
+    )
+
+    # Verify AST call sites across reference.py and test_e2e.py never execute checkpoint code
+    # and always pass the pinned chat template and trust_remote_code=False.
+    for filename in ("reference.py", "test_e2e.py"):
+        tree = ast.parse((Path(__file__).parent / filename).read_text(encoding="utf-8"))
+        apply_calls = 0
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            attr = node.func.attr if isinstance(node.func, ast.Attribute) else None
+            assert attr != "exec_module"
+            kw = {item.arg: item.value for item in node.keywords if item.arg is not None}
+            if attr == "from_pretrained":
+                assert isinstance(kw.get("local_files_only"), ast.Constant)
+                assert kw["local_files_only"].value is True
+                owner = (
+                    node.func.value.id
+                    if isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    else None
+                )
+                if owner in {"AutoModel", "AutoTokenizer"} or "trust_remote_code" in kw:
+                    assert isinstance(kw.get("trust_remote_code"), ast.Constant)
+                    assert kw["trust_remote_code"].value is False
+            if attr == "apply_chat_template":
+                apply_calls += 1
+                tpl = kw.get("chat_template")
+                assert isinstance(tpl, ast.Name) and tpl.id == "QWEN3_5_CHAT_TEMPLATE"
+        assert apply_calls >= 1
+
+
+def test_validate_tokenizer_enforces_size_limit_and_strict_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from families.moss_image import checkpoint as ckpt
+
+    snap_ok = _minimal_snapshot(tmp_path / "tok_exact")
+    tok_path = snap_ok / "tokenizer" / "tokenizer.json"
+    original_bytes = tok_path.read_bytes()
+    monkeypatch.setattr(ckpt, "MAX_TOKENIZER_BYTES", len(original_bytes))
+    assert ckpt.validate_tokenizer(snap_ok / "tokenizer") == original_bytes
+
+    monkeypatch.setattr(ckpt, "MAX_TOKENIZER_BYTES", len(original_bytes) - 1)
+    with pytest.raises(ValueError, match="byte limit"):
+        ckpt.validate_tokenizer(snap_ok / "tokenizer")
+
+    monkeypatch.undo()
+    snap_nan = _minimal_snapshot(tmp_path / "tok_nan")
+    nan_text = (snap_nan / "tokenizer" / "tokenizer.json").read_text(encoding="utf-8")
+    assert nan_text.rstrip().endswith("}")
+    (snap_nan / "tokenizer" / "tokenizer.json").write_text(
+        nan_text.rstrip()[:-1] + ', "ignored_extra": NaN}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="nonstandard numeric literal"):
+        ckpt.validate_tokenizer(snap_nan / "tokenizer")
+
+    snap_inf = _minimal_snapshot(tmp_path / "cfg_inf")
+    cfg_text = (snap_inf / "scheduler" / "scheduler_config.json").read_text(encoding="utf-8")
+    (snap_inf / "scheduler" / "scheduler_config.json").write_text(
+        cfg_text.rstrip()[:-1] + ', "extra": Infinity}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="nonstandard numeric literal"):
+        validate_snapshot(snap_inf)
+
+    snap_ovf = _minimal_snapshot(tmp_path / "tok_overflow")
+    ovf_text = (snap_ovf / "tokenizer" / "tokenizer.json").read_text(encoding="utf-8")
+    (snap_ovf / "tokenizer" / "tokenizer.json").write_text(
+        ovf_text.rstrip()[:-1] + ', "extra": 1e999}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="overflows IEEE-754 double"):
+        ckpt.validate_tokenizer(snap_ovf / "tokenizer")
+
+    snap_zero = _minimal_snapshot(tmp_path / "tok_cfg_zero")
+    tok_cfg = json.loads(
+        (snap_zero / "tokenizer" / "tokenizer_config.json").read_text(encoding="utf-8")
+    )
+    tok_cfg["add_prefix_space"] = 0
+    _write_json(snap_zero / "tokenizer" / "tokenizer_config.json", tok_cfg)
+    with pytest.raises(ValueError, match="add_prefix_space"):
+        validate_snapshot(snap_zero)
+
+    snap_null = _minimal_snapshot(tmp_path / "tok_cfg_null")
+    tok_cfg_null = json.loads(
+        (snap_null / "tokenizer" / "tokenizer_config.json").read_text(encoding="utf-8")
+    )
+    tok_cfg_null["truncation_side"] = None
+    _write_json(snap_null / "tokenizer" / "tokenizer_config.json", tok_cfg_null)
+    with pytest.raises(ValueError, match="truncation_side"):
+        validate_snapshot(snap_null)
+
+    snap_surr = _minimal_snapshot(tmp_path / "tok_surrogate")
+    surr_text = (snap_surr / "tokenizer" / "tokenizer.json").read_text(encoding="utf-8")
+    (snap_surr / "tokenizer" / "tokenizer.json").write_text(
+        surr_text.rstrip()[:-1] + ', "extra": "\\ud800"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="lone UTF-16 surrogate"):
+        ckpt.validate_tokenizer(snap_surr / "tokenizer")
+
+    snap_surr_key = _minimal_snapshot(tmp_path / "tok_surrogate_key")
+    surr_key_text = (snap_surr_key / "tokenizer" / "tokenizer.json").read_text(encoding="utf-8")
+    (snap_surr_key / "tokenizer" / "tokenizer.json").write_text(
+        surr_key_text.rstrip()[:-1] + ', "\\ud800": "ok"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="lone UTF-16 surrogate"):
+        ckpt.validate_tokenizer(snap_surr_key / "tokenizer")
 
 
 def test_validate_vae_bn_stats_rejects_negative_and_nonfinite() -> None:

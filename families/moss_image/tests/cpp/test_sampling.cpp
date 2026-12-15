@@ -5,14 +5,55 @@
 
 #include "families/moss_image/runtime/sampling.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
 
 bool close_to(float actual, float expected, float tol) {
     return std::isfinite(actual) && std::fabs(actual - expected) <= tol;
+}
+
+std::vector<float> ref_float32_grid(int64_t count, double shift) {
+    const double lower = shift / (1000.0 + shift - 1.0);
+    const float start = 1.0F;
+    const float end = static_cast<float>(lower);
+    const float sf = static_cast<float>(shift);
+    std::vector<float> out(static_cast<std::size_t>(count));
+    if (count == 1) {
+        out[0] = (sf * start) / (1.0F + (sf - 1.0F) * start);
+        return out;
+    }
+    const float step = (end - start) / static_cast<float>(count - 1);
+    const int64_t halfway = count / 2;
+    for (int64_t i = 0; i < count; ++i) {
+        const float vf = i < halfway ? start + step * static_cast<float>(i)
+                                     : end - step * static_cast<float>(count - i - 1);
+        out[static_cast<std::size_t>(i)] = (sf * vf) / (1.0F + (sf - 1.0F) * vf);
+    }
+    return out;
+}
+
+std::vector<std::size_t> ref_training_indices(int64_t steps, const std::vector<float>& training) {
+    const auto sigmas = ref_float32_grid(steps, 5.0);
+    std::vector<std::size_t> indices;
+    for (const float sigma : sigmas) {
+        const auto it = std::lower_bound(training.begin(), training.end(), sigma);
+        const std::size_t upper = it == training.end()
+                                      ? training.size() - 1
+                                      : static_cast<std::size_t>(it - training.begin());
+        const std::size_t lower = upper > 0 ? upper - 1 : 0;
+        const std::size_t chosen =
+            std::fabs(sigma - training[lower]) <= std::fabs(training[upper] - sigma) ? lower
+                                                                                     : upper;
+        if (indices.empty() || training[indices.back()] != training[chosen])
+            indices.push_back(chosen);
+    }
+    return indices;
 }
 
 } // namespace
@@ -56,6 +97,52 @@ int main() {
     for (std::size_t i = 1; i < thousand.size(); ++i) {
         if (!(thousand[i] < thousand[i - 1]))
             throw std::runtime_error("1000-step MOSS-Image sigmas must strictly decrease");
+    }
+
+    // Exhaustive training-index parity across every supported step count 1..1000
+    // plus hardcoded PyTorch float32 linspace fixtures (independent of compiler FMA).
+    auto training = ref_float32_grid(1000, 1.0);
+    std::reverse(training.begin(), training.end());
+    const auto index_checksum = [&](const std::vector<float>& schedule) -> uint64_t {
+        uint64_t chk = 0;
+        for (std::size_t i = 0; i + 1 < schedule.size(); ++i) {
+            const auto it = std::lower_bound(training.begin(), training.end(), schedule[i]);
+            if (it == training.end() || *it != schedule[i])
+                throw std::runtime_error("sigma_schedule entry is not a training grid sigma");
+            const uint64_t idx = static_cast<uint64_t>(it - training.begin());
+            chk = chk * 1315423911ULL + idx + static_cast<uint64_t>(i) + 1ULL;
+        }
+        return chk;
+    };
+    struct ScheduleFixture {
+        int64_t steps;
+        std::size_t expected_active;
+        uint64_t expected_checksum;
+    };
+    const ScheduleFixture fixtures[] = {
+        {1, 1, 0x00000000000003e8ULL},      {20, 20, 0xac120bf471bc9121ULL},
+        {50, 50, 0x71bf3d39f2c0db28ULL},    {822, 556, 0x2d238ff9ae932bafULL},
+        {984, 610, 0x05dcb8bbac5c2c42ULL},  {997, 614, 0xad7fe65170600f47ULL},
+        {1000, 615, 0xc5c3a0c12a82da56ULL},
+    };
+    for (const auto& fx : fixtures) {
+        const auto actual = sigma_schedule(fx.steps);
+        if (actual.size() != fx.expected_active + 1 || actual.back() != 0.0F ||
+            index_checksum(actual) != fx.expected_checksum)
+            throw std::runtime_error("sigma_schedule PyTorch fixture mismatch for step count " +
+                                     std::to_string(fx.steps));
+    }
+    for (int64_t steps = 1; steps <= 1000; ++steps) {
+        const auto actual = sigma_schedule(steps);
+        const auto expected_indices = ref_training_indices(steps, training);
+        if (actual.size() != expected_indices.size() + 1 || actual.back() != 0.0F)
+            throw std::runtime_error("sigma_schedule length mismatch for step count " +
+                                     std::to_string(steps));
+        for (std::size_t i = 0; i < expected_indices.size(); ++i) {
+            if (actual[i] != training[expected_indices[i]])
+                throw std::runtime_error("sigma_schedule training index mismatch for step count " +
+                                         std::to_string(steps));
+        }
     }
 
     const auto sinu = time_sinusoid(1000.0F);

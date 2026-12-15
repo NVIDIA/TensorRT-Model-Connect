@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,11 +26,37 @@ int main(int argc, char** argv) {
     std::ifstream stream(argv[1], std::ios::binary);
     if (!stream)
         throw std::invalid_argument("cannot open MOSS-Image tokenizer.json");
-    const std::string json_bytes((std::istreambuf_iterator<char>(stream)), {});
-    trtmc::moss_image::Qwen3BpeTokenizer tokenizer(json_bytes, 248320);
-    for (std::string line; std::getline(std::cin, line);) {
-        for (const int32_t token : tokenizer.encode_chat_prompt(line, limit))
-            std::cout << token << ' ';
-        std::cout << '\n';
+    constexpr std::size_t kMaxTokenizerBytes = 64U * 1024U * 1024U;
+    std::string json_bytes;
+    char buf[8192];
+    while (stream.read(buf, sizeof(buf)) || stream.gcount() > 0) {
+        const auto got = static_cast<std::size_t>(stream.gcount());
+        if (json_bytes.size() + got > kMaxTokenizerBytes)
+            throw std::invalid_argument("tokenizer.json exceeds 64 MiB limit");
+        json_bytes.append(buf, got);
     }
+    if (json_bytes.find('\0') != std::string::npos)
+        throw std::invalid_argument("tokenizer.json contains raw NUL byte");
+    trtmc::moss_image::Qwen3BpeTokenizer tokenizer(json_bytes, 248320);
+    constexpr std::size_t kMaxStdinBytes = 16U * 1024U * 1024U;
+    constexpr std::size_t kMaxPrompts = 1024U;
+    std::string payload;
+    while (std::cin.read(buf, sizeof(buf)) || std::cin.gcount() > 0) {
+        const auto got = static_cast<std::size_t>(std::cin.gcount());
+        if (payload.size() + got > kMaxStdinBytes)
+            throw std::invalid_argument("stdin payload exceeds 16 MiB limit");
+        payload.append(buf, got);
+    }
+    if (payload.find('\0') != std::string::npos)
+        throw std::invalid_argument("stdin payload contains raw NUL byte");
+    const auto prompts = nlohmann::json::parse(payload);
+    if (!prompts.is_array() || prompts.size() > kMaxPrompts)
+        throw std::invalid_argument("stdin must be a JSON array of at most 1024 prompt strings");
+    nlohmann::json encoded = nlohmann::json::array();
+    for (const auto& item : prompts) {
+        if (!item.is_string())
+            throw std::invalid_argument("each prompt entry must be a JSON string");
+        encoded.push_back(tokenizer.encode_chat_prompt(item.get<std::string>(), limit));
+    }
+    std::cout << encoded.dump() << '\n';
 }

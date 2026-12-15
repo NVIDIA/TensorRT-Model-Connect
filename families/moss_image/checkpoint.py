@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 from .chat_template import CANONICAL_USER_CHAT_TEMPLATE, QWEN3_5_CHAT_TEMPLATE
@@ -168,8 +169,45 @@ def _matches(value, expected):
     return value == expected
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"JSON contains nonstandard numeric literal: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"JSON float overflows IEEE-754 double: {token}")
+    return value
+
+
+def _check_utf8_scalars(value: object) -> None:
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("JSON string contains lone UTF-16 surrogate") from exc
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_utf8_scalars(key)
+            _check_utf8_scalars(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_utf8_scalars(item)
+
+
+def _load_strict_json(raw: str) -> object:
+    parsed = json.loads(
+        raw,
+        object_pairs_hook=_unique_fields,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+    )
+    _check_utf8_scalars(parsed)
+    return parsed
+
+
 def read_config(path: Path, expected: dict) -> dict:
-    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    data = _load_strict_json(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{path.name} must contain a JSON object")
     for field, value in expected.items():
@@ -214,6 +252,7 @@ def _byte_level_symbols() -> frozenset[str]:
 
 _BYTE_LEVEL_SYMBOLS = _byte_level_symbols()
 MAX_ADDED_TOKEN_BYTES = 64
+MAX_TOKENIZER_BYTES = 64 * 1024 * 1024
 _ALLOWED_CHAT_TEMPLATES = frozenset(
     tpl.replace("\r\n", "\n").strip()
     for tpl in (QWEN3_5_CHAT_TEMPLATE, CANONICAL_USER_CHAT_TEMPLATE)
@@ -229,14 +268,14 @@ def _validate_tokenizer_config(tokenizer_dir: Path) -> None:
     cfg_path = tokenizer_dir / "tokenizer_config.json"
     if not cfg_path.is_file():
         raise ValueError("tokenizer/tokenizer_config.json is required")
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    cfg = _load_strict_json(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(cfg, dict):
         raise ValueError("tokenizer/tokenizer_config.json must contain a JSON object")
-    if cfg.get("truncation_side", "right") not in (None, "right"):
-        raise ValueError(f"unsupported MOSS-Image truncation_side: {cfg.get('truncation_side')!r}")
-    if cfg.get("add_prefix_space", False) not in (None, False):
+    if "truncation_side" in cfg and cfg["truncation_side"] != "right":
+        raise ValueError(f"unsupported MOSS-Image truncation_side: {cfg['truncation_side']!r}")
+    if "add_prefix_space" in cfg and cfg["add_prefix_space"] is not False:
         raise ValueError("unsupported MOSS-Image tokenizer add_prefix_space")
-    if cfg.get("split_special_tokens", False) not in (None, False):
+    if "split_special_tokens" in cfg and cfg["split_special_tokens"] is not False:
         raise ValueError("unsupported MOSS-Image tokenizer split_special_tokens")
     if cfg.get("bos_token") is not None:
         raise ValueError("unsupported MOSS-Image tokenizer bos_token")
@@ -253,10 +292,13 @@ def _validate_tokenizer_config(tokenizer_dir: Path) -> None:
 
 def validate_tokenizer(tokenizer_dir: Path) -> bytes:
     path = tokenizer_dir / "tokenizer.json"
-    raw = path.read_bytes()
+    with path.open("rb") as handle:
+        raw = handle.read(MAX_TOKENIZER_BYTES + 1)
+    if len(raw) > MAX_TOKENIZER_BYTES:
+        raise ValueError(f"tokenizer/tokenizer.json exceeds {MAX_TOKENIZER_BYTES} byte limit")
     if b"\x00" in raw:
         raise ValueError("tokenizer/tokenizer.json contains raw NUL byte")
-    data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+    data = _load_strict_json(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("tokenizer/tokenizer.json must contain a JSON object")
     if "version" in data and data["version"] != "1.0":
@@ -463,7 +505,9 @@ def _component_shards(
         single_name = "diffusion_pytorch_model.safetensors"
     index_path = component_dir / index_name
     if index_path.is_file():
-        data = json.loads(index_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+        data = _load_strict_json(index_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"{component}/{index_name} must contain a JSON object")
         weight_map = data.get("weight_map")
         if not isinstance(weight_map, dict) or not weight_map:
             raise ValueError(f"{component}/{index_name}: missing weight_map")

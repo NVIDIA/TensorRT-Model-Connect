@@ -1,29 +1,37 @@
 This family includes or restates material from the following upstream sources:
 
 1. OpenAI GPT-2 ByteLevel BPE byte-to-Unicode bijection
-   Source: https://github.com/openai/gpt-2/blob/master/src/encoder.py
+   Source: https://github.com/openai/gpt-2/blob/0f97760ebe1ccad5778a6d5957b2be9800e4efd8/src/encoder.py
+   Revision: 0f97760ebe1ccad5778a6d5957b2be9800e4efd8
+   License: https://github.com/openai/gpt-2/blob/0f97760ebe1ccad5778a6d5957b2be9800e4efd8/LICENSE
    Used in: checkpoint.py, runtime/tokenizer.cpp, tests/test_support.py,
             tests/cpp/test_tokenizer_policy.cpp
-   Copyright (c) 2019 OpenAI
-   Licensed under the MIT License:
 
-   Permission is hereby granted, free of charge, to any person obtaining a copy
-   of this software and associated documentation files (the "Software"), to deal
-   in the Software without restriction, including without limitation the rights
-   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-   copies of the Software, and to permit persons to whom the Software is
-   furnished to do so, subject to the following conditions:
+   Modified MIT License
 
-   The above copyright notice and this permission notice shall be included in all
-   copies or substantial portions of the Software.
+   Software Copyright (c) 2019 OpenAI
 
-   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-   SOFTWARE.
+   We don’t claim ownership of the content you create with GPT-2, so it is yours to do with as you please.
+   We only ask that you use GPT-2 responsibly and clearly indicate your content was created using GPT-2.
+
+   MIT License Copyright (c) 2019 OpenAI
+   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+   associated documentation files (the "Software"), to deal in the Software without restriction,
+   including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+   and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
+   subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included
+   in all copies or substantial portions of the Software.
+   The above copyright notice and this permission notice need not be included
+   with content created by the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+   BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+   OR OTHER DEALINGS IN THE SOFTWARE.
 
 2. OpenMOSS-Team MOSS-Image-SFT pipeline reference
    Source: https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT/blob/f972bd4b4b9e3852133cc5da954d87bc32cd8fb9/pipeline_moss_image.py

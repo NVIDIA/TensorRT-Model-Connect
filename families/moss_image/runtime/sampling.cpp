@@ -26,13 +26,19 @@ constexpr double kTextRopeTheta = 10000000.0;
 
 std::vector<float> shifted_grid(int64_t count, double shift) {
     const double lower = shift / (static_cast<double>(kTrainTimesteps) + shift - 1.0);
+    const float start = 1.0F;
+    const float end = static_cast<float>(lower);
+    const float sf = static_cast<float>(shift);
     std::vector<float> out(static_cast<std::size_t>(count));
+    if (count == 1) {
+        out[0] = (sf * start) / (1.0F + (sf - 1.0F) * start);
+        return out;
+    }
+    const float step = (end - start) / static_cast<float>(count - 1);
+    const int64_t halfway = count / 2;
     for (int64_t i = 0; i < count; ++i) {
-        const double value = count == 1 ? 1.0
-                                        : 1.0 + (lower - 1.0) * static_cast<double>(i) /
-                                                    static_cast<double>(count - 1);
-        const float vf = static_cast<float>(value);
-        const float sf = static_cast<float>(shift);
+        const float vf = i < halfway ? start + step * static_cast<float>(i)
+                                     : end - step * static_cast<float>(count - i - 1);
         out[static_cast<std::size_t>(i)] = (sf * vf) / (1.0F + (sf - 1.0F) * vf);
     }
     return out;

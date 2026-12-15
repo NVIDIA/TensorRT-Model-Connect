@@ -306,4 +306,24 @@ int main() {
         if (large_ids.size() != 65524 || large_ids[0] != long_id || large_ids[1] != 'a')
             throw std::runtime_error("large added_tokens trie leftmost-longest match failed");
     }
+
+    // Leftmost priority across overlapping added tokens at different offsets:
+    // "ab" starts at offset 0 while longer "bcde" starts at offset 1, so "abcde"
+    // must emit the added token for "ab" followed by ordinary BPE for "cde".
+    {
+        auto parsed = nlohmann::json::parse(json_str);
+        const int32_t ab_id = parsed["model"]["vocab"]["ab"].get<int32_t>();
+        const int32_t bcde_id = 262;
+        parsed["added_tokens"].push_back(make_added(ab_id, "ab", false));
+        parsed["added_tokens"].push_back(make_added(bcde_id, "bcde", false));
+        Qwen3BpeTokenizer overlap_tok(parsed.dump(), 512);
+        const auto overlap_ids = overlap_tok.encode("abcde");
+        const std::vector<int32_t> expected_overlap = {ab_id, 'c', 'd', 'e'};
+        if (overlap_ids != expected_overlap)
+            throw std::runtime_error("added_tokens leftmost-over-longest offset priority failed");
+        const auto prefixed_ids = overlap_tok.encode("xabcde");
+        const std::vector<int32_t> expected_prefixed = {'x', ab_id, 'c', 'd', 'e'};
+        if (prefixed_ids != expected_prefixed)
+            throw std::runtime_error("added_tokens leftmost priority after prefix failed");
+    }
 }

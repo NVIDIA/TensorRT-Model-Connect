@@ -10,6 +10,7 @@ import os
 import re
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -106,6 +107,8 @@ def _check_tokenizer(binary: Path, tokenizer_dir: Path, tmp_path: Path, prompt: 
     prompts = (
         "",
         prompt,
+        "red\nblue",
+        "first line\nsecond line\nthird line",
         "café, naïve! 東京",
         "multiple  spaces and\ttabs",
         "Don't can't WE'RE it'll",
@@ -119,14 +122,15 @@ def _check_tokenizer(binary: Path, tokenizer_dir: Path, tmp_path: Path, prompt: 
     for limit in (16, 64, 512):
         completed = subprocess.run(
             [str(binary), str(tokenizer_dir / "tokenizer.json"), str(limit)],
-            input="\n".join(prompts) + "\n",
+            input=json.dumps(list(prompts)),
             capture_output=True,
             text=True,
             check=False,
             timeout=60,
         )
         assert completed.returncode == 0, completed.stderr[-4000:]
-        actual_ids = [list(map(int, line.split())) for line in completed.stdout.splitlines()]
+        actual_ids = json.loads(completed.stdout)
+        assert isinstance(actual_ids, list) and len(actual_ids) == len(prompts)
         reference_ids = []
         for text in prompts:
             formatted = ref_tokenizer.apply_chat_template(
@@ -249,17 +253,18 @@ def _run_chunked_text_encoder_plan(plan_bytes: bytes, token_ids: list[int]) -> n
             tensor = torch.from_numpy(np.ascontiguousarray(arr)).cuda()
             device_bufs[name] = tensor
             if -1 in tuple(engine.get_tensor_shape(name)):
-                context.set_input_shape(name, tuple(arr.shape))
-            context.set_tensor_address(name, tensor.data_ptr())
+                assert context.set_input_shape(name, tuple(arr.shape))
+            assert context.set_tensor_address(name, tensor.data_ptr())
 
         outputs = {}
         for i in range(engine.num_io_tensors):
             name = engine.get_tensor_name(i)
             if engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
                 shape = tuple(context.get_tensor_shape(name))
+                assert all(dim >= 0 for dim in shape), f"unresolved output shape {name}: {shape}"
                 buf = torch.empty(shape, dtype=torch.float32, device="cuda")
                 device_bufs[name] = buf
-                context.set_tensor_address(name, buf.data_ptr())
+                assert context.set_tensor_address(name, buf.data_ptr())
                 outputs[name] = buf
 
         assert context.execute_async_v3(stream.cuda_stream)
@@ -379,7 +384,7 @@ def _check_text_encoder_chunks(
                 {
                     "name": "prefix_causality_exact",
                     "label": "Chunk-0 output bit-identical across 64, 65, and 512 token runs",
-                    "scope": "independent_reference",
+                    "scope": "contract",
                     "actual": int(prefix_exact),
                     "operator": "==",
                     "expected": 1,
@@ -395,6 +400,37 @@ def _check_text_encoder_chunks(
     assert long_post_global_cos >= min_cos_bound
 
 
+def _bytecode_state(root: Path) -> dict[Path, tuple[int, int]]:
+    state: dict[Path, tuple[int, int]] = {}
+    for entry in root.rglob("*"):
+        if entry.name == "__pycache__" or entry.suffix == ".pyc":
+            stat = entry.stat()
+            state[entry] = (stat.st_mtime_ns, stat.st_size)
+    return state
+
+
+def _loaded_modules_under(root: Path) -> list[str]:
+    unresolved_root = root.absolute()
+    resolved_root = root.resolve()
+    loaded: list[str] = []
+    for name, mod in list(sys.modules.items()):
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        mod_path = Path(mod_file)
+        try:
+            if mod_path.absolute().is_relative_to(
+                unresolved_root
+            ) or mod_path.resolve().is_relative_to(resolved_root):
+                loaded.append(name)
+        except OSError:
+            continue
+    return loaded
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+@pytest.mark.e2e
 @covers_variant(precision="bf16")
 def test_e2e(case_name, tmp_path, request):
     _require_known_case(case_name, request)
@@ -412,6 +448,7 @@ def test_e2e(case_name, tmp_path, request):
             local_files_only=True,
         )
     )
+    initial_bytecode = _bytecode_state(model_dir)
     binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
     native_dir = _required_path(os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR")
@@ -522,20 +559,23 @@ def test_e2e(case_name, tmp_path, request):
                 str(model_dir / "tokenizer" / "tokenizer.json"),
                 str(seq_len),
             ],
-            input=long_prompt + "\n",
+            input=json.dumps([long_prompt]),
             capture_output=True,
             text=True,
             check=False,
             timeout=60,
         )
         assert tok_run.returncode == 0, tok_run.stderr[-4000:]
-        ids = list(map(int, tok_run.stdout.strip().split()))
+        parsed_ids = json.loads(tok_run.stdout)
+        assert isinstance(parsed_ids, list) and len(parsed_ids) == 1
+        ids = parsed_ids[0]
         assert len(ids) == seq_len
         encoder_batches[seq_len] = ids
     encoder_refs = generate(
         model_dir, case, initial, reference, encoder_token_batches=encoder_batches
     )
-    assert not (model_dir / "__pycache__").exists()
+    assert _bytecode_state(model_dir) == initial_bytecode
+    assert not _loaded_modules_under(model_dir)
     _check_text_encoder_chunks(bundle, encoder_batches, encoder_refs, tmp_path)
     record_evidence("reference", {"image": reference, "implementation": "MOSSImagePipeline"})
 
