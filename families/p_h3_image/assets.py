@@ -13,6 +13,9 @@ _QWEN_SPLIT = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+_BYTE_LEVEL_ALPHABET = frozenset(
+    map(chr, [*range(33, 127), *range(161, 173), *range(174, 256), *range(256, 324)])
+)
 
 
 def _reject_json_constant(value):
@@ -97,7 +100,9 @@ def _validate_tokenizer(document, vocab_size):
         model["type"] != "BPE"
         or model.get("dropout") is not None
         or model.get("unk_token") is not None
-        or model.get("continuing_subword_prefix")
+        or any(model.get(key) not in (None, "") for key in (
+            "continuing_subword_prefix", "end_of_word_suffix"
+        ))
         or any(model.get(key, False) for key in ("fuse_unk", "byte_fallback", "ignore_merges"))
     ):
         raise ValueError("expected a deterministic ByteLevel BPE model")
@@ -109,6 +114,8 @@ def _validate_tokenizer(document, vocab_size):
         or set(vocab.values()) != set(range(len(vocab)))
     ):
         raise ValueError("invalid or noncontiguous BPE vocabulary")
+    if not _BYTE_LEVEL_ALPHABET.issubset(vocab):
+        raise ValueError("BPE vocabulary must contain the complete byte alphabet")
 
     merges = model["merges"]
     if not isinstance(merges, list):

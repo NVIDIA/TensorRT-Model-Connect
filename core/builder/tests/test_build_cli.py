@@ -109,14 +109,18 @@ def test_build_command_uses_the_family_owned_default_task(monkeypatch, tmp_path:
 def test_build_command_uses_an_explicit_compatible_family(monkeypatch, tmp_path: Path) -> None:
     captured_requests = []
     monkeypatch.setattr(build_cli, "build", captured_requests.append)
-    monkeypatch.setattr(model_support, "_family_directories", lambda: [Path("specialized")])
-    declaration = family_support(
-        pipeline_classes=("SpecializedModularPipeline",),
-        tasks=("generation",),
-        default_task="generation",
-    )
+    monkeypatch.setattr(model_support, "_family_directories", lambda: [Path("general"), Path("specialized")])
+    declarations = {
+        "general": family_support(
+            model_types=("shared",), tasks=("generation",), default_task="generation",
+        ),
+        "specialized": family_support(
+            pipeline_classes=("SpecializedModularPipeline",),
+            tasks=("generation",), default_task="generation",
+        ),
+    }
     monkeypatch.setattr(
-        model_support, "_describe_family", lambda _family, metadata: declaration(metadata)
+        model_support, "_describe_family", lambda family, metadata: declarations[family.name](metadata)
     )
     model = tmp_path / "model"
     model.mkdir()
@@ -126,12 +130,10 @@ def test_build_command_uses_an_explicit_compatible_family(monkeypatch, tmp_path:
         '{"_class_name":"SpecializedModularPipeline"}', encoding="utf-8"
     )
 
-    assert build_cli.main([
-        "build", str(model), "--output", str(tmp_path / "out.bundle"),
-        "--family", "specialized",
-    ]) == 0
-
-    assert captured_requests[0].family == "specialized"
+    arguments = ["build", str(model), "--output", str(tmp_path / "out.bundle")]
+    assert build_cli.main(arguments) == 0
+    assert build_cli.main([*arguments, "--family", "specialized"]) == 0
+    assert [request.family for request in captured_requests] == ["general", "specialized"]
 
 
 def test_build_command_reports_ambiguous_family_choices(

@@ -331,16 +331,12 @@ class BpeTokenizer final : public ITokenizer {
         }
 
         for (const auto& word : words) {
-            auto chars = byte_encode(word);
-            if (!chars.empty() && !mEndOfWordSuffix.empty()) {
-                chars.back() += mEndOfWordSuffix;
-            }
-            auto tokens = apply_merges(std::move(chars));
+            const auto tokens = apply_merges(byte_encode(word));
             for (const auto& token : tokens) {
                 auto it = mTokenToId.find(token);
-                if (it != mTokenToId.end()) {
-                    result.push_back(it->second);
-                }
+                if (it == mTokenToId.end())
+                    throw std::runtime_error("P-H3-Image tokenizer produced an unknown BPE piece");
+                result.push_back(it->second);
             }
         }
     }
@@ -530,13 +526,6 @@ class BpeTokenizer final : public ITokenizer {
                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     }
 
-    static std::string optional_model_string(const nlohmann::json& model, const char* key) {
-        auto it = model.find(key);
-        if (it != model.end() && it->is_string())
-            return it->get<std::string>();
-        return {};
-    }
-
     void parse_tokenizer_json(const char* json_data, std::size_t json_size) {
         nlohmann::json j;
         try {
@@ -553,8 +542,15 @@ class BpeTokenizer final : public ITokenizer {
         if (!model.contains("merges") || !model["merges"].is_array())
             throw std::runtime_error("Invalid tokenizer.json: model.merges must be an array");
 
-        mEndOfWordSuffix = optional_model_string(model, "end_of_word_suffix");
+        const auto suffix = model.find("end_of_word_suffix");
+        if (suffix != model.end() && !suffix->is_null() && *suffix != "")
+            throw std::runtime_error("P-H3-Image tokenizer does not support an end-of-word suffix");
         parse_vocab(j);
+        for (const auto& piece : byte_tables().byte_to_utf8) {
+            if (mTokenToId.find(piece) == mTokenToId.end())
+                throw std::runtime_error(
+                    "P-H3-Image tokenizer requires the complete byte alphabet");
+        }
         parse_merges(j);
         parse_added_tokens(j);
         if (mAddSpecialTokens)
@@ -679,7 +675,6 @@ class BpeTokenizer final : public ITokenizer {
     bool mAddSpecialTokens = false;
     bool mAddPrefixSpace{false};
     std::unique_ptr<icu::RegexPattern> mRegex;
-    std::string mEndOfWordSuffix;
 
     // Post-processor: BOS/EOS token IDs to add when add_special_tokens=true
     // Vectors to support multiple BOS/EOS tokens (e.g. GLM-4: [gMASK] + <sop>)
