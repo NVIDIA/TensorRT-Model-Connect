@@ -703,7 +703,7 @@ def test_official_checkpoint_e2e(case_name: str, request, tmp_path: Path) -> Non
         primary_image, input_images, input_requests, native_entries, reference_entries, views
     )
     record_evidence(
-        "reference_comparison",
+        "contract_check",
         {
             "label": "cli:unsupported_prompt_rejected",
             "scope": "contract",
