@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "doge"
 TASKS = frozenset({"text_to_token_features"})
@@ -43,6 +44,7 @@ def _selected(config, case_name):
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select doge with an explicit E2E selector")
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     import torch
     from transformers import AutoModelForCausalLM
 
@@ -106,6 +108,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     assert consumer.is_file(), f"Missing Doge C++ SDK consumer at {consumer}"
     request_file = tmp_path / "token_ids.json"
     request_file.write_text(json.dumps(requests), encoding="utf-8")
+    record_evidence("inputs", {"token_id_batches": requests})
     completed = subprocess.run(
         [str(consumer), str(bundle), str(runtime), str(request_file)],
         check=True,
@@ -129,13 +132,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
 
     for ids, actual in zip(requests, results, strict=True):
         length = len(ids)
+        record_evidence("inputs", {"token_ids": ids})
         inputs = torch.tensor([ids])
         with torch.inference_mode():
             expected = reference(
                 input_ids=inputs, attention_mask=torch.ones_like(inputs), use_cache=False
             ).last_hidden_state.numpy()[0]
+        record_evidence("reference", expected)
         assert actual["shape"] == list(expected.shape)
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
+        record_evidence("native", native)
         assert np.isfinite(native).all()
         np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
         assert [token["token_id"] for token in actual["tokens"]] == ids

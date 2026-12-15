@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
     for (i = 0; i < view.value_count; ++i) {
         if (i)
             putchar(',');
-        printf("%.*g", FLT_DECIMAL_DIG, (double)view.values[i]);
+        printf("%.*g", DBL_DECIMAL_DIG, (double)view.values[i]);
     }
     puts("]}");
     status = fflush(stdout) == 0 && !ferror(stdout) ? 0 : 1;

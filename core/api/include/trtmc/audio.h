@@ -34,6 +34,7 @@ typedef struct {
     double inference_ms;
 } trtmc_audio_result_view_v1;
 
+#define TRTMC_TASK_AUDIO_TO_AUDIO "audio_to_audio"
 #define TRTMC_TASK_TEXT_TO_AUDIO "text_to_audio"
 #define TRTMC_TASK_SPECTROGRAM_TO_AUDIO "spectrogram_to_audio"
 #define TRTMC_TASK_TEXT_AUDIO_TOKEN_HISTORY_TO_AUDIO "text_audio_token_history_to_audio"
@@ -45,12 +46,27 @@ typedef struct {
 #define TRTMC_TASK_AUDIO_LANGUAGE_IDENTIFICATION "audio_language_identification"
 #define TRTMC_TASK_AUDIO_TO_CLASS_SCORES "audio_to_class_scores"
 #define TRTMC_TASK_AUDIO_TO_TIMED_LABELS "audio_to_timed_labels"
+#define TRTMC_TASK_AUDIO_TO_FRAME_FEATURES "audio_to_frame_features"
 #define TRTMC_TASK_SPEECH_TO_SPEECH_RESPONSE "speech_to_speech_response"
 #define TRTMC_TASK_BATCH_SPEECH_TRANSCRIPTION "batch_speech_transcription"
 #define TRTMC_TASK_BATCH_SPEECH_TRANSLATION "batch_speech_translation"
 #define TRTMC_TASK_MIXED_BATCH_SPEECH_TO_TEXT "mixed_batch_speech_to_text"
 #define TRTMC_TASK_BATCH_TEXT_TO_AUDIO "batch_text_to_audio"
 #define TRTMC_TASK_BATCH_TEXT_TO_SPEECH "batch_text_to_speech"
+
+/* One complete nonempty input of finite interleaved PCM with an explicit rate.
+ * The result owns nonempty finite PCM with its actual rate and channels.
+ * The loaded family defines supported rates, channels, and conversion. */
+typedef struct {
+    trtmc_audio_view_v1 audio;
+} trtmc_audio_to_audio_request_v1;
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_audio_to_audio_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_audio_result_view_v1*,
+                                          trtmc_error**);
+} trtmc_audio_to_audio_api_v1;
 
 typedef struct {
     trtmc_string_view prompt;
@@ -119,6 +135,27 @@ typedef struct {
 typedef struct {
     trtmc_audio_view_v1 audio;
 } trtmc_audio_to_class_scores_request_v1;
+/* Ordered frame features on a regular timing grid. Frame i is anchored at
+ * (first_frame_center_samples + i*frame_stride_samples)/sample_rate seconds.
+ * Anchors do not imply causal/local receptive fields. Families own resampling,
+ * normalization, context, feature dimension and frame layout. Input storage is
+ * borrowed through run; output snapshots live until result_release. */
+typedef struct {
+    trtmc_audio_view_v1 audio;
+} trtmc_audio_to_frame_features_request_v1;
+typedef struct {
+    trtmc_f32_matrix_view_v1 features;
+    uint32_t sample_rate;
+    uint64_t frame_stride_samples;
+    double first_frame_center_samples;
+} trtmc_audio_frame_features_view_v1;
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_audio_to_frame_features_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_audio_frame_features_view_v1*,
+                                          trtmc_error**);
+} trtmc_audio_to_frame_features_api_v1;
 typedef struct {
     trtmc_audio_view_v1 audio;
 } trtmc_audio_to_timed_labels_request_v1;

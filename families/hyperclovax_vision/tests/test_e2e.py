@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "hyperclovax_vision"
 TASKS = frozenset({"image_to_spatial_features"})
@@ -31,6 +32,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     )
     from safetensors import safe_open
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_HYPERCLOVAX_VISION_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -93,6 +95,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     for name, image in fixtures:
         path = tmp_path / f"{name}.png"
         image.save(path)
+        record_evidence("inputs", {"fixture": name, "image": path})
         result = subprocess.run(
             [
                 str(binary),
@@ -123,11 +126,13 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         assert len(actual["maps"]) == len(expected) == 1
         for native, features in zip(actual["maps"], expected):
             features = features.numpy()[0]
+            record_evidence("reference", features)
             assert native["shape"] == list(features.shape)
             assert native["name"] == "image_features"
             assert native["axes"] == ["channel", "y", "x"]
             assert native["stride_y"] == native["stride_x"] == 28
             values = np.asarray(native["values"], dtype=np.float32).reshape(features.shape)
+            record_evidence("native", values)
             assert np.isfinite(values).all()
             np.testing.assert_allclose(
                 values, features, atol=0.001, rtol=0.0001, err_msg=f"fixture: {name}"

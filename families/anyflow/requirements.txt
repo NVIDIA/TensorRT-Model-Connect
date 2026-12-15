@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+accelerate==1.16.0
+diffusers==0.39.0
+ftfy==6.3.1
+ml-dtypes
+# Keep the reference dependencies compatible with the native CI image.
+huggingface-hub==1.21.0
+numpy>=1.24,<2.5
+torch==2.12.0
+transformers==5.2.0
+sentencepiece>=0.1.99,<0.3

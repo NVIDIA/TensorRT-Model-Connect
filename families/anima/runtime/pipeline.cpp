@@ -13,6 +13,20 @@
 #include <unicode/utf8.h>
 namespace trtmc::anima {
 namespace {
+using internal::ConfigField;
+using internal::ConfigKind;
+const ConfigField fields[] = {
+    {"num_steps", ConfigKind::I64, std::int64_t{4}, "Euler steps, from 1 to 8; -1 selects 4."},
+    {"guidance_scale", ConfigKind::F64, 4.0, "Classifier-free guidance in [1,20]; -1 selects 4."},
+    {"negative_prompt", ConfigKind::String, std::string_view{}, "Text for negative conditioning."},
+    {"seed", ConfigKind::I64, std::int64_t{-1},
+     "Nonnegative int32 noise seed; -1 samples a random seed."},
+    {"height", ConfigKind::I64, std::int64_t{64},
+     "Image height in pixels; 0 selects the fixed 64-pixel profile."},
+    {"width", ConfigKind::I64, std::int64_t{64},
+     "Image width in pixels; 0 selects the fixed 64-pixel profile."},
+    {"num_samples", ConfigKind::I64, std::int64_t{1}, "One image per request."},
+};
 Tensor tensor(void* ptr, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
     Tensor result;
     result.data = ptr;
@@ -32,7 +46,7 @@ std::vector<float> output(const TensorMap& map, const std::string& name,
         throw std::runtime_error("anima nonfinite engine output");
     return result;
 }
-void utf8(const std::string& text) {
+void utf8(std::string_view text) {
     if (text.size() > 16384)
         throw internal::ConfigError("anima prompt exceeds its text profile");
     int32_t cursor = 0;
@@ -68,8 +82,9 @@ Pipeline::Pipeline(Modules modules, BpeTokenizer qwen, T5Tokenizer t5, Schedules
         }
     }
 }
-Pipeline::Tokens Pipeline::tokenize(const std::string& text) const {
-    utf8(text);
+Pipeline::Tokens Pipeline::tokenize(std::string_view input) const {
+    utf8(input);
+    const std::string text(input);
     Tokens result{qwen_.encode(text), t5_.encode(text)};
     if (result.qwen.size() > 64 || result.t5.empty() || result.t5.size() > 64)
         throw internal::ConfigError("anima prompt exceeds its 64-token profile");
@@ -92,27 +107,40 @@ std::vector<float> Pipeline::condition(const Tokens& tokens) {
                                         {"target_mask", tensor(tm.data(), {1, 64})}}),
                   "conditioning", {1, 512, 1024});
 }
-ImageResult Pipeline::generate_image(const std::string& prompt,
-                                     const ImageGenerationConfig& config) {
-    const int steps = config.num_steps == -1 ? 4 : config.num_steps;
-    float guidance = config.guidance_scale == -1 ? 4 : config.guidance_scale;
-    if (config.num_samples != 1 || config.seed < -1 || steps < 1 || steps > 8 ||
-        !std::isfinite(guidance) || guidance < 1 || guidance > 20 || config.cfg_scale != -1 ||
-        config.sde_gamma != -1 || (config.height != 0 && config.height != 64) ||
-        (config.width != 0 && config.width != 64))
-        throw internal::ConfigError(
-            "anima supports one 64x64 image, 1-8 Euler steps and guidance in [1,20]");
-    if (!config.initial_latents.empty() &&
-        (config.initial_latents.size() != 1024 ||
-         !std::all_of(config.initial_latents.begin(), config.initial_latents.end(),
-                      [](float v) { return std::isfinite(v); })))
-        throw internal::ConfigError("anima requires 1024 finite initial latent values");
-    const auto positive = tokenize(prompt), negative = tokenize(config.negative_prompt);
-    auto latents = config.initial_latents;
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::ITextToImage>(*this, fields)};
+}
+
+ImageResult Pipeline::run(const internal::TextToImageRequest& request,
+                          internal::ConfigView options) {
+    using internal::config_get;
+    internal::validate_config(fields, options);
+    const auto step_count = *config_get<std::int64_t>(options, fields, "num_steps");
+    const auto steps = step_count == -1 ? 4 : step_count;
+    const auto scale = *config_get<double>(options, fields, "guidance_scale");
+    const auto height = *config_get<std::int64_t>(options, fields, "height");
+    const auto width = *config_get<std::int64_t>(options, fields, "width");
+    const auto seed = *config_get<std::int64_t>(options, fields, "seed");
+    if (steps < 1 || steps > 8 || (scale != -1 && !(scale >= 1 && scale <= 20)) || seed < -1 ||
+        seed > INT32_MAX || (height != 0 && height != 64) || (width != 0 && width != 64) ||
+        *config_get<std::int64_t>(options, fields, "num_samples") != 1)
+        throw internal::ConfigError("anima requires one 64x64 image, 1-8 steps, guidance in "
+                                    "[1,20], and an int32 seed >= -1");
+    float guidance = scale == -1 ? 4.F : static_cast<float>(scale);
+    const auto initial = request.initial_latents;
+    if (!initial.empty() &&
+        (initial.size() != 1024 || !initial.data() ||
+         reinterpret_cast<std::uintptr_t>(initial.data()) % alignof(float) != 0 ||
+         !std::all_of(initial.begin(), initial.end(), [](float x) { return std::isfinite(x); })))
+        throw std::invalid_argument("anima requires 1024 finite initial latent values");
+    const auto negative_text = *config_get<std::string_view>(options, fields, "negative_prompt");
+    const auto positive = tokenize(request.prompt), negative = tokenize(negative_text);
+    std::vector<float> latents;
+    if (!initial.empty())
+        latents.assign(initial.begin(), initial.end());
     if (latents.empty()) {
         latents.resize(1024);
-        std::mt19937 rng(config.seed >= 0 ? static_cast<std::uint32_t>(config.seed)
-                                          : std::random_device{}());
+        std::mt19937 rng(seed >= 0 ? static_cast<std::uint32_t>(seed) : std::random_device{}());
         std::uniform_real_distribution<double> uniform(0, 1);
         for (std::size_t i = 0; i < latents.size(); i += 2) {
             double u = 0;
@@ -126,7 +154,7 @@ ImageResult Pipeline::generate_image(const std::string& prompt,
     }
     auto cond = condition(positive), uncond = condition(negative);
     const std::vector<std::int64_t> shape{1, 16, 1, 8, 8};
-    for (const auto& coefficient : schedules_.at(steps)) {
+    for (const auto& coefficient : schedules_.at(static_cast<int>(steps))) {
         float timestep = coefficient[0], dt = coefficient[1];
         auto noise = [&](std::vector<float>& context) {
             return output(

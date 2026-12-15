@@ -14,6 +14,7 @@ import pytest
 
 from tensorrt_model_connect import BuildRequest, build
 from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
+from tools.e2e_evidence import record_evidence
 
 HERE = Path(__file__).parent
 MANIFEST = json.loads((HERE / "manifests/unispeech-large-1500h-cv.json").read_text())
@@ -68,6 +69,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     import torch
     from transformers import UniSpeechForPreTraining, Wav2Vec2FeatureExtractor
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     root = _checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == "unispeech"
     bundle = tmp_path / MANIFEST["bundle"]
@@ -111,6 +113,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     ):
         path = tmp_path / f"{name}.wav"
         _write_wave(path, samples)
+        record_evidence("inputs", {"audio": path, "sample_rate": 16000})
         run = subprocess.run(
             [*command, str(path)], check=True, capture_output=True, text=True, timeout=90
         )
@@ -129,6 +132,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             320,
         )
         values = np.asarray(actual["features"], dtype=np.float32).reshape(expected.shape)
+        record_evidence("native", values)
+        record_evidence("reference", expected)
         assert np.isfinite(values).all() and np.isfinite(expected).all()
         np.testing.assert_allclose(values, expected, atol=0.001, rtol=0.0001)
 

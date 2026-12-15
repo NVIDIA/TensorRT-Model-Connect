@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <limits>
 #include <mutex>
 
 namespace {
@@ -243,6 +244,53 @@ class ActionFixture final : public IModel,
     std::string mode_;
     uint64_t stateless_calls_{0};
 };
+class TrajectoryFixture final : public IModel,
+                                public ITrajectoryToControlPredictions,
+                                public IImageStateActionQueue {
+  public:
+    explicit TrajectoryFixture(std::string mode) : mode_(std::move(mode)) {}
+    const char* task() const noexcept override { return mode_.c_str(); }
+    std::vector<TaskInstance> task_bindings() override {
+        if (mode_ == "trajectory_with_queue")
+            return {bind<ITrajectoryToControlPredictions>(*this),
+                    bind<IImageStateActionQueue>(*this)};
+        return {bind<ITrajectoryToControlPredictions>(*this)};
+    }
+    std::unique_ptr<IImageStateActionSession> create_action_session(ConfigView) override {
+        return std::make_unique<Session>("trajectory", "");
+    }
+    TrajectoryControlPredictionsResult run(const TrajectoryToControlPredictionsRequest& input,
+                                           ConfigView) override {
+        maybe_block();
+        maybe_reenter();
+        auto copy = [](const FloatMatrixView& matrix) {
+            return FloatMatrix{
+                {matrix.values.begin(), matrix.values.end()}, matrix.rows, matrix.columns};
+        };
+        TrajectoryControlPredictionsResult result{copy(input.states), copy(input.actions),
+                                                  copy(input.returns_to_go)};
+        for (size_t row = 0; row < input.timesteps.size(); ++row) {
+            result.states.values[row * input.states.columns] +=
+                static_cast<float>(input.timesteps[row]);
+            result.returns_to_go.values[row] =
+                input.attention_mask.empty() ? 1 : input.attention_mask[row];
+        }
+        result.actions.values[0] = static_cast<float>(++calls_);
+        if (mode_ == "trajectory_bad_shape")
+            result.states.rows += 1;
+        if (mode_ == "trajectory_bad_width") {
+            result.actions.columns += 1;
+            result.actions.values.resize(result.actions.rows * result.actions.columns);
+        }
+        if (mode_ == "trajectory_nonfinite")
+            result.returns_to_go.values[0] = std::numeric_limits<float>::quiet_NaN();
+        return result;
+    }
+
+  private:
+    std::string mode_;
+    unsigned calls_{0};
+};
 class DeclaredOnly final : public IModel {
   public:
     const char* task() const noexcept override { return "missing"; }
@@ -281,6 +329,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         return new DeclaredOnly;
     if (context.reader.info().task == trtmc::IRobotControl::kTask)
         return new ExistingRecorded;
+    if (context.reader.info().task.find("trajectory") == 0)
+        return new TrajectoryFixture(context.reader.info().task);
     return new ActionFixture(context.reader.info().task);
 }
 // Deterministic synchronization belongs only to this protocol fixture.

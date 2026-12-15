@@ -17,9 +17,14 @@ waveform contains complete codec frames; the 15-step channel delay and EOS
 consume part of the decoder-step budget. Set `max_new_tokens` explicitly when
 using a shorter budget. The seed has no effect on greedy generation.
 
+The `text_to_speech` Task takes the transcript, including its speaker markers.
+Omit the language or pass `en`. The C11 table and header-only C++17 wrapper
+return owned mono PCM at 44.1 kHz. Older `audio_generation` bundles can be
+loaded with the updated runtime.
+
 ```bash
 python -m tensorrt_model_connect build CHECKPOINT -o dia.bundle \
-  --family dia --task audio_generation --precision fp32 --max-sequence-length 256
+  --family dia --task text_to_speech --precision fp32 --max-sequence-length 256
 trtmc generate-audio dia.bundle --prompt '[S1] Hello, welcome to our show.' \
   --max-new-tokens 128 --output speech.wav
 pytest families/dia/tests --e2e-model dia

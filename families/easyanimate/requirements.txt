@@ -1,0 +1,9 @@
+torch>=2.12
+diffusers==0.39.0
+transformers==5.2.0
+onnx>=1.17
+numpy>=1.26
+accelerate>=1.4
+# The pinned EasyAnimate E2E reference imports einops and pkg_resources.
+einops==0.8.2
+setuptools==80.9.0

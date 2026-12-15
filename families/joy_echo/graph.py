@@ -40,6 +40,7 @@ class _ExportFusedRmsNorm(torch.autograd.Function):
             "trtmc::TvmFfiKernel",
             hidden,
             weight,
+            plugin_version_s="2",
             kernel_name_s="joy_echo.rms_norm_fp32_v1",
             shape_spec_s=json.dumps(shape_spec, separators=(",", ":")),
         )

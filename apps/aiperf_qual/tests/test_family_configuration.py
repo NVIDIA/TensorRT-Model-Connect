@@ -247,3 +247,46 @@ def test_batch3_text_to_image_profiles_resolve_without_unstated_defaults():
         assert resolved["absolute"][0]["gate"]["keep_artifacts"] is True
         assert resolved["absolute"][0]["suite_definition"]["source"]["module"] == module
         assert resolved["performance"]["suite"]["source"]["module"] == module
+
+
+def test_batch4a_nonmlm_profiles_resolve_supported_reference_adapters():
+    from trtmc_aiperf_qual import models, selection
+
+    env = Environment({"repo": str(REPOSITORY)})
+    catalog = {p.name: p for p in selection.catalog(REPOSITORY)}
+    cases = (
+        ("prompt-depth-anything-vits-no-prompt", "families/prompt_depth_anything/reference/adapter.py", "depth_parity"),
+        ("xcodec-hubert-general", "families/xcodec/reference/adapter.py", "family_parity"),
+        ("univnet-dev", "families/univnet/reference/adapter.py", "family_parity"),
+    )
+    for name, adapter, metric in cases:
+        assert catalog[name].excluded is None, f"{name} unexpectedly excluded: {catalog[name].excluded}"
+        resolved = models.resolve_model(name, env)
+        assert resolved["reference"]["backend"] == "reference"
+        assert resolved["reference"]["adapter"] == adapter
+        assert resolved["absolute"][0]["metric"] == metric
+
+
+def test_batch4b_mlm_profiles_resolve_supported_reference_adapters():
+    from trtmc_aiperf_qual import models, selection
+
+    env = Environment({"repo": str(REPOSITORY)})
+    catalog = {p.name: p for p in selection.catalog(REPOSITORY)}
+    cases = (
+        ("xlm-en-2048", "families/xlm/reference/adapter.py"),
+        ("language-perceiver", "families/perceiver/reference/adapter.py"),
+        ("yoso-4096", "families/yoso/reference/adapter.py"),
+        ("mra-base-512-4", "families/mra/reference/adapter.py"),
+        ("nystromformer-512", "families/nystromformer/reference/adapter.py"),
+        ("roc-bert-base-zh", "families/roc_bert/reference/adapter.py"),
+        ("neomme-260m-fp32", "families/neomme/reference/adapter.py"),
+        ("peptideclm-23m-all", "families/roformer/reference/adapter.py"),
+        ("peptideclm-23m-all-fp16", "families/roformer/reference/adapter.py"),
+        ("peptideclm-23m-all-bf16", "families/roformer/reference/adapter.py"),
+    )
+    for name, adapter in cases:
+        assert catalog[name].excluded is None, f"{name} unexpectedly excluded: {catalog[name].excluded}"
+        resolved = models.resolve_model(name, env)
+        assert resolved["reference"]["backend"] == "reference"
+        assert resolved["reference"]["adapter"] == adapter
+        assert resolved["absolute"][0]["metric"] == "vector_parity"

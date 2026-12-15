@@ -42,6 +42,38 @@ bool rejects(Function call, trtmc_status expected) {
     return false;
 }
 
+void test_protein_task(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
+    const auto path = root / "cpp-protein.bundle";
+    write_bundle(path, "protein_only");
+    auto model = trtmc::Model::load(path.string(), options);
+    auto task = model.task<trtmc::ProteinTextToText>();
+    check(task.config_fields()[0].default_value->get<std::string>() == "!",
+          "protein config belongs to its provider");
+    auto first = task.run({{"MaX", trtmc::ProteinStructureInput{"test-encoding", "p#Y"}}, "What?"},
+                          {{"suffix", "?"}});
+    auto second = task.run({{"ACD"}, "Other"});
+    check(first.text() == "MaX|test-encoding:p#Y|What??" && first.token_ids()[0] == 18 &&
+              second.text() == "ACD|absent|Other!",
+          "protein sequence, encoding and question remain separate and preserve case");
+    check(
+        rejects(
+            [&] { (void)task.run({{"MaX", trtmc::ProteinStructureInput{"test", "p"}}, "What?"}); },
+            TRTMC_INVALID_ARGUMENT),
+        "provider owns structural alignment validation");
+    check(rejects([&] { (void)task.run({{"ACD"}, "Other"}, {{"suffix", int64_t{2}}}); },
+                  TRTMC_INVALID_CONFIG),
+          "protein config values keep declared types");
+    auto retained = [&] {
+        auto local = trtmc::Model::load(path.string(), options);
+        trtmc::ProteinTextToTextRequest input{{"ACD", trtmc::ProteinStructureInput{"test", "p#Y"}},
+                                              "Question"};
+        return local.task<trtmc::ProteinTextToText>().run(input);
+    }();
+    check(retained.text() == "ACD|test:p#Y|Question!" && retained.token_ids()[0] == 18,
+          "protein output text and token storage outlive all request and model owners");
+    std::filesystem::remove(path);
+}
+
 void test_text_tasks(const trtmc::Model& model) {
     check(model.tasks().size() == 9, "all text contracts discovered");
     const auto conditional = model.task<trtmc::ConditionalTextGeneration>();
@@ -144,6 +176,7 @@ int main(int argc, char** argv) {
     write_bundle(explicit_target, "translation_explicit");
     trtmc::LoadOptions options;
     options.runtime_root = root.string();
+    test_protein_task(root, options);
     {
         auto model = trtmc::Model::load(all.string(), options);
         test_text_tasks(model);

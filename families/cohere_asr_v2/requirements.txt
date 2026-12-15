@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Official reference for E2E and parity tests: CohereAsrV2ForConditionalGeneration first ships in
+# Transformers 5.27.0. The builder and native runtime do not require Transformers.
+transformers==5.27.0
+tokenizers==0.23.3
+numpy>=1.24,<2.5
