@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from families.lasr.config import FrontEnd
-from families.lasr.constants import dft_basis, mel_filterbank, rope_tables
+from families.lasr.constants import dft_basis, dft_matrix, hann_window, mel_filterbank, rope_tables
 
 
 def _medasr_front_end() -> FrontEnd:
@@ -41,21 +41,23 @@ def test_dft_and_mel_filterbank_match_transformers_lasr_feature_extractor():
         win_length=fe_cfg.win_length,
     )
     fb = mel_filterbank(fe_cfg)
+    ref_fb = ref_fe.mel_filters.numpy().astype(np.float32)
     assert fb.shape == (fe_cfg.bins, fe_cfg.n_mels)
-    assert np.max(np.abs(fb - ref_fe.mel_filters.numpy().astype(np.float32))) == 0.0
+    assert ref_fb.shape == fb.shape
+    assert np.max(np.abs(fb - ref_fb)) == 0.0
 
     rng = np.random.default_rng(7)
     clip = rng.standard_normal(16000).astype(np.float32) * 0.25
     ref_feats = ref_fe._torch_extract_fbank_features(torch.from_numpy(clip).unsqueeze(0), "cpu").to(torch.float32)
 
+    win = hann_window(fe_cfg)
+    mat = dft_matrix(fe_cfg)
     basis = dft_basis(fe_cfg)
-    spec = torch.nn.functional.conv1d(
-        torch.from_numpy(clip).view(1, 1, -1),
-        torch.from_numpy(basis)[:, None, :],
-        stride=fe_cfg.hop_length,
-    )
+    assert np.allclose(basis, mat * win[None, :], atol=1e-6)
+    frames = torch.from_numpy(clip).unfold(0, fe_cfg.win_length, fe_cfg.hop_length) * torch.from_numpy(win)[None, :]
+    spec = torch.matmul(frames, torch.from_numpy(mat).T).unsqueeze(0)
     bins = fe_cfg.bins
-    power = (spec[:, :bins, :] ** 2 + spec[:, bins:, :] ** 2).transpose(1, 2)
+    power = spec[:, :, :bins] ** 2 + spec[:, :, bins:] ** 2
     ours = torch.log(torch.clamp(torch.matmul(power, torch.from_numpy(fb)), min=1e-5))
     assert ours.shape == ref_feats.shape
     max_diff = float((ours - ref_feats).abs().max().item())
@@ -91,17 +93,56 @@ def test_rope_tables_match_reference_and_reject_invalid_shapes():
         rope_tables(0, 64, 10000.0)
 
 
-def test_e2e_wav_reader_rejects_truncated_riff_and_missing_odd_chunk_pad(tmp_path: Path):
+def test_e2e_wav_reader_rejects_truncated_riff_and_missing_odd_chunk_pad(tmp_path: Path, monkeypatch):
     import struct
 
     from families.lasr.tests.test_e2e import _read_wav, _write_wav
 
-    valid = _write_wav(tmp_path / "ok.wav", np.zeros(32, dtype=np.float32))
+    reads_by_path: dict[Path, list[tuple[int, int, int]]] = {}
+    orig_open = Path.open
+
+    class _TrackedFile:
+        def __init__(self, wrapped, log: list[tuple[int, int, int]]):
+            self._wrapped = wrapped
+            self._log = log
+
+        def read(self, size: int = -1):
+            offset = self._wrapped.tell()
+            chunk = self._wrapped.read(size)
+            self._log.append((offset, size, len(chunk)))
+            return chunk
+
+        def seek(self, offset: int, whence: int = 0):
+            return self._wrapped.seek(offset, whence)
+
+        def __enter__(self):
+            self._wrapped.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._wrapped.__exit__(exc_type, exc, tb)
+
+    def _tracked_open(self: Path, *args, **kwargs):
+        handle = orig_open(self, *args, **kwargs)
+        if self in reads_by_path:
+            return _TrackedFile(handle, reads_by_path[self])
+        return handle
+
+    monkeypatch.setattr(Path, "open", _tracked_open)
+
+    expected_f32 = np.linspace(-0.75, 0.75, 32, dtype=np.float32)
+    valid = _write_wav(tmp_path / "ok.wav", expected_f32)
+    riff_end = valid.stat().st_size
+    valid.write_bytes(valid.read_bytes() + (b"\xaa" * 32))
+    reads_by_path[valid] = []
     samples, rate = _read_wav(valid)
     assert rate == 16000 and samples.shape == (32, 1)
+    assert np.array_equal(samples[:, 0], expected_f32)
+    assert (44, 128, 128) in reads_by_path[valid]
+    assert all(req > 0 and off + got <= riff_end for off, req, got in reads_by_path[valid])
 
     # Declared RIFF extent larger than actual file length must be rejected.
-    raw = bytearray(valid.read_bytes())
+    raw = bytearray(valid.read_bytes()[:riff_end])
     declared = struct.unpack_from("<I", raw, 4)[0]
     struct.pack_into("<I", raw, 4, declared + 16)
     trunc_riff = tmp_path / "trunc_riff.wav"
@@ -112,7 +153,7 @@ def test_e2e_wav_reader_rejects_truncated_riff_and_missing_odd_chunk_pad(tmp_pat
     # Odd-sized chunk whose physical pad byte lies outside the declared RIFF extent must be rejected.
     fmt_body = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
     odd_chunk = b"JUNK" + struct.pack("<I", 3) + b"abc"
-    data_chunk = b"data" + struct.pack("<I", 4) + b"\x00\x00\x00\x00"
+    data_chunk = b"data" + struct.pack("<I", 4) + struct.pack("<hh", 16384, -16384)
     body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body + data_chunk + odd_chunk
     odd_pad_outside = tmp_path / "odd_pad_outside_riff.wav"
     odd_pad_outside.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body + b"\x00")
@@ -126,12 +167,33 @@ def test_e2e_wav_reader_rejects_truncated_riff_and_missing_odd_chunk_pad(tmp_pat
     with pytest.raises(ValueError, match="trailing partial WAV chunk header"):
         _read_wav(trailing_partial)
 
-    # Ancillary chunk skipped via seek, and oversized data chunk rejected before allocation.
+    # Ancillary chunk skipped via seek, and oversized data chunk rejected before reading its payload.
     from families.lasr.tests import test_e2e as e2e_mod
+
+    ancillary_body = (
+        b"WAVE"
+        + b"JUNK"
+        + struct.pack("<I", 64)
+        + (b"\x55" * 64)
+        + b"fmt "
+        + struct.pack("<I", len(fmt_body))
+        + fmt_body
+        + data_chunk
+    )
+    ancillary_wav = tmp_path / "ancillary_seek.wav"
+    ancillary_wav.write_bytes(b"RIFF" + struct.pack("<I", len(ancillary_body)) + ancillary_body)
+    reads_by_path[ancillary_wav] = []
+    ancillary_samples, ancillary_rate = _read_wav(ancillary_wav)
+    assert ancillary_rate == 16000 and ancillary_samples.shape == (2, 1)
+    assert np.allclose(ancillary_samples[:, 0], [0.5, -0.5], atol=1e-6)
+    assert reads_by_path[ancillary_wav]
+    assert all(0 < req <= 16 for _, req, _ in reads_by_path[ancillary_wav])
+    assert all(off + got <= 20 or off >= 84 for off, _, got in reads_by_path[ancillary_wav])
 
     oversized_body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body + b"data" + struct.pack("<I", 64) + (b"\x00" * 64)
     oversized = tmp_path / "oversized.wav"
     oversized.write_bytes(b"RIFF" + struct.pack("<I", len(oversized_body)) + oversized_body)
+    reads_by_path[oversized] = []
     saved_limit = e2e_mod.MAX_WAV_DATA_BYTES
     e2e_mod.MAX_WAV_DATA_BYTES = 32
     try:
@@ -139,14 +201,17 @@ def test_e2e_wav_reader_rejects_truncated_riff_and_missing_odd_chunk_pad(tmp_pat
             _read_wav(oversized)
     finally:
         e2e_mod.MAX_WAV_DATA_BYTES = saved_limit
+    assert reads_by_path[oversized] and all(0 < req <= 16 for _, req, _ in reads_by_path[oversized])
+    assert all(off + got <= 44 for off, _, got in reads_by_path[oversized])
 
-    # Duplicate data chunks and oversized declared RIFF extent must be rejected.
+    # Duplicate data chunks and oversized declared RIFF extent must be rejected before reading chunks.
     dup_body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body + data_chunk + data_chunk
     dup_wav = tmp_path / "dup_data.wav"
     dup_wav.write_bytes(b"RIFF" + struct.pack("<I", len(dup_body)) + dup_body)
     with pytest.raises(ValueError, match="duplicate WAV data chunk"):
         _read_wav(dup_wav)
 
+    reads_by_path[valid] = []
     saved_riff_limit = e2e_mod.MAX_WAV_RIFF_BYTES
     e2e_mod.MAX_WAV_RIFF_BYTES = 32
     try:
@@ -154,10 +219,13 @@ def test_e2e_wav_reader_rejects_truncated_riff_and_missing_odd_chunk_pad(tmp_pat
             _read_wav(valid)
     finally:
         e2e_mod.MAX_WAV_RIFF_BYTES = saved_riff_limit
+    assert reads_by_path[valid] == [(0, 12, 12)]
 
 
-def test_e2e_selector_rejects_disjoint_model_and_testcase_filters():
-    from families.lasr.tests.test_e2e import _selected_cases
+def test_e2e_selector_rejects_disjoint_model_and_testcase_filters(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from families.lasr.tests.test_e2e import UNMATCHED, _selected_cases, pytest_generate_tests, test_e2e
 
     class _DummyConfig:
         def __init__(self, models, testcases):
@@ -166,7 +234,51 @@ def test_e2e_selector_rejects_disjoint_model_and_testcase_filters():
         def getoption(self, name):
             return self._opts[name]
 
+    class _DummyMetafunc:
+        def __init__(self, config):
+            self.config = config
+            self.fixturenames = ["case_name"]
+            self.calls: list[tuple[str, list, list]] = []
+
+        def parametrize(self, argname, argvalues, ids=None):
+            self.calls.append((argname, list(argvalues), list(ids) if ids is not None else []))
+
     selected, enabled = _selected_cases(_DummyConfig(["lasr"], ["medasr-fp32-medical"]))
     assert enabled and selected == ["medasr-fp32-medical"]
     with pytest.raises(pytest.UsageError, match="matches none of its cases"):
         _selected_cases(_DummyConfig(["lasr"], ["nonexistent-case"]))
+    with pytest.raises(pytest.UsageError, match="matches none of its cases"):
+        _selected_cases(_DummyConfig(["medasr-fp32-medical"], ["medasr-bf16-medical"]))
+
+    other_item = SimpleNamespace(
+        originalname="test_other_e2e",
+        name="test_other_e2e[other-family-case]",
+        callspec=SimpleNamespace(params={"case_name": "other-family-case"}),
+    )
+
+    cfg_other = _DummyConfig([], ["other-family-case"])
+    meta_other = _DummyMetafunc(cfg_other)
+    pytest_generate_tests(meta_other)
+    assert meta_other.calls == [("case_name", [UNMATCHED], [UNMATCHED])]
+    req_other = SimpleNamespace(config=cfg_other, session=SimpleNamespace(items=[other_item]))
+    with pytest.raises(pytest.skip.Exception, match="another collected family owns"):
+        test_e2e(tmp_path, {}, meta_other.calls[0][1][0], req_other)
+
+    non_e2e_item = SimpleNamespace(
+        originalname="test_unit_case",
+        name="test_unit_case[unknown-case]",
+        callspec=SimpleNamespace(params={"case_name": "unknown-case"}),
+    )
+    cfg_unknown = _DummyConfig([], ["unknown-case"])
+    meta_unknown = _DummyMetafunc(cfg_unknown)
+    pytest_generate_tests(meta_unknown)
+    assert meta_unknown.calls == [("case_name", [UNMATCHED], [UNMATCHED])]
+    req_unknown = SimpleNamespace(config=cfg_unknown, session=SimpleNamespace(items=[other_item, non_e2e_item]))
+    with pytest.raises(pytest.fail.Exception, match="matches no collected E2E case"):
+        test_e2e(tmp_path, {}, meta_unknown.calls[0][1][0], req_unknown)
+
+    # Unrelated --e2e-model selection (with or without --e2e-testcase) leaves LASR with no runnable cases.
+    for other_cfg in (_DummyConfig(["other-family"], []), _DummyConfig(["other-family"], ["other-family-case"])):
+        meta_unrelated = _DummyMetafunc(other_cfg)
+        pytest_generate_tests(meta_unrelated)
+        assert meta_unrelated.calls == [("case_name", [], [])]
