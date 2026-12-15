@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "ultrabert"
 TASKS = frozenset({"text_to_token_features"})
@@ -39,6 +40,23 @@ def _selected(config, case_name):
     )
 
 
+def _compare_features(reference, actual, ids):
+    import torch
+
+    inputs = torch.tensor([ids])
+    with torch.inference_mode():
+        expected = reference(
+            input_ids=inputs, attention_mask=torch.ones_like(inputs)
+        ).last_hidden_state.numpy()[0]
+    assert actual["shape"] == list(expected.shape)
+    native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
+    record_evidence("inputs", {"token_ids": ids})
+    record_evidence("native", native)
+    record_evidence("reference", expected)
+    assert np.isfinite(native).all()
+    np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+
+
 @pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
@@ -49,6 +67,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from .reference.configuration_ultrabert import UltrabertConfig
     from .reference.modeling_ultrabert import UltrabertModel
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_ULTRABERT_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -109,17 +128,6 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             ids[2] = 0  # Zero participates in attention like every supplied ID.
         return ids
 
-    def compare_features(actual, ids):
-        inputs = torch.tensor([ids])
-        with torch.inference_mode():
-            expected = reference(
-                input_ids=inputs, attention_mask=torch.ones_like(inputs)
-            ).last_hidden_state.numpy()[0]
-        assert actual["shape"] == list(expected.shape)
-        native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
-        assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
-
     max_length = MANIFEST["max_sequence_length"]
     for length in (1, 5, 128, 129, max_length):
         ids = token_ids(length)
@@ -131,7 +139,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=60,
         )
         actual = json.loads(completed.stdout)
-        compare_features(actual, ids)
+        _compare_features(reference, actual, ids)
         assert [token["token_id"] for token in actual["tokens"]] == ids
         assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
         assert all(
@@ -150,7 +158,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         timeout=60,
     )
     for output, ids in zip(json.loads(completed.stdout), requests, strict=True):
-        compare_features(output, ids)
+        _compare_features(reference, output, ids)
 
     bad_count = "ultrabert token count is outside the built sequence profile"
     bad_id = "ultrabert token ID is outside the checkpoint vocabulary"
