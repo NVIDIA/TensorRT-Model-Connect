@@ -108,7 +108,9 @@ def test_load_model_metadata_discovers_a_modular_pipeline(tmp_path: Path, config
     ],
 )
 @pytest.mark.parametrize("modular", ["{", '{"_class_name":"OtherPipeline"}'])
-def test_modular_index_preserves_existing_config_identity(tmp_path: Path, config, modular) -> None:
+def test_modular_index_preserves_existing_config_identity(
+    tmp_path: Path, config, modular, monkeypatch
+) -> None:
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     (tmp_path / "modular_model_index.json").write_text(modular, encoding="utf-8")
 
@@ -117,6 +119,20 @@ def test_modular_index_preserves_existing_config_identity(tmp_path: Path, config
     assert metadata.config == config
     assert metadata.model_index == {}
     assert metadata.files == ("config.json", "modular_model_index.json")
+    support_module = importlib.import_module("tensorrt_model_connect.model_support")
+    monkeypatch.setattr(support_module, "_family_directories", lambda: [Path("alpha"), Path("beta")])
+    declarations = {
+        "families.alpha.support": family_support(
+            model_types=("existing_model",), architectures=("ExistingArchitecture",),
+            tasks=("generation",), default_task="generation",
+        ),
+        "families.beta.support": family_support(
+            pipeline_classes=("OtherPipeline",), tasks=("editing",), default_task="editing",
+        ),
+    }
+    monkeypatch.setattr(importlib, "import_module", lambda name: SimpleNamespace(describe=declarations[name]))
+
+    assert resolve_family(metadata)[0] == "alpha"
 
 
 def test_standard_pipeline_index_takes_precedence_over_modular_index(tmp_path: Path) -> None:

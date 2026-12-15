@@ -304,6 +304,21 @@ def build(request, writer):
         )
     validate_vae_statistics(vc)
     tokenizer = load_tokenizer(directory / "tokenizer/tokenizer.json", tc["vocab_size"])
+    runtime_metadata = json.dumps(
+        dict(
+            height=height,
+            width=width,
+            max_prompt_tokens=length,
+            text=tc,
+            connector=cfg["text_connector"],
+            denoiser=dc,
+            vae=vc,
+            sigmas=sigmas.tolist(),
+        ),
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
     writer.set_header(family="p_h3_image", task=request.task, backend=request.backend)
 
@@ -395,16 +410,4 @@ def build(request, writer):
             emit(vw, f"vae.layer.{layer}", lambda g, layer=layer: _vae_layer(g, vc, layer))
         emit(vw, "vae.head", lambda g: _vae_head(g, vc))
     writer.add_bytes("tokenizer.json", tokenizer)
-    writer.add_json(
-        "runtime.json",
-        dict(
-            height=height,
-            width=width,
-            max_prompt_tokens=length,
-            text=tc,
-            connector=cfg["text_connector"],
-            denoiser=dc,
-            vae=vc,
-            sigmas=sigmas.tolist(),
-        ),
-    )
+    writer.add_bytes("runtime.json", runtime_metadata)
