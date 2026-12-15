@@ -30,7 +30,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY, path
-        assert manifest["task"] == "text_generation", path
+        assert manifest["task"] in {"text_generation", "text_continuation"}, path
         assert isinstance(manifest["precision"], str), path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert isinstance(manifest["tensor_parallel_size"], int), path
@@ -100,10 +100,14 @@ def _required_environment(tp_size: int):
 def _checkpoint(manifest: dict) -> Path:
     from huggingface_hub import snapshot_download
 
+    patterns = None
+    if manifest["task"] == "text_continuation":
+        patterns = ["*.safetensors", "*.json", "chat_template.jinja", "merges.txt", "tokenizer.model"]
     path = Path(
         snapshot_download(
             repo_id=manifest["hf_id"],
             revision=manifest.get("hf_revision"),
+            allow_patterns=patterns,
         )
     )
     assert (path / "config.json").is_file(), path
@@ -142,7 +146,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
             model_dir=model_dir,
             output_path=bundle,
             family=_FAMILY,
-            task="text_generation",
+            task=manifest["task"],
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
@@ -153,7 +157,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
     assert bundle.is_file() and bundle.stat().st_size > 0, bundle
 
 
-def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
+def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int, task: str) -> None:
     inspected = subprocess.run(
         [str(binary), "inspect", str(bundle)],
         check=True,
@@ -165,7 +169,7 @@ def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
     record_evidence("native", {"stdout": getattr(inspected, "stdout", None), "stderr": getattr(inspected, "stderr", None)})
     payload = json.loads(inspected.stdout)
     assert payload["family"] == _FAMILY
-    assert payload["task"] == "text_generation"
+    assert payload["task"] == task
     if tp_size > 1:
         rank_sections = {
             name
@@ -214,7 +218,10 @@ def _run_native(
     case: dict,
     tp_size: int,
     tmp_path: Path,
+    task: str,
 ) -> dict:
+    if task == "text_continuation":
+        return _run_continuation(binary, runtime_root, bundle, case, prompt)
     command = [str(binary), *_native_arguments(bundle, runtime_root, prompt, case)]
     environment = dict(os.environ)
     if tp_size > 1:
@@ -245,6 +252,25 @@ def _run_native(
             rank_zero_payloads.append(match.group(1))
     assert len(rank_zero_payloads) == 1, completed.stdout
     return json.loads(rank_zero_payloads[0])
+
+
+def _run_continuation(binary: Path, runtime_root: Path, bundle: Path, case: dict, prompt: str) -> dict:
+    command = [
+        str(binary), "run", str(bundle), "--runtime-root", str(runtime_root),
+        "--task", "text_continuation", "--set", f"max_new_tokens={case['max_new_tokens']}",
+    ]
+    payloads = []
+    requests = (["--prompt", prompt], ["--token-ids", json.dumps(case["expected_prompt_token_ids"])])
+    for input_args in requests:
+        completed = subprocess.run(
+            [*command, *input_args], check=True, capture_output=True, text=True, timeout=600,
+        )
+        record_evidence("commands", {"argv": completed.args})
+        record_evidence("native", {"stdout": completed.stdout, "stderr": completed.stderr})
+        payloads.append(json.loads(completed.stdout))
+    assert payloads[0]["token_ids"] == payloads[1]["token_ids"]
+    assert payloads[0]["text"] == payloads[1]["text"]
+    return payloads[0]
 
 
 def _render_prompt(tokenizer, prompt: str, case: dict):
@@ -360,7 +386,14 @@ def _hf_reference(
     }
     if implementation := case.get("reference_experts_implementation"):
         model_options["experts_implementation"] = implementation
-    model = AutoModelForCausalLM.from_pretrained(model_dir, **model_options).eval().to("cuda")
+    if manifest["task"] == "text_continuation":
+        model, loading = AutoModelForCausalLM.from_pretrained(
+            model_dir, **model_options, attn_implementation="eager", output_loading_info=True,
+        )
+        assert not any(loading.values()), loading
+        model.eval()
+    else:
+        model = AutoModelForCausalLM.from_pretrained(model_dir, **model_options).eval().to("cuda")
     inputs = _render_prompt(tokenizer, prompt, case).to(model.device)
     prompt_ids = inputs["input_ids"][0].tolist()
     if "expected_prompt_token_ids" in case:
@@ -492,7 +525,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     with evidence_stage("build"):
         _build_bundle(manifest, model_dir, bundle)
     with evidence_stage("compare"):
-        _assert_rank_sections(binary, bundle, tp_size)
+        _assert_rank_sections(binary, bundle, tp_size, manifest["task"])
     with evidence_stage("native"):
         payload = _run_native(
             binary,
@@ -502,6 +535,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
             case,
             tp_size,
             tmp_path,
+            manifest["task"],
         )
     record_evidence("native", payload)
     reruns = int(case.get("determinism_reruns", 0))
@@ -515,6 +549,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
                 case,
                 tp_size,
                 tmp_path,
+                manifest["task"],
             )
         record_evidence("native", repeated)
         with evidence_stage("compare"):
@@ -535,4 +570,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     if not _is_sampling(case):
         _record_text_diagnostics(payload["token_ids"], reference[0])
     with evidence_stage("compare"):
+        if manifest["task"] == "text_continuation":
+            assert payload["token_ids"] == reference[0]
+            assert payload["text"].strip() == reference[1].strip()
         _assert_correctness(payload, case, record_evidence("thresholds", _thresholds(case_name)), *reference)
