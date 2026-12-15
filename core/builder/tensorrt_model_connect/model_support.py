@@ -179,8 +179,10 @@ def _read_object(path: Path) -> dict[str, Any]:
     return value
 
 
-def load_model_metadata(model_dir: str | Path) -> ModelMetadata:
-    """Read standard identities, or a modular index for an unidentified snapshot."""
+def load_model_metadata(
+    model_dir: str | Path, *, include_supplemental_modular_index: bool = False
+) -> ModelMetadata:
+    """Read standard identities and optionally include a supplemental modular index."""
 
     root = Path(model_dir)
     config = _read_object(root / "config.json")
@@ -189,8 +191,8 @@ def load_model_metadata(model_dir: str | Path) -> ModelMetadata:
     has_config_identity = bool(_key(configured.model_type)) or any(
         _key(name) for name in configured.architectures
     )
-    # Supplemental modular metadata must not alter existing config identities.
-    if not index_path.exists() and not has_config_identity:
+    # Preserve config precedence for automatic discovery.
+    if not index_path.exists() and (include_supplemental_modular_index or not has_config_identity):
         index_path = root / "modular_model_index.json"
     model_index = _read_object(index_path)
     files = tuple(

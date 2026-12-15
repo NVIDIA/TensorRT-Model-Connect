@@ -111,7 +111,7 @@ def test_build_command_uses_an_explicit_compatible_family(monkeypatch, tmp_path:
     monkeypatch.setattr(build_cli, "build", captured_requests.append)
 
     def resolve(metadata, requested_family=None):
-        captured_resolution.append(requested_family)
+        captured_resolution.append((requested_family, metadata.pipeline_class))
         return requested_family, FamilySupport(("generation",), "generation")
 
     monkeypatch.setattr(build_cli, "resolve_family", resolve)
@@ -119,12 +119,16 @@ def test_build_command_uses_an_explicit_compatible_family(monkeypatch, tmp_path:
     model.mkdir()
     (model / "config.json").write_text('{"model_type":"shared"}', encoding="utf-8")
 
+    (model / "modular_model_index.json").write_text(
+        '{"_class_name":"SpecializedModularPipeline"}', encoding="utf-8"
+    )
+
     assert build_cli.main([
         "build", str(model), "--output", str(tmp_path / "out.bundle"),
         "--family", "specialized",
     ]) == 0
 
-    assert captured_resolution == ["specialized"]
+    assert captured_resolution == [("specialized", "SpecializedModularPipeline")]
     assert captured_requests[0].family == "specialized"
 
 
