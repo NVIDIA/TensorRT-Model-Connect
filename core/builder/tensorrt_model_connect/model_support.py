@@ -180,10 +180,8 @@ def _read_object(path: Path) -> dict[str, Any]:
     return value
 
 
-def load_model_metadata(
-    model_dir: str | Path, *, include_supplemental_modular_index: bool = False
-) -> ModelMetadata:
-    """Read standard identities and optionally include a supplemental modular index."""
+def load_model_metadata(model_dir: str | Path) -> ModelMetadata:
+    """Read standard metadata and identify a supplemental modular index for resolution."""
 
     root = Path(model_dir)
     config = _read_object(root / "config.json")
@@ -195,7 +193,7 @@ def load_model_metadata(
     supplemental_index = None
     if not index_path.exists():
         modular_index = root / "modular_model_index.json"
-        if include_supplemental_modular_index or not has_config_identity:
+        if not has_config_identity:
             index_path = modular_index
         elif modular_index.is_file():
             supplemental_index = modular_index.absolute()
@@ -262,6 +260,10 @@ def _matching_families(
     ]
 
 
+def _with_modular_index(metadata: ModelMetadata, index: Path) -> ModelMetadata:
+    return replace(metadata, model_index=_read_object(index), _supplemental_modular_index=None)
+
+
 def resolve_family(
     metadata: ModelMetadata, requested_family: str | None = None
 ) -> tuple[str, FamilySupport]:
@@ -279,6 +281,8 @@ def resolve_family(
             raise FamilyResolutionError(
                 f"unknown family {requested_family!r}; omit --family to discover compatible families"
             )
+        if metadata._supplemental_modular_index is not None:
+            metadata = _with_modular_index(metadata, metadata._supplemental_modular_index)
         support = _describe_family(selected, metadata)
         if support is None:
             raise FamilyResolutionError(
@@ -287,11 +291,17 @@ def resolve_family(
             )
         return requested_family, support
 
-    # An existing match retains precedence over a supplemental modular index.
     matches = _matching_families(directories, metadata)
-    if not matches and metadata._supplemental_modular_index is not None:
-        metadata = replace(metadata, model_index=_read_object(metadata._supplemental_modular_index))
-        matches = _matching_families(directories, metadata)
+    if metadata._supplemental_modular_index is not None:
+        # A match based only on files must not hide a modular family match.
+        config_metadata = replace(metadata, files=())
+        matched_names = {name for name, _ in matches}
+        config_matches = _matching_families(
+            [family for family in directories if family.name in matched_names], config_metadata
+        )
+        if not config_matches:
+            metadata = _with_modular_index(metadata, metadata._supplemental_modular_index)
+            matches = _matching_families(directories, metadata)
 
     if not matches:
         identity = metadata.model_type or metadata.pipeline_class or "unknown"

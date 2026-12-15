@@ -39,6 +39,43 @@ def validate_vae_statistics(config):
             raise ValueError("P-H3-Image VAE standard deviations must be positive in FP32")
 
 
+def encode_runtime_metadata(config, *, height, width, max_prompt_tokens, sigmas):
+    """Encode just the profile and component fields used by the native pipeline."""
+    text = config["text_encoder"]["text_config"]
+    denoiser = config["transformer"]
+    vae = config["vae"]
+    vocab_size = text["vocab_size"]
+    head_dim = text["head_dim"]
+    theta = text["rope_parameters"]["rope_theta"]
+    if type(vocab_size) is not int or not 0 < vocab_size < 2**31:
+        raise ValueError("P-H3-Image requires a positive int32 vocabulary size")
+    if type(head_dim) is not int or head_dim != 128:
+        raise ValueError("P-H3-Image requires a text head dimension of 128")
+    if (
+        type(theta) not in (int, float)
+        or not 0 < theta <= float(np.finfo(np.float32).max)
+        or np.float32(theta) == 0
+    ):
+        raise ValueError("P-H3-Image requires a positive finite FP32 RoPE theta")
+    metadata = dict(
+        height=height,
+        width=width,
+        max_prompt_tokens=max_prompt_tokens,
+        text={
+            "hidden_size": text["hidden_size"],
+            "num_hidden_layers": text["num_hidden_layers"],
+            "vocab_size": vocab_size,
+            "head_dim": head_dim,
+            "rope_parameters": {"rope_theta": theta},
+        },
+        connector={"hidden_state_indices": config["text_connector"]["hidden_state_indices"]},
+        denoiser={key: denoiser[key] for key in ("hidden_size", "time_embed_dim", "num_layers")},
+        vae={key: vae[key] for key in ("decoder_num_layers", "latents_mean", "latents_std")},
+        sigmas=sigmas,
+    )
+    return json.dumps(metadata, allow_nan=False, separators=(",", ":")).encode("utf-8")
+
+
 def _validate_tokenizer(document, vocab_size):
     split, bytelevel = document["pre_tokenizer"]["pretokenizers"]
     if (

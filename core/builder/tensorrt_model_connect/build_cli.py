@@ -80,9 +80,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         preliminary, _ = base_parser.parse_known_args(arguments)
     model_dir = _resolve_model(preliminary.model, preliminary.revision)
-    metadata = load_model_metadata(
-        model_dir, include_supplemental_modular_index=preliminary.family is not None
-    )
+    metadata = load_model_metadata(model_dir)
     try:
         family, support = (
             resolve_family(metadata, preliminary.family)

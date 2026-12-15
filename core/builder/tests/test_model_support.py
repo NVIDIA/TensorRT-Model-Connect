@@ -144,6 +144,28 @@ def test_standard_pipeline_index_takes_precedence_over_modular_index(tmp_path: P
     assert load_model_metadata(tmp_path).model_index == {}
 
 
+def test_unowned_config_does_not_hide_file_and_modular_ambiguity(tmp_path, monkeypatch):
+    (tmp_path / "config.json").write_text('{"model_type":"unowned"}', encoding="utf-8")
+    (tmp_path / "modular_model_index.json").write_text(
+        '{"_class_name":"OtherPipeline"}', encoding="utf-8"
+    )
+    (tmp_path / "checkpoint.bin").touch()
+    support_module = importlib.import_module("tensorrt_model_connect.model_support")
+    monkeypatch.setattr(support_module, "_family_directories", lambda: [Path("alpha"), Path("beta")])
+    declarations = {
+        "families.alpha.support": family_support(
+            required_files=("checkpoint.bin",), tasks=("generation",), default_task="generation",
+        ),
+        "families.beta.support": family_support(
+            pipeline_classes=("OtherPipeline",), tasks=("editing",), default_task="editing",
+        ),
+    }
+    monkeypatch.setattr(importlib, "import_module", lambda name: SimpleNamespace(describe=declarations[name]))
+
+    with pytest.raises(AmbiguousFamilyError, match="multiple families.*alpha, beta"):
+        resolve_family(load_model_metadata(tmp_path))
+
+
 @pytest.mark.parametrize("content", ["{", "[]"])
 def test_modular_index_does_not_mask_an_invalid_standard_index(
     tmp_path: Path, content: str

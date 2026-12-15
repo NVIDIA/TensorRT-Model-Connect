@@ -7,7 +7,12 @@ import subprocess
 
 import pytest
 
-from families.p_h3_image.assets import _QWEN_SPLIT, load_tokenizer, validate_vae_statistics
+from families.p_h3_image.assets import (
+    _QWEN_SPLIT,
+    encode_runtime_metadata,
+    load_tokenizer,
+    validate_vae_statistics,
+)
 
 
 @pytest.fixture
@@ -80,6 +85,24 @@ def test_rejects_statistics_incompatible_with_the_native_decoder(field, values):
     validate_vae_statistics(stats)
     with pytest.raises(ValueError, match="P-H3-Image"):
         validate_vae_statistics({**stats, field: values})
+
+
+def test_runtime_metadata_retains_only_native_fields():
+    config = {
+        "text_encoder": {"text_config": {
+            "hidden_size": 2560, "num_hidden_layers": 36, "vocab_size": 151936,
+            "head_dim": 128,
+            "rope_parameters": {"rope_theta": 5000000, "unused": 10**400},
+        }},
+        "text_connector": {"hidden_state_indices": [13, 19, 25, 31, 36], "unused": 10**400},
+        "transformer": {"hidden_size": 5376, "time_embed_dim": 2688, "num_layers": 50},
+        "vae": {"decoder_num_layers": 36, "latents_mean": [0.0] * 24, "latents_std": [1.0] * 24},
+    }
+    encoded = encode_runtime_metadata(
+        config, height=1024, width=2048, max_prompt_tokens=128, sigmas=[1.0, 0.0]
+    )
+    assert b"unused" not in encoded
+    assert json.loads(encoded)["text"]["rope_parameters"] == {"rope_theta": 5000000}
 
 
 def test_native_tokenizer_applies_raw_utf8_byte_limit(tokenizer_path):

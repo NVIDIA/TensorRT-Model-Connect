@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
-from .assets import load_tokenizer, validate_vae_statistics
+from .assets import encode_runtime_metadata, load_tokenizer, validate_vae_statistics
 from .graph import Graph, Weights
 from .support import is_pipeline_class
 
@@ -303,22 +303,10 @@ def build(request, writer):
             "P-H3-Image requires the checkpoint's fixed deterministic blend schedule"
         )
     validate_vae_statistics(vc)
+    runtime_metadata = encode_runtime_metadata(
+        cfg, height=height, width=width, max_prompt_tokens=length, sigmas=sigmas.tolist()
+    )
     tokenizer = load_tokenizer(directory / "tokenizer/tokenizer.json", tc["vocab_size"])
-    runtime_metadata = json.dumps(
-        dict(
-            height=height,
-            width=width,
-            max_prompt_tokens=length,
-            text=tc,
-            connector=cfg["text_connector"],
-            denoiser=dc,
-            vae=vc,
-            sigmas=sigmas.tolist(),
-        ),
-        allow_nan=False,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
     writer.set_header(family="p_h3_image", task=request.task, backend=request.backend)
 

@@ -10,11 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from tensorrt_model_connect import build_cli
+from tensorrt_model_connect import build_cli, model_support
 from tensorrt_model_connect.model_support import (
     AmbiguousFamilyError,
     FamilyResolutionError,
     FamilySupport,
+    family_support,
 )
 
 
@@ -107,14 +108,16 @@ def test_build_command_uses_the_family_owned_default_task(monkeypatch, tmp_path:
 
 def test_build_command_uses_an_explicit_compatible_family(monkeypatch, tmp_path: Path) -> None:
     captured_requests = []
-    captured_resolution = []
     monkeypatch.setattr(build_cli, "build", captured_requests.append)
-
-    def resolve(metadata, requested_family=None):
-        captured_resolution.append((requested_family, metadata.pipeline_class))
-        return requested_family, FamilySupport(("generation",), "generation")
-
-    monkeypatch.setattr(build_cli, "resolve_family", resolve)
+    monkeypatch.setattr(model_support, "_family_directories", lambda: [Path("specialized")])
+    declaration = family_support(
+        pipeline_classes=("SpecializedModularPipeline",),
+        tasks=("generation",),
+        default_task="generation",
+    )
+    monkeypatch.setattr(
+        model_support, "_describe_family", lambda _family, metadata: declaration(metadata)
+    )
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text('{"model_type":"shared"}', encoding="utf-8")
@@ -128,7 +131,6 @@ def test_build_command_uses_an_explicit_compatible_family(monkeypatch, tmp_path:
         "--family", "specialized",
     ]) == 0
 
-    assert captured_resolution == [("specialized", "SpecializedModularPipeline")]
     assert captured_requests[0].family == "specialized"
 
 

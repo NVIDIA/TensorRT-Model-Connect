@@ -24,3 +24,4 @@ def test_pika_h3_flex_discovery_falls_back_to_supplemental_modular_identity(tmp_
     assert describe(metadata) is None
     family, _ = resolve_family(metadata)
     assert family == "pika_h3_flex"
+    assert resolve_family(metadata, "pika_h3_flex")[0] == "pika_h3_flex"
