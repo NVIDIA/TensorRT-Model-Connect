@@ -115,6 +115,14 @@ def test_parse_valid_checkpoint_and_rope(tmp_path: Path) -> None:
     # Time axis pos=0 -> cos=1, sin=0 for the first 2 frequency pairs.
     assert np.allclose(cos[..., :2], 1.0, atol=1e-6)
     assert np.allclose(sin[..., :2], 0.0, atol=1e-6)
+    # Spatial axes: grid=(2, 2), axes_dims=(4, 6, 6), scale_factor=(1.0, 2.0, 2.0).
+    # First spatial frequency has freq=1.0, so pos=1 gives angle=1.0/2.0=0.5.
+    expected_cos = float(np.cos(np.float32(0.5)))
+    expected_sin = float(np.sin(np.float32(0.5)))
+    assert np.isclose(cos[0, 2, 0, 2], expected_cos, atol=1e-6)
+    assert np.isclose(sin[0, 2, 0, 2], expected_sin, atol=1e-6)
+    assert np.isclose(cos[0, 1, 0, 5], expected_cos, atol=1e-6)
+    assert np.isclose(sin[0, 1, 0, 5], expected_sin, atol=1e-6)
 
     assert dit_chunk_ranges(50, 10) == [(0, 10), (10, 20), (20, 30), (30, 40), (40, 50)]
     assert dit_chunk_ranges(2, 10) == [(0, 2)]
@@ -146,6 +154,14 @@ def test_safetensors_store_validates_shapes_and_unexpected_keys(tmp_path: Path) 
     store = SafetensorsStore(ckpt / "vae", vae_exp)
     assert store.read_f32("encoder.conv_in.weight").shape == (4, 3, 3, 3)
 
+    bad_vae_dir = tmp_path / "vae_bad_shape"
+    bad_vae_dir.mkdir()
+    bad_vae_tensors = dict(vae_tensors)
+    bad_vae_tensors["encoder.conv_in.weight"] = np.zeros((4, 3, 1, 1), dtype=np.float32)
+    save_file(bad_vae_tensors, str(bad_vae_dir / "model.safetensors"))
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        SafetensorsStore(bad_vae_dir, vae_exp)
+
     dit_exp = expected_transformer_tensors(cfg.transformer)
     dit_tensors = {k: np.zeros(shape, dtype=np.float32) for k, shape in dit_exp.items()}
     dit_tensors["extra.unexpected"] = np.zeros((1,), dtype=np.float32)
@@ -165,6 +181,20 @@ def test_omitted_optional_model_index_fields_use_pinned_defaults(tmp_path: Path)
     assert cfg.overlap == 0.25
     assert cfg.scale_factor == (1.0, 1.0, 1.0)
     assert cfg.one_step_t_by_factor == {1: 0.05, 2: 0.15, 4: 0.244}
+
+    for default_t_map in (None, {}):
+        idx_map = dict(idx)
+        idx_map["one_step_t_by_factor"] = default_t_map
+        (ckpt / "model_index.json").write_text(json.dumps(idx_map), encoding="utf-8")
+        cfg_map = parse_pipeline_config(ckpt)
+        assert cfg_map.one_step_t_by_factor == {1: 0.05, 2: 0.15, 4: 0.244}
+
+    for invalid_t_map in ([], "bad", 123, True):
+        idx_bad = dict(idx)
+        idx_bad["one_step_t_by_factor"] = invalid_t_map
+        (ckpt / "model_index.json").write_text(json.dumps(idx_bad), encoding="utf-8")
+        with pytest.raises(ValueError, match="JSON object"):
+            parse_pipeline_config(ckpt)
 
     idx["overlap"] = None
     (ckpt / "model_index.json").write_text(json.dumps(idx), encoding="utf-8")
@@ -291,3 +321,59 @@ def test_vae_depth_bounds_scaling_and_upstream_defaults(tmp_path: Path) -> None:
     (ckpt_x1 / "transformer" / "config.json").write_text(json.dumps(t_cfg_x1), encoding="utf-8")
     with pytest.raises(ValueError, match="Default x1 timestep"):
         parse_pipeline_config(ckpt_x1)
+
+    # Omitted VAE mid_block_add_attention defaults to True, while explicit null is rejected.
+    ckpt_vae = _write_tiny_checkpoint(tmp_path / "vae_mid_attn")
+    v_cfg = json.loads((ckpt_vae / "vae" / "config.json").read_text(encoding="utf-8"))
+    del v_cfg["mid_block_add_attention"]
+    (ckpt_vae / "vae" / "config.json").write_text(json.dumps(v_cfg), encoding="utf-8")
+    assert parse_pipeline_config(ckpt_vae).vae.mid_block_add_attention is True
+
+    v_cfg["mid_block_add_attention"] = None
+    (ckpt_vae / "vae" / "config.json").write_text(json.dumps(v_cfg), encoding="utf-8")
+    with pytest.raises(ValueError, match="mid_block_add_attention"):
+        parse_pipeline_config(ckpt_vae)
+
+    # Transformer time_dim and ff_dim upper bounds.
+    ckpt_dims = _write_tiny_checkpoint(tmp_path / "dims_bound")
+    t_dims = json.loads((ckpt_dims / "transformer" / "config.json").read_text(encoding="utf-8"))
+    t_dims["time_dim"] = 8193
+    (ckpt_dims / "transformer" / "config.json").write_text(json.dumps(t_dims), encoding="utf-8")
+    with pytest.raises(ValueError, match="time_dim"):
+        parse_pipeline_config(ckpt_dims)
+
+    t_dims["time_dim"] = 16
+    t_dims["ff_dim"] = 65537
+    (ckpt_dims / "transformer" / "config.json").write_text(json.dumps(t_dims), encoding="utf-8")
+    with pytest.raises(ValueError, match="ff_dim"):
+        parse_pipeline_config(ckpt_dims)
+
+    # VAE mid-block attention score tensor bound: 1024px (128x128 latent -> 1 GiB) passes,
+    # 1040px (130x130 latent > 1 GiB) is rejected with attention enabled, and 2048px passes
+    # when mid_block_add_attention is False.
+    ckpt_attn = _write_tiny_checkpoint(tmp_path / "vae_attn_bound")
+    idx_attn = json.loads((ckpt_attn / "model_index.json").read_text(encoding="utf-8"))
+    t_attn = json.loads((ckpt_attn / "transformer" / "config.json").read_text(encoding="utf-8"))
+    v_attn = json.loads((ckpt_attn / "vae" / "config.json").read_text(encoding="utf-8"))
+    idx_attn["tile_size"] = 1024
+    t_attn["baked_latent_size"] = 128
+    v_attn["mid_block_add_attention"] = True
+    (ckpt_attn / "model_index.json").write_text(json.dumps(idx_attn), encoding="utf-8")
+    (ckpt_attn / "transformer" / "config.json").write_text(json.dumps(t_attn), encoding="utf-8")
+    (ckpt_attn / "vae" / "config.json").write_text(json.dumps(v_attn), encoding="utf-8")
+    assert parse_pipeline_config(ckpt_attn).tile_size == 1024
+
+    idx_attn["tile_size"] = 1040
+    t_attn["baked_latent_size"] = 130
+    (ckpt_attn / "model_index.json").write_text(json.dumps(idx_attn), encoding="utf-8")
+    (ckpt_attn / "transformer" / "config.json").write_text(json.dumps(t_attn), encoding="utf-8")
+    with pytest.raises(ValueError, match="mid-block attention score tensor"):
+        parse_pipeline_config(ckpt_attn)
+
+    idx_attn["tile_size"] = 2048
+    t_attn["baked_latent_size"] = 256
+    v_attn["mid_block_add_attention"] = False
+    (ckpt_attn / "model_index.json").write_text(json.dumps(idx_attn), encoding="utf-8")
+    (ckpt_attn / "transformer" / "config.json").write_text(json.dumps(t_attn), encoding="utf-8")
+    (ckpt_attn / "vae" / "config.json").write_text(json.dumps(v_attn), encoding="utf-8")
+    assert parse_pipeline_config(ckpt_attn).tile_size == 2048

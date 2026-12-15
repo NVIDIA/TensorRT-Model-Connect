@@ -11,7 +11,13 @@ from types import SimpleNamespace
 import pytest
 
 from families.kandinsky_imagesr.checkpoint import PipelineConfig, TransformerConfig, VaeConfig
-from families.kandinsky_imagesr.model import build, build_runtime_config
+from families.kandinsky_imagesr.model import (
+    MAX_FAMILY_SECTION_BYTES,
+    PROVENANCE_RESERVE_BYTES,
+    _account_section_bytes,
+    build,
+    build_runtime_config,
+)
 from families.kandinsky_imagesr.tests.test_checkpoint import _FULL_BAKED_TIMESTEPS
 
 
@@ -44,15 +50,23 @@ def _valid_request(**overrides):
         ({"backend": "onnx"}, ValueError),
         ({"task": "text_to_image"}, ValueError),
         ({"precision": "fp16"}, NotImplementedError),
+        ({"precision": "BF16"}, NotImplementedError),
         ({"quantization": "fp8"}, NotImplementedError),
         ({"tensor_parallel_size": 2}, NotImplementedError),
+        ({"tensor_parallel_size": True}, NotImplementedError),
+        ({"tensor_parallel_size": 1.0}, NotImplementedError),
         ({"context_parallel_size": 2}, NotImplementedError),
+        ({"context_parallel_size": 1.0}, NotImplementedError),
         ({"max_batch_size": 2}, NotImplementedError),
+        ({"max_batch_size": True}, NotImplementedError),
+        ({"max_batch_size": 1.0}, NotImplementedError),
         ({"dynamic_kv_cache": True}, NotImplementedError),
         ({"fp32_layers": (0,)}, NotImplementedError),
         ({"video_num_frames": 16}, ValueError),
         ({"mtp_seq_len": 4}, ValueError),
         ({"max_sequence_length": 16}, ValueError),
+        ({"max_sequence_length": True}, ValueError),
+        ({"max_sequence_length": 1.0}, ValueError),
     ],
 )
 def test_build_rejects_unsupported_request_options(overrides, exc_type) -> None:
@@ -116,3 +130,36 @@ def test_build_rejects_oversized_blocks_before_schema_generation(tmp_path: Path)
     (ckpt / "transformer" / "config.json").write_text(json.dumps(t_cfg), encoding="utf-8")
     with pytest.raises(ValueError, match="num_visual_blocks"):
         build(_valid_request(model_dir=ckpt), None)
+
+
+def test_build_rejects_float_image_dimensions_matching_tile_size(tmp_path: Path) -> None:
+    from families.kandinsky_imagesr.checkpoint import parse_pipeline_config
+    from families.kandinsky_imagesr.tests.test_checkpoint import _write_tiny_checkpoint
+
+    ckpt = _write_tiny_checkpoint(tmp_path)
+    assert parse_pipeline_config(ckpt).tile_size == 32
+    with pytest.raises(ValueError, match="integer image_height"):
+        build(_valid_request(model_dir=ckpt, image_height=32.0), None)
+    with pytest.raises(ValueError, match="integer image_width"):
+        build(_valid_request(model_dir=ckpt, image_width=32.0), None)
+
+
+def test_account_section_bytes_reserves_provenance_budget() -> None:
+    import io
+
+    from families.kandinsky_imagesr.model import _BoundedSectionStream
+
+    expected_cap = (16 << 30) - (1 << 20)
+    assert PROVENANCE_RESERVE_BYTES == 1 << 20
+    assert MAX_FAMILY_SECTION_BYTES == expected_cap
+    assert _account_section_bytes("dit_chunk_4.plan", 1024, expected_cap - 1024) == expected_cap
+    with pytest.raises(RuntimeError, match="provenance reserve"):
+        _account_section_bytes("dit_chunk_4.plan", 1025, expected_cap - 1024)
+
+    buf = io.BytesIO()
+    stream = _BoundedSectionStream(buf, "dit_chunk_4.plan", expected_cap - 4)
+    assert stream.write(b"ab") == 2
+    assert stream.write(b"") == 0
+    with pytest.raises(RuntimeError, match="provenance reserve"):
+        stream.write(b"cde")
+    assert buf.getvalue() == b"ab"

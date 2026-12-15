@@ -42,12 +42,15 @@ DEFAULT_TIMESTEPS: dict[int, float] = {
 MAX_TILE_SIZE = 2048
 MAX_LATENT_CHANNELS = 64
 MAX_MODEL_DIM = 16384
+MAX_TIME_DIM = 8192
+MAX_FF_DIM = 65536
 MAX_VISUAL_BLOCKS = 256
 MAX_BAKED_TIMESTEPS = 256
 MAX_DIT_CHUNKS = 64
 EXPECTED_VAE_NUM_STAGES = 4
 MAX_VAE_BLOCK_CHANNELS = 2048
 MAX_VAE_LAYERS_PER_BLOCK = 8
+MAX_VAE_MID_ATTN_SCORE_BYTES = 1 << 30
 _TIMESTEP_TOL = 1e-6
 
 
@@ -244,10 +247,14 @@ def parse_transformer_config(doc: dict[str, Any]) -> TransformerConfig:
             f"Visual dims ({in_visual_dim}, {out_visual_dim}) exceed limit {MAX_LATENT_CHANNELS}"
         )
     time_dim = _require_int(doc, "time_dim", min_value=1)
+    if time_dim > MAX_TIME_DIM:
+        raise ValueError(f"time_dim={time_dim} exceeds limit {MAX_TIME_DIM}")
     model_dim = _require_int(doc, "model_dim", min_value=1)
     if model_dim > MAX_MODEL_DIM:
         raise ValueError(f"model_dim={model_dim} exceeds limit {MAX_MODEL_DIM}")
     ff_dim = _require_int(doc, "ff_dim", min_value=1)
+    if ff_dim > MAX_FF_DIM:
+        raise ValueError(f"ff_dim={ff_dim} exceeds limit {MAX_FF_DIM}")
     num_visual_blocks = _require_int(doc, "num_visual_blocks", min_value=1)
     if num_visual_blocks > MAX_VISUAL_BLOCKS:
         raise ValueError(f"num_visual_blocks={num_visual_blocks} exceeds limit {MAX_VISUAL_BLOCKS}")
@@ -367,7 +374,11 @@ def parse_vae_config(doc: dict[str, Any]) -> VaeConfig:
     if any(t != "UpDecoderBlock2D" for t in up_types):
         raise ValueError(f"Unsupported up_block_types: {up_types!r}")
 
-    mid_block_add_attention = _require_bool(doc, "mid_block_add_attention")
+    mid_block_add_attention = (
+        True
+        if "mid_block_add_attention" not in doc
+        else _require_bool(doc, "mid_block_add_attention")
+    )
     use_quant_conv = _require_bool(doc, "use_quant_conv")
     use_post_quant_conv = _require_bool(doc, "use_post_quant_conv")
     if use_quant_conv or use_post_quant_conv:
@@ -436,6 +447,14 @@ def parse_pipeline_config(checkpoint_dir: Path) -> PipelineConfig:
             f"tile_size={tile_size} must equal baked_latent_size * {vae.spatial_downsample_factor} "
             f"({expected_tile_size})"
         )
+    if vae.mid_block_add_attention:
+        attn_positions = transformer.baked_latent_size * transformer.baked_latent_size
+        attn_score_bytes = attn_positions * attn_positions * 4
+        if attn_score_bytes > MAX_VAE_MID_ATTN_SCORE_BYTES:
+            raise ValueError(
+                f"VAE mid-block attention score tensor for tile_size={tile_size} "
+                f"({attn_score_bytes} bytes) exceeds limit {MAX_VAE_MID_ATTN_SCORE_BYTES}"
+            )
     for factor in upscale_factors:
         if factor > tile_size or tile_size % factor != 0:
             raise ValueError(f"tile_size={tile_size} must be divisible by upscale_factor={factor}")
@@ -475,15 +494,16 @@ def parse_pipeline_config(checkpoint_dir: Path) -> PipelineConfig:
                 f"scale_factor[{axis_idx}]={s_val} produces non-finite RoPE angle at grid end"
             )
 
-    if "one_step_t_by_factor" not in model_index:
-        raw_t_map: Any = {
+    raw_t_map = model_index.get("one_step_t_by_factor")
+    if raw_t_map is None or (isinstance(raw_t_map, dict) and not raw_t_map):
+        raw_t_map = {
             str(factor): DEFAULT_TIMESTEPS[factor]
             for factor in upscale_factors
             if factor in DEFAULT_TIMESTEPS
         }
-    else:
-        raw_t_map = model_index["one_step_t_by_factor"]
-    if not isinstance(raw_t_map, dict) or not raw_t_map:
+    elif not isinstance(raw_t_map, dict):
+        raise ValueError("one_step_t_by_factor must be a JSON object or null")
+    if not raw_t_map:
         raise ValueError("one_step_t_by_factor must be a non-empty JSON object")
     one_step_t_by_factor: dict[int, float] = {}
     for k_str, v_raw in raw_t_map.items():
