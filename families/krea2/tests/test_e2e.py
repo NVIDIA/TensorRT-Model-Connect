@@ -53,10 +53,17 @@ def _select(config, case):
 @pytest.mark.parametrize("case_name", sorted(CASES))
 def test_checkpoint_e2e(request, tmp_path, case_name):
     _select(request.config, case_name)
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import constants, snapshot_download
 
     case = CASES[case_name]
-    path = Path(snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], allow_patterns=FILES))
+    path = Path(
+        snapshot_download(
+            MANIFEST["hf_id"],
+            revision=MANIFEST["hf_revision"],
+            allow_patterns=FILES,
+            local_files_only=constants.HF_HUB_OFFLINE,
+        )
+    )
     assert path.name == MANIFEST["hf_revision"]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case, "seed": case["seed"]})
     record_evidence("checkpoint", {"revision": path.name, "hf_id": MANIFEST["hf_id"]})
