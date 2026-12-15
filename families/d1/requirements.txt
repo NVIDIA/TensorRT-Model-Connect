@@ -1,0 +1,4 @@
+transformers==5.14.1
+Pillow==13.0.0
+huggingface-hub==1.21.0
+numpy>=1.24,<2.5
