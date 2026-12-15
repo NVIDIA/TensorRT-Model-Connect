@@ -191,11 +191,12 @@ def _intra_chunk(Query, Key, Value, Gate, Beta, h, c, scale, CS, BLOCK_K):
                              padding_mode=zero).reshape((CS,)), ct.float32)
     g = ct.astype(ct.load(Gate, index=(0, c, h), shape=(1, CS, 1),
                           padding_mode=zero).reshape((CS,)), ct.float32)
-    g_cum = ct.cumsum(g, axis=0)
-
     r = ct.arange(CS, dtype=ct.int32)
     rr = ct.expand_dims(r, axis=1)
     cc = ct.expand_dims(r, axis=0)
+    # Prefix sum as a masked row sum: tileiras 13.5.37 (the CUDA 13.5.0 toolkit) fails to compile
+    # ct.cumsum in this kernel.
+    g_cum = ct.sum(ct.where(rr >= cc, ct.expand_dims(g, axis=0), 0.0), axis=1)
     decay = ct.where(rr >= cc, ct.exp(ct.expand_dims(g_cum, axis=1) - ct.expand_dims(g_cum, axis=0)), 0.0)
     kb = k_t * ct.expand_dims(beta, axis=1)
     attn = ct.where(rr > cc, -(_mm(kb, ct.transpose(k_t)) * decay), 0.0)
