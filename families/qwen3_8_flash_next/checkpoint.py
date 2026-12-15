@@ -27,16 +27,21 @@ _DTYPES = {
 class FlashCheckpoint:
     """Parse the index once, opening each used shard at most once per build."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, single_file=False):
         self.directory = Path(directory)
         index = self.directory / "model.safetensors.index.json"
-        self.keys_to_files = json.loads(index.read_text())["weight_map"]
+        self.keys_to_files = {} if single_file else json.loads(index.read_text())["weight_map"]
+        self.single_file = single_file
         self._shards = None
 
     def __enter__(self):
         if self._shards is not None:
             raise RuntimeError("Flash-Next checkpoint is already open")
         self._shards = {}
+        if self.single_file:
+            filename = "model.safetensors"
+            header, _, _ = self._load_shard(filename)
+            self.keys_to_files = {key: filename for key in header if key != "__metadata__"}
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -47,9 +52,11 @@ class FlashCheckpoint:
     def _shard(self, key):
         if self._shards is None:
             raise RuntimeError("Flash-Next checkpoint is not open")
-        name = self.keys_to_files[key]
+        return self._load_shard(self.keys_to_files[key])
+
+    def _load_shard(self, name):
         if Path(name).name != name or not name.endswith(".safetensors"):
-            raise ValueError(f"Invalid checkpoint shard for {key}")
+            raise ValueError(f"Invalid checkpoint shard: {name}")
         if name not in self._shards:
             with (self.directory / name).open("rb") as stream:
                 mapping = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)

@@ -34,6 +34,34 @@ void validate_tensor(const ITrtModule& module, const char* name,
                                     name);
 }
 
+void validate_batch_tensor(const ITrtModule& module, const char* name,
+                           const std::vector<std::int64_t>& tail_shape, DType dtype, bool input,
+                           bool dynamic) {
+    const bool present = input ? module.has_input(name) : module.has_output(name);
+    const auto shape = present ? module.tensor_shape(name) : std::vector<std::int64_t>{};
+    if (!present || module.tensor_dtype(name) != dtype || shape.size() != tail_shape.size() + 1)
+        throw std::invalid_argument(std::string("AuraFlow engine tensor contract mismatch: ") +
+                                    name);
+    for (std::size_t i = 0; i < tail_shape.size(); ++i) {
+        if (shape[i + 1] != tail_shape[i])
+            throw std::invalid_argument(std::string("AuraFlow engine tensor contract mismatch: ") +
+                                        name);
+    }
+    if (!dynamic) {
+        if (shape[0] != 1)
+            throw std::invalid_argument(std::string("AuraFlow engine tensor contract mismatch: ") +
+                                        name);
+        return;
+    }
+    if (input) {
+        const auto min_shape = module.input_profile_shape(name, 0, ProfileShapeSelector::kMin);
+        const auto max_shape = module.input_profile_shape(name, 0, ProfileShapeSelector::kMax);
+        if (min_shape.empty() || max_shape.empty() || min_shape[0] > 1 || max_shape[0] < 2)
+            throw std::invalid_argument(
+                std::string("AuraFlow dynamic denoiser profile must cover batch [1, 2]: ") + name);
+    }
+}
+
 std::vector<float> copy_output(const TensorMap& output, const char* name, std::size_t size) {
     const auto& tensor = output.at(name);
     if (!tensor.data || tensor.dtype != DType::kFloat32 || tensor.numel() != size)
@@ -75,10 +103,16 @@ Pipeline::Pipeline(const ModuleLoader& load, Tokenizer tokenizer, Dimensions dim
     validate_tensor(*encoder_, "input_ids", {1, dims_.text_length}, DType::kInt32, true);
     validate_tensor(*encoder_, "attention_mask", {1, dims_.text_length}, DType::kInt32, true);
     validate_tensor(*encoder_, "text_embeddings", embedding_shape_, DType::kFloat32, false);
-    validate_tensor(*denoiser_, "text_embeddings", embedding_shape_, DType::kFloat32, true);
-    validate_tensor(*denoiser_, "latents", latent_shape_, DType::kFloat32, true);
+    batched_cfg_ = denoiser_->has_input("latents") && denoiser_->input_is_dynamic("latents");
+    validate_batch_tensor(*denoiser_, "text_embeddings", {dims_.text_length, dims_.context_width},
+                          DType::kFloat32, true, batched_cfg_);
+    validate_batch_tensor(*denoiser_, "latents",
+                          {dims_.latent_channels, dims_.latent_height, dims_.latent_width},
+                          DType::kFloat32, true, batched_cfg_);
     validate_tensor(*denoiser_, "timestep", {1, 1, 1}, DType::kFloat32, true);
-    validate_tensor(*denoiser_, "noise_prediction", latent_shape_, DType::kFloat32, false);
+    validate_batch_tensor(*denoiser_, "noise_prediction",
+                          {dims_.latent_channels, dims_.latent_height, dims_.latent_width},
+                          DType::kFloat32, false, batched_cfg_);
     validate_tensor(*decoder_, "latents", latent_shape_, DType::kFloat32, true);
     validate_tensor(*decoder_, "image", {1, 3, dims_.height, dims_.width}, DType::kFloat32, false);
 
@@ -118,6 +152,24 @@ std::vector<float> Pipeline::denoise(std::vector<float>& latent, std::vector<flo
         {"timestep", {&timestep, {1, 1, 1}, DType::kFloat32}},
     };
     return copy_output(denoiser_->forward(input), "noise_prediction", latent_elements_);
+}
+
+std::vector<float> Pipeline::denoise_cfg(std::vector<float>& latent,
+                                         std::vector<float>& batched_embedding, float timestep) {
+    std::vector<float> paired_latent;
+    paired_latent.reserve(2 * latent_elements_);
+    paired_latent.insert(paired_latent.end(), latent.begin(), latent.end());
+    paired_latent.insert(paired_latent.end(), latent.begin(), latent.end());
+    const TensorMap input{
+        {"latents",
+         {paired_latent.data(),
+          {2, dims_.latent_channels, dims_.latent_height, dims_.latent_width},
+          DType::kFloat32}},
+        {"text_embeddings",
+         {batched_embedding.data(), {2, dims_.text_length, dims_.context_width}, DType::kFloat32}},
+        {"timestep", {&timestep, {1, 1, 1}, DType::kFloat32}},
+    };
+    return copy_output(denoiser_->forward(input), "noise_prediction", 2 * latent_elements_);
 }
 
 internal::ImageResult Pipeline::decode(std::vector<float>& latent) {
@@ -178,14 +230,30 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     std::lock_guard lock(mutex_);
     auto positive = encode(positive_tokens);
     std::vector<float> negative;
-    if (!negative_tokens.ids.empty())
+    std::vector<float> batched_embedding;
+    const bool use_batched_cfg = !negative_tokens.ids.empty() && batched_cfg_;
+    if (!negative_tokens.ids.empty()) {
         negative = encode(negative_tokens);
+        if (use_batched_cfg) {
+            batched_embedding.reserve(positive.size() + negative.size());
+            batched_embedding.insert(batched_embedding.end(), positive.begin(), positive.end());
+            batched_embedding.insert(batched_embedding.end(), negative.begin(), negative.end());
+        }
+    }
     const auto sigmas = flow_match_sigmas(static_cast<int>(steps), dims_.shift);
     for (std::size_t step = 0; step + 1 < sigmas.size(); ++step) {
         const float timestep = sigmas[step] * 1000.0F / 1000.0F;
-        auto velocity = denoise(latent, positive, timestep);
-        if (!negative.empty())
-            guide(velocity, denoise(latent, negative, timestep), static_cast<float>(guidance));
+        std::vector<float> velocity;
+        if (use_batched_cfg) {
+            auto paired = denoise_cfg(latent, batched_embedding, timestep);
+            velocity.assign(paired.begin(), paired.begin() + latent_elements_);
+            std::vector<float> uncond(paired.begin() + latent_elements_, paired.end());
+            guide(velocity, uncond, static_cast<float>(guidance));
+        } else {
+            velocity = denoise(latent, positive, timestep);
+            if (!negative.empty())
+                guide(velocity, denoise(latent, negative, timestep), static_cast<float>(guidance));
+        }
         euler_step(latent, velocity, sigmas[step + 1] - sigmas[step]);
     }
     return decode(latent);

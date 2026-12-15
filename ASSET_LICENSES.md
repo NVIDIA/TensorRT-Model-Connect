@@ -67,6 +67,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/lance/tests/data/test_img.jpeg`
 - `families/llava_onevision/tests/data/test_img.jpeg`
 - `families/locateanything/tests/data/test_img.jpeg`
+- `families/lw_detr/tests/data/test_img.jpeg`
 - `families/marigold/tests/data/test_img.jpeg`
 - `families/metaclip_2/tests/data/test_img.jpeg`
 - `families/minicpmv4_6/tests/data/test_img.jpeg`
@@ -136,6 +137,15 @@ Byte-identical copies of that PNG are stored at:
 `families/timm_resnet/tests/data/test_img_car.jpeg` is a crop of the same
 photograph (columns 260 to 639, rows 60 to 381, saved again as JPEG) and is
 distributed under the same terms.
+
+## IRS tax-form fixtures
+
+The following fixtures are rasterized first pages of blank forms published by
+the U.S. Internal Revenue Service. The forms are U.S. government works in the
+public domain in the United States.
+
+- `families/donut/tests/data/form-1040.png` — [2023 Form 1040](https://www.irs.gov/pub/irs-prior/f1040--2023.pdf), page 1 at 135 DPI.
+- `families/donut/tests/data/schedule-c.png` — [2023 Schedule C (Form 1040)](https://www.irs.gov/pub/irs-prior/f1040sc--2023.pdf), page 1 at 135 DPI.
 
 ## Project-created image fixtures
 
