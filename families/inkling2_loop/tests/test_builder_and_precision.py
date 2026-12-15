@@ -407,6 +407,57 @@ def test_rms_norm_layer_norm_l2_clip_zero_small_and_extreme_fp32_inputs() -> Non
     asym_exp = np.array([1.0 / np.sqrt(15.0)] * 15 + [-np.sqrt(15.0)], dtype=np.float32)
     assert np.allclose(asym_got, asym_exp, rtol=1e-4, atol=1e-4)
 
+    # Constant extreme LayerNorm input ([2e38] * 16): var == 0 and eps_scaled underflows to 0,
+    # so zero-denominator handling must emit finite zeros instead of 0/0 NaN.
+    const_x = np.full((1, 16), 2.0e38, dtype=np.float32)
+    const_x_dev = torch.from_numpy(const_x).cuda()
+    asym_ctx.set_tensor_address("x", const_x_dev.data_ptr())
+    assert asym_ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    const_got = asym_out.cpu().numpy()[0]
+    assert np.isfinite(const_got).all() and np.allclose(const_got, 0.0, atol=1e-6), (
+        f"constant extreme LayerNorm produced non-zero or NaN: {const_got}"
+    )
+
+    # Small representable epsilon (eps=1e-35) with symmetric +-1e-17 row: variance is 1e-34,
+    # so normalized magnitude is ~0.953 in BF16 (a 1e-30 floor would corrupt it to ~0.01).
+    small_eps = 1.0e-35
+
+    def _define_small_eps_ln(g: TrtGraph) -> None:
+        x = g.input("x", trt.float32, (1, 16))
+        g.output(
+            g.layer_norm(
+                x,
+                np.ones((16,), dtype=np.float32),
+                np.zeros((16,), dtype=np.float32),
+                small_eps,
+                out_dtype=trt.bfloat16,
+            ),
+            "ln",
+        )
+
+    se_plan = build_engine(_define_small_eps_ln, [{"x": ((1, 16), (1, 16), (1, 16))}])
+    se_eng = runtime.deserialize_cuda_engine(se_plan)
+    se_ctx = se_eng.create_execution_context()
+    se_x = np.array([[1.0e-17, -1.0e-17] * 8], dtype=np.float32)
+    se_x_dev = torch.from_numpy(se_x).cuda()
+    se_out = torch.empty((1, 16), dtype=torch.bfloat16, device="cuda")
+    se_ctx.set_input_shape("x", (1, 16))
+    se_ctx.set_tensor_address("x", se_x_dev.data_ptr())
+    se_ctx.set_tensor_address("ln", se_out.data_ptr())
+    assert se_ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    se_got = se_out.cpu().to(torch.float32).numpy()[0]
+    se_ref = (
+        torch.nn.functional.layer_norm(torch.from_numpy(se_x), (16,), eps=small_eps)
+        .to(torch.bfloat16)
+        .to(torch.float32)
+        .numpy()[0]
+    )
+    assert np.array_equal(se_got, se_ref), (
+        f"small-epsilon BF16 LayerNorm mismatch: got={se_got[:4]}, ref={se_ref[:4]}"
+    )
+
 
 @pytest.mark.trt
 def test_biased_bf16_linear_and_patch_pos_single_rounding_fp32() -> None:
@@ -512,21 +563,41 @@ def test_biased_bf16_linear_and_patch_pos_single_rounding_fp32() -> None:
 
 
 @pytest.mark.trt
-def test_trt_fp32_router_no_tf32_and_sliding_window_regression(tmp_path: Path) -> None:
+def test_trt_fp32_router_no_tf32_and_sliding_window_regression(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify FP32 router executes without TF32 truncation and sliding-window layer matches ref."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required to execute TensorRT router & sliding-window regressions")
     import tensorrt as trt
+    import families.inkling2_loop.trt_ops as trt_ops_mod
     from families.inkling2_loop.checkpoint import SafetensorsCheckpoint
     from families.inkling2_loop.config import Inkling2LoopConfig
     from families.inkling2_loop.decoder import build_layer_attn_engine
     from families.inkling2_loop.trt_ops import TrtGraph, build_engine
 
-    # 1. Production route_experts (FP32 matmul with TF32 disabled): distinguish mantissa bits below
-    #    TF32's 10-bit significand and verify exact top-k expert IDs and normalized sigmoid weights
-    #    against a full-FP32 PyTorch calculation.
+    # 1. Production route_experts (FP32 matmul with TF32 disabled): verify build_engine clears
+    #    BuilderFlag.TF32 on the builder config, distinguish mantissa bits below TF32's 10-bit
+    #    significand (zero-bias case), and verify nonzero correction bias promotes an otherwise
+    #    unselected expert while normalizing original unbiased sigmoid scores.
     from dataclasses import replace as _replace
     from families.inkling2_loop.moe import route_experts
+
+    orig_builder_cls = trt_ops_mod.trt.Builder
+    captured_tf32: list[bool] = []
+
+    class _CapturingBuilder:
+        def __init__(self, logger):
+            self._inner = orig_builder_cls(logger)
+
+        def build_serialized_network(self, network, config):
+            captured_tf32.append(bool(config.get_flag(trt.BuilderFlag.TF32)))
+            return self._inner.build_serialized_network(network, config)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(trt_ops_mod.trt, "Builder", _CapturingBuilder)
 
     ckpt_dir = write_synthetic_checkpoint(tmp_path / "ckpt_swa")
     cfg = Inkling2LoopConfig.from_dir(ckpt_dir).text
@@ -543,43 +614,73 @@ def test_trt_fp32_router_no_tf32_and_sliding_window_regression(tmp_path: Path) -
         ],
         dtype=np.float32,
     )
-    bias_np = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32)
-
-    def _router_def(g: TrtGraph) -> None:
-        x = g.input("x", trt.bfloat16, (1, 4))
-        indices, weights = route_experts(g, x, w_np, bias_np, router_cfg)
-        g.output(indices, "expert_ids")
-        g.output(weights, "expert_weights")
-
-    plan = build_engine(_router_def, [{"x": ((1, 4), (1, 4), (1, 4))}])
     rt = trt.Runtime(trt.Logger(trt.Logger.ERROR))
-    eng = rt.deserialize_cuda_engine(plan)
-    ctx = eng.create_execution_context()
     x_dev = x_bf16.cuda()
     id_dev = torch.empty((1, 2), dtype=torch.int32, device="cuda")
     wt_dev = torch.empty((1, 2), dtype=torch.float32, device="cuda")
-    ctx.set_input_shape("x", (1, 4))
-    ctx.set_tensor_address("x", x_dev.data_ptr())
-    ctx.set_tensor_address("expert_ids", id_dev.data_ptr())
-    ctx.set_tensor_address("expert_weights", wt_dev.data_ptr())
-    assert ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
-    torch.cuda.synchronize()
+
+    def _run_router(bias_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        def _router_def(g: TrtGraph) -> None:
+            x = g.input("x", trt.bfloat16, (1, 4))
+            indices, weights = route_experts(g, x, w_np, bias_arr, router_cfg)
+            g.output(indices, "expert_ids")
+            g.output(weights, "expert_weights")
+
+        plan = build_engine(_router_def, [{"x": ((1, 4), (1, 4), (1, 4))}])
+        eng = rt.deserialize_cuda_engine(plan)
+        ctx = eng.create_execution_context()
+        ctx.set_input_shape("x", (1, 4))
+        ctx.set_tensor_address("x", x_dev.data_ptr())
+        ctx.set_tensor_address("expert_ids", id_dev.data_ptr())
+        ctx.set_tensor_address("expert_weights", wt_dev.data_ptr())
+        assert ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        return id_dev.cpu().numpy()[0].copy(), wt_dev.cpu().numpy()[0].copy()
+
+    # Case 1a: zero bias tests sub-TF32 mantissa discrimination ([1, 0]).
+    zero_bias = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    got_ids, got_w = _run_router(zero_bias)
     ref_logits = torch.from_numpy(x_np @ w_np.T)
     ref_scores = torch.sigmoid(ref_logits)
-    ref_topk = torch.topk(ref_scores + torch.from_numpy(bias_np), k=2, dim=-1)
+    ref_topk = torch.topk(ref_scores + torch.from_numpy(zero_bias), k=2, dim=-1)
     ref_ids = ref_topk.indices.to(torch.int32).numpy()[0]
     ref_w = torch.gather(ref_scores, 1, ref_topk.indices)
     ref_w = (
         (ref_w / (ref_w.sum(dim=-1, keepdim=True) + 1.0e-20)) * router_cfg.routed_scaling_factor
     ).numpy()[0]
-    got_ids = id_dev.cpu().numpy()[0]
-    got_w = wt_dev.cpu().numpy()[0]
     assert np.array_equal(got_ids, ref_ids) and list(got_ids) == [1, 0], (
         f"TF32 truncation corrupted FP32 router top-k IDs: got={got_ids}, ref={ref_ids}"
     )
     assert np.allclose(got_w, ref_w, atol=1e-6, rtol=1e-6), (
         f"FP32 router weights mismatch: got={got_w}, ref={ref_w}"
     )
+
+    # Case 1b: nonzero bias promotes lowest-logit expert 3 to rank 0 ([3, 1]), while
+    # normalization still uses original unbiased sigmoid scores.
+    promo_bias = np.array([0.0, 0.0, 0.0, 2.0], dtype=np.float32)
+    got_ids_b, got_w_b = _run_router(promo_bias)
+    biased_scores = ref_scores + torch.from_numpy(promo_bias)
+    ref_topk_b = torch.topk(biased_scores, k=2, dim=-1)
+    ref_ids_b = ref_topk_b.indices.to(torch.int32).numpy()[0]
+    ref_w_b = torch.gather(ref_scores, 1, ref_topk_b.indices)
+    ref_w_b = (
+        (ref_w_b / (ref_w_b.sum(dim=-1, keepdim=True) + 1.0e-20)) * router_cfg.routed_scaling_factor
+    ).numpy()[0]
+    wrong_biased_w = (
+        (ref_topk_b.values / (ref_topk_b.values.sum(dim=-1, keepdim=True) + 1.0e-20))
+        * router_cfg.routed_scaling_factor
+    ).numpy()[0]
+    assert np.array_equal(got_ids_b, ref_ids_b) and list(got_ids_b) == [3, 1], (
+        f"Correction bias failed to promote expert 3: got={got_ids_b}, ref={ref_ids_b}"
+    )
+    assert np.allclose(got_w_b, ref_w_b, atol=1e-6, rtol=1e-6), (
+        f"Biased router weights did not normalize original sigmoid scores: got={got_w_b}, ref={ref_w_b}"
+    )
+    assert not np.allclose(got_w_b, wrong_biased_w, atol=1e-2)
+    assert captured_tf32 == [False, False], (
+        f"Production build_engine did not disable BuilderFlag.TF32: {captured_tf32}"
+    )
+    monkeypatch.undo()
 
     # 2. Sliding-window attention engine (layer 0): verify (win+2)-token prefill + 1-token cached
     #    decode match BOTH (win+3)-token single-shot prefill AND an independent FP32 PyTorch
@@ -838,63 +939,113 @@ def test_trt_fp32_router_no_tf32_and_sliding_window_regression(tmp_path: Path) -
     assert torch.allclose(res_dec[0], ref_fp32[n_pre], atol=5e-3, rtol=5e-3)
     assert torch.allclose(res_dec[0], res_full[n_pre], atol=2e-3, rtol=2e-3)
 
-    # Verify +/-1 window mutations on pos=n_pre fail the exact same per-row tolerance (5e-3):
-    # - win - 1 diverges on BOTH the FP32 reference AND the cached-decode TRT path (profile 1).
-    # - win + 1 diverges on BOTH the FP32 reference AND single-shot prefill, and the production
-    #   sliding-window TRT profile itself enforces past_key <= win - 1 (rejecting win past slots).
+    # Verify +/-1 window mutations built as real TensorRT engines exercise BOTH prefill (profile 0)
+    # and cached decode (profile 1), match their own FP32 reference, and diverge from the healthy
+    # sliding_window=win FP32 reference and output. Also confirm the healthy engine's decode
+    # profile enforces past_key <= win - 1.
+    assert attn_ctx.set_optimization_profile_async(1, torch.cuda.current_stream().cuda_stream)
+    assert not attn_ctx.set_input_shape("past_key", (kvh, win, hd)), (
+        f"sliding-window decode profile unexpectedly accepted past_key len={win}"
+    )
+    from dataclasses import replace
+
+    from safetensors.torch import load_file, save_file
+
+    base_tensors = load_file(str(ckpt_dir / "model.safetensors"))
+    proj_key = f"{p}.attn.rel_logits_proj.proj"
+
     for bad_win in (win - 1, win + 1):
         ref_bad = _ref_fp32_layer0_residual(h_all, bad_win)
         assert not torch.allclose(res_dec[0], ref_bad[n_pre], atol=5e-3, rtol=5e-3), (
             f"sliding_window={bad_win} FP32 reference unexpectedly matched sliding_window={win} output"
         )
+        bad_cfg = replace(cfg, sliding_window_size=bad_win)
+        bad_ckpt_dir = tmp_path / f"swa_win_{bad_win}"
+        bad_ckpt_dir.mkdir(exist_ok=True)
+        bad_tensors = dict(base_tensors)
+        orig_proj = base_tensors[proj_key]
         if bad_win < win:
-            bad_keep = bad_win - 1
-            pk_bad = nk[:, -bad_keep:, :].contiguous()
-            pv_bad = nv[:, -bad_keep:, :].contiguous()
-            m_bad, r_bad = _swa_mask(n_pre, 1, bad_keep, bad_win)
-            res_bad, _, _, _, _, _ = _run_trt_attn(
-                attn_ctx,
-                1,
-                h_all[n_pre:n_total],
-                torch.tensor([n_pre], dtype=torch.int32),
-                pk_bad,
-                pv_bad,
-                m_bad,
-                r_bad,
-                kc_st,
-                vc_st,
-                pa_st,
-            )
-            assert not torch.allclose(res_dec[0], res_bad[0], atol=5e-3, rtol=5e-3), (
-                f"sliding_window={bad_win} cached-decode mutation unexpectedly matched sliding_window={win} output"
-            )
+            bad_tensors[proj_key] = orig_proj[:, :bad_win].contiguous()
         else:
-            assert attn_ctx.set_optimization_profile_async(
-                1, torch.cuda.current_stream().cuda_stream
+            pad = torch.zeros(
+                (orig_proj.shape[0], bad_win - orig_proj.shape[1]), dtype=orig_proj.dtype
             )
-            assert not attn_ctx.set_input_shape("past_key", (kvh, bad_win - 1, hd)), (
-                f"sliding-window decode profile unexpectedly accepted past_key len={bad_win - 1}"
+            bad_tensors[proj_key] = torch.cat([orig_proj, pad], dim=1).contiguous()
+        save_file(bad_tensors, str(bad_ckpt_dir / "model.safetensors"))
+        with SafetensorsCheckpoint(bad_ckpt_dir) as ckpt:
+            bad_plan = build_layer_attn_engine(
+                ckpt, bad_cfg, 0, max_chunk=n_total, capacity=n_total + 4
             )
-            m_bad, r_bad = _swa_mask(0, n_total, 1, bad_win)
-            res_bad, _, _, _, _, _ = _run_trt_attn(
-                attn_ctx,
-                0,
-                h_all,
-                torch.arange(n_total, dtype=torch.int32),
-                zero_pk,
-                zero_pv,
-                m_bad,
-                r_bad,
-                z_kc,
-                z_vc,
-                z_pa,
-            )
-            assert not torch.allclose(res_dec[0], res_bad[n_pre], atol=5e-3, rtol=5e-3), (
-                f"sliding_window={bad_win} prefill mutation unexpectedly matched sliding_window={win} output"
-            )
+        bad_eng = rt.deserialize_cuda_engine(bad_plan)
+        bad_ctx = bad_eng.create_execution_context()
+
+        # Single-shot prefill on the mutated window engine.
+        m_bad_full, r_bad_full = _swa_mask(0, n_total, 1, bad_win)
+        res_bad_full, _, _, _, _, _ = _run_trt_attn(
+            bad_ctx,
+            0,
+            h_all,
+            torch.arange(n_total, dtype=torch.int32),
+            zero_pk,
+            zero_pv,
+            m_bad_full,
+            r_bad_full,
+            z_kc,
+            z_vc,
+            z_pa,
+        )
+        assert torch.isfinite(res_bad_full[n_pre]).all()
+        assert torch.allclose(res_bad_full[n_pre], ref_bad[n_pre], atol=5e-3, rtol=5e-3), (
+            f"sliding_window={bad_win} prefill engine did not match its own FP32 ref"
+        )
+        assert not torch.allclose(res_bad_full[n_pre], ref_fp32[n_pre], atol=5e-3, rtol=5e-3), (
+            f"sliding_window={bad_win} prefill engine unexpectedly matched healthy FP32 ref"
+        )
+
+        # Prefill + 1-token cached decode (profile 1) on the mutated window engine.
+        m_bad_pre, r_bad_pre = _swa_mask(0, n_pre, 1, bad_win)
+        _, nk_bad, nv_bad, kc_bad, vc_bad, pa_bad = _run_trt_attn(
+            bad_ctx,
+            0,
+            h_all[:n_pre],
+            torch.arange(n_pre, dtype=torch.int32),
+            zero_pk,
+            zero_pv,
+            m_bad_pre,
+            r_bad_pre,
+            z_kc,
+            z_vc,
+            z_pa,
+        )
+        bad_keep = bad_win - 1
+        pk_bad = nk_bad[:, -bad_keep:, :].contiguous()
+        pv_bad = nv_bad[:, -bad_keep:, :].contiguous()
+        m_bad_dec, r_bad_dec = _swa_mask(n_pre, 1, bad_keep, bad_win)
+        res_bad_dec, _, _, _, _, _ = _run_trt_attn(
+            bad_ctx,
+            1,
+            h_all[n_pre:n_total],
+            torch.tensor([n_pre], dtype=torch.int32),
+            pk_bad,
+            pv_bad,
+            m_bad_dec,
+            r_bad_dec,
+            kc_bad,
+            vc_bad,
+            pa_bad,
+        )
+        assert torch.isfinite(res_bad_dec[0]).all()
+        assert torch.allclose(res_bad_dec[0], ref_bad[n_pre], atol=5e-3, rtol=5e-3), (
+            f"sliding_window={bad_win} cached-decode engine did not match its own FP32 ref"
+        )
+        assert not torch.allclose(res_dec[0], res_bad_dec[0], atol=5e-3, rtol=5e-3), (
+            f"sliding_window={bad_win} cached-decode engine unexpectedly matched healthy output"
+        )
+        assert not torch.allclose(res_bad_dec[0], ref_fp32[n_pre], atol=5e-3, rtol=5e-3), (
+            f"sliding_window={bad_win} cached-decode engine unexpectedly matched healthy FP32 ref"
+        )
 
     # 3. Real 5-layer head builder with n_layers_per_attn_res_block=2 (ceiling 3 blocks).
-    from dataclasses import replace
     from families.inkling2_loop.decoder import build_head_engine
 
     cfg_5 = replace(

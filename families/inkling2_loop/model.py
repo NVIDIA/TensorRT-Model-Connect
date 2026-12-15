@@ -82,19 +82,21 @@ def _validate_json_portable_values(doc: object) -> None:
             stack.extend(node)
 
 
-def _bpe_token_count(
+def _bpe_encode_ids(
     chunks: tuple[str, ...],
     vocab: dict[str, int],
     merge_ranks: dict[tuple[str, str], int],
     ignore_merges: bool,
-) -> int:
+) -> list[int]:
     byte_map = _byte_unicode_tokens()
-    total = 0
+    out: list[int] = []
     for chunk in chunks:
         symbols = [byte_map[b] for b in chunk.encode("utf-8")]
-        if ignore_merges and "".join(symbols) in vocab:
-            total += 1
-            continue
+        if ignore_merges:
+            joined = "".join(symbols)
+            if joined in vocab:
+                out.append(vocab[joined])
+                continue
         while len(symbols) >= 2:
             best_rank: int | None = None
             best_idx = -1
@@ -107,8 +109,17 @@ def _bpe_token_count(
                 break
             symbols[best_idx] = symbols[best_idx] + symbols[best_idx + 1]
             del symbols[best_idx + 1]
-        total += len(symbols)
-    return total
+        out.extend(vocab[sym] for sym in symbols)
+    return out
+
+
+def _bpe_token_count(
+    chunks: tuple[str, ...],
+    vocab: dict[str, int],
+    merge_ranks: dict[tuple[str, str], int],
+    ignore_merges: bool,
+) -> int:
+    return len(_bpe_encode_ids(chunks, vocab, merge_ranks, ignore_merges))
 
 
 _ASCII_INKLING2_SPLIT_RE = re.compile(
@@ -122,54 +133,64 @@ _ASCII_INKLING2_SPLIT_RE = re.compile(
 )
 
 
-def _chat_text_token_count(
+def _chat_text_encode_ids(
     text: str,
     vocab: dict[str, int],
     merge_ranks: dict[tuple[str, str], int],
     ignore_merges: bool,
-    non_special_added: tuple[str, ...],
-) -> int:
-    """Count tokens matching native Tokenizer::encode_chat_text (longest non-special added + BPE)."""
+    non_special_added: tuple[tuple[str, int], ...],
+) -> list[int]:
+    """Encode ASCII chat text matching native Tokenizer::encode_chat_text."""
     if not text:
-        return 0
+        return []
     if not non_special_added:
-        return _bpe_token_count(
+        return _bpe_encode_ids(
             tuple(_ASCII_INKLING2_SPLIT_RE.findall(text)), vocab, merge_ranks, ignore_merges
         )
-    total = 0
+    out: list[int] = []
     pos = 0
     scan = 0
     n = len(text)
     while scan < n:
         best_len = 0
-        for literal in non_special_added:
+        best_id = -1
+        for literal, tid in non_special_added:
             if len(literal) > best_len and text.startswith(literal, scan):
                 best_len = len(literal)
+                best_id = tid
         if best_len == 0:
             scan += 1
             continue
         if scan > pos:
-            total += _bpe_token_count(
-                tuple(_ASCII_INKLING2_SPLIT_RE.findall(text[pos:scan])),
+            out.extend(
+                _bpe_encode_ids(
+                    tuple(_ASCII_INKLING2_SPLIT_RE.findall(text[pos:scan])),
+                    vocab,
+                    merge_ranks,
+                    ignore_merges,
+                )
+            )
+        out.append(best_id)
+        pos = scan + best_len
+        scan = pos
+    if pos < n:
+        out.extend(
+            _bpe_encode_ids(
+                tuple(_ASCII_INKLING2_SPLIT_RE.findall(text[pos:])),
                 vocab,
                 merge_ranks,
                 ignore_merges,
             )
-        total += 1
-        pos = scan + best_len
-        scan = pos
-    if pos < n:
-        total += _bpe_token_count(
-            tuple(_ASCII_INKLING2_SPLIT_RE.findall(text[pos:])), vocab, merge_ranks, ignore_merges
         )
-    return total
+    return out
 
 
 def _min_multimodal_prompt_tokens(
     vocab: dict[str, int],
     merge_ranks: dict[tuple[str, str], int],
     ignore_merges: bool,
-    non_special_added: tuple[str, ...] = (),
+    non_special_added: tuple[tuple[str, int], ...] = (),
+    special_ids: set[int] | None = None,
 ) -> int:
     """Worst-case token count for a 1-tile formatted multimodal prompt across supported efforts."""
     effort_texts = (
@@ -180,10 +201,17 @@ def _min_multimodal_prompt_tokens(
         "Thinking effort level: 0.9",
         "Thinking effort level: 0.99",
     )
-    max_effort = max(
-        _chat_text_token_count(text, vocab, merge_ranks, ignore_merges, non_special_added)
-        for text in effort_texts
-    )
+    max_effort = 0
+    for text in effort_texts:
+        emitted = _chat_text_encode_ids(text, vocab, merge_ranks, ignore_merges, non_special_added)
+        if special_ids:
+            bad = [tid for tid in emitted if tid in special_ids]
+            if bad:
+                raise ValueError(
+                    f"inkling2_loop built-in effort text {text!r} produces reserved special "
+                    f"token ID(s) {bad}"
+                )
+        max_effort = max(max_effort, len(emitted))
     # System effort message (3 control + effort text) + 1-tile user image message (4 tokens).
     return 3 + max_effort + 4
 
@@ -239,6 +267,7 @@ def _validate_tokenizer_doc(
         not isinstance(byte_cfg, dict)
         or byte_cfg.get("type") != "ByteLevel"
         or byte_cfg.get("add_prefix_space") is not False
+        or type(byte_cfg.get("trim_offsets")) is not bool
         or byte_cfg.get("use_regex") is not False
     ):
         raise ValueError("Unsupported inkling2_loop ByteLevel pre_tokenizer configuration")
@@ -246,10 +275,9 @@ def _validate_tokenizer_doc(
     if (
         not isinstance(decoder, dict)
         or decoder.get("type") != "ByteLevel"
-        or any(
-            k in decoder and type(decoder[k]) is not bool
-            for k in ("add_prefix_space", "trim_offsets", "use_regex")
-        )
+        or type(decoder.get("add_prefix_space")) is not bool
+        or type(decoder.get("trim_offsets")) is not bool
+        or ("use_regex" in decoder and type(decoder["use_regex"]) is not bool)
     ):
         raise ValueError("Unsupported inkling2_loop ByteLevel decoder configuration")
     post = doc.get("post_processor")
@@ -257,10 +285,9 @@ def _validate_tokenizer_doc(
         if (
             not isinstance(post, dict)
             or post.get("type") != "ByteLevel"
-            or any(
-                k in post and type(post[k]) is not bool
-                for k in ("add_prefix_space", "trim_offsets", "use_regex")
-            )
+            or type(post.get("add_prefix_space")) is not bool
+            or type(post.get("trim_offsets")) is not bool
+            or ("use_regex" in post and type(post["use_regex"]) is not bool)
         ):
             raise ValueError("Unsupported inkling2_loop tokenizer post_processor configuration")
 
@@ -288,12 +315,15 @@ def _validate_tokenizer_doc(
         raise ValueError("inkling2_loop tokenizer.json merges must be a list")
     merge_kind: type | None = None
     merge_ranks: dict[tuple[str, str], int] = {}
-    for rank, entry in enumerate(merges):
+    rank = 0
+    for entry in merges:
         if isinstance(entry, str):
             if merge_kind is None:
                 merge_kind = str
             elif merge_kind is not str:
                 raise ValueError("inkling2_loop BPE merges must not mix string and pair formats")
+            if entry.startswith("#version"):
+                continue
             parts = entry.split(" ")
             if len(parts) != 2 or not parts[0] or not parts[1]:
                 raise ValueError(f"Invalid inkling2_loop BPE merge string: {entry!r}")
@@ -314,6 +344,7 @@ def _validate_tokenizer_doc(
         if pair in merge_ranks:
             raise ValueError(f"Duplicate inkling2_loop BPE merge pair: {pair!r}")
         merge_ranks[pair] = rank
+        rank += 1
 
     added = doc.get("added_tokens")
     if not isinstance(added, list):
@@ -324,6 +355,7 @@ def _validate_tokenizer_doc(
     seen_added_contents: set[str] = set()
     special_content_to_id: dict[str, int] = {}
     special_ids_set: set[int] = set()
+    next_added_id = len(vocab)
     for item in added:
         if not isinstance(item, dict):
             raise ValueError("Invalid inkling2_loop added_token entry")
@@ -338,9 +370,9 @@ def _validate_tokenizer_doc(
         ):
             raise ValueError(f"Invalid inkling2_loop added_token entry: {item!r}")
         for flag in ("single_word", "lstrip", "rstrip", "normalized"):
-            if flag in item and (type(item[flag]) is not bool or item[flag]):
+            if flag not in item or type(item[flag]) is not bool or item[flag]:
                 raise ValueError(
-                    f"Unsupported inkling2_loop added_token flag {flag}={item[flag]!r}"
+                    f"Unsupported inkling2_loop added_token flag {flag}={item.get(flag)!r}"
                 )
         if tid in seen_added_ids or content in seen_added_contents:
             raise ValueError(
@@ -352,6 +384,13 @@ def _validate_tokenizer_doc(
             raise ValueError(
                 f"Conflicting token content {content!r} in inkling2_loop tokenizer.json"
             )
+        if content not in vocab:
+            if tid != next_added_id:
+                raise ValueError(
+                    f"Out-of-order inkling2_loop added_token {content!r} declares id {tid}, "
+                    f"expected sequential Hugging Face id {next_added_id}"
+                )
+            next_added_id += 1
         seen_added_ids.add(tid)
         seen_added_contents.add(content)
         id_to_content[tid] = content
@@ -379,9 +418,11 @@ def _validate_tokenizer_doc(
             f"image_token_id={cfg.image_token_id}"
         )
     ids["image_token"] = cfg.image_token_id
-    non_special_added = tuple(item["content"] for item in added if not item["special"])
+    non_special_added = tuple(
+        (item["content"], item["id"]) for item in added if not item["special"]
+    )
     min_mm_input = _min_multimodal_prompt_tokens(
-        vocab, merge_ranks, bool(model["ignore_merges"]), non_special_added
+        vocab, merge_ranks, bool(model["ignore_merges"]), non_special_added, special_ids_set
     )
     return ids, min_mm_input
 

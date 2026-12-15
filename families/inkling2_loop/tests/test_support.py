@@ -394,7 +394,15 @@ def test_pass3_hardening_config_tokenizer_mxfp8_visual_and_notices(
     orig_tok = tok_path.read_text(encoding="utf-8")
     bad_tok = json.loads(orig_tok)
     bad_tok["added_tokens"].append(
-        {"id": bad_tok["added_tokens"][0]["id"], "content": "<|dup|>", "special": True}
+        {
+            "id": bad_tok["added_tokens"][0]["id"],
+            "content": "<|dup|>",
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
     )
     tok_path.write_text(json.dumps(bad_tok), encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate"):
@@ -413,10 +421,119 @@ def test_pass3_hardening_config_tokenizer_mxfp8_visual_and_notices(
             replaced = True
             break
     if not replaced:
-        bad_tok["added_tokens"].append({"id": target_id, "content": base_tok, "special": False})
+        bad_tok["added_tokens"].append(
+            {
+                "id": target_id,
+                "content": base_tok,
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": False,
+            }
+        )
     tok_path.write_text(json.dumps(bad_tok), encoding="utf-8")
     with pytest.raises(ValueError, match="Conflicting"):
         validate_tokenizer_and_specials(tok_path, cfg)
+
+    # Swapped fresh added_tokens entries must be rejected (HF assigns IDs sequentially by order).
+    bad_tok = json.loads(orig_tok)
+    bad_tok["added_tokens"][0], bad_tok["added_tokens"][1] = (
+        bad_tok["added_tokens"][1],
+        bad_tok["added_tokens"][0],
+    )
+    tok_path.write_text(json.dumps(bad_tok), encoding="utf-8")
+    with pytest.raises(ValueError, match="Out-of-order"):
+        validate_tokenizer_and_specials(tok_path, cfg)
+
+    # Missing mandatory ByteLevel and AddedToken fields required by HF Tokenizer.from_str.
+    bad_tok = json.loads(orig_tok)
+    bad_tok["pre_tokenizer"]["pretokenizers"][1].pop("trim_offsets")
+    tok_path.write_text(json.dumps(bad_tok), encoding="utf-8")
+    with pytest.raises(ValueError, match="ByteLevel pre_tokenizer"):
+        validate_tokenizer_and_specials(tok_path, cfg)
+
+    bad_tok = json.loads(orig_tok)
+    bad_tok["decoder"].pop("trim_offsets")
+    tok_path.write_text(json.dumps(bad_tok), encoding="utf-8")
+    with pytest.raises(ValueError, match="ByteLevel decoder"):
+        validate_tokenizer_and_specials(tok_path, cfg)
+
+    bad_tok = json.loads(orig_tok)
+    bad_tok["post_processor"] = {"type": "ByteLevel", "add_prefix_space": True}
+    tok_path.write_text(json.dumps(bad_tok), encoding="utf-8")
+    with pytest.raises(ValueError, match="post_processor"):
+        validate_tokenizer_and_specials(tok_path, cfg)
+
+    for req_flag in ("single_word", "lstrip", "rstrip", "normalized"):
+        bad_tok = json.loads(orig_tok)
+        bad_tok["added_tokens"][0].pop(req_flag)
+        tok_path.write_text(json.dumps(bad_tok), encoding="utf-8")
+        with pytest.raises(ValueError, match=req_flag):
+            validate_tokenizer_and_specials(tok_path, cfg)
+
+    # Legacy string BPE merge table with #version header is accepted and matches HF tokenizers;
+    # mixing #version string header with pair arrays is rejected.
+    ver_tok = json.loads(orig_tok)
+    tok_items = sorted(ver_tok["model"]["vocab"].items(), key=lambda kv: kv[1])
+    t0, t1 = tok_items[33][0], tok_items[34][0]
+    ver_tok["model"]["vocab"][t0 + t1] = len(ver_tok["model"]["vocab"])
+    for a in ver_tok["added_tokens"]:
+        a["id"] += 1
+    ver_tok["model"]["ignore_merges"] = False
+    ver_tok["model"]["merges"] = ["#version: 0.2", f"{t0} {t1}"]
+    ver_cfg = replace(
+        cfg,
+        text=replace(
+            cfg.text,
+            unpadded_vocab_size=cfg.text.unpadded_vocab_size + 1,
+            eos_token_ids=tuple(e + 1 for e in cfg.text.eos_token_ids),
+            pad_token_id=cfg.text.pad_token_id + 1,
+        ),
+        image_token_id=cfg.image_token_id + 1,
+    )
+    tok_path.write_text(json.dumps(ver_tok), encoding="utf-8")
+    validate_tokenizer_and_specials(tok_path, ver_cfg)
+    from tokenizers import Tokenizer as HFTokenizer
+
+    hf_ver_tok = HFTokenizer.from_str(json.dumps(ver_tok))
+    assert hf_ver_tok.encode(t0 + t1).ids == [len(ver_tok["model"]["vocab"]) - 1]
+    no_rule_tok = json.loads(json.dumps(ver_tok))
+    no_rule_tok["model"]["merges"] = ["#version: 0.2"]
+    assert HFTokenizer.from_str(json.dumps(no_rule_tok)).encode(t0 + t1).ids == [
+        ver_tok["model"]["vocab"][t0],
+        ver_tok["model"]["vocab"][t1],
+    ]
+    # Marking a base token used by built-in effort strings ('T') as special must be rejected.
+    bad_eff_tok = json.loads(orig_tok)
+    bad_eff_tok["added_tokens"].append(
+        {
+            "id": bad_eff_tok["model"]["vocab"]["T"],
+            "content": "T",
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+    )
+    tok_path.write_text(json.dumps(bad_eff_tok), encoding="utf-8")
+    with pytest.raises(ValueError, match="built-in effort text.*reserved special token"):
+        validate_tokenizer_and_specials(tok_path, cfg)
+    # Verify complete retained-special-token fixture with ByteLevel-mapped 'ĠA' matches HF decode.
+    sp_entry = next(a for a in ver_tok["added_tokens"] if a["content"].startswith("<|unused_"))
+    sp_entry["content"] = "\u0120A"
+    sp_entry["special"] = True
+    tok_path.write_text(json.dumps(ver_tok), encoding="utf-8")
+    validate_tokenizer_and_specials(tok_path, ver_cfg)
+    hf_sp_tok = HFTokenizer.from_str(json.dumps(ver_tok))
+    assert hf_sp_tok.decode([sp_entry["id"]], skip_special_tokens=False) == " A"
+    assert hf_sp_tok.decode([sp_entry["id"]], skip_special_tokens=True) == ""
+
+    ver_tok["model"]["merges"] = ["#version: 0.2", [t0, t1]]
+    tok_path.write_text(json.dumps(ver_tok), encoding="utf-8")
+    with pytest.raises(ValueError, match="mix string and pair"):
+        validate_tokenizer_and_specials(tok_path, ver_cfg)
 
     # Duplicate BPE merge pair separated by a competing rule must be rejected.
     bad_tok = json.loads(orig_tok)
@@ -566,25 +683,32 @@ def test_pass3_hardening_config_tokenizer_mxfp8_visual_and_notices(
         )
         if k in os.environ
     }
-    unmatched_proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            str(Path(__file__).with_name("test_e2e.py")),
-            "--e2e-model",
-            "other_family",
-            "--e2e-testcase",
-            "nonexistent-case",
-            "-q",
-        ],
-        capture_output=True,
-        text=True,
-        env=child_env,
-        check=False,
-    )
-    assert unmatched_proc.returncode != 0, unmatched_proc.stdout + unmatched_proc.stderr
-    assert "No collected E2E testcase matched" in unmatched_proc.stdout + unmatched_proc.stderr
+    for selector_args, expected_msg in (
+        (
+            ("--e2e-model", "other_family", "--e2e-testcase", "nonexistent-case"),
+            "No collected E2E testcase matched",
+        ),
+        (
+            ("--e2e-model", "inkling-2-mini-bf16-image", "--e2e-testcase", "nonexistent-case"),
+            "Inkling2-Loop was explicitly selected, but no Inkling2-Loop testcase matched",
+        ),
+    ):
+        unmatched_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                str(Path(__file__).with_name("test_e2e.py")),
+                *selector_args,
+                "-q",
+            ],
+            capture_output=True,
+            text=True,
+            env=child_env,
+            check=False,
+        )
+        assert unmatched_proc.returncode != 0, unmatched_proc.stdout + unmatched_proc.stderr
+        assert expected_msg in unmatched_proc.stdout + unmatched_proc.stderr
 
     # 7. MXFP8 E4M3 NaN weight bytes (0x7F and 0xFF) rejected during packing.
     class _SinkWriter:
@@ -607,9 +731,13 @@ def test_pass3_hardening_config_tokenizer_mxfp8_visual_and_notices(
                 write_layer_experts(reader, _SinkWriter(), cfg.text, 1)
 
 
-def test_review_round1_validation_regressions(tmp_path: Path) -> None:
+def test_review_round1_validation_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Cover config, tokenizer, visual BF16, capacity, and quantized expert overflow checks."""
     import io
+    import shutil
+    import sys
 
     import torch
     from safetensors.torch import load_file, save_file
@@ -746,7 +874,12 @@ def test_review_round1_validation_regressions(tmp_path: Path) -> None:
 
     # Malformed ByteLevel decoder flag rejected (matches reference Hugging Face tokenizers).
     bad_dec = json.loads(orig_tok)
-    bad_dec["decoder"] = {"type": "ByteLevel", "use_regex": "false"}
+    bad_dec["decoder"] = {
+        "type": "ByteLevel",
+        "add_prefix_space": True,
+        "trim_offsets": True,
+        "use_regex": "false",
+    }
     tok_path.write_text(json.dumps(bad_dec), encoding="utf-8")
     with pytest.raises(ValueError, match="ByteLevel decoder"):
         validate_tokenizer_and_specials(tok_path, cfg)
@@ -878,7 +1011,9 @@ def test_review_round1_validation_regressions(tmp_path: Path) -> None:
                     reader.bf16(tensor_name, tuple(mut.shape))
 
     # 3b. BPE counter applies leftmost highest-priority merge one at a time, matching native runtime.
-    competing_vocab = {ch: i for i, ch in enumerate("Thinkg")}
+    competing_vocab = {
+        tok: i for i, tok in enumerate(("T", "h", "i", "n", "k", "g", "in", "ink", "inki", "inkin"))
+    }
     competing_ranks = {("in", "k"): 0, ("ink", "i"): 1, ("ink", "in"): 2, ("i", "n"): 3}
     assert _bpe_token_count(("Thinking",), competing_vocab, competing_ranks, False) == 5
 
@@ -908,13 +1043,42 @@ def test_review_round1_validation_regressions(tmp_path: Path) -> None:
     small_cfg["text_config"]["max_position_embeddings"] = 64
     (small_pos_dir / "config.json").write_text(json.dumps(small_cfg), encoding="utf-8")
     (small_pos_dir / "tokenizer.json").write_text(orig_tok, encoding="utf-8")
+    shutil.copy2(ckpt / "model.safetensors", small_pos_dir / "model.safetensors")
 
-    # Default max_sequence_length=None clamps to 64 instead of failing on default 4096 > 64.
-    class _StopAtHeaderWriter:
+    # Default max_sequence_length=None clamps to 64 and passes capacity=64 to write_language_decoder.
+    class _CaptureHeaderWriter:
         def set_header(self, **_kwargs):
-            raise RuntimeError("capacity_clamped_ok")
+            pass
 
-    with pytest.raises(RuntimeError, match="capacity_clamped_ok"):
+        def add_bytes(self, _name: str, _data: bytes):
+            pass
+
+    import types
+
+    import families.inkling2_loop as inkling_pkg
+
+    captured_decoder_args: dict[str, int] = {}
+
+    def _fake_write_language_decoder(
+        _ckpt, _writer, _cfg, *, chunk: int, capacity: int, verbose: bool
+    ):
+        captured_decoder_args["chunk"] = chunk
+        captured_decoder_args["capacity"] = capacity
+        raise RuntimeError("capacity_captured")
+
+    fake_decoder = types.ModuleType("families.inkling2_loop.decoder")
+    fake_decoder.write_language_decoder = _fake_write_language_decoder  # type: ignore[attr-defined]
+    fake_vision = types.ModuleType("families.inkling2_loop.vision")
+    fake_vision.build_vision_engine = lambda *a, **k: b""  # type: ignore[attr-defined]
+    fake_vision.load_vision_weights = lambda *a, **k: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "families.inkling2_loop.decoder", fake_decoder)
+    monkeypatch.setitem(sys.modules, "families.inkling2_loop.vision", fake_vision)
+    if hasattr(inkling_pkg, "decoder"):
+        monkeypatch.setattr(inkling_pkg, "decoder", fake_decoder)
+    if hasattr(inkling_pkg, "vision"):
+        monkeypatch.setattr(inkling_pkg, "vision", fake_vision)
+
+    with pytest.raises(RuntimeError, match="capacity_captured"):
         build_inkling2_loop(
             BuildRequest(
                 model_dir=small_pos_dir,
@@ -924,8 +1088,10 @@ def test_review_round1_validation_regressions(tmp_path: Path) -> None:
                 backend="trt",
                 precision="bf16",
             ),
-            _StopAtHeaderWriter(),
+            _CaptureHeaderWriter(),
         )
+    assert captured_decoder_args["capacity"] == 64
+    assert captured_decoder_args["chunk"] == 32
 
     # 5. Combined decoded weight overflow rejected for both MXFP8 (layer 1) and NVFP4 (layer 0).
     class _SinkWriter:
@@ -966,5 +1132,31 @@ def test_review_round1_validation_regressions(tmp_path: Path) -> None:
     (ovf_nv4_dir / "config.json").write_text(orig_cfg, encoding="utf-8")
     save_file(ovf_nv4, str(ovf_nv4_dir / "model.safetensors"))
     with SafetensorsCheckpoint(ovf_nv4_dir) as reader:
+        with pytest.raises(ValueError, match="Decoded NVFP4 w2 weights overflow"):
+            write_layer_experts(reader, _SinkWriter(), cfg.text, 0)
+
+    # Boundary case: exact FP64 3.0 * 1.0 * 0x1.54aaaap126 == 0x1.feffffp127 < 0x1.ffp127,
+    # while RN-FP32 (3.0f * 1.0f) * 0x1.54aaaap126f rounds up to 0x1.ffp127 (BF16 inf).
+    # Zero all packed nibbles and scales first so only this single magnitude-3 nibble can trigger.
+    bnd_nv4 = dict(all_tensors)
+    q_bnd = torch.zeros_like(bnd_nv4["model.llm.layers.0.mlp.experts.w2_weight"])
+    q_bnd.reshape(-1)[0] = 0x05  # E2M1 +3.0
+    bnd_nv4["model.llm.layers.0.mlp.experts.w2_weight"] = q_bnd
+    sc_bnd = torch.zeros_like(
+        bnd_nv4["model.llm.layers.0.mlp.experts.w2_weight_scale"].view(torch.uint8)
+    )
+    sc_bnd.reshape(-1)[0] = 0x38  # FP8 E4M3 1.0
+    bnd_nv4["model.llm.layers.0.mlp.experts.w2_weight_scale"] = sc_bnd.view(torch.float8_e4m3fn)
+    bnd_nv4["model.llm.layers.0.mlp.experts.w2_weight_amax"] = torch.full(
+        (cfg.text.n_routed_experts,), float.fromhex("0x1.54aaaap126"), dtype=torch.float32
+    )
+    bnd_nv4["model.llm.layers.0.mlp.experts.w2_weight_outer_scale_denominator"] = torch.tensor(
+        [1.0], dtype=torch.float32
+    )
+    bnd_nv4_dir = tmp_path / "bnd_nvfp4"
+    bnd_nv4_dir.mkdir()
+    (bnd_nv4_dir / "config.json").write_text(orig_cfg, encoding="utf-8")
+    save_file(bnd_nv4, str(bnd_nv4_dir / "model.safetensors"))
+    with SafetensorsCheckpoint(bnd_nv4_dir) as reader:
         with pytest.raises(ValueError, match="Decoded NVFP4 w2 weights overflow"):
             write_layer_experts(reader, _SinkWriter(), cfg.text, 0)

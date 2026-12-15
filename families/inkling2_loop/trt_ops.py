@@ -272,13 +272,12 @@ class TrtGraph:
         mean_s = self.reduce(xs, trt.ReduceOperation.AVG, -1, keep_dims=True)
         cs = self.sub(xs, mean_s)
         inv_scale = self.div(one, scale)
-        eps_scaled = self.maximum(
-            self.mul(self.scalar(eps, trt.float32, rank), self.mul(inv_scale, inv_scale)),
-            self.scalar(1.0e-30, trt.float32, rank),
-        )
+        eps_scaled = self.mul(self.scalar(eps, trt.float32, rank), self.mul(inv_scale, inv_scale))
         var = self.reduce(self.mul(cs, cs), trt.ReduceOperation.AVG, -1, keep_dims=True)
         std = self.unary(self.add(var, eps_scaled), trt.UnaryOperation.SQRT)
-        normed = self.div(cs, std)
+        is_zero = self.elt(std, self.scalar(0.0, trt.float32, rank), trt.ElementWiseOperation.EQUAL)
+        safe_std = self.n.add_select(is_zero, one, std).get_output(0)
+        normed = self.div(cs, safe_std)
         w_shape = (1,) * (rank - 1) + (int(weight.shape[-1]),)
         out = self.add(
             self.mul(normed, self.const(weight.astype(np.float32).reshape(w_shape))),

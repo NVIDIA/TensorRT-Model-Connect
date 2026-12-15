@@ -45,6 +45,13 @@ void check_throws_invalid(Fn&& fn, const char* msg) {
     check(threw, msg);
 }
 
+nlohmann::json make_added_token(std::int32_t id, const std::string& content, bool special) {
+    return {
+        {"id", id},        {"content", content},  {"single_word", false}, {"lstrip", false},
+        {"rstrip", false}, {"normalized", false}, {"special", special},
+    };
+}
+
 nlohmann::json build_minimal_tokenizer_doc() {
     nlohmann::json vocab = nlohmann::json::object();
     int extra = 256;
@@ -81,11 +88,16 @@ nlohmann::json build_minimal_tokenizer_doc() {
                   {
                       {"type", "ByteLevel"},
                       {"add_prefix_space", false},
+                      {"trim_offsets", true},
                       {"use_regex", false},
                   },
               }},
          }},
-        {"decoder", {{"type", "ByteLevel"}}},
+        {"decoder",
+         {{"type", "ByteLevel"},
+          {"add_prefix_space", true},
+          {"trim_offsets", true},
+          {"use_regex", true}}},
         {"model",
          {
              {"type", "BPE"},
@@ -101,16 +113,16 @@ nlohmann::json build_minimal_tokenizer_doc() {
          }},
         {"added_tokens",
          {
-             {{"id", 260}, {"content", "<|message_user|>"}, {"special", true}},
-             {{"id", 261}, {"content", "<|message_model|>"}, {"special", true}},
-             {{"id", 262}, {"content", "<|message_system|>"}, {"special", true}},
-             {{"id", 263}, {"content", "<|message_tool|>"}, {"special", true}},
-             {{"id", 264}, {"content", "<|content_text|>"}, {"special", true}},
-             {{"id", 265}, {"content", "<|content_image|>"}, {"special", true}},
-             {{"id", 266}, {"content", "<|content_thinking|>"}, {"special", true}},
-             {{"id", 267}, {"content", "<|content_model_end_sampling|>"}, {"special", true}},
-             {{"id", 268}, {"content", "<|end_message|>"}, {"special", true}},
-             {{"id", 269}, {"content", "<|image_token|>"}, {"special", true}},
+             make_added_token(260, "<|message_user|>", true),
+             make_added_token(261, "<|message_model|>", true),
+             make_added_token(262, "<|message_system|>", true),
+             make_added_token(263, "<|message_tool|>", true),
+             make_added_token(264, "<|content_text|>", true),
+             make_added_token(265, "<|content_image|>", true),
+             make_added_token(266, "<|content_thinking|>", true),
+             make_added_token(267, "<|content_model_end_sampling|>", true),
+             make_added_token(268, "<|end_message|>", true),
+             make_added_token(269, "<|image_token|>", true),
          }},
     };
 }
@@ -514,21 +526,68 @@ void test_tokenizer_hardening_and_trie() {
     // Reject duplicate added_token ID or content and conflicting base-vocab content.
     {
         auto doc = build_minimal_tokenizer_doc();
-        doc["added_tokens"].push_back(
-            {{"id", 270}, {"content", "<|message_user|>"}, {"special", true}});
+        doc["added_tokens"].push_back(make_added_token(270, "<|message_user|>", true));
         check_throws_invalid([&] { (void)Tokenizer(doc.dump(), 271); },
                              "reject duplicate added_token literal");
     }
     {
         auto doc = build_minimal_tokenizer_doc();
-        doc["added_tokens"].push_back({{"id", 270}, {"content", "hello"}, {"special", false}});
+        doc["added_tokens"].push_back(make_added_token(270, "hello", false));
         check_throws_invalid([&] { (void)Tokenizer(doc.dump(), 271); },
                              "reject added_token conflicting with base vocab content");
+    }
+    // Reject swapped fresh added_tokens IDs (HF assigns fresh IDs sequentially in array order).
+    {
+        auto doc = build_minimal_tokenizer_doc();
+        std::swap(doc["added_tokens"][0], doc["added_tokens"][1]);
+        check_throws_invalid([&] { (void)Tokenizer(doc.dump(), 270); },
+                             "reject swapped fresh added_tokens IDs");
+    }
+    // Reject missing mandatory ByteLevel and AddedToken fields required by HF Tokenizer.from_str.
+    {
+        auto doc = build_minimal_tokenizer_doc();
+        doc["pre_tokenizer"]["pretokenizers"][1].erase("trim_offsets");
+        check_throws_invalid([&] { (void)Tokenizer(doc.dump(), 270); },
+                             "reject ByteLevel pre_tokenizer missing trim_offsets");
+    }
+    {
+        auto doc = build_minimal_tokenizer_doc();
+        doc["decoder"].erase("trim_offsets");
+        check_throws_invalid([&] { (void)Tokenizer(doc.dump(), 270); },
+                             "reject ByteLevel decoder missing trim_offsets");
+    }
+    {
+        auto doc = build_minimal_tokenizer_doc();
+        doc["post_processor"] = {{"type", "ByteLevel"}, {"add_prefix_space", true}};
+        check_throws_invalid([&] { (void)Tokenizer(doc.dump(), 270); },
+                             "reject ByteLevel post_processor missing trim_offsets");
+    }
+    for (const char* flag : {"single_word", "lstrip", "rstrip", "normalized"}) {
+        auto doc = build_minimal_tokenizer_doc();
+        doc["added_tokens"][0].erase(flag);
+        check_throws_invalid([&] { (void)Tokenizer(doc.dump(), 270); },
+                             "reject added_token missing mandatory flag");
+    }
+    // Accept legacy string BPE merge table with #version header while rejecting mixed formats.
+    {
+        auto doc = build_minimal_tokenizer_doc();
+        doc["model"]["ignore_merges"] = false;
+        doc["model"]["merges"] = {"#version: 0.2", "h e", "l l", "ll o", "he llo"};
+        const Tokenizer tok(doc.dump(), 270);
+        check(tok.encode_ordinary("hello") == std::vector<std::int32_t>{259},
+              "skip #version header in legacy string BPE merges");
+    }
+    {
+        auto doc = build_minimal_tokenizer_doc();
+        doc["model"]["merges"] =
+            nlohmann::json::array({"#version: 0.2", nlohmann::json::array({"h", "e"})});
+        check_throws_invalid([&] { (void)Tokenizer(doc.dump(), 270); },
+                             "reject mixed #version string header with array merge pair");
     }
     // Allow added_token annotating its existing base vocab ID.
     {
         auto doc = build_minimal_tokenizer_doc();
-        doc["added_tokens"].push_back({{"id", 259}, {"content", "hello"}, {"special", false}});
+        doc["added_tokens"].push_back(make_added_token(259, "hello", false));
         Tokenizer tok(doc.dump(), 270);
         const auto ids = tok.encode_with_special("hello", 8);
         check(ids == std::vector<std::int32_t>{259}, "base vocab annotation in added_tokens ok");
@@ -538,8 +597,7 @@ void test_tokenizer_hardening_and_trie() {
     // cap.
     {
         auto doc = build_minimal_tokenizer_doc();
-        doc["added_tokens"].push_back(
-            {{"id", 270}, {"content", "<|message_user|>x"}, {"special", true}});
+        doc["added_tokens"].push_back(make_added_token(270, "<|message_user|>x", true));
         Tokenizer tok(doc.dump(), 271);
         const auto ids = tok.encode_with_special("<|message_user|>x<|message_user|>", 8);
         check(ids == std::vector<std::int32_t>({270, 260}),
@@ -774,6 +832,34 @@ void test_mxfp8_nan_rejection_and_sliding_window_native() {
         }
         check(threw_ovf && dummy_mod.forward_calls == 0,
               "reject NVFP4 combined decoded overflow before invoking engine forward");
+
+        // Boundary case: exact product 3.0 * 1.0 * 0x1.54aaaap126 == 0x1.feffffp127 rounds up to
+        // 0x1.ffp127 (BF16 inf) in round-to-nearest-even FP32; must be rejected under both
+        // FE_TONEAREST and FE_TOWARDZERO host rounding modes.
+        auto boundary_nv4 = nv4_rec;
+        const float boundary_factor = 0x1.54aaaap126F;
+        boundary_nv4[q_off] = static_cast<char>(0x05U); // E2M1 +3.0 in low nibble
+        boundary_nv4[s_off] = static_cast<char>(0x38U); // FP8 E4M3 1.0
+        std::memcpy(boundary_nv4.data() + f_off, &boundary_factor, sizeof(boundary_factor));
+        const int saved_rm = std::fegetround();
+        struct RmGuard {
+            int saved;
+            ~RmGuard() { std::fesetround(saved); }
+        } rm_guard{saved_rm};
+        for (const int mode : {FE_TONEAREST, FE_TOWARDZERO}) {
+            std::fesetround(mode);
+            bool threw_boundary = false;
+            try {
+                (void)run_experts(
+                    dummy_mod, nv4_geom, t_tok, t_sel,
+                    [&](std::int32_t) -> const std::vector<char>& { return boundary_nv4; });
+            } catch (const std::runtime_error& e) {
+                threw_boundary = std::string(e.what()).find("overflow") != std::string::npos;
+            }
+            check(threw_boundary && dummy_mod.forward_calls == 0,
+                  "reject NVFP4 FP32 rounding-to-BF16-infinity boundary under all rounding modes");
+        }
+        std::fesetround(saved_rm);
     }
 
     // Exercise production sliding-window mask construction and KV cache trimming across prefill +
@@ -903,7 +989,7 @@ void test_review_round1_regressions() {
 
     // 5. Chat text matches non-special added tokens while keeping special control tokens literal.
     auto ns_doc = build_minimal_tokenizer_doc();
-    ns_doc["added_tokens"].push_back({{"id", 270}, {"content", "<custom>"}, {"special", false}});
+    ns_doc["added_tokens"].push_back(make_added_token(270, "<custom>", false));
     const Tokenizer ns_tok(ns_doc.dump(), 271);
     const auto chat_ids = ns_tok.encode_chat_text("a<custom><|message_system|>b", 64U);
     check(std::find(chat_ids.begin(), chat_ids.end(), 270) != chat_ids.end(),
@@ -936,31 +1022,89 @@ void test_review_round1_regressions() {
 
     // 7. Reject malformed ByteLevel decoder flags (e.g. string "false").
     auto bad_dec_doc = build_minimal_tokenizer_doc();
-    bad_dec_doc["decoder"] = {{"type", "ByteLevel"}, {"use_regex", "false"}};
+    bad_dec_doc["decoder"] = {{"type", "ByteLevel"},
+                              {"add_prefix_space", true},
+                              {"trim_offsets", true},
+                              {"use_regex", "false"}};
     check_throws_invalid([&] { (void)Tokenizer(bad_dec_doc.dump(), 270); },
                          "reject non-boolean ByteLevel decoder flag");
 
     // 8. Chat payload rejects reserved special token IDs even if they overlap base vocab.
     auto overlap_doc = build_minimal_tokenizer_doc();
-    overlap_doc["added_tokens"].push_back({{"id", 65}, {"content", "A"}, {"special", true}});
+    overlap_doc["added_tokens"].push_back(make_added_token(65, "A", true));
     const Tokenizer overlap_tok(overlap_doc.dump(), 270);
     check_throws_invalid([&] { (void)overlap_tok.encode_chat_text("A", 16U); },
                          "reject chat text producing base-vocab overlapping special token ID");
 
-    // 9. Linear-time Aho-Corasick leftmost-longest matching on long repeated-prefix near-miss
-    //    and overlapping prefix/suffix tokens.
+    // 9. Single-pass streaming Aho-Corasick leftmost-longest matching on long repeated-prefix
+    //    near-miss (including short token 'a' repeatedly emitted inside 'a...ax') and overlapping
+    //    prefix/suffix tokens.
     auto ac_doc = build_minimal_tokenizer_doc();
     const std::string long_pat = std::string(1024U, 'a') + "x";
-    ac_doc["added_tokens"].push_back({{"id", 270}, {"content", long_pat}, {"special", false}});
-    ac_doc["added_tokens"].push_back({{"id", 271}, {"content", "bc"}, {"special", false}});
-    ac_doc["added_tokens"].push_back({{"id", 272}, {"content", "abcd"}, {"special", false}});
-    const Tokenizer ac_tok(ac_doc.dump(), 273);
+    ac_doc["added_tokens"].push_back(make_added_token(270, long_pat, false));
+    ac_doc["added_tokens"].push_back(make_added_token(271, "bc", false));
+    ac_doc["added_tokens"].push_back(make_added_token(272, "abcd", false));
+    ac_doc["added_tokens"].push_back(make_added_token(273, "ab", false));
+    ac_doc["added_tokens"].push_back(make_added_token(99, "c", false));
+    ac_doc["added_tokens"].push_back(make_added_token(274, "abx", false));
+    const Tokenizer ac_tok(ac_doc.dump(), 275);
     const std::string repeated_miss(32768U, 'a');
     check_throws_invalid([&] { (void)ac_tok.encode_with_special(repeated_miss, 8U); },
                          "repeated-prefix miss enforces max_tokens in linear time");
-    const auto ll_ids = ac_tok.encode_with_special("abcd", 16U);
-    check(ll_ids == std::vector<std::int32_t>({272}),
+    check(ac_tok.encode_with_special(long_pat, 1U) == std::vector<std::int32_t>({270}),
+          "encode_with_special encodes long added token within 1-token budget");
+    check(ac_tok.encode_chat_text(long_pat, 1U) == std::vector<std::int32_t>({270}),
+          "encode_chat_text encodes long non-special added token within 1-token budget");
+    check(ac_tok.encode_with_special("abcd", 16U) == std::vector<std::int32_t>({272}),
           "Aho-Corasick preserves leftmost-longest match for overlapping abcd/bc");
+    check(ac_tok.encode_with_special("abc", 16U) == std::vector<std::int32_t>({273, 99}),
+          "streaming lookahead re-buckets deferred dict_link match 'c' after emitting 'ab'");
+
+    // Short added token 'a' + long near-miss 'a^1024 + x': 20000 'a's emitted in linear time.
+    auto short_long_doc = build_minimal_tokenizer_doc();
+    short_long_doc["added_tokens"].push_back(make_added_token(97, "a", false));
+    short_long_doc["added_tokens"].push_back(make_added_token(270, long_pat, false));
+    const Tokenizer short_long_tok(short_long_doc.dump(), 271);
+    const std::string many_a(20000U, 'a');
+    const auto many_a_ids = short_long_tok.encode_with_special(many_a, 20000U);
+    check(many_a_ids.size() == 20000U && std::all_of(many_a_ids.begin(), many_a_ids.end(),
+                                                     [](std::int32_t v) { return v == 97; }),
+          "streaming matcher emits 20000 short 'a' matches inside long near-miss in linear time");
+    const auto many_a_hit =
+        short_long_tok.encode_with_special(std::string(5U, 'a') + long_pat, 16U);
+    check(many_a_hit == std::vector<std::int32_t>({97, 97, 97, 97, 97, 270}),
+          "streaming matcher transitions cleanly from short 'a' matches to long 'a...ax' hit");
+
+    // Dense suffix chain a, aa, ..., a^512 + near-miss a^513 + x: binary lifting avoids O(N * L)
+    // dict_link walking after each emission of a^512.
+    auto chain_doc = build_minimal_tokenizer_doc();
+    chain_doc["added_tokens"].push_back(make_added_token(97, "a", false));
+    std::int32_t next_chain_id = 270;
+    for (std::size_t len = 2U; len <= 512U; ++len)
+        chain_doc["added_tokens"].push_back(
+            make_added_token(next_chain_id++, std::string(len, 'a'), false));
+    chain_doc["added_tokens"].push_back(
+        make_added_token(next_chain_id++, std::string(513U, 'a') + "x", false));
+    const Tokenizer chain_tok(chain_doc.dump(), next_chain_id);
+    const std::int32_t id_a512 = 270 + 510;
+    const std::int32_t id_a32 = 270 + 30;
+    const auto chain_ids = chain_tok.encode_with_special(std::string(20000U, 'a'), 64U);
+    std::vector<std::int32_t> expected_chain(39U, id_a512);
+    expected_chain.push_back(id_a32);
+    check(chain_ids == expected_chain,
+          "dense suffix chain a..a^512 emits exact leftmost-longest matches via binary lifting");
+
+    // 10. Retained special token containing a ByteLevel-mapped symbol (U+0120 'Ġ' -> space)
+    //     decodes identically to Hugging Face ByteLevel decoder when skip_special_tokens=false.
+    auto sp_bl_doc = build_minimal_tokenizer_doc();
+    sp_bl_doc["added_tokens"].push_back(make_added_token(270,
+                                                         "\xC4\xA0"
+                                                         "A",
+                                                         true));
+    const Tokenizer sp_bl_tok(sp_bl_doc.dump(), 271);
+    check(sp_bl_tok.decode({270}, false) == " A",
+          "retained special token applies ByteLevel decoding matching Hugging Face");
+    check(sp_bl_tok.decode({270}, true).empty(), "skip_special_tokens=true still omits token");
 }
 
 } // namespace

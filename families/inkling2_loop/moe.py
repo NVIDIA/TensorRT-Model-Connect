@@ -25,7 +25,11 @@ _E2M1_TABLE = np.array(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
     dtype=np.float32,
 )
-_BF16_OVERFLOW_THRESHOLD = float.fromhex("0x1.ffp127")
+# Exact midpoint between 0x1.fefffep127 (largest FP32 that rounds to finite BF16 0x1.fep127) and
+# 0x1.ff0000p127 (rounds to BF16 +inf). Because q (<=3b) * scale (<=4b) * factor (<=24b) has <=31
+# significant bits, the FP64 product is exact under all rounding modes and >= cutoff matches
+# round-to-nearest-even FP32 -> BF16 overflow identically.
+_NVFP4_BF16_OVERFLOW_CUTOFF = float.fromhex("0x1.feffffp127")
 _FP4_BYTE_MAX_ABS = np.maximum(
     np.abs(_E2M1_TABLE[np.arange(256) & 0xF]),
     np.abs(_E2M1_TABLE[np.arange(256) >> 4]),
@@ -63,9 +67,9 @@ def _validate_nvfp4_decoded_range(
     layer_idx: int,
     name: str,
 ) -> None:
-    """Reject NVFP4 blocks whose combined decoded weight `q * scale * factor` overflows FP32/BF16."""
+    """Reject NVFP4 blocks whose RN-FP32 decoded weight `(q * scale) * factor` overflows BF16."""
     f64 = factor.astype(np.float64)
-    suspect_experts = np.flatnonzero(f64 * (6.0 * 448.0) >= _BF16_OVERFLOW_THRESHOLD)
+    suspect_experts = np.flatnonzero((6.0 * 448.0) * f64 >= _NVFP4_BF16_OVERFLOW_CUTOFF)
     if suspect_experts.size == 0:
         return
     e, rows, blocks = scale.shape
@@ -73,16 +77,16 @@ def _validate_nvfp4_decoded_range(
     for ei in suspect_experts:
         fi = float(f64[ei])
         blk_scale = _FP8_E4M3_ABS_LUT[scale[ei]]
-        sr, sb = np.nonzero(blk_scale * (6.0 * fi) >= _BF16_OVERFLOW_THRESHOLD)
+        sr, sb = np.nonzero((6.0 * blk_scale) * fi >= _NVFP4_BF16_OVERFLOW_CUTOFF)
         if sr.size == 0:
             continue
         for start in range(0, sr.size, 4096):
             r_slice = sr[start : start + 4096]
             b_slice = sb[start : start + 4096]
             max_q = _FP4_BYTE_MAX_ABS[packed_blk[ei, r_slice, b_slice]].max(axis=-1)
-            decoded_max = max_q * blk_scale[r_slice, b_slice] * fi
+            decoded_max = (max_q * blk_scale[r_slice, b_slice]) * fi
             if not np.all(np.isfinite(decoded_max)) or np.any(
-                decoded_max >= _BF16_OVERFLOW_THRESHOLD
+                decoded_max >= _NVFP4_BF16_OVERFLOW_CUTOFF
             ):
                 raise ValueError(
                     f"Decoded NVFP4 {name} weights overflow FP32/BF16 range in layer {layer_idx}"
@@ -95,8 +99,8 @@ def _validate_mxfp8_decoded_range(
     layer_idx: int,
     name: str,
 ) -> None:
-    """Reject MXFP8 blocks whose combined decoded weight `w * 2^(e8m0 - 127)` overflows FP32/BF16."""
-    # Any scale byte < 245 has 2^(scale - 127) * 448 <= 2^117 * 448 < 1e38 < _BF16_OVERFLOW_THRESHOLD.
+    """Reject MXFP8 blocks whose decoded weight `w * 2^(e8m0 - 127)` overflows FP32/BF16."""
+    # Any scale byte < 245 has 2^(scale - 127) * 448 <= 2^117 * 448 < 1e38 < cutoff.
     e, rows, blocks = scale.shape
     weight_blk = weight.reshape(e, rows, blocks, 32)
     for ei in range(e):
@@ -111,7 +115,7 @@ def _validate_mxfp8_decoded_range(
             blk_scale = _E8M0_U8_FP64_LUT[scale_e[r_slice, b_slice]]
             decoded_max = blk_max_w * blk_scale
             if not np.all(np.isfinite(decoded_max)) or np.any(
-                decoded_max >= _BF16_OVERFLOW_THRESHOLD
+                decoded_max >= _NVFP4_BF16_OVERFLOW_CUTOFF
             ):
                 raise ValueError(
                     f"Decoded MXFP8 {name} weights overflow FP32/BF16 range in layer {layer_idx}"

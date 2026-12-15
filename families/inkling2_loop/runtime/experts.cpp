@@ -14,7 +14,11 @@
 namespace trtmc::inkling2_loop {
 namespace {
 
-constexpr double kBf16OverflowThreshold = 0x1.ffp127;
+// Exact midpoint between 0x1.fefffep127 (largest FP32 that rounds to finite BF16 0x1.fep127) and
+// 0x1.ff0000p127 (rounds to BF16 +inf). Because q (<=3b) * scale (<=4b) * factor (<=24b) has <=31
+// significant bits, the FP64 product is exact under all rounding modes and >= cutoff matches
+// round-to-nearest-even FP32 -> BF16 overflow identically.
+constexpr double kBf16OverflowCutoff = 0x1.feffffp127;
 
 constexpr double kE2M1Abs[16] = {
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -41,11 +45,11 @@ void validate_nvfp4_matrix_range(const char* packed_q, const char* scale_fp8, fl
         throw std::runtime_error(std::string("Invalid NVFP4 ") + name +
                                  " factor in Inkling2-Loop expert " + std::to_string(expert_id));
     const double f64 = static_cast<double>(factor);
-    if (f64 * (6.0 * 448.0) < kBf16OverflowThreshold)
+    if (!((6.0 * 448.0) * f64 >= kBf16OverflowCutoff))
         return;
     for (std::size_t blk = 0; blk < scale_blocks; ++blk) {
         const double s = fp8_e4m3_abs(static_cast<std::uint8_t>(scale_fp8[blk]));
-        if (s == 0.0 || s * 6.0 * f64 < kBf16OverflowThreshold)
+        if (s == 0.0 || !((6.0 * s) * f64 >= kBf16OverflowCutoff))
             continue;
         double max_q = 0.0;
         const std::size_t q_off = blk * 8U;
@@ -53,8 +57,8 @@ void validate_nvfp4_matrix_range(const char* packed_q, const char* scale_fp8, fl
             const auto b = static_cast<std::uint8_t>(packed_q[q_off + j]);
             max_q = std::max(max_q, std::max(kE2M1Abs[b & 0xFU], kE2M1Abs[b >> 4U]));
         }
-        const double decoded = max_q * s * f64;
-        if (!std::isfinite(decoded) || decoded >= kBf16OverflowThreshold)
+        const double decoded = (max_q * s) * f64;
+        if (!std::isfinite(decoded) || decoded >= kBf16OverflowCutoff)
             throw std::runtime_error(std::string("Decoded NVFP4 ") + name +
                                      " weights overflow FP32/BF16 in Inkling2-Loop expert " +
                                      std::to_string(expert_id));
@@ -82,7 +86,7 @@ void validate_mxfp8_matrix_range(const char* weight_fp8, const char* scale_e8m0,
         for (std::size_t j = 0; j < 32U; ++j) {
             const double w = fp8_e4m3_abs(static_cast<std::uint8_t>(weight_fp8[w_off + j]));
             const double decoded = w * s;
-            if (!std::isfinite(decoded) || decoded >= kBf16OverflowThreshold)
+            if (!std::isfinite(decoded) || decoded >= kBf16OverflowCutoff)
                 throw std::runtime_error(std::string("Decoded MXFP8 ") + name +
                                          " weights overflow FP32/BF16 in Inkling2-Loop expert " +
                                          std::to_string(expert_id));
