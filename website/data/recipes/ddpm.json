@@ -1,0 +1,7 @@
+{
+  "run": [
+    "Generate from noise",
+    "--prompt '' --output image.png",
+    "This unconditional model requires an empty prompt."
+  ]
+}

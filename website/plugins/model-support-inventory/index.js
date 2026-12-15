@@ -5,6 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const {buildCatalog} = require('./catalog');
 
 const TASKS = {
   audio_codec: ['Audio codec', 'Audio', null, ['encode-audio', 'decode-audio']],
@@ -427,11 +428,21 @@ function collectModelSupportInventory(repoRoot) {
 function modelSupportInventoryPlugin(context) {
   return {
     name: 'model-support-inventory',
-    loadContent() {
-      return collectModelSupportInventory(path.resolve(context.siteDir, '..'));
+    async postBuild({outDir}) {
+      const notices = ['@fontsource-variable/inter', 'lucide-react'].map((pkg) =>
+        pkg + '\n\n' + fs.readFileSync(require.resolve(pkg + '/LICENSE'), 'utf8'));
+      await fs.promises.writeFile(path.join(outDir, 'model-recipe-notices.txt'), notices.join('\n\n'));
+    },
+    async loadContent() {
+      const {generate} = require('@docusaurus/utils');
+      const root = path.resolve(context.siteDir, '..');
+      const inventory = collectModelSupportInventory(root);
+      const catalog = await buildCatalog(root, inventory, TASKS, taskCommands);
+      // Only recipe routes import the generated catalog. Keep it out of the site-wide bundle.
+      await generate(context.generatedFilesDir, 'model-recipes.json', JSON.stringify(catalog));
+      return inventory;
     },
     contentLoaded({content, actions}) {
-      actions.setGlobalData(content);
       const routeBase = context.baseUrl.replace(/\/$/, '');
       const taskPage = path.join(context.siteDir, 'src/components/ModelRecipes/TaskPage.js');
       const familyPage = path.join(context.siteDir, 'src/components/ModelRecipes/FamilyPage.js');

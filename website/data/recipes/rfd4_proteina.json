@@ -1,0 +1,7 @@
+{
+  "run": [
+    "Read a prepared document",
+    "--input request.json --output prediction.cif",
+    "Use a prepared document in the format specified in the family README."
+  ]
+}

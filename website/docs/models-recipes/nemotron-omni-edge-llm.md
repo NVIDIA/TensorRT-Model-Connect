@@ -2,7 +2,11 @@
 title: Nemotron Omni
 ---
 
+import Link from '@docusaurus/Link';
+
 # Nemotron Omni
+
+<Link to="/models-recipes/model-recipes/families/nemotron-omni">Nemotron Omni model reference</Link>
 
 The `nemotron_omni` family owns the officially documented prepared
 `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4` checkpoint. It implements

@@ -301,6 +301,18 @@ project maintainer for inclusion and redistribution under the Apache License
 - `website/static/img/readme/tensorrt-stack.png`
 - `TRTMCHERO-small.gif`
 
+## Model recipe illustrations
+
+The WebP diagrams in `website/static/img/model-hub/examples/` were drawn
+for this project with the Canvas 2D API using shapes and illustrative text.
+They use synthetic examples to explain tasks and are distributed with the
+project under the Apache License 2.0. They contain no third-party photographs
+or model outputs.
+
+The browser uses Inter from `@fontsource-variable/inter` and icons from
+`lucide-react`. The site build copies both packages' license notices to
+`model-recipe-notices.txt` in the published site.
+
 ## AI-native development blog artwork
 
 The following artwork was created for the TensorRT-Model-Connect

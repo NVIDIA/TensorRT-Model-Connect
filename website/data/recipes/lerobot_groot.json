@@ -1,0 +1,8 @@
+{
+  "profiles": {
+    "groot-n17-isaac-libero10-fp16": {
+      "model": "nvidia/GR00T-N1.7-LIBERO",
+      "note": "The family command selects the Isaac LIBERO-10 policy from the pinned release."
+    }
+  }
+}
