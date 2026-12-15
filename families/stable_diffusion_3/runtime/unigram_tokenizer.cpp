@@ -24,79 +24,14 @@
 namespace trtmc {
 namespace {
 
-// ─── UTF-8 helpers ───
-
-inline char32_t utf8_to_char32(const std::string& s, size_t& pos) {
-    unsigned char c = static_cast<unsigned char>(s[pos]);
-    if (c < 0x80) {
-        ++pos;
-        return static_cast<char32_t>(c);
-    }
-    if ((c & 0xE0) == 0xC0 && pos + 1 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x1F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F);
-        pos += 2;
-        return cp;
-    }
-    if ((c & 0xF0) == 0xE0 && pos + 2 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x0F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3F);
-        pos += 3;
-        return cp;
-    }
-    if ((c & 0xF8) == 0xF0 && pos + 3 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x07) << 18) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 3]) & 0x3F);
-        pos += 4;
-        return cp;
-    }
-    ++pos;
-    return 0xFFFD;
-}
-
-inline std::string char32_to_utf8(char32_t cp) {
-    std::string r;
-    if (cp <= 0x7F) {
-        r.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FF) {
-        r.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
-        r.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
-        r.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
-        r.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        r.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0x10FFFF) {
-        r.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
-        r.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-        r.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        r.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-    return r;
-}
-
-// Return the byte length of the UTF-8 codepoint starting at s[pos].
-inline size_t utf8_char_len(const std::string& s, size_t pos) {
-    unsigned char c = static_cast<unsigned char>(s[pos]);
-    if (c < 0x80)
-        return 1;
-    if ((c & 0xE0) == 0xC0)
-        return 2;
-    if ((c & 0xF0) == 0xE0)
-        return 3;
-    if ((c & 0xF8) == 0xF0)
-        return 4;
-    return 1;
-}
+using stable_diffusion_3::unicode::read_utf8;
 
 // The text without the Unicode white space at its end.
 std::string trim_white_space_end(const std::string& text) {
     std::size_t keep = 0;
     std::size_t pos = 0;
     while (pos < text.size()) {
-        if (!stable_diffusion_3::unicode::is_white_space(utf8_to_char32(text, pos)))
+        if (!stable_diffusion_3::unicode::is_white_space(read_utf8(text, pos)))
             keep = pos;
     }
     return text.substr(0, keep);
@@ -106,7 +41,7 @@ std::string trim_white_space_end(const std::string& text) {
 std::size_t skip_white_space(const std::string& text, std::size_t pos) {
     while (pos < text.size()) {
         std::size_t next = pos;
-        if (!stable_diffusion_3::unicode::is_white_space(utf8_to_char32(text, next)))
+        if (!stable_diffusion_3::unicode::is_white_space(read_utf8(text, next)))
             break;
         pos = next;
     }
@@ -232,7 +167,7 @@ class PrecompiledCharsmap {
             std::size_t part = start;
             while (part < pos) {
                 std::size_t next = part;
-                (void)utf8_to_char32(text, next);
+                (void)read_utf8(text, next);
                 if (transform(text.data() + part, next - part, replacement))
                     result += replacement;
                 else
@@ -247,7 +182,7 @@ class PrecompiledCharsmap {
     // End of the grapheme cluster that starts at pos.
     static std::size_t grapheme_end(const std::string& text, std::size_t pos) {
         namespace unicode = stable_diffusion_3::unicode;
-        char32_t current = utf8_to_char32(text, pos);
+        char32_t current = read_utf8(text, pos);
         if (unicode::is_grapheme_control(current)) {
             if (current == '\r' && pos < text.size() && text[pos] == '\n')
                 ++pos;
@@ -255,7 +190,7 @@ class PrecompiledCharsmap {
         }
         while (unicode::is_grapheme_prepend(current) && pos < text.size()) {
             std::size_t probe = pos;
-            const char32_t next = utf8_to_char32(text, probe);
+            const char32_t next = read_utf8(text, probe);
             if (unicode::is_grapheme_control(next))
                 return pos;
             current = next;
@@ -263,7 +198,7 @@ class PrecompiledCharsmap {
         }
         while (pos < text.size()) {
             std::size_t probe = pos;
-            if (!unicode::is_grapheme_extend(utf8_to_char32(text, probe)))
+            if (!unicode::is_grapheme_extend(read_utf8(text, probe)))
                 break;
             pos = probe;
         }
@@ -380,15 +315,13 @@ std::vector<int32_t> viterbi_encode(const std::string& text, const Trie& trie, i
         }
 
         // Advance by one UTF-8 codepoint after emitting UNK.
-        size_t char_len = utf8_char_len(text, i);
-        size_t end = i + char_len;
-        if (end <= n) {
-            double new_score = best[i].score + unk_score;
-            if (new_score > best[end].score) {
-                best[end].score = new_score;
-                best[end].token_id = unk_id;
-                best[end].prev_pos = i;
-            }
+        size_t end = i;
+        (void)read_utf8(text, end);
+        double new_score = best[i].score + unk_score;
+        if (new_score > best[end].score) {
+            best[end].score = new_score;
+            best[end].token_id = unk_id;
+            best[end].prev_pos = i;
         }
     }
 
@@ -590,17 +523,24 @@ class UnigramTokenizer final : public ITokenizer {
 
         auto& model = j["model"];
 
-        if (!model.contains("vocab") || !model["vocab"].is_array())
-            throw std::runtime_error("Invalid tokenizer.json: model.vocab must be an array");
+        if (!model.contains("vocab") || !model["vocab"].is_array() || model["vocab"].empty())
+            throw std::runtime_error(
+                "Invalid tokenizer.json: model.vocab must be a nonempty array");
     }
 
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab = j["model"]["vocab"];
         mIdToToken.resize(vocab.size());
-        mUnkId = j["model"].value("unk_id", 0);
+        const auto unk_id = j.at("model").value("unk_id", nlohmann::json(0));
+        if (!unk_id.is_number_integer() ||
+            !stable_diffusion_3::valid_token_id(unk_id.get<std::int64_t>(), vocab.size()))
+            throw std::runtime_error("tokenizer.json has an invalid Unigram unk_id");
+        mUnkId = unk_id.get<std::int32_t>();
 
         for (size_t i = 0; i < vocab.size(); ++i) {
             auto& entry = vocab[i];
+            if (!entry.is_array() || entry.size() != 2)
+                throw std::runtime_error("tokenizer.json has an invalid Unigram vocab entry");
             std::string token = entry[0].get<std::string>();
             double score = entry[1].get<double>();
 
@@ -695,6 +635,8 @@ class UnigramTokenizer final : public ITokenizer {
             throw std::runtime_error("tokenizer.json pre_tokenizer is not supported: " + pt.dump());
         mMetaspace = true;
         mReplacement = pt.value("replacement", kMetaspaceChar);
+        if (mReplacement.empty())
+            throw std::runtime_error("tokenizer.json Metaspace replacement must be nonempty");
         mSplit = pt.value("split", true);
         if (!pt.contains("prepend_scheme")) {
             mPrepend = pt.value("add_prefix_space", true) ? Prepend::kAlways : Prepend::kNever;
@@ -817,20 +759,26 @@ class UnigramTokenizer final : public ITokenizer {
     void parse_added_tokens(const nlohmann::json& j) {
         if (!j.contains("added_tokens"))
             return;
-        for (auto& tok : j["added_tokens"]) {
-            int32_t tok_id = tok.value("id", -1);
-            std::string content = tok.value("content", "");
-            if (tok_id >= 0 && !content.empty()) {
-                if (static_cast<size_t>(tok_id) >= mIdToToken.size()) {
-                    mIdToToken.resize(static_cast<size_t>(tok_id) + 1);
-                    mScores.resize(static_cast<size_t>(tok_id) + 1, 0.0);
-                }
-                mIdToToken[tok_id] = content;
-                mTokenToId[content] = tok_id;
-                if (tok.value("special", false) && !tok.value("normalized", true))
-                    mSpecialTokens.push_back(
-                        {content, tok_id, tok.value("lstrip", false), tok.value("rstrip", false)});
+        const auto& added = j.at("added_tokens");
+        if (!added.is_array())
+            throw std::runtime_error("tokenizer.json added_tokens must be an array");
+        const auto limit = mIdToToken.size() + added.size();
+        for (const auto& tok : added) {
+            const auto content = tok.at("content").get<std::string>();
+            const auto& token_id = tok.at("id");
+            if (!token_id.is_number_integer() || !stable_diffusion_3::valid_added_token(
+                                                     content, token_id.get<std::int64_t>(), limit))
+                throw std::runtime_error("tokenizer.json has an invalid added token");
+            const auto tok_id = token_id.get<std::int32_t>();
+            if (static_cast<size_t>(tok_id) >= mIdToToken.size()) {
+                mIdToToken.resize(static_cast<size_t>(tok_id) + 1);
+                mScores.resize(static_cast<size_t>(tok_id) + 1, 0.0);
             }
+            mIdToToken[tok_id] = content;
+            mTokenToId[content] = tok_id;
+            if (tok.value("special", false) && !tok.value("normalized", true))
+                mSpecialTokens.push_back(
+                    {content, tok_id, tok.value("lstrip", false), tok.value("rstrip", false)});
         }
     }
 

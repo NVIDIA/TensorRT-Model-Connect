@@ -11,6 +11,7 @@ fails before any weight is read.
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 
 # Component -> accepted (library, class) entries of model_index.json. The text
@@ -34,6 +35,11 @@ CLIP_ACTIVATIONS = ("quick_gelu", "gelu")
 # The pipeline rejects longer T5 prompts.
 MAX_T5_LENGTH = 512
 DEFAULT_T5_LENGTH = 256
+_FLOAT32_MAX = float.fromhex("0x1.fffffep127")
+
+
+def _float32(value: float) -> float:
+    return struct.unpack("f", struct.pack("f", value))[0]
 
 
 def _read(path: Path) -> dict:
@@ -70,7 +76,12 @@ def _check_scheduler(scheduler: dict) -> dict:
     _require(not scheduler.get("shift_terminal"), "scheduler option shift_terminal is not supported")
     steps = int(scheduler.get("num_train_timesteps", 1000))
     shift = float(scheduler.get("shift", 1.0))
-    _require(steps > 1 and shift > 0.0, "scheduler constants are out of range")
+    # At sigma=1 the float32 denominator is 1 + float32(shift - 1).
+    # Match the reference's rounding rather than silently changing its schedule.
+    _require(steps > 1 and 0.0 < shift <= _FLOAT32_MAX,
+             "scheduler constants are out of range")
+    shift_minus_one = _float32(_float32(shift) - 1.0)
+    _require(shift_minus_one > -1.0, "scheduler shift makes the float32 endpoint nonfinite")
     return {"num_train_timesteps": steps, "shift": shift}
 
 
@@ -113,14 +124,19 @@ def _check_vae(vae: dict) -> dict:
     _require(vae.get("latents_mean") is None and vae.get("latents_std") is None,
              "a VAE with latents_mean / latents_std is not supported")
     _require(vae.get("shift_factor") is not None, "the VAE has no shift_factor")
+    scaling = float(vae["scaling_factor"])
+    shift = float(vae["shift_factor"])
+    _require(abs(scaling) <= _FLOAT32_MAX and _float32(scaling) != 0.0,
+             "VAE scaling_factor must be finite and nonzero in float32")
+    _require(abs(shift) <= _FLOAT32_MAX, "VAE shift_factor must be finite in float32")
     return {
         "latent_channels": int(vae["latent_channels"]),
         "block_out_channels": tuple(int(value) for value in vae["block_out_channels"]),
         "layers_per_block": int(vae["layers_per_block"]),
         "norm_num_groups": int(vae["norm_num_groups"]),
         "out_channels": int(vae["out_channels"]),
-        "scaling_factor": float(vae["scaling_factor"]),
-        "shift_factor": float(vae["shift_factor"]),
+        "scaling_factor": scaling,
+        "shift_factor": shift,
         # Each up block but the last doubles the resolution.
         "scale_factor": 2 ** (len(vae["block_out_channels"]) - 1),
     }
@@ -180,6 +196,8 @@ def default_image_size(model_dir: Path) -> int:
 
 def resolve(model_dir: Path, *, height: int, width: int, max_sequence_length: int) -> dict:
     """Return the checked configuration for one build geometry."""
+    if height <= 0 or width <= 0:
+        raise ValueError("stable_diffusion_3 image height and width must be positive")
     root = Path(model_dir)
     _check_pipeline(_read(root / "model_index.json"))
     scheduler = _check_scheduler(_read(root / "scheduler" / "scheduler_config.json"))

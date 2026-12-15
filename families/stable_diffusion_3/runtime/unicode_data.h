@@ -1331,8 +1331,7 @@ constexpr Range kMarks[] = {
     {0xE0100, 0xE01EF},
 };
 
-// Grapheme_Cluster_Break Control, CR and LF: Cc, Zl, Zp and Cf except ZWNJ,
-// ZWJ, the prepended concatenation marks and the tag characters.
+// Grapheme_Cluster_Break Control, CR and LF (Unicode 15.0.0).
 constexpr Range kGraphemeControls[] = {
     {0x0, 0x1F},
     {0x7F, 0x9F},
@@ -1342,14 +1341,15 @@ constexpr Range kGraphemeControls[] = {
     {0x200B, 0x200B},
     {0x200E, 0x200F},
     {0x2028, 0x202E},
-    {0x2060, 0x2064},
-    {0x2066, 0x206F},
+    {0x2060, 0x206F},
     {0xFEFF, 0xFEFF},
-    {0xFFF9, 0xFFFB},
+    {0xFFF0, 0xFFFB},
     {0x13430, 0x1343F},
     {0x1BCA0, 0x1BCA3},
     {0x1D173, 0x1D17A},
-    {0xE0001, 0xE0001},
+    {0xE0000, 0xE001F},
+    {0xE0080, 0xE00FF},
+    {0xE01F0, 0xE0FFF},
 };
 
 // Grapheme_Cluster_Break Prepend.

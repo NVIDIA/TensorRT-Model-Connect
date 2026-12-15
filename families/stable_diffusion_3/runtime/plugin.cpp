@@ -4,9 +4,12 @@
  */
 
 #include "families/stable_diffusion_3/runtime/pipeline.h"
+#include "families/stable_diffusion_3/runtime/sampling.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -59,17 +62,29 @@ StableDiffusion3Config parse_config(const std::vector<char>& data) {
     config.timestep_channels = json.at("timestep_channels").get<std::int32_t>();
     config.num_train_timesteps = json.at("num_train_timesteps").get<std::int32_t>();
     config.shift = json.at("shift").get<double>();
-    config.scaling_factor = json.at("scaling_factor").get<float>();
-    config.shift_factor = json.at("shift_factor").get<float>();
+    const auto scaling = json.at("scaling_factor").get<double>();
+    const auto shift = json.at("shift_factor").get<double>();
+    if (!(std::abs(scaling) <= std::numeric_limits<float>::max() &&
+          std::abs(shift) <= std::numeric_limits<float>::max()))
+        throw std::runtime_error("stable_diffusion_3 VAE factors must fit in float32");
+    config.scaling_factor = static_cast<float>(scaling);
+    config.shift_factor = static_cast<float>(shift);
     config.max_batch = json.at("max_batch").get<std::int32_t>();
     config.default_num_steps = json.at("default_num_steps").get<std::int32_t>();
     config.default_guidance_scale = json.at("default_guidance_scale").get<double>();
     if (config.height <= 0 || config.width <= 0 || config.latent_height <= 0 ||
         config.latent_width <= 0 || config.latent_channels <= 0 || config.clip_length < 2 ||
-        config.t5_length < 1 || config.timestep_channels <= 0 || config.max_batch < 1 ||
+        config.t5_length < 1 || config.timestep_channels <= 0 || config.timestep_channels % 2 ||
+        config.clip_l_width <= 0 || config.clip_g_width <= 0 || config.clip_l_projection <= 0 ||
+        config.clip_g_projection <= 0 || config.joint_attention_dim <= 0 ||
+        config.pooled_projection_dim <= 0 || config.max_batch < 1 ||
         config.scaling_factor == 0.0F || config.default_num_steps < 1 ||
-        config.num_train_timesteps < 2)
+        config.num_train_timesteps < 2 || config.default_num_steps > config.num_train_timesteps)
         throw std::runtime_error("stable_diffusion_3 runtime.json does not match its contract");
+    (void)training_sigma_endpoints(config.num_train_timesteps, config.shift);
+    if (!valid_guidance_scale(config.default_guidance_scale))
+        throw std::runtime_error(
+            "stable_diffusion_3 default guidance scale is outside float32 range");
     return config;
 }
 

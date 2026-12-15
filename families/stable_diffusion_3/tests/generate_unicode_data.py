@@ -44,11 +44,27 @@ def _category(prefix: str):
     return lambda cp: unicodedata.category(chr(cp)).startswith(prefix)
 
 
-# Format characters that are not Grapheme_Cluster_Break=Control (UAX #29): ZWNJ
-# and ZWJ, the Prepended_Concatenation_Mark characters and the tag characters,
-# which unicodedata does not expose.
-_NOT_CONTROL = {0x200C, 0x200D, 0x06DD, 0x070F, 0x0890, 0x0891, 0x08E2, 0x110BD, 0x110CD,
-                *range(0x0600, 0x0606), *range(0xE0020, 0xE0080)}
+# Control, CR and LF from Unicode 15.0.0 auxiliary/GraphemeBreakProperty.txt.
+# Adjacent ranges are coalesced. This property includes unassigned code points.
+_GRAPHEME_CONTROLS = (
+    (0x0000, 0x001F),
+    (0x007F, 0x009F),
+    (0x00AD, 0x00AD),
+    (0x061C, 0x061C),
+    (0x180E, 0x180E),
+    (0x200B, 0x200B),
+    (0x200E, 0x200F),
+    (0x2028, 0x202E),
+    (0x2060, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF0, 0xFFFB),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE001F),
+    (0xE0080, 0xE00FF),
+    (0xE01F0, 0xE0FFF),
+)
 
 
 # Grapheme_Cluster_Break=Prepend (UAX #29; Unicode 15.0 values), which
@@ -74,12 +90,6 @@ def _grapheme_extend(cp: int) -> bool:
     if cp in _EXTEND_EXTRA:
         return True
     return unicodedata.category(chr(cp)).startswith("M") and cp not in _SPACING_NOT_EXTENDING
-
-
-def _grapheme_control(cp: int) -> bool:
-    """Grapheme_Cluster_Break Control, CR or LF: Cc, Zl, Zp and Cf less the exceptions."""
-    category = unicodedata.category(chr(cp))
-    return category in ("Cc", "Zl", "Zp") or (category == "Cf" and cp not in _NOT_CONTROL)
 
 
 def lowercase_ranges() -> list[tuple[int, int, int, int]]:
@@ -216,10 +226,9 @@ constexpr Range kMarks[] = {{
 {rows(_ranges(_category("M")))}
 }};
 
-// Grapheme_Cluster_Break Control, CR and LF: Cc, Zl, Zp and Cf except ZWNJ,
-// ZWJ, the prepended concatenation marks and the tag characters.
+// Grapheme_Cluster_Break Control, CR and LF (Unicode 15.0.0).
 constexpr Range kGraphemeControls[] = {{
-{rows(_ranges(_grapheme_control))}
+{rows(_GRAPHEME_CONTROLS)}
 }};
 
 // Grapheme_Cluster_Break Prepend.

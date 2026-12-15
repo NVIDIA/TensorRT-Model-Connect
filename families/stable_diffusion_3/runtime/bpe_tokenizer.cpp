@@ -24,93 +24,8 @@
 namespace trtmc {
 namespace {
 
-// ─── UTF-8 helpers ───
-
-// Decode one UTF-8 codepoint from s starting at pos, advance pos.
-inline char32_t utf8_to_char32(const std::string& s, size_t& pos) {
-    unsigned char c = static_cast<unsigned char>(s[pos]);
-    if (c < 0x80) {
-        ++pos;
-        return static_cast<char32_t>(c);
-    }
-    if ((c & 0xE0) == 0xC0 && pos + 1 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x1F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F);
-        pos += 2;
-        return cp;
-    }
-    if ((c & 0xF0) == 0xE0 && pos + 2 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x0F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3F);
-        pos += 3;
-        return cp;
-    }
-    if ((c & 0xF8) == 0xF0 && pos + 3 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x07) << 18) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 3]) & 0x3F);
-        pos += 4;
-        return cp;
-    }
-    ++pos;
-    return 0xFFFD;
-}
-
-inline std::string utf32_to_utf8(char32_t cp) {
-    std::string r;
-    if (cp <= 0x7F) {
-        r.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FF) {
-        r.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
-        r.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
-        r.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
-        r.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        r.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0x10FFFF) {
-        r.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
-        r.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-        r.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        r.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-    return r;
-}
-
-// Read one UTF-8 codepoint from raw bytes, advance ptr. Returns 0xFFFD on error.
-inline char32_t read_utf8(const char*& p, const char* end) {
-    if (p >= end)
-        return 0xFFFD;
-    unsigned char c = static_cast<unsigned char>(*p);
-    if (c < 0x80) {
-        ++p;
-        return c;
-    }
-    if ((c & 0xE0) == 0xC0 && p + 1 < end) {
-        char32_t cp =
-            (static_cast<char32_t>(c & 0x1F) << 6) | (static_cast<unsigned char>(p[1]) & 0x3F);
-        p += 2;
-        return cp;
-    }
-    if ((c & 0xF0) == 0xE0 && p + 2 < end) {
-        char32_t cp = (static_cast<char32_t>(c & 0x0F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(p[1]) & 0x3F) << 6) |
-                      (static_cast<unsigned char>(p[2]) & 0x3F);
-        p += 3;
-        return cp;
-    }
-    if ((c & 0xF8) == 0xF0 && p + 3 < end) {
-        char32_t cp = (static_cast<char32_t>(c & 0x07) << 18) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(p[1]) & 0x3F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(p[2]) & 0x3F) << 6) |
-                      (static_cast<unsigned char>(p[3]) & 0x3F);
-        p += 4;
-        return cp;
-    }
-    ++p;
-    return 0xFFFD;
-}
+using stable_diffusion_3::unicode::append_utf8;
+using stable_diffusion_3::unicode::read_utf8;
 
 // ─── GPT-2 byte encoder: byte value <-> Unicode codepoint ───
 
@@ -134,7 +49,7 @@ struct ByteEncoderTables {
         int n = 0;
         for (int b = 0; b < 256; ++b) {
             char32_t cp = direct[b] ? static_cast<char32_t>(b) : static_cast<char32_t>(256 + n++);
-            byte_to_utf8[b] = utf32_to_utf8(cp);
+            append_utf8(byte_to_utf8[b], cp);
             cp_to_byte[cp] = static_cast<uint8_t>(b);
         }
     }
@@ -676,7 +591,7 @@ class BpeTokenizer final : public ITokenizer {
             if (mNormalizeLowercase && cp == 0x0130) {
                 normalized.append("i\xcc\x87"); // U+0130 lowercases to i + U+0307
             } else if (mNormalizeLowercase && stable_diffusion_3::unicode::lowercase(cp) != cp) {
-                normalized.append(utf32_to_utf8(stable_diffusion_3::unicode::lowercase(cp)));
+                append_utf8(normalized, stable_diffusion_3::unicode::lowercase(cp));
             } else {
                 normalized.append(char_start, cursor);
             }
@@ -863,7 +778,7 @@ class BpeTokenizer final : public ITokenizer {
 
     std::string decode_metaspace(const std::string& joined) const {
         std::string result;
-        const std::string g_char = utf32_to_utf8(0x0120);
+        const std::string g_char = "\xc4\xa0";          // U+0120
         const std::string spiece_char = "\xe2\x96\x81"; // U+2581
         size_t pos = 0;
         while (pos < joined.size()) {
@@ -985,7 +900,7 @@ class BpeTokenizer final : public ITokenizer {
         size_t pos = 0;
         while (pos < text.size()) {
             size_t start = pos;
-            char32_t cp = utf8_to_char32(text, pos);
+            char32_t cp = read_utf8(text, pos);
             auto it = tables.cp_to_byte.find(cp);
             if (it != tables.cp_to_byte.end()) {
                 result.push_back(static_cast<char>(it->second));
@@ -1068,16 +983,23 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     void parse_vocab(const nlohmann::json& j) {
-        auto& vocab_obj = j["model"]["vocab"];
-        size_t vocab_size = vocab_obj.size();
+        const auto& vocab_obj = j.at("model").at("vocab");
+        if (!vocab_obj.is_object() || vocab_obj.empty())
+            throw std::runtime_error("tokenizer.json BPE vocab must be a nonempty object");
+        const auto vocab_size = vocab_obj.size();
         mVocab.resize(vocab_size);
+        std::vector<bool> seen(vocab_size);
 
         for (auto& [token, id] : vocab_obj.items()) {
-            int32_t token_id = id.get<int32_t>();
-            if (token_id >= 0 && token_id < static_cast<int32_t>(vocab_size)) {
-                mVocab[token_id] = token;
-                mTokenToId[token] = token_id;
-            }
+            if (!id.is_number_integer() ||
+                !stable_diffusion_3::valid_token_id(id.get<std::int64_t>(), vocab_size))
+                throw std::runtime_error("tokenizer.json has an invalid BPE vocab ID");
+            const auto token_id = id.get<std::int32_t>();
+            if (seen[token_id])
+                throw std::runtime_error("tokenizer.json has a duplicate BPE vocab ID");
+            seen[token_id] = true;
+            mVocab[token_id] = token;
+            mTokenToId[token] = token_id;
         }
     }
 
@@ -1085,7 +1007,9 @@ class BpeTokenizer final : public ITokenizer {
         if (!j["model"].contains("merges"))
             throw std::runtime_error("Invalid tokenizer.json: missing model.merges");
 
-        auto& merges_arr = j["model"]["merges"];
+        const auto& merges_arr = j.at("model").at("merges");
+        if (!merges_arr.is_array())
+            throw std::runtime_error("tokenizer.json BPE merges must be an array");
         mMergeRank.reserve(merges_arr.size());
 
         for (size_t i = 0; i < merges_arr.size(); ++i) {
@@ -1094,19 +1018,22 @@ class BpeTokenizer final : public ITokenizer {
             if (merges_arr[i].is_array()) {
                 auto arr = merges_arr[i].get<std::vector<std::string>>();
                 if (arr.size() != 2)
-                    continue;
+                    throw std::runtime_error("tokenizer.json has an invalid BPE merge pair");
                 first = std::move(arr[0]);
                 second = std::move(arr[1]);
             } else if (merges_arr[i].is_string()) {
                 std::string merge_str = merges_arr[i].get<std::string>();
-                auto space_pos = merge_str.find(' ');
-                if (space_pos == std::string::npos)
+                if (i == 0 && merge_str.rfind("#version:", 0) == 0)
                     continue;
+                auto space_pos = merge_str.find(' ');
+                if (space_pos == std::string::npos ||
+                    merge_str.find(' ', space_pos + 1) != std::string::npos)
+                    throw std::runtime_error("tokenizer.json has an invalid BPE merge pair");
                 first = merge_str.substr(0, space_pos);
                 second = merge_str.substr(space_pos + 1);
-            } else {
-                continue;
             }
+            if (first.empty() || second.empty())
+                throw std::runtime_error("tokenizer.json has an invalid BPE merge pair");
 
             auto pair = std::make_pair(std::move(first), std::move(second));
             mMergeRank[pair] = static_cast<int>(i);
@@ -1116,17 +1043,21 @@ class BpeTokenizer final : public ITokenizer {
     void parse_added_tokens(const nlohmann::json& j) {
         if (!j.contains("added_tokens"))
             return;
-        for (auto& tok : j["added_tokens"]) {
-            std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
-
-            if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
+        const auto& added = j.at("added_tokens");
+        if (!added.is_array())
+            throw std::runtime_error("tokenizer.json added_tokens must be an array");
+        const auto limit = mVocab.size() + added.size();
+        for (const auto& tok : added) {
+            std::string content = tok.at("content").get<std::string>();
+            const auto& token_id = tok.at("id");
+            if (!token_id.is_number_integer() || !stable_diffusion_3::valid_added_token(
+                                                     content, token_id.get<std::int64_t>(), limit))
+                throw std::runtime_error("tokenizer.json has an invalid added token");
+            const auto id = token_id.get<std::int32_t>();
+            if (static_cast<size_t>(id) >= mVocab.size())
                 mVocab.resize(static_cast<size_t>(id) + 1);
-            }
-            if (id >= 0) {
-                mVocab[id] = content;
-                mTokenToId[content] = id;
-            }
+            mVocab[id] = content;
+            mTokenToId[content] = id;
 
             if (tok.value("special", false)) {
                 mSpecialTokens[content] = id;

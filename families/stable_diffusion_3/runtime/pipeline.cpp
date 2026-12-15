@@ -226,8 +226,8 @@ internal::ImageResult StableDiffusion3Pipeline::run(const internal::TextToImageR
     if (steps < 1 || steps > config_.num_train_timesteps)
         throw internal::ConfigError("num_steps must be in [1, " +
                                     std::to_string(config_.num_train_timesteps) + "]");
-    if (!std::isfinite(guidance) || guidance < 0.0)
-        throw internal::ConfigError("guidance_scale must be finite and non-negative");
+    if (!sd3::valid_guidance_scale(guidance))
+        throw internal::ConfigError("guidance_scale must be in the non-negative float32 range");
     if (seed < 0 || seed > std::numeric_limits<std::uint32_t>::max())
         throw internal::ConfigError("seed must be in [0, 2^32 - 1]");
 

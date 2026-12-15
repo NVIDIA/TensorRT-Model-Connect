@@ -145,18 +145,18 @@ inline std::u32string nfc(const std::u32string& text) {
     for (const char32_t cp : text)
         detail::decompose(cp, buffer);
     // Canonical ordering: stable sort of every run of non-starters by class.
-    for (std::size_t i = 1; i < buffer.size(); ++i) {
-        const auto cls = combining_class(buffer[i]);
-        if (cls == 0)
+    auto first = buffer.begin();
+    while (first != buffer.end()) {
+        if (combining_class(*first) == 0) {
+            ++first;
             continue;
-        std::size_t j = i;
-        while (j > 0) {
-            const auto previous = combining_class(buffer[j - 1]);
-            if (previous == 0 || previous <= cls)
-                break;
-            std::swap(buffer[j - 1], buffer[j]);
-            --j;
         }
+        const auto last = std::find_if(first + 1, buffer.end(),
+                                       [](char32_t cp) { return combining_class(cp) == 0; });
+        std::stable_sort(first, last, [](char32_t a, char32_t b) {
+            return combining_class(a) < combining_class(b);
+        });
+        first = last;
     }
     if (buffer.empty())
         return buffer;
@@ -180,67 +180,85 @@ inline std::u32string nfc(const std::u32string& text) {
     return buffer;
 }
 
-// UTF-8 <-> code points; a malformed byte decodes to U+FFFD.
+inline bool is_scalar(char32_t cp) {
+    return cp <= 0x10FFFF && (cp < 0xD800 || cp > 0xDFFF);
+}
+
+// Advance by one scalar, or by one malformed byte while emitting U+FFFD.
+inline char32_t read_utf8(const char*& p, const char* end) {
+    if (p == end)
+        return 0xFFFD;
+    const auto lead = static_cast<unsigned char>(*p++);
+    if (lead < 0x80)
+        return lead;
+    const int trailing = lead >= 0xF0 && lead <= 0xF4  ? 3
+                         : lead >= 0xE0 && lead < 0xF0 ? 2
+                         : lead >= 0xC2 && lead < 0xE0 ? 1
+                                                       : 0;
+    if (trailing == 0 || end - p < trailing)
+        return 0xFFFD;
+    char32_t cp = lead & (0x7FU >> (trailing + 1));
+    for (int i = 0; i < trailing; ++i) {
+        const auto next = static_cast<unsigned char>(p[i]);
+        if ((next & 0xC0) != 0x80)
+            return 0xFFFD;
+        cp = (cp << 6) | (next & 0x3F);
+    }
+    constexpr char32_t minimum[] = {0, 0x80, 0x800, 0x10000};
+    if (cp < minimum[trailing] || !is_scalar(cp))
+        return 0xFFFD;
+    p += trailing;
+    return cp;
+}
+
+inline char32_t read_utf8(const std::string& text, std::size_t& pos) {
+    const auto* cursor = text.data() + pos;
+    const char32_t cp = read_utf8(cursor, text.data() + text.size());
+    pos = static_cast<std::size_t>(cursor - text.data());
+    return cp;
+}
+
 inline std::u32string decode_utf8(const std::string& text) {
     std::u32string out;
     out.reserve(text.size());
-    std::size_t pos = 0;
-    while (pos < text.size()) {
-        const auto c = static_cast<unsigned char>(text[pos]);
-        std::size_t length = c < 0x80             ? 1
-                             : (c & 0xE0) == 0xC0 ? 2
-                             : (c & 0xF0) == 0xE0 ? 3
-                             : (c & 0xF8) == 0xF0 ? 4
-                                                  : 0;
-        if (length == 0 || pos + length > text.size()) {
-            out.push_back(0xFFFD);
-            ++pos;
-            continue;
-        }
-        char32_t cp = length == 1   ? c
-                      : length == 2 ? (c & 0x1F)
-                      : length == 3 ? (c & 0x0F)
-                                    : (c & 0x07);
-        bool valid = true;
-        for (std::size_t k = 1; k < length; ++k) {
-            const auto next = static_cast<unsigned char>(text[pos + k]);
-            valid = valid && (next & 0xC0) == 0x80;
-            cp = (cp << 6) | (next & 0x3F);
-        }
-        out.push_back(valid ? cp : 0xFFFD);
-        pos += valid ? length : 1;
-    }
+    const char* cursor = text.data();
+    const char* end = cursor + text.size();
+    while (cursor != end)
+        out.push_back(read_utf8(cursor, end));
     return out;
+}
+
+inline void append_utf8(std::string& out, char32_t cp) {
+    if (!is_scalar(cp))
+        cp = 0xFFFD;
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
 }
 
 inline std::string encode_utf8(const std::u32string& text) {
     std::string out;
     out.reserve(text.size());
-    for (const char32_t cp : text) {
-        if (cp < 0x80) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800) {
-            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else if (cp < 0x10000) {
-            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else {
-            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        }
-    }
+    for (const char32_t cp : text)
+        append_utf8(out, cp);
     return out;
 }
 
 inline std::string nfc_utf8(const std::string& text) {
     for (const char c : text) {
-        // Only code points from U+0300 up can change, and they need two or
-        // more UTF-8 bytes led by 0xCC or higher.
-        if (static_cast<unsigned char>(c) >= 0xCC)
+        if (static_cast<unsigned char>(c) >= 0x80)
             return encode_utf8(nfc(decode_utf8(text)));
     }
     return text;

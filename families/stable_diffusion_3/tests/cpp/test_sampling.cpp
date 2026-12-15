@@ -83,6 +83,17 @@ void test_invalid_schedules_are_rejected() {
         threw = true;
     }
     check(threw, "zero steps are rejected");
+    check(sd3::valid_guidance_scale(4.5) && !sd3::valid_guidance_scale(1e300),
+          "guidance must fit in float32");
+    for (const double shift : {1e-9, 1e300}) {
+        threw = false;
+        try {
+            (void)sd3::flow_match_schedule(4, 1000, shift);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "shifts with invalid float32 endpoints are rejected");
+    }
 }
 
 void test_timestep_projection_matches_diffusers() {

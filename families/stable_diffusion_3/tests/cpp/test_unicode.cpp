@@ -66,6 +66,8 @@ void test_lowercase_and_categories() {
 }
 
 void test_grapheme_controls() {
+    check(unicode::is_grapheme_control(0x2064) && unicode::is_grapheme_control(0x2065),
+          "U+2064 and the reserved U+2065 are grapheme controls");
     check(unicode::is_grapheme_control('\t') && unicode::is_grapheme_control('\n') &&
               unicode::is_grapheme_control('\r') && unicode::is_grapheme_control(0x0085),
           "tab, LF, CR and NEL end a grapheme cluster");
@@ -99,12 +101,26 @@ void test_grapheme_controls() {
           "White_Space includes NEL and the ideographic space, not ZWSP or U+001C");
 }
 
+void test_utf8() {
+    check(unicode::decode_utf8("\xc0\xaf") == text({0xFFFD, 0xFFFD}), "overlong encoding");
+    check(unicode::decode_utf8("\xed\xa0\x80") == text({0xFFFD, 0xFFFD, 0xFFFD}),
+          "encoded surrogate");
+    check(unicode::decode_utf8("\xf4\x90\x80\x80") == text({0xFFFD, 0xFFFD, 0xFFFD, 0xFFFD}),
+          "code point above U+10FFFF");
+    check(unicode::decode_utf8("\xf0\x9f") == text({0xFFFD, 0xFFFD}), "truncated sequence");
+    check(unicode::nfc_utf8("\xc0\xaf") == "\xef\xbf\xbd\xef\xbf\xbd",
+          "NFC replaces invalid bytes");
+    check(unicode::encode_utf8(text({0xD800, 0x110000})) == "\xef\xbf\xbd\xef\xbf\xbd",
+          "encoding replaces non-scalars");
+}
+
 } // namespace
 
 int main() {
     test_nfc();
     test_lowercase_and_categories();
     test_grapheme_controls();
+    test_utf8();
     if (failures != 0) {
         std::fprintf(stderr, "%d stable_diffusion_3 unicode check(s) failed\n", failures);
         return EXIT_FAILURE;

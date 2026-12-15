@@ -266,7 +266,7 @@ def _ssim(left, right) -> float:
     )
 
 
-def _assert_parity(native, reference, thresholds: dict) -> tuple[float, float]:
+def _image_metrics(native, reference) -> tuple[float, float]:
     import numpy as np
 
     assert np.isfinite(native).all(), f"native {FAMILY} image is not finite"
@@ -274,15 +274,37 @@ def _assert_parity(native, reference, thresholds: dict) -> tuple[float, float]:
     assert native.shape == reference.shape, (
         f"image shape mismatch: native={native.shape} reference={reference.shape}"
     )
+    return _psnr(native, reference), _ssim(native, reference)
+
+
+def _assert_parity(native, reference, thresholds: dict) -> tuple[float, float]:
+    psnr, ssim = _image_metrics(native, reference)
     std = float(native.std())
     assert std >= float(thresholds["min_pixel_std"]), f"native image is too flat: std {std:.4f}"
-    psnr = _psnr(native, reference)
-    ssim = _ssim(native, reference)
     print(f"{FAMILY} parity vs the official pipeline: PSNR {psnr:.2f} dB SSIM {ssim:.5f} "
           f"std {std:.4f}")
     assert psnr >= float(thresholds["psnr"]), f"PSNR {psnr:.2f} is below {thresholds['psnr']}"
     assert ssim >= float(thresholds["ssim"]), f"SSIM {ssim:.5f} is below {thresholds['ssim']}"
     return psnr, ssim
+
+
+_DECOMPOSED_PROMPT = (
+    "café naïve Ångström, decomposed cafe\u0301 and A\u030a"
+)
+
+_COMPATIBILITY_PROMPT = (
+    "ＦＵＬＬ－ＷＩＤＴＨ ｔｅｘｔ, １２３, ligature ﬁne, ™ ½ ①"
+)
+
+_CONTROLS_PROMPT = (
+    "controls end graphemes: tab\t\u0301 newline\n\U0001f3fd zero width\u200b\u0308 mark\u200f\u0610, "
+    "prepended\u0600e\u0301, joiner e\u200dx\u0308"
+)
+
+_CLUSTERS_PROMPT = (
+    "cluster ends: \u00b2\uff9f \u00b2\u0e33 \u00aa\u0eb3 \u00b2\u102c \u00bc\u1038, specials absorb white "
+    "space: <extra_id_0>\x85x a\u3000<extra_id_5>\u2009 b"
+)
 
 
 # Prompt text the tokenizers must frame exactly as the checkpoint's own tokenizers:
@@ -297,18 +319,16 @@ TOKENIZER_PROMPTS = [
     "multiple    internal     spaces, tabs\tand\nnewlines",
     "UPPER case, punctuation!? (parentheses) \"quotes\" don't 3.14159 e-mail@example.com",
     "a " + "very " * 300 + "long prompt that exceeds every encoder limit",
-    "café naïve Ångström, decomposed cafe\u0301 and A\u030a",
+    _DECOMPOSED_PROMPT,
     "МОСКВА и Москва, ΑΘΗΝΑ και Αθήνα, İzmir, Vietnamese Ơ Ư phở Đà Nẵng",
-    "ＦＵＬＬ－ＷＩＤＴＨ ｔｅｘｔ, １２３, ligature ﬁne, ™ ½ ①",
+    _COMPATIBILITY_PROMPT,
     "emoji 🙂🚀, 中文提示词 日本語 한국어, Arabic مرحبا, Devanagari नमस्ते, Thai สวัสดี",
     "<|endoftext|> and </s> and <pad> and <extra_id_0> in text, <|StartOfText|> in any case",
     "near ties: lllllllllllllllllll ooooooooooooooooooo hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh "
     "GUIGUIGUIGUIGUIGUIGUIGUI",
     "a cat noooooooo cute, sooooo goooooood, yessssss, hahahahaha, zzzzzzzzzz",
-    "controls end graphemes: tab\t\u0301 newline\n\U0001f3fd zero width\u200b\u0308 mark\u200f\u0610, "
-    "prepended\u0600e\u0301, joiner e\u200dx\u0308",
-    "cluster ends: \u00b2\uff9f \u00b2\u0e33 \u00aa\u0eb3 \u00b2\u102c \u00bc\u1038, specials absorb white "
-    "space: <extra_id_0>\x85x a\u3000<extra_id_5>\u2009 b",
+    _CONTROLS_PROMPT,
+    _CLUSTERS_PROMPT,
 ]
 
 
@@ -332,26 +352,20 @@ def _t5_reference(path: Path, length: int, pad_id: int):
     return tokenizer
 
 
-def _pipeline_comparable(prompt: str) -> bool:
-    """Text on which transformers 5.2.0's T5Tokenizer, which drops the
-    Precompiled normalizer, still tokenizes as the checkpoint's tokenizer.json:
-    no NFKC change, no control or format character but tab and newline, no
-    literal metaspace."""
-    import unicodedata
-
-    return unicodedata.normalize("NFKC", prompt) == prompt and "\u2581" not in prompt and all(
-        c in "\t\n" or unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp") for c in prompt)
+# Transformers 5.2.0 resolves T5TokenizerFast to T5Tokenizer, which drops the
+# snapshot's Precompiled charsmap. Each of these prompts must diverge from the
+# pipeline's IDs while matching the snapshot's tokenizer.json exactly.
+_T5_PIPELINE_DIVERGENCES = {
+    _DECOMPOSED_PROMPT,
+    _COMPATIBILITY_PROMPT,
+    _CONTROLS_PROMPT,
+    _CLUSTERS_PROMPT,
+}
 
 
 def test_tokenizers_match_the_checkpoint(case_name: str, tmp_path: Path) -> None:
-    """The runtime tokenizers frame prompts as the checkpoint's tokenizers do.
-
-    CLIP is compared with the pipeline's CLIPTokenizer, T5 with the
-    checkpoint's tokenizer.json through the tokenizers library and, where
-    the two agree in kind (``_pipeline_comparable``), with the pipeline's
-    tokenizer.
-    """
-    from transformers import CLIPTokenizer, T5TokenizerFast
+    """Compare every prompt with the file-backed oracle and the pipeline tokenizer."""
+    from transformers import CLIPTokenizer, T5Tokenizer, T5TokenizerFast
 
     from families.stable_diffusion_3 import prompt_tokenizers
 
@@ -375,8 +389,9 @@ def test_tokenizers_match_the_checkpoint(case_name: str, tmp_path: Path) -> None
                      "pad": t5_config["pad_token_id"]}
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request), encoding="utf-8")
+    command = [str(native_build / f"test_{FAMILY}_tokenize"), str(request_path)]
     completed = subprocess.run(
-        [str(native_build / f"test_{FAMILY}_tokenize"), str(request_path)],
+        command,
         capture_output=True, text=True, timeout=600,
     )
     assert completed.returncode == 0, _process_output(completed)
@@ -390,12 +405,66 @@ def test_tokenizers_match_the_checkpoint(case_name: str, tmp_path: Path) -> None
             assert actual["pool"] == expected.index(max(expected)), f"{key} pooling for {prompt!r}"
     t5_file = _t5_reference(t5_path, t5_length, t5_config["pad_token_id"])
     pipeline_t5 = T5TokenizerFast.from_pretrained(str(model_dir / "tokenizer_3"))
+    assert type(pipeline_t5) is T5Tokenizer
     for prompt, actual in zip(TOKENIZER_PROMPTS, native["t5"], strict=True):
         assert actual == t5_file.encode(prompt).ids, f"t5 ids differ for {prompt!r}"
-        if _pipeline_comparable(prompt):
-            expected = pipeline_t5(prompt, padding="max_length", max_length=t5_length,
-                                   truncation=True).input_ids
-            assert actual == expected, f"t5 ids differ from the pipeline for {prompt!r}"
+        expected = pipeline_t5(prompt, padding="max_length", max_length=t5_length,
+                               truncation=True).input_ids
+        assert (actual != expected) == (prompt in _T5_PIPELINE_DIVERGENCES), (
+            f"unexpected pipeline T5 parity for {prompt!r}"
+        )
+
+    t5_tokenizer = json.loads(t5_path.read_text(encoding="utf-8"))
+    pre_tokenizer = t5_tokenizer["pre_tokenizer"]
+    stages = pre_tokenizer.get("pretokenizers", [pre_tokenizer])
+    metaspace = next(stage for stage in stages if stage["type"] == "Metaspace")
+    metaspace["replacement"] = ""
+    # Exercise loader validation without entering the Metaspace splitter.
+    request["prompts"] = []
+    request_path.write_text(json.dumps(request), encoding="utf-8")
+
+    def rejects(path, payload, message):
+        original = path.read_bytes()
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            rejected = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            assert rejected.returncode != 0 and message in rejected.stderr, _process_output(rejected)
+        finally:
+            path.write_bytes(original)
+
+    rejects(t5_path, t5_tokenizer, "Metaspace replacement must be nonempty")
+    for tokenizer_path in (tmp_path / "clip_l.json", t5_path):
+        tokenizer = json.loads(tokenizer_path.read_text(encoding="utf-8"))
+        added = tokenizer.setdefault("added_tokens", [])
+        rejects(tokenizer_path, {**tokenizer, "added_tokens": {}}, "added_tokens must be an array")
+        rejects(tokenizer_path, {**tokenizer, "added_tokens": [{"id": 0}]}, "content")
+        unsupported_id = len(tokenizer["model"]["vocab"]) + len(added) + 1
+        for content, token_id in (("", 0), ("extra", -1), ("extra", unsupported_id)):
+            payload = {**tokenizer, "added_tokens": [*added, {"content": content, "id": token_id}]}
+            rejects(tokenizer_path, payload, "invalid added token")
+    for path, cases in [
+        (tmp_path / "clip_l.json", [
+            ({"vocab": {"a": 0, "b": 0}}, "duplicate BPE vocab ID"),
+            ({"vocab": {"a": 0.5}}, "invalid BPE vocab ID"),
+            ({"merges": [["x"]]}, "invalid BPE merge pair"),
+        ]),
+        (t5_path, [
+            ({"vocab": []}, "nonempty array"),
+            ({"vocab": [["x"]], "unk_id": 0}, "invalid Unigram vocab entry"),
+            ({"unk_id": -1}, "invalid Unigram unk_id"),
+        ]),
+    ]:
+        tokenizer = json.loads(path.read_text(encoding="utf-8"))
+        for changes, message in cases:
+            rejects(path, {**tokenizer, "model": {**tokenizer["model"], **changes}}, message)
+
+
+def _quantize_reference(image):
+    import numpy as np
+
+    assert np.isfinite(image).all(), f"reference {FAMILY} image is not finite"
+    # Match the PNG writer's clamp and round-half-up rule.
+    return (np.clip(image, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
 
 
 def test_e2e(case_name: str, tmp_path: Path) -> None:
@@ -429,14 +498,13 @@ def test_e2e(case_name: str, tmp_path: Path) -> None:
     native = _native(binary, runtime_root, bundle, case, raw, native_path)
     record_evidence("native", {"image": native_path})
     _assert_sdk_consumers(runtime_root, bundle, manifest)
-    reference = _official_reference(model_dir, manifest, case, latents)
+    reference_pixels = _quantize_reference(_official_reference(model_dir, manifest, case, latents))
+    reference = reference_pixels.astype(np.float32) / 255.0
     reference_path = tmp_path / "reference.png"
     if evidence_enabled():
         from PIL import Image
 
-        assert np.isfinite(reference).all(), f"reference {FAMILY} image is not finite"
-        preview = np.rint(np.clip(reference, 0.0, 1.0) * 255).astype(np.uint8)
-        Image.fromarray(preview).save(reference_path)
+        Image.fromarray(reference_pixels).save(reference_path)
     record_evidence("reference", {"image": reference_path})
     thresholds = record_evidence("thresholds", _thresholds(case_name))
     psnr, ssim = _assert_parity(native, reference, thresholds)
@@ -459,6 +527,18 @@ def test_e2e(case_name: str, tmp_path: Path) -> None:
     )
     # Semantic control: the official pipeline without classifier-free guidance,
     # from the same latents, is a plausible wrong pipeline the oracle must reject.
-    unguided = _official_reference(model_dir, manifest, {**case, "guidance_scale": 1.0}, latents)
-    with pytest.raises(AssertionError):
-        _assert_parity(unguided, reference, thresholds)
+    unguided_pixels = _quantize_reference(
+        _official_reference(model_dir, manifest, {**case, "guidance_scale": 1.0}, latents)
+    )
+    unguided = unguided_pixels.astype(np.float32) / 255.0
+    control_psnr, control_ssim = _image_metrics(unguided, reference)
+    psnr_floor = float(thresholds["psnr"])
+    ssim_floor = float(thresholds["ssim"])
+    record_evidence("no_guidance_control", {
+        "psnr": control_psnr, "psnr_floor": psnr_floor,
+        "ssim": control_ssim, "ssim_floor": ssim_floor,
+    })
+    print(f"{FAMILY} no guidance: PSNR {control_psnr:.2f} dB / {psnr_floor:.2f}, "
+          f"SSIM {control_ssim:.5f} / {ssim_floor:.5f}")
+    assert control_psnr < psnr_floor, f"no-guidance PSNR {control_psnr:.2f} meets {psnr_floor:.2f}"
+    assert control_ssim < ssim_floor, f"no-guidance SSIM {control_ssim:.5f} meets {ssim_floor:.5f}"

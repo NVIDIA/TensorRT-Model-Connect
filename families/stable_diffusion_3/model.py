@@ -65,9 +65,10 @@ def build(request, writer) -> None:
 
     model_dir = Path(request.model_dir)
     default_size = config_module.default_image_size(model_dir)
-    height = int(request.image_height or default_size)
-    width = int(request.image_width or default_size)
-    t5_length = int(request.max_sequence_length or config_module.DEFAULT_T5_LENGTH)
+    height = int(default_size if request.image_height is None else request.image_height)
+    width = int(default_size if request.image_width is None else request.image_width)
+    t5_length = int(config_module.DEFAULT_T5_LENGTH if request.max_sequence_length is None
+                    else request.max_sequence_length)
     cfg = config_module.resolve(model_dir, height=height, width=width,
                                 max_sequence_length=t5_length)
     verbose = bool(request.verbose)
@@ -125,7 +126,7 @@ def build(request, writer) -> None:
         "scaling_factor": cfg["vae"]["scaling_factor"],
         "shift_factor": cfg["vae"]["shift_factor"],
         "max_batch": _GUIDED_BATCH,
-        "default_num_steps": _DEFAULT_STEPS,
+        "default_num_steps": min(_DEFAULT_STEPS, cfg["scheduler"]["num_train_timesteps"]),
         "default_guidance_scale": _DEFAULT_GUIDANCE,
         "precision": precision,
     })

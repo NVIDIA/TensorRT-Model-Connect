@@ -7,12 +7,24 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace trtmc {
+
+namespace stable_diffusion_3 {
+inline bool valid_token_id(std::int64_t id, std::size_t limit) {
+    return id >= 0 && id <= std::numeric_limits<std::int32_t>::max() &&
+           static_cast<std::uint64_t>(id) < limit;
+}
+
+inline bool valid_added_token(std::string_view content, std::int64_t id, std::size_t limit) {
+    return !content.empty() && valid_token_id(id, limit);
+}
+} // namespace stable_diffusion_3
 
 class ITokenizer {
   public:

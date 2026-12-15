@@ -13,7 +13,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace trtmc::stable_diffusion_3 {
@@ -33,17 +35,31 @@ inline float shift_sigma_f32(float sigma, float shift) {
     return (shift * sigma) / (1.0F + (shift - 1.0F) * sigma);
 }
 
+inline std::pair<double, double> training_sigma_endpoints(std::int32_t num_train_timesteps,
+                                                          double shift) {
+    if (num_train_timesteps < 2 || !(shift > 0.0 && shift <= std::numeric_limits<float>::max()))
+        throw std::invalid_argument("stable_diffusion_3 scheduler constants are out of range");
+    const auto shift_f = static_cast<float>(shift);
+    const auto train = static_cast<float>(num_train_timesteps);
+    const auto maximum = shift_sigma_f32(1.0F, shift_f);
+    const auto minimum = shift_sigma_f32(1.0F / train, shift_f);
+    if (!std::isfinite(maximum) || !std::isfinite(minimum))
+        throw std::invalid_argument(
+            "stable_diffusion_3 shift makes the float32 endpoint nonfinite");
+    return {maximum, minimum};
+}
+
+inline bool valid_guidance_scale(double guidance) {
+    return guidance >= 0.0 && guidance <= std::numeric_limits<float>::max();
+}
+
 inline FlowMatchSchedule flow_match_schedule(std::int32_t steps, std::int32_t num_train_timesteps,
                                              double shift) {
     if (steps < 1)
         throw std::invalid_argument("stable_diffusion_3 needs at least one sampling step");
-    if (num_train_timesteps < 2 || !(shift > 0.0))
-        throw std::invalid_argument("stable_diffusion_3 scheduler constants are out of range");
-    const auto shift_f = static_cast<float>(shift);
     const auto train = static_cast<float>(num_train_timesteps);
     // Training sigmas run from num_train_timesteps / N down to 1 / N.
-    const double sigma_max = shift_sigma_f32(train / train, shift_f);
-    const double sigma_min = shift_sigma_f32(1.0F / train, shift_f);
+    const auto [sigma_max, sigma_min] = training_sigma_endpoints(num_train_timesteps, shift);
 
     const double start = sigma_max * num_train_timesteps;
     const double stop = sigma_min * num_train_timesteps;
