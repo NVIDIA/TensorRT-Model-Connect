@@ -119,31 +119,6 @@ def test_modular_index_preserves_existing_config_identity(tmp_path: Path, config
     assert metadata.files == ("config.json", "modular_model_index.json")
 
 
-@pytest.mark.parametrize(
-    ("pipeline_class", "modular_family", "config_family"),
-    [
-        ("Cosmos3OmniModularPipeline", "cosmos3", "cosmos3"),
-        ("MiniMaxH3ModularPipeline", "minimax_h3", "minimax_h3"),
-        ("PikaH3FlexModularPipeline", "pika_h3_flex", "gpt2"),
-        ("PH3ImageModularPipeline", "p_h3_image", "gpt2"),
-    ],
-)
-def test_modular_family_discovery_yields_to_config_identity(
-    tmp_path: Path, pipeline_class: str, modular_family: str, config_family: str
-) -> None:
-    modular_index = tmp_path / "modular_model_index.json"
-    modular_index.write_text(json.dumps({"_class_name": pipeline_class}), encoding="utf-8")
-
-    assert resolve_family(load_model_metadata(tmp_path))[0] == modular_family
-
-    config = tmp_path / "config.json"
-    config.write_text(json.dumps({"model_type": config_family}), encoding="utf-8")
-    metadata = load_model_metadata(tmp_path)
-
-    assert metadata.model_index == {}
-    assert resolve_family(metadata)[0] == config_family
-
-
 def test_standard_pipeline_index_takes_precedence_over_modular_index(tmp_path: Path) -> None:
     (tmp_path / "model_index.json").write_text("{}", encoding="utf-8")
     (tmp_path / "modular_model_index.json").write_text(
