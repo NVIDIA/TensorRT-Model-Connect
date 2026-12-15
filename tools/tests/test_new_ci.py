@@ -781,6 +781,8 @@ def test_package_build_uses_the_preinstalled_offline_toolchain(tmp_path, monkeyp
     dockerfile = (repository / "Dockerfile").read_text()
     assert "openmpi-bin" in dockerfile
     assert "nvidia/nccl/lib" in dockerfile
+    # cuTile for the family GDN prefill kernels; its compiler comes from the CUDA toolkit in the base image.
+    assert '"cuda-tile==1.8.1"' in dockerfile
     # The final Torch reinstall must not leave CUDA Python with incompatible bindings.
     cuda_pin = dockerfile.rindex("cuda-python==13.0.3")
     assert dockerfile.rindex("pip install") < cuda_pin
