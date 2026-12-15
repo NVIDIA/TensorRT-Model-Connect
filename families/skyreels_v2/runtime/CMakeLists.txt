@@ -26,12 +26,10 @@ if(Python3_Interpreter_FOUND)
 endif()
 if(_skyreels_cudnn_root)
   set(_skyreels_cudnn_include_hint "${_skyreels_cudnn_root}/include")
-  set(_skyreels_cudnn_lib_hint "${_skyreels_cudnn_root}/lib")
 endif()
 find_path(SKYREELS_CUDNN_INCLUDE_DIR cudnn.h HINTS ${_skyreels_cudnn_include_hint})
-find_library(SKYREELS_CUDNN_LIBRARY NAMES cudnn libcudnn.so.9 NAMES_PER_DIR HINTS ${_skyreels_cudnn_lib_hint})
-if(NOT SKYREELS_CUDNN_INCLUDE_DIR OR NOT SKYREELS_CUDNN_LIBRARY)
-  _skyreels_unavailable("the cuDNN development headers and library are required")
+if(NOT SKYREELS_CUDNN_INCLUDE_DIR)
+  _skyreels_unavailable("the cuDNN development headers are required")
   return()
 endif()
 set(_skyreels_cudnn_version_header "${SKYREELS_CUDNN_INCLUDE_DIR}/cudnn_version.h")
@@ -48,7 +46,6 @@ if(_skyreels_cudnn_MAJOR STREQUAL "" OR _skyreels_cudnn_MINOR STREQUAL "" OR
   _skyreels_unavailable("cuDNN 9.13 or newer is required")
   return()
 endif()
-get_filename_component(_skyreels_cudnn_lib_dir "${SKYREELS_CUDNN_LIBRARY}" DIRECTORY)
 
 add_library(trtmc_model_skyreels_v2 SHARED
   plugin.cpp
@@ -69,7 +66,7 @@ target_include_directories(trtmc_model_skyreels_v2 SYSTEM PRIVATE
 )
 target_link_libraries(trtmc_model_skyreels_v2 PRIVATE
   trtmc_core nlohmann_json::nlohmann_json
-  ${TRTMC_CUDART_LIBRARY} ${SKYREELS_CUDNN_LIBRARY}
+  ${TRTMC_CUDART_LIBRARY}
   trtmc_byok_tvm_ffi ${TRTMC_TVM_FFI_LIBRARY} ${CMAKE_DL_LIBS}
 )
 target_compile_options(trtmc_model_skyreels_v2 PRIVATE
@@ -78,8 +75,8 @@ target_compile_options(trtmc_model_skyreels_v2 PRIVATE
 )
 set_target_properties(trtmc_model_skyreels_v2 PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-  BUILD_RPATH "\$ORIGIN;${_skyreels_cudnn_lib_dir};${TRTMC_TVM_FFI_LIBRARY_DIR}"
-  INSTALL_RPATH "\$ORIGIN;\$ORIGIN/../../nvidia/cudnn/lib;\$ORIGIN/../../tvm_ffi/lib;${_skyreels_cudnn_lib_dir};${TRTMC_TVM_FFI_LIBRARY_DIR}"
+  BUILD_RPATH "\$ORIGIN;${TRTMC_TVM_FFI_LIBRARY_DIR}"
+  INSTALL_RPATH "\$ORIGIN;\$ORIGIN/../../tvm_ffi/lib;${TRTMC_TVM_FFI_LIBRARY_DIR}"
 )
 install(TARGETS trtmc_model_skyreels_v2 LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 

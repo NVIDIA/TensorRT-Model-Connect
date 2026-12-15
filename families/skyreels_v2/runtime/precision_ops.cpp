@@ -6,6 +6,7 @@
 #include "families/skyreels_v2/runtime/precision_kernels.h"
 #include "trtmc/byok.h"
 
+#include <cstdio>
 #include <dlfcn.h>
 #include <limits>
 #include <mutex>
@@ -108,8 +109,12 @@ void attention(TensorView query, TensorView key, TensorView value, TensorView wo
     require_tensor(workspace, DLDataType{kDLUInt, 8, 1}, device, 1);
     require_same_shape(query, output);
     require_same_shape(key, value);
+    int active_device = -1;
+    if (cudaGetDevice(&active_device) != cudaSuccess || active_device != device)
+        TVM_FFI_THROW(RuntimeError) << "SkyReels V2 attention requires the active CUDA device";
     auto plan = make_attention_plan(kHeads, query.size(2), key.size(2), kHeadWidth);
-    if (attention_workspace(*plan) > static_cast<std::size_t>(workspace.numel()))
+    if (workspace.numel() < 0 ||
+        attention_workspace(*plan) > static_cast<std::size_t>(workspace.numel()))
         TVM_FFI_THROW(RuntimeError) << "SkyReels V2 attention workspace is too small";
     const void* inputs[] = {address(query), address(key), address(value)};
     if (enqueue_attention(*plan, inputs, address(output), address(workspace), stream_for(device)) !=
@@ -164,6 +169,9 @@ extern "C" int64_t trtmc_skyreels_attention_workspace(int64_t queries, int64_t k
         if (bytes > static_cast<std::size_t>(std::numeric_limits<int64_t>::max()))
             return -1;
         return static_cast<int64_t>(bytes);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "SkyReels V2: %s\n", error.what());
+        return -1;
     } catch (...) {
         return -1;
     }
