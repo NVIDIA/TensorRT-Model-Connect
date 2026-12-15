@@ -59,6 +59,20 @@ int main(int argc, char** argv) {
     })");
     auto unknown_normalizer = supported;
     unknown_normalizer["normalizer"] = {{"type", "NFKC"}};
+    auto unknown_qwen_split = unknown_split;
+    unknown_qwen_split["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = R"([^\r\n]+)";
+    auto supported_qwen_split = unknown_split;
+    auto& qwen_pattern =
+        supported_qwen_split["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"];
+    qwen_pattern = R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|)"
+                   R"( ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+    load(supported_qwen_split.dump());
+    auto inverted_qwen_split = supported_qwen_split;
+    inverted_qwen_split["pre_tokenizer"]["pretokenizers"][0]["invert"] = true;
+    const bool inverted_split_rejected = rejects(inverted_qwen_split, "Split");
+    qwen_pattern = R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|)"
+                   R"( ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+    load(supported_qwen_split.dump());
     auto invalid_vocab = supported;
     invalid_vocab["model"]["vocab"]["▁"] = 0;
     auto invalid_added_token = supported;
@@ -66,8 +80,10 @@ int main(int argc, char** argv) {
     auto invalid_merge = supported;
     invalid_merge["model"]["merges"] = {{"a", "▁"}};
     const bool split_rejected = rejects(unknown_split, "Split");
+    const bool qwen_split_rejected = rejects(unknown_qwen_split, "Split");
     const bool normalizer_rejected = rejects(unknown_normalizer, "normalizer");
-    return split_rejected && normalizer_rejected && rejects(invalid_vocab, "vocab") &&
+    return split_rejected && qwen_split_rejected && inverted_split_rejected &&
+                   normalizer_rejected && rejects(invalid_vocab, "vocab") &&
                    rejects(invalid_added_token, "added token") && rejects(invalid_merge, "merge")
                ? 0
                : 1;

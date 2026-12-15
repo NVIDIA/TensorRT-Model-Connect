@@ -1138,29 +1138,20 @@ class BpeTokenizer final : public ITokenizer {
                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     }
 
-    // Parse digit group size from regex pattern like \p{N}{1,3} → 3.
-    // Returns 0 if no digit grouping found (single digit or unlimited).
-    static int parse_digit_group(const std::string& regex) {
-        // Search for "\p{N}{" — the standalone grouped variant, not [^\p{N}]
-        auto pos = regex.find("\\p{N}{");
-        if (pos == std::string::npos)
-            return 0;
-        auto open = pos + 6; // after "\\p{N}{"
-        auto close = regex.find('}', open);
-        if (close == std::string::npos)
-            return 0;
-        auto comma = regex.find(',', open);
-        if (comma == std::string::npos || comma >= close)
-            return 0;
-        return std::stoi(regex.substr(comma + 1, close - comma - 1));
-    }
-
-    static bool is_clip_split_regex(const std::string& regex) {
-        const bool has_boundary_token = regex.find("startoftext") != std::string::npos ||
-                                        regex.find("endoftext") != std::string::npos;
-        return has_boundary_token && regex.find("\\p{L}") != std::string::npos &&
-               regex.find("\\p{N}") != std::string::npos;
-    }
+    static constexpr std::string_view kClipSplit =
+        R"(<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+)";
+    static constexpr std::string_view kQwenSplit =
+        R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|)"
+        R"( ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+    static constexpr std::string_view kGroupedQwenSplit =
+        R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|)"
+        R"( ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+    static constexpr std::string_view kBloomSplit = R"( ?[^(\s|[.,!?…。，、।۔،])]+)";
+    static constexpr std::string_view kDeepSeekSplit =
+        R"(\s?[A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽ)"
+        R"(Ა-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼ)"
+        R"(ℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿ)"
+        R"(ﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃]+)";
 
     static pretok::Variant classify_clip_split(const nlohmann::json& split) {
         const auto behavior = split.value("behavior", "");
@@ -1173,31 +1164,21 @@ class BpeTokenizer final : public ITokenizer {
                                  ", invert=" + (invert ? "true" : "false"));
     }
 
-    static bool is_qwen3_split_regex(const std::string& regex) {
-        return regex.find("[^\r\n") != std::string::npos ||
-               regex.find("[^\\r\\n") != std::string::npos;
-    }
-
-    static bool is_bloom_split_regex(const std::string& regex) {
-        return regex.find("[^(\\s") != std::string::npos ||
-               regex.find("[^(\\\\s") != std::string::npos;
-    }
-
-    // Classify one Split pre-tokenizer from both its pattern and contract.
+    // The native pre-tokenizers implement specific patterns, not a regex engine.
     static pretok::Variant classify_split(const nlohmann::json& split, int& digit_group_out) {
         const auto regex = split["pattern"]["Regex"].get<std::string>();
-        if (is_clip_split_regex(regex))
+        if (regex == kClipSplit)
             return classify_clip_split(split);
-        if (is_qwen3_split_regex(regex)) {
-            digit_group_out = parse_digit_group(regex);
+        if (split.value("behavior", "") != "Isolated" || split.value("invert", false))
+            throw std::runtime_error("Unsupported Sequence Split contract");
+        if (regex == kQwenSplit || regex == kGroupedQwenSplit) {
+            digit_group_out = regex == kGroupedQwenSplit ? 3 : 0;
             return pretok::Variant::kQwen3;
         }
-        if (is_bloom_split_regex(regex)) {
+        if (regex == kBloomSplit)
             return pretok::Variant::kBloom;
-        }
-        if (regex.find("\\s?[A-Za-z") != std::string::npos) {
+        if (regex == kDeepSeekSplit)
             return pretok::Variant::kDeepSeek;
-        }
         throw std::runtime_error("Unsupported Sequence Split regex");
     }
 
