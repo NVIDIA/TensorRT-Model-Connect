@@ -1,0 +1,7 @@
+{
+  "run": [
+    "Upscale an image",
+    "--prompt '' --image input.png --output upscaled.png",
+    "Supply a source image at the resolution selected in this recipe. The prompt must be empty."
+  ]
+}

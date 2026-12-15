@@ -1,0 +1,28 @@
+{
+  "controls": [
+    {
+      "name": "--max-sequence-length",
+      "scope": "Build",
+      "type": "tokens",
+      "default": "Checkpoint capacity",
+      "accepted": "If set, must equal the text encoder’s max_position_embeddings.",
+      "source": "families/clip/model.py#L172-L176"
+    },
+    {
+      "name": "--image-height",
+      "scope": "Build",
+      "type": "pixels",
+      "default": "Checkpoint image size",
+      "accepted": "Use the same height and width as the checkpoint’s square training grid.",
+      "source": "families/clip/model.py#L162-L172"
+    },
+    {
+      "name": "--image-width",
+      "scope": "Build",
+      "type": "pixels",
+      "default": "Checkpoint image size",
+      "accepted": "Width must equal the checkpoint image height.",
+      "source": "families/clip/model.py#L162-L172"
+    }
+  ]
+}

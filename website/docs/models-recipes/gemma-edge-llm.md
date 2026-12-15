@@ -2,6 +2,10 @@
 title: Gemma4 with Edge-LLM
 ---
 
+import Link from '@docusaurus/Link';
+
+<Link to="/models-recipes/model-recipes/families/gemma">Gemma 4 model reference</Link>
+
 Gemma uses the Edge-LLM SDK selected when Model Connect is built. Enable Edge with
 `-DTRTMC_ENABLE_EDGELLM=ON` to use 0.12.1. Standalone
 builds can include the checkpoint's image or audio towers. Speculative builds

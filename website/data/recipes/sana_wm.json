@@ -1,0 +1,7 @@
+{
+  "run": [
+    "Generate a world sequence",
+    "--image first.png --prompt \"Move the camera forward\" --action camera.f32 --intrinsics intrinsics.f32 --num-frames 321 --output frames",
+    "Supply the camera motion and intrinsics arrays for this fixed 321-frame profile."
+  ]
+}

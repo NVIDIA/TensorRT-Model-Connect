@@ -1,0 +1,102 @@
+{
+  "operations": [
+    {
+      "task": "encoding",
+      "command": "encode",
+      "title": "Encode a sentence",
+      "args": "--text \"The capital of France is Paris.\"",
+      "note": "The output contains the first token’s features as a vector of numbers."
+    },
+    {
+      "task": "embedding",
+      "command": "embed",
+      "title": "Create a sentence embedding",
+      "args": "--text \"A quiet trail through the forest\"",
+      "note": "The embedding bundle returns a mean-pooled, normalized vector for the sentence."
+    }
+  ],
+  "apis": [
+    {
+      "task": "encoding",
+      "label": "Encode text · native CLI",
+      "signature": "trtmc bert encode BUNDLE --text TEXT",
+      "inputs": "One string, tokenized by the bundle.",
+      "outputs": "JSON with dim and values for the first token’s hidden features.",
+      "source": "families/bert/runtime/pipeline.cpp#L90-L105"
+    },
+    {
+      "task": "embedding",
+      "label": "Embed text · native CLI",
+      "signature": "trtmc bert embed BUNDLE --text TEXT",
+      "inputs": "One string and a bundle built with the embedding task.",
+      "outputs": "JSON with dim and values. On an embedding bundle these are mean-pooled, L2-normalized hidden features.",
+      "source": "families/bert/runtime/pipeline.cpp#L68-L87"
+    }
+  ],
+  "controls": [
+    {
+      "name": "--task",
+      "scope": "Build",
+      "type": "choice",
+      "default": "encoding",
+      "accepted": "encoding or embedding",
+      "source": "families/bert/cli.json"
+    },
+    {
+      "name": "--precision",
+      "scope": "Build",
+      "type": "choice",
+      "default": "fp32",
+      "accepted": "fp16, bf16 or fp32. Tensor parallelism above one requires fp32.",
+      "source": "families/bert/model.py#L931-L952"
+    },
+    {
+      "name": "--tensor-parallel-size",
+      "scope": "Build",
+      "type": "integer",
+      "default": "1",
+      "accepted": "1, 2, 4 or 8. Multi-GPU builds require fp32.",
+      "source": "families/bert/model.py#L931-L952"
+    },
+    {
+      "name": "--max-sequence-length",
+      "scope": "Build",
+      "type": "tokens",
+      "default": "256",
+      "accepted": "Positive integer up to the checkpoint’s max_position_embeddings. The bert-base-uncased FP16 recipe selects 128.",
+      "source": "families/bert/model.py#L931-L952"
+    },
+    {
+      "name": "--quantization",
+      "scope": "Build",
+      "type": "choice",
+      "default": "none",
+      "accepted": "none or fp8. FP8 requires fp16 precision, TP1 and an empty fp32_layers list.",
+      "source": "families/bert/model.py#L931-L952"
+    },
+    {
+      "name": "--backend",
+      "scope": "Build",
+      "type": "choice",
+      "default": "trt",
+      "accepted": "trt or trt_rtx",
+      "source": "families/bert/cli.json"
+    },
+    {
+      "name": "--fp32-layer",
+      "scope": "Build",
+      "type": "repeatable integer",
+      "default": "empty",
+      "accepted": "Nonnegative layer index. Incompatible with FP8.",
+      "source": "families/bert/cli.py#L28-L41"
+    },
+    {
+      "name": "max_batch_size",
+      "scope": "Build",
+      "type": "integer",
+      "default": "1",
+      "accepted": "Single-item batches only.",
+      "source": "families/bert/cli.py#L44-L55"
+    }
+  ]
+}

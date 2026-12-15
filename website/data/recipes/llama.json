@@ -1,0 +1,10 @@
+{
+  "extra": [
+    {
+      "command": "build-speculative",
+      "title": "Build a speculative decoder",
+      "args": "--model-dir ./llama-3.1-8b --draft-dir ./eagle3 --output llama-eagle3.bundle",
+      "note": "This separate FP16 prototype needs the Llama 3.1 target directory and its matching EAGLE3 draft."
+    }
+  ]
+}

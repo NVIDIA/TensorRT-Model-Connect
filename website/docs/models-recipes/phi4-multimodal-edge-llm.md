@@ -2,7 +2,11 @@
 title: Phi4 Multimodal with Edge-LLM
 ---
 
+import Link from '@docusaurus/Link';
+
 # Phi4 Multimodal with Edge-LLM
+
+<Link to="/models-recipes/model-recipes/families/phi4-multimodal">Phi-4 Multimodal model reference</Link>
 
 An installed Model Connect wheel uses its own native Edge SDK, not a
 different SDK on `CMAKE_PREFIX_PATH`. To switch releases, use a matching

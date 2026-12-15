@@ -1,0 +1,112 @@
+{
+  "bark": "speech",
+  "beit": "document-class",
+  "birefnet": "foreground",
+  "blenderbot_small": "conversation",
+  "blip": "caption",
+  "codegen": "code",
+  "cohere2_moe": "code",
+  "cohere_compass": "caption",
+  "conditional_detr": "clothes",
+  "cosmos3_edge": "visual-reasoning",
+  "ddpm": "denoise",
+  "deepseek_ocr": "ocr",
+  "deplot": "chart-table",
+  "dit": "class-image",
+  "elf_flow": {
+    "embedded-language-flows/ELF-B-de-en": "translation-en",
+    "embedded-language-flows/ELF-B-xsum": "summary"
+  },
+  "ernie4_5_vl_moe": {
+    "images_text_to_text": "ocr"
+  },
+  "esm": "mask-symbol",
+  "esmc": "mask-symbol",
+  "eurobert": "chemical-entities",
+  "fsmt": "translation-de",
+  "gemma": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "git": "caption",
+  "glm_ocr": "ocr",
+  "got_ocr2": "ocr",
+  "gpt_bigcode": "code",
+  "gpt_oss": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "hunyuan": "translation",
+  "hunyuan_vl": "ocr",
+  "internlm": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "lfm3": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "lighton_ocr": "ocr",
+  "locateanything": "find-object",
+  "longt5": "summary",
+  "m2m_100": "translation",
+  "marian": "translation-ru",
+  "marigold": "material",
+  "mellum": "code",
+  "minicpm_ocr": "ocr",
+  "minimax_m2": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "minimax_m3": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "minimax_music3": "music",
+  "mistral": {
+    "nvidia/Riva-Translate-4B-Instruct-v1.1": "translation"
+  },
+  "paddleocr_vl": "ocr",
+  "pegasus": "summary",
+  "pegasus_x": "summary",
+  "phi": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "phi_moe": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "plbart": "code",
+  "pp_doclayout_v2": "layout",
+  "pp_ocrv5_mobile_rec": "document-words",
+  "pp_ocrv5_server_det": "text-boxes",
+  "pp_ocrv6_medium_det": "text-boxes",
+  "pp_ocrv6_small_det": "text-boxes",
+  "qianfan_ocr": "ocr",
+  "qwen": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "qwen3_5": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "qwen3_8": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "roformer": "mask-symbol",
+  "seamless_m4t": "translation",
+  "shieldgemma2": "policy",
+  "smollm3": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "starcoder2": "code",
+  "swin2sr": "upscale",
+  "table_transformer": "table-structure",
+  "tapas": "table-question",
+  "trocr": "ocr",
+  "udop": "doc-question"
+}

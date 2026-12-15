@@ -2,6 +2,10 @@
 title: InternVL with Edge-LLM
 ---
 
+import Link from '@docusaurus/Link';
+
+<Link to="/models-recipes/model-recipes/families/internvl">InternVL model reference</Link>
+
 InternVL selects its own Edge builder and C++ runner. To use the default
 Edge 0.12.1 SDK, enable the native dependency with `TRTMC_ENABLE_EDGELLM=ON`. Build on the execution GPU. A Python wheel
 or source installation supplies the builder tools, not the native C++ SDK.

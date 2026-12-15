@@ -1,0 +1,28 @@
+{
+  "controls": [
+    {
+      "name": "--max-sequence-length",
+      "scope": "Build",
+      "type": "tokens",
+      "default": "min(512, checkpoint capacity)",
+      "accepted": "A positive integer no larger than max_position_embeddings.",
+      "source": "families/albert/model.py#L300-L305"
+    },
+    {
+      "name": "--quantization",
+      "scope": "Build",
+      "type": "choice",
+      "default": "none",
+      "accepted": "FP8 requires FP16 precision. Mixed-precision layer overrides are unavailable.",
+      "source": "families/albert/model.py#L306-L316"
+    },
+    {
+      "name": "--tensor-parallel-size",
+      "scope": "Build",
+      "type": "integer",
+      "default": "1",
+      "accepted": "1, 2, 4 or 8.",
+      "source": "families/albert/parallel.py#L30-L37"
+    }
+  ]
+}

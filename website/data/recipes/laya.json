@@ -1,0 +1,44 @@
+{
+  "operations": [
+    {
+      "command": "decide",
+      "title": "Evaluate a record",
+      "args": "--record families/laya/tests/fixtures/email.json",
+      "note": "Run from the repository root or replace this path with your own JSON record."
+    }
+  ],
+  "controls": [
+    {
+      "name": "--variant",
+      "type": "choice",
+      "default": "english",
+      "accepted": "english, multilingual, typed-decisions or router.",
+      "source": "families/laya/cli.py#L9-L26",
+      "scope": "Build"
+    },
+    {
+      "name": "--max-sequence-length",
+      "type": "tokens",
+      "default": "—",
+      "accepted": "16 to 8,192 inclusive.",
+      "source": "families/laya/cli.py#L30-L36",
+      "scope": "Build"
+    },
+    {
+      "name": "--max-batch-size",
+      "type": "integer",
+      "default": "8",
+      "accepted": "Positive integer.",
+      "source": "families/laya/cli.py#L15-L32",
+      "scope": "Build"
+    },
+    {
+      "name": "--max-options",
+      "type": "integer",
+      "default": "256",
+      "accepted": "Positive integer.",
+      "source": "families/laya/cli.py#L15-L32",
+      "scope": "Build"
+    }
+  ]
+}

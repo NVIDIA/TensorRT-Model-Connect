@@ -2,6 +2,10 @@
 title: Llama with Edge-LLM
 ---
 
+import Link from '@docusaurus/Link';
+
+<Link to="/models-recipes/model-recipes/families/llama">Llama model reference</Link>
+
 Llama owns its optional Edge-LLM builder and C++ runtime adapter. Edge-enabled
 builds use 0.12.1 by default. Pass `-DTRTMC_ENABLE_EDGELLM=ON` to CMake when
 [building Model Connect](../getting-started/source-build.md). Then pass

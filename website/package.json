@@ -9,15 +9,17 @@
     "diagrams:check": "node scripts/render-diagrams.mjs --check",
     "serve": "docusaurus serve",
     "start": "docusaurus start --host 0.0.0.0",
-    "test:model-support": "node --test plugins/model-support-inventory/index.test.js"
+    "test:model-support": "node --test plugins/model-support-inventory/index.test.js plugins/model-support-inventory/catalog.test.js"
   },
   "dependencies": {
     "@docusaurus/core": "3.10.2",
     "@docusaurus/preset-classic": "3.10.2",
     "@docusaurus/theme-mermaid": "3.10.2",
+    "@fontsource-variable/inter": "5.2.8",
     "@mdx-js/react": "^3.1.0",
     "@mermaid-js/layout-elk": "0.1.9",
     "clsx": "^2.1.1",
+    "lucide-react": "0.468.0",
     "prism-react-renderer": "^2.4.1"
   },
   "devDependencies": {

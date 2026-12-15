@@ -1,0 +1,113 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {before, after, test} = require('node:test');
+const inventoryPlugin = require('./index');
+
+const siteDir = path.resolve(__dirname, '../..');
+const root = path.dirname(siteDir);
+const generatedFilesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-recipes-'));
+let inventory;
+let catalog;
+let profiles;
+
+before(async () => {
+  const plugin = inventoryPlugin({siteDir, generatedFilesDir, baseUrl: '/docs/'});
+  inventory = await plugin.loadContent();
+  catalog = JSON.parse(fs.readFileSync(path.join(generatedFilesDir, 'model-recipes.json'), 'utf8'));
+  profiles = new Map(catalog.recipes.map((recipe) => [recipe.name, recipe]));
+});
+after(() => fs.rmSync(generatedFilesDir, {recursive: true, force: true}));
+
+test('each manifest has a unique recipe with its own build, bundle and task interfaces', () => {
+  assert.equal(catalog.recipes.length, inventory.manifestCount);
+  assert.equal(profiles.size, inventory.manifestCount);
+  for (const profile of inventory.modelProfiles) {
+    const recipe = profiles.get(profile.profile);
+    assert.equal(recipe.source, profile.sourcePath);
+    assert.equal(recipe.family, profile.family);
+    assert.equal(recipe.bundle, profile.bundle);
+    assert.deepEqual(recipe.tasks, profile.tasks);
+    assert.ok(
+      recipe.steps.some((s) => s.id !== 'trtmc inspect' && s.syntax.includes(recipe.bundle)),
+      recipe.name,
+    );
+    assert.ok(
+      recipe.steps.some((s) => s.id === 'trtmc inspect' && s.syntax.includes(recipe.bundle)),
+      recipe.name,
+    );
+    for (const task of profile.tasks) assert.ok(recipe.interfaces.includes(task), recipe.name);
+    for (const task of recipe.interfaces) {
+      const entry = catalog.tasks[task];
+      assert.ok(entry.sdk?.header || entry.legacy?.methods.length, task);
+    }
+  }
+});
+
+test('examples use published commands and flags, including shared runtime options', () => {
+  const {commands} = catalog;
+  function check({id, syntax}) {
+    const spec = commands[id];
+    assert.ok(spec, id);
+    assert.ok(syntax === id || syntax.startsWith(id + ' '), syntax);
+    const flags = new Set(spec.args.flatMap((arg) => arg.flags || []));
+    for (const [, flag] of syntax.matchAll(/(?:^|\s)(--[\w-]+)\b/g)) {
+      if (flag !== '--help') assert.ok(flags.has(flag), id + ' ' + flag);
+    }
+  }
+  for (const [id, command] of Object.entries(commands)) {
+    assert.ok(fs.existsSync(path.join(root, command.source)), id);
+    check({id, syntax: command.syntax});
+  }
+  for (const recipe of catalog.recipes) {
+    for (const step of [...recipe.steps, ...recipe.runs, ...recipe.optional]) {
+      if (step.id) check(step);
+    }
+  }
+  for (const family of inventory.familyNames) {
+    const file = path.join(root, 'families', family, 'cli.json');
+    if (!fs.existsSync(file)) continue;
+    for (const spec of JSON.parse(fs.readFileSync(file, 'utf8')).commands) {
+      const id = 'trtmc ' + family + ' ' + spec.name;
+      assert.deepEqual(commands[id].args, spec.arguments, id);
+    }
+  }
+});
+
+test('recipe selection preserves family options, API-only inference and task diagrams', () => {
+  const bert = profiles.get('bert-base-uncased-fp8');
+  assert.match(bert.steps[0].syntax, /^trtmc bert build .*--quantization fp8\b/);
+  assert.equal(bert.runs[0].id, 'trtmc bert encode');
+  const hstu = profiles.get('dlrmv3-bf16');
+  assert.equal(hstu.remote, false);
+  assert.deepEqual(hstu.runs, []);
+  assert.match(catalog.tasks[hstu.task].sdk.signature, /run\(const StructuredRankingRequest&/);
+  assert.equal(profiles.get('pe-av-large').runs[0].id, 'trtmc embed-av');
+  assert.ok(
+    catalog.families.d1.controls.some((c) => c.name === '--max-sequence-length' && c.default === '8192'),
+  );
+  const text = profiles.get('qwen35-2b');
+  const vision = profiles.get('qwen35-2b-edge-image-tp1');
+  assert.equal(text.model, vision.model);
+  assert.notEqual(text.preview, vision.preview);
+  for (const [key, preview] of Object.entries(catalog.previews)) {
+    assert.ok(preview.label && preview.description && preview.alt, key);
+    assert.ok(fs.existsSync(path.join(siteDir, 'static/img/model-hub/examples', key + '.webp')), key);
+  }
+});
+
+test('case studies stay in Tutorials and link back to a family reference', () => {
+  const index = fs.readFileSync(path.join(siteDir, 'docs/tutorials/case-studies.md'), 'utf8');
+  for (const [family, {studies}] of Object.entries(catalog.families)) {
+    for (const study of studies) {
+      const doc = fs.readFileSync(path.join(siteDir, 'docs', study.url + '.md'), 'utf8');
+      assert.ok(index.includes(study.url + '.md'), study.url);
+      assert.ok(doc.includes('/model-recipes/families/' + family.replaceAll('_', '-')), family);
+    }
+  }
+});

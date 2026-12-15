@@ -1,0 +1,8 @@
+{
+  "profiles": {
+    "sam2-public-core-l0": {
+      "python": true,
+      "note": "This mixed-precision recipe uses the Python BuildRequest API with a local SAM2 checkpoint."
+    }
+  }
+}

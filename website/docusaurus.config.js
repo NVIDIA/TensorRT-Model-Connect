@@ -48,7 +48,7 @@ const config = {
       respectPrefersColorScheme: true
     },
     navbar: {
-      title: 'TensorRT-Model-Connect',
+      title: 'TensorRT Model Connect',
       logo: {
         alt: 'TensorRT-Model-Connect',
         src: 'img/trtmc-mark.svg'
@@ -57,7 +57,10 @@ const config = {
         { to: '/getting-started/overview', label: 'Get Started', position: 'left' },
         { to: '/models-recipes/overview', label: 'Models', position: 'left' },
         { to: '/user-guides/overview', label: 'User Guides', position: 'left' },
-        { to: '/learning-path', label: 'Tutorials', position: 'left' },
+        { label: 'Tutorials', position: 'left', items: [
+          {to: '/learning-path', label: 'Learning path'},
+          {to: '/tutorials/case-studies', label: 'Case studies'},
+        ] },
         { to: '/developer-guide/overview', label: 'Developer', position: 'left' },
         { to: '/api/overview', label: 'Reference', position: 'left' },
         { to: '/blog', label: 'Blog', position: 'left' },
@@ -79,6 +82,7 @@ const config = {
           title: 'Learn',
           items: [
             { label: 'Tutorial Curriculum', to: '/learning-path' },
+            { label: 'Case Studies', to: '/tutorials/case-studies' },
             { label: 'Blog', to: '/blog' },
             { label: 'Architecture', to: '/architecture/ai-native-horizontal-scaling' },
             { label: 'Reference', to: '/api/overview' },
