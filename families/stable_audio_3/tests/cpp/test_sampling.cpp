@@ -8,6 +8,7 @@
 
 #include "families/stable_audio_3/runtime/sampling.h"
 
+#include <cfenv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -79,6 +80,13 @@ void test_round_to_half() {
     expect(std::isinf(sa3::round_to_half(65520.0F)), "half overflow");
     expect(sa3::round_to_half(-2.0004883F) == -2.0F, "negative rounding");
     expect(sa3::round_to_half(1e-6F) == 1.01327896e-06F, "half subnormal");
+    const int previous_rounding = std::fegetround();
+    if (std::fesetround(FE_DOWNWARD) == 0) {
+        volatile float subnormal = 1e-6F;
+        const float rounded = sa3::round_to_half(subnormal);
+        std::fesetround(previous_rounding);
+        expect(rounded == 1.01327896e-06F, "half subnormal ties-to-even under downward rounding");
+    }
 }
 
 void test_render_plan() {

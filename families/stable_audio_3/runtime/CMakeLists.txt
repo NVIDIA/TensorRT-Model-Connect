@@ -43,6 +43,14 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_stable_audio_3_sampling PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME stable_audio_3_sampling COMMAND test_stable_audio_3_sampling)
 
+  add_executable(test_stable_audio_3_tokenizer
+    bpe_tokenizer.cpp
+    ${PROJECT_SOURCE_DIR}/families/stable_audio_3/tests/cpp/test_tokenizer.cpp
+  )
+  target_include_directories(test_stable_audio_3_tokenizer PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_stable_audio_3_tokenizer PRIVATE nlohmann_json::nlohmann_json)
+  add_test(NAME stable_audio_3_tokenizer COMMAND test_stable_audio_3_tokenizer)
+
   foreach(_language IN ITEMS c cpp)
     add_executable(test_stable_audio_3_sdk_${_language}
       ${PROJECT_SOURCE_DIR}/families/stable_audio_3/tests/sdk_consumer.${_language}

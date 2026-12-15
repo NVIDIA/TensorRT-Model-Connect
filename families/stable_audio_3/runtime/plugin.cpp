@@ -80,7 +80,8 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     auto config = sa3::parse_config(sa3::require_section(context.reader, "runtime.json"));
     const auto tokenizer_json = sa3::require_section(context.reader, "tokenizer.json");
     // The tokenizer's post-processor adds no BOS/EOS, matching the reference prompt encoding.
-    auto tokenizer = trtmc::CreateBpeTokenizer(tokenizer_json.data(), tokenizer_json.size(), false);
+    auto tokenizer = trtmc::stable_audio_3::CreateBpeTokenizer(tokenizer_json.data(),
+                                                               tokenizer_json.size(), false);
     if (!tokenizer)
         throw std::runtime_error("stable_audio_3 could not build its tokenizer");
 

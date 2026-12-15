@@ -9,6 +9,7 @@
 // the timestep schedule and the family's Gaussian noise. Free of CUDA so that
 // it can be unit tested on a CPU.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -123,7 +124,12 @@ inline float round_to_half(float value) {
         result = INFINITY;
     } else if (absolute < 6.103515625e-05F) {
         // Half subnormals are multiples of 2^-24.
-        result = std::nearbyint(absolute * 16777216.0F) / 16777216.0F;
+        const float scaled = absolute * 16777216.0F;
+        auto units = static_cast<std::uint32_t>(scaled);
+        const float fraction = scaled - static_cast<float>(units);
+        if (fraction > 0.5F || (fraction == 0.5F && (units & 1U) != 0))
+            ++units;
+        result = static_cast<float>(units) / 16777216.0F;
     } else {
         // 10 explicit mantissa bits: round the 23-bit float mantissa to 10 bits.
         const std::uint32_t lsb = (magnitude >> 13) & 1U;

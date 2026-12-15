@@ -20,41 +20,43 @@
 #include <utility>
 #include <vector>
 
-namespace trtmc {
+namespace trtmc::stable_audio_3 {
 namespace {
 
 // ─── UTF-8 helpers ───
 
-// Decode one UTF-8 codepoint from s starting at pos, advance pos.
+// Read one UTF-8 codepoint, consuming one byte for an invalid sequence.
+inline char32_t read_utf8(const char*& p, const char* end) {
+    if (p == end)
+        return 0xFFFD;
+    const auto lead = static_cast<unsigned char>(*p++);
+    if (lead < 0x80)
+        return lead;
+    if (lead < 0xC2 || lead > 0xF4)
+        return 0xFFFD;
+    const int length = lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+    if (end - p < length - 1)
+        return 0xFFFD;
+    char32_t cp = lead & (0x7FU >> length);
+    for (int i = 0; i < length - 1; ++i) {
+        const auto next = static_cast<unsigned char>(p[i]);
+        if ((next & 0xC0) != 0x80)
+            return 0xFFFD;
+        cp = (cp << 6) | (next & 0x3F);
+    }
+    const char32_t minimum = length == 2 ? 0x80 : length == 3 ? 0x800 : 0x10000;
+    if (cp < minimum || (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF)
+        return 0xFFFD;
+    p += length - 1;
+    return cp;
+}
+
 inline char32_t utf8_to_char32(const std::string& s, size_t& pos) {
-    unsigned char c = static_cast<unsigned char>(s[pos]);
-    if (c < 0x80) {
-        ++pos;
-        return static_cast<char32_t>(c);
-    }
-    if ((c & 0xE0) == 0xC0 && pos + 1 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x1F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F);
-        pos += 2;
-        return cp;
-    }
-    if ((c & 0xF0) == 0xE0 && pos + 2 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x0F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3F);
-        pos += 3;
-        return cp;
-    }
-    if ((c & 0xF8) == 0xF0 && pos + 3 < s.size()) {
-        char32_t cp = (static_cast<char32_t>(c & 0x07) << 18) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3F) << 6) |
-                      static_cast<char32_t>(static_cast<unsigned char>(s[pos + 3]) & 0x3F);
-        pos += 4;
-        return cp;
-    }
-    ++pos;
-    return 0xFFFD;
+    const char* begin = s.data();
+    const char* next = begin + pos;
+    const char32_t cp = read_utf8(next, begin + s.size());
+    pos = static_cast<size_t>(next - begin);
+    return cp;
 }
 
 inline std::string utf32_to_utf8(char32_t cp) {
@@ -75,40 +77,6 @@ inline std::string utf32_to_utf8(char32_t cp) {
         r.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
     }
     return r;
-}
-
-// Read one UTF-8 codepoint from raw bytes, advance ptr. Returns 0xFFFD on error.
-inline char32_t read_utf8(const char*& p, const char* end) {
-    if (p >= end)
-        return 0xFFFD;
-    unsigned char c = static_cast<unsigned char>(*p);
-    if (c < 0x80) {
-        ++p;
-        return c;
-    }
-    if ((c & 0xE0) == 0xC0 && p + 1 < end) {
-        char32_t cp =
-            (static_cast<char32_t>(c & 0x1F) << 6) | (static_cast<unsigned char>(p[1]) & 0x3F);
-        p += 2;
-        return cp;
-    }
-    if ((c & 0xF0) == 0xE0 && p + 2 < end) {
-        char32_t cp = (static_cast<char32_t>(c & 0x0F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(p[1]) & 0x3F) << 6) |
-                      (static_cast<unsigned char>(p[2]) & 0x3F);
-        p += 3;
-        return cp;
-    }
-    if ((c & 0xF8) == 0xF0 && p + 3 < end) {
-        char32_t cp = (static_cast<char32_t>(c & 0x07) << 18) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(p[1]) & 0x3F) << 12) |
-                      (static_cast<char32_t>(static_cast<unsigned char>(p[2]) & 0x3F) << 6) |
-                      (static_cast<unsigned char>(p[3]) & 0x3F);
-        p += 4;
-        return cp;
-    }
-    ++p;
-    return 0xFFFD;
 }
 
 // ─── GPT-2 byte encoder: byte value <-> Unicode codepoint ───
@@ -1084,15 +1052,19 @@ class BpeTokenizer final : public ITokenizer {
 
     void parse_vocab(const nlohmann::json& j) {
         auto& vocab_obj = j["model"]["vocab"];
-        size_t vocab_size = vocab_obj.size();
+        const size_t vocab_size = vocab_obj.size();
+        if (vocab_size > INT32_MAX)
+            throw std::runtime_error("Tokenizer vocab size exceeds the token ID range");
         mVocab.resize(vocab_size);
 
-        for (auto& [token, id] : vocab_obj.items()) {
-            int32_t token_id = id.get<int32_t>();
-            if (token_id >= 0 && token_id < static_cast<int32_t>(vocab_size)) {
-                mVocab[token_id] = token;
-                mTokenToId[token] = token_id;
-            }
+        for (const auto& [token, id] : vocab_obj.items()) {
+            if (!id.is_number_integer() || id.get<std::uint64_t>() >= vocab_size || token.empty())
+                throw std::runtime_error("Invalid tokenizer vocab entry");
+            const auto token_id = id.get<std::int32_t>();
+            if (!mVocab[token_id].empty())
+                throw std::runtime_error("Duplicate tokenizer vocab ID");
+            mVocab[token_id] = token;
+            mTokenToId[token] = token_id;
         }
     }
 
@@ -1101,6 +1073,8 @@ class BpeTokenizer final : public ITokenizer {
             throw std::runtime_error("Invalid tokenizer.json: missing model.merges");
 
         auto& merges_arr = j["model"]["merges"];
+        if (merges_arr.size() > INT_MAX)
+            throw std::runtime_error("Tokenizer merge rank exceeds the supported range");
         mMergeRank.reserve(merges_arr.size());
 
         for (size_t i = 0; i < merges_arr.size(); ++i) {
@@ -1109,20 +1083,23 @@ class BpeTokenizer final : public ITokenizer {
             if (merges_arr[i].is_array()) {
                 auto arr = merges_arr[i].get<std::vector<std::string>>();
                 if (arr.size() != 2)
-                    continue;
+                    throw std::runtime_error("Invalid tokenizer merge entry");
                 first = std::move(arr[0]);
                 second = std::move(arr[1]);
             } else if (merges_arr[i].is_string()) {
                 std::string merge_str = merges_arr[i].get<std::string>();
                 auto space_pos = merge_str.find(' ');
                 if (space_pos == std::string::npos)
-                    continue;
+                    throw std::runtime_error("Invalid tokenizer merge entry");
                 first = merge_str.substr(0, space_pos);
                 second = merge_str.substr(space_pos + 1);
             } else {
-                continue;
+                throw std::runtime_error("Invalid tokenizer merge entry");
             }
 
+            if (!mTokenToId.count(first) || !mTokenToId.count(second) ||
+                !mTokenToId.count(first + second))
+                throw std::runtime_error("Tokenizer merge references an unknown token");
             auto pair = std::make_pair(std::move(first), std::move(second));
             mMergeRank[pair] = static_cast<int>(i);
         }
@@ -1131,17 +1108,18 @@ class BpeTokenizer final : public ITokenizer {
     void parse_added_tokens(const nlohmann::json& j) {
         if (!j.contains("added_tokens"))
             return;
-        for (auto& tok : j["added_tokens"]) {
-            std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
-
-            if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
-                mVocab.resize(static_cast<size_t>(id) + 1);
-            }
-            if (id >= 0) {
-                mVocab[id] = content;
-                mTokenToId[content] = id;
-            }
+        if (!j["added_tokens"].is_array())
+            throw std::runtime_error("Invalid tokenizer added token list");
+        for (const auto& tok : j["added_tokens"]) {
+            const auto content = tok.at("content").get<std::string>();
+            const auto& raw_id = tok.at("id");
+            if (content.empty() || !raw_id.is_number_integer() ||
+                raw_id.get<std::uint64_t>() >= mVocab.size())
+                throw std::runtime_error("Invalid tokenizer added token");
+            const auto id = raw_id.get<std::int32_t>();
+            if (mVocab[id] != content)
+                throw std::runtime_error(
+                    "Tokenizer added token does not match its vocabulary entry");
 
             if (tok.value("special", false)) {
                 mSpecialTokens[content] = id;
@@ -1220,22 +1198,23 @@ class BpeTokenizer final : public ITokenizer {
         if (regex.find("\\s?[A-Za-z") != std::string::npos) {
             return pretok::Variant::kDeepSeek;
         }
-        return pretok::Variant::kGemma;
+        throw std::runtime_error("Unsupported Sequence Split regex");
     }
 
     // Detect variant from the Split inside a Sequence pre_tokenizer.
     static pretok::Variant detect_split_variant(const nlohmann::json& pt, int& digit_group_out) {
         digit_group_out = 0;
-        if (!pt.contains("pretokenizers"))
-            return pretok::Variant::kGemma;
+        if (!pt.contains("pretokenizers") || !pt["pretokenizers"].is_array() ||
+            pt["pretokenizers"].size() != 1)
+            throw std::runtime_error("Invalid Sequence pre_tokenizer");
         for (auto& sub : pt["pretokenizers"]) {
             if (sub.value("type", "") != "Split")
                 continue;
             if (!sub.contains("pattern") || !sub["pattern"].contains("Regex"))
-                continue;
+                throw std::runtime_error("Unsupported Sequence Split pattern");
             return classify_split(sub, digit_group_out);
         }
-        return pretok::Variant::kGemma;
+        throw std::runtime_error("Unsupported Sequence pre_tokenizer without a Split regex");
     }
 
     static bool is_space_split_pre_tokenizer(const nlohmann::json& pt, const std::string& pt_type) {
@@ -1243,7 +1222,8 @@ class BpeTokenizer final : public ITokenizer {
             return false;
         if (!pt.contains("pattern") || !pt["pattern"].contains("String"))
             return false;
-        return pt["pattern"]["String"].get<std::string>() == " ";
+        return pt["pattern"]["String"].get<std::string>() == " " &&
+               pt.value("behavior", "") == "MergedWithPrevious" && !pt.value("invert", false);
     }
 
     void detect_pre_tokenizer(const nlohmann::json& j) {
@@ -1256,6 +1236,8 @@ class BpeTokenizer final : public ITokenizer {
         std::string pt_type = pt.value("type", "");
 
         if (pt_type == "ByteLevel") {
+            if (!pt.value("use_regex", true) || pt.value("add_prefix_space", false))
+                throw std::runtime_error("Unsupported ByteLevel pre_tokenizer options");
             mPreTokenizerVariant = pretok::Variant::kGemma;
         } else if (pt_type == "Sequence") {
             int digit_group = 0;
@@ -1266,6 +1248,9 @@ class BpeTokenizer final : public ITokenizer {
             // pre-tokenizer with spaces already normalized to U+2581.
             mUsePreTokenizer = false;
         } else if (pt_type == "Metaspace") {
+            if (pt.value("replacement", "") != "\xe2\x96\x81" ||
+                pt.value("prepend_scheme", "") != "first")
+                throw std::runtime_error("Unsupported Metaspace pre_tokenizer options");
             mIsMetaspace = true;
             mUsePreTokenizer = false;
         } else if (pt_type.empty()) {
@@ -1286,7 +1271,7 @@ class BpeTokenizer final : public ITokenizer {
             return DecoderType::kMetaspace;
         if (dt == "Sequence")
             return DecoderType::kSequence;
-        return mIsMetaspace ? DecoderType::kMetaspace : DecoderType::kByteLevel;
+        throw std::runtime_error("Unsupported tokenizer decoder: " + dt);
     }
 
     void detect_decoder(const nlohmann::json& j) {
@@ -1294,26 +1279,23 @@ class BpeTokenizer final : public ITokenizer {
         if (mDecoderType == DecoderType::kSequence) {
             parse_sequence_decoder(j["decoder"]);
         }
-        // SentencePiece encode: vocab uses ▁ (U+2581) for spaces.
-        // Detect by: (1) ▁ in vocabulary, or (2) normalizer prepends ▁.
-        static const std::string spiece_marker = "\xe2\x96\x81"; // U+2581
-        mIsSentencePiece = mTokenToId.count(spiece_marker) > 0 || mSentencePiecePrependAlways;
+        mIsSentencePiece = mIsSentencePiece || mIsMetaspace || mSentencePiecePrependAlways;
     }
 
     void parse_seq_decoder_replace(const nlohmann::json& sub) {
         SeqDecoderReplace rep;
-        if (sub.contains("pattern") && sub["pattern"].contains("String")) {
-            rep.pattern = sub["pattern"]["String"].get<std::string>();
-        }
-        rep.content = sub.value("content", "");
-        if (!rep.pattern.empty()) {
-            mSeqDecoderReplaces.push_back(std::move(rep));
-        }
+        if (!sub.contains("pattern") || !sub["pattern"].contains("String"))
+            throw std::runtime_error("Unsupported Replace decoder pattern");
+        rep.pattern = sub["pattern"]["String"].get<std::string>();
+        if (rep.pattern.empty())
+            throw std::runtime_error("Empty Replace decoder pattern");
+        rep.content = sub.at("content").get<std::string>();
+        mSeqDecoderReplaces.push_back(std::move(rep));
     }
 
     void parse_sequence_decoder(const nlohmann::json& dec) {
-        if (!dec.contains("decoders"))
-            return;
+        if (!dec.contains("decoders") || !dec["decoders"].is_array())
+            throw std::runtime_error("Invalid tokenizer decoder sequence");
         for (auto& sub : dec["decoders"]) {
             std::string sub_type = sub.value("type", "");
             if (sub_type == "Replace") {
@@ -1321,9 +1303,12 @@ class BpeTokenizer final : public ITokenizer {
             } else if (sub_type == "ByteFallback") {
                 mSeqDecoderByteFallback = true;
             } else if (sub_type == "Strip") {
-                if (sub.value("content", " ") == " " && sub.value("start", 0) > 0) {
-                    mSeqDecoderStripLeft = true;
-                }
+                if (sub.value("content", "") != " " || sub.value("start", 0) != 1 ||
+                    sub.value("stop", 0) != 0)
+                    throw std::runtime_error("Unsupported Strip decoder options");
+                mSeqDecoderStripLeft = true;
+            } else if (sub_type != "Fuse") {
+                throw std::runtime_error("Unsupported tokenizer decoder: " + sub_type);
             }
             // Fuse is implicit (tokens already joined)
         }
@@ -1337,6 +1322,8 @@ class BpeTokenizer final : public ITokenizer {
     }
 
     void parse_tokenizer_json(const char* json_data, std::size_t json_size) {
+        if (!json_data || std::memchr(json_data, 0, json_size))
+            throw std::runtime_error("Invalid tokenizer JSON bytes");
         nlohmann::json j;
         try {
             j = nlohmann::json::parse(json_data, json_data + json_size);
@@ -1347,6 +1334,8 @@ class BpeTokenizer final : public ITokenizer {
         if (!j.contains("model"))
             throw std::runtime_error("Invalid tokenizer.json: missing model");
         auto& model = j["model"];
+        if (model.value("type", "") != "BPE")
+            throw std::runtime_error("Unsupported tokenizer model type");
         if (!model.contains("vocab") || !model["vocab"].is_object())
             throw std::runtime_error("Invalid tokenizer.json: model.vocab must be an object");
         if (!model.contains("merges") || !model["merges"].is_array())
@@ -1361,18 +1350,6 @@ class BpeTokenizer final : public ITokenizer {
         detect_normalizer(j);
         detect_pre_tokenizer(j);
         detect_decoder(j);
-    }
-
-    // Detect normalizer: check for Prepend (always prepend ▁) vs none
-    static bool normalizer_sequence_prepends(const nlohmann::json& norm,
-                                             const std::string& norm_type) {
-        if (norm_type != "Sequence" || !norm.contains("normalizers"))
-            return false;
-        for (auto& sub : norm["normalizers"]) {
-            if (sub.value("type", "") == "Prepend")
-                return true;
-        }
-        return false;
     }
 
     static bool normalizer_replaces_space_with_sentence_piece(const nlohmann::json& norm,
@@ -1400,9 +1377,8 @@ class BpeTokenizer final : public ITokenizer {
         auto& norm = j["normalizer"];
         std::string norm_type = norm.value("type", "");
         detect_text_normalizers(norm);
-        if (normalizer_sequence_prepends(norm, norm_type)) {
-            mSentencePiecePrependAlways = true;
-        } else if (normalizer_replaces_space_with_sentence_piece(norm, norm_type)) {
+        if (normalizer_replaces_space_with_sentence_piece(norm, norm_type)) {
+            mIsSentencePiece = true;
             // Gemma replaces spaces with ▁ but does not prepend ▁ to the
             // first token. Preserve the old prepend-if-missing behavior for
             // Metaspace-style SentencePiece models.
@@ -1412,8 +1388,15 @@ class BpeTokenizer final : public ITokenizer {
 
     void detect_text_normalizers(const nlohmann::json& normalizer) {
         const std::string type = normalizer.value("type", "");
-        if (type == "Sequence" && normalizer.contains("normalizers")) {
+        if (type == "Sequence") {
+            if (!normalizer.contains("normalizers") || !normalizer["normalizers"].is_array())
+                throw std::runtime_error("Invalid tokenizer normalizer sequence");
             for (const auto& child : normalizer["normalizers"]) {
+                if (child.value("type", "") == "Prepend" &&
+                    child.value("prepend", "") == "\xe2\x96\x81") {
+                    mSentencePiecePrependAlways = true;
+                    continue;
+                }
                 detect_text_normalizers(child);
             }
             return;
@@ -1427,7 +1410,11 @@ class BpeTokenizer final : public ITokenizer {
             normalizer["pattern"]["Regex"].get<std::string>() == "\\s+" &&
             normalizer.value("content", "") == " ") {
             mNormalizeWhitespace = true;
+            return;
         }
+        if (normalizer_replaces_space_with_sentence_piece(normalizer, type))
+            return;
+        throw std::runtime_error("Unsupported tokenizer normalizer: " + type);
     }
 
     // Parse post_processor to extract BOS/EOS tokens for add_special_tokens
@@ -1443,6 +1430,8 @@ class BpeTokenizer final : public ITokenizer {
             parse_sequence_post_processor(pp);
         } else if (pp_type == "RobertaProcessing") {
             parse_roberta_post_processor(pp);
+        } else if (pp_type != "ByteLevel") {
+            throw std::runtime_error("Unsupported tokenizer post_processor: " + pp_type);
         }
         // ByteLevel post_processor doesn't add tokens, nothing to do
     }
@@ -1562,4 +1551,4 @@ std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
     return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
 }
 
-} // namespace trtmc
+} // namespace trtmc::stable_audio_3
