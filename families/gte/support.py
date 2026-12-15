@@ -14,7 +14,7 @@ from tensorrt_model_connect.model_support import family_support
 
 
 describe = family_support(
-    model_types=("new",),
+    model_types=("new", "gte"),
     architectures=("NewModel",),
     tasks=("text_to_embedding",),
     default_task="text_to_embedding",

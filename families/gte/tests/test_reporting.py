@@ -38,7 +38,8 @@ def test_each_embedding_request_has_its_own_current_evidence(tmp_path, monkeypat
         events.append(("native", text))
         return {"values": values[text], "pooling": "cls", "normalization": "none", "embedding_space": ""}
 
-    def reference(model, text):
+    def reference(model, text, settings):
+        assert settings == manifest
         text = text.removeprefix("search_query: ").removeprefix("search_document: ")
         assert recorder.data["inputs"]["text"] == text
         assert recorder.data["reference"] is None and recorder.data["views"] == []

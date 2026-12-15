@@ -1,0 +1,28 @@
+{
+  "name": "gte-multilingual-base-fp32",
+  "hf_id": "alibaba-nlp-community/gte-multilingual-base",
+  "hf_revision": "fdaec56c6a50d6ebcf691f616ee83a166346b76c",
+  "family": "gte",
+  "task": "text_to_embedding",
+  "bundle": "gte-multilingual-base-fp32.bundle",
+  "precision": "fp32",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "normalization": "l2",
+  "reference_config": "reference/multilingual-config.json",
+  "hf_dependencies": [
+    {
+      "repo_id": "Alibaba-NLP/new-impl",
+      "revision": "40ced75c3017eb27626c9d4ea981bde21a2662f4"
+    }
+  ],
+  "testcases": [
+    {
+      "name": "gte-multilingual-base-fp32",
+      "premerge": true,
+      "query": "法国的首都是哪里？",
+      "document": "法国的首都是巴黎。 باريس هي عاصمة فرنسا.",
+      "negative_document": "Plants convert sunlight into chemical energy through photosynthesis."
+    }
+  ]
+}
