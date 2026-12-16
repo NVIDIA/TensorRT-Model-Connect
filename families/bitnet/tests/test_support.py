@@ -9,5 +9,5 @@ def test_bitnet_owner():
     metadata = ModelMetadata(config={"model_type": "bitnet", "architectures": ["BitNetForCausalLM"]}, model_index={})
     family, support = resolve_family(metadata)
     assert family == "bitnet"
-    assert support.default_task == "text_generation"
+    assert support.default_task == "text_continuation"
     assert describe(ModelMetadata(config={"model_type": "llama"}, model_index={})) is None
