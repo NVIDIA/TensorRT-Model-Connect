@@ -6,6 +6,8 @@ target_include_directories(trtmc_model_ideogram4 PRIVATE ${PROJECT_SOURCE_DIR} $
 target_include_directories(trtmc_model_ideogram4 SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
 target_link_libraries(trtmc_model_ideogram4 PRIVATE trtmc_core nlohmann_json::nlohmann_json ICU::uc ICU::i18n ${TRTMC_CUDART_LIBRARY})
 target_compile_options(trtmc_model_ideogram4 PRIVATE -Wall -Wextra -Wpedantic)
+# The publisher rounds the FP32 guidance and Euler update operations separately.
+set_source_files_properties(plugin.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 set_target_properties(trtmc_model_ideogram4 PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
 install(TARGETS trtmc_model_ideogram4 LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
