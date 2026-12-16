@@ -696,3 +696,15 @@ The family owns the E2E fixture at `families/superglue/tests/data/astronaut.png`
 The `longcat_video_avatar` family owns a deterministic, project-created synthetic audio fixture generated for TensorRT Model Connect E2E parity testing and distributed under the Apache License 2.0 with the rest of the project:
 
 - `families/longcat_video_avatar/tests/data/speech_sample.wav` — procedural 4.0 s, 16 kHz mono harmonic formant waveform
+
+## Irodori-TTS v5 Small checkpoint and DACVAE codec
+
+`families/irodori_tts` targets the [`Aratako/Irodori-TTS-v5-Small`](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)
+checkpoint at revision `4d96f8a7c51ae62c70b89ee34b735e521eb074c6` (MIT license,
+including its `tokenizer/tokenizer.json` derived from `sbintuitions/modernbert-ja-310m`, MIT)
+and the external [`Aratako/Semantic-DACVAE-Japanese-32dim`](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)
+audio codec at revision `47376ee24834d7a05a48ebabfe3cde29b3c5e214` (MIT license;
+derived from Meta's `dacvae`, Apache-2.0). The official upstream reference
+implementation is [`Aratako/Irodori-TTS`](https://github.com/Aratako/Irodori-TTS)
+(MIT license). Neither checkpoint weights nor tokenizer binaries are committed to
+this repository; the E2E manifest pins both revisions via `external_files`.
