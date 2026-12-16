@@ -1,3 +1,8 @@
 {
-  "illustration": "caption"
+  "illustration": "caption",
+  "run": [
+    "Caption an image",
+    "--image scene.png --prompt \"\"",
+    "An empty caption prefix lets the model start the description."
+  ]
 }

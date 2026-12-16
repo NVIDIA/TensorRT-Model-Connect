@@ -1,3 +1,22 @@
 {
-  "illustration": "document-words"
+  "illustration": {
+    "images_text_to_text": "ocr",
+    "image_to_token_features": "image-features"
+  },
+  "profiles": {
+    "latin-pp-ocrv5-mobile-rec": {
+      "run": [
+        "Read a text line",
+        "--image line.png --prompt \"\"",
+        "Pass a cropped image of one line of text. Keep the prompt empty."
+      ]
+    },
+    "latin-pp-ocrv5-mobile-backbone": {
+      "run": [
+        "Extract visual tokens",
+        "--image line.png",
+        "Pass one cropped text line. This profile produces visual features instead of a transcription."
+      ]
+    }
+  }
 }

@@ -10,5 +10,10 @@
   ],
   "illustration": {
     "images_text_to_text": "ocr"
-  }
+  },
+  "run": [
+    "Read a sign",
+    "--image sign.png --prompt \"What single word is printed on the sign? Answer with only that word.\"",
+    "Use a sign with a single printed word."
+  ]
 }

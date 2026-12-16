@@ -1,3 +1,8 @@
 {
-  "illustration": "ocr"
+  "illustration": "ocr",
+  "run": [
+    "Transcribe a page",
+    "--image document.png --prompt \"\" --max-new-tokens 1024",
+    "Supply a single document image and keep the text empty."
+  ]
 }

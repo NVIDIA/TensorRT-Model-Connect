@@ -61,9 +61,10 @@ def sdk_types():
     return {k: v for k, v in public.items() if "name" in v}
 
 
-def legacy_methods():
-    path = ROOT / "core/runtime/include/trtmc/task.h"
+def legacy_methods(path: Path):
     text = path.read_text(encoding="utf-8")
+    namespace = re.search(r"^namespace trtmc::([\w:]+)\s*\{", text, re.M)
+    prefix = namespace[1] + "::" if namespace else ""
     records = {}
     for m in re.finditer(r"^class (I\w+)\s*:[^{]+\{(.*?)^};", text, re.M | re.S):
         task = re.search(r'\bkTask\s*=\s*"(\w+)"', m[2])
@@ -77,7 +78,7 @@ def legacy_methods():
             )
         ]
         records[task[1]] = dict(
-            name=m[1],
+            name=prefix + m[1],
             methods=methods,
             header=path.relative_to(ROOT).as_posix()
             + "#L"
@@ -98,6 +99,9 @@ def families(sdk, common):
         fields, cohorts, bindings = runtime_info(path, ROOT, sdk)
         args = next((c["arguments"] for c in declared if c["name"] == "build"), common)
         checks = build_checks(path / "model.py", args, ROOT)
+        interfaces = {}
+        for header in sorted((path / "include/trtmc" / path.name).glob("*.h")):
+            interfaces.update(legacy_methods(header))
         result[path.name] = dict(
             hasReadme=(path / "README.md").exists(),
             hasRequirements=(path / "requirements.txt").exists(),
@@ -106,13 +110,14 @@ def families(sdk, common):
             fields=fields,
             checks=checks,
             cohorts=cohorts,
+            interfaces=interfaces,
         )
     return result
 
 
 def main():
     sdk = sdk_types()
-    legacy = legacy_methods()
+    legacy = legacy_methods(ROOT / "core/runtime/include/trtmc/task.h")
     builder, tools = shared_commands(ROOT)
     native, common = cli_options()
     directory = families(sdk, builder["build"])

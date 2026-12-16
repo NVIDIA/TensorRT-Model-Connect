@@ -160,6 +160,14 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
         source: 'families/' + family + '/cli.json',
       });
     }
+    let nativeInterface;
+    if (guide.nativeInterface) {
+      const task = guide.nativeInterface.task;
+      const declaration = meta.interfaces[task];
+      if (!declaration?.methods.length)
+        throw new Error('Missing native interface for ' + family + '/' + task);
+      nativeInterface = {...guide.nativeInterface, ...declaration};
+    }
     families[family] = {
       hasReadme: meta.hasReadme,
       hasRequirements: meta.hasRequirements,
@@ -170,7 +178,7 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
       studies: guide.studies || [],
       cards: guide.cards,
       localTitle: guide.localTitle,
-      nativeInterface: guide.nativeInterface,
+      nativeInterface,
       guide,
       owner: meta.declarations.map((cmd) => 'trtmc ' + family + ' ' + cmd.name),
     };
@@ -279,7 +287,8 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
 
   function sharedStep(m, task, verb, guide, conditional = false) {
     const [, title, tail, note] = shared[verb];
-    const variation = guide.run || nativeVariations[task];
+    const profileRun = task === m.task && guide.profiles?.[m.name]?.run;
+    const variation = profileRun || guide.run || nativeVariations[task];
     let [label, example, details] = variation || [title, tail, note];
     if (verb === 'segment-prompted' && task === 'image_points_to_masks') {
       [label, example, details] = nativeVariations.prompted_segmentation;
