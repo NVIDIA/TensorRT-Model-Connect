@@ -9,8 +9,8 @@ from families.instructblip.support import describe
 def test_support_requires_instructblip_t5():
     metadata = ModelMetadata(config={"model_type": "instructblip", "text_config": {"model_type": "t5"}}, model_index={})
     support = describe(metadata)
-    assert support.default_task == "vision_language_generation"
-    assert support.tasks == ("vision_language_generation",)
+    assert support.default_task == "images_text_to_text"
+    assert support.tasks == ("images_text_to_text",)
     assert support.default_precision == "fp32"
     assert describe(ModelMetadata(config={"model_type": "instructblip", "text_config": {"model_type": "opt"}}, model_index={})) is None
     for config in (

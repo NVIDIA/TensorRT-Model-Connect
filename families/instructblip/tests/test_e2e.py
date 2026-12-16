@@ -129,16 +129,28 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_graph()
     root = _checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
-    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
     helper_build = ["cmake", "--build", str(native_build), "--target", "instructblip_e2e"]
+    explicit_cli = os.environ.get("TRTMC_BINARY")
+    cli = Path(explicit_cli or native_build / "trtmc").resolve()
+    if not explicit_cli:
+        helper_build.append("trtmc")
     with evidence_stage("native_helpers"):
         record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
+        if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+            subprocess.run(helper_build, check=True, timeout=1800)
     consumer = native_build / "instructblip_e2e"
-    assert consumer.is_file()
+    sdk_consumer = native_build / "test_instructblip_sdk_public"
+    for helper in (consumer, sdk_consumer, cli):
+        assert helper.is_file() and os.access(helper, os.X_OK), f"missing native executable: {helper}"
     _check_tokenizers(root, consumer, tmp_path)
     images = _images()
+    from PIL import Image
+    asset = Path(__file__).parent / case["test_image"]
+    with Image.open(asset) as fixture:
+        np.testing.assert_array_equal(np.asarray(fixture.convert("RGB")), np.asarray(images[0]))
+    assert case["test_prompt"] == case["prompts"][0]
     prompts = [*case["prompts"], case["prompts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence("checkpoint", {"hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"], "model_dir": str(root)})
@@ -165,6 +177,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     with evidence_stage("native"):
         completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
         actual = json.loads(completed.stdout.strip().splitlines()[-1])
+        sdk_result = subprocess.run([str(sdk_consumer), str(bundle), str(runtime), str(request_path)],
+                                    check=True, capture_output=True, text=True, timeout=600)
+        public = json.loads(sdk_result.stdout.strip().splitlines()[-1])
+        assert public == [{key: row[key] for key in ("text", "token_ids")} for row in expected]
+        command = [str(cli), "run", str(bundle), "--runtime-root", str(runtime),
+                   "--image", str(asset), "--prompt", case["test_prompt"],
+                   "--max-new-tokens", str(case["max_new_tokens"])]
+        completed_cli = subprocess.run(command, check=True, capture_output=True, text=True, timeout=600)
+        cli_output = json.loads(completed_cli.stdout.strip().splitlines()[-1])
+        assert {key: cli_output[key] for key in ("text", "token_ids")} == public[0]
     record_evidence("native", actual)
     with evidence_stage("compare"):
         assert actual == expected
