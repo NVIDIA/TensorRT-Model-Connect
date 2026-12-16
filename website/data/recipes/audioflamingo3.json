@@ -1,0 +1,10 @@
+{
+  "operations": [
+    {
+      "command": "run",
+      "title": "Ask about a recording",
+      "args": "--audio clip.wav --prompt \"Which instruments do you hear?\"",
+      "note": "Use a 16 kHz mono WAV recording."
+    }
+  ]
+}

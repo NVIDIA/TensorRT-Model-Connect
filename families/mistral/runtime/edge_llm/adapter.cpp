@@ -249,7 +249,7 @@ ITask* create(const BundleReader& bundle) {
     const auto& revision = marker.at("edge_revision");
     // External 0.12 SDK packages attest the release, not a Git checkout.
     const bool compatible =
-        marker.at("edge_release") == "0.12.0" && (revision.is_null() || revision == kRevision);
+        marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
     if (marker.at("version") != 1 || !compatible ||
         marker.at("max_sequence_length").get<int>() <= 1 ||
         marker.at("max_input_length").get<int>() <= 0 ||

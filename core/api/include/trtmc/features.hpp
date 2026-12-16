@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "trtmc/audio.hpp"
 #include "trtmc/core.hpp"
 #include "trtmc/features.h"
 #include "trtmc/image.hpp"
@@ -26,6 +27,11 @@ using FeatureToken = trtmc_feature_token_v1;
 using ImageFeatureToken = trtmc_image_feature_token_v1;
 using VideoFeatureToken = trtmc_video_feature_token_v1;
 using SpatialFeatureMapView = trtmc_spatial_feature_map_v1;
+
+struct TextVideoToRelevanceRequest {
+    VideoInput video;
+    std::vector<std::string> candidates;
+};
 
 struct TextQueryDocumentsToRelevanceRequest {
     std::string query;
@@ -71,6 +77,21 @@ struct TextPairToPretrainingRelationScoresRequest {
     std::string first;
     std::string second;
 };
+using EntityByteSpan = trtmc_entity_byte_span_v1;
+struct TextEntityPairToRelationScoresRequest {
+    std::string text;
+    EntityByteSpan subject, object;
+};
+struct TextRegionFeaturesToPretrainingScoresRequest {
+    Span<const int64_t> token_ids;
+    Span<const uint8_t> text_attention_mask;
+    Span<const int64_t> text_segment_ids;
+    FloatMatrixView region_features;
+    Span<const uint8_t> region_attention_mask;
+    Span<const int64_t> region_segment_ids;
+    Span<const int64_t> alignment;
+    uint64_t alignment_columns{0};
+};
 struct TextToReplacedTokenScoresRequest {
     TextSource text;
 };
@@ -98,6 +119,9 @@ struct ImageToPooledFeaturesRequest {
 };
 struct ImageToEmbeddingRequest {
     ImageInput image;
+};
+struct AudioToSpeakerEmbeddingRequest {
+    AudioView audio;
 };
 struct ImageTextToEmbeddingRequest {
     ImageInput image;
@@ -203,6 +227,31 @@ class VocabularyScoresResult : public detail::FeatureResultOwner<trtmc_vocabular
         return {view_.positions, static_cast<std::size_t>(view_.position_count)};
     }
     std::string_view vocabulary_id() const { return detail::string_view(view_.vocabulary_id); }
+};
+
+class RegionPretrainingScoresResult
+    : public detail::FeatureResultOwner<trtmc_region_pretraining_scores_view_v1> {
+  public:
+    using FeatureResultOwner::FeatureResultOwner;
+    FloatMatrixView token_logits() const noexcept {
+        return detail::feature_matrix(view_.token_logits);
+    }
+    Span<const float> relation_scores() const noexcept {
+        const auto& relation = view_.relation_scores;
+        return {relation.scores, static_cast<std::size_t>(relation.count)};
+    }
+    std::vector<std::string_view> relation_labels() const {
+        const auto& labels = view_.relation_scores.labels;
+        std::vector<std::string_view> names;
+        names.reserve(static_cast<std::size_t>(labels.size));
+        for (std::uint64_t i = 0; i < labels.size; ++i)
+            names.push_back(detail::string_view(labels.data[i]));
+        return names;
+    }
+    std::uint32_t relation_score_kind() const noexcept { return view_.relation_scores.kind; }
+    std::string_view relation_vocabulary_id() const {
+        return detail::string_view(view_.relation_scores.vocabulary_id);
+    }
 };
 
 struct RankedTokenCandidate {
@@ -387,6 +436,54 @@ class DocumentRelevanceResult
     uint32_t kind() const noexcept { return view_.kind; }
 };
 
+class VideoRelevanceResult : public detail::FeatureResultOwner<trtmc_f32_view> {
+  public:
+    using FeatureResultOwner::FeatureResultOwner;
+    Span<const float> scores() const noexcept {
+        return {view_.data, static_cast<std::size_t>(view_.size)};
+    }
+};
+
+class TextVideoToRelevance {
+  public:
+    static constexpr std::string_view kTask = TRTMC_TASK_TEXT_VIDEO_TO_RELEVANCE;
+    static constexpr uint32_t kMajor = 1, kMinor = 0;
+    static void validate_table(const trtmc_api_header* table) {
+        if (!table || table->major != kMajor || table->minor != kMinor ||
+            table->byte_size < sizeof(trtmc_text_video_to_relevance_api_v1))
+            throw Error(TRTMC_VERSION_MISMATCH, "incompatible video relevance Task table");
+    }
+    std::vector<ConfigField> config_fields() const {
+        return detail::config_fields(state_, kTask, kMajor, kMinor);
+    }
+    VideoRelevanceResult run(const TextVideoToRelevanceRequest& input,
+                             const Config& config = {}) const {
+        detail::VideoWireInputs backing;
+        const trtmc_text_video_to_relevance_request_v1 request{backing.video(input.video),
+                                                               backing.strings(input.candidates)};
+        const auto entries = config.c_entries();
+        const auto options = entries.view();
+        trtmc_result* raw = nullptr;
+        trtmc_error* error = nullptr;
+        auto status = api_->run(state_->handle, &request, &options, &raw, &error);
+        VideoRelevanceResult result(state_, raw);
+        detail::check(state_->api, status, error);
+        error = nullptr;
+        status = api_->result_view(raw, &result.wire_view(), &error);
+        detail::check(state_->api, status, error);
+        return result;
+    }
+
+  private:
+    friend class Model;
+    TextVideoToRelevance(std::shared_ptr<detail::ModelState> state,
+                         const trtmc_api_header* table) noexcept
+        : state_(std::move(state)),
+          api_(reinterpret_cast<const trtmc_text_video_to_relevance_api_v1*>(table)) {}
+    std::shared_ptr<detail::ModelState> state_;
+    const trtmc_text_video_to_relevance_api_v1* api_;
+};
+
 class TextQueryDocumentsToRelevance {
   public:
     static constexpr std::string_view kTask = TRTMC_TASK_TEXT_QUERY_DOCUMENTS_TO_RELEVANCE;
@@ -472,6 +569,17 @@ inline trtmc_text_pair_to_pretraining_relation_scores_request_v1
 feature_request(const TextPairToPretrainingRelationScoresRequest& input) {
     return {c_string(input.first), c_string(input.second)};
 }
+inline trtmc_text_region_features_to_pretraining_scores_request_v1
+feature_request(const TextRegionFeaturesToPretrainingScoresRequest& input) {
+    return {{input.token_ids.data(), input.token_ids.size()},
+            {input.text_attention_mask.data(), input.text_attention_mask.size()},
+            {input.text_segment_ids.data(), input.text_segment_ids.size()},
+            input.region_features.c_view(),
+            {input.region_attention_mask.data(), input.region_attention_mask.size()},
+            {input.region_segment_ids.data(), input.region_segment_ids.size()},
+            {input.alignment.data(), input.alignment.size()},
+            input.alignment_columns};
+}
 inline trtmc_text_to_replaced_token_scores_request_v1
 feature_request(const TextToReplacedTokenScoresRequest& input) {
     return {wire_text_source(input.text)};
@@ -502,6 +610,10 @@ feature_request(const ImageToPooledFeaturesRequest& input) {
 }
 inline trtmc_image_to_embedding_request_v1 feature_request(const ImageToEmbeddingRequest& input) {
     return {input.image.wire};
+}
+inline trtmc_audio_to_speaker_embedding_request_v1
+feature_request(const AudioToSpeakerEmbeddingRequest& input) {
+    return {c_audio(input.audio)};
 }
 inline trtmc_image_text_to_embedding_request_v1
 feature_request(const ImageTextToEmbeddingRequest& input) {
@@ -535,6 +647,10 @@ feature_request(const ImageToClassScoresRequest& input) {
 
 // The template only repeats ownership and C-table invocation. Each trait below
 // fixes a distinct request, result, interface ID and table; no runtime type guessing.
+inline auto feature_request(const TextEntityPairToRelationScoresRequest& input) {
+    return trtmc_text_entity_pair_to_relation_scores_request_v1{c_string(input.text), input.subject,
+                                                                input.object};
+}
 template <class Traits>
 class FeatureTask {
   public:
@@ -621,6 +737,18 @@ struct TextPairToPretrainingRelationScoresTraits {
     using Result = LabelScoresResult;
     using Table = trtmc_text_pair_to_pretraining_relation_scores_api_v1;
 };
+struct TextRegionFeaturesToPretrainingScoresTraits {
+    static constexpr std::string_view kTask = TRTMC_TASK_TEXT_REGION_FEATURES_TO_PRETRAINING_SCORES;
+    using Request = TextRegionFeaturesToPretrainingScoresRequest;
+    using Result = RegionPretrainingScoresResult;
+    using Table = trtmc_text_region_features_to_pretraining_scores_api_v1;
+};
+struct TextEntityPairToRelationScoresTraits {
+    static constexpr std::string_view kTask = TRTMC_TASK_TEXT_ENTITY_PAIR_TO_RELATION_SCORES;
+    using Request = TextEntityPairToRelationScoresRequest;
+    using Result = LabelScoresResult;
+    using Table = trtmc_text_entity_pair_to_relation_scores_api_v1;
+};
 struct TextToReplacedTokenScoresTraits {
     static constexpr std::string_view kTask = TRTMC_TASK_TEXT_TO_REPLACED_TOKEN_SCORES;
     using Request = TextToReplacedTokenScoresRequest;
@@ -656,6 +784,12 @@ struct ImageToEmbeddingTraits {
     using Request = ImageToEmbeddingRequest;
     using Result = SemanticEmbeddingResult;
     using Table = trtmc_image_to_embedding_api_v1;
+};
+struct AudioToSpeakerEmbeddingTraits {
+    static constexpr std::string_view kTask = TRTMC_TASK_AUDIO_TO_SPEAKER_EMBEDDING;
+    using Request = AudioToSpeakerEmbeddingRequest;
+    using Result = SemanticEmbeddingResult;
+    using Table = trtmc_audio_to_speaker_embedding_api_v1;
 };
 struct ImageTextToEmbeddingTraits {
     static constexpr std::string_view kTask = TRTMC_TASK_IMAGE_TEXT_TO_EMBEDDING;
@@ -711,6 +845,10 @@ using TitleBodyToEmbedding = detail::FeatureTask<detail::TitleBodyToEmbeddingTra
 using MaskedTextToTokenScores = detail::FeatureTask<detail::MaskedTextToTokenScoresTraits>;
 using TextPairToPretrainingRelationScores =
     detail::FeatureTask<detail::TextPairToPretrainingRelationScoresTraits>;
+using TextRegionFeaturesToPretrainingScores =
+    detail::FeatureTask<detail::TextRegionFeaturesToPretrainingScoresTraits>;
+using TextEntityPairToRelationScores =
+    detail::FeatureTask<detail::TextEntityPairToRelationScoresTraits>;
 using TextToReplacedTokenScores = detail::FeatureTask<detail::TextToReplacedTokenScoresTraits>;
 using TextPredictionPositionsToTokenScores =
     detail::FeatureTask<detail::TextPredictionPositionsToTokenScoresTraits>;
@@ -718,6 +856,7 @@ using ImageToTokenFeatures = detail::FeatureTask<detail::ImageToTokenFeaturesTra
 using ImageToSpatialFeatures = detail::FeatureTask<detail::ImageToSpatialFeaturesTraits>;
 using ImageToPooledFeatures = detail::FeatureTask<detail::ImageToPooledFeaturesTraits>;
 using ImageToEmbedding = detail::FeatureTask<detail::ImageToEmbeddingTraits>;
+using AudioToSpeakerEmbedding = detail::FeatureTask<detail::AudioToSpeakerEmbeddingTraits>;
 using ImageTextToEmbedding = detail::FeatureTask<detail::ImageTextToEmbeddingTraits>;
 using PointsToEmbedding = detail::FeatureTask<detail::PointsToEmbeddingTraits>;
 using TextPairToRelevance = detail::FeatureTask<detail::TextPairToRelevanceTraits>;

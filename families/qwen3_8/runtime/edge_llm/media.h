@@ -15,6 +15,7 @@
 namespace trtmc::qwen3_8::edge_llm {
 namespace api = trtmc::internal;
 namespace edge = trt_edgellm::rt;
+using EdgeDataType = decltype(edge::Tensor{}.getDataType());
 
 /// These defaults match the legacy text API; media requires the provider template.
 inline Span<const api::ConfigField> fields(bool media) {
@@ -23,6 +24,9 @@ inline Span<const api::ConfigField> fields(bool media) {
         {"temperature", api::ConfigKind::F64, 1.0, "Sampling temperature"},
         {"top_k", api::ConfigKind::I64, std::int64_t{1}, "Top-k sampling"},
         {"top_p", api::ConfigKind::F64, 1.0, "Nucleus sampling"},
+#ifdef TRTMC_QWEN38_EDGE_0121
+        {"repetition_penalty", api::ConfigKind::F64, 1.0, "Penalty for repeated tokens"},
+#endif
         {"seed", api::ConfigKind::I64, std::int64_t{-1}, "Sampling seed; -1 leaves it unspecified"},
         {"use_chat_template", api::ConfigKind::Bool, false,
          "Apply the checkpoint provider template"},
@@ -58,6 +62,9 @@ inline TextGenerationConfig generation_config(api::ConfigView supplied, bool med
     config.seed = integer("seed", -1);
     config.temperature = *api::config_get<double>(supplied, schema, "temperature");
     config.top_p = *api::config_get<double>(supplied, schema, "top_p");
+#ifdef TRTMC_QWEN38_EDGE_0121
+    config.repetition_penalty = *api::config_get<double>(supplied, schema, "repetition_penalty");
+#endif
     config.use_chat_template = *api::config_get<bool>(supplied, schema, "use_chat_template");
     config.enable_thinking = *api::config_get<bool>(supplied, schema, "enable_thinking");
     if (media && !config.use_chat_template)
@@ -78,7 +85,7 @@ inline edge::imageUtils::ImageData image_buffer(const api::ImageView& image) {
         throw std::invalid_argument("Qwen3.8 RGB storage does not match its dimensions");
     const auto count = static_cast<std::size_t>(pixels * 3);
     edge::Tensor tensor({1, image.height, image.width, 3}, edge::DeviceType::kCPU,
-                        nvinfer1::DataType::kUINT8);
+                        EdgeDataType::kUINT8);
     auto* out = tensor.dataPointer<std::uint8_t>();
     if (image.format == api::ImageFormat::UInt8) {
         std::memcpy(out, image.data, count);
@@ -110,7 +117,7 @@ inline edge::imageUtils::ImageData video_buffer(const api::VideoView& video) {
     if (count > static_cast<std::size_t>(INT64_MAX) / stride)
         throw std::invalid_argument("Qwen3.8 video dimensions overflow");
     edge::Tensor tensor({static_cast<int64_t>(count), first.height, first.width, 3},
-                        edge::DeviceType::kCPU, nvinfer1::DataType::kUINT8);
+                        edge::DeviceType::kCPU, EdgeDataType::kUINT8);
     auto* output = tensor.dataPointer<std::uint8_t>();
     std::memcpy(output, first.data(), stride);
     for (std::size_t i = 1; i < count; ++i) {

@@ -9,11 +9,16 @@
 #include "families/deepseek_v2/runtime/pipeline.h"
 #include "families/deepseek_v2/runtime/plugin_helpers.h"
 #include "families/deepseek_v2/runtime/tensor_names.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/family_factory.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -21,6 +26,13 @@
 namespace trtmc::deepseek_v2 {
 
 namespace {
+
+using internal::ITextContinuation;
+
+const internal::ConfigField kContinuationFields[] = {
+    {"max_new_tokens", internal::ConfigKind::I64, std::nullopt,
+     "Maximum greedy continuation length"},
+};
 
 struct RuntimeConfig {
     std::int32_t hidden_size;
@@ -37,6 +49,7 @@ struct RuntimeConfig {
     std::string tensor_parallel_mode;
     std::string precision;
     std::string decoder_engine_layout;
+    std::vector<std::int32_t> additional_eos;
 };
 
 template <typename T>
@@ -62,7 +75,23 @@ std::int32_t require_eos_token(const nlohmann::json& json) {
     throw std::runtime_error("deepseek_v2 runtime.json has invalid 'eos_token_id'");
 }
 
-RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
+std::vector<std::int32_t> additional_eos_tokens(const nlohmann::json& eos,
+                                                std::int32_t vocabulary) {
+    std::vector<std::int32_t> ids;
+    if (!eos.is_array())
+        return ids;
+    for (std::size_t index = 1; index < eos.size(); ++index) {
+        if (!eos[index].is_number_integer())
+            throw std::runtime_error("GLM continuation requires integer EOS IDs");
+        const auto id = eos[index].get<std::int64_t>();
+        if (id < 0 || id >= vocabulary)
+            throw std::runtime_error("GLM EOS ID is outside the vocabulary");
+        ids.push_back(static_cast<std::int32_t>(id));
+    }
+    return ids;
+}
+
+RuntimeConfig parse_runtime_config(const BundleReader& bundle, bool continuation) {
     const std::string text = require_text_section(bundle, "runtime.json");
     nlohmann::json json;
     try {
@@ -90,6 +119,7 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         require_value<std::string>(json, "tensor_parallel_mode"),
         require_value<std::string>(json, "precision"),
         require_value<std::string>(json, "decoder_engine_layout"),
+        {},
     };
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 || config.vocab_size <= 0 ||
@@ -112,6 +142,13 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         config.tensor_parallel_size > 1 ? "tensor_parallel" : "single";
     if (config.tensor_parallel_mode != expected_mode)
         throw std::runtime_error("deepseek_v2 runtime.json has inconsistent tensor_parallel_mode");
+    if (continuation) {
+        if (config.decoder_engine_layout != "single" || config.precision != "bf16")
+            throw std::runtime_error("GLM continuation requires a single BF16 decoder");
+        if (config.eos_token_id < 0 || config.eos_token_id >= config.vocab_size)
+            throw std::runtime_error("GLM EOS ID is outside the vocabulary");
+        config.additional_eos = additional_eos_tokens(json.at("eos_token_id"), config.vocab_size);
+    }
     return config;
 }
 
@@ -148,13 +185,15 @@ struct DecoderModules {
     std::shared_ptr<void> distributed_owner;
 };
 
-DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& config) {
+DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& config,
+                            bool stream_weights) {
     DistributedRuntimeGroup group = initialize_tensor_parallel_group(config.tensor_parallel_size);
     DecoderModules modules;
     modules.distributed_owner = group.owner;
     if (config.decoder_engine_layout == "single") {
-        modules.decode = load_engine(
-            context.backend, require_section(context.reader, "engine.plan"), "deepseek_v2 decoder");
+        modules.decode =
+            load_engine(context.backend, require_section(context.reader, "engine.plan"),
+                        "deepseek_v2 decoder", stream_weights);
         return modules;
     }
     if (config.decoder_engine_layout == "split") {
@@ -185,11 +224,64 @@ DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& c
     return modules;
 }
 
+class Continuation final : public internal::IModel, public ITextContinuation {
+  public:
+    Continuation(std::unique_ptr<DeepseekV2TextGenerationPipeline> pipeline,
+                 std::shared_ptr<ITokenizer> tokenizer, std::int32_t capacity,
+                 std::int32_t vocabulary)
+        : pipeline_(std::move(pipeline)), tokenizer_(std::move(tokenizer)), capacity_(capacity),
+          vocabulary_(vocabulary) {}
+
+    const char* task() const noexcept override { return ITextContinuation::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<ITextContinuation>(*this, kContinuationFields)};
+    }
+
+    TextResult run(const internal::TextContinuationRequest& request,
+                   internal::ConfigView config) override {
+        internal::validate_config(kContinuationFields, config);
+        const auto maximum =
+            internal::config_get<std::int64_t>(config, kContinuationFields, "max_new_tokens");
+        const std::lock_guard lock(mutex_);
+        auto ids = prefix_ids(request.prefix);
+        if (ids.empty() || ids.size() > static_cast<std::size_t>(capacity_))
+            throw std::invalid_argument("GLM requires a non-empty prefix within the context limit");
+        const auto remaining = capacity_ - static_cast<std::int32_t>(ids.size());
+        if (maximum && (*maximum < 0 || *maximum > remaining))
+            throw internal::ConfigError("GLM max_new_tokens must fit the remaining context");
+        TextGenerationConfig generation;
+        generation.max_new_tokens =
+            static_cast<std::int32_t>(maximum.value_or(std::min(32, remaining)));
+        return pipeline_->generate_text_ids(ids, generation);
+    }
+
+  private:
+    std::vector<std::int32_t> prefix_ids(const internal::TextSource& prefix) const {
+        if (const auto* text = std::get_if<std::string_view>(&prefix))
+            return tokenizer_->encode(std::string(*text));
+        const auto ids = std::get<Span<const std::int32_t>>(prefix);
+        if (ids.empty() || !ids.data() || ids.size() > static_cast<std::size_t>(capacity_))
+            throw std::invalid_argument("GLM token prefix must fit the context limit");
+        for (const auto id : ids) {
+            if (id < 0 || id >= vocabulary_)
+                throw std::invalid_argument("GLM token prefix contains an invalid ID");
+        }
+        return {ids.begin(), ids.end()};
+    }
+
+    std::unique_ptr<DeepseekV2TextGenerationPipeline> pipeline_;
+    std::shared_ptr<ITokenizer> tokenizer_;
+    std::int32_t capacity_;
+    std::int32_t vocabulary_;
+    std::mutex mutex_;
+};
+
 } // namespace
 
 ITask* create(const FamilyContext& context) {
-    const RuntimeConfig config = parse_runtime_config(context.reader);
-    DecoderModules modules = load_modules(context, config);
+    const bool stream_weights = context.reader.info().task == ITextContinuation::kTask;
+    const RuntimeConfig config = parse_runtime_config(context.reader, stream_weights);
+    DecoderModules modules = load_modules(context, config, stream_weights);
     const cudaStream_t stream = modules.decode->stream();
     const std::int32_t kv_dim =
         rank_local_kv_dim(config.num_key_value_heads, config.head_dim, config.tensor_parallel_size);
@@ -203,15 +295,21 @@ ITask* create(const FamilyContext& context) {
     text_config.vocab_size = config.vocab_size;
     text_config.id_bos = config.bos_token_id;
     text_config.id_eos = config.eos_token_id;
+    text_config.additional_eos = config.additional_eos;
+    text_config.enable_cuda_graph = !stream_weights;
     text_config.chat_template_format =
         deepseek_v2_detect_chat_template_format(chat_template(context.reader));
     text_config.prefill_max_length = config.max_cache_length;
     text_config.num_layers = config.num_layers;
 
-    return new DeepseekV2TextGenerationPipeline(
-        std::move(modules.decode), std::move(state), std::move(text_config),
-        create_tokenizer(context.reader), std::move(modules.prefill),
-        std::move(modules.distributed_owner));
+    auto tokenizer = create_tokenizer(context.reader);
+    auto pipeline = std::make_unique<DeepseekV2TextGenerationPipeline>(
+        std::move(modules.decode), std::move(state), std::move(text_config), tokenizer,
+        std::move(modules.prefill), std::move(modules.distributed_owner));
+    if (stream_weights)
+        return new Continuation(std::move(pipeline), std::move(tokenizer), config.max_cache_length,
+                                config.vocab_size);
+    return pipeline.release();
 }
 
 } // namespace trtmc::deepseek_v2

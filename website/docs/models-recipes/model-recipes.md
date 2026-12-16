@@ -1,10 +1,13 @@
 ---
 title: Model Recipes
+description: Browse tasks and find checkpoint recipes, command options, and API references.
+hide_title: true
+hide_table_of_contents: true
+displayed_sidebar: null
+pagination_prev: null
+pagination_next: null
 ---
 
-import ModelRecipeTaskIndex from '@site/src/components/ModelRecipes';
+import ModelRecipes from '@site/src/components/ModelRecipes';
 
-Recipes are discovered directly from `families/*/tests/manifests/*.json`.
-There is no central family registry or support matrix.
-
-<ModelRecipeTaskIndex />
+<ModelRecipes />

@@ -1,0 +1,2 @@
+# Required for bfloat16 checkpoint loading through safetensors.torch.
+torch

@@ -106,11 +106,13 @@ def test_unsupported_media_roles_and_row_overrides_rejected(dataset):
     ("0.11.0", EDGE_REVISIONS["0.11.0"]),
     ("0.12.0", EDGE_REVISIONS["0.12.0"]),
     ("0.12.0", None),
+    ("0.12.1", EDGE_REVISIONS["0.12.1"]),
+    ("0.12.1", None),
 ])
 def test_complete_public_output_keeps_full_scorer_denominator(dataset, public_report, release, revision):
     for row, text in zip(public_report["results"], ("", " ", "\n\n")):
         row["text"] = text
-    if release == "0.12.0":
+    if release in {"0.12.0", "0.12.1"}:
         public_report["edge_release"] = release
         with pytest.raises(ValueError, match="public Edge"):
             checked_predictions(dataset, public_report, "public", release=release)

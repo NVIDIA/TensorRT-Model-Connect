@@ -23,6 +23,7 @@ from tensorrt_model_connect.build import (
 _RELEASES = {
     "0.11.0": (1, "revision", "95515c2f87fba8982db5a519f9022277667b3cc9", "experimental.builder.cli"),
     "0.12.0": (2, "release_revision", "513dcd18291e587c80928911a480761352f3c2d8", "tensorrt_edgellm.builder.cli"),
+    "0.12.1": (2, "release_revision", "23aa9e4da4a549f15cf0357e0ab1b1d26071132e", "tensorrt_edgellm.builder.cli"),
 }
 
 
@@ -99,7 +100,7 @@ def installed_package(target: dict, *, onnx: bool = False, packed: bool = False)
         if release is None or package.get("schema_version") != release[0]:
             raise ValueError(f"Unsupported Edge package release or schema: {manifest}")
         revision_key, pinned = release[1:3]
-        allowed = (pinned, None) if package["version"] == "0.12.0" else (pinned,)
+        allowed = (pinned, None) if release[0] == 2 else (pinned,)
         if revision_key not in package or package[revision_key] not in allowed:
             raise ValueError(f"Unsupported Edge package source revision: {manifest}")
         if package.get("arch") != target["arch"]:
@@ -164,7 +165,7 @@ def builder_python(
         imports += "from importlib.util import find_spec; assert find_spec('torch') is not None; "
     interpreter = sys.executable if requested is None else str(requested)
     pin_check = ("from importlib.metadata import version; assert version('transformers') == '5.17.0'; "
-                 if version == "0.12.0" else "")
+                 if _RELEASES[version][0] == 2 else "")
     try:
         if not Path(interpreter).is_absolute() or not Path(interpreter).is_file():
             raise ValueError("Edge builder Python must be an existing absolute interpreter path")
@@ -201,9 +202,15 @@ def builder_python(
 def component_weight_formats(model_dir: Path, raw: dict) -> dict:
     """Resolve actual component layouts without overriding unknown quantized weights.
 
-    Vision must be original; the decoder may use the documented nested AWQ format.
-    Global sidecars affect both components in pinned Edge and are not admitted.
+    Vision remains original; the decoder can be dense, group128 AWQ, or
+    a ModelOpt language-only FP8 checkpoint with explicit component exclusions.
     """
+    from ..checkpoint_mapper import is_group128_awq
+    from ..quantization import is_prepared_modelopt, validate_prepared_fp8_format
+
+    if is_prepared_modelopt(raw):
+        validate_prepared_fp8_format(model_dir, raw)
+        return {"llm": "fp8", "visual": "fp16"}
     if any(
         (model_dir / name).exists()
         for name in ("hf_quant_config.json", "quantize_config.json", "quant_config.json")
@@ -216,14 +223,7 @@ def component_weight_formats(model_dir: Path, raw: dict) -> dict:
     quant = text.get("quantization_config")
     if quant is None or quant == {}:
         return {"llm": "fp16", "visual": "fp16"}
-    if (
-        isinstance(quant, dict)
-        and quant.get("quant_method") == "awq"
-        and quant.get("bits") == 4
-        and quant.get("group_size") == 128
-        and quant.get("version", "").lower() == "gemm"
-        and quant.get("zero_point") is True
-    ):
+    if is_group128_awq(quant):
         return {"llm": "int4_awq", "visual": "fp16"}
     raise ValueError("InternVL Edge requires original or documented group128 AWQ decoder weights")
 
@@ -306,12 +306,14 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path) -> 
     # Keep model-specific flow selection here, outside shared build mechanics.
     weight_format = request_weight_format(request, raw)
     nested_qwen3 = config.get("model_type") == "qwen3"
-    package = installed_package(target, onnx=nested_qwen3, packed=weight_format == "int4_awq")
+    package = installed_package(target, onnx=nested_qwen3 or weight_format == "fp8", packed=weight_format == "int4_awq")
     release = package["version"]
-    modern = release == "0.12.0"
+    modern = _RELEASES[release][0] == 2
+    if weight_format == "fp8" and release != "0.12.1":
+        raise UnavailableEdgeConfiguration("Prepared InternVL language FP8 requires Edge 0.12.1")
     requested_python = getattr(request, "edge_builder_python", None)
     plugin_version = int4_plugin_version(request, config, target, weight_format, modern=modern)
-    onnx_flow = nested_qwen3 or (not modern and weight_format == "int4_awq")
+    onnx_flow = nested_qwen3 or weight_format == "fp8" or (not modern and weight_format == "int4_awq")
     # The minimal SDK registers the V2 plugin but does not compile its INT4 kernels.
     if weight_format == "int4_awq" and not package.get("all_native_kernels"):
         raise UnavailableEdgeConfiguration(
@@ -355,46 +357,62 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path) -> 
     engine = staging / "edge_llm/engine"
     if onnx_flow:
         onnx = staging / "onnx"
-        commands = [
-            [
-                builder_python(package, target, requested_python, onnx=True),
-                "-I",
-                "-m",
-                "tensorrt_edgellm.onnx.cli" if modern else "tensorrt_edgellm.scripts.export",
-                str(checkpoint_input),
-                str(onnx),
-                "--dtype",
-                "float16",
-                "--externalize-weights",
-                "all",
-            ],
-            [
-                package["onnx_builder"],
-                "--onnxDir",
-                str(onnx / "llm"),
-                "--engineDir",
-                str(engine),
-                "--maxBatchSize",
-                "1",
-                "--maxInputLen",
-                str(limit),
-                "--maxKVCacheCapacity",
-                str(limit),
-            ],
-            [
-                package["visual_builder" if modern else "onnx_visual_builder"],
-                "--onnxDir",
-                str(onnx / "visual"),
-                "--engineDir",
-                str(engine / "visual"),
-                "--minImageTokens",
-                str(min_image_tokens),
-                "--maxImageTokens",
-                str(max_image_tokens),
-                "--maxImageTokensPerImage",
-                str(per_image_tokens),
-            ],
-        ]
+        interpreter = builder_python(package, target, requested_python, onnx=True)
+        if release == "0.12.1":
+            # A self-contained ONNX bundle owns its weights. Both C++ builders
+            # take the same base directory; visual_build appends visual/ itself.
+            commands = [
+                [interpreter, "-I", "-c", "from tensorrt_edgellm.cli import main; main()",
+                 "export", str(checkpoint_input), str(onnx), "--dtype", "float16"],
+                [package["onnx_builder"], "--onnx-dir", str(onnx / "llm"),
+                 "--engine-dir", str(engine), "--max-batch-size", "1",
+                 "--max-input-len", str(limit), "--max-kv-cache-capacity", str(limit)],
+                [package["visual_builder"], "--onnx-dir", str(onnx / "visual"),
+                 "--engine-dir", str(engine), "--min-image-tokens", str(min_image_tokens),
+                 "--max-image-tokens", str(max_image_tokens),
+                 "--max-image-tokens-per-image", str(per_image_tokens)],
+            ]
+        else:
+            commands = [
+                [
+                    interpreter,
+                    "-I",
+                    "-m",
+                    "tensorrt_edgellm.onnx.cli" if modern else "tensorrt_edgellm.scripts.export",
+                    str(checkpoint_input),
+                    str(onnx),
+                    "--dtype",
+                    "float16",
+                    "--externalize-weights",
+                    "all",
+                ],
+                [
+                    package["onnx_builder"],
+                    "--onnxDir",
+                    str(onnx / "llm"),
+                    "--engineDir",
+                    str(engine),
+                    "--maxBatchSize",
+                    "1",
+                    "--maxInputLen",
+                    str(limit),
+                    "--maxKVCacheCapacity",
+                    str(limit),
+                ],
+                [
+                    package["visual_builder" if modern else "onnx_visual_builder"],
+                    "--onnxDir",
+                    str(onnx / "visual"),
+                    "--engineDir",
+                    str(engine / "visual"),
+                    "--minImageTokens",
+                    str(min_image_tokens),
+                    "--maxImageTokens",
+                    str(max_image_tokens),
+                    "--maxImageTokensPerImage",
+                    str(per_image_tokens),
+                ],
+            ]
         if plugin_version is not None:
             commands[0].extend(["--int4-gemm-plugin-version", str(plugin_version)])
     else:

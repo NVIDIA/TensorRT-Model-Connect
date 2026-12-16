@@ -6,16 +6,24 @@
 
 #include "families/nemotron_h/runtime/edge_llm/request.h"
 #include "families/nemotron_h/runtime/edge_llm/tokenizer.h"
+#include "trtmc/internal/config.h"
 
 #include <NvInferRuntime.h>
 #include <algorithm>
 #include <cstdlib>
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
+#ifdef TRTMC_NEMOTRON_H_EDGE_012
+#include <tensorrt_edgellm/common/trtInterop.h>
+#include <tensorrt_edgellm/runtime/llmInferenceRuntime.h>
+#include <tensorrt_edgellm/runtime/modelArtifacts.h>
+#include <tensorrt_edgellm/runtime/streaming.h>
+#else
 #include <edgellm/cpp/common/logger.h>
 #include <edgellm/cpp/runtime/llmInferenceRuntime.h>
 #include <edgellm/cpp/runtime/modelArtifacts.h>
 #include <edgellm/cpp/runtime/streaming.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -163,7 +171,12 @@ std::unique_ptr<void, CloseLibrary> load_plugin() {
                                  std::string(dlerror()));
     using Initialize = bool (*)(void*, const char*);
     auto initialize = reinterpret_cast<Initialize>(dlsym(plugin.get(), "initEdgellmPlugins"));
-    if (!initialize || !initialize(static_cast<nvinfer1::ILogger*>(&trt_edgellm::gLogger), ""))
+#ifdef TRTMC_NEMOTRON_H_EDGE_012
+    auto* logger = static_cast<nvinfer1::ILogger*>(&trt_edgellm::TrtLogger::instance());
+#else
+    auto* logger = static_cast<nvinfer1::ILogger*>(&trt_edgellm::gLogger);
+#endif
+    if (!initialize || !initialize(logger, ""))
         throw std::runtime_error("Cannot initialize Nemotron-H Edge plugin");
     return plugin;
 }
@@ -199,10 +212,16 @@ drafting_config(const nlohmann::json& marker) {
     if (variant == "autoregressive")
         return std::nullopt;
     trt_edgellm::rt::SpecDecodeDraftingConfig config{};
+#ifdef TRTMC_NEMOTRON_H_EDGE_012
+    config.draftTopK = marker.at("spec_draft_top_k").get<int>();
+    config.proposalTokens = marker.at("spec_proposal_tokens").get<int>();
+    config.verifyTokens = marker.at("spec_verify_size").get<int>();
+#else
     config.draftingTopK = variant == "dspark_tree" ? 4 : 1;
     config.draftingStep = 1;
     config.verifySize = variant == "dspark" ? 9 : 16;
     config.dflashBlockSize = variant == "dflash" ? 16 : 0;
+#endif
     return config;
 }
 
@@ -217,6 +236,21 @@ runtime_artifacts(const Artifacts& files, const nlohmann::json& marker, cudaStre
         marker.at("native_eos_token_ids").get<std::vector<int>>();
     return artifacts;
 }
+
+#ifdef TRTMC_NEMOTRON_H_EDGE_012
+/// Place the single-rank deployment on the caller's stream device.
+trt_edgellm::rt::DeploymentOptions
+deployment_options(const Artifacts& files, const nlohmann::json& marker, cudaStream_t stream) {
+    trt_edgellm::rt::DeploymentOptions options{};
+    int device;
+    check_cuda(cudaStreamGetDevice(stream, &device));
+    options.parallelConfig.devices = {device};
+    options.engineDir = files.engine();
+    options.checkpointDir = files.checkpoint();
+    options.draftingConfig = drafting_config(marker);
+    return options;
+}
+#endif
 
 /// Read the original source template resolved into family-owned runtime metadata.
 std::string native_chat_format(const BundleReader& bundle) {
@@ -242,16 +276,22 @@ class EdgeTask final : public ITextGeneration {
   public:
     EdgeTask(const BundleReader& bundle, const nlohmann::json& marker)
         : artifacts_(bundle, marker), native_tokenizer_(native_tokenizer(bundle)),
-          plugin_(load_plugin()),
-          runtime_(runtime_artifacts(artifacts_, marker, stream_.get()), artifacts_.engine(), "",
-                   std::unordered_map<std::string, std::string>{}, drafting_config(marker),
-                   stream_.get()),
+          plugin_(load_plugin()), runtime_(runtime_artifacts(artifacts_, marker, stream_.get()),
+#ifdef TRTMC_NEMOTRON_H_EDGE_012
+                                           deployment_options(artifacts_, marker, stream_.get()),
+#else
+                                           artifacts_.engine(), "",
+                                           std::unordered_map<std::string, std::string>{},
+                                           drafting_config(marker),
+#endif
+                                           stream_.get()),
           chat_format_(native_chat_format(bundle)),
           capacity_(marker.at("max_sequence_length").get<int>()),
           input_limit_(marker.at("max_input_length").get<int>()),
           bos_id_(marker.at("native_bos_token_id").get<int>()),
           greedy_only_(marker.value("execution_variant", "autoregressive") == "dflash" ||
-                       marker.value("execution_variant", "autoregressive") == "dspark_tree") {}
+                       marker.value("execution_variant", "autoregressive") == "dspark_tree") {
+    }
 
     std::int32_t default_max_new_tokens() const override { return kDefaultMaxNewTokens; }
 
@@ -270,7 +310,7 @@ class EdgeTask final : public ITextGeneration {
         if (count == 0)
             return {};
         if (count > static_cast<std::size_t>(input_limit_))
-            throw std::invalid_argument("Nemotron-H Edge input exceeds bundle capacity");
+            throw internal::ConfigError("Nemotron-H Edge input exceeds bundle capacity");
         std::lock_guard<std::mutex> lock(mutex_);
         validate_capacity(static_cast<int>(count), input_limit_, capacity_,
                           request.maxGenerateLength);
@@ -305,7 +345,15 @@ class EdgeTask final : public ITextGeneration {
 ITask* create(const BundleReader& bundle) {
     const auto bytes = bundle.read_section("edge_llm.json");
     const auto marker = nlohmann::json::parse(bytes.begin(), bytes.end());
-    if (marker.at("version") != 1 || marker.at("edge_revision") != kRevision ||
+    const auto& revision = marker.at("edge_revision");
+#ifdef TRTMC_NEMOTRON_H_EDGE_012
+    // An externally installed SDK attests its release, not a source checkout.
+    const bool compatible =
+        marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
+#else
+    const bool compatible = revision == kRevision;
+#endif
+    if (marker.at("version") != 1 || !compatible ||
         marker.at("max_sequence_length").get<int>() <= 1 ||
         marker.at("max_input_length").get<int>() <= 0 ||
         marker.at("max_input_length").get<int>() > marker.at("max_sequence_length").get<int>() ||
@@ -324,6 +372,14 @@ ITask* create(const BundleReader& bundle) {
           marker.value("spec_verify_size", 0) != (variant == "dspark" ? 9 : 16) ||
           marker.value("spec_draft_top_k", 0) != (variant == "dspark" ? 1 : 4))))
         throw std::runtime_error("Invalid Nemotron-H Edge execution variant");
+#ifdef TRTMC_NEMOTRON_H_EDGE_012
+    if ((variant == "dflash" &&
+         (marker.value("spec_proposal_tokens", 0) != 15 ||
+          marker.value("spec_draft_size", 0) != 16 || marker.value("spec_verify_size", 0) != 16 ||
+          marker.value("spec_draft_top_k", 0) != 1)) ||
+        (dspark && marker.value("spec_proposal_tokens", 0) != 8))
+        throw std::runtime_error("Invalid Nemotron-H Edge proposal or verification budget");
+#endif
     std::set<int> stops;
     for (const auto& id : marker.at("native_eos_token_ids")) {
         if (!id.is_number_integer() || id.get<int>() < 0 || !stops.insert(id.get<int>()).second)

@@ -1,0 +1,50 @@
+Inkling 2 Loop Model Family Notice
+
+This family targets Inkling 2 Loop checkpoints such as
+thinkingmachines/Inkling-2-Mini, which are distributed separately by Thinking
+Machines Lab, Inc. under the Apache License, Version 2.0. No checkpoint weights
+are bundled in this repository.
+
+Media test asset provenance and license terms are recorded in the repository's
+root ASSET_LICENSES.md.
+
+-------------------------------------------------------------------------------
+Third-Party Components and Algorithms
+-------------------------------------------------------------------------------
+
+1. OpenAI tiktoken (`o200k_base` pre-tokenizer regular expression)
+   Source: https://github.com/openai/tiktoken (tiktoken_ext/openai_public.py)
+   Used in:
+     - families/inkling2_loop/model.py (`_INKLING2_SPLIT_PATTERN`)
+     - families/inkling2_loop/runtime/tokenizer.cpp (`kInkling2Pattern`, and
+       `kIcuInkling2Pattern` adapted for ICU Unicode regex whitespace classes)
+     - families/inkling2_loop/tests/synthetic_checkpoint.py
+     - families/inkling2_loop/tests/cpp/test_host.cpp
+   License: MIT License
+
+   MIT License
+
+   Copyright (c) 2022 OpenAI, Shantanu Jain
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+2. SplitMix64 mixing algorithm
+   Source: https://prng.di.unimi.it/splitmix64.c (Sebastiano Vigna, 2015)
+   Used in: families/inkling2_loop/runtime/sampler.cpp
+   License: Public Domain / CC0 1.0 Universal

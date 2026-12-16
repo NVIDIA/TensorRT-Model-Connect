@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/swin2sr/reference/adapter.py
+  requirements: families/swin2sr/requirements.txt
+  precision: fp32
+request: {prompt: "", num_steps: null, guidance_scale: null, height: null, width: null}
+absolute: [super_resolution_parity]
+supplementary: []
+benchmarks:
+  super_resolution_parity:
+    suite: swin2sr-coco-61x53
+    metric: family_parity
+    letterbox: {image: [61, 53]}
+    gate:
+      checker: families.swin2sr.reference.validation:check_super_resolution_parity
+      keep_artifacts: true
+      max_sample_error: 2
+      sample_mse: 0.1
+    suite_definition:
+      suite: swin2sr-coco-61x53
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 20}
+      request: {prompt: ""}
+      fields: {image: image_path}
+performance:
+  suite: {from_benchmark: swin2sr-coco-61x53}

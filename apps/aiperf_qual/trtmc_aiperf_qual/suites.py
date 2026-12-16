@@ -313,6 +313,14 @@ def _hf_rows(name: str, meta: Any, revision: str, source: Mapping[str, Any],
     if sample_rate is not None and (isinstance(sample_rate, bool) or not isinstance(sample_rate, int)
                                     or sample_rate <= 0):
         raise ConfigError(f"audio_sample_rate must be a positive integer, not {sample_rate!r}")
+    pad_samples = source.get("pad_audio_samples")
+    if pad_samples is not None and (type(pad_samples) is not int or pad_samples <= 0):
+        raise ConfigError(f"pad_audio_samples must be a positive integer, not {pad_samples!r}")
+    max_audio_seconds = source.get("max_audio_seconds")
+    if max_audio_seconds is not None and (
+        type(max_audio_seconds) not in (float, int) or not math.isfinite(max_audio_seconds) or max_audio_seconds <= 0
+    ):
+        raise ConfigError(f"max_audio_seconds must be a positive duration, not {max_audio_seconds!r}")
     import io
 
     import datasets
@@ -336,10 +344,29 @@ def _hf_rows(name: str, meta: Any, revision: str, source: Mapping[str, Any],
     if meta.streaming:
         table = list(table)
     candidates = range(len(table))
-    if source.get("where"):  # rows whose columns equal the given values (read before any media is decoded)
+    if source.get("where"):  # rows whose columns equal the given values, or one of a list's (read before any media)
         columns = {name: (table[name] if not meta.streaming else [row[name] for row in table]) for name in source["where"]}
+        accepted = {name: value if isinstance(value, list) else [value] for name, value in source["where"].items()}
         candidates = [index for index in candidates
-                      if all(columns[name][index] == value for name, value in source["where"].items())]
+                      if all(columns[name][index] in values for name, values in accepted.items())]
+    for column, maximum in (source.get("where_max") or {}).items():
+        values = [row[column] for row in table] if meta.streaming else table[column]
+        candidates = [index for index in candidates if values[index] is not None and values[index] <= maximum]
+    if max_audio_seconds is not None or pad_samples is not None:
+        import soundfile
+
+        # Choose whole utterances before sampling, so every selected clip retains its original transcript.
+        audio_column = roles["audio"]
+        allowed = []
+        for index in candidates:
+            info = soundfile.info(io.BytesIO(table[index][audio_column]["bytes"]))
+            if max_audio_seconds is not None and info.duration > max_audio_seconds:
+                continue
+            # The resampler rounds up to a whole output sample. Compare lengths before that rounding.
+            if pad_samples is not None and info.frames * (sample_rate or info.samplerate) > pad_samples * info.samplerate:
+                continue
+            allowed.append(index)
+        candidates = allowed
     # A stratified selection reads its field (the label column) before any media are decoded.
     field = selection.get("field") if selection.get("method") in ("stratified", "seeded") else None
     column = (label_column if field == "label" else field) if field else None
@@ -365,7 +392,7 @@ def _hf_rows(name: str, meta: Any, revision: str, source: Mapping[str, Any],
         if "image" in roles:
             record["image"] = _encoded_media(row[roles["image"]], ".png", bool(source.get("lossless_images")))
         if "audio" in roles:
-            record["audio"] = _wav_media(row[roles["audio"]]["bytes"], sample_rate)
+            record["audio"] = _wav_media(row[roles["audio"]]["bytes"], sample_rate, pad_samples)
         if label_column:
             record["label"] = row[label_column]
         if source.get("label_fields"):
@@ -409,7 +436,7 @@ def _encoded_media(value: Mapping[str, Any], default_suffix: str, lossless: bool
     return {"$file": {"suffix": suffix, "b64": base64.b64encode(data).decode()}}
 
 
-def _wav_media(data: bytes, sample_rate: int | None) -> dict[str, Any]:
+def _wav_media(data: bytes, sample_rate: int | None, pad_samples: int | None = None) -> dict[str, Any]:
     """Encoded audio as a PCM16 WAV file, polyphase-resampled once to ``sample_rate`` when given: both the
     native and the TRTMC side then read the same samples instead of resampling them differently."""
     import numpy as np
@@ -422,6 +449,12 @@ def _wav_media(data: bytes, sample_rate: int | None) -> dict[str, Any]:
         divisor = math.gcd(rate, sample_rate)
         audio = np.clip(resample_poly(audio, sample_rate // divisor, rate // divisor, axis=0), -1.0, 1.0)
         rate = sample_rate
+    if pad_samples is not None:
+        # Pad with trailing silence in the output sample rate. An overlong clip has no aligned label here.
+        if len(audio) > pad_samples:
+            raise ConfigError(f"audio has {len(audio)} samples; cannot pad to {pad_samples}")
+        padding = [(0, pad_samples - len(audio)), *((0, 0) for _ in audio.shape[1:])]
+        audio = np.pad(audio, padding)
     buffer = io.BytesIO()
     soundfile.write(buffer, audio, rate, format="WAV", subtype="PCM_16")
     return {"$file": {"suffix": ".wav", "b64": base64.b64encode(buffer.getvalue()).decode()}}
@@ -521,14 +554,48 @@ def _square_crop(path: Path, cache: Path) -> Path:
     return target
 
 
+def _image_bytes(image_file: Any) -> bytes:
+    """An image field's bytes: a path, or inline ``$file`` bytes as a Hugging Face image column decodes."""
+    return (base64.b64decode(image_file["$file"]["b64"]) if isinstance(image_file, Mapping)
+            else Path(image_file).read_bytes())
+
+
+def _shorter_side(image_file: Any) -> int:
+    from PIL import Image
+
+    with Image.open(io.BytesIO(_image_bytes(image_file))) as image:
+        return min(image.size)
+
+
+def _letterbox(image_file: Any, cache: Path, width: int, height: int) -> Path:
+    """The image scaled to fit ``width`` x ``height`` with its aspect ratio kept, centered on white padding
+    (cached by content and size), for a model that reads an image only at its built size: both sides get the
+    same pixels, and no text is cut as a cover crop would cut it."""
+    from PIL import Image
+
+    data = _image_bytes(image_file)
+    digest = hashlib.sha256(data).hexdigest()[:24]
+    target = cache / "trtmc-derived" / f"{digest}-letterbox-{width}x{height}.png"
+    if not target.is_file():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with Image.open(io.BytesIO(data)) as image:
+            rgb = image.convert("RGB")
+            scale = min(width / rgb.width, height / rgb.height)
+            size = (min(width, max(1, round(rgb.width * scale))), min(height, max(1, round(rgb.height * scale))))
+            canvas = Image.new("RGB", (width, height), (255, 255, 255))
+            canvas.paste(rgb.resize(size, Image.Resampling.BICUBIC),
+                         ((width - size[0]) // 2, (height - size[1]) // 2))
+            canvas.save(target)
+    return target
+
+
 def _cover_crop(image_file: Any, cache: Path, width: int, height: int) -> Path:
     """The image (a path, or inline ``$file`` bytes as a Hugging Face image column decodes) scaled to cover
     ``width`` x ``height`` and center-cropped to it (cached by content and size), for a model that takes a
     conditioning image only at its built size: both sides get the same pixels."""
     from PIL import Image
 
-    data = (base64.b64decode(image_file["$file"]["b64"]) if isinstance(image_file, Mapping)
-            else Path(image_file).read_bytes())
+    data = _image_bytes(image_file)
     digest = hashlib.sha256(data).hexdigest()[:24]
     target = cache / "trtmc-derived" / f"{digest}-{width}x{height}.png"
     if not target.is_file():
@@ -587,16 +654,22 @@ MODEL_DEFAULT_FIELDS = ("num_steps", "num_inference_steps", "num_sampling_steps"
                         "num_frames", "video_num_frames")
 
 
-def unstated_defaults(request: Mapping[str, Any], operation: str | None = None) -> list[str]:
+def unstated_defaults(request: Mapping[str, Any], operation: str | None = None,
+                      stated: Mapping[str, Any] | None = None) -> list[str]:
     """Unresolved controls and fields required by the image/video request contract.
 
-    Text, speech and tensor operations do not inherit image-generation requirements.
+    Text, speech and tensor operations do not inherit image-generation requirements. ``stated`` is the profile's
+    configuration request (config/models ``request``): a control it sets to null is one the model takes on neither
+    side (Qwen-Image 2.1 has no guidance_scale), so no request states it and none is required to.
     """
+    absent = {field for field, value in (stated or {}).items() if value is None}
     problems = [field for field in MODEL_DEFAULT_FIELDS if request.get(field) in (-1, -1.0)]
     if operation == "generate_image":
-        required = ["num_steps", "guidance_scale", "height", "width"]
+        required = [field for field in ("num_steps", "guidance_scale", "height", "width") if field not in absent]
         if request.get("media_type") == "video":
             required.append("num_frames")
+        if all(request.get(name) not in (None, "") for name in ("min_guidance_scale", "max_guidance_scale")):
+            required.remove("guidance_scale")  # a per-frame guidance range (Stable Video Diffusion) states it
         problems += [field for field in required if request.get(field) in (None, "") and field not in problems]
         problems += [field for field in ("num_steps", "height", "width", "num_frames")
                      if field in request and (not isinstance(request[field], (int, float))
@@ -754,6 +827,17 @@ def build_suite(definition: Mapping[str, Any], environment: Environment) -> Suit
     if kind == "aiperf_public":
         records = _aiperf_public_records(source, selection)
         selection = {"method": "first", "count": len(records)}  # already selected before decoding
+    elif kind == "sacrebleu":
+        from sacrebleu import DATASETS
+
+        dataset = DATASETS[require(source, "dataset", "source")]
+        pair = require(source, "language_pair", "source")
+        reference, = dataset.get_reference_files(pair)
+        with Path(dataset.get_source_file(pair)).open(encoding="utf-8") as prompts, Path(reference).open(
+            encoding="utf-8"
+        ) as labels:
+            records = [{"id": str(index), "prompt": prompt.removesuffix("\n"), "label": label.removesuffix("\n")}
+                       for index, (prompt, label) in enumerate(zip(prompts, labels, strict=True))]
     elif kind == "hf_dataset":
         records = _hf_dataset_records(source, selection)
         selection = {"method": "first", "count": len(records)}  # already selected before decoding
@@ -785,6 +869,10 @@ def build_suite(definition: Mapping[str, Any], environment: Environment) -> Suit
     # (for example a generation's size, steps, and seed around a dataset prompt).
     base = (_catalog_testcase_records({"profile": definition["base_profile"]}, environment)[0]["request"]
             if definition.get("base_profile") else {})
+    # min_image_side ({record field: pixels}, a profile's own): images shorter on a side than its processor can
+    # encode are dropped for both sides before the selection.
+    for field, side in (definition.get("min_image_side") or {}).items():
+        records = [record for record in records if _shorter_side(record[field]) >= int(side)]
     samples = []
     chosen = select(records, selection)
     if environment.values.get("smoke"):  # one logical problem (``smoke_samples`` requests, default 1)
@@ -792,8 +880,17 @@ def build_suite(definition: Mapping[str, Any], environment: Environment) -> Suit
     for record in chosen:
         for field in source.get("square_crop", []):  # only the selected images
             record = {**record, field: str(_square_crop(Path(record[field]), Path(environment["hf_datasets_cache"])))}
+        # letterbox ({record field: [width, height]}, a profile's own): an image the bundle reads only at its
+        # built size, fitted into it on both sides.
+        for field, (width, height) in (definition.get("letterbox") or {}).items():
+            record = {**record, field: str(_letterbox(record[field], Path(environment["hf_datasets_cache"]),
+                                                      int(width), int(height)))}
         request = {**base, **(record.get("request") or {})}
-        request.update(definition.get("request") or {})
+        for field, value in (definition.get("request") or {}).items():
+            if value is None:  # a control the model takes on neither side (a null in config/models ``request``)
+                request.pop(field, None)
+            else:
+                request[field] = value
         for source_field, request_field in (definition.get("fields") or {}).items():
             request[request_field] = record[source_field] if source_field in record else _field(record, source_field)
         for field in definition.get("fit_to_request", []):  # an image at the request's width x height

@@ -1,0 +1,23 @@
+{
+  "name": "kimi-linear-48b-fp16",
+  "hf_id": "moonshotai/Kimi-Linear-48B-A3B-Instruct",
+  "hf_revision": "e1df551a447157d4658b573f9a695d57658590e9",
+  "bundle": "kimi-linear-48b-fp16.bundle",
+  "family": "kimi_linear",
+  "task": "text_continuation",
+  "precision": "fp16",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "kimi-linear-48b-fp16",
+      "premerge": true,
+      "max_new_tokens": 16,
+      "prompts": [
+        "<|im_user|>user<|im_middle|>What is the capital of Germany?<|im_end|><|im_assistant|>assistant<|im_middle|>",
+        "<|im_user|>user<|im_middle|>Complete this Python function: def add(a, b):<|im_end|><|im_assistant|>assistant<|im_middle|>"
+      ],
+      "runtime_timeout_s": 3600
+    }
+  ]
+}

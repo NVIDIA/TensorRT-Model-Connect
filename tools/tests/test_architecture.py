@@ -374,6 +374,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/builder/tensorrt_model_connect/build_cli.py",
         "core/builder/tensorrt_model_connect/byok.py",
         "core/builder/tensorrt_model_connect/bundle_writer.py",
+        "core/builder/tensorrt_model_connect/device_memory.py",
         "core/builder/tensorrt_model_connect/graph_transform.py",
         "core/builder/tensorrt_model_connect/family_cli.py",
         "core/builder/tensorrt_model_connect/model_support.py",
@@ -384,6 +385,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/builder/tests/test_bundle_reader.py",
         "core/builder/tests/test_bundle_writer.py",
         "core/builder/tests/test_byok.py",
+        "core/builder/tests/test_device_memory.py",
         "core/builder/tests/test_graph_transform.py",
         "core/builder/tests/test_family_cli.py",
         "core/builder/tests/test_model_support.py",
@@ -424,8 +426,10 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/runtime/include/trtmc/internal/model.h",
         "core/runtime/include/trtmc/internal/numeric.h",
         "core/runtime/include/trtmc/internal/perception.h",
+        "core/runtime/include/trtmc/internal/mesh.h",
         "core/runtime/include/trtmc/internal/point_cloud.h",
         "core/runtime/include/trtmc/internal/recurrent.h",
+        "core/runtime/include/trtmc/internal/ranking.h",
         "core/runtime/include/trtmc/internal/scores.h",
         "core/runtime/include/trtmc/internal/speech.h",
         "core/runtime/include/trtmc/internal/stream.h",
@@ -449,6 +453,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/runtime/tests/test_family_loader.cpp",
         "core/runtime/tests/test_internal_config.cpp",
         "core/runtime/tests/test_task_api.cpp",
+        "core/runtime/tests/test_trt_backend_without_cuda.cpp",
         "core/runtime/tests/test_trt_module_dynamic_input.cpp",
     }
     expected_api = {
@@ -457,6 +462,8 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/api/include/trtmc/core.hpp",
         "core/api/include/trtmc/image.h",
         "core/api/include/trtmc/image.hpp",
+        "core/api/include/trtmc/mesh.h",
+        "core/api/include/trtmc/mesh.hpp",
         "core/api/include/trtmc/text.h",
         "core/api/include/trtmc/text.hpp",
         "core/api/include/trtmc/trtmc.h",
@@ -474,6 +481,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "core/api/runtime/exports.map",
         "core/api/runtime/image_tasks.cpp",
         "core/api/runtime/language_internal.h",
+        "core/api/runtime/mesh.cpp",
         "core/api/runtime/scores.cpp",
         "core/api/runtime/text_runtime.cpp",
         "core/api/runtime/text_tasks.cpp",
@@ -501,7 +509,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
     for group in (
         "audio", "features", "numeric", "stream", "video", "perception",
         "language", "tracking", "speech", "action", "recurrent", "structure",
-        "point_cloud",
+        "point_cloud", "ranking",
     ):
         expected_api.update(
             {
@@ -524,6 +532,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "tools/legal_header_exceptions.toml",
         "tools/legal_headers.py",
         "tools/model_ci.py",
+        "tools/nightly_waive_list.json",
         "tools/model_benchmark.py",
         "tools/pr_metadata.py",
         "tools/test_impact.py",
@@ -553,6 +562,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "tools/tests/test_family_impact.py",
         "tools/tests/test_merge_ready_slack_alert.py",
         "tools/tests/test_new_ci.py",
+        "tools/tests/test_nightly_waive_list.py",
         "tools/tests/test_model_benchmark.py",
         "tools/tests/test_pr_metadata.py",
         "tools/tests/test_process_github_files.py",
@@ -942,6 +952,7 @@ def test_family_python_has_no_sibling_or_shared_model_imports() -> None:
             module = "families." + ".".join(relative_path.with_suffix("").parts)
             package = module if path.name == "__init__.py" else module.rsplit(".", 1)[0]
             owner_module = f"families.{family.name}"
+            is_test = "tests" in path.relative_to(family).parts
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.level:
                     relative_module = "." * node.level + (node.module or "")
@@ -958,7 +969,6 @@ def test_family_python_has_no_sibling_or_shared_model_imports() -> None:
                                 f"{relative_module}->{resolved}"
                             )
 
-                is_test = "tests" in path.relative_to(family).parts
                 modules: list[str] = []
                 if isinstance(node, ast.Import):
                     modules.extend(alias.name for alias in node.names)
@@ -1063,7 +1073,7 @@ def test_dependency_declarations_are_thin_and_family_owned() -> None:
         "serve",
         "test",
     }
-    assert 'edgellm = ["tensorrt-edgellm==0.11.0"]' in optional
+    assert 'edgellm = ["tensorrt-edgellm==0.12.1"]' in optional
 
     requirements = sorted(FAMILIES.glob("*/requirements.txt")) + sorted(
         FAMILIES.glob("*/tests/requirements.txt")

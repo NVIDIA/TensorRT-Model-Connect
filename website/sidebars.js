@@ -46,10 +46,6 @@ module.exports = {
       label: 'Models & Recipes',
       link: {type: 'doc', id: 'models-recipes/overview'},
       items: [
-        'models-recipes/cosmos3-edge-llm',
-        'models-recipes/hunyuan-edge-llm',
-        'models-recipes/mistral-edge-llm',
-        'models-recipes/nemotron-omni-edge-llm',
         {
           type: 'category',
           label: 'Model Recipes',
@@ -112,6 +108,27 @@ module.exports = {
             'tutorials/intermediate/multimodal-and-speech',
             'tutorials/intermediate/canary-decoding',
             'tutorials/intermediate/diffusion-and-time-series',
+          ],
+        },
+        {
+          type: 'category',
+          label: 'Case Studies',
+          link: {type: 'doc', id: 'tutorials/case-studies'},
+          items: [
+            'models-recipes/cosmos3-edge-llm',
+            'models-recipes/gemma-edge-llm',
+            'models-recipes/groot-isaac-libero10',
+            'models-recipes/hunyuan-edge-llm',
+            'models-recipes/internvl-edge-llm',
+            'models-recipes/llama-edge-llm',
+            'models-recipes/mistral-edge-llm',
+            'models-recipes/muse-glimmer-edge-llm',
+            'models-recipes/nemotron-bolt-edge-llm',
+            'models-recipes/nemotron-h-edge-llm',
+            'models-recipes/nemotron-omni-edge-llm',
+            'models-recipes/phi4-multimodal-edge-llm',
+            'models-recipes/pi05-edge-llm',
+            'models-recipes/qwen-flash-next-edge-llm',
           ],
         },
         {

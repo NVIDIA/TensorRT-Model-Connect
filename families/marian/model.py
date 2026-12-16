@@ -46,6 +46,7 @@ from .checkpoint_mapper import (
     _transpose_2d,
 )
 from . import graph_ops
+from .quantization import configure_fp8_build
 from .parallel import ParallelConfig, normalize_parallel_config
 
 
@@ -248,9 +249,12 @@ class _MarianModel:
         debug_layer_outputs: bool = False,
         parallel_config=None,
         precision: str = "fp32",
+        quant_ctx=None,
     ) -> bytes:
         parallel = normalize_parallel_config(parallel_config)
         if parallel.enabled:
+            if quant_ctx is not None:
+                raise NotImplementedError("Marian tensor-parallel decoder builds do not support FP8")
             if precision != "fp32":
                 raise NotImplementedError(
                     "Marian tensor-parallel decoder builds currently require fp32"
@@ -289,6 +293,7 @@ class _MarianModel:
         trt_config = builder.create_builder_config()
         trt_config.builder_optimization_level = 1
         trt_config.clear_flag(trt.BuilderFlag.TF32)
+        configure_fp8_build(trt_config, quant_ctx)
 
         token_id = network.add_input("token_id", trt.int32, (1,))
         position_id = network.add_input("position_id", trt.int32, (1,))
@@ -411,6 +416,7 @@ class _MarianModel:
                 max_cache_length=max_cache_length,
                 max_enc_seq_len=max_enc_seq_len,
                 dtype=work_np_dtype,
+                quant_ctx=quant_ctx,
             )
             hidden_state = result["hidden"]
             present_k_outputs.append(result["present_k"])
@@ -460,8 +466,11 @@ class _MarianModel:
         *,
         verbose: bool = False,
         precision: str = "fp32",
+        quant_ctx=None,
     ) -> bytes | None:
-        return _build_marian_encoder(config, weights, verbose=verbose, precision=precision)
+        return _build_marian_encoder(
+            config, weights, verbose=verbose, precision=precision, quant_ctx=quant_ctx
+        )
 
     def get_vl_config(self, config: ModelConfig) -> dict | None:
         raw = config.raw
@@ -488,7 +497,7 @@ class _MarianModel:
         }
 
 
-def _build_marian_encoder(config, weights, *, verbose=False, precision="fp32"):
+def _build_marian_encoder(config, weights, *, verbose=False, precision="fp32", quant_ctx=None):
     enc_layers = weights["_enc_layers"]
     enc_heads = weights["_enc_heads"]
     enc_ffn = weights["_enc_ffn"]
@@ -508,6 +517,7 @@ def _build_marian_encoder(config, weights, *, verbose=False, precision="fp32"):
     tc = builder.create_builder_config()
     tc.builder_optimization_level = 1
     tc.clear_flag(trt.BuilderFlag.TF32)
+    configure_fp8_build(tc, quant_ctx)
 
     input_ids = network.add_input("input_ids", trt.int32, (max_pos,))
     attention_mask = network.add_input("attention_mask", trt.float32, (max_pos,))
@@ -547,8 +557,8 @@ def _build_marian_encoder(config, weights, *, verbose=False, precision="fp32"):
 
         q = graph_ops.add_bias_sum(
             network,
-            graph_ops.add_matmul_rhs_constant(
-                network, hs, hidden, hidden, weights[f"{pfx}.w_q"], dtype=work_np_dtype
+            _project(
+                network, hs, hidden, hidden, weights, f"{pfx}.w_q", work_np_dtype, quant_ctx
             ),
             hidden,
             weights[f"{pfx}.b_q"],
@@ -556,8 +566,8 @@ def _build_marian_encoder(config, weights, *, verbose=False, precision="fp32"):
         )
         k = graph_ops.add_bias_sum(
             network,
-            graph_ops.add_matmul_rhs_constant(
-                network, hs, hidden, hidden, weights[f"{pfx}.w_k"], dtype=work_np_dtype
+            _project(
+                network, hs, hidden, hidden, weights, f"{pfx}.w_k", work_np_dtype, quant_ctx
             ),
             hidden,
             weights[f"{pfx}.b_k"],
@@ -565,8 +575,8 @@ def _build_marian_encoder(config, weights, *, verbose=False, precision="fp32"):
         )
         v = graph_ops.add_bias_sum(
             network,
-            graph_ops.add_matmul_rhs_constant(
-                network, hs, hidden, hidden, weights[f"{pfx}.w_v"], dtype=work_np_dtype
+            _project(
+                network, hs, hidden, hidden, weights, f"{pfx}.w_v", work_np_dtype, quant_ctx
             ),
             hidden,
             weights[f"{pfx}.b_v"],
@@ -587,8 +597,8 @@ def _build_marian_encoder(config, weights, *, verbose=False, precision="fp32"):
 
         out_proj = graph_ops.add_bias_sum(
             network,
-            graph_ops.add_matmul_rhs_constant(
-                network, ctx_flat, hidden, hidden, weights[f"{pfx}.w_o"], dtype=work_np_dtype
+            _project(
+                network, ctx_flat, hidden, hidden, weights, f"{pfx}.w_o", work_np_dtype, quant_ctx
             ),
             hidden,
             weights[f"{pfx}.b_o"],
@@ -608,8 +618,8 @@ def _build_marian_encoder(config, weights, *, verbose=False, precision="fp32"):
 
         fc1 = graph_ops.add_bias_sum(
             network,
-            graph_ops.add_matmul_rhs_constant(
-                network, hs, hidden, enc_ffn, weights[f"{pfx}.w_fc1"], dtype=work_np_dtype
+            _project(
+                network, hs, hidden, enc_ffn, weights, f"{pfx}.w_fc1", work_np_dtype, quant_ctx
             ),
             enc_ffn,
             weights[f"{pfx}.b_fc1"],
@@ -619,8 +629,8 @@ def _build_marian_encoder(config, weights, *, verbose=False, precision="fp32"):
         act = graph_ops.add_activation(network, fc1, act_fn, dtype=work_np_dtype)
         fc2 = graph_ops.add_bias_sum(
             network,
-            graph_ops.add_matmul_rhs_constant(
-                network, act, enc_ffn, hidden, weights[f"{pfx}.w_fc2"], dtype=work_np_dtype
+            _project(
+                network, act, enc_ffn, hidden, weights, f"{pfx}.w_fc2", work_np_dtype, quant_ctx
             ),
             hidden,
             weights[f"{pfx}.b_fc2"],
@@ -655,6 +665,17 @@ def _build_marian_encoder(config, weights, *, verbose=False, precision="fp32"):
     return bytes(plan)
 
 
+def _project(network, lhs, lhs_width, rhs_width, weights, name, dtype, quant_ctx):
+    """Projection ``lhs @ weights[name]``; FP8 Q/DQ when ``quant_ctx`` quantizes ``name``."""
+    if quant_ctx is None:
+        return graph_ops.add_matmul_rhs_constant(
+            network, lhs, lhs_width, rhs_width, weights[name], dtype=dtype
+        )
+    return quant_ctx.maybe_quantized_matmul(
+        network, lhs, lhs_width, rhs_width, weights[name], name, dtype=dtype
+    )
+
+
 def _add_marian_decoder_layer(
     *,
     network,
@@ -675,14 +696,15 @@ def _add_marian_decoder_layer(
     max_cache_length,
     max_enc_seq_len,
     dtype=np.float32,
+    quant_ctx=None,
 ):
     attention_size = hidden_size
     attention_window = max_cache_length + 1
 
     q = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, hidden, hidden_size, attention_size, weights[f"{prefix}.w_q"], dtype=dtype
+        _project(
+            network, hidden, hidden_size, attention_size, weights, f"{prefix}.w_q", dtype, quant_ctx
         ),
         attention_size,
         weights[f"{prefix}.q_bias"],
@@ -690,8 +712,8 @@ def _add_marian_decoder_layer(
     )
     k = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, hidden, hidden_size, attention_size, weights[f"{prefix}.w_k"], dtype=dtype
+        _project(
+            network, hidden, hidden_size, attention_size, weights, f"{prefix}.w_k", dtype, quant_ctx
         ),
         attention_size,
         weights[f"{prefix}.k_bias"],
@@ -699,8 +721,8 @@ def _add_marian_decoder_layer(
     )
     v = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, hidden, hidden_size, attention_size, weights[f"{prefix}.w_v"], dtype=dtype
+        _project(
+            network, hidden, hidden_size, attention_size, weights, f"{prefix}.w_v", dtype, quant_ctx
         ),
         attention_size,
         weights[f"{prefix}.v_bias"],
@@ -732,8 +754,8 @@ def _add_marian_decoder_layer(
     )
     sa = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, cf, attention_size, hidden_size, weights[f"{prefix}.w_o"], dtype=dtype
+        _project(
+            network, cf, attention_size, hidden_size, weights, f"{prefix}.w_o", dtype, quant_ctx
         ),
         hidden_size,
         weights[f"{prefix}.o_bias"],
@@ -753,8 +775,15 @@ def _add_marian_decoder_layer(
 
     cq = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, psa, hidden_size, attention_size, weights[f"{prefix}.cross_w_q"], dtype=dtype
+        _project(
+            network,
+            psa,
+            hidden_size,
+            attention_size,
+            weights,
+            f"{prefix}.cross_w_q",
+            dtype,
+            quant_ctx,
         ),
         attention_size,
         weights[f"{prefix}.cross_b_q"],
@@ -762,13 +791,15 @@ def _add_marian_decoder_layer(
     )
     ck_proj = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
+        _project(
             network,
             cross_k,
             hidden_size,
             attention_size,
-            weights[f"{prefix}.cross_w_k"],
-            dtype=dtype,
+            weights,
+            f"{prefix}.cross_w_k",
+            dtype,
+            quant_ctx,
         ),
         attention_size,
         weights[f"{prefix}.cross_b_k"],
@@ -776,13 +807,15 @@ def _add_marian_decoder_layer(
     )
     cv_proj = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
+        _project(
             network,
             cross_v,
             hidden_size,
             attention_size,
-            weights[f"{prefix}.cross_w_v"],
-            dtype=dtype,
+            weights,
+            f"{prefix}.cross_w_v",
+            dtype,
+            quant_ctx,
         ),
         attention_size,
         weights[f"{prefix}.cross_b_v"],
@@ -804,8 +837,15 @@ def _add_marian_decoder_layer(
     )
     ca = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, ccf, attention_size, hidden_size, weights[f"{prefix}.cross_w_o"], dtype=dtype
+        _project(
+            network,
+            ccf,
+            attention_size,
+            hidden_size,
+            weights,
+            f"{prefix}.cross_w_o",
+            dtype,
+            quant_ctx,
         ),
         hidden_size,
         weights[f"{prefix}.cross_b_o"],
@@ -825,8 +865,8 @@ def _add_marian_decoder_layer(
 
     fc1 = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, pca, hidden_size, ffn_dim, weights[f"{prefix}.w_fc1"], dtype=dtype
+        _project(
+            network, pca, hidden_size, ffn_dim, weights, f"{prefix}.w_fc1", dtype, quant_ctx
         ),
         ffn_dim,
         weights[f"{prefix}.fc1_bias"],
@@ -836,8 +876,8 @@ def _add_marian_decoder_layer(
     act = graph_ops.add_activation(network, fc1, act_fn, dtype=dtype)
     fc2 = graph_ops.add_bias_sum(
         network,
-        graph_ops.add_matmul_rhs_constant(
-            network, act, ffn_dim, hidden_size, weights[f"{prefix}.w_fc2"], dtype=dtype
+        _project(
+            network, act, ffn_dim, hidden_size, weights, f"{prefix}.w_fc2", dtype, quant_ctx
         ),
         hidden_size,
         weights[f"{prefix}.fc2_bias"],
@@ -946,8 +986,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     )
     if max_sequence_length > config.max_position_embeddings:
         raise ValueError("Marian max_sequence_length exceeds checkpoint context capacity")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("Marian does not support quantized builds")
+    quantization = str(request.quantization or "none").lower()
+    if quantization not in {"none", "fp8"}:
+        raise NotImplementedError(
+            f"Marian supports quantization 'fp8' or none; got quantization={request.quantization!r}"
+        )
+    if quantization == "fp8" and config.raw.get("quantization_config"):
+        raise ValueError(
+            "the checkpoint is already quantized; FP8 self-quantization needs the original checkpoint"
+        )
     if request.fp32_layers:
         raise NotImplementedError("Marian does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -958,6 +1005,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     parallel.validate()
     if parallel.enabled and precision != "fp32":
         raise NotImplementedError("Marian tensor-parallel builds require fp32")
+    if parallel.enabled and quantization == "fp8":
+        raise NotImplementedError("Marian tensor-parallel builds do not support FP8")
     model = _MarianModel()
     config.raw["_model_dir"] = str(model_dir)
     with tempfile.TemporaryDirectory(prefix="trtmc-marian-tokenizer-") as temporary:
@@ -976,6 +1025,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             if (tokenizer_dir / filename).is_file()
         }
     weights = model.load_weights(str(model_dir), config)
+    quant_ctx = None
+    if quantization == "fp8":
+        from .quantization import calibrate_marian_fp8
+
+        quant_ctx = calibrate_marian_fp8(config, weights, graph_ops)
     writer.set_header(family="marian", task=request.task, backend=request.backend)
     if parallel.enabled:
         for rank in range(parallel.tp_size):
@@ -998,6 +1052,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             verbose=bool(request.verbose),
             debug_layer_outputs=False,
             parallel_config=parallel,
+            quant_ctx=quant_ctx,
         )
         writer.add_bytes("engine.plan", plan)
     encoder_plan = model.build_vision_engine(
@@ -1006,6 +1061,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         weights,
         precision=precision,
         verbose=bool(request.verbose),
+        quant_ctx=quant_ctx,
     )
     if encoder_plan is None:
         raise RuntimeError("Marian encoder build returned no engine")

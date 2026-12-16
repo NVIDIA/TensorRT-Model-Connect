@@ -1,0 +1,8 @@
+{
+  "run": [
+    "Answer a question about a table",
+    "--prompt \"Which month had the most trips?\" --context '{\"columns\":[\"Month\",\"Trips\"],\"rows\":[[\"January\",\"12\"],[\"February\",\"26\"],[\"March\",\"18\"]]}'",
+    "Pass the table as JSON. Column names and cell contents are strings."
+  ],
+  "illustration": "table-question"
+}

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import ml_dtypes  # noqa: F401
@@ -12,6 +13,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import config as config_module, graph as g
+from .quantization import calibrate_wav2vec2, configure_quantized_build
 
 _SUPPORTED_TASKS = ("speech_transcription",)
 _PREFIX = "wav2vec2."
@@ -94,25 +96,29 @@ def _positional(network, rows, weights, cfg):
     return g.add_sum(network, rows, flat.get_output(0))
 
 
-def _encoder_layers(network, hidden, weights, cfg):
+def _encoder_layers(network, hidden, weights, cfg, quant_ctx=None):
     heads = cfg["num_attention_heads"]
     head_dim = cfg["hidden_size"] // heads
+
+    def linear(inp, index, stem, suffix):
+        base = f"{_PREFIX}encoder.layers.{index}.{suffix}"
+        if quant_ctx is None:
+            return g.add_linear(network, inp, weights[base + ".weight"], weights[base + ".bias"])
+        return quant_ctx.linear(
+            network, inp, f"layer.{index}.{stem}", weights[base + ".weight"], weights[base + ".bias"]
+        )
     for index in range(cfg["num_hidden_layers"]):
         base = f"{_PREFIX}encoder.layers.{index}."
         attention_input = hidden
         if cfg["do_stable_layer_norm"]:
             attention_input = g.add_norm(network, hidden, weights[base + "layer_norm.weight"],
                                          weights[base + "layer_norm.bias"], cfg["eps"], 1)
-        query = g.add_linear(network, attention_input, weights[base + "attention.q_proj.weight"],
-                             weights[base + "attention.q_proj.bias"])
-        key = g.add_linear(network, attention_input, weights[base + "attention.k_proj.weight"],
-                           weights[base + "attention.k_proj.bias"])
-        value = g.add_linear(network, attention_input, weights[base + "attention.v_proj.weight"],
-                             weights[base + "attention.v_proj.bias"])
+        query = linear(attention_input, index, "q", "attention.q_proj")
+        key = linear(attention_input, index, "k", "attention.k_proj")
+        value = linear(attention_input, index, "v", "attention.v_proj")
         attended = g.add_attention(network, query, key, value,
                                    num_heads=heads, head_dim=head_dim)
-        attended = g.add_linear(network, attended, weights[base + "attention.out_proj.weight"],
-                                weights[base + "attention.out_proj.bias"])
+        attended = linear(attended, index, "o", "attention.out_proj")
         hidden = g.add_sum(network, hidden, attended)
         if not cfg["do_stable_layer_norm"]:
             hidden = g.add_norm(network, hidden, weights[base + "layer_norm.weight"],
@@ -121,13 +127,9 @@ def _encoder_layers(network, hidden, weights, cfg):
         if cfg["do_stable_layer_norm"]:
             hidden = g.add_norm(network, hidden, weights[base + "final_layer_norm.weight"],
                                 weights[base + "final_layer_norm.bias"], cfg["eps"], 1)
-        inner = g.add_linear(network, hidden,
-                             weights[base + "feed_forward.intermediate_dense.weight"],
-                             weights[base + "feed_forward.intermediate_dense.bias"])
+        inner = linear(hidden, index, "fc1", "feed_forward.intermediate_dense")
         inner = g.add_gelu(network, inner)
-        inner = g.add_linear(network, inner,
-                             weights[base + "feed_forward.output_dense.weight"],
-                             weights[base + "feed_forward.output_dense.bias"])
+        inner = linear(inner, index, "fc2", "feed_forward.output_dense")
         hidden = g.add_sum(network, residual, inner)
         if not cfg["do_stable_layer_norm"]:
             hidden = g.add_norm(network, hidden, weights[base + "final_layer_norm.weight"],
@@ -135,12 +137,12 @@ def _encoder_layers(network, hidden, weights, cfg):
     return hidden
 
 
-def _encoder(network, projected, weights, cfg):
+def _encoder(network, projected, weights, cfg, quant_ctx=None):
     hidden = _positional(network, projected, weights, cfg)
     if not cfg["do_stable_layer_norm"]:
         hidden = g.add_norm(network, hidden, weights[_PREFIX + "encoder.layer_norm.weight"],
                             weights[_PREFIX + "encoder.layer_norm.bias"], cfg["eps"], 1)
-    hidden = _encoder_layers(network, hidden, weights, cfg)
+    hidden = _encoder_layers(network, hidden, weights, cfg, quant_ctx)
     if cfg["do_stable_layer_norm"]:
         hidden = g.add_norm(network, hidden, weights[_PREFIX + "encoder.layer_norm.weight"],
                             weights[_PREFIX + "encoder.layer_norm.bias"], cfg["eps"], 1)
@@ -153,8 +155,8 @@ _PRECISIONS = ("fp32", "fp16")
 def _builder(verbose, *, strongly_typed=False):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
-    # The fp16 graph states every tensor type itself (fp16 compute, fp32 norms);
-    # the fp32 graph keeps the default network flags.
+    # The fp16 graph states every tensor type itself (fp16 compute, fp32 norms), and
+    # Q/DQ layers need a strongly typed network; the fp32 graph keeps the default flags.
     flags = 1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED) if strongly_typed else 0
     network = builder.create_network(flags)
     config = builder.create_builder_config()
@@ -165,13 +167,15 @@ def _builder(verbose, *, strongly_typed=False):
     return builder, network, config
 
 
-def build_engine(weights, cfg, *, max_samples, precision="fp32", verbose=False) -> bytes:
+def build_engine(weights, cfg, *, max_samples, precision="fp32", quant_ctx=None,
+                 verbose=False) -> bytes:
     """Build the CTC engine. ``precision`` is the compute type of the convolutions,
     projections and attention; the input waveform and the output logits stay fp32."""
     if precision not in _PRECISIONS:
         raise NotImplementedError(f"wav2vec2 builds {' or '.join(_PRECISIONS)}, not {precision}")
     half = precision == "fp16"
-    builder, network, config = _builder(verbose, strongly_typed=half)
+    builder, network, config = _builder(verbose, strongly_typed=half or quant_ctx is not None)
+    configure_quantized_build(config, quant_ctx)
     audio = network.add_input("audio", trt.float32, (1, 1, 1, -1))
     if half:
         audio = network.add_cast(audio, trt.float16).get_output(0)
@@ -188,7 +192,7 @@ def build_engine(weights, cfg, *, max_samples, precision="fp32", verbose=False) 
                              weights[_PREFIX + "feature_projection.projection.weight"],
                              weights[_PREFIX + "feature_projection.projection.bias"])
 
-    hidden = _encoder(network, projected, weights, cfg)
+    hidden = _encoder(network, projected, weights, cfg, quant_ctx)
 
     logits = g.add_linear(network, hidden, weights["lm_head.weight"], weights["lm_head.bias"])
     if half:
@@ -206,6 +210,18 @@ def build_engine(weights, cfg, *, max_samples, precision="fp32", verbose=False) 
     if plan is None:
         raise RuntimeError("wav2vec2 engine build failed")
     return bytes(plan)
+
+
+def _refuse_quantized_checkpoint(model_dir: Path) -> None:
+    """FP8 self-quantization reads original weights; a quantized checkpoint is refused."""
+    if (model_dir / "hf_quant_config.json").is_file():
+        raise ValueError(f"{model_dir} is already quantized (hf_quant_config.json); "
+                         "fp8 self-quantization needs the original checkpoint")
+    config_path = model_dir / "config.json"
+    if config_path.is_file() and "quantization_config" in json.loads(
+            config_path.read_text(encoding="utf-8")):
+        raise ValueError(f"{model_dir} is already quantized (quantization_config); "
+                         "fp8 self-quantization needs the original checkpoint")
 
 
 def build(request, writer) -> None:
@@ -227,8 +243,7 @@ def build(request, writer) -> None:
     if request.image_height is not None or request.image_width is not None:
         # The encoder reads a waveform, so there is no image to size.
         raise NotImplementedError("wav2vec2 takes audio, not an image size")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("wav2vec2 does not support quantization")
+    quantization = None if request.quantization in {None, "none"} else str(request.quantization)
     if request.fp32_layers:
         raise NotImplementedError("wav2vec2 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -242,10 +257,19 @@ def build(request, writer) -> None:
         raise NotImplementedError(
             f"wav2vec2 builds {' or '.join(_PRECISIONS)}, not {precision}")
 
+    if quantization is not None and precision != "fp16":
+        # FP8 is measured and tested on the fp16 graph only (see the README).
+        raise NotImplementedError(
+            f"wav2vec2 quantization={quantization} builds on the fp16 graph; "
+            f"use precision=fp16, not {precision}")
+
     model_dir = Path(request.model_dir)
+    if quantization is not None:
+        _refuse_quantized_checkpoint(model_dir)
     weights, shapes = _load(model_dir)
     cfg = config_module.resolve(model_dir, shapes)
     _require_weights(weights, cfg)
+    quant_ctx = calibrate_wav2vec2(weights, cfg, g, quantization) if quantization else None
 
     # max_sequence_length is a sample count here, not a token count: it is the
     # longest clip the engine's profile will accept in one pass.
@@ -258,7 +282,7 @@ def build(request, writer) -> None:
 
     writer.set_header(family="wav2vec2", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", build_engine(
-        weights, cfg, max_samples=max_samples, precision=precision,
+        weights, cfg, max_samples=max_samples, precision=precision, quant_ctx=quant_ctx,
         verbose=bool(request.verbose)))
     writer.add_json(
         "runtime.json",

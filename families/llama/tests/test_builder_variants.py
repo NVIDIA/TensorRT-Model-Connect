@@ -574,7 +574,7 @@ def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, c
                                 plugin="plugin.so", python="python")
                 for value in (pin, None, "unknown"):
                     manifest.write_text(json.dumps({**metadata, key: value}))
-                    if value == pin or (version == "0.12.0" and value is None):
+                    if value == pin or (schema == 2 and value is None):
                         assert builder.installed_package(target)[key] == value
                     else:
                         with pytest.raises(ValueError, match="source revision"):
@@ -584,7 +584,7 @@ def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, c
                     builder.installed_package(target)
 
         platform = {"tensorrt_version": "11.1.0.106"}
-        for release in ("0.11.0", "0.12.0"):
+        for release in builder._RELEASES:
             package = {"version": release}
             if release == "0.11.0":
                 package["python"] = "/sdk/private/python"
@@ -597,7 +597,7 @@ def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, c
 
             def probe(command, **kwargs):
                 assert command[:3] == [builder.sys.executable, "-I", "-c"]
-                assert ("5.17.0" in command[3]) == (release == "0.12.0")
+                assert ("5.17.0" in command[3]) == (release in {"0.12.0", "0.12.1"})
                 assert kwargs == dict(check=True, capture_output=True, text=True, timeout=30)
                 return SimpleNamespace(stdout=next(responses))
 

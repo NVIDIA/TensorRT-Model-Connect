@@ -254,18 +254,24 @@ ITask* create(const BundleReader& bundle) {
     const auto& revision = marker.at("edge_revision");
 #ifdef TRTMC_INTERNVL_EDGE_012
     const bool compatible =
-        marker.at("edge_release") == "0.12.0" && (revision.is_null() || revision == kRevision);
+        marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
     const bool packed_flow = marker.value("builder_flow", "") == "direct";
 #else
     const bool compatible = revision == kRevision;
     const bool packed_flow = marker.value("builder_flow", "") == "onnx";
+#endif
+#ifdef TRTMC_INTERNVL_EDGE_PATCH_1
+    const bool language_fp8 =
+        marker.at("weight_format") == "fp8" && marker.value("builder_flow", "") == "onnx";
+#else
+    const bool language_fp8 = false;
 #endif
     if (marker.at("version") != 1 || !compatible ||
         marker.at("max_sequence_length").get<int>() <= 1 ||
         marker.at("max_input_length").get<int>() <= 0 ||
         marker.at("max_input_length").get<int>() > marker.at("max_sequence_length").get<int>() ||
         marker.at("max_batch_size") != 1 || marker.at("precision") != "fp16" ||
-        (marker.at("weight_format") != "fp16" &&
+        (marker.at("weight_format") != "fp16" && !language_fp8 &&
          !(marker.at("weight_format") == "int4_awq" && packed_flow)) ||
         marker.at("component_weight_formats").at("llm") != marker.at("weight_format") ||
         marker.at("component_weight_formats").at("visual") != "fp16" ||

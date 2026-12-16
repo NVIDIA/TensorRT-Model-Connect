@@ -23,5 +23,5 @@ def describe(metadata):
         and a.get("audio_channels") == 1
         and a.get("sampling_rate") == 32000
     ):
-        return FamilySupport(("text_to_audio",), "text_to_audio", "fp32")
+        return FamilySupport(("text_to_audio",), "text_to_audio", "fp16")
     return None

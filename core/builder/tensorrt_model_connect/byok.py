@@ -26,7 +26,12 @@ def add_kernel(
     workspace_bytes: int = 0,
     extra_args: list[dict[str, Any]] | None = None,
 ) -> list[Any]:
-    """Add one TVM-FFI TensorRT plugin layer to the network."""
+    """Add one TVM-FFI TensorRT plugin layer to the network.
+
+    Each output's ``dims`` is ``same_as_input_N`` or a list of positive
+    dimensions and ``{"input": N, "axis": A}`` references. Axis references
+    preserve dynamic dimensions when a kernel changes only part of a shape.
+    """
 
     path = Path(plugin_library).resolve()
     if not path.is_file():
@@ -42,7 +47,7 @@ def add_kernel(
 
     import tensorrt as trt
 
-    creator = trt.get_plugin_registry().get_creator("TvmFfiKernel", "1", "")
+    creator = trt.get_plugin_registry().get_creator("TvmFfiKernel", "2", "")
     if creator is None:
         raise RuntimeError("TvmFfiKernel is not registered by the requested plugin library")
 
@@ -67,10 +72,10 @@ def add_kernel(
             ),
         ]
     )
-    plugin = creator.create_plugin("tvm_ffi_kernel", fields)
+    plugin = creator.create_plugin("tvm_ffi_kernel", fields, trt.TensorRTPhase.BUILD)
     if plugin is None:
         raise RuntimeError("TensorRT failed to create the TvmFfiKernel plugin")
-    layer = network.add_plugin_v2(inputs, plugin)
+    layer = network.add_plugin_v3(inputs, [], plugin)
     if layer is None:
         raise RuntimeError("TensorRT failed to add the TvmFfiKernel plugin")
     return [layer.get_output(index) for index in range(layer.num_outputs)]

@@ -1,0 +1,26 @@
+{
+  "name": "deplot",
+  "hf_id": "google/deplot",
+  "hf_revision": "6e76d62430da16986be3426bae32301fb9115397",
+  "hf_dependencies": [
+    {"repo_id": "ybelkada/fonts", "revision": "7f29c3755a0de4c552c4b474cef01d10eb3d5e8b"}
+  ],
+  "family": "deplot",
+  "task": "vision_language_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "bundle": "deplot.bundle",
+  "testcases": [
+    {
+      "name": "deplot-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 128,
+      "patch_atol": 0.00002,
+      "image_sizes": [[480, 640], [640, 480]],
+      "values": [[12, 24], [28, 7]],
+      "expected_rows": [["A | 12", "B | 24"], ["A | 28", "B | 7"]]
+    }
+  ]
+}

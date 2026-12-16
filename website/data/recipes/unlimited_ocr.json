@@ -1,0 +1,8 @@
+{
+  "illustration": "ocr",
+  "run": [
+    "Parse a document",
+    "--image document.png --prompt \"document parsing.\"",
+    "Supply a document image for structured transcription."
+  ]
+}

@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/higgs_audio_v2_tokenizer/reference/adapter.py
+  requirements: families/higgs_audio_v2_tokenizer/requirements.txt
+
+absolute: [codebook_audio_parity]
+benchmarks:
+  codebook_audio_parity:
+    suite: higgs-audio-parity
+    metric: audio_parity
+    gate: {min_duration_ratio: 0.99, max_duration_ratio: 1.01, min_rms_ratio: 0.9,
+           max_rms_ratio: 1.1, max_log_spectral_distance: 1.0}
+    suite_definition:
+      suite: higgs-librispeech-codes-20
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/higgs_audio_v2_tokenizer/reference/inputs.py
+      selection: {method: first, count: 20}
+performance:
+  suite: {from_benchmark: higgs-audio-parity}

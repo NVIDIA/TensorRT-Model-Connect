@@ -14,6 +14,9 @@ target_sources(trtmc_model_mistral PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/device_link.cu"
 )
 target_compile_definitions(trtmc_model_mistral PRIVATE TRTMC_MISTRAL_EDGE_012=1)
+if(TRTMC_EDGELLM_RELEASE STREQUAL "0.12.1")
+  target_compile_definitions(trtmc_model_mistral PRIVATE TRTMC_MISTRAL_EDGE_PATCH_1=1)
+endif()
 target_link_libraries(trtmc_model_mistral PRIVATE TensorRTEdgeLLM::Core)
 set_target_properties(trtmc_model_mistral PROPERTIES
   CUDA_ARCHITECTURES "${EdgeLLM_CUDA_ARCHITECTURE}"

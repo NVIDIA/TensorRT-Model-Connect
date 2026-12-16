@@ -1,0 +1,19 @@
+{
+  "name": "swin2sr-classical-sr-x2-64-rectangle",
+  "hf_id": "caidas/swin2SR-classical-sr-x2-64",
+  "hf_revision": "cee1c923c6a37361c6e5650b65dcf4be821e5d52",
+  "bundle": "swin2sr-classical-sr-x2-64-rectangle.bundle",
+  "family": "swin2sr",
+  "task": "images_text_to_image_edit",
+  "precision": "fp32",
+  "image_height": 53,
+  "image_width": 61,
+  "testcases": [
+    {
+      "name": "swin2sr-classical-sr-x2-64-rectangle",
+      "premerge": true,
+      "test_image": "data/rectangle.png"
+    }
+  ],
+  "tensor_parallel_size": 1
+}

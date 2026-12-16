@@ -9,7 +9,14 @@ import pytest
 from safetensors.numpy import save_file
 from tensorrt_model_connect import BuildRequest
 from families.qwen3_vl_moe.config import ModelConfig, get_rope_scaling
-from families.qwen3_vl_moe.model import build, load_weights, _tokenizer_runtime_contract
+from families.qwen3_vl_moe.model import (
+    EXPERT_STACKS,
+    _tokenizer_runtime_contract,
+    _write_expert_sections,
+    build,
+    expert_input_name,
+    load_weights,
+)
 from families.qwen3_vl_moe.checkpoint_mapper import _target_np_dtype
 
 
@@ -63,6 +70,44 @@ def test_packed_checkpoint_uses_input_output_layout(tmp_path, precision):
             values[f"{prefix}.self_attn.{name}_proj.weight"].T.astype(dtype),
         )
     np.testing.assert_array_equal(weights["w_out"], values["lm_head.weight"].T.astype(dtype))
+
+
+def test_expert_sections_hold_each_layer_stacks_back_to_back():
+    import contextlib
+    import io
+
+    class Writer:
+        def __init__(self):
+            self.sections = {}
+
+        @contextlib.contextmanager
+        def open_section(self, name):
+            buffer = io.BytesIO()
+            yield buffer
+            self.sections[name] = buffer.getvalue()
+
+    weights = {}
+    for layer in range(2):
+        for index, stem in enumerate(EXPERT_STACKS):
+            value = np.full(
+                (3, 4, 2) if stem != "w_down" else (3, 2, 4), layer * 10 + index, np.float32
+            )
+            weights[f"layer.{layer}.experts.{stem}"] = value.astype(ml_dtypes.bfloat16)
+    writer = Writer()
+    _write_expert_sections(writer, weights, 2)
+    assert list(writer.sections) == ["experts_0.bin", "experts_1.bin"]
+    for layer in range(2):
+        data = np.frombuffer(writer.sections[f"experts_{layer}.bin"], ml_dtypes.bfloat16)
+        assert data.reshape(3, -1).astype(np.float32)[:, 0].tolist() == [
+            layer * 10,
+            layer * 10 + 1,
+            layer * 10 + 2,
+        ]
+    assert [expert_input_name(stem, "{i}") for stem in EXPERT_STACKS] == [
+        "experts_gate_{i}",
+        "experts_up_{i}",
+        "experts_down_{i}",
+    ]
 
 
 @pytest.mark.parametrize(

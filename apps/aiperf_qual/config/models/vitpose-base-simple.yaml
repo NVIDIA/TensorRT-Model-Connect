@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/vitpose/reference/adapter.py
+
+# Validate 17-keypoint pose conversion parity against VitPoseForPoseEstimation on 50 seeded COCO images.
+absolute: [keypoint_parity]
+benchmarks:
+  keypoint_parity:
+    suite: keypoint-parity
+    metric: family_parity
+    gate:
+      checker: families.vitpose.reference.validation:check_keypoint_parity
+      max_pixel_error: 2.0
+      max_score_error: 0.02
+    suite_definition:
+      suite: vitpose-coco-50
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 50}
+      fields: {image: image_path}
+      request: {prompt: "person"}

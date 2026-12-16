@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 import traceback
 
+from ..config import dflash_policy
 from . import builder as edge_llm
 
 _LOG = logging.getLogger(__name__)
@@ -115,6 +116,13 @@ def _routing_candidate(request, raw: dict) -> bool:
             and candidate(request, raw, include_27b_tp1=True))
 
 
+def _datacenter_nvfp4(release: str | None, target: dict, task: str, quantization: str | None,
+                      *, paired: bool) -> bool:
+    """Use the 0.12.1 checkpoint-direct builder for ordinary Blackwell datacenter NVFP4 text."""
+    return (release == "0.12.1" and target["sm"] in {100, 103}
+            and task == "text_generation" and quantization == "nvfp4" and not paired)
+
+
 def _unsafe_012_tp2_vision(request, target: dict) -> bool:
     """Match the original-weight TP2 image profile that faults in both 0.12 runners."""
     if not (
@@ -187,15 +195,15 @@ def build(request, writer, native, *, draft_dir: Path | None = None,
         try:
             target = edge_llm.local_target()
             key = (target["os"], target["arch"], target["sm"], request.precision.lower())
-            routes = (EDGE_DISPATCH
-                      if edge_llm.checkpoint_quantization(Path(request.model_dir), raw) == "none"
-                      else QUANTIZED_EDGE_DISPATCH)
+            quantization = edge_llm.checkpoint_quantization(Path(request.model_dir), raw)
+            routes = EDGE_DISPATCH if quantization == "none" else QUANTIZED_EDGE_DISPATCH
             adapter = routes.get(key)
             release = edge_llm.selected_release()
-            if release == "0.12.0":
-                # For original weights, let the installed SDK validate its own
-                # architecture list. Retain the existing prepared-weight routes.
-                if (routes is EDGE_DISPATCH and target["os"] == "linux"
+            if release in {"0.12.0", "0.12.1"}:
+                # The selected SDK must still match the executing GPU, CUDA and TRT.
+                datacenter = _datacenter_nvfp4(release, target, request.task, quantization,
+                                               paired=draft_dir is not None or spec_type is not None)
+                if ((routes is EDGE_DISPATCH or datacenter) and target["os"] == "linux"
                         and target["arch"] in {"aarch64", "x86_64"}):
                     if _unsafe_012_tp2_vision(request, target):
                         _LOG.warning(
@@ -290,9 +298,7 @@ def build_paired(request, writer, execution) -> None:
             raise ValueError(f"Qwen3.5 DFlash base and draft disagree on {name}")
     if draft.get("num_target_layers") != base.get("num_hidden_layers"):
         raise ValueError("Qwen3.5 DFlash target layer count differs from base")
-    config = draft.get("dflash_config")
-    if not isinstance(config, dict) or config.get("block_size") != 16:
-        raise ValueError("Qwen3.5 DFlash currently maps the upstream block16 draft profile")
+    config = dflash_policy(draft)
     layers = config.get("target_layer_ids")
     if (
         not isinstance(layers, list)

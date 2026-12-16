@@ -1,0 +1,27 @@
+{
+  "name": "moe-7b-1b-active-shared-experts-fp32",
+  "hf_id": "ibm-research/moe-7b-1b-active-shared-experts",
+  "hf_revision": "6194d7218c3e792b939b535f5640f9c32be9b442",
+  "family": "granitemoeshared",
+  "task": "text_continuation",
+  "max_sequence_length": 4096,
+  "tensor_parallel_size": 1,
+  "bundle": "moe-7b-1b-active-shared-experts-fp32.bundle",
+  "precision": "fp32",
+  "testcases": [
+    {
+      "name": "moe-7b-1b-active-shared-experts-fp32-maximum",
+      "premerge": true,
+      "prompt_file": "maximum.txt",
+      "max_new_tokens": 8,
+      "min_prompt_tokens": 1
+    },
+    {
+      "name": "moe-7b-1b-active-shared-experts-fp32-chunked-format",
+      "premerge": true,
+      "prompt_file": "format.txt",
+      "max_new_tokens": 8,
+      "min_prompt_tokens": 129
+    }
+  ]
+}

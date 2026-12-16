@@ -7,10 +7,10 @@ Model Connect wheel built for it, or use a matching standalone Model Connect
 builder and runner in an environment without the wheel. For standalone
 installations, `CMAKE_PREFIX_PATH` selects the SDK as usual.
 
-## Opt-in Edge 0.12: original checkpoint
+## Edge 0.12: original checkpoint
 
-Use an MC installation built with `TRTMC_ENABLE_EDGELLM=ON` and
-`TRTMC_EDGELLM_RELEASE=0.12.0`. The repository default remains 0.11.
+Configure MC with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.1 SDK. Each compiled runtime
+checks its own SDK patch; rebuild Edge bundles when changing patches.
 The native C++ SDK must match the worker's GPU architecture, CUDA and TensorRT.
 The Python builder can come from the official wheel or a source installation.
 When it lives outside MC's environment, pass its interpreter explicitly:
@@ -24,7 +24,7 @@ trtmc run phi4.bundle --image "$IMAGE" --prompt "Describe this image." \
 
 For the original Microsoft checkpoint the family builds the LLM and visual
 components together. It preserves the vision LoRA and external weight bindings.
-The owner image case at batch one, TP1, context 10368 passed on SM80: the
+On **0.12.0**, the owner image case at batch one, TP1, context 10368 passed on SM80: the
 existing finite/nonzero feature check passed and the generated answer had
 normalized edit distance 0.1241 against the independent FP32 reference
 (limit 0.15). The warned native fallback passed the same feature check and
@@ -41,8 +41,21 @@ Edge's continuation. Neither comparison changes the image gate.
 The release catalog also lists audio, but the 0.12 direct builder rejects
 `--components audio` for this checkpoint: only `llm` and `visual` are
 available. Phi4 does not implement an MC audio-text task or a native audio
-encoder. Neither audio inference nor audio quality is claimed. The prepared
+encoder. With 0.12.1, the audio-only ONNX exporter also produces no encoder graph even
+though the command returns success. Neither audio inference nor audio quality is claimed. The prepared
 checkpoints below describe the legacy route, not new 0.12 qualifications.
+
+### 0.12.1 image and text results
+
+Two independent builds on A100 (SM80) used the original checkpoint, FP16,
+batch 1, TP1 and context 10368. Both passed the existing finite/nonzero
+check on actual visual features. These are normalized edit distances
+against the family’s independent HF FP32 reference (limit 0.15).
+
+| MC backend | Still image (30 tokens) | Raw text (8 tokens) |
+|---|---:|---:|
+| Edge checkpoint-direct | 0.1241 (passed) | 0.6757 (unqualified) |
+| Native TensorRT | 0.0000 (passed) | 0.6486 (unqualified) |
 
 ## Edge 0.11: historical profiles
 
@@ -53,8 +66,9 @@ The integration targets the official public Edge revision
 
 ## Installation
 
-Provision the optional native Edge SDK through Model Connect's CMake dependency
-and expose its install prefix through `CMAKE_PREFIX_PATH`. A compatible
+For these 0.11 profiles, configure a separate Model Connect build directory with
+`-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.11.0` and build there.
+Expose the matching SDK install prefix through `CMAKE_PREFIX_PATH`. A compatible
 `tensorrt-edgellm==0.11.0` Python wheel in the active interpreter is preferred
 for Python builder/export commands. Otherwise, the source-provisioned SDK
 interpreter is used. The wheel does not replace the native SDK.

@@ -1,0 +1,23 @@
+{
+  "name": "xcodec-hubert-general",
+  "hf_id": "hf-audio/xcodec-hubert-general",
+  "hf_revision": "240735a1ade315cb9b22604fe898e7df03d67378",
+  "family": "xcodec",
+  "task": "audio_codec",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "bundle": "xcodec-hubert-general.bundle",
+  "testcases": [
+    {
+      "name": "xcodec-hubert-general-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "sample_rate": 16000,
+      "codebooks": 8,
+      "hop_length": 320,
+      "waveform_atol": 0.0005,
+      "waveform_rtol": 0.0001
+    }
+  ]
+}

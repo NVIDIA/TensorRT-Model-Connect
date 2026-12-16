@@ -35,7 +35,7 @@ from typing import Any, Callable, Mapping, Sequence
 from . import cancel, execution, gold_metrics, noninferiority
 from .aiperf_runner import run_aiperf
 from .config import ConfigError, Environment
-from .judge import light
+from .judge import CPU_REFERENCE_TIMING, light
 from .services import serving_replicas
 from .suites import SELECTION_SEED, build_suite, request_sha
 
@@ -243,7 +243,9 @@ def _fitted(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], min_
     kept = []
     for sample in samples:
         request = dict(sample["request"])
-        budget = length - len(tokenizer(str(request.get("prompt", "")), add_special_tokens=True)["input_ids"]) - 8
+        budget = length - len(tokenizer(
+            str(request.get("prompt") or request.get("source_text") or ""),
+            add_special_tokens=True)["input_ids"]) - 8
         if budget < min_new:
             continue
         request["max_new_tokens"] = min(int(request.get("max_new_tokens", budget)), budget)
@@ -378,10 +380,12 @@ def _suite_side(environment: Environment, service: Mapping[str, Any], model: Map
         body = json.loads(record["responses"][-1]["text"])
         key = request_sha(record["payload"]["request"])
         by_request[key] = body.get("trtmc_observation") or {}
-        if item.get("postprocess"):
+        if item.get("postprocess") or bool((item.get("gate") or {}).get("keep_artifacts")):
             by_request[key]["artifact_directory"] = str(Path(service["records"]).parent / "scratch" / body["id"])
-        timing_by_request[key] = {"model_call_ms": float((body.get("trtmc_timing") or {}).get("model_call_ms", 0)),
-                                  "completion_tokens": by_request[key].get("output_tokens")}
+        timing = body.get("trtmc_timing") or {}
+        timing_by_request[key] = {"model_call_ms": float(timing.get("model_call_ms", 0)),
+                                  "completion_tokens": by_request[key].get("output_tokens"),
+                                  **({"reference_device": timing["reference_device"]} if timing.get("reference_device") else {})}
     observations = {index: by_request[problem["request_sha"]] for index, problem in enumerate(problems)
                     if problem["request_sha"] in by_request}
     found = {index: timing_by_request[problem["request_sha"]] for index, problem in enumerate(problems)
@@ -546,8 +550,8 @@ def failed_reason(raw_records: Sequence[Mapping[str, Any]], count: int) -> str:
     return f"{count} requests failed: {str(message)[:300]}"
 
 
-def timings(raw_records: Sequence[Mapping[str, Any]], indices: Mapping[str, int] | None = None) -> dict[int, dict[str, float]]:
-    """Per problem: the server's model-call time and token counts (from the OpenAI response body)."""
+def timings(raw_records: Sequence[Mapping[str, Any]], indices: Mapping[str, int] | None = None) -> dict[int, dict[str, Any]]:
+    """Read each problem's model-call time, token counts, and optional reference device."""
     found = {}
     for record in raw_records:
         for response in record.get("responses") or []:
@@ -559,9 +563,10 @@ def timings(raw_records: Sequence[Mapping[str, Any]], indices: Mapping[str, int]
             if timing.get("model_call_ms") is not None:
                 metadata = record["metadata"]
                 position = indices[metadata["conversation_id"]] if indices is not None else int(metadata["session_num"])
-                found[position] = {
-                    "model_call_ms": float(timing["model_call_ms"]), "prompt_tokens": usage.get("prompt_tokens"),
-                    "completion_tokens": usage.get("completion_tokens")}
+                found[position] = {"model_call_ms": float(timing["model_call_ms"]),
+                                   "prompt_tokens": usage.get("prompt_tokens"),
+                                   "completion_tokens": usage.get("completion_tokens"),
+                                   **({"reference_device": timing["reference_device"]} if timing.get("reference_device") else {})}
     return found
 
 
@@ -577,10 +582,12 @@ def workload_perf(candidate: Mapping[int, Mapping[str, Any]], native: Mapping[in
     # The TRTMC backend does not count prompt tokens (0): the native side's count.
     prompts = [theirs_item.get("prompt_tokens") or item.get("prompt_tokens") for item, theirs_item in pairs]
     prompts = [value for value in prompts if value]
-    return {"pairs": len(pairs), "trtmc_p50_ms": round(mine, 2), "native_p50_ms": round(theirs, 2),
-            "speedup": round(theirs / mine, 3) if mine else None,
-            "light": light(mine, theirs, WORKLOAD_MARGIN_PERCENT) if mine and theirs else "white",
-            "prompt_tokens_p50": statistics.median(prompts) if prompts else None}
+    result = {"pairs": len(pairs), "trtmc_p50_ms": round(mine, 2), "native_p50_ms": round(theirs, 2),
+              "prompt_tokens_p50": statistics.median(prompts) if prompts else None}
+    if any(item.get("reference_device") == "cpu" for item in native.values()):
+        return {**result, "light": "white", "note": CPU_REFERENCE_TIMING}
+    return {**result, "speedup": round(theirs / mine, 3) if mine else None,
+            "light": light(mine, theirs, WORKLOAD_MARGIN_PERCENT) if mine and theirs else "white"}
 
 
 NO_ANSWER = "(no TRTMC answer)"
@@ -660,6 +667,9 @@ def status(entry: Mapping[str, Any]) -> tuple[str, list[str]]:
     reasons = [] if result == "pass" else [
         f"regression {test.get('regression_points', 0.0):+.3f} points against margin "
         f"{noninferiority.margin(gate, native):g}: {result}"]
+    guard_reasons = [str(reason) for reason in metrics.get("guard_reasons") or ()]
+    if guard_reasons:
+        return "fail", [*reasons, *guard_reasons] if result != "pass" else guard_reasons
     return result, reasons
 
 
@@ -868,13 +878,16 @@ def _kept(side: Mapping[str, Any], keep: Sequence[int]) -> dict[str, Any]:
 
 # Corpus metrics whose rows refer to each other (sentence pairs, a query and its documents): a row cannot leave alone.
 STRUCTURED_METRICS = {"sts_spearman", "retrieval_ndcg", "retrieval_ndcg10"}
+# Fixed-input custom family parity suites where every required sample must run (capacity rejections fail, never omit).
+STRICT_PARITY_METRICS = {"family_parity"}
 
 
 def judge_in_capacity(item: Mapping[str, Any], problems: Sequence[Mapping[str, Any]], candidate: Mapping[str, Any],
                       native: Mapping[str, Any]) -> dict[str, Any]:
     """``judge`` over the problems within the bundle's capacity: one TRTMC rejected as exceeding it (prompt or
     cache length, an input limit) leaves the comparison on both sides, and the entry reports how many did
-    (like an unfitted prompt). In a corpus whose rows refer to each other it stays a missing answer."""
+    (like an unfitted prompt). In a corpus whose rows refer to each other, or in a fixed-input family parity
+    check, a capacity rejection stays a missing answer."""
     beyond = rejected(candidate)
     if not beyond:
         return judge(item, problems, candidate, native)
@@ -883,6 +896,10 @@ def judge_in_capacity(item: Mapping[str, Any], problems: Sequence[Mapping[str, A
     if item.get("metric") in STRUCTURED_METRICS:
         entry = judge(item, problems, candidate, native)
         return {**entry, "out_of_capacity": len(beyond), "notes": [*entry.get("notes", []), note]}
+    if item.get("metric") in STRICT_PARITY_METRICS:
+        entry = judge(item, problems, candidate, native)
+        # Do not set out_of_capacity here: timing coverage must not treat rejected parity samples as excluded.
+        return {**entry, "capacity_rejections": len(beyond), "notes": [*entry.get("notes", []), note]}
     keep = [index for index in range(len(problems)) if index not in beyond]
     note += " and are left out on both sides"
     if not keep:
@@ -924,8 +941,12 @@ def _probe(service: Mapping[str, Any], operation: str, request: Mapping[str, Any
 
 def keeps_artifacts(model: Mapping[str, Any]) -> bool:
     """A benchmark reads the output files the servers write (their scratch is then kept)."""
-    return any(item.get("postprocess") or item.get("metric") in gold_metrics.ARTIFACT_METRICS
-               for item in model.get("absolute", []))
+    return any(
+        item.get("postprocess")
+        or item.get("metric") in gold_metrics.ARTIFACT_METRICS
+        or bool((item.get("gate") or {}).get("keep_artifacts"))
+        for item in model.get("absolute", [])
+    )
 
 
 def run_native(environment: Environment, model: Mapping[str, Any], python: str, plans: Mapping[str, Sequence],
@@ -1155,8 +1176,9 @@ def entries(model: Mapping[str, Any], plans: Mapping[str, Sequence], candidate: 
                           (("native", native.get("replicas", 1)), ("TRTMC", candidate_replicas)) if copies > 1]
             concurrent += ["both sides answered at once"] if concurrent_sides else []
             if concurrent and entry.get("workload_perf", {}).get("pairs"):
-                entry["workload_perf"] = {**entry["workload_perf"], "light": "white",
-                                          "note": f"{'; '.join(concurrent)}: model-call times are not comparable"}
+                perf = entry["workload_perf"]
+                note = perf.get("note") or f"{'; '.join(concurrent)}: model-call times are not comparable"
+                entry["workload_perf"] = {**perf, "light": "white", "note": note}
             entry["candidate_replicas"], entry["candidate_mps"] = candidate_replicas, candidate_mps
             if concurrent_sides:
                 entry["sides_concurrent"] = True

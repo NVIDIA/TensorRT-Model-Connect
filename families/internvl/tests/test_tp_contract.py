@@ -329,8 +329,18 @@ def test_internvl_does_not_register_unowned_companion_options():
     assert "--companion" not in flags
 
 
-@pytest.mark.parametrize("mode", ["absent", "success", "corrupt", "failure", "cancel", "device_failure", "capacity_failure", "larger_device", "quality_failure", "quality_failure_sm120", "awq_unmapped_qwen2", "awq_unmapped_qwen3", "native_capacity_failure", "native_larger_device", "v12_capacity_failure", "v12_larger_device", "v12_other_context"])
-def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, caplog, mode):
+@pytest.mark.parametrize(
+    ("mode", "modern_release"),
+    [(case, None) for case in (
+        "absent", "success", "corrupt", "failure", "cancel", "device_failure", "capacity_failure",
+        "larger_device", "quality_failure", "quality_failure_sm120", "awq_unmapped_qwen2",
+        "awq_unmapped_qwen3", "native_capacity_failure", "native_larger_device",
+    )] + [
+        (case, release) for release in ("0.12.0", "0.12.1")
+        for case in ("v12_capacity_failure", "v12_larger_device", "v12_other_context", "v12_other_cuda")
+    ],
+)
+def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, caplog, mode, modern_release):
     import json
     from tensorrt_model_connect.build import BuildRequest
     from families.internvl.edge_llm import builder, dispatch
@@ -357,7 +367,7 @@ def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, c
             "num_hidden_layers": 32, "hidden_size": 4096,
         }))
     monkeypatch.setattr(dispatch, "device_memory_bytes", lambda: (
-        40 if mode in {"capacity_failure", "v12_capacity_failure", "v12_other_context"} else 64 if mode == "native_larger_device" else 48
+        40 if mode in {"capacity_failure", "v12_capacity_failure", "v12_other_context", "v12_other_cuda"} else 64 if mode == "native_larger_device" else 48
     ) * 1024 ** 3)
     prefix = tmp_path / "package"
     manifest = prefix / "share/trtmc/edge-llm.json"
@@ -374,14 +384,15 @@ def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, c
     if hasattr(builder, "request_weight_format"):
         monkeypatch.setattr(builder, "request_weight_format", lambda *_: "int4_awq" if mode.startswith(("quality_failure", "awq_unmapped")) else "fp16")
     request = BuildRequest(source, tmp_path / "out", "internvl", "vision_language_generation", "fp16",
-                           max_sequence_length=4096 if mode in {"v12_capacity_failure", "v12_larger_device"} else 384)
+                           max_sequence_length=4096 if modern_release and mode != "v12_other_context" else 384)
     writer = object()
     target = {"os": "linux", "arch": "x86_64", "sm": 80, "tensorrt_version": "11.1.0.106"}
     if mode == "quality_failure_sm120" or mode.startswith("awq_unmapped"):
         target["sm"] = 120
-    if mode.startswith("v12_"):
-        target.update(tensorrt_version="11.4.0.106", cuda_version="13.4")
-        monkeypatch.setattr(builder, "selected_release", lambda: "0.12.0")
+    if modern_release:
+        cuda = {"0.12.0": "13.4", "0.12.1": "13.3"}[modern_release]
+        target.update(tensorrt_version="11.4.0.106", cuda_version="13.2" if mode == "v12_other_cuda" else cuda)
+        monkeypatch.setattr(builder, "selected_release", lambda: modern_release)
     target_calls = []
 
     def local_target():
@@ -422,7 +433,7 @@ def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, c
         "absent", "corrupt", "failure", "device_failure", "native_larger_device",
         "capacity_failure", "v12_capacity_failure", "native_capacity_failure", "awq_unmapped_qwen2", "awq_unmapped_qwen3",
     } else [])
-    assert len(publications) == (1 if mode in {"success", "larger_device", "quality_failure", "quality_failure_sm120", "v12_larger_device", "v12_other_context"} else 0)
+    assert len(publications) == (1 if mode in {"success", "larger_device", "quality_failure", "quality_failure_sm120", "v12_larger_device", "v12_other_context", "v12_other_cuda"} else 0)
     assert len(target_calls) == (0 if mode in {
         "absent", "native_capacity_failure", "native_larger_device",
     } else 1)

@@ -56,6 +56,55 @@ static void consume_error(const trtmc_core_api_v1* core, trtmc_error** error) {
     core->error_release(*error);
     *error = NULL;
 }
+static void video_relevance_contract(const trtmc_core_api_v1* core, const char* root,
+                                     const trtmc_load_options_v1* options) {
+    char path[4096];
+    trtmc_error* error = NULL;
+    trtmc_model* model = NULL;
+    const trtmc_api_header* header = NULL;
+    if (snprintf(path, sizeof(path), "%s/features_c_video_relevance.bundle", root) >=
+            (int)sizeof(path) ||
+        !write_bundle(path, "relevance_video") ||
+        core->model_load(str(path), options, &model, &error) != TRTMC_OK ||
+        core->model_get_task_api(model, str(TRTMC_TASK_TEXT_VIDEO_TO_RELEVANCE), 1, 0, &header,
+                                 &error) != TRTMC_OK) {
+        check(0, "load C video relevance fixture and task table");
+        consume_error(core, &error);
+        core->model_release(model);
+        remove(path);
+        return;
+    }
+    const trtmc_text_video_to_relevance_api_v1* task =
+        (const trtmc_text_video_to_relevance_api_v1*)header;
+    check(header->major == 1 && header->minor == 0 && header->byte_size == sizeof(*task),
+          "C video relevance table has ABI version 1.0");
+    const float first[] = {0.25F, 0, 0}, second[] = {0.75F, 0, 0};
+    const trtmc_image_input_v1 frames[] = {{first, sizeof(first), 1, 1, 3, TRTMC_IMAGE_FLOAT32},
+                                           {second, sizeof(second), 1, 1, 3, TRTMC_IMAGE_FLOAT32}};
+    const double times[] = {2.0, 2.5};
+    const trtmc_string_view candidates[] = {str("long"), str("a"), str("long")};
+    trtmc_text_video_to_relevance_request_v1 input = {{frames, 2, {times, 2}}, {NULL, 3}};
+    trtmc_result* result = (trtmc_result*)(uintptr_t)1;
+    check(task->run(model, &input, NULL, &result, &error) == TRTMC_INVALID_ARGUMENT &&
+              result == NULL && error != NULL,
+          "C rejects a missing candidate array and clears the result");
+    consume_error(core, &error);
+    input.candidates.data = candidates;
+    const trtmc_status status = task->run(model, &input, NULL, &result, &error);
+    core->model_release(model);
+    if (status == TRTMC_OK && result != NULL) {
+        trtmc_f32_view view = {0};
+        check(task->result_view(result, &view, &error) == TRTMC_OK && view.size == 3 &&
+                  view.data[0] == 4.75F && view.data[1] == 1.75F && view.data[2] == 4.75F,
+              "C result owns one logit per candidate in request order");
+        core->result_release(result);
+    } else {
+        check(0, "run C video relevance after supplying candidates");
+    }
+    consume_error(core, &error);
+    remove(path);
+}
+
 static void global_pooled_contracts(const trtmc_core_api_v1* core, const char* root,
                                     const trtmc_load_options_v1* options) {
     const char* modes[] = {"global_pooled", "unknown_image_role"};
@@ -537,6 +586,7 @@ int main(int argc, char** argv) {
     options.struct_size = sizeof(options);
     options.runtime_root = str(argv[1]);
     global_pooled_contracts(core, argv[1], &options);
+    video_relevance_contract(core, argv[1], &options);
     class_identity_contracts(core, argv[1], &options);
     anonymous_class_ownership(core, argv[1], &options);
     unknown_embedding_space_contract(core, argv[1], &options);

@@ -228,6 +228,66 @@ int main(int argc, char** argv) {
     core->model_release(model);
     model = NULL;
     {
+        trtmc_model* class_model = NULL;
+        const trtmc_class_id_to_image_api_v1* generate_class;
+        const float latents[] = {0, -0.25F, 0.5F};
+        trtmc_class_id_to_image_request_v1 request = {17, {latents, 3}};
+        result = NULL;
+        check(write_bundle(bundle, "class_image"), "class image fixture bundle");
+        check(success(core->model_load(string(bundle), &options, &class_model, &error), &error),
+              "class image fixture loads");
+        check(success(core->model_get_task_api(class_model, string(TRTMC_TASK_CLASS_ID_TO_IMAGE), 1,
+                                               0, &table, &error),
+                      &error),
+              "class image C table is discoverable");
+        generate_class = (const trtmc_class_id_to_image_api_v1*)table;
+        if (!generate_class)
+            return 2;
+        check(success(generate_class->run(class_model, &request, NULL, &result, &error), &error) &&
+                  success(generate_class->result_view(result, &view, &error), &error) &&
+                  view.pixel_count == 3 && view.pixels[0] == 0.25F &&
+                  view.pixels[1] == 17.F / 255 - 0.25F && view.pixels[2] == 0.625F,
+              "class ordinal and every replay value reach C image output");
+        core->result_release(result);
+        result = NULL;
+        request.class_id = UINT64_MAX;
+        check(generate_class->run(class_model, &request, NULL, &result, &error) ==
+                      TRTMC_INVALID_ARGUMENT &&
+                  !result,
+              "large class ordinals are never truncated before family validation");
+        core->error_release(error);
+        error = NULL;
+        request.class_id = 17;
+        request.initial_latents.data = NULL;
+        check(generate_class->run(class_model, &request, NULL, &result, &error) ==
+                      TRTMC_INVALID_ARGUMENT &&
+                  !result,
+              "class image replay rejects null positive-length storage");
+        core->error_release(error);
+        error = NULL;
+        request.initial_latents = (trtmc_f32_view){latents, UINT64_MAX};
+        check(generate_class->run(class_model, &request, NULL, &result, &error) ==
+                      TRTMC_INVALID_ARGUMENT &&
+                  !result,
+              "class image replay count cannot overflow host storage");
+        core->error_release(error);
+        error = NULL;
+        request.initial_latents = (trtmc_f32_view){latents, 3};
+        check(generate_class->run(single, &request, NULL, &result, &error) == TRTMC_UNSUPPORTED &&
+                  !result,
+              "another provider's class image table cannot enable an undeclared contract");
+        core->error_release(error);
+        error = NULL;
+        check(success(generate_class->run(class_model, &request, NULL, &result, &error), &error),
+              "class image model recovers after rejected calls");
+        core->model_release(class_model);
+        check(success(generate_class->result_view(result, &view, &error), &error) &&
+                  view.pixels[2] == 0.625F,
+              "C class image result keeps its model and pixels alive");
+        core->result_release(result);
+        result = NULL;
+    }
+    {
         trtmc_text_to_image_request_v1 input = {string("participate"), {NULL, 0}};
         result = NULL;
         check(write_bundle(bundle, "worker"), "worker fixture bundle");
@@ -240,6 +300,70 @@ int main(int argc, char** argv) {
               "C caller observes explicit non-output participant completion");
         core->result_release(result);
         core->model_release(model);
+    }
+    {
+        trtmc_model* embedding_model = NULL;
+        const trtmc_embedding_to_image_api_v1* generate_embedding;
+        const float positive[] = {-2, 0.75F}, negative[] = {3, -4}, latents[] = {0, -0.25F, 0.5F};
+        trtmc_embedding_to_image_request_v1 request = {{positive, 2}, {negative, 2}, {latents, 3}};
+        trtmc_f32_view* operands[] = {&request.embedding, &request.negative_embedding,
+                                      &request.initial_latents};
+        result = NULL;
+        check(write_bundle(bundle, "embedding_image"), "embedding image fixture bundle");
+        check(success(core->model_load(string(bundle), &options, &embedding_model, &error), &error),
+              "embedding image provider loads");
+        check(
+            success(core->model_get_task_api(embedding_model, string(TRTMC_TASK_EMBEDDING_TO_IMAGE),
+                                             1, 0, &table, &error),
+                    &error),
+            "embedding image C table is discoverable");
+        generate_embedding = (const trtmc_embedding_to_image_api_v1*)table;
+        if (!generate_embedding)
+            return 2;
+        check(success(generate_embedding->run(embedding_model, &request, NULL, &result, &error),
+                      &error) &&
+                  success(generate_embedding->result_view(result, &view, &error), &error) &&
+                  view.pixel_count == 3 && view.pixels[0] == 0.25F && view.pixels[1] == -5.25F &&
+                  view.pixels[2] == 5.25F,
+              "C embedding request preserves both conditioning vectors and latent replay");
+        core->result_release(result);
+        result = NULL;
+        for (unsigned i = 0; i < 3; ++i) {
+            const trtmc_f32_view saved = *operands[i];
+            operands[i]->data = NULL;
+            check(generate_embedding->run(embedding_model, &request, NULL, &result, &error) ==
+                          TRTMC_INVALID_ARGUMENT &&
+                      !result,
+                  "every embedding request span rejects null positive-length storage");
+            core->error_release(error);
+            error = NULL;
+            *operands[i] = saved;
+            operands[i]->size = UINT64_MAX;
+            check(generate_embedding->run(embedding_model, &request, NULL, &result, &error) ==
+                          TRTMC_INVALID_ARGUMENT &&
+                      !result,
+                  "embedding request span sizes cannot overflow host storage");
+            core->error_release(error);
+            error = NULL;
+            *operands[i] = saved;
+        }
+        check(generate_embedding->run(single, &request, NULL, &result, &error) ==
+                      TRTMC_UNSUPPORTED &&
+                  !result,
+              "embedding API cannot enable an undeclared provider contract");
+        core->error_release(error);
+        error = NULL;
+        request.negative_embedding = (trtmc_f32_view){NULL, 0};
+        request.initial_latents = (trtmc_f32_view){NULL, 0};
+        check(success(generate_embedding->run(embedding_model, &request, NULL, &result, &error),
+                      &error),
+              "empty optional negative and replay operands reach the provider");
+        core->model_release(embedding_model);
+        check(success(generate_embedding->result_view(result, &view, &error), &error) &&
+                  view.pixels[1] == -2 && view.pixels[2] == 0.75F,
+              "embedding image result outlives its model handle");
+        core->result_release(result);
+        result = NULL;
     }
     core->model_release(single);
     remove(bundle);

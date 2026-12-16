@@ -7,6 +7,10 @@
 #include "families/phi4_multimodal/runtime/phi4_longrope.h"
 #include "families/phi4_multimodal/runtime/sampler.h"
 
+#ifdef TRTMC_PHI4_TEST_SDK_RELEASE
+#include "families/phi4_multimodal/runtime/edge_llm/adapter.h"
+#endif
+
 #include <cmath>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -34,6 +38,23 @@ void rejects(const std::string& text, const std::string& message) {
 } // namespace
 
 int main() {
+#ifdef TRTMC_PHI4_TEST_SDK_RELEASE
+    using trtmc::phi4_multimodal::edge_llm::accepts_release;
+    const std::string release = TRTMC_PHI4_TEST_SDK_RELEASE;
+    const bool patch = release == "0.12.1";
+    const char* base_sha = "513dcd18291e587c80928911a480761352f3c2d8";
+    const char* patch_sha = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+    nlohmann::json marker = {{"edge_release", release}, {"edge_revision", nullptr}};
+    check(accepts_release(marker), "matching installed Edge release");
+    marker["edge_revision"] = patch ? patch_sha : base_sha;
+    check(accepts_release(marker), "matching official source");
+    marker["edge_revision"] = patch ? base_sha : patch_sha;
+    check(!accepts_release(marker), "wrong source revision");
+    marker["edge_release"] = patch ? "0.12.0" : "0.12.1";
+    check(!accepts_release(marker), "foreign source receipt");
+    marker["edge_revision"] = nullptr;
+    check(!accepts_release(marker), "foreign installed release");
+#endif
     trtmc::Phi4MultimodalSamplingParams sampling;
     sampling.eos_token_id = 199999;
     sampling.additional_eos_token_ids = {200020, 199999};

@@ -1,0 +1,8 @@
+{
+  "illustration": "caption",
+  "run": [
+    "Describe an image",
+    "--image scene.png --prompt \"en\"",
+    "Use an empty prompt or a supported language code such as en, de or fr."
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "controls": [
+    {
+      "name": "--max-sequence-length",
+      "scope": "Build",
+      "type": "tokens",
+      "default": "min(256, checkpoint capacity)",
+      "accepted": "Positive integer up to the learned position capacity of the checkpoint.",
+      "source": "families/gpt2/model.py#L238-L245"
+    },
+    {
+      "name": "--tensor-parallel-size",
+      "scope": "Build",
+      "type": "integer",
+      "default": "1",
+      "accepted": "1, 2, 4 or 8. The attention head count, key/value head count and intermediate width must each be divisible by this size. FP8 requires 1.",
+      "source": "families/gpt2/parallel.py#L32-L75"
+    },
+    {
+      "name": "--quantization",
+      "scope": "Build",
+      "type": "choice",
+      "default": "none",
+      "accepted": "Use FP8 only on a single device with FP16 or BF16 precision and an unquantized checkpoint.",
+      "source": "families/gpt2/model.py#L246-L256"
+    }
+  ],
+  "cards": {
+    "openai-community/gpt2": {
+      "title": "GPT-2",
+      "rank": 12,
+      "preferred": "gpt2-125m"
+    }
+  }
+}

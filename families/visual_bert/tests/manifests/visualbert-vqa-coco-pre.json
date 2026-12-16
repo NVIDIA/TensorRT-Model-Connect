@@ -1,0 +1,193 @@
+{
+  "name": "visualbert-vqa-coco-pre",
+  "family": "visual_bert",
+  "task": "text_region_features_to_pretraining_scores",
+  "hf_id": "uclanlp/visualbert-vqa-coco-pre",
+  "hf_revision": "884aaef1fb6bed1429cae8c3abc314011a3a429f",
+  "external_files": [
+    {
+      "path": "bert-base-uncased-vocab.txt",
+      "url": "https://huggingface.co/google-bert/bert-base-uncased/resolve/86b5e0934494bd15c9632b12f734a8a67f723594/vocab.txt"
+    }
+  ],
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "bundle": "visualbert-vqa-coco-pre.bundle",
+  "testcases": [
+    {
+      "name": "visualbert-vqa-coco-pre-default",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompt": "the capital of france is [MASK].",
+      "input_ids": [
+        101,
+        1996,
+        3007,
+        1997,
+        2605,
+        2003,
+        103,
+        1012,
+        102
+      ],
+      "region_count": 1,
+      "region_seed": 11,
+      "expected_masked_token_id": 3000,
+      "expected_masked_token": "paris"
+    },
+    {
+      "name": "visualbert-vqa-coco-pre-aligned",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompt": "a person rides a [MASK] on the street.",
+      "input_ids": [
+        101,
+        1037,
+        2711,
+        12271,
+        1037,
+        103,
+        2006,
+        1996,
+        2395,
+        1012,
+        102
+      ],
+      "attention_mask": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        1,
+        1
+      ],
+      "token_type_ids": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "visual_attention_mask": [
+        1,
+        1,
+        0
+      ],
+      "visual_token_type_ids": [
+        0,
+        1,
+        1
+      ],
+      "image_text_alignment": [
+        [
+          2,
+          2,
+          5
+        ],
+        [
+          -1,
+          -1,
+          -1
+        ],
+        [
+          0,
+          4,
+          -1
+        ]
+      ],
+      "region_count": 3,
+      "region_seed": 35,
+      "expected_masked_token_id": 7997,
+      "expected_masked_token": "bike"
+    },
+    {
+      "name": "visualbert-vqa-coco-pre-profile-limit",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompt": "a person rides a [MASK] on the street.",
+      "input_ids": [
+        101,
+        1037,
+        2711,
+        12271,
+        1037,
+        103,
+        2006,
+        1996,
+        2395,
+        1012,
+        102
+      ],
+      "attention_mask": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        1,
+        1
+      ],
+      "token_type_ids": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "visual_attention_mask": [
+        1,
+        1,
+        0
+      ],
+      "visual_token_type_ids": [
+        0,
+        1,
+        1
+      ],
+      "image_text_alignment": [
+        [
+          2,
+          2,
+          5
+        ],
+        [
+          -1,
+          -1,
+          -1
+        ],
+        [
+          0,
+          4,
+          -1
+        ]
+      ],
+      "region_count": 512,
+      "region_seed": 35,
+      "expected_masked_token_id": 7997,
+      "expected_masked_token": "bike",
+      "pad_to_limits": true
+    }
+  ]
+}

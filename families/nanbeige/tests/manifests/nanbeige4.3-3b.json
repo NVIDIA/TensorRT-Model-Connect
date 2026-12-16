@@ -1,0 +1,20 @@
+{
+  "name": "nanbeige4.3-3b",
+  "hf_id": "Nanbeige/Nanbeige4.3-3B",
+  "hf_revision": "2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12",
+  "trust_remote_code": false,
+  "family": "nanbeige",
+  "task": "text_continuation",
+  "bundle": "nanbeige4.3-3b.bundle",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [
+    {
+      "name": "nanbeige4.3-3b",
+      "premerge": true,
+      "input_fixture": "nanbeige4.3-3b.json",
+      "max_new_tokens": 16
+    }
+  ]
+}

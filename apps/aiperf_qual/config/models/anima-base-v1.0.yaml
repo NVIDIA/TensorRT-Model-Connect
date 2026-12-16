@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/anima/reference/adapter.py
+  requirements: families/anima/requirements.txt
+  precision: fp32
+  mode: eager
+request: {height: 64, width: 64, num_steps: 2, guidance_scale: 4.0}
+absolute: [fixed_latent_image_parity]
+supplementary: []
+benchmarks:
+  fixed_latent_image_parity:
+    suite: anima-base-v1.0-fixed-latent
+    metric: image_parity
+    # The worker returns RGB8 PNGs. Use a PSNR floor that accounts for quantization.
+    gate: {min_psnr: 42.0, min_ssim: 0.99}
+    suite_definition:
+      suite: anima-base-v1.0-fixed-latent
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/anima/reference/inputs.py
+      selection: {method: first, count: 3}
+      request: {height: 64, width: 64, guidance_scale: 4.0}
+performance:
+  suite: {from_benchmark: anima-base-v1.0-fixed-latent}

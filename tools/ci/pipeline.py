@@ -26,6 +26,10 @@ class CiPipeline:
             "lint": (("Lint changed source files", quality.lint_changed_files),),
             "source-quality": (("Run new-architecture source checks", quality.run),),
             "premerge-unit": (("Run all CPU units", UnitTestRunner(context).premerge),),
+            "premerge-unit-python": (
+                ("Run Python CPU units", UnitTestRunner(context).python_units),
+            ),
+            "premerge-unit-cpp": (("Run C++ CPU units", UnitTestRunner(context).cpp_units),),
             "package": (
                 ("Build native wheel", package.build),
                 ("Install and verify native wheel", package.install_once),

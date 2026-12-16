@@ -107,6 +107,22 @@ GPU time of one clip (ms), batch 1, B300 SXM6; engines: median of 7 rounds of
 
 The fp16 plan is half the size of the fp32 plan (0.60 against 1.18 GiB).
 
+## Quantization
+
+FP8 and NVFP4 are not used, and the builder refuses quantization.
+`facebook/hubert-large-ls960-ft` (24 layers, width 1024, about 0.32B
+parameters) runs one clip at batch 1, and the existing fp16 build is already
+4.5x to 11x faster than fp32 (table above). The closest measured precedent is
+wav2vec2, the same encoder design: FP8 on the fp16 graph of
+`facebook/wav2vec2-base-960h` was only 1.01x to 1.02x faster on B200 and 1.05x
+to 1.08x on B300, changed 13% of the transcripts against the reference model
+and failed the exact E2E transcript check, so it was not shipped (see
+`families/wav2vec2/README.md`). FP8 touches only the encoder GEMMs; the
+convolutional feature encoder, the normalisations and the attention stay as
+they are, and fp16 alone already changes 15 of 2,620 `test-clean`
+transcripts. NVFP4: TensorRT has no FP4 convolution, and the projections are
+not bound by weight reads at batch 1. Not measured on GPU for this family.
+
 ## Validation
 
 `tests/test_model.py` runs the family's dataflow on the CPU, with the

@@ -5,13 +5,17 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import tensorrt as trt
 
 from .decoder_builder import build_decoder
 from .vision_builder import build_vision_tower
 
 
-def build_vision(weights, cfg, verbose):
+PRECISIONS = {"fp32": trt.float32, "fp16": trt.float16, "bf16": trt.bfloat16}
+
+
+def build_vision(weights, cfg, verbose, dtype=trt.float32):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -34,7 +38,12 @@ def build_vision(weights, cfg, verbose):
     pixels = network.add_input(
         "pixel_values", trt.float32, (1, 3, vision["image_size"], vision["image_size"])
     )
-    output = build_vision_tower(network, pixels, weights, graph_config)
+    # The patch convolution reads the fp32 pixels; the tower after it runs in ``dtype``.
+    output = build_vision_tower(
+        network, pixels, weights, graph_config, dtype=dtype if dtype != trt.float32 else np.float32
+    )
+    if output.dtype != trt.float32:
+        output = network.add_cast(output, trt.float32).get_output(0)
     output.name = "image_features"
     network.mark_output(output)
     plan = builder.build_serialized_network(network, options)
@@ -49,7 +58,7 @@ def build(request, writer):
     if request.task != "images_text_to_text" or request.backend != "trt":
         raise ValueError("Idefics3 requires images_text_to_text with backend=trt")
     if (
-        request.precision != "fp32"
+        request.precision not in PRECISIONS
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -61,7 +70,7 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "Idefics3 supports one fp32 image/question with default checkpoint tiling"
+            "Idefics3 supports one fp32, fp16 or bf16 image/question with default checkpoint tiling"
         )
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
@@ -121,8 +130,9 @@ def build(request, writer):
     eos = generation["eos_token_id"]
     eos = eos if isinstance(eos, list) else [eos]
     writer.set_header(family="idefics3", task=request.task, backend=request.backend)
-    writer.add_bytes("vision.plan", build_vision(weights, cfg, request.verbose))
-    writer.add_bytes("decoder.plan", build_decoder(weights, text, length, request.verbose))
+    dtype = PRECISIONS[request.precision]
+    writer.add_bytes("vision.plan", build_vision(weights, cfg, request.verbose, dtype))
+    writer.add_bytes("decoder.plan", build_decoder(weights, text, length, request.verbose, dtype))
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",

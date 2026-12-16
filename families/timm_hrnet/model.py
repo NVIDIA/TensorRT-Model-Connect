@@ -27,6 +27,7 @@ import tensorrt as trt
 
 from . import graph
 from .checkpoint import Checkpoint
+from .quantization import check_not_quantized, configure_fp8_build, create_quant_context
 
 
 if TYPE_CHECKING:
@@ -159,27 +160,36 @@ def _fold(
     return (weight * scale.reshape(-1, 1, 1, 1)).astype(dtype), bias.astype(dtype)
 
 
-def _residual(network, tensor, weights, prefix: str, dtype, *, bottleneck: bool):
+def _convolution(network, tensor, weights, key: str, dtype, *, quant=None, **options):
+    """One BN-folded convolution; an FP8 convolution when ``quant`` quantizes ``key``."""
+    if quant is not None and quant.should_quantize(key):
+        return quant.convolution(network, tensor, key, **options)
+    return graph.convolution(
+        network, tensor, weights[f"{key}.weight"], weights[f"{key}.bias"], dtype=dtype,
+        **options,
+    )
+
+
+def _residual(network, tensor, weights, prefix: str, dtype, *, bottleneck: bool, quant=None):
     """A basic block or a bottleneck, with an optional projection shortcut."""
     shortcut = tensor
     leaves = ("conv1", "conv2", "conv3") if bottleneck else ("conv1", "conv2")
     for position, leaf in enumerate(leaves, start=1):
         weight = weights[f"{prefix}.{leaf}.weight"]
-        tensor = graph.convolution(
-            network, tensor, weight, weights[f"{prefix}.{leaf}.bias"],
-            padding=int(weight.shape[2]) // 2, dtype=dtype,
+        tensor = _convolution(
+            network, tensor, weights, f"{prefix}.{leaf}", dtype, quant=quant,
+            padding=int(weight.shape[2]) // 2,
         )
         if position != len(leaves):
             tensor = graph.relu(network, tensor)
     if f"{prefix}.downsample.weight" in weights:
-        shortcut = graph.convolution(
-            network, shortcut, weights[f"{prefix}.downsample.weight"],
-            weights[f"{prefix}.downsample.bias"], dtype=dtype,
+        shortcut = _convolution(
+            network, shortcut, weights, f"{prefix}.downsample", dtype, quant=quant
         )
     return graph.relu(network, graph.add(network, tensor, shortcut))
 
 
-def _transition(network, weights, prefix: str, inputs, branches: int, dtype):
+def _transition(network, weights, prefix: str, inputs, branches: int, dtype, quant=None):
     """Widen the branch list to `branches` entries.
 
     An existing branch either passes through untouched or goes through one 3x3
@@ -189,9 +199,9 @@ def _transition(network, weights, prefix: str, inputs, branches: int, dtype):
     for index in range(branches):
         if index < len(inputs):
             if f"{prefix}.{index}.weight" in weights:
-                tensor = graph.convolution(
-                    network, inputs[index], weights[f"{prefix}.{index}.weight"],
-                    weights[f"{prefix}.{index}.bias"], padding=1, dtype=dtype,
+                tensor = _convolution(
+                    network, inputs[index], weights, f"{prefix}.{index}", dtype, quant=quant,
+                    padding=1,
                 )
                 outputs.append(graph.relu(network, tensor))
             else:
@@ -200,9 +210,9 @@ def _transition(network, weights, prefix: str, inputs, branches: int, dtype):
         tensor = inputs[-1]
         step = 0
         while f"{prefix}.{index}.{step}.weight" in weights:
-            tensor = graph.convolution(
-                network, tensor, weights[f"{prefix}.{index}.{step}.weight"],
-                weights[f"{prefix}.{index}.{step}.bias"], stride=2, padding=1, dtype=dtype,
+            tensor = _convolution(
+                network, tensor, weights, f"{prefix}.{index}.{step}", dtype, quant=quant,
+                stride=2, padding=1,
             )
             tensor = graph.relu(network, tensor)
             step += 1
@@ -212,7 +222,7 @@ def _transition(network, weights, prefix: str, inputs, branches: int, dtype):
     return outputs
 
 
-def _fuse(network, weights, prefix: str, inputs, dtype):
+def _fuse(network, weights, prefix: str, inputs, dtype, quant=None):
     """Sum every branch into every branch, rescaling to match resolutions.
 
     A higher-index branch is at lower resolution, so it is projected with a 1x1
@@ -227,18 +237,16 @@ def _fuse(network, weights, prefix: str, inputs, dtype):
             if column == row:
                 term = source
             elif column > row:
-                term = graph.convolution(
-                    network, source, weights[f"{prefix}.{row}.{column}.weight"],
-                    weights[f"{prefix}.{row}.{column}.bias"], dtype=dtype,
+                term = _convolution(
+                    network, source, weights, f"{prefix}.{row}.{column}", dtype, quant=quant
                 )
                 term = graph.nearest_upsample(network, term, 2 ** (column - row))
             else:
                 term = source
                 for step in range(row - column):
-                    term = graph.convolution(
-                        network, term, weights[f"{prefix}.{row}.{column}.{step}.weight"],
-                        weights[f"{prefix}.{row}.{column}.{step}.bias"],
-                        stride=2, padding=1, dtype=dtype,
+                    term = _convolution(
+                        network, term, weights, f"{prefix}.{row}.{column}.{step}", dtype,
+                        quant=quant, stride=2, padding=1,
                     )
                     if step != row - column - 1:
                         term = graph.relu(network, term)
@@ -247,12 +255,16 @@ def _fuse(network, weights, prefix: str, inputs, dtype):
     return outputs
 
 
-def _weights(checkpoint: Checkpoint, layout: dict[str, Any], dtype: np.dtype):
-    result: dict[str, np.ndarray] = {}
+def _conv_sources(checkpoint: Checkpoint, layout: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """Every convolution of the graph, in build order: graph key -> (weight tensor, norm).
+
+    The graph key (for example ``stem.1``, ``incre.0.conv1`` or ``final``) names the
+    folded weight in ``_weights`` and the convolution in the FP8 scale file.
+    """
+    result: dict[str, tuple[str, str]] = {}
 
     def fold(conv: str, norm: str, key: str) -> None:
-        weight, bias = _fold(checkpoint, conv, norm, dtype)
-        result[f"{key}.weight"], result[f"{key}.bias"] = weight, bias
+        result[key] = (conv, norm)
 
     fold("conv1.weight", "bn1", "stem.0")
     fold("conv2.weight", "bn2", "stem.1")
@@ -306,6 +318,13 @@ def _weights(checkpoint: Checkpoint, layout: dict[str, Any], dtype: np.dtype):
         fold(f"downsamp_modules.{index}.0.weight", f"downsamp_modules.{index}.1",
              f"downsamp.{index}")
     fold("final_layer.0.weight", "final_layer.1", "final")
+    return result
+
+
+def _weights(checkpoint: Checkpoint, layout: dict[str, Any], dtype: np.dtype):
+    result: dict[str, np.ndarray] = {}
+    for key, (conv, norm) in _conv_sources(checkpoint, layout).items():
+        result[f"{key}.weight"], result[f"{key}.bias"] = _fold(checkpoint, conv, norm, dtype)
     result["classifier.weight"] = checkpoint.tensor("classifier.weight").astype(dtype)
     result["classifier.bias"] = checkpoint.tensor("classifier.bias").astype(dtype)
     if result["classifier.weight"].ndim != 2 or result["classifier.bias"].shape != (
@@ -315,7 +334,7 @@ def _weights(checkpoint: Checkpoint, layout: dict[str, Any], dtype: np.dtype):
     return result
 
 
-def _head(network, weights, branches, dtype):
+def _head(network, weights, branches, dtype, quant=None):
     """Collapse the branches into one tensor at the lowest resolution.
 
     Each branch gets its own bottleneck, then the running sum is downsampled to
@@ -323,18 +342,18 @@ def _head(network, weights, branches, dtype):
     """
     total = None
     for index, source in enumerate(branches):
-        widened = _residual(network, source, weights, f"incre.{index}", dtype, bottleneck=True)
+        widened = _residual(
+            network, source, weights, f"incre.{index}", dtype, bottleneck=True, quant=quant
+        )
         if total is None:
             total = widened
             continue
-        reduced = graph.convolution(
-            network, total, weights[f"downsamp.{index - 1}.weight"],
-            weights[f"downsamp.{index - 1}.bias"], stride=2, padding=1, dtype=dtype,
+        reduced = _convolution(
+            network, total, weights, f"downsamp.{index - 1}", dtype, quant=quant,
+            stride=2, padding=1,
         )
         total = graph.add(network, widened, graph.relu(network, reduced))
-    tensor = graph.convolution(
-        network, total, weights["final.weight"], weights["final.bias"], dtype=dtype
-    )
+    tensor = _convolution(network, total, weights, "final", dtype, quant=quant)
     return graph.relu(network, tensor)
 
 
@@ -343,6 +362,7 @@ def _build_engine(
     checkpoint: Checkpoint,
     precision: str,
     verbose: bool,
+    quantization: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     if precision == "fp16":
         numpy_dtype, tensor_dtype = np.float16, trt.float16
@@ -355,6 +375,18 @@ def _build_engine(
     weights = _weights(checkpoint, layout, numpy_dtype)
     if weights["classifier.weight"].shape[0] != config["num_classes"]:
         raise ValueError("HRNet classifier dimensions do not match config.json")
+    quant = None
+    if quantization is not None:
+        sources = _conv_sources(checkpoint, layout)
+        quant = create_quant_context(
+            config,
+            layout,
+            sources,
+            checkpoint,
+            lambda key: _fold(checkpoint, *sources[key], np.float32),
+            quantization,
+            precision=precision,
+        )
 
     height = config["image_height"]
     width = config["image_width"]
@@ -376,6 +408,7 @@ def _build_engine(
     builder_config.max_aux_streams = 0
     builder_config.set_flag(trt.BuilderFlag.DISABLE_TIMING_CACHE)
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    configure_fp8_build(builder_config, quant)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
     if pixels is None:
@@ -389,20 +422,19 @@ def _build_engine(
 
     # Two strided 3x3 convolutions take the input to one quarter size.
     for stem in ("stem.0", "stem.1"):
-        hidden = graph.convolution(
-            network, hidden, weights[f"{stem}.weight"], weights[f"{stem}.bias"],
-            stride=2, padding=1, dtype=numpy_dtype,
+        hidden = _convolution(
+            network, hidden, weights, stem, numpy_dtype, quant=quant, stride=2, padding=1
         )
         hidden = graph.relu(network, hidden)
 
     for index in range(layout["layer1"]):
         hidden = _residual(network, hidden, weights, f"layer1.{index}", numpy_dtype,
-                           bottleneck=True)
+                           bottleneck=True, quant=quant)
 
     branches = [hidden]
     for (transition, _), stage in zip(_STAGES, layout["stages"]):
         branches = _transition(
-            network, weights, transition, branches, stage["branches"], numpy_dtype
+            network, weights, transition, branches, stage["branches"], numpy_dtype, quant
         )
         for module in range(stage["modules"]):
             prefix = f"{stage['name']}.{module}"
@@ -412,12 +444,14 @@ def _build_engine(
                 for index in range(depth):
                     tensor = _residual(
                         network, tensor, weights, f"{prefix}.branches.{branch}.{index}",
-                        numpy_dtype, bottleneck=False,
+                        numpy_dtype, bottleneck=False, quant=quant,
                     )
                 encoded.append(tensor)
-            branches = _fuse(network, weights, f"{prefix}.fuse_layers", encoded, numpy_dtype)
+            branches = _fuse(
+                network, weights, f"{prefix}.fuse_layers", encoded, numpy_dtype, quant
+            )
 
-    hidden = _head(network, weights, branches, numpy_dtype)
+    hidden = _head(network, weights, branches, numpy_dtype, quant)
     shape = hidden.shape
     hidden = graph.global_average_pool(network, hidden, int(shape[2]), int(shape[3]))
     logits = graph.classifier(
@@ -464,8 +498,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("timm_hrnet does not support context parallelism")
     if request.task != "classification":
         raise ValueError("timm_hrnet supports only task=classification")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("timm_hrnet does not support quantization")
+    quantization = None if request.quantization in {None, "none"} else str(request.quantization)
+    if quantization not in {None, "fp8"}:
+        raise NotImplementedError(
+            f"timm_hrnet supports quantization fp8 or none; got {quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("timm_hrnet does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
@@ -473,11 +510,15 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     _positive_int(request.max_sequence_length or 1, "max_sequence_length")
     model_dir = Path(request.model_dir)
     raw = _read_config(model_dir)
+    checkpoint = Checkpoint.open(model_dir)
+    if quantization is not None:
+        check_not_quantized(model_dir, raw, checkpoint)
     plan, runtime = _build_engine(
         raw,
-        Checkpoint.open(model_dir),
+        checkpoint,
         str(request.precision).lower(),
         bool(request.verbose),
+        quantization,
     )
     writer.set_header(family="timm_hrnet", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", plan)

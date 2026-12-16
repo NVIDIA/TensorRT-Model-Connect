@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
-from importlib.metadata import PackageNotFoundError, distribution
+from importlib.util import find_spec
 from pathlib import Path
 import shutil
 import subprocess
@@ -23,6 +23,7 @@ from ..prepared_quantization import check_compressed_projections, compressed_sta
 _RELEASES = {
     "0.11.0": (1, "revision", "95515c2f87fba8982db5a519f9022277667b3cc9", "experimental.builder.cli"),
     "0.12.0": (2, "release_revision", "513dcd18291e587c80928911a480761352f3c2d8", "tensorrt_edgellm.builder.cli"),
+    "0.12.1": (2, "release_revision", "23aa9e4da4a549f15cf0357e0ab1b1d26071132e", "tensorrt_edgellm.builder.cli"),
 }
 
 
@@ -33,13 +34,14 @@ def local_target() -> dict:
 
 def _package_prefixes(*, report_conflict: bool = False) -> list[Path]:
     """Use the active wheel's SDK with its native runner, or standalone prefixes."""
-    try:
-        package = distribution("tensorrt-model-connect")
-    except PackageNotFoundError:
+    spec = find_spec("tensorrt_model_connect")
+    if spec is None or not spec.origin:
         return cmake_prefixes()
-    module_dir = Path(package.locate_file("tensorrt_model_connect"))
+    module_dir = Path(spec.origin).parent
     receipt = module_dir / "share/trtmc/edge-llm.json"
-    if (module_dir / "bin/trtmc").is_file() and (receipt.exists() or receipt.is_symlink()):
+    if (module_dir / "bin/trtmc").is_file():
+        if not receipt.exists() and not receipt.is_symlink():
+            return []
         if report_conflict:
             for prefix in cmake_prefixes():
                 other = prefix / "share/trtmc/edge-llm.json"
@@ -86,7 +88,7 @@ def installed_package(target: dict) -> dict:
         if release is None or package.get("schema_version") != release[0]:
             raise ValueError(f"Unsupported Edge package release or schema: {manifest}")
         revision_key, pinned = release[1:3]
-        allowed = (pinned, None) if package["version"] == "0.12.0" else (pinned,)
+        allowed = (pinned, None) if release[0] == 2 else (pinned,)
         if revision_key not in package or package[revision_key] not in allowed:
             raise ValueError(f"Unsupported Edge package source revision: {manifest}")
         if package.get("arch") != target["arch"]:
@@ -124,8 +126,10 @@ def builder_python(package: dict, target: dict, requested: Path | None = None) -
     version = package["version"]
     module = _RELEASES[version][3]
     interpreter = sys.executable if requested is None else str(requested)
-    pin_check = ("import transformers; assert transformers.__version__ == '5.17.0'; "
-                 if version == "0.12.0" else "")
+    # Preparation imports the full builder once. Its dependency check only needs
+    # the installed Transformers pin and an importable CLI module, not the graph stack.
+    pin_check = ("from importlib.metadata import version; assert version('transformers') == '5.17.0'; "
+                 if _RELEASES[version][0] == 2 else "")
     try:
         if not Path(interpreter).is_absolute() or not Path(interpreter).is_file():
             raise ValueError("Edge builder Python must be an existing absolute interpreter path")
@@ -135,7 +139,7 @@ def builder_python(package: dict, target: dict, requested: Path | None = None) -
                 "-I",
                 "-c",
                 "import json, tensorrt, tensorrt_edgellm; "
-                f"{pin_check}from {module} import main; "
+                f"{pin_check}from importlib.util import find_spec; assert find_spec({module!r}) is not None; "
                 "print(json.dumps([tensorrt_edgellm.__version__, tensorrt.__version__]))",
             ],
             check=True,
@@ -244,10 +248,11 @@ def prepare(
     package = installed_package(target)
     weight_format = request_weight_format(request, raw)
     compressed = compressed_static_fp8(raw.get("quantization_config") or {})
-    if compressed and package["version"] != "0.12.0":
-        raise ValueError("The calibrated compressed-tensors route requires Edge 0.12.0")
+    schema = _RELEASES[package["version"]][0]
+    if compressed and schema != 2:
+        raise ValueError("The calibrated compressed-tensors route requires an Edge 0.12 SDK")
     interpreter = builder_python(package, target, getattr(request, "edge_builder_python", None))
-    if package["version"] == "0.12.0" and draft_dir is not None:
+    if schema == 2 and draft_dir is not None:
         _check_draft_offsets(interpreter, draft_dir, log_path)
     checkpoint = staging / "edge_llm/checkpoint"
     sources = [(Path(request.model_dir), checkpoint)]
@@ -338,7 +343,7 @@ def prepare(
     return files, {
         "version": 1,
         "edge_revision": package[_RELEASES[package["version"]][1]],
-        **({"edge_release": package["version"]} if package["version"] == "0.12.0" else {}),
+        **({"edge_release": package["version"]} if schema == 2 else {}),
         "target": target,
         "precision": "fp16",
         "weight_format": weight_format,

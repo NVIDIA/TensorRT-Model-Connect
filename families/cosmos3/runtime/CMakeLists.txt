@@ -47,7 +47,7 @@ install(TARGETS trtmc_model_cosmos3
 )
 
 if(TRTMC_BUILD_TESTS)
-  foreach(test_name IN ITEMS conditioning runtime_config vae_cache)
+  foreach(test_name IN ITEMS conditioning runtime_config vae_cache task_contract)
     add_executable(test_cosmos3_${test_name}
       ${PROJECT_SOURCE_DIR}/families/cosmos3/tests/cpp/test_cosmos3_${test_name}.cpp
     )
@@ -62,4 +62,34 @@ if(TRTMC_BUILD_TESTS)
     target_compile_options(test_cosmos3_${test_name} PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME cosmos3_${test_name} COMMAND test_cosmos3_${test_name})
   endforeach()
+
+  set(_cosmos_fixture "${CMAKE_CURRENT_BINARY_DIR}/model-binding.bundle")
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_custom_command(OUTPUT "${_cosmos_fixture}"
+    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${PROJECT_SOURCE_DIR}/core/builder"
+            ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/../tests/cpp/make_binding_fixture.py" "${_cosmos_fixture}"
+    DEPENDS ../tests/cpp/make_binding_fixture.py VERBATIM)
+  add_custom_target(cosmos3_binding_fixture DEPENDS "${_cosmos_fixture}")
+  add_executable(test_cosmos3_model_binding ../tests/cpp/test_cosmos3_model_binding.cpp)
+  target_link_libraries(test_cosmos3_model_binding PRIVATE trtmc_model_cosmos3 trtmc_core)
+  set_target_properties(test_cosmos3_model_binding PROPERTIES ENABLE_EXPORTS ON)
+  add_dependencies(test_cosmos3_model_binding cosmos3_binding_fixture)
+  add_test(NAME cosmos3_model_binding COMMAND test_cosmos3_model_binding "${_cosmos_fixture}")
+  set_tests_properties(cosmos3_model_binding PROPERTIES LABELS cpu)
+
+  foreach(_language IN ITEMS c cpp)
+    add_executable(test_cosmos3_sdk_${_language}
+      ${PROJECT_SOURCE_DIR}/families/cosmos3/tests/sdk_consumer.${_language}
+    )
+    target_link_libraries(test_cosmos3_sdk_${_language} PRIVATE trtmc_c)
+    target_compile_options(test_cosmos3_sdk_${_language} PRIVATE
+      -Wall -Wextra -Wpedantic -Werror
+    )
+    set_target_properties(test_cosmos3_sdk_${_language} PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+  endforeach()
+  target_link_libraries(test_cosmos3_sdk_c PRIVATE m)
+  add_dependencies(trtmc_model_cosmos3 test_cosmos3_sdk_c test_cosmos3_sdk_cpp)
+  set_tests_properties(cosmos3_task_contract PROPERTIES LABELS cpu)
 endif()

@@ -2,15 +2,41 @@
 title: InternVL with Edge-LLM
 ---
 
-InternVL selects its own Edge builder and C++ runner. Edge 0.11.0 is the
-default SDK during migration. To opt into 0.12.0, enable the native Edge
-dependency with `TRTMC_ENABLE_EDGELLM=ON` and
-`TRTMC_EDGELLM_RELEASE=0.12.0`. Build on the execution GPU. A Python wheel
+import Link from '@docusaurus/Link';
+
+<Link to="/models-recipes/model-recipes/families/internvl">InternVL model reference</Link>
+
+InternVL selects its own Edge builder and C++ runner. To use the default
+Edge 0.12.1 SDK, enable the native dependency with `TRTMC_ENABLE_EDGELLM=ON`. Build on the execution GPU. A Python wheel
 or source installation supplies the builder tools, not the native C++ SDK.
 
 An installed Model Connect wheel uses its own native Edge SDK, not a
 different SDK on `CMAKE_PREFIX_PATH`. To switch releases, use a matching
 wheel or a standalone Model Connect builder and runner together.
+
+### Edge 0.12.1
+
+A separate builder environment may use
+the published `tensorrt-edgellm[builder]==0.12.1` wheel or the matching
+source installation. Model Connect probes its current interpreter by default;
+use `--edge-builder-python` to select a separate builder environment.
+For InternVL3.5 or prepared ModelOpt FP8 language weights, also enable
+`TRTMC_EDGELLM_ONNX=ON` and install the release's `onnx` extra.
+For published group128 AWQ, build the SDK with `TRTMC_EDGELLM_ALL_KERNELS=ON`.
+The native TensorRT fallback does not use ONNX. For the measured
+InternVL3.5-14B FP16/context-4096 profile on x86-64 SM80 (CUDA 13.3,
+TensorRT 11.4.0.106), Model Connect skips the Edge build when a single
+known decoder allocation exceeds total GPU memory and tries native instead. Both the
+native fallback on the tested 40 GiB GPU and Edge on a larger SM103 GPU
+passed the vehicle-image and raw-text checks for that same checkpoint.
+
+For static language-only FP8, pass the **prepared checkpoint**. All nine
+tested prepared checkpoints passed the vehicle-image check on Edge, but
+missed the raw-text accuracy gate. The standalone Edge runner reproduced
+the short text on the same engines. These configurations remain runnable;
+they are not accuracy-qualified. The separate FP8 language-and-vision
+Safety profile was exported, but not built or run with a Safety SDK. See the [family's backend results](https://github.com/NVIDIA/TensorRT-Model-Connect/blob/main/families/internvl/edge_llm/README.md)
+for the measured checkpoint and precision combinations.
 
 ### Edge 0.12.0
 
@@ -60,14 +86,18 @@ TensorRT builder could not allocate 29,535,502,976 bytes on that GPU; the
 same native request passed on a 48 GiB RTX A6000. This is an observed
 build-memory limit, not a minimum-memory guarantee or an SM restriction.
 
-### Default Edge 0.11.0
+### Explicit Edge 0.11.0 build
+
+Before building a bundle, configure Model Connect in a separate build directory
+with `-DTRTMC_ENABLE_EDGELLM=ON -DTRTMC_EDGELLM_RELEASE=0.11.0`. Build and
+install that runtime on the execution GPU, then use its matching builder tools:
 
 ```sh
 trtmc internvl build /path/to/InternVL3-2B-hf --precision fp16 \
   --max-sequence-length 384 -o internvl.bundle
 ```
 
-Provision the native Edge SDK on the execution GPU. InternVL3.5 and AWQ require
+InternVL3.5 and AWQ require
 ONNX tools; AWQ additionally requires all native kernels. A compatible installed
 Python wheel can supply builder tools, but does not replace that native SDK.
 The family-only `--int4-gemm-plugin-version` option preserves the recorded INT4

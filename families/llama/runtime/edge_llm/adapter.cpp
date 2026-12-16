@@ -191,16 +191,27 @@ std::string bundle_raw_prefix(const BundleReader& bundle) {
 std::unique_ptr<trt_edgellm::rt::LLMInferenceRuntime>
 make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStream_t stream) {
     using Runtime = trt_edgellm::rt::LLMInferenceRuntime;
+#ifdef TRTMC_LLAMA_EDGE_012
+    int device;
+    check_cuda(cudaStreamGetDevice(stream, &device));
+    trt_edgellm::rt::DeploymentOptions options{};
+    options.engineDir = artifacts.engine();
+    options.checkpointDir = artifacts.checkpoint();
+    options.parallelConfig.devices = {device};
+    if (marker.value("execution_variant", "autoregressive") == "eagle3") {
+        auto& drafting = options.draftingConfig.emplace();
+        drafting.draftingStep = 6;
+        drafting.draftTopK = 10;
+        drafting.verifyTokens = 60;
+        options.draftCheckpointDir = (fs::path(artifacts.checkpoint()) / "draft").string();
+    }
+    return std::make_unique<Runtime>(std::move(options), stream);
+#else
     if (marker.value("execution_variant", "autoregressive") == "eagle3") {
         trt_edgellm::rt::SpecDecodeDraftingConfig drafting{};
         drafting.draftingStep = 6;
-#ifdef TRTMC_LLAMA_EDGE_012
-        drafting.draftTopK = 10;
-        drafting.verifyTokens = 60;
-#else
         drafting.draftingTopK = 10;
         drafting.verifySize = 60;
-#endif
         return std::make_unique<Runtime>(
             artifacts.engine(), "", std::unordered_map<std::string, std::string>{}, drafting,
             stream, trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint(),
@@ -209,6 +220,7 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
     return std::make_unique<Runtime>(artifacts.engine(), "",
                                      std::unordered_map<std::string, std::string>{}, stream,
                                      trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint());
+#endif
 }
 
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.
@@ -274,7 +286,7 @@ ITask* create(const BundleReader& bundle) {
 #ifdef TRTMC_LLAMA_EDGE_012
     // External 0.12 SDK packages attest the release, not a Git checkout.
     const bool compatible =
-        marker.at("edge_release") == "0.12.0" && (revision.is_null() || revision == kRevision);
+        marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
 #else
     const bool compatible = revision == kRevision;
 #endif

@@ -11,7 +11,9 @@ Oracles (one per case):
   near-ties. The FP32 reference is run on the prompt plus the native tokens;
   every native token must be within ``near_tie_logit_tolerance`` of that
   step's maximum FP32 logit. The tolerance is calibrated on the official
-  ``transformers`` BF16 generation scored the same way.
+  ``transformers`` BF16 generation scored the same way. An FP8 bundle (BF16 with
+  ``quantization``) uses the same oracle with the tolerance of its thresholds
+  file.
 * ``sampling_contract``: seeded sampling is deterministic, stays within the
   vocabulary and the token budget, and decodes to the reported text.
 """
@@ -26,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+from families.apertus.generated import generate_checkpoint
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
@@ -46,6 +49,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY and manifest["task"] == _TASK, path
         assert manifest["precision"] in {"bf16", "fp32"}, path
+        assert manifest.get("quantization") in {None, "fp8"}, path
         assert isinstance(manifest["max_sequence_length"], int), path
         # One GPU, no tensor parallelism; the bundle file name is the manifest's.
         assert manifest["tensor_parallel_size"] == 1, path
@@ -97,111 +101,9 @@ def _environment():
     return binary, runtime_root, torch
 
 
-def _tiny_tokenizer() -> dict:
-    """A byte-level tokenizer.json with the checkpoint's split expression and no merges."""
-    units, extra = [], 256
-    for value in range(256):
-        printable = 33 <= value <= 126 or 161 <= value <= 172 or value >= 174
-        units.append(chr(value if printable else extra))
-        extra += 0 if printable else 1
-    specials = ["<unk>", "<s>", "</s>", "<pad>"]
-    vocab = {token: index for index, token in enumerate(specials + units)}
-    added = [
-        {
-            "id": index,
-            "content": token,
-            "single_word": False,
-            "lstrip": False,
-            "rstrip": False,
-            "normalized": False,
-            "special": True,
-        }
-        for index, token in enumerate(specials)
-    ]
-    split = (
-        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
-        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
-        r"\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-    )
-    return {
-        "version": "1.0",
-        "truncation": None,
-        "padding": None,
-        "added_tokens": added,
-        "normalizer": None,
-        "pre_tokenizer": {
-            "type": "Sequence",
-            "pretokenizers": [
-                {
-                    "type": "Split",
-                    "pattern": {"Regex": split},
-                    "behavior": "Isolated",
-                    "invert": False,
-                },
-                {
-                    "type": "ByteLevel",
-                    "add_prefix_space": False,
-                    "trim_offsets": True,
-                    "use_regex": False,
-                },
-            ],
-        },
-        "post_processor": {
-            "type": "TemplateProcessing",
-            "single": [
-                {"SpecialToken": {"id": "<s>", "type_id": 0}},
-                {"Sequence": {"id": "A", "type_id": 0}},
-            ],
-            "pair": [
-                {"SpecialToken": {"id": "<s>", "type_id": 0}},
-                {"Sequence": {"id": "A", "type_id": 0}},
-                {"Sequence": {"id": "B", "type_id": 1}},
-            ],
-            "special_tokens": {"<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]}},
-        },
-        "decoder": {
-            "type": "ByteLevel",
-            "add_prefix_space": True,
-            "trim_offsets": True,
-            "use_regex": True,
-        },
-        "model": {
-            "type": "BPE",
-            "dropout": None,
-            "unk_token": None,
-            "continuing_subword_prefix": None,
-            "end_of_word_suffix": None,
-            "fuse_unk": False,
-            "byte_fallback": False,
-            "ignore_merges": True,
-            "vocab": vocab,
-            "merges": [],
-        },
-    }
-
-
-def _generated_checkpoint(spec: dict, directory: Path, torch) -> Path:
-    """Seeded random ``ApertusForCausalLM`` saved like a released checkpoint."""
-    from transformers import ApertusConfig, ApertusForCausalLM
-
-    torch.manual_seed(int(spec["seed"]))
-    config = ApertusConfig(**spec["config"])
-    config.architectures = ["ApertusForCausalLM"]
-    model = ApertusForCausalLM(config).to(torch.float32).eval()
-    with torch.no_grad():
-        for layer in model.model.layers:
-            # Learned xIELU parameters of the released checkpoint span this range.
-            layer.mlp.act_fn.alpha_p.uniform_(-1.0, 4.0)
-            layer.mlp.act_fn.alpha_n.uniform_(-1.0, 4.0)
-    model.save_pretrained(directory, safe_serialization=True)
-    (directory / "tokenizer.json").write_text(json.dumps(_tiny_tokenizer()), encoding="utf-8")
-    del model
-    return directory
-
-
 def _checkpoint(manifest: dict, tmp_path: Path, torch) -> Path:
     if "generated_checkpoint" in manifest:
-        return _generated_checkpoint(
+        return generate_checkpoint(
             manifest["generated_checkpoint"], tmp_path / "checkpoint", torch
         )
     from huggingface_hub import snapshot_download
@@ -265,6 +167,7 @@ def _bundle(manifest: dict, model_dir: Path, tmp_path_factory) -> Path:
             task=_TASK,
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
+            quantization=manifest.get("quantization"),
         )
     )
     assert bundle.is_file() and bundle.stat().st_size > 0, bundle
@@ -439,3 +342,7 @@ def test_cases_are_well_formed_and_cover_the_contract() -> None:
             assert manifest["precision"] == "bf16", case["name"]
         if case["input"] == "random_token_ids":
             assert "generated_checkpoint" in manifest, case["name"]
+        if manifest.get("quantization"):
+            # A quantized bundle is checked against the FP32 model with its own tolerance.
+            assert case["oracle"] == "teacher_forced_near_tie", case["name"]
+            assert (_TEST_DIR / "thresholds" / f"{case['name']}.json").is_file(), case["name"]

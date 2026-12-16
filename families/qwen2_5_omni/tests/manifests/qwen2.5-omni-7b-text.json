@@ -5,7 +5,7 @@
   "family": "qwen2_5_omni",
   "bundle": "qwen2.5-omni-7b-text.bundle",
   "task": "text_continuation",
-  "precision": "fp32",
+  "precision": "fp16",
   "max_sequence_length": 128,
   "tensor_parallel_size": 1,
   "testcases": [
@@ -16,6 +16,8 @@
         "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n",
         "<|im_start|>user\nName the capital of France.<|im_end|>\n<|im_start|>assistant\n"
       ],
+      "expected_words": ["4", "Paris"],
+      "min_equal_prefix_tokens": 6,
       "max_new_tokens": 16
     }
   ]

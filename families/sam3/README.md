@@ -5,7 +5,8 @@ of TensorRT plans: the CLIP text encoder (24 layers, hidden 1024, 32 tokens),
 the vision plan (ViT-L, 32 blocks, 1008 x 1008 image, plus the FPN necks), the
 detector core (DETR encoder and decoder, mask head) and the video tracker plans.
 Batch size is 1. The family builds `fp16` by default; `--precision fp32`
-builds the previous default. The family has no quantized build.
+builds the previous default. `--quantization fp8` runs the text encoder
+projections in FP8 (see FP8 quantization); the default stays `none`.
 
 ## Precision
 
@@ -57,124 +58,126 @@ TensorRT 11.1.0.106 (one build per precision): request 18.336 to 15.618 ms
 0.9992 (B200) and 0.9988 to 0.9990 (B300), box IoU 0.9985 to 0.9985 and 0.9983
 to 0.9982; no non-finite output.
 
-## FP8 quantization study (not shipped)
+## FP8 quantization
 
-FP8 self-quantization was built and measured on TensorRT 11.4 (B200, B300) and
-11.1 (B300). It is not shipped: only the text encoder keeps the mask quality,
-and the text encoder is about 8% of the request time, so a request is only
-1.02x faster. The vision plan, where the time is, loses mask quality with FP8.
-This section records the recipe, the method and the numbers, so that the study
-does not have to be repeated. The FP8 code was not merged; this family has no
-FP8 build.
+`--quantization fp8` (with the default `--precision fp16`, or `fp32`) quantizes
+the text encoder of the original `facebook/sam3` checkpoint at build time. The
+vision, detector core and video tracker plans are the same as in the default
+bundle. No FP8 or NVFP4 checkpoint of SAM3 exists, and no official quantization
+config exists for it; the recipe follows the public ModelOpt and Edge-LLM
+guidelines for text encoders (attention and MLP linears quantized; embeddings,
+norms and the output projection kept) and for multi-tower models (the image
+tower kept in high precision when it loses quality).
 
-### Summary and decision
+### Summary
 
-Measured FP8 build: q/k/v, `out_proj`, `fc1` and `fc2` of the 24 text encoder
-blocks in FP8; vision plan, core and tracker plans unchanged.
+TensorRT 11.4.0.106, batch 1, against the `fp16` default bundle:
 
-| Item | default bundle | FP8 text encoder | FP8 vs default |
+| Item | default (`fp16`) | `fp16` + FP8 text | FP8 vs default |
 |---|---|---|---|
-| Request time (text + vision + core), B200 / B300, TensorRT 11.4 | 18.601 / 17.118 ms | 18.215 / 16.759 ms | 1.02x / 1.02x |
-| Text encoder time, B200 / B300, TensorRT 11.4 | 1.385 / 1.314 ms | 1.005 / 0.932 ms | 1.38x / 1.41x |
-| Text plan size | 1348.7 MiB | 485.5 MiB | -64% |
-| Bundle size (all plans) | 2769.3 MiB | 1905.9 MiB | -31% |
-| Mask IoU vs PyTorch fp32, B200 / B300 (mean) | 0.9992 / 0.9975 | 0.9981 / 0.9973 | -0.001 / -0.0002 |
+| Request (text + vision + core), B200 / B300 | 15.017 / 14.035 ms | 14.954 / 13.974 ms | 1.004x / 1.004x |
+| Text plan time, B200 / B300 | 0.802 / 0.774 ms | 0.735 / 0.707 ms | 1.09x / 1.09x |
+| Text plan size | 675.4 MiB | 411.7 MiB | -39% |
+| Bundle size (all plans) | 2070.6 MiB | 1806.9 MiB | -12.7% |
+| Mask IoU vs PyTorch fp32, B200 / B300 (mean, 361 pairs) | 0.9992 / 0.9974 | 0.9990 / 0.9961 | -0.0002 / -0.0013 |
 | Non-finite outputs | 0 | 0 | none |
 
-Decision: do not ship FP8 for SAM3.
+The gain is the size: the text plan is 39% smaller and the bundle 12.7%
+smaller. The request is not slower. The quality loss is small but real: on B300
+the mask IoU against PyTorch goes from 0.9974 to 0.9961 and the box IoU from
+0.9968 to 0.9954.
 
-- Speed: the text encoder is 1.4x faster, but a request is 1.02x faster on
-  B200 and B300 (11.1: 1.03x). This is the same level as the yolov10 study,
-  which was not shipped.
-- The text encoder runs 32 tokens per GEMM and is launch bound. A plain fp16
-  text plan (no FP8) is faster than the FP8 one (0.806 ms against 1.005 ms on
-  B200) and keeps the default quality. It is now part of the `fp16` default
-  (see Precision); the study below compares with the `fp32` build.
-- Vision plan: FP8 of its projections gives at most 1.11x for that plan and
-  lowers the mask IoU from 0.9975 to 0.96. No subset of the projections keeps
-  the quality.
-- Detector core: about 470 small kernels, no kernel above 0.14 ms; not worth
-  quantizing.
-- The only clear gain is size: the bundle is 31% smaller.
-
-### Recipe that was measured
-
-No FP8 or NVFP4 checkpoint of SAM3 exists, and no official quantization config
-exists for it. The recipe follows the public ModelOpt and Edge-LLM guidelines
-for text encoders (attention and MLP linears quantized; embeddings, norms and
-the output projection kept) and for multi-tower models (the image tower kept in
-high precision unless it holds quality).
+### Recipe
 
 | Choice | Decision |
 |---|---|
-| Quantized (text encoder) | q, k, v, `out_proj`, `fc1`, `fc2` of the 24 blocks: 96 modules, 144 weight tensors; q, k and v share one Quantize on the layer-norm output |
-| Not quantized | token and position embeddings, layer norms, attention matmuls, `text_projection`; the vision plan, the core and the tracker plans |
-| Graph | `fp32 activation -> Cast fp16 -> Quantize -> Dequantize(fp16) -> MatMul -> Cast fp32`; residual stream, norms, GELU and bias adds stay fp32 |
+| Quantized (text encoder, 24 blocks) | `self_attn` q, k and v (one shared Quantize on the layer-norm output), `mlp.fc1`, `mlp.fc2`; on the `fp32` text plan also `self_attn.out_proj` |
+| Kept in the plan precision | `self_attn.out_proj` on the `fp16` text plan (TensorRT 11.4 has no FP8 implementation for a Quantize right after the fused attention; see TensorRT note), token and position embeddings, layer norms, attention matmuls, `text_projection` |
+| Not quantized | the vision plan, the detector core and the tracker plans (see Why the other plans stay) |
+| Graph | `activation -> Quantize -> Dequantize(fp16) -> MatMul`, weight `FP8 constant -> Dequantize(fp16)`; on the `fp32` text plan a cast to fp16 in front and back to fp32 behind |
 | Weight scale | per tensor, amax / 448, at build time (nothing FP8 stored) |
-| Activation scale | static, per tensor; ModelOpt 0.46.1 `FP8_DEFAULT_CFG` (max calibration) on the PyTorch `Sam3Model` text encoder with 304 prompts (80 COCO object names, each also with an adjective and with a context phrase, and 40 longer noun phrases), padded to 32 tokens |
-| Outlier rule | a scale above 20x the median of its kind stays fp32; measured: no outlier (largest ratio 12.4x, `layers.0.mlp.fc2`) |
-| Scale key | model config plus two weight sums, so another checkpoint does not reuse the table |
-| Dequantize type | fp16; no non-finite value, fp32 Dequantize was not needed |
+| Activation scale | static, per tensor; ModelOpt 0.46.1 `FP8_DEFAULT_CFG` (max calibration) on the PyTorch `Sam3Model` text encoder (fp32) with 280 prompts (the 80 COCO object names, each also with an adjective and with a context phrase, and 40 longer noun phrases; `calibrate_fp8_scales.py`), padded to 32 tokens; no image is needed |
+| Outlier rule | a scale above 20x the median of the same projection stays in the plan precision (`null` in the file); measured: no outlier (largest ratio 12.4x, `layers.0.mlp.fc2`) |
+| Scale file | `fp8_activation_scales.json`, keyed by the text config plus two weight sums, so another checkpoint does not reuse the table; a missing projection is an error |
+| Checks | an already-quantized checkpoint, `bf16`, NVFP4 and tensor parallelism are refused |
 
 ### Method
 
-- GPUs: B200 and B300, one GPU per job, all variants built and timed in that
-  job through the family's `build()`; TensorRT 11.4.0.106 (target) and
-  11.1.0.106 (B300 only). Builder optimization level 1, precision fp32 (the
-  family default at the time).
-- Reference: PyTorch fp32 `Sam3Model` (Transformers 5.17.0) on the same
-  preprocessed pixels and tokens. The default bundle is the quality floor.
-- Data: `detection-datasets/coco` validation, 400 images at a fixed stride;
-  100 held-out images give 361 prompt and image pairs: 181 present-category
-  prompts, 100 absent-category prompts and 80 pairs with noun phrases that are
-  not in the calibration set. The calibration used no image.
-- Quality: 288 x 288 mask logits, sigmoid, bilinear to the image size,
-  threshold 0.5; score = sigmoid(logit) x sigmoid(presence), kept above 0.5;
-  instances compared by query slot.
-- Non-finite scan: the 361 pairs, the 304 calibration prompts plus the held-out
-  phrases through the text plan, and five stress images (noise with std 1, 3 and
-  10, all black, all white).
-- Speed: the three plans of one request captured in one CUDA graph, median of
-  9 interleaved rounds (default, FP8, fp16 text control). The fp16 text control
-  is a scratch build of the text plan with `precision="fp16"`.
+- GPUs: B200 and B300, one GPU per job; TensorRT 11.4.0.106 (target) and
+  11.1.0.106. The default and the FP8 bundles are built through the family
+  `build()`; the text plan is built three times per variant (11.4) and the
+  median of the per-build medians is reported.
+- Speed: the three plans of one request (text, vision, core) captured in one
+  CUDA graph, 20 replays per sample, 9 interleaved rounds.
+- Quality: PyTorch fp32 `Sam3Model` (Transformers 5.17.0) on the same
+  preprocessed pixels and tokens; `detection-datasets/coco` validation, 400
+  images at a fixed stride, 100 held-out images give 361 prompt and image
+  pairs (181 present-category prompts, 100 absent-category prompts, 80 noun
+  phrases that are not calibration prompts). 288 x 288 mask logits, sigmoid,
+  bilinear to the image size, threshold 0.5; score = sigmoid(logit) x
+  sigmoid(presence), kept above 0.5; instances compared by query slot.
+- Non-finite scan: the 361 pairs, five stress images (noise with std 1, 3 and
+  10, all black, all white) with three prompts each, and 99 prompts through
+  each text plan (held-out prompts, empty, one letter, a 40-word run, a
+  200-letter word, punctuation, digits).
 
 ### Results
 
-Speed, batch 1, ms (x is default time over FP8 time):
+Speed, ms (x is default time over FP8 time):
 
-| GPU | TensorRT | request default | request FP8 | x | text default | text FP8 | text fp16 control | request with fp16 text control |
-|---|---|---|---|---|---|---|---|---|
-| B200 | 11.4 | 18.601 | 18.215 | 1.02 | 1.385 | 1.005 | 0.806 | 18.029 |
-| B300 | 11.4 | 17.118 | 16.759 | 1.02 | 1.314 | 0.932 | 0.767 | 16.594 |
-| B300 | 11.1 | 17.181 | 16.735 | 1.03 | 1.352 | 0.913 | 0.786 | 16.604 |
-
-Parts on their own (CUDA graph, median of 5 rounds): vision plan 13.718 ms
-(B200) and 12.585 ms (B300), core 3.732 ms and 3.347 ms, TensorRT 11.4.
-
-Size, MiB (same on all three runs within 1 MiB): text plan 1348.7 to 485.5
-(the 193 MiB token table stays fp32), bundle 2769.3 to 1905.9.
+| GPU | TensorRT | request default | request FP8 | x | text default | text FP8 |
+|---|---|---|---|---|---|---|
+| B200 | 11.4 | 15.017 | 14.954 | 1.004 | 0.802 | 0.735 |
+| B300 | 11.4 | 14.035 | 13.974 | 1.004 | 0.774 | 0.707 |
+| B200 | 11.1 | 15.565 | 15.480 | 1.006 | 0.822 | 0.733 |
+| B300 | 11.1 | 14.101 | 14.014 | 1.006 | 0.795 | 0.703 |
 
 Quality against PyTorch fp32, 361 pairs:
 
-| GPU, TensorRT | Build | mask IoU mean (p5) | semantic IoU | box IoU | score abs err | same instance count | top-10 logit abs err | text feature cos (min) |
-|---|---|---|---|---|---|---|---|---|
-| B200, 11.4 | default | 0.9992 (0.9964) | 0.9994 | 0.9985 | 0.0011 | 0.992 | 0.011 | 1.0000 (1.0000) |
-| B200, 11.4 | FP8 text | 0.9981 (0.9959) | 0.9990 | 0.9973 | 0.0027 | 0.986 | 0.032 | 0.9988 (0.9968) |
-| B200, 11.4 | fp16 text control | 0.9993 (0.9964) | 0.9995 | 0.9985 | 0.0011 | 0.992 | 0.010 | 1.0000 (1.0000) |
-| B300, 11.4 | default | 0.9975 (0.9955) | 0.9994 | 0.9970 | 0.0020 | 0.995 | 0.014 | 1.0000 (1.0000) |
-| B300, 11.4 | FP8 text | 0.9973 (0.9951) | 0.9992 | 0.9964 | 0.0034 | 0.997 | 0.036 | 0.9988 (0.9968) |
-| B300, 11.4 | fp16 text control | 0.9975 (0.9954) | 0.9993 | 0.9971 | 0.0020 | 0.992 | 0.015 | 1.0000 (1.0000) |
-| B300, 11.1 | default | 0.9988 (0.9952) | 0.9993 | 0.9983 | 0.0027 | 0.989 | 0.017 | 1.0000 (1.0000) |
-| B300, 11.1 | FP8 text | 0.9987 (0.9946) | 0.9990 | 0.9983 | 0.0033 | 0.986 | 0.037 | 0.9989 (0.9971) |
+| GPU, TensorRT | Build | mask IoU mean (p5) | box IoU | score abs err | same instance count | text feature cos (min) |
+|---|---|---|---|---|---|---|
+| B200, 11.4 | default | 0.9992 (0.9955) | 0.9984 | 0.0013 | 0.992 | 1.0000 |
+| B200, 11.4 | FP8 | 0.9990 (0.9955) | 0.9984 | 0.0020 | 0.986 | 0.9968 |
+| B300, 11.4 | default | 0.9974 (0.9946) | 0.9968 | 0.0027 | 0.992 | 1.0000 |
+| B300, 11.4 | FP8 | 0.9961 (0.9943) | 0.9954 | 0.0037 | 0.992 | 0.9968 |
+| B200, 11.1 | default | 0.9992 | 0.9984 | 0.0013 | 0.989 | 1.0000 |
+| B200, 11.1 | FP8 | 0.9990 | 0.9983 | 0.0021 | 0.986 | 0.9968 |
+| B300, 11.1 | default | 0.9979 | 0.9972 | 0.0018 | 0.989 | 1.0000 |
+| B300, 11.1 | FP8 | 0.9976 | 0.9971 | 0.0023 | 0.981 | 0.9968 |
 
-FP8 text against the default engine: mask IoU 0.9986 (B200), 0.9979 (B300),
-0.9980 (B300, 11.1); the fp16 text control: 0.9998 to 0.9999. The text feature
-cosine on the held-out phrases is 0.9988, as on the calibration prompts. No
-non-finite output in any build.
+No non-finite output in any build. The FP8 text plan on the `fp32` precision
+(all four projections, fp16 islands) gives the same mask IoU (0.9990 B200,
+0.9960 B300) but is slower than the fp16 text plan (0.992 against 0.802 ms on
+B200), so `fp16` is the precision to use with FP8.
 
-Kernels (plan inspector, text plan, B200): TensorRT 11.4 runs 96 e4m3 x e4m3
-CUTLASS GEMMs (q, k and v fused into one GEMM, 4 per block); TensorRT 11.1 runs
-144 (q, k and v separate). The 48 attention matmuls stay fp16.
+The premerge case `sam3-fp8` (`tests/manifests/sam3-fp8.json`, native runtime
+against the Transformers reference, prompt "car") uses tighter thresholds than
+the default case (mask IoU >= 0.999, box IoU >= 0.9995, score error <= 0.001),
+so that an FP8 build with too small activation scales fails:
+
+| GPU | Build | mask IoU | box IoU | score abs error | Result |
+|---|---|---|---|---|---|
+| B200 | FP8 | 0.99980 | 0.99991 | 1.2e-04 | pass |
+| B300 | FP8 | 0.99977 | 0.99994 | 2.4e-05 | pass |
+| B200 / B300 | FP8, activation scales x0.1 | 0.9970 / 0.9970 | 0.9975 / 0.9976 | 0.076 / 0.078 | fail |
+| B200 / B300 | FP8, activation scales x0.3 | 0.9986 / 0.9986 | 0.9988 / 0.9988 | 0.0020 / 0.0021 | fail |
+| B200 | FP8, activation scales x3 | 0.99980 | 0.99993 | 1.0e-04 | pass (e4m3 keeps large values; only resolution near zero is lost) |
+
+### TensorRT note
+
+On TensorRT 11.4 the fp16 text plan with `self_attn.out_proj` in FP8 fails to
+build ("TRT engine serialization failed", the Quantize follows the fused
+attention directly); TensorRT 11.1 builds it (text plan 387.9 MiB, same mask
+IoU). The `fp32` text plan builds with `out_proj` in FP8 on both versions
+because the attention context reaches the Quantize through a cast. Retest on
+newer TensorRT releases.
+
+### Why the other plans stay
+
+- Vision plan (about 72% of a request): static per-tensor FP8 of its
+  projections lowers the mask IoU against PyTorch from 0.9975 to about 0.96
+  for at most 1.11x on that plan, and no subset of the projections keeps the
+  quality. Measured before the fp16 default, against the fp32 vision plan:
 
 Vision plan, FP8 of q/k/v, `fc1` and `fc2` of all 32 blocks (scratch, B300,
 TensorRT 11.4, 281 pairs, text plan default): 11.24 ms against 12.48 ms (1.11x),
@@ -199,16 +202,8 @@ relative error of the deepest FPN map of 0.111 (the engine: 0.111; weights only
 runs the recipe as written and the loss comes from static per-tensor FP8 on
 this ViT-L.
 
-### Why there is no gain
-
-- The text encoder is about 8% of a request (1.3 ms of 17 to 18.6 ms). Even a
-  free text encoder would give at most 1.08x.
-- At 32 tokens the text GEMMs are small and the text plan is launch bound. The
-  fp32 to fp16 change alone gives more (0.77 to 0.81 ms) than FP8 (0.91 to
-  1.01 ms).
-- The vision plan is about 73% of a request but does not hold mask quality in
-  FP8, and a plain fp16 vision graph (scratch, no fp32 residual, norms or GELU)
-  is 9.40 ms against 11.11 ms (1.18x) at mask IoU 0.9974, more than FP8 gives.
+- Detector core: about 470 small kernels, no kernel above 0.14 ms; not worth
+  quantizing.
 
 ### NVFP4
 
@@ -219,28 +214,19 @@ ms against 11.24 ms for FP8, mask IoU 0.9337 (5th percentile 0.63). All outputs
 finite. Not pursued: the text encoder is not weight-bandwidth bound at 32 rows,
 and the vision plan is compute and elementwise bound at 5184 tokens.
 
-### TensorRT note
-
-On TensorRT 11.4 an FP8 text graph built in fp16 (scratch) fails to build when
-`out_proj` is quantized (error `Input 0's element type (fp8_e4m3) differs from
-input 1's element type (half)`); it builds on 11.1 (0.676 ms on B300) and on
-11.4 without `out_proj` (0.745 ms on B200, 0.694 ms on B300). The fp32 graph of
-the measured recipe builds on both versions.
-
 ### What was not tried
 
 | Item | Note |
 |---|---|
 | Percentile or entropy calibration, per-channel weights for the vision plan | not measured |
 | Batch greater than 1 (the family builds batch 1 only), the video tracker plans | not measured |
-| H100, the native runtime with an FP8 bundle, other SAM3 checkpoints | not measured |
+| H100, other SAM3 checkpoints | not measured |
 | Segmentation benchmark against ground truth | not measured; quality is against PyTorch fp32 |
 
 ### When to revisit
 
-- The family now builds fp16 text and vision plans by default: FP8 has to beat
-  those, not the fp32 build.
 - A recipe that keeps the vision plan at the floor (mask IoU about 0.997) with
   a clear speedup; that plan is where the request time is.
-- A caller that encodes many prompts per image: the text encoder share grows,
-  and so does the FP8 gain.
+- A TensorRT release that builds `self_attn.out_proj` in FP8 on the fp16 text
+  plan (TensorRT 11.1 does).
+- A caller that encodes many prompts per image: the text encoder share grows.

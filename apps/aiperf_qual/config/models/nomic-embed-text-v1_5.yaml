@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/nomic_bert/reference/adapter.py  # applies role prefixes and unnormalized mean pool
+  trust_remote_code: true
+  options: {max_sequence_length: 512}
+
+# Nomic-Embed requires an explicit query or document role on every request.
+absolute:
+  - name: sts
+    request: {role: document}
+  - name: retrieval
+    suite_definition:
+      suite: scifact-retrieval-corpus-roled
+      version: 1
+      source: {kind: scifact, mode: retrieval}
+      smoke_samples: 20
+      selection: {method: first, count: 100000}
+      fields: {text: prompt, task: role}
+
+# Catalog testcase uses structured inputs without a plain prompt: time the first STS-B sentence.
+performance:
+  suite: {from_benchmark: stsb}

@@ -4,6 +4,7 @@
 """Hunyuan identity, mathematical config and Edge/native transition contracts."""
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -120,6 +121,7 @@ def test_shared_mtp_request_is_rejected_by_family(request_and_route):
 @pytest.mark.parametrize(("release", "entrypoint"), [
     ("0.11.0", "experimental.builder.cli"),
     ("0.12.0", "tensorrt_edgellm.builder.cli"),
+    ("0.12.1", "tensorrt_edgellm.builder.cli"),
 ])
 def test_compatible_wheel_selected_and_source_python_is_fallback(monkeypatch, release, entrypoint):
     def probe(*args, **kwargs):
@@ -143,6 +145,41 @@ def test_compatible_wheel_selected_and_source_python_is_fallback(monkeypatch, re
     # An explicitly chosen interpreter must never silently select another one.
     with pytest.raises(ValueError, match="matching the selected Edge SDK"):
         builder.builder_python(package, target, builder.sys.executable)
+
+
+@pytest.mark.parametrize("revision", [None, "23aa9e4da4a549f15cf0357e0ab1b1d26071132e"])
+def test_patch_receipt_is_preserved_in_published_marker(request_and_route, tmp_path,
+                                                        monkeypatch, revision):
+    request, target = request_and_route
+    target.update(cuda_version="13.3", tensorrt_version="11.4.0.106")
+    prefix = tmp_path / "sdk"
+    receipt = prefix / "share/trtmc/edge-llm.json"
+    receipt.parent.mkdir(parents=True)
+    (prefix / "plugin.so").touch()
+    package = dict(version="0.12.1", schema_version=2, release_revision=revision,
+                   arch=target["arch"], architectures=[target["sm"]], cuda_version="13.3",
+                   tensorrt_version=target["tensorrt_version"], plugin="plugin.so")
+    monkeypatch.setattr(builder, "_package_prefixes", lambda **kwargs: [prefix])
+    receipt.write_text(json.dumps({**package, "release_revision": "wrong-revision"}))
+    with pytest.raises(ValueError, match="source revision"):
+        builder.installed_package(target)
+    receipt.write_text(json.dumps(package))
+    (request.model_dir / "model.safetensors").touch()
+    monkeypatch.setattr(builder, "builder_python", lambda *args: builder.sys.executable)
+
+    def build_engine(command, **kwargs):
+        engine = Path(command[command.index("--engine-dir") + 1])
+        engine.mkdir(parents=True)
+        for name in ("llm.engine", "config.json", "tokenizer.json", "tokenizer_config.json",
+                     "chat_template.jinja"):
+            (engine / name).write_bytes(b"fixture")
+
+    monkeypatch.setattr(builder.subprocess, "run", build_engine)
+    files, marker = builder.prepare(request, raw_config(), target, tmp_path / "staging",
+                                    tmp_path / "build.log")
+    assert "edge_llm/engine/llm.engine" in files
+    assert marker["edge_release"] == "0.12.1"
+    assert marker["edge_revision"] == revision
 
 
 def test_reference_interpreter_is_explicit_and_data_only(tmp_path, monkeypatch):

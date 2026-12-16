@@ -12,9 +12,10 @@ Each case builds the manifest's bundle once and checks, in order:
   ``--token-ids`` with the reference ids and the public C and C++ consumers
   return the same values;
 * the logits match ``OpenAIPrivacyFilterForTokenClassification`` run in
-  float32 on the GPU (TF32 off): every value within ``_LOGIT_TOLERANCE`` and
-  the predicted label (argmax) equal on every token whose reference top-2
-  margin exceeds twice that tolerance.
+  float32 on the GPU (TF32 off): every value within the logit tolerance
+  (``_LOGIT_TOLERANCE``, or the manifest's ``logit_tolerance``), the cosine of
+  all logits above the floor, and the predicted label (argmax) equal on every
+  token whose reference top-2 margin exceeds twice that tolerance.
 
 The long case exceeds twice the receptive field of the stack
 (``layers * sliding_window`` on each side), so the interior tokens exercise the
@@ -63,6 +64,24 @@ MANIFEST_ROOT = TEST_ROOT / "manifests"
 # not gated: 1e-6 instead of 1e-5 moves no logit measurably.
 _LOGIT_TOLERANCE = 5e-3
 _COSINE_FLOOR = 0.99999
+# A 16-bit manifest states its own ``logit_tolerance`` and ``logit_cosine_floor``;
+# the float32 limits above apply otherwise. The fp16 engine (float32 residual,
+# router and softmax) on the clinical / multilingual / long-records / near-bound /
+# one-token cases, B200 and B300 with TensorRT 11.4:
+#
+#   max |native - reference|        correct              band < window   no SwiGLU clamp
+#   clinical, multilingual          0.39, 1.08           0.38, 1.13      4.18, 3.22
+#   long-records, near-bound        0.94, 0.95           2.24, 2.24      2.47, 2.47
+#   one-token                       0.11                 0.12            1.27
+#
+#   1 - cosine                      correct              band < window   no SwiGLU clamp
+#   clinical, multilingual          6e-06, 1.6e-05       6e-06, 3.0e-05  4e-04, 2.6e-04
+#   long-records, near-bound        1.4e-05, 1.4e-05     8.5e-05, 8.1e-05  2.6e-04, 2.6e-04
+#   one-token                       8e-06                9e-06           2e-03
+#
+# The fp16 manifest allows 2.0 (1.8x the largest correct difference) and
+# 1 - cosine up to 5e-05 (3.1x): the band break fails both window cases and the
+# SwiGLU break fails every case. No decided label differs in these engines.
 
 _TOKENIZER_PROBES = (
     "HelloWorld helloWorld HELLOworld helloWORLD camelCaseIdentifier",
@@ -320,7 +339,11 @@ def _reference_logits(model_dir: Path, ids: list[int]) -> np.ndarray:
     return logits.double().cpu().numpy()
 
 
-def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> dict:
+def _check_logits(
+    native: np.ndarray, reference: np.ndarray, tmp_path: Path, manifest: dict
+) -> dict:
+    tolerance = float(manifest.get("logit_tolerance", _LOGIT_TOLERANCE))
+    cosine_floor = float(manifest.get("logit_cosine_floor", _COSINE_FLOOR))
     assert native.shape == reference.shape
     difference = np.abs(native - reference)
     cosine = float(
@@ -328,7 +351,7 @@ def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> 
     )
     ordered = np.sort(reference, axis=1)
     margin = ordered[:, -1] - ordered[:, -2]
-    decided = margin > 2 * _LOGIT_TOLERANCE
+    decided = margin > 2 * tolerance
     agree = native.argmax(axis=1) == reference.argmax(axis=1)
     mismatches = int((decided & ~agree).sum())
     measured = {
@@ -344,9 +367,9 @@ def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> 
     record_evidence(
         "thresholds",
         {
-            "logit_max_abs": _LOGIT_TOLERANCE,
-            "logit_cosine_min": _COSINE_FLOOR,
-            "decided_top2_margin": 2 * _LOGIT_TOLERANCE,
+            "logit_max_abs": tolerance,
+            "logit_cosine_min": cosine_floor,
+            "decided_top2_margin": 2 * tolerance,
         },
     )
     if evidence_enabled():
@@ -369,8 +392,8 @@ def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> 
                         "scope": "independent_reference",
                         "actual": cosine,
                         "operator": ">=",
-                        "expected": _COSINE_FLOOR,
-                        "passed": cosine >= _COSINE_FLOOR,
+                        "expected": cosine_floor,
+                        "passed": cosine >= cosine_floor,
                     },
                     {
                         "name": "logit_max_abs_error",
@@ -378,8 +401,8 @@ def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> 
                         "scope": "independent_reference",
                         "actual": measured["max_abs"],
                         "operator": "<=",
-                        "expected": _LOGIT_TOLERANCE,
-                        "passed": measured["max_abs"] <= _LOGIT_TOLERANCE,
+                        "expected": tolerance,
+                        "passed": measured["max_abs"] <= tolerance,
                     },
                     {
                         "name": "decided_label_mismatches",
@@ -394,8 +417,8 @@ def _check_logits(native: np.ndarray, reference: np.ndarray, tmp_path: Path) -> 
             },
         )
     print(f"{FAMILY} parity: {measured}")
-    assert cosine >= _COSINE_FLOOR, f"{FAMILY} logit cosine {cosine}"
-    assert measured["max_abs"] <= _LOGIT_TOLERANCE, (
+    assert cosine >= cosine_floor, f"{FAMILY} logit cosine {cosine}"
+    assert measured["max_abs"] <= tolerance, (
         f"{FAMILY} logits differ from the reference by {measured['max_abs']}"
     )
     assert agree[decided].all(), (
@@ -474,4 +497,4 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path, tmp_path_factor
             },
         )
     with evidence_stage("compare"):
-        _check_logits(native, reference, tmp_path)
+        _check_logits(native, reference, tmp_path, manifest)

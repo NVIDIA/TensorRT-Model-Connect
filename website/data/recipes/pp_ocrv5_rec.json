@@ -1,0 +1,8 @@
+{
+  "illustration": "ocr",
+  "run": [
+    "Read a text line",
+    "--image line.png --prompt \"\"",
+    "Use one RGB text-line crop with an empty prompt. The 48 × 320 profile accepts a width-to-height ratio up to 320/48. Split wider lines into shorter crops."
+  ]
+}

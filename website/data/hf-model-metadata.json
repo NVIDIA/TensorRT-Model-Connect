@@ -1021,6 +1021,15 @@
       "architecture_source": null
     },
     {
+      "hf_id": "lerobot/pi05_droid",
+      "revision": "72824c0a93f00ce5bb8bedb7feb58953ba1da364",
+      "revision_source": "resolved",
+      "metadata_file": "config.json",
+      "model_type": null,
+      "architectures": [],
+      "architecture_source": null
+    },
+    {
       "hf_id": "lerobot/pi05_libero_base",
       "revision": "5fcf06fc42b6717e22ab885fd381a096574b12c7",
       "revision_source": "resolved",
@@ -1440,6 +1449,17 @@
       "architecture_source": "config.architectures"
     },
     {
+      "hf_id": "stabilityai/stable-audio-open-1.0",
+      "revision": "f21265c1e2710b3bd2386596943f0007f55f802e",
+      "revision_source": "resolved",
+      "metadata_file": "model_index.json",
+      "model_type": null,
+      "architectures": [
+        "StableAudioPipeline"
+      ],
+      "architecture_source": "model_index._class_name"
+    },
+    {
       "hf_id": "stabilityai/stablelm-2-1_6b",
       "revision": "f499ead74c53749bd93cebc6ce8bc0d7bdf1eaef",
       "revision_source": "resolved",
@@ -1678,6 +1698,39 @@
       "model_type": "smolvlm",
       "architectures": [
         "SmolVLMForConditionalGeneration"
+      ],
+      "architecture_source": "config.architectures"
+    },
+    {
+      "hf_id": "biohub/ESMC-300M",
+      "revision": "96a2d8d61654ac0c08881be44da6c867686449b9",
+      "revision_source": "declared",
+      "metadata_file": "config.json",
+      "model_type": "esmc",
+      "architectures": [
+        "EsmcForMaskedLM"
+      ],
+      "architecture_source": "config.architectures"
+    },
+    {
+      "hf_id": "biohub/ESMC-600M",
+      "revision": "5e366569e675ad5ae3512f66bf0b53ffe80ee83e",
+      "revision_source": "declared",
+      "metadata_file": "config.json",
+      "model_type": "esmc",
+      "architectures": [
+        "EsmcForMaskedLM"
+      ],
+      "architecture_source": "config.architectures"
+    },
+    {
+      "hf_id": "MiniMaxAI/MiniMax-M3.1-Flash",
+      "revision": "ce7f4df87d2e05262f5775f373dac4772f134041",
+      "revision_source": "resolved",
+      "metadata_file": "config.json",
+      "model_type": "minimax_m3_vl",
+      "architectures": [
+        "MiniMaxM3SparseForConditionalGeneration"
       ],
       "architecture_source": "config.architectures"
     }

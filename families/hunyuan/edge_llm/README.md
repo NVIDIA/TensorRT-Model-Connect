@@ -7,12 +7,11 @@ Model Connect wheel built for it, or use a matching standalone Model Connect
 builder and runner in an environment without the wheel. For standalone
 installations, `CMAKE_PREFIX_PATH` selects the SDK as usual.
 
-## Opt-in Edge 0.12 build
+## Edge 0.12 build
 
-The normal Model Connect installation remains native or uses the default 0.11
-SDK. For an MC installation built with the 0.12 SDK, keep the matching PyPI or
-source-installed Edge builder in its own Python environment and pass it to
-the family build command:
+Native-only installations do not include Edge. For an MC installation built
+with the optional Edge SDK, keep the matching Edge builder in its own Python
+environment and pass it to the family build command. The default SDK is 0.12.1. The C++ runtime rejects Edge bundles from another release.
 
 ```bash
 trtmc hunyuan build tencent/Hy-MT2-1.8B --precision fp16 --max-sequence-length 1024 \
@@ -23,7 +22,13 @@ The builder must match the installed SDK and TensorRT. An Edge preparation
 failure warns and retries the same native request; successful runtime loads do
 not retry generation on a different backend. The existing generic build API remains available.
 
-On SM80 with 0.12, the original HY-MT1.5-7B, Hy-MT2-1.8B, and Hy-MT2-7B
+On Linux x86-64 SM80 with Edge 0.12.1, all three original checkpoints below
+passed the two family translation cases at FP16, batch 1, TP1 and capacity
+1024. All six Edge outputs matched the independent HF FP32 reference text
+and token IDs. The 0.12.0 runtime correctly rejected a 0.12.1 bundle. These
+checks do not establish support for packed weights or other targets.
+
+On SM80 with 0.12.0, the original HY-MT1.5-7B, Hy-MT2-1.8B, and Hy-MT2-7B
 checkpoints each passed both owning translation cases through Edge and through
 warned native TensorRT fallback. All twelve outputs matched the independent
 FP32/eager reference text and generated IDs. These results cover FP16 compute,

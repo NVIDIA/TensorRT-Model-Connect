@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any, Callable
 
 
 _ID = re.compile(r"[a-z][a-z0-9_]*\Z")
+_TRUE = frozenset({"1", "ON", "YES", "TRUE"})
 
 
 @dataclass(frozen=True)
@@ -184,7 +186,10 @@ def load_model_metadata(model_dir: str | Path) -> ModelMetadata:
 
     root = Path(model_dir)
     config = _read_object(root / "config.json")
-    model_index = _read_object(root / "model_index.json")
+    index_path = root / "model_index.json"
+    if not index_path.exists():
+        index_path = root / "modular_model_index.json"
+    model_index = _read_object(index_path)
     files = tuple(
         sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
     )
@@ -202,13 +207,23 @@ def resolve_model(model: str, revision: str | None = None) -> Path:
         raise ValueError(f"model path is not a directory: {local}")
     from huggingface_hub import snapshot_download
 
+    # Offline, read the cache only: since huggingface_hub 1.33 a commit-hash revision skips the cache
+    # lookup and lists the Hub tree unless the call itself is local-only, which offline mode refuses.
+    local_only = {"local_files_only": True} if _hub_offline() else {}
     return Path(
         snapshot_download(
             repo_id=model,
             revision=revision,
             ignore_patterns=["*flax_model*", "*tf_model*"],
+            **local_only,
         )
     )
+
+
+def _hub_offline() -> bool:
+    """Whether Hugging Face Hub's offline switch is on, read as huggingface_hub reads it."""
+    value = os.environ.get("HF_HUB_OFFLINE") or os.environ.get("TRANSFORMERS_OFFLINE") or ""
+    return value.upper() in _TRUE
 
 
 def _family_directories() -> list[Path]:

@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/vitmatte/reference/adapter.py
+
+# Validate alpha-matte conversion parity on 20 COCO images letterboxed to the bundle's 512x512 geometry.
+absolute: [alpha_parity]
+benchmarks:
+  alpha_parity:
+    suite: alpha-matte-parity
+    metric: vector_parity
+    gate: {min_cosine: 0.999, max_relative_l2: 0.02}
+    letterbox: {image: [512, 512]}
+    suite_definition:
+      suite: vitmatte-coco-20
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 20}
+      fields: {image: image_path}

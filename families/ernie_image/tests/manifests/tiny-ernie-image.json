@@ -1,0 +1,27 @@
+{
+  "name": "tiny-ernie-image",
+  "hf_id": "akshan-main/tiny-ernie-image-modular-pipe",
+  "hf_revision": "b55394c5a8a7f54b034db6e5ca253c3b62733e51",
+  "family": "ernie_image",
+  "task": "image_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "image_height": 64,
+  "image_width": 64,
+  "trust_remote_code": false,
+  "bundle": "tiny-ernie-image.bundle",
+  "testcases": [{
+    "name": "tiny-ernie-image-fp32",
+    "premerge": true,
+    "reference_precision": "fp32",
+    "max_pixel_atol": 0.0002,
+    "max_pixel_rtol": 0.0001,
+    "requests": [
+      {"prompt": "Hello world", "negative_prompt": "", "seed": 42, "guidance_scale": 1, "num_steps": 2},
+      {"prompt": "This is a test", "negative_prompt": "Hello", "seed": 43, "guidance_scale": 4, "num_steps": 2},
+      {"prompt": "", "negative_prompt": "test", "seed": 1234, "guidance_scale": 4, "num_steps": 3},
+      {"prompt": "Hello world", "negative_prompt": "", "seed": 42, "guidance_scale": 1, "num_steps": 2}
+    ]
+  }]
+}

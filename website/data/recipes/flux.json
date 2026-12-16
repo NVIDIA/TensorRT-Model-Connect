@@ -1,0 +1,9 @@
+{
+  "cards": {
+    "black-forest-labs/FLUX.1-schnell": {
+      "title": "FLUX.1 Schnell",
+      "rank": 6,
+      "preferred": "flux-schnell-l0"
+    }
+  }
+}

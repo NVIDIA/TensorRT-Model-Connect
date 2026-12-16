@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Reformer checkpoints ship as pytorch_model.bin, read with torch.load(weights_only=True).
+torch>=2.10.0

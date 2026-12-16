@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/maskformer/reference/adapter.py
+  requirements: families/maskformer/requirements.txt
+  mode: eager
+absolute: [coco_semantic_parity]
+benchmarks:
+  coco_semantic_parity:
+    suite: coco-semantic-parity
+    suite_definition: coco-semantic-parity-20
+    metric: semantic_mask_parity
+    gate: {min_pixel_accuracy: 0.999, min_mean_iou: 0.98}
+performance:
+  suite: {from_benchmark: coco-semantic-parity}
+  output_grader_params: {min_pixel_accuracy: 0.999, min_mean_iou: 0.98}

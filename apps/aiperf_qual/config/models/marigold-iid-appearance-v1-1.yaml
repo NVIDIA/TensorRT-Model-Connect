@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/marigold/reference/adapter.py
+  requirements: families/marigold/requirements.txt
+  precision: fp32
+request: {prompt: "", guidance_scale: null, height: null, width: null, seed: null}
+absolute: [appearance_parity]
+supplementary: []
+benchmarks:
+  appearance_parity:
+    suite: marigold-iid-appearance-fixed-latent
+    metric: family_parity
+    gate:
+      checker: families.marigold.reference.validation:check_marigold_appearance_parity
+      keep_artifacts: true
+      min_psnr_db: 40.0
+    suite_definition:
+      suite: marigold-iid-appearance-fixed-latent
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/marigold/reference/inputs.py
+      selection: {method: first, count: 6}
+performance:
+  suite: {from_benchmark: marigold-iid-appearance-fixed-latent}

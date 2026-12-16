@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/deberta_v2/reference/adapter.py  # frames [CLS]..[SEP] as the TRTMC runtime does
+  options: {max_sequence_length: 256}

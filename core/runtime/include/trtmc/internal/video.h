@@ -21,6 +21,25 @@ struct VideoView {
     Span<const ImageView> frames;
     Span<const double> timestamps_seconds;
 };
+
+struct TextVideoToTemporalSpanRequest {
+    VideoView video; // Optional timestamps relative to clip start.
+    std::string_view query;
+    double duration_seconds; // Duration of the original clip.
+};
+
+struct TemporalSpan {
+    double start_seconds, end_seconds; // Relative to clip start.
+};
+
+class ITextVideoToTemporalSpan {
+  public:
+    using TaskInterface = ITextVideoToTemporalSpan;
+    static constexpr std::string_view kTask = "text_video_to_temporal_span";
+    virtual ~ITextVideoToTemporalSpan() = default;
+    virtual TemporalSpan run(const TextVideoToTemporalSpanRequest&, ConfigView) = 0;
+};
+
 struct VideoResult {
     ImageResult frames; // One owned contiguous THWC float32 buffer; num_frames=F.
     std::vector<double> timestamps_seconds;
@@ -106,6 +125,13 @@ struct TextToVideoRequest {
 struct InitialImageTextToVideoRequest {
     ImageView initial_image;
     std::string_view prompt;
+};
+struct AudioImageTextToVideoRequest {
+    AudioView audio;
+    ImageView initial_image;
+    std::string_view prompt;
+    // Optional initial latents for deterministic replay alongside initial_image conditioning.
+    Span<const float> initial_latents{};
 };
 struct BoundaryFramesTextToVideoRequest {
     ImageView first_frame;
@@ -211,6 +237,14 @@ class IInitialImageTextToVideo {
     static constexpr std::string_view kTask = "initial_image_text_to_video";
     virtual ~IInitialImageTextToVideo() = default;
     virtual VideoResult run(const InitialImageTextToVideoRequest&, ConfigView) = 0;
+};
+
+class IAudioImageTextToVideo {
+  public:
+    using TaskInterface = IAudioImageTextToVideo;
+    static constexpr std::string_view kTask = "audio_image_text_to_video";
+    virtual ~IAudioImageTextToVideo() = default;
+    virtual VideoResult run(const AudioImageTextToVideoRequest&, ConfigView) = 0;
 };
 
 class IBoundaryFramesTextToVideo {

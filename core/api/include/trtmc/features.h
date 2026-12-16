@@ -6,6 +6,7 @@
 #ifndef TRTMC_FEATURES_H
 #define TRTMC_FEATURES_H
 
+#include "trtmc/audio.h"
 #include "trtmc/image.h"
 #include "trtmc/matrix.h"
 #include "trtmc/perception.h"
@@ -171,6 +172,20 @@ typedef struct {
     uint64_t count;
     uint32_t kind;
 } trtmc_document_relevance_view_v1;
+/* One clip and a nonempty list of candidate texts. Candidates may repeat.
+ * The result owns one finite float32 logit per candidate, in request order. */
+typedef struct {
+    trtmc_video_view_v1 video;
+    trtmc_strings_view candidates;
+} trtmc_text_video_to_relevance_request_v1;
+#define TRTMC_TASK_TEXT_VIDEO_TO_RELEVANCE "text_video_to_relevance"
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_text_video_to_relevance_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_f32_view*, trtmc_error**);
+} trtmc_text_video_to_relevance_api_v1;
+
 typedef struct {
     trtmc_string_view query;
     trtmc_strings_view documents;
@@ -258,6 +273,9 @@ typedef struct {
 typedef struct {
     trtmc_image_input_v1 image;
 } trtmc_image_to_embedding_request_v1;
+typedef struct {
+    trtmc_audio_view_v1 audio;
+} trtmc_audio_to_speaker_embedding_request_v1;
 typedef struct {
     trtmc_image_input_v1 image;
     trtmc_string_view text;
@@ -370,6 +388,41 @@ typedef struct {
                                           trtmc_error**);
 } trtmc_text_pair_to_pretraining_relation_scores_api_v1;
 
+/* One tokenized text sequence followed by visual regions. Optional masks contain
+ * 0 (masked) or 1 (visible); omitted masks mean all visible. Omitted segment
+ * IDs use checkpoint defaults. Alignment, when present, has one row per region
+ * with zero-based text token indices and -1 for unused slots. Buffers are
+ * borrowed for the duration of run. */
+typedef struct {
+    trtmc_i64_view token_ids;
+    trtmc_feature_u8_view text_attention_mask;
+    trtmc_i64_view text_segment_ids;
+    trtmc_f32_matrix_view_v1 region_features;
+    trtmc_feature_u8_view region_attention_mask;
+    trtmc_i64_view region_segment_ids;
+    trtmc_i64_view alignment;
+    uint64_t alignment_columns;
+} trtmc_text_region_features_to_pretraining_scores_request_v1;
+
+/* Vocabulary logits have one row per input token and then one row per region,
+ * including masked rows. Relation scores are raw logits with explicit labels.
+ * The result owns all view data. */
+typedef struct {
+    trtmc_f32_matrix_view_v1 token_logits;
+    trtmc_label_scores_view_v1 relation_scores;
+} trtmc_region_pretraining_scores_view_v1;
+
+#define TRTMC_TASK_TEXT_REGION_FEATURES_TO_PRETRAINING_SCORES                                      \
+    "text_region_features_to_pretraining_scores"
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(
+        trtmc_model*, const trtmc_text_region_features_to_pretraining_scores_request_v1*,
+        const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*,
+                                          trtmc_region_pretraining_scores_view_v1*, trtmc_error**);
+} trtmc_text_region_features_to_pretraining_scores_api_v1;
+
 #define TRTMC_TASK_TEXT_TO_REPLACED_TOKEN_SCORES "text_to_replaced_token_scores"
 typedef struct {
     trtmc_api_header header;
@@ -426,6 +479,15 @@ typedef struct {
     trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_semantic_embedding_view_v1*,
                                           trtmc_error**);
 } trtmc_image_to_embedding_api_v1;
+
+#define TRTMC_TASK_AUDIO_TO_SPEAKER_EMBEDDING "audio_to_speaker_embedding"
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_audio_to_speaker_embedding_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_semantic_embedding_view_v1*,
+                                          trtmc_error**);
+} trtmc_audio_to_speaker_embedding_api_v1;
 
 #define TRTMC_TASK_IMAGE_TEXT_TO_EMBEDDING "image_text_to_embedding"
 typedef struct {
@@ -714,6 +776,25 @@ typedef struct {
     trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*,
                                           trtmc_document_token_features_view_v1*, trtmc_error**);
 } trtmc_document_words_to_token_features_api_v1;
+
+/* End-exclusive UTF-8 byte offsets into the supplied text. Entity spans are
+ * nonempty, disjoint and retain subject/object roles regardless of text order. */
+typedef struct {
+    uint64_t begin, end;
+} trtmc_entity_byte_span_v1;
+typedef struct {
+    trtmc_string_view text;
+    trtmc_entity_byte_span_v1 subject, object;
+} trtmc_text_entity_pair_to_relation_scores_request_v1;
+#define TRTMC_TASK_TEXT_ENTITY_PAIR_TO_RELATION_SCORES "text_entity_pair_to_relation_scores"
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*,
+                                  const trtmc_text_entity_pair_to_relation_scores_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_label_scores_view_v1*,
+                                          trtmc_error**);
+} trtmc_text_entity_pair_to_relation_scores_api_v1;
 
 #ifdef __cplusplus
 }

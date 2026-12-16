@@ -66,7 +66,7 @@ def encoder_proposals(shapes, dtype=np.float32):
 
 
 def build_query_selection(network, vision, text, weights, config, shapes,
-                          prefix="model", dtype=np.float32, text_mask=None):
+                          prefix="model", dtype=np.float32, text_mask=None, quant=None):
     """Pick the decoder's reference points from the encoder's proposals.
 
     Returns ``(target, reference_points)``; ``target`` is the learned content
@@ -85,7 +85,8 @@ def build_query_selection(network, vision, text, weights, config, shapes,
     masked = network.add_elementwise(
         vision, keep, trt.ElementWiseOperation.PROD).get_output(0)
     query = g.add_linear(network, masked, weights[f"{prefix}.enc_output.weight"],
-                         weights[f"{prefix}.enc_output.bias"], dtype=dtype)
+                         weights[f"{prefix}.enc_output.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.enc_output")
     query = g.add_layer_norm(
         network, query, weights[f"{prefix}.enc_output_norm.weight"],
         weights[f"{prefix}.enc_output_norm.bias"], _LAYER_NORM_EPS, dtype=dtype)
@@ -114,7 +115,8 @@ def build_query_selection(network, vision, text, weights, config, shapes,
         delta = g.add_linear(
             network, delta,
             weights[f"{prefix}.encoder_output_bbox_embed.layers.{index}.weight"],
-            weights[f"{prefix}.encoder_output_bbox_embed.layers.{index}.bias"], dtype=dtype)
+            weights[f"{prefix}.encoder_output_bbox_embed.layers.{index}.bias"], dtype=dtype, quant=quant,
+        module=f"{prefix}.encoder_output_bbox_embed.layers.{index}")
         if index + 1 < config["box_head_layers"]:
             delta = g.add_relu(network, delta)
     grid = g.add_constant(network, proposals.shape, proposals, dtype)

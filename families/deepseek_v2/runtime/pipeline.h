@@ -30,6 +30,8 @@ struct DeepseekV2TextGenConfig {
     int32_t vocab_size{0};
     int32_t id_bos{0};
     int32_t id_eos{0};
+    std::vector<int32_t> additional_eos;
+    bool enable_cuda_graph{true};
     std::string chat_template_format{};
     std::string token_id_name{"token_id"};
     std::string logits_output_name{"logits"};
@@ -51,6 +53,8 @@ class DeepseekV2TextGenerationPipeline final : public ITextGeneration {
 
     // Public API: takes raw text, returns typed result.
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
+    TextResult generate_text_ids(const std::vector<int32_t>& input_ids,
+                                 const TextGenerationConfig& cfg);
     int32_t default_max_new_tokens() const override { return 128; }
 
     // Token-ID-based generation (for unit tests and internal callers).

@@ -1,0 +1,34 @@
+{
+  "name": "llava-next-mistral-7b-fp8",
+  "hf_id": "llava-hf/llava-v1.6-mistral-7b-hf",
+  "hf_revision": "2424fdd47412fccc66d91719126b420e9fbd7065",
+  "bundle": "llava-next-mistral-7b-fp8.bundle",
+  "family": "llava_next",
+  "task": "images_text_to_text",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "max_sequence_length": 3072,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "llava-next-mistral-7b-fp8-ocr",
+      "test_image": "data/stop.png",
+      "prompt": "Read the single word in this image. Reply with that word only.",
+      "expected_answer": "STOP",
+      "max_new_tokens": 4,
+      "teacher_forced_prompt": "Describe this image in detail.",
+      "teacher_forced_tokens": 64,
+      "premerge": true
+    },
+    {
+      "name": "llava-next-mistral-7b-fp8-color",
+      "test_image": "data/red-circle.png",
+      "prompt": "What color is the circle? Answer in one word.",
+      "expected_answer": "red",
+      "max_new_tokens": 4,
+      "teacher_forced_prompt": "Describe this image in detail.",
+      "teacher_forced_tokens": 64,
+      "premerge": true
+    }
+  ]
+}

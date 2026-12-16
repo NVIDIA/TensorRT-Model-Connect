@@ -1,0 +1,26 @@
+{
+  "name": "whiff-mamba2-50m",
+  "hf_id": "limloop/whiff-mamba2-50M-v0.1",
+  "hf_revision": "982747e5ca8ab60764fcbb57ea13fd9dfc84383f",
+  "trust_remote_code": false,
+  "family": "mamba2",
+  "task": "text_continuation",
+  "bundle": "whiff-mamba2-50m.bundle",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "whiff-mamba2-50m-english",
+      "premerge": true,
+      "input_fixture": "en-sunset.txt",
+      "max_new_tokens": 12
+    },
+    {
+      "name": "whiff-mamba2-50m-russian",
+      "premerge": true,
+      "input_fixture": "ru-silence.txt",
+      "max_new_tokens": 12
+    }
+  ]
+}
