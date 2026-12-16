@@ -10,6 +10,7 @@ import subprocess
 
 import numpy as np
 import pytest
+from tools.e2e_evidence import record_evidence
 
 from tensorrt_model_connect import BuildRequest, build
 
@@ -87,10 +88,12 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             ids = [(index * 71 + 2) % vocab_size for index in range(length)]
             if length > 1:
                 ids[1] = 0  # All supplied IDs are valid; zero is not implicitly masked.
+            record_evidence("inputs", {"case": case_name, "token_ids": ids})
             inputs = torch.tensor([ids])
             expected = reference(
                 input_ids=inputs, attention_mask=torch.ones_like(inputs), use_cache=False
             ).last_hidden_state.numpy()[0]
+            record_evidence("reference", {"token_ids": ids, "values": expected})
             requests.append((ids, expected))
     # Release the FP64 weights before the CLI loads the full engine.
     del reference
@@ -117,6 +120,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=CLI_TIMEOUT_SECONDS,
         )
         actual = json.loads(completed.stdout)
+        record_evidence("native", {"token_ids": ids, "output": actual})
         assert actual["shape"] == list(expected.shape)
         native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
         assert np.isfinite(native).all()
