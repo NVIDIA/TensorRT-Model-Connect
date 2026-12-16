@@ -16,6 +16,7 @@ import pytest
 
 from tools import community_gpu_ci
 from tools.ci.process import CiError
+from tools.staged_hf_dependencies import ENVIRONMENT_KEY, staged_hf_dependency_path
 
 
 def _family(repository: Path, name: str, manifests: list[dict[str, object]]) -> Path:
@@ -357,20 +358,41 @@ def test_local_checkpoint_override_is_rejected_for_managed_gpu_runs() -> None:
     )
 
 
-def test_timm_xcit_checkpoint_alias_is_rejected_and_removed() -> None:
-    alias = "TRTMC_TIMM_TIMM_XCIT_MODEL_DIR"
+def test_namespaced_checkpoint_alias_is_rejected_and_removed() -> None:
+    family = "alpha_beta"
+    alias = "TRTMC_ALPHA_ALPHA_BETA_MODEL_DIR"
+    canonical = "TRTMC_ALPHA_BETA_MODEL_DIR"
     with pytest.raises(community_gpu_ci.CiError, match=f"{alias} is unsupported"):
         community_gpu_ci._reject_local_checkpoint_overrides(
-            ("timm_xcit",), {alias: "/local-checkpoint"}
+            (family,), {alias: "/local-checkpoint"}
         )
 
     environment = community_gpu_ci._checkpoint_environment(
-        "timm_xcit",
+        family,
         {alias: "/local-checkpoint", "HF_TOKEN": "secret"},
-        {"TRTMC_TIMM_XCIT_MODEL_DIR": "/staged-checkpoint"},
+        {canonical: "/staged-checkpoint"},
     )
     assert alias not in environment
-    assert environment["TRTMC_TIMM_XCIT_MODEL_DIR"] == "/staged-checkpoint"
+    assert environment[canonical] == "/staged-checkpoint"
+
+
+def test_staged_hf_dependency_requires_and_returns_its_immutable_snapshot(tmp_path: Path) -> None:
+    snapshot = tmp_path / ("a" * 40)
+    snapshot.mkdir()
+    environment = {
+        ENVIRONMENT_KEY: json.dumps(
+            [
+                {
+                    "repo_id": "example/asr",
+                    "resolved_revision": "a" * 40,
+                    "path": str(snapshot),
+                }
+            ]
+        )
+    }
+
+    assert staged_hf_dependency_path("example/asr", None, environment) == snapshot
+    assert staged_hf_dependency_path("example/other", None, environment) is None
 
 
 def test_credentialed_staging_does_not_handoff_missing_checkpoint_config(
@@ -590,6 +612,10 @@ def test_checkpoint_staging_verifies_the_resolved_revision(
     dependency_staged = community_gpu_ci._resolve_checkpoint_snapshots((dependency,), cache_dir)
     community_gpu_ci._stage_checkpoints((dependency,), dependency_staged)
     assert calls[-1] == ("example/reference", revision, tmp_path / "cache")
+    assert dependency_staged[0]["kind"] == "dependency"
+    assert dependency_staged[0]["resolved_revision"] == revision
+    assert dependency_staged[0]["path"] == str(snapshot)
+    assert community_gpu_ci._stage_dependencies(dependency, dependency_staged) == dependency_staged
 
     revision_value = "b" * 40
     with pytest.raises(CiError, match="revision changed"):
