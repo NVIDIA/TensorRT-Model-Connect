@@ -368,6 +368,7 @@ def test_personaplex_profiles_enable_response_parity_with_the_same_gate():
     environment = _environment()
     base = resolve_model("personaplex-7b", environment)
     fp8 = resolve_model("personaplex-7b-fp8", environment)
+    assert base["task"] == fp8["task"] == "speech_to_speech_response"
     base_parity = next(
         item for item in base["absolute"] if item["suite"] == "speech-response-parity"
     )

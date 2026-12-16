@@ -357,6 +357,22 @@ def test_local_checkpoint_override_is_rejected_for_managed_gpu_runs() -> None:
     )
 
 
+def test_timm_xcit_checkpoint_alias_is_rejected_and_removed() -> None:
+    alias = "TRTMC_TIMM_TIMM_XCIT_MODEL_DIR"
+    with pytest.raises(community_gpu_ci.CiError, match=f"{alias} is unsupported"):
+        community_gpu_ci._reject_local_checkpoint_overrides(
+            ("timm_xcit",), {alias: "/local-checkpoint"}
+        )
+
+    environment = community_gpu_ci._checkpoint_environment(
+        "timm_xcit",
+        {alias: "/local-checkpoint", "HF_TOKEN": "secret"},
+        {"TRTMC_TIMM_XCIT_MODEL_DIR": "/staged-checkpoint"},
+    )
+    assert alias not in environment
+    assert environment["TRTMC_TIMM_XCIT_MODEL_DIR"] == "/staged-checkpoint"
+
+
 def test_credentialed_staging_does_not_handoff_missing_checkpoint_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

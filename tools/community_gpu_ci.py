@@ -24,14 +24,13 @@ from tools.ci.context import CiContext
 from tools.ci.e2e import E2ERunner
 from tools.ci.package import native_cli_library
 from tools.ci.process import CiError
+from tools.checkpoint_overrides import checkpoint_override_names
 
 
 FAMILY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 SHARED_SMOKE_FAMILIES = ("bert", "gpt2", "qwen", "timm_vit", "whisper")
 _HUB_TOKEN_ENV = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 _STAGED_FAMILIES_ENV = "TRTMC_GPU_STAGED_FAMILIES"
-
-
 @dataclass(frozen=True)
 class FamilyPlan:
     """One family and the exact premerge cases/checkpoints selected for it."""
@@ -288,7 +287,8 @@ def _checkpoint_environment(
     staged_environment: dict[str, str],
 ) -> dict[str, str]:
     result = dict(environment)
-    result.pop(f"TRTMC_{family.upper()}_MODEL_DIR", None)
+    for name in checkpoint_override_names(family):
+        result.pop(name, None)
     result.update(staged_environment)
     result.pop("HF_TOKEN", None)
     result.pop("HUGGING_FACE_HUB_TOKEN", None)
@@ -300,12 +300,12 @@ def _reject_local_checkpoint_overrides(
     families: tuple[str, ...], environment: dict[str, str]
 ) -> None:
     for family in families:
-        name = f"TRTMC_{family.upper()}_MODEL_DIR"
-        if environment.get(name):
-            raise CiError(
-                f"{name} is unsupported by managed Community GPU CI; "
-                "remove it to use the manifest-pinned checkpoint"
-            )
+        for name in checkpoint_override_names(family):
+            if environment.get(name):
+                raise CiError(
+                    f"{name} is unsupported by managed Community GPU CI; "
+                    "remove it to use the manifest-pinned checkpoint"
+                )
 
 
 def _resolve_checkpoint_cache(environment: dict[str, str]) -> tuple[dict[str, str], Path]:
