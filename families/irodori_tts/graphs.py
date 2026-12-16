@@ -308,11 +308,19 @@ class _Graph:
 
 
 def _make_rope_tables(max_seq: int, head_dim: int, theta: float) -> tuple[np.ndarray, np.ndarray]:
-    inv_freq = 1.0 / (theta ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim))
-    positions = np.arange(max_seq, dtype=np.float64)[:, None]
-    angles = positions * inv_freq[None, :]
-    cos = np.cos(angles).astype(np.float32)[None, :, :]
-    sin = np.sin(angles).astype(np.float32)[None, :, :]
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        inv_freq = 1.0 / (theta ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim))
+        positions = np.arange(max_seq, dtype=np.float64)[:, None]
+        angles = positions * inv_freq[None, :]
+        cos = np.cos(angles).astype(np.float32)[None, :, :]
+        sin = np.sin(angles).astype(np.float32)[None, :, :]
+    if not (
+        np.isfinite(inv_freq).all()
+        and np.isfinite(angles).all()
+        and np.isfinite(cos).all()
+        and np.isfinite(sin).all()
+    ):
+        raise ValueError(f"Non-finite RoPE table generated for theta={theta}, head_dim={head_dim}")
     return cos, sin
 
 

@@ -482,6 +482,8 @@ def _read_torch_zip_stream(raw_file: Any, path: Path) -> dict[str, Any]:
             total_declared += info.file_size
             if total_declared > _MAX_DACVAE_ARCHIVE_BYTES:
                 raise ValueError("DACVAE ZIP archive exceeds maximum uncompressed size limit")
+            if name in members_by_name:
+                raise ValueError(f"Duplicate ZIP member name in DACVAE archive: {name!r}")
             members_by_name[name] = info
             if PurePosixPath(name).name == "data.pkl":
                 pkl_members.append(info)

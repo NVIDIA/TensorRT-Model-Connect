@@ -1262,6 +1262,7 @@ def test_torch_zip_checkpoint_reader_rejects_unsafe_archives(
             "state_dict": {
                 "fp32": base[2:8].reshape(2, 3),
                 "bf16": torch.tensor([1.0, -0.5], dtype=torch.bfloat16),
+                "fp64": torch.tensor([1e-50, -2.5e-50], dtype=torch.float64),
             },
         },
         valid_path,
@@ -1280,8 +1281,16 @@ def test_torch_zip_checkpoint_reader_rejects_unsafe_archives(
         np.asarray(np_payload["state_dict"]["bf16"], dtype=np.float32),
         np.array([1.0, -0.5], dtype=np.float32),
     )
+    assert np_payload["state_dict"]["fp64"].dtype == np.float64
+    np.testing.assert_array_equal(
+        np_payload["state_dict"]["fp64"], np.array([1e-50, -2.5e-50], dtype=np.float64)
+    )
     assert torch.equal(th_payload["state_dict"]["fp32"], base[2:8].reshape(2, 3))
     assert th_payload["state_dict"]["bf16"].dtype == torch.bfloat16
+    assert th_payload["state_dict"]["fp64"].dtype == torch.float64
+    assert torch.equal(
+        th_payload["state_dict"]["fp64"], torch.tensor([1e-50, -2.5e-50], dtype=torch.float64)
+    )
 
     # 2. Non-ZIP raw pickle is rejected without ever invoking pickle.
     raw_pkl = tmp_path / "raw.pth"
@@ -1528,6 +1537,20 @@ def test_torch_zip_checkpoint_reader_rejects_unsafe_archives(
             with pytest.raises(ValueError, match="central directory offset or size"):
                 reader(shifted_zip)
 
+    # 20. Duplicate ZIP member names are rejected before indexing storage.
+    import warnings
+
+    dup_zip = tmp_path / "duplicate_member.pth"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with zipfile.ZipFile(dup_zip, "w") as zf:
+            zf.writestr("archive/data.pkl", b"\x80\x02}.")
+            zf.writestr("archive/data/0", np.zeros((2,), dtype="<f4").tobytes())
+            zf.writestr("archive/data/0", np.ones((2,), dtype="<f4").tobytes())
+    for reader in readers:
+        with pytest.raises(ValueError, match="Duplicate ZIP member"):
+            reader(dup_zip)
+
 
 def test_loads_json_object_rejects_nonstandard_constants(tmp_path: Path) -> None:
     for token in ("NaN", "Infinity", "-Infinity"):
@@ -1624,12 +1647,43 @@ def test_e2e_checkpoint_evidence_distinguishes_verified_and_staged_sources(
     hf_codec = tmp_path / "hf_codec" / support.CODEC_WEIGHTS_FILE
     hf_codec.parent.mkdir(parents=True)
     hf_codec.write_bytes(b"stub")
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *_a, **_k: str(hf_dir))
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *_a, **_k: str(hf_codec))
+    snapshot_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    hub_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def _fake_snapshot_download(*args: object, **kwargs: object) -> str:
+        snapshot_calls.append((args, dict(kwargs)))
+        return str(hf_dir)
+
+    def _fake_hf_hub_download(*args: object, **kwargs: object) -> str:
+        hub_calls.append((args, dict(kwargs)))
+        return str(hf_codec)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _fake_snapshot_download)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_hf_hub_download)
     resolved_dir, resolved_codec, verified_source, verified_obs = e2e_mod._resolve_model_and_codec()
     assert resolved_dir == hf_dir
     assert resolved_codec == hf_codec
     assert verified_source == "huggingface_hub_cache"
+    assert snapshot_calls == [
+        (
+            (support.CHECKPOINT_REPO_ID,),
+            {
+                "revision": support.CHECKPOINT_COMMIT_SHA,
+                "local_files_only": True,
+                "token": False,
+            },
+        )
+    ]
+    assert hub_calls == [
+        (
+            (support.CODEC_REPO_ID, support.CODEC_WEIGHTS_FILE),
+            {
+                "revision": support.CODEC_COMMIT_SHA,
+                "local_files_only": True,
+                "token": False,
+            },
+        )
+    ]
     verified = e2e_mod._build_checkpoint_evidence(verified_source, verified_obs)
     assert verified["revision_verified"] is True
     assert verified["hf_revision"] == support.CHECKPOINT_COMMIT_SHA
@@ -1658,6 +1712,36 @@ def test_dacvae_weight_norm_folds_extreme_fp64_scales_without_underflow_or_overf
 def test_dacvae_weight_norm_folds_float64_before_fp32_narrowing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import zipfile
+
+    # Verify DoubleStorage archive decoding preserves FP64 values (1e-50 would underflow to 0 in FP32).
+    raw_fp64 = np.array([1e-50, -2.5e-50], dtype="<f8")
+    fp64_zip = tmp_path / "fp64_storage.pth"
+    fp64_pkl = (
+        b"\x80\x02}"
+        b"X\x04\x00\x00\x00fp64"
+        b"ctorch._utils\n_rebuild_tensor_v2\n"
+        b"("
+        b"(X\x07\x00\x00\x00storage"
+        b"ctorch\nDoubleStorage\n"
+        b"X\x01\x00\x00\x000"
+        b"X\x03\x00\x00\x00cpu"
+        b"K\x02tQ"
+        b"K\x00"
+        b"K\x02\x85"
+        b"K\x01\x85"
+        b"\x89"
+        b"ccollections\nOrderedDict\n)R"
+        b"tR"
+        b"s."
+    )
+    with zipfile.ZipFile(fp64_zip, "w") as zf:
+        zf.writestr("archive/data.pkl", fp64_pkl)
+        zf.writestr("archive/data/0", raw_fp64.tobytes())
+    decoded_archive = weights_mod.read_torch_zip_checkpoint(fp64_zip)
+    assert decoded_archive["fp64"].dtype == np.float64
+    np.testing.assert_array_equal(decoded_archive["fp64"], raw_fp64)
+
     tiny_v = np.full((2, 2, 1), 1e-50, dtype=np.float64)
     g = np.full((2, 1, 1), 2.0, dtype=np.float64)
 
@@ -1706,6 +1790,66 @@ def test_dacvae_weight_norm_folds_float64_before_fp32_narrowing(
         np.float32
     )
     np.testing.assert_allclose(weights["out_proj.weight"], expected, rtol=1e-6, atol=1e-6)
+
+
+def test_modernbert_config_rope_theta_and_local_attention_validation() -> None:
+    import importlib.util
+
+    # 1. Flat rope_parameters.rope_theta applies to both layer types unless overridden per layer.
+    flat_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
+    flat_raw["rope_parameters"] = {"rope_type": "default", "rope_theta": 32000.0}
+    flat_cfg = cfg_mod.parse_modernbert_config(flat_raw)
+    assert flat_cfg.full_rope_theta == 32000.0
+    assert flat_cfg.sliding_rope_theta == 32000.0
+
+    mixed_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
+    mixed_raw["rope_parameters"] = {
+        "rope_type": "default",
+        "rope_theta": 32000.0,
+        "full_attention": {"rope_type": "default", "rope_theta": 64000.0},
+    }
+    mixed_cfg = cfg_mod.parse_modernbert_config(mixed_raw)
+    assert mixed_cfg.full_rope_theta == 64000.0
+    assert mixed_cfg.sliding_rope_theta == 32000.0
+
+    # 2. RoPE theta values that overflow RoPE table frequencies are rejected.
+    tiny_theta_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
+    tiny_theta_raw["rope_parameters"] = {
+        "full_attention": {"rope_type": "default", "rope_theta": 1e-320},
+        "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+    }
+    with pytest.raises(ValueError, match="non-finite RoPE frequencies"):
+        cfg_mod.parse_modernbert_config(tiny_theta_raw)
+    if importlib.util.find_spec("tensorrt") is not None:
+        from .. import graphs as graphs_mod
+
+        with pytest.raises(ValueError, match="Non-finite RoPE table"):
+            graphs_mod._make_rope_tables(16, 64, 1e-320)
+
+    # 3. local_attention // 2 + 1 must fit in int32.
+    overflow_window_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
+    overflow_window_raw["local_attention"] = 4294967294
+    with pytest.raises(ValueError, match="local_attention"):
+        cfg_mod.parse_modernbert_config(overflow_window_raw)
+
+    max_window_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
+    max_window_raw["local_attention"] = 4294967292
+    assert cfg_mod.parse_modernbert_config(max_window_raw).local_attention == 4294967292
+
+
+def test_read_torch_zip_checkpoint_rejects_duplicate_member_names(tmp_path: Path) -> None:
+    import warnings
+    import zipfile
+
+    dup_zip = tmp_path / "dup.pth"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with zipfile.ZipFile(dup_zip, "w") as zf:
+            zf.writestr("archive/data.pkl", b"\x80\x02}.")
+            zf.writestr("archive/data/0", b"\x00\x00\x00\x00")
+            zf.writestr("archive/data/0", b"\x00\x00\x80\x3f")
+    with pytest.raises(ValueError, match="Duplicate ZIP member"):
+        weights_mod.read_torch_zip_checkpoint(dup_zip)
 
 
 def test_reference_parse_dacvae_audio_params_dynamic(
