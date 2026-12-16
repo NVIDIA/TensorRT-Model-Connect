@@ -157,10 +157,12 @@ def prefill_chunk() -> int:
 
 
 def _block_threads(cubin: bytes) -> int:
-    """Block size the tile compiler chose for the kernel in `cubin`.
+    """Block size the tile compiler chose for the kernel in `cubin`; other block sizes fail to launch.
 
-    The cubin stores it as a one-byte attribute (0x4c) counted in groups of 128 threads; a
-    kernel without the attribute uses one group. Launching with any other block size fails.
+    It is the required thread count (EIATTR_REQNTID, attribute 0x10: x, y, z as uint32). Without
+    it, a one-byte attribute (0x4c) counts groups of 128 threads, and a kernel with neither uses
+    one group. nv.info entries are format, attribute, then a 2-byte value, or for EIFMT_SVAL a
+    2-byte length and the payload.
     """
     import struct
 
@@ -168,26 +170,23 @@ def _block_threads(cubin: bytes) -> int:
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", cubin, 0x3A)
     sections = [struct.unpack_from("<IIQQQQ", cubin, shoff + i * shentsize) for i in range(shnum)]
     str_off = sections[shstrndx][4]
+    groups = None
     for name_off, _, _, _, off, size in sections:
         start = str_off + name_off
         if not cubin[start:cubin.index(b"\0", start)].startswith(b".nv.info."):
             continue
         pos = off
-        while pos < off + size:
-            fmt, attr = cubin[pos], cubin[pos + 1]
-            pos += 2
-            if fmt == 4:  # EIFMT_SVAL: 2-byte length, then the payload
-                length, = struct.unpack_from("<H", cubin, pos)
-                pos += 2 + length
-            elif fmt == 3:  # EIFMT_HVAL: 2-byte value
-                pos += 2
-            elif fmt == 2:  # EIFMT_BVAL: 1-byte value
-                if attr == 0x4c:
-                    return 128 * cubin[pos]
-                pos += 1
-            elif fmt != 1:  # EIFMT_NVAL has no payload; anything else is unknown
-                break
-    return 128
+        while pos + 4 <= off + size:
+            fmt, attr, value = cubin[pos], cubin[pos + 1], struct.unpack_from("<H", cubin, pos + 2)[0]
+            pos += 4
+            if fmt == 4:  # EIFMT_SVAL: `value` is the payload length
+                if attr == 0x10 and value == 12:  # EIATTR_REQNTID
+                    x, y, z = struct.unpack_from("<III", cubin, pos)
+                    return x * y * z
+                pos += value
+            elif fmt == 2 and attr == 0x4c:  # EIFMT_BVAL
+                groups = value & 0xFF
+    return 128 * (groups or 1)
 
 
 def _gpu_code() -> str:
