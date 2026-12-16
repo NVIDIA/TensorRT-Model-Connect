@@ -127,6 +127,27 @@ test('case studies stay in Tutorials and link back to a family reference', () =>
   }
 });
 
+test('a checkpoint keeps the inputs and diagram selected for each of its profiles', () => {
+  const directory = path.join(siteDir, 'data/recipes');
+  for (const file of fs.readdirSync(directory).filter((name) => name.endsWith('.json'))) {
+    const family = path.basename(file, '.json');
+    const guide = JSON.parse(fs.readFileSync(path.join(directory, file), 'utf8'));
+    for (const [name, entry] of Object.entries(guide.profiles || {})) {
+      const recipe = profiles.get(name);
+      assert.equal(recipe?.family, family, name);
+      if (!entry.run) continue;
+      const step = recipe.runs.find((s) => s.task === recipe.task);
+      const [title, args, note] = entry.run;
+      assert.equal(step.title, title, name);
+      assert.ok(step.syntax.endsWith(' ' + args), name);
+      assert.equal(step.note, note, name);
+      const art = guide.illustration;
+      const selected = typeof art === 'string' ? art : art?.[recipe.model] || art?.[recipe.task];
+      if (selected) assert.equal(recipe.preview, selected, name);
+    }
+  }
+});
+
 test('family documentation points to the right checkpoint and source revision', () => {
   const lengths = new Map();
   function checkSource(ref) {

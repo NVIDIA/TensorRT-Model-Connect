@@ -14,8 +14,9 @@ need a manual Pages build to refresh the snapshot before the next website or fam
 - Family command names and arguments come from `families/*/cli.json`. The plugin reads
   shared arguments from the native and Python CLI parsers. Add example invocations and
   explanations in `website/data/recipes/<family>.json` or, for shared CLI examples, in
-  `command-examples.js`. A profile can set `exampleFor` to provide a complete invocation
-  for the command index. These examples only affect documentation.
+  `command-examples.js`. A profile can set `run` for its own input format and
+  `exampleFor` to provide a complete invocation for the command index.
+  These examples only affect documentation.
 - `fields.py` extracts direct build checks and unambiguous runtime field defaults.
   Document conditional constraints in the family’s recipe JSON with links to the
   implementation. A recipe value alone does not establish the supported range.
@@ -31,6 +32,7 @@ need a manual Pages build to refresh the snapshot before the next website or fam
 - Set `cliBuildFields` for extra manifest keys passed to the family CLI. In this case
   the reference omits the generic Python build example. Use `nativeInterface` when
   a task has a family-specific C++ interface instead of the shared CLI dispatch.
+  The plugin reads that declaration from the family's public header.
 
 Run the inventory tests from the repository root. Set `CXX` to select the compiler.
 

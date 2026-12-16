@@ -1,0 +1,8 @@
+{
+  "illustration": "ocr",
+  "run": [
+    "Read a word",
+    "--image word.png --prompt \"\"",
+    "Crop the image to a single word. Leave the text prompt empty."
+  ]
+}

@@ -1,3 +1,8 @@
 {
-  "illustration": "find-object"
+  "illustration": "find-object",
+  "run": [
+    "Locate an object",
+    "--image street.png --prompt \"Locate a single instance that matches the following description: white vehicle.\"",
+    "Replace the description with the object you want to locate."
+  ]
 }

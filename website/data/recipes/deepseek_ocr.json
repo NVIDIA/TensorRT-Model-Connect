@@ -1,3 +1,8 @@
 {
-  "illustration": "ocr"
+  "illustration": "ocr",
+  "run": [
+    "Extract text",
+    "--image document.png --prompt \"Extract the text from this image.\"",
+    "Use an image containing the text to transcribe."
+  ]
 }

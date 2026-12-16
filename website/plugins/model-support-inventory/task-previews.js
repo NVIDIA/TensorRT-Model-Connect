@@ -267,7 +267,7 @@ const captions = {
     'Answer a question using a document image and its recognized words.',
   ],
   'chart-table': ['Chart extraction', 'Extract the data behind a chart as a table.'],
-  'table-structure': ['Table detection', 'Locate table rows, columns and headers with bounding boxes.'],
+  'table-structure': ['Table structure', 'Identify the rows, columns and header of a table in an image.'],
   clothes: ['Clothing detection', 'Locate individual fashion items with bounding boxes.'],
   policy: ['Image policy classification', 'Score a picture against the checkpoint’s content policies.'],
   caption: ['Image captioning', 'Generate a short description of an image.'],
