@@ -22,6 +22,13 @@ struct GitPreprocessConfig {
     std::vector<float> image_std{0.5F, 0.5F, 0.5F};
 };
 
+struct GitResizeShape {
+    std::int32_t height;
+    std::int32_t width;
+};
+GitResizeShape git_resize_shape(std::int32_t height, std::int32_t width,
+                                const GitPreprocessConfig& config);
+
 // CLIP preprocessing: bicubic shortest-edge resize followed by a center crop.
 std::vector<float> preprocess_git_image(const float* image_pixels, std::int32_t image_height,
                                         std::int32_t image_width,

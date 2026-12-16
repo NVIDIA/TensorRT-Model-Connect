@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 
@@ -24,7 +25,8 @@ std::vector<float> copy_output(const TensorMap& outputs, const std::string& name
                                const std::vector<std::int64_t>& shape) {
     const auto found = outputs.find(name);
     if (found == outputs.end() || !found->second.data || found->second.dtype != DType::kFloat32 ||
-        found->second.shape != shape)
+        found->second.shape != shape ||
+        reinterpret_cast<std::uintptr_t>(found->second.data) % alignof(float))
         throw std::runtime_error("git invalid engine output: " + name);
     const auto* values = static_cast<const float*>(found->second.data);
     std::vector<float> result(values, values + found->second.numel());
@@ -42,47 +44,99 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> vision, std::unique_ptr<ITrtModul
       tokenizer_(std::move(tokenizer)), config_(std::move(config)) {
     if (!vision_ || !vision_->ok() || !prefill_ || !prefill_->ok() || !decoder_ ||
         !decoder_->ok() || !tokenizer_ || config_.hidden_size <= 0 || config_.num_layers <= 0 ||
-        config_.visual_tokens <= 0 || config_.max_sequence_length <= 1 || config_.vocab_size <= 0 ||
-        config_.bos_token_id < 0 || config_.bos_token_id >= config_.vocab_size ||
-        config_.eos_token_id < 0 || config_.eos_token_id >= config_.vocab_size)
+        config_.visual_tokens <= 0 || config_.max_sequence_length <= 1 ||
+        config_.visual_tokens > INT32_MAX - config_.max_sequence_length ||
+        config_.vocab_size <= 0 || config_.bos_token_id < 0 ||
+        config_.bos_token_id >= config_.vocab_size || config_.eos_token_id < 0 ||
+        config_.eos_token_id >= config_.vocab_size)
         throw std::invalid_argument("git invalid vision or decoder geometry");
 }
 
-std::int32_t Pipeline::default_vision_max_new_tokens() const noexcept {
-    return std::min<std::int32_t>(16, config_.max_sequence_length - 1);
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::IImagesTextToText>(*this, fields_)};
 }
 
-TextResult Pipeline::generate(const std::string& prompt, const float* source, std::int32_t height,
-                              std::int32_t width, const TextGenerationConfig& request) {
-    if (!source || height <= 0 || width <= 0 ||
-        static_cast<std::size_t>(height) > std::numeric_limits<std::size_t>::max() / width / 3)
-        throw std::invalid_argument("git requires a nonempty RGB image");
-    if (!std::all_of(source, source + static_cast<std::size_t>(height) * width * 3,
-                     [](float value) { return std::isfinite(value) && value >= 0 && value <= 1; }))
-        throw std::invalid_argument("git requires finite RGB pixels in [0,1]");
-    if (request.top_k != 1 || request.repetition_penalty != 1.0F || request.use_chat_template ||
-        !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
-        request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
-        (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
-        throw std::invalid_argument(
-            "git supports raw greedy image captioning with an optional caption prefix");
-    constexpr std::size_t kMaximumPrefixBytes = 16384;
-    if (prompt.size() > kMaximumPrefixBytes)
+TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
+                         internal::ConfigView options) {
+    if (!request.tools.empty() || request.messages.size() != 1 || !request.messages.data() ||
+        request.messages[0].role != internal::MessageRole::User)
+        throw std::invalid_argument("git requires one user image message without tools");
+    const auto parts = request.messages[0].parts;
+    if (parts.size() != 2 || !parts.data())
+        throw std::invalid_argument("git requires one RGB image and one caption text part");
+    const internal::ImageView* image = nullptr;
+    const internal::TextPartView* text = nullptr;
+    for (const auto& part : parts) {
+        if (const auto* item = std::get_if<internal::ImageView>(&part); item && !image)
+            image = item;
+        else if (const auto* item = std::get_if<internal::TextPartView>(&part); item && !text)
+            text = item;
+        else
+            throw std::invalid_argument("git supports one image and one raw caption text part");
+    }
+    if (!image || !image->data || image->channels != 3 || !image->height || !image->width ||
+        image->height > INT32_MAX || image->width > INT32_MAX ||
+        image->height > std::vector<float>().max_size() / image->width / 3)
+        throw std::invalid_argument("git requires a nonempty, contiguous RGB image");
+    const auto n = static_cast<std::size_t>(image->height) * image->width * 3;
+    const auto height = static_cast<std::int32_t>(image->height),
+               width = static_cast<std::int32_t>(image->width);
+    (void)git_resize_shape(height, width, config_.preprocess);
+    if (!text)
+        throw std::invalid_argument("git requires a caption text part, which may be empty");
+    const auto prefix = text->text;
+    if (prefix.size() > 16384)
         throw std::invalid_argument("git caption prefix exceeds the tokenizer byte budget");
-    auto ids = tokenizer_->encode(prompt);
+    using internal::config_get;
+    internal::validate_config(fields_, options);
+    const auto mode = *config_get<std::string_view>(options, fields_, "generation_mode");
+    const auto temperature = *config_get<double>(options, fields_, "temperature");
+    const auto top_p = *config_get<double>(options, fields_, "top_p"),
+               min_p = *config_get<double>(options, fields_, "min_p");
+    const auto seed = *config_get<std::int64_t>(options, fields_, "seed");
+    if ((mode != "auto" && mode != "raw") ||
+        *config_get<bool>(options, fields_, "use_chat_template") ||
+        *config_get<std::int64_t>(options, fields_, "top_k") != 1 ||
+        *config_get<double>(options, fields_, "repetition_penalty") != 1.0 ||
+        !(temperature >= 0 && std::isfinite(temperature)) || !(top_p >= 0 && top_p <= 1) ||
+        !(min_p >= 0 && min_p <= 1) || seed < INT32_MIN || seed > INT32_MAX)
+        throw internal::ConfigError("git requires raw greedy image captioning");
+    const auto capacity = config_.max_sequence_length;
+    const auto requested =
+        config_get<std::int64_t>(options, fields_, "max_new_tokens").value_or(default_limit_);
+    const auto override_eos =
+        config_get<std::int64_t>(options, fields_, "eos_token_id").value_or(-1);
+    if (requested < INT32_MIN || requested > capacity || override_eos < INT32_MIN ||
+        override_eos >= config_.vocab_size)
+        throw internal::ConfigError(
+            "git generation limit or EOS override is outside the bundle profile");
+    const auto limit = requested > 0 ? static_cast<std::int32_t>(requested) : default_limit_;
+    const auto eos =
+        override_eos >= 0 ? static_cast<std::int32_t>(override_eos) : config_.eos_token_id;
+    auto ids = tokenizer_->encode(std::string(prefix));
     if (ids.size() < 2 || ids.front() != config_.bos_token_id || ids.back() != config_.eos_token_id)
         throw std::runtime_error("git tokenizer must frame its caption prefix with CLS and SEP");
     ids.pop_back();
-    const auto limit =
-        request.max_new_tokens > 0 ? request.max_new_tokens : default_vision_max_new_tokens();
-    const auto capacity = config_.max_sequence_length;
-    if (limit > capacity || ids.size() > static_cast<std::size_t>(capacity - limit))
+    if (ids.size() > static_cast<std::size_t>(capacity - limit))
         throw std::invalid_argument("git request exceeds the bundle text capacity");
     if (std::any_of(ids.begin(), ids.end(),
-                    [this](auto id) { return id < 0 || id >= config_.vocab_size; }) ||
-        request.eos_token_id >= config_.vocab_size)
+                    [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
         throw std::invalid_argument("git invalid caption token ID");
-    const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
+    std::vector<float> normalized;
+    const float* source = nullptr;
+    if (image->format == internal::ImageFormat::Float32 && image->byte_size == n * sizeof(float) &&
+        reinterpret_cast<std::uintptr_t>(image->data) % alignof(float) == 0) {
+        source = static_cast<const float*>(image->data);
+        if (!std::all_of(source, source + n, [](float v) { return v >= 0 && v <= 1; }))
+            throw std::invalid_argument("git requires finite RGB pixels in [0,1]");
+    } else if (image->format == internal::ImageFormat::UInt8 && image->byte_size == n) {
+        const auto* bytes = static_cast<const std::uint8_t*>(image->data);
+        normalized.reserve(n);
+        std::transform(bytes, bytes + n, std::back_inserter(normalized),
+                       [](std::uint8_t b) { return static_cast<float>(b) / 255.F; });
+        source = normalized.data();
+    } else
+        throw std::invalid_argument("git RGB storage must match its FP32 or UInt8 dimensions");
     auto pixels = preprocess_git_image(source, height, width, config_.preprocess);
     auto features = copy_output(
         vision_->forward(
