@@ -67,6 +67,11 @@ def _selected_cases(config) -> tuple[list[str], bool]:
         testcase_match = not testcase_filters or name in testcase_filters
         if model_match and testcase_match:
             selected.append(name)
+    if os.environ.get(f"TRTMC_{FAMILY.upper()}_MODEL_DIR"):
+        checkpoints = {
+            (CASES[name][1]["hf_id"], CASES[name][1].get("hf_revision")) for name in selected
+        }
+        assert len(checkpoints) <= 1, f"{FAMILY} model directory override selected multiple checkpoints"
     return (sorted(selected), True)
 
 

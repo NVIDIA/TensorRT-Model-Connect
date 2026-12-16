@@ -112,3 +112,23 @@ def test_embedding_manifest_is_selected_by_the_existing_e2e_selectors():
         "multilingual-e5-large-query-en",
         "multilingual-e5-large-passage-zh",
     }
+
+
+def test_model_override_cannot_validate_different_checkpoints(monkeypatch):
+    monkeypatch.setenv("TRTMC_ROBERTA_MODEL_DIR", "local-checkpoint")
+    config = SimpleNamespace(
+        getoption=lambda option: ["roberta"] if option == "--e2e-model" else None
+    )
+
+    with pytest.raises(AssertionError, match="multiple checkpoints"):
+        e2e._selected_cases(config)
+
+
+def test_model_override_allows_multiple_cases_for_one_checkpoint(monkeypatch):
+    monkeypatch.setenv("TRTMC_ROBERTA_MODEL_DIR", "local-checkpoint")
+    config = SimpleNamespace(
+        getoption=lambda option: ["multilingual-e5-large"] if option == "--e2e-model" else None
+    )
+
+    selected, enabled = e2e._selected_cases(config)
+    assert enabled and len(selected) == 2
