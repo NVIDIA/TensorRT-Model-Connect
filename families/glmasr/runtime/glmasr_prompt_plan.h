@@ -88,13 +88,13 @@ inline std::vector<AudioWindow> plan_audio_windows(int32_t num_samples, int32_t 
                                                    int32_t sample_rate, int32_t hop_length,
                                                    int32_t merge_factor) {
     std::vector<AudioWindow> windows;
-    const int32_t window_samples = chunk_length_s * sample_rate;
+    const int64_t window_samples = static_cast<int64_t>(chunk_length_s) * sample_rate;
     if (num_samples <= 0 || window_samples <= 0)
         return windows;
-    for (int32_t offset = 0; offset < num_samples; offset += window_samples) {
+    for (int64_t offset = 0; offset < num_samples; offset += window_samples) {
         AudioWindow window;
-        window.offset = offset;
-        window.samples = std::min(window_samples, num_samples - offset);
+        window.offset = static_cast<int32_t>(offset);
+        window.samples = static_cast<int32_t>(std::min(window_samples, num_samples - offset));
         window.frames = processor_frames_for_samples(window.samples, hop_length);
         window.embeddings = audio_embedding_count(window.frames, merge_factor);
         windows.push_back(window);

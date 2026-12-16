@@ -11,10 +11,12 @@
 #include "trtmc/internal/config.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace trtmc {
@@ -38,7 +40,7 @@ std::vector<float> resample_linear(const float* samples, int32_t count, int32_t 
     std::vector<float> out(static_cast<std::size_t>(std::max(1, out_count)));
     for (int32_t i = 0; i < out_count; ++i) {
         const float pos = static_cast<float>(i) * from_rate / to_rate;
-        const auto left = std::min(count - 1, static_cast<int32_t>(pos));
+        const auto left = static_cast<int32_t>(std::min<double>(count - 1, pos));
         const auto right = std::min(count - 1, left + 1);
         const float frac = pos - left;
         out[static_cast<std::size_t>(i)] = samples[left] * (1.0F - frac) + samples[right] * frac;
@@ -150,9 +152,6 @@ int32_t GlmAsrPipeline::run_decode_step(int32_t token_id, const float* audio_emb
     // Bisection aid: dump every debug_hidden_{layer} output at one decode
     // step, to localize a mismatch to a specific layer. Not part of the
     // normal path; inert unless the variable is set.
-    static int32_t debug_step_index = -1;
-    ++debug_step_index;
-
     TensorMap inputs;
     int32_t token = token_id;
     inputs["token_id"] = Tensor{&token, {1}, DType::kInt32};
@@ -175,8 +174,10 @@ int32_t GlmAsrPipeline::run_decode_step(int32_t token_id, const float* audio_emb
 
     ++stats_.decode_launches;
     TensorMap outputs = decoder_->forward(inputs);
+    const auto step_index = debug_step_index_++;
     if (const char* dump_step = std::getenv("TRTMC_GLMASR_DUMP_LAYERS_STEP")) {
-        if (debug_step_index == std::atoi(dump_step)) {
+        const int target_step = std::atoi(dump_step);
+        if (target_step >= 0 && step_index == static_cast<std::uint64_t>(target_step)) {
             const char* dir = std::getenv("TRTMC_GLMASR_DUMP_LAYERS_DIR");
             const std::string base = dir ? dir : "/tmp";
             for (const auto& [name, tensor] : outputs) {
@@ -190,7 +191,7 @@ int32_t GlmAsrPipeline::run_decode_step(int32_t token_id, const float* audio_emb
                 std::cerr << "[glmasr] dump " << name << " ptr=" << tensor.data
                           << " nbytes=" << tensor.nbytes() << std::endl;
             }
-            std::cerr << "[glmasr] dumped per-layer hidden states at step " << debug_step_index
+            std::cerr << "[glmasr] dumped per-layer hidden states at step " << step_index
                       << std::endl;
         }
     }
@@ -287,13 +288,58 @@ std::vector<int32_t> GlmAsrPipeline::run_decoder(const std::vector<int32_t>& inp
     return generated;
 }
 
+namespace {
+const internal::ConfigField fields[] = {
+    {"max_output_tokens", internal::ConfigKind::I64, std::int64_t{224},
+     "Maximum greedy transcript tokens. The prompt and output must fit the bundle cache."},
+};
+} // namespace
+
+std::vector<internal::TaskInstance> GlmAsrPipeline::task_bindings() {
+    return {internal::bind<internal::ISpeechTranscription>(*this, fields)};
+}
+
+TextResult GlmAsrPipeline::run(const internal::SpeechTranscriptionRequest& input,
+                               internal::ConfigView options) {
+    internal::validate_config(fields, options);
+    const auto limit = *internal::config_get<std::int64_t>(options, fields, "max_output_tokens");
+    constexpr auto max_count = std::numeric_limits<int32_t>::max();
+    if (limit < 1 || limit > max_count ||
+        (config_.max_cache_length > 0 && limit >= config_.max_cache_length))
+        throw internal::ConfigError("GLM-ASR output token limit must fit the bundle cache");
+    if (input.source_language)
+        throw std::invalid_argument("GLM-ASR infers the language from the audio");
+    const auto& audio = input.audio;
+    const auto rate = audio.sample_rate.value_or(config_.mel_sampling_rate);
+    if (!rate || rate > max_count || audio.channels != 1 || audio.samples.empty() ||
+        audio.samples.size() > max_count || !audio.samples.data() ||
+        reinterpret_cast<std::uintptr_t>(audio.samples.data()) % alignof(float) != 0)
+        throw std::invalid_argument(
+            "GLM-ASR requires nonempty mono PCM and a positive sample rate");
+    const auto count = static_cast<int32_t>(audio.samples.size());
+    const auto resampled = static_cast<int64_t>(count) * config_.mel_sampling_rate / rate;
+    if (resampled > max_count)
+        throw std::invalid_argument("GLM-ASR resampled audio exceeds the supported sample count");
+    // The decoder needs a placeholder for each merged group of acoustic frames.
+    // Reject clips that cannot fit even before counting prompt control tokens.
+    const auto frames = glmasr::processor_frames_for_samples(static_cast<int32_t>(resampled),
+                                                             config_.mel_hop_length);
+    if (config_.max_cache_length > 0 &&
+        static_cast<int64_t>(glmasr::audio_embedding_count(frames, config_.audio_merge_factor)) +
+                limit >
+            config_.max_cache_length)
+        throw internal::ConfigError("GLM-ASR audio and output exceed the bundle cache");
+    if (!std::all_of(audio.samples.begin(), audio.samples.end(),
+                     [](float x) { return std::isfinite(x); }))
+        throw std::invalid_argument("GLM-ASR PCM must contain only finite values");
+    std::lock_guard<std::mutex> lock(run_mutex_);
+    return transcribe(audio.samples.data(), count, static_cast<int32_t>(rate),
+                      static_cast<int32_t>(limit));
+}
+
 TextResult GlmAsrPipeline::transcribe(const float* audio_samples, int32_t num_samples,
-                                      const TranscriptionConfig& request) {
-    const int32_t max_new_tokens = request.max_output_tokens;
-    const int32_t input_sample_rate = request.input_sample_rate;
+                                      int32_t input_sample_rate, int32_t max_new_tokens) {
     stats_ = {};
-    if (audio_samples == nullptr || num_samples <= 0)
-        return TextResult{"", {}};
 
     const float* samples = audio_samples;
     int32_t sample_count = num_samples;
@@ -351,9 +397,9 @@ TextResult GlmAsrPipeline::transcribe(const float* audio_samples, int32_t num_sa
     // clip. The dense cache must hold the prompt and every generated token;
     // refuse a request it cannot hold instead of returning a truncated or
     // degenerate transcript, and name the numbers the caller needs.
-    const int32_t new_tokens = max_new_tokens > 0 ? max_new_tokens : 224;
+    const int32_t new_tokens = max_new_tokens;
     if (config_.max_cache_length > 0 &&
-        stats_.prompt_tokens + new_tokens > config_.max_cache_length) {
+        static_cast<int64_t>(stats_.prompt_tokens) + new_tokens > config_.max_cache_length) {
         throw internal::ConfigError(
             "GLM-ASR audio needs a " + std::to_string(stats_.prompt_tokens) +
             "-token prompt plus up to " + std::to_string(new_tokens) +
