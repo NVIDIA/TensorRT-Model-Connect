@@ -9,5 +9,6 @@ def test_hyperclovax_owner():
     metadata = ModelMetadata(config={"model_type": "hyperclovax", "architectures": ["HyperCLOVAXForCausalLM"]}, model_index={})
     family, support = resolve_family(metadata)
     assert family == "hyperclovax"
-    assert support.default_task == "text_generation"
+    assert support.default_task == "text_continuation"
+    assert support.tasks == ("text_continuation", "text_generation")
     assert describe(ModelMetadata(config={"model_type": "llama"}, model_index={})) is None

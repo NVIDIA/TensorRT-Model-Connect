@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "families/hyperclovax/runtime/json_integer.h"
 #include "families/hyperclovax/runtime/tokenizer.h"
 
 #include <algorithm>
@@ -602,9 +603,13 @@ class BpeTokenizer final : public ITokenizer {
   public:
     static std::unique_ptr<BpeTokenizer> Create(const char* tokenizer_json_data,
                                                 std::size_t tokenizer_json_size,
-                                                bool add_special_tokens = false) {
+                                                bool add_special_tokens,
+                                                std::int64_t vocabulary_size) {
         auto tokenizer = std::unique_ptr<BpeTokenizer>(new BpeTokenizer());
         tokenizer->mAddSpecialTokens = add_special_tokens;
+        if (vocabulary_size <= 0)
+            throw std::invalid_argument("hyperclovax requires a positive vocabulary size");
+        tokenizer->mVocabularySize = vocabulary_size;
         tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size);
         return tokenizer;
     }
@@ -670,7 +675,8 @@ class BpeTokenizer final : public ITokenizer {
         if (id >= 0 && static_cast<size_t>(id) < mVocab.size()) {
             return mVocab[id];
         }
-        return "";
+        const auto found = mSparseNames.find(id);
+        return found == mSparseNames.end() ? std::string{} : found->second;
     }
 
   private:
@@ -890,9 +896,7 @@ class BpeTokenizer final : public ITokenizer {
         for (int32_t id : ids) {
             if (mSpecialIds.count(id))
                 continue;
-            if (id >= 0 && static_cast<size_t>(id) < mVocab.size()) {
-                joined += mVocab[id];
-            }
+            joined += token_for_id(id);
         }
         return joined;
     }
@@ -1105,18 +1109,28 @@ class BpeTokenizer final : public ITokenizer {
         return s == "<|endoftext|>" || s == "</s>" || s == "<|end_of_text|>";
     }
 
-    void parse_vocab(const nlohmann::json& j) {
-        auto& vocab_obj = j["model"]["vocab"];
-        size_t vocab_size = vocab_obj.size();
-        mVocab.resize(vocab_size);
+    int32_t checked_id(const nlohmann::json& value) const {
+        const auto id = checked_i32(value, "tokenizer ID");
+        if (id < 0 || id >= mVocabularySize)
+            throw std::runtime_error("hyperclovax tokenizer ID is outside the vocabulary");
+        return id;
+    }
 
-        for (auto& [token, id] : vocab_obj.items()) {
-            int32_t token_id = id.get<int32_t>();
-            if (token_id >= 0 && token_id < static_cast<int32_t>(vocab_size)) {
-                mVocab[token_id] = token;
-                mTokenToId[token] = token_id;
-            }
-        }
+    void add_spelling(const std::string& spelling, int32_t id) {
+        if (static_cast<size_t>(id) < mVocab.size())
+            mVocab[id] = spelling;
+        else
+            mSparseNames[id] = spelling;
+        mTokenToId[spelling] = id;
+    }
+
+    void parse_vocab(const nlohmann::json& j) {
+        const auto& vocab = j.at("model").at("vocab");
+        if (!vocab.is_object())
+            throw std::runtime_error("hyperclovax BPE vocabulary must be an object");
+        mVocab.resize(std::min(vocab.size(), static_cast<size_t>(mVocabularySize)));
+        for (const auto& [token, value] : vocab.items())
+            add_spelling(token, checked_id(value));
     }
 
     void parse_merges(const nlohmann::json& j) {
@@ -1156,15 +1170,10 @@ class BpeTokenizer final : public ITokenizer {
             return;
         for (auto& tok : j["added_tokens"]) {
             std::string content = tok["content"].get<std::string>();
-            int32_t id = tok["id"].get<int32_t>();
-
-            if (id >= 0 && static_cast<size_t>(id) >= mVocab.size()) {
-                mVocab.resize(static_cast<size_t>(id) + 1);
-            }
-            if (id >= 0) {
-                mVocab[id] = content;
-                mTokenToId[content] = id;
-            }
+            const auto id = checked_id(tok.at("id"));
+            if (content.empty())
+                throw std::runtime_error("hyperclovax added token spelling is empty");
+            add_spelling(content, id);
 
             if (tok.value("special", false)) {
                 mSpecialTokens[content] = id;
@@ -1507,11 +1516,11 @@ class BpeTokenizer final : public ITokenizer {
     // RobertaProcessing: {"type":"RobertaProcessing","cls":["<s>",0],"sep":["</s>",2],...}
     void parse_roberta_post_processor(const nlohmann::json& pp) {
         if (pp.contains("cls") && pp["cls"].is_array() && pp["cls"].size() >= 2) {
-            int32_t cls_id = pp["cls"][1].get<int32_t>();
+            int32_t cls_id = checked_id(pp["cls"][1]);
             mPostBosIds.push_back(cls_id);
         }
         if (pp.contains("sep") && pp["sep"].is_array() && pp["sep"].size() >= 2) {
-            int32_t sep_id = pp["sep"][1].get<int32_t>();
+            int32_t sep_id = checked_id(pp["sep"][1]);
             mPostEosIds.push_back(sep_id);
         }
     }
@@ -1548,6 +1557,8 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Data members ───
 
+    std::int64_t mVocabularySize{};
+    std::unordered_map<int32_t, std::string> mSparseNames;
     std::vector<std::string> mVocab;
     std::unordered_map<std::string, int32_t> mTokenToId;
 
@@ -1606,7 +1617,16 @@ class BpeTokenizer final : public ITokenizer {
 std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
                                                std::size_t tokenizer_json_size,
                                                bool add_special_tokens) {
-    return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens);
+    return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens,
+                                static_cast<std::int64_t>(INT32_MAX) + 1);
+}
+
+std::unique_ptr<ITokenizer> CreateBpeTokenizer(const char* tokenizer_json_data,
+                                               std::size_t tokenizer_json_size,
+                                               bool add_special_tokens,
+                                               std::int32_t vocabulary_size) {
+    return BpeTokenizer::Create(tokenizer_json_data, tokenizer_json_size, add_special_tokens,
+                                vocabulary_size);
 }
 
 } // namespace trtmc::hyperclovax
