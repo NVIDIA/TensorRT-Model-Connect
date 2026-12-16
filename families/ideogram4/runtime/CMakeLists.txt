@@ -25,6 +25,7 @@ if(TRTMC_BUILD_TESTS)
   target_include_directories(test_ideogram4_request SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
   target_link_libraries(test_ideogram4_request PRIVATE trtmc_model_ideogram4 trtmc_core trtmc_c
     nlohmann_json::nlohmann_json Threads::Threads)
+  add_dependencies(test_ideogram4_request ideogram4_request_backend)
   add_test(NAME ideogram4_request COMMAND test_ideogram4_request
     $<TARGET_FILE:trtmc_model_ideogram4> $<TARGET_FILE:ideogram4_request_backend>)
 endif()
