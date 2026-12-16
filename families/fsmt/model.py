@@ -39,6 +39,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         or request.mtp_seq_len is not None
     ):
         raise ValueError("FSMT requires unquantized single-GPU batch-one execution")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("fsmt does not support max_prefill_tokens")
 
     config = Config.from_directory(request.model_dir, request.max_sequence_length)
     tokenizer = tokenizer_config(request.model_dir, config)

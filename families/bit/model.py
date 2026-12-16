@@ -206,6 +206,8 @@ def build(request, writer) -> None:
         raise ValueError(f"BiT-50 requires a {ckpt.SIDE} by {ckpt.SIDE} engine input")
     if request.dynamic_kv_cache:
         raise NotImplementedError("bit does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("bit does not support max_prefill_tokens")
     if request.video_num_frames is not None or request.mtp_seq_len is not None:
         raise ValueError("BiT-50 does not accept video or MTP options")
     if request.max_sequence_length not in (None, 1) or request.graph_transform is not None:

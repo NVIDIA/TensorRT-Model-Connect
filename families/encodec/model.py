@@ -287,6 +287,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise ValueError("encodec does not support quantization, mixed precision or MTP")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("encodec does not support max_prefill_tokens")
     if (
         request.max_sequence_length is not None
         or request.image_height is not None
