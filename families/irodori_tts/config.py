@@ -256,31 +256,24 @@ def _as_f32_positive(value: float, name: str) -> float:
 
 
 _MAX_LOCAL_ATTENTION = (2**31 - 2) * 2
-_MAX_ROPE_VALIDATION_POSITIONS = 8192
 
 
-def _validate_rope_theta(theta: float, head_dim: int, max_positions: int, label: str) -> None:
+def _validate_rope_theta(theta: float, head_dim: int, label: str) -> None:
     if not math.isfinite(theta) or theta <= 0.0:
         raise ValueError(f"Irodori-TTS ModernBERT {label} must be finite and positive")
     # theta**exp is monotonic in exp on [0, (head_dim - 2) / head_dim], so checking the endpoint
-    # bounds every frequency in O(1) without iterating over untrusted head_dim values.
+    # bounds every inverse frequency in O(1) without iterating over untrusted head_dim values;
+    # sequence-length-dependent angle finiteness is checked in _make_rope_tables for the build's
+    # selected encoder max_seq.
     max_exp = (head_dim - 2) / head_dim
     try:
         denom = theta**max_exp
         inv_freq = 1.0 / denom
-        max_angle = (max_positions - 1) * inv_freq
     except (OverflowError, ZeroDivisionError) as exc:
         raise ValueError(
             f"Irodori-TTS ModernBERT {label} produces non-finite RoPE frequencies"
         ) from exc
-    if (
-        denom == 0.0
-        or not math.isfinite(denom)
-        or not math.isfinite(inv_freq)
-        or not math.isfinite(max_angle)
-        or not math.isfinite(math.cos(max_angle))
-        or not math.isfinite(math.sin(max_angle))
-    ):
+    if denom == 0.0 or not math.isfinite(denom) or not math.isfinite(inv_freq):
         raise ValueError(f"Irodori-TTS ModernBERT {label} produces non-finite RoPE frequencies")
 
 
@@ -458,10 +451,8 @@ def parse_modernbert_config(raw: dict[str, Any]) -> ModernBertBackboneConfig:
         else _opt_float(raw, "local_rope_theta", 10000.0)
     )
     head_dim = hidden_size // num_heads
-    _validate_rope_theta(full_theta, head_dim, _MAX_ROPE_VALIDATION_POSITIONS, "full_rope_theta")
-    _validate_rope_theta(
-        sliding_theta, head_dim, _MAX_ROPE_VALIDATION_POSITIONS, "sliding_rope_theta"
-    )
+    _validate_rope_theta(full_theta, head_dim, "full_rope_theta")
+    _validate_rope_theta(sliding_theta, head_dim, "sliding_rope_theta")
 
     local_attention = _opt_int(raw, "local_attention", 128)
     if local_attention < 2 or local_attention % 2 != 0 or local_attention > _MAX_LOCAL_ATTENTION:

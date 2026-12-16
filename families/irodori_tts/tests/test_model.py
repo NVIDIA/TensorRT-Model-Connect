@@ -1830,6 +1830,19 @@ def test_modernbert_config_rope_theta_and_local_attention_validation() -> None:
 
         with pytest.raises(ValueError, match="Non-finite RoPE table"):
             graphs_mod._make_rope_tables(16, 64, 1e-320)
+        # Sequence-length-dependent finiteness: 5e-315 is finite at 256 positions but overflows
+        # at 16384 positions; config parsing allows it and _make_rope_tables validates the build's
+        # selected encoder length.
+        borderline_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
+        borderline_raw["rope_parameters"] = {
+            "full_attention": {"rope_type": "default", "rope_theta": 5e-315},
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+        }
+        assert cfg_mod.parse_modernbert_config(borderline_raw).full_rope_theta == 5e-315
+        cos_ok, sin_ok = graphs_mod._make_rope_tables(256, 64, 5e-315)
+        assert np.isfinite(cos_ok).all() and np.isfinite(sin_ok).all()
+        with pytest.raises(ValueError, match="Non-finite RoPE table"):
+            graphs_mod._make_rope_tables(16384, 64, 5e-315)
 
     # 3. local_attention // 2 + 1 must fit in int32.
     overflow_window_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
