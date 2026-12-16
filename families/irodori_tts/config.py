@@ -262,25 +262,26 @@ _MAX_ROPE_VALIDATION_POSITIONS = 8192
 def _validate_rope_theta(theta: float, head_dim: int, max_positions: int, label: str) -> None:
     if not math.isfinite(theta) or theta <= 0.0:
         raise ValueError(f"Irodori-TTS ModernBERT {label} must be finite and positive")
-    for idx in range(0, head_dim, 2):
-        exp = idx / head_dim
-        try:
-            denom = theta**exp
-            inv_freq = 1.0 / denom
-            max_angle = (max_positions - 1) * inv_freq
-        except (OverflowError, ZeroDivisionError) as exc:
-            raise ValueError(
-                f"Irodori-TTS ModernBERT {label} produces non-finite RoPE frequencies"
-            ) from exc
-        if (
-            denom == 0.0
-            or not math.isfinite(denom)
-            or not math.isfinite(inv_freq)
-            or not math.isfinite(max_angle)
-            or not math.isfinite(math.cos(max_angle))
-            or not math.isfinite(math.sin(max_angle))
-        ):
-            raise ValueError(f"Irodori-TTS ModernBERT {label} produces non-finite RoPE frequencies")
+    # theta**exp is monotonic in exp on [0, (head_dim - 2) / head_dim], so checking the endpoint
+    # bounds every frequency in O(1) without iterating over untrusted head_dim values.
+    max_exp = (head_dim - 2) / head_dim
+    try:
+        denom = theta**max_exp
+        inv_freq = 1.0 / denom
+        max_angle = (max_positions - 1) * inv_freq
+    except (OverflowError, ZeroDivisionError) as exc:
+        raise ValueError(
+            f"Irodori-TTS ModernBERT {label} produces non-finite RoPE frequencies"
+        ) from exc
+    if (
+        denom == 0.0
+        or not math.isfinite(denom)
+        or not math.isfinite(inv_freq)
+        or not math.isfinite(max_angle)
+        or not math.isfinite(math.cos(max_angle))
+        or not math.isfinite(math.sin(max_angle))
+    ):
+        raise ValueError(f"Irodori-TTS ModernBERT {label} produces non-finite RoPE frequencies")
 
 
 def _validate_rope_obj(obj: dict[str, Any], label: str, allowed_keys: frozenset[str]) -> None:
@@ -424,12 +425,7 @@ def parse_modernbert_config(raw: dict[str, Any]) -> ModernBertBackboneConfig:
     _validate_rope_obj(
         rope_params,
         "rope_parameters",
-        frozenset({"full_attention", "sliding_attention", "rope_type", "rope_theta"}),
-    )
-    flat_theta = (
-        _as_float(rope_params["rope_theta"], "rope_parameters.rope_theta")
-        if "rope_theta" in rope_params
-        else None
+        frozenset({"full_attention", "sliding_attention", "rope_type"}),
     )
     full_rope_obj = (
         _as_dict(rope_params["full_attention"], "rope_parameters.full_attention")
@@ -451,22 +447,16 @@ def parse_modernbert_config(raw: dict[str, Any]) -> ModernBertBackboneConfig:
         "rope_parameters.sliding_attention",
         frozenset({"rope_type", "rope_theta"}),
     )
-    if "rope_theta" in full_rope_obj:
-        full_theta = _as_float(
-            full_rope_obj["rope_theta"], "rope_parameters.full_attention.rope_theta"
-        )
-    elif flat_theta is not None:
-        full_theta = flat_theta
-    else:
-        full_theta = _opt_float(raw, "global_rope_theta", 160000.0)
-    if "rope_theta" in sliding_rope_obj:
-        sliding_theta = _as_float(
-            sliding_rope_obj["rope_theta"], "rope_parameters.sliding_attention.rope_theta"
-        )
-    elif flat_theta is not None:
-        sliding_theta = flat_theta
-    else:
-        sliding_theta = _opt_float(raw, "local_rope_theta", 10000.0)
+    full_theta = (
+        _as_float(full_rope_obj["rope_theta"], "rope_parameters.full_attention.rope_theta")
+        if "rope_theta" in full_rope_obj
+        else _opt_float(raw, "global_rope_theta", 160000.0)
+    )
+    sliding_theta = (
+        _as_float(sliding_rope_obj["rope_theta"], "rope_parameters.sliding_attention.rope_theta")
+        if "rope_theta" in sliding_rope_obj
+        else _opt_float(raw, "local_rope_theta", 10000.0)
+    )
     head_dim = hidden_size // num_heads
     _validate_rope_theta(full_theta, head_dim, _MAX_ROPE_VALIDATION_POSITIONS, "full_rope_theta")
     _validate_rope_theta(

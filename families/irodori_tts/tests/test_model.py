@@ -1795,24 +1795,25 @@ def test_dacvae_weight_norm_folds_float64_before_fp32_narrowing(
 def test_modernbert_config_rope_theta_and_local_attention_validation() -> None:
     import importlib.util
 
-    # 1. Flat rope_parameters.rope_theta applies to both layer types unless overridden per layer.
+    # 1. Flat rope_parameters.rope_theta is unsupported (Transformers ModernBertConfig reads
+    # per-layer rope_parameters or top-level global_rope_theta/local_rope_theta) and is rejected,
+    # while per-layer overrides remain supported.
     flat_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
     flat_raw["rope_parameters"] = {"rope_type": "default", "rope_theta": 32000.0}
-    flat_cfg = cfg_mod.parse_modernbert_config(flat_raw)
-    assert flat_cfg.full_rope_theta == 32000.0
-    assert flat_cfg.sliding_rope_theta == 32000.0
+    with pytest.raises(ValueError, match="unsupported keys"):
+        cfg_mod.parse_modernbert_config(flat_raw)
 
-    mixed_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
-    mixed_raw["rope_parameters"] = {
-        "rope_type": "default",
-        "rope_theta": 32000.0,
+    per_layer_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
+    per_layer_raw["rope_parameters"] = {
         "full_attention": {"rope_type": "default", "rope_theta": 64000.0},
+        "sliding_attention": {"rope_type": "default", "rope_theta": 12000.0},
     }
-    mixed_cfg = cfg_mod.parse_modernbert_config(mixed_raw)
-    assert mixed_cfg.full_rope_theta == 64000.0
-    assert mixed_cfg.sliding_rope_theta == 32000.0
+    per_layer_cfg = cfg_mod.parse_modernbert_config(per_layer_raw)
+    assert per_layer_cfg.full_rope_theta == 64000.0
+    assert per_layer_cfg.sliding_rope_theta == 12000.0
 
-    # 2. RoPE theta values that overflow RoPE table frequencies are rejected.
+    # 2. RoPE theta values that overflow RoPE table frequencies are rejected in O(1) time even for
+    # oversized head dimensions.
     tiny_theta_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
     tiny_theta_raw["rope_parameters"] = {
         "full_attention": {"rope_type": "default", "rope_theta": 1e-320},
@@ -1820,6 +1821,10 @@ def test_modernbert_config_rope_theta_and_local_attention_validation() -> None:
     }
     with pytest.raises(ValueError, match="non-finite RoPE frequencies"):
         cfg_mod.parse_modernbert_config(tiny_theta_raw)
+    oversized_raw = dict(cfg_mod.DEFAULT_MODERNBERT_CONFIG)
+    oversized_raw["hidden_size"] = 12 * 10**9
+    oversized_raw["num_attention_heads"] = 12
+    assert cfg_mod.parse_modernbert_config(oversized_raw).head_dim == 10**9
     if importlib.util.find_spec("tensorrt") is not None:
         from .. import graphs as graphs_mod
 
