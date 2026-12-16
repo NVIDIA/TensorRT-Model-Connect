@@ -61,6 +61,19 @@ def test_managed_staging_does_not_fall_back_to_external_files_directory(tmp_path
         test_e2e.checkpoint(tmp_path / "overlays")
 
 
+def test_unmanaged_local_checkpoint_override_remains_supported(tmp_path, monkeypatch):
+    external_root = tmp_path / "external"
+    external_root.mkdir()
+    (external_root / "config.json").write_text("{}")
+    monkeypatch.setenv("TRTMC_VOICE_ISOLATOR_MODEL_DIR", str(external_root))
+    monkeypatch.delenv("TRTMC_GPU_STAGED_CHECKPOINTS", raising=False)
+
+    root, revision = test_e2e.checkpoint(tmp_path / "overlays")
+
+    assert root == external_root
+    assert revision is None
+
+
 def test_hugging_face_resolution_records_the_requested_immutable_revision():
     calls = []
 
