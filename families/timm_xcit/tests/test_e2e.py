@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.checkpoint_overrides import checkpoint_override_names
 from tools.e2e_evidence import record_evidence
 
 
@@ -84,9 +85,10 @@ def _required_path(value: str | None, label: str) -> Path:
 
 
 def _model_dir(manifest: dict) -> Path:
-    explicit = os.environ.get("TRTMC_TIMM_TIMM_XCIT_MODEL_DIR")
+    override_names = checkpoint_override_names(FAMILY)
+    explicit = next((os.environ[name] for name in override_names if os.environ.get(name)), None)
     if explicit:
-        return _required_path(explicit, "TRTMC_TIMM_TIMM_XCIT_MODEL_DIR")
+        return _required_path(explicit, " or ".join(override_names))
     from huggingface_hub import snapshot_download
 
     return Path(
@@ -96,6 +98,37 @@ def _model_dir(manifest: dict) -> Path:
             local_files_only=True,
         )
     )
+
+
+@pytest.mark.parametrize("override_name", checkpoint_override_names(FAMILY))
+def test_model_dir_uses_declared_checkpoint_override(
+    override_name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in checkpoint_override_names(FAMILY):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(override_name, str(tmp_path))
+
+    assert _model_dir({"hf_id": "unused/example", "hf_revision": "a" * 40}) == tmp_path
+
+
+def test_external_files_directory_does_not_override_manifest_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    snapshot = tmp_path / "pinned-snapshot"
+    monkeypatch.setenv("TRTMC_TIMM_XCIT_EXTERNAL_FILES_DIR", str(tmp_path / "external"))
+    for name in checkpoint_override_names(FAMILY):
+        monkeypatch.delenv(name, raising=False)
+
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=lambda **_kwargs: str(snapshot)),
+    )
+
+    assert _model_dir({"hf_id": "example/xcit", "hf_revision": "a" * 40}) == snapshot
 
 
 def _asset(case: dict) -> Path:

@@ -15,7 +15,12 @@ from . import test_e2e as e2e
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
-    for name in ("TRTMC_BLIP_MODEL_DIR", "TRTMC_BLIP_REFERENCE_IMAGE", "TRTMC_BLIP_IMAGE"):
+    for name in (
+        "TRTMC_BLIP_MODEL_DIR",
+        "TRTMC_BLIP_EXTERNAL_FILES_DIR",
+        "TRTMC_BLIP_REFERENCE_IMAGE",
+        "TRTMC_BLIP_IMAGE",
+    ):
         monkeypatch.delenv(name, raising=False)
 
     def unexpected_download(*_args, **_kwargs):
@@ -59,6 +64,15 @@ def test_ci_image_directory_and_cached_checkpoint_are_separate(tmp_path, monkeyp
     image = stage_image(tmp_path / "external")
     checkpoint = cached_checkpoint(monkeypatch, tmp_path / "hub-snapshot")
     monkeypatch.setenv("TRTMC_BLIP_MODEL_DIR", str(image.parent))
+
+    assert e2e.input_image() == image
+    assert e2e.checkpoint_dir() == checkpoint
+
+
+def test_managed_external_files_directory_is_separate_from_checkpoint(tmp_path, monkeypatch):
+    image = stage_image(tmp_path / "external")
+    checkpoint = cached_checkpoint(monkeypatch, tmp_path / "hub-snapshot")
+    monkeypatch.setenv("TRTMC_BLIP_EXTERNAL_FILES_DIR", str(image.parent))
 
     assert e2e.input_image() == image
     assert e2e.checkpoint_dir() == checkpoint

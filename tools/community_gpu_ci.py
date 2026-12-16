@@ -24,14 +24,14 @@ from tools.ci.context import CiContext
 from tools.ci.e2e import E2ERunner
 from tools.ci.package import native_cli_library
 from tools.ci.process import CiError
+from tools.checkpoint_overrides import checkpoint_override_names
+from tools.staged_hf_dependencies import ENVIRONMENT_KEY as STAGED_DEPENDENCIES_ENV
 
 
 FAMILY_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 SHARED_SMOKE_FAMILIES = ("bert", "gpt2", "qwen", "timm_vit", "whisper")
 _HUB_TOKEN_ENV = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 _STAGED_FAMILIES_ENV = "TRTMC_GPU_STAGED_FAMILIES"
-
-
 @dataclass(frozen=True)
 class FamilyPlan:
     """One family and the exact premerge cases/checkpoints selected for it."""
@@ -40,6 +40,7 @@ class FamilyPlan:
     testcases: tuple[str, ...]
     checkpoints: tuple[tuple[str, str | None], ...]
     external_files: tuple[tuple[str, str], ...] = ()
+    checkpoint_config_files: tuple[tuple[str, str | None, str], ...] = ()
     dependencies: tuple[tuple[str, str | None], ...] = ()
 
 
@@ -93,6 +94,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
 
     cases: list[str] = []
     checkpoints: set[tuple[str, str | None]] = set()
+    checkpoint_config_files: set[tuple[str, str | None, str]] = set()
     dependency_snapshots: set[tuple[str, str | None]] = set()
     external_files: dict[str, str] = {}
     manifests = sorted((root / "tests/manifests").glob("*.json"))
@@ -113,6 +115,8 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                     raise ValueError("every testcase requires a non-empty string name")
                 if case.get("premerge") is True:
                     selected_cases.append(name)
+            if "checkpoint_config" in manifest and "hf_id" not in manifest:
+                raise ValueError("checkpoint_config requires hf_id")
             if selected_cases and "hf_id" in manifest:
                 repo_id = manifest["hf_id"]
                 revision = manifest.get("hf_revision")
@@ -121,6 +125,17 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                 if revision is not None and (not isinstance(revision, str) or not revision):
                     raise ValueError("hf_revision must be a non-empty string when present")
                 checkpoints.add((repo_id, revision))
+                config = manifest.get("checkpoint_config")
+                if config is not None:
+                    if not isinstance(config, dict):
+                        raise ValueError("checkpoint_config must be an object")
+                    config_file = config.get("safetensors_file")
+                    if not isinstance(config_file, str) or not all(
+                        re.fullmatch(r"[A-Za-z0-9_.-]+", part) and part not in {".", ".."}
+                        for part in config_file.split("/")
+                    ):
+                        raise ValueError("checkpoint_config requires a safe safetensors_file")
+                    checkpoint_config_files.add((repo_id, revision, config_file))
             if selected_cases:
                 dependencies = manifest.get("hf_dependencies", [])
                 if not isinstance(dependencies, list):
@@ -179,15 +194,23 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
         testcases=tuple(sorted(cases)),
         checkpoints=tuple(sorted(checkpoints, key=lambda item: (item[0], item[1] or ""))),
         external_files=tuple(sorted(external_files.items())),
+        checkpoint_config_files=tuple(
+            sorted(checkpoint_config_files, key=lambda item: (item[0], item[1] or "", item[2]))
+        ),
         dependencies=tuple(sorted(dependency_snapshots, key=lambda item: (item[0], item[1] or ""))),
     )
 
 
-def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
-    """Resolve and cache each selected Hugging Face revision before offline E2E."""
+def _resolve_checkpoint_snapshots(
+    plans: tuple[FamilyPlan, ...], cache_dir: Path
+) -> tuple[dict[str, str | None], ...]:
+    """Resolve and cache selected Hugging Face revisions without loading family code."""
+    if not any(plan.checkpoints or plan.dependencies for plan in plans):
+        return ()
     from huggingface_hub import HfApi, snapshot_download
 
     api = HfApi()
+    resolved_checkpoints: dict[tuple[str, str | None], tuple[str, Path]] = {}
     checkpoints = {snapshot for plan in plans for snapshot in plan.checkpoints}
     dependencies = {snapshot for plan in plans for snapshot in plan.dependencies}
     for repo_id, requested_revision in sorted(
@@ -208,15 +231,125 @@ def _stage_checkpoints(plans: tuple[FamilyPlan, ...], cache_dir: Path) -> None:
                 f"checkpoint revision changed while staging {repo_id}: "
                 f"resolved={resolved}, downloaded={snapshot.name}"
             )
-        is_checkpoint = (repo_id, requested_revision) in checkpoints
-        if is_checkpoint and not any(
-            (snapshot / name).is_file() for name in ("config.json", "model_index.json")
-        ):
-            raise CiError(
-                f"staged checkpoint has no config.json or model_index.json: {repo_id}@{resolved}"
-            )
-        kind = "checkpoint" if is_checkpoint else "dependency"
+        kind = "checkpoint" if (repo_id, requested_revision) in checkpoints else "dependency"
         print(f"Staged {kind} {repo_id}@{resolved}")
+        resolved_checkpoints[(repo_id, requested_revision)] = (resolved, snapshot)
+    staged = []
+    for plan in plans:
+        for kind, entries in (("checkpoint", plan.checkpoints), ("dependency", plan.dependencies)):
+            for repo_id, requested_revision in entries:
+                if kind == "dependency" and (repo_id, requested_revision) in plan.checkpoints:
+                    continue
+                resolved, snapshot = resolved_checkpoints[(repo_id, requested_revision)]
+                staged.append(
+                    {
+                        "family": plan.family,
+                        "kind": kind,
+                        "repo_id": repo_id,
+                        "requested_revision": requested_revision,
+                        "resolved_revision": resolved,
+                        "path": str(snapshot),
+                    }
+                )
+    return tuple(staged)
+
+
+def _stage_checkpoints(
+    plans: tuple[FamilyPlan, ...],
+    staged: tuple[dict[str, str | None], ...],
+) -> tuple[dict[str, str | None], ...]:
+    """Bind the selected immutable snapshots to their family test plans."""
+    by_checkpoint = {
+        (entry["family"], entry["repo_id"], entry["requested_revision"]): entry for entry in staged
+    }
+    prepared_records = []
+    for plan in plans:
+        config_files = {
+            (repo_id, revision): relative
+            for repo_id, revision, relative in plan.checkpoint_config_files
+        }
+        for repo_id, requested_revision in plan.checkpoints:
+            key = (plan.family, repo_id, requested_revision)
+            try:
+                entry = by_checkpoint[key]
+                snapshot = Path(entry["path"])
+            except (KeyError, TypeError) as error:
+                raise CiError(
+                    f"staged checkpoint is missing for {plan.family}: {repo_id}"
+                ) from error
+            if not any((snapshot / name).is_file() for name in ("config.json", "model_index.json")):
+                config_file = config_files.get((repo_id, requested_revision))
+                if config_file is None or not (snapshot / config_file).is_file():
+                    raise CiError(
+                        f"staged checkpoint has no config.json or model_index.json, "
+                        f"and no declared family config source: {repo_id}"
+                    )
+            prepared_records.append({**entry, "path": str(snapshot)})
+    return tuple(prepared_records)
+
+
+def _stage_dependencies(
+    plan: FamilyPlan,
+    staged: tuple[dict[str, str | None], ...],
+) -> tuple[dict[str, str | None], ...]:
+    by_dependency = {
+        (entry["repo_id"], entry["requested_revision"]): entry
+        for entry in staged
+        if entry.get("kind") == "dependency"
+    }
+    prepared = []
+    for repo_id, requested_revision in plan.dependencies:
+        if (repo_id, requested_revision) in plan.checkpoints:
+            continue
+        entry = by_dependency.get((repo_id, requested_revision))
+        if entry is None:
+            raise CiError(f"staged dependency is missing for {plan.family}: {repo_id}")
+        snapshot = Path(entry["path"])
+        revision = entry["resolved_revision"]
+        if not snapshot.is_dir() or not isinstance(revision, str) or snapshot.name != revision:
+            raise CiError(f"staged dependency is invalid for {plan.family}: {repo_id}")
+        prepared.append(entry)
+    return tuple(prepared)
+
+
+def _checkpoint_environment(
+    family: str,
+    environment: dict[str, str],
+    staged_environment: dict[str, str],
+) -> dict[str, str]:
+    result = dict(environment)
+    for name in checkpoint_override_names(family):
+        result.pop(name, None)
+    result.pop(f"TRTMC_{family.upper()}_EXTERNAL_FILES_DIR", None)
+    result.update(staged_environment)
+    result.pop("HF_TOKEN", None)
+    result.pop("HUGGING_FACE_HUB_TOKEN", None)
+    result.pop("HF_TOKEN_PATH", None)
+    return result
+
+
+def _reject_local_checkpoint_overrides(
+    families: tuple[str, ...], environment: dict[str, str]
+) -> None:
+    for family in families:
+        for name in checkpoint_override_names(family):
+            if environment.get(name):
+                raise CiError(
+                    f"{name} is unsupported by managed Community GPU CI; "
+                    "remove it to use the manifest-pinned checkpoint"
+                )
+
+
+def _resolve_checkpoint_cache(environment: dict[str, str]) -> tuple[dict[str, str], Path]:
+    checkpoint_env = {
+        **environment,
+        "HF_HOME": environment.get("HF_HOME", "/tmp/trtmc-community-huggingface"),
+    }
+    cache_dir = Path(
+        checkpoint_env.get("HF_HUB_CACHE") or Path(checkpoint_env["HF_HOME"]) / "hub"
+    ).resolve()
+    checkpoint_env["HF_HUB_CACHE"] = str(cache_dir)
+    return checkpoint_env, cache_dir
 
 
 class _HttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -258,7 +391,7 @@ def _stage_external_files(plan: FamilyPlan, parent: Path) -> dict[str, str]:
     except Exception:
         shutil.rmtree(root)
         raise
-    return {f"TRTMC_{plan.family.upper()}_MODEL_DIR": str(root)}
+    return {f"TRTMC_{plan.family.upper()}_EXTERNAL_FILES_DIR": str(root)}
 
 
 def _install_family_requirements(context: CiContext, plans: tuple[FamilyPlan, ...]) -> None:
@@ -332,22 +465,25 @@ def _selection_from_env(env: dict[str, str]) -> tuple[str, ...]:
     )
 
 
-def _checkpoint_env(env: dict[str, str]) -> dict[str, str]:
-    return {**env, "HF_HOME": env.get("HF_HOME", "/tmp/trtmc-community-huggingface")}
-
-
 def _stage_and_reexec(repository: Path, env: dict[str, str]) -> None:
     """Replace the credentialed process before building or executing family code."""
     staged = []
-    checkpoint_env = _checkpoint_env(env)
+    staged_checkpoints: list[dict[str, str | None]] = []
+    _reject_local_checkpoint_overrides(_selection_from_env(env), env)
+    checkpoint_env, cache_dir = _resolve_checkpoint_cache(env)
     for family in _selection_from_env(env):
         try:
             plan = family_plan(repository, family)
-            _stage_checkpoints((plan,), Path(checkpoint_env["HF_HOME"]) / "hub")
+            snapshots = _resolve_checkpoint_snapshots((plan,), cache_dir) or ()
+            _stage_checkpoints((plan,), snapshots)
+            _stage_dependencies(plan, snapshots)
+            staged_checkpoints.extend(snapshots)
             staged.append(family)
         except (CiError, OSError, ValueError, RuntimeError) as error:
-            print(f"Community GPU checkpoint staging failed for {family}: {type(error).__name__}",
-                  file=sys.stderr)
+            print(
+                f"Community GPU checkpoint staging failed for {family}: {type(error).__name__}",
+                file=sys.stderr,
+            )
     runtime_env = {
         key: value
         for key, value in checkpoint_env.items()
@@ -355,6 +491,12 @@ def _stage_and_reexec(repository: Path, env: dict[str, str]) -> None:
     }
     runtime_env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
     runtime_env[_STAGED_FAMILIES_ENV] = json.dumps(staged)
+    runtime_env["TRTMC_GPU_STAGED_CHECKPOINTS"] = json.dumps(
+        [entry for entry in staged_checkpoints if entry["kind"] == "checkpoint"]
+    )
+    runtime_env[STAGED_DEPENDENCIES_ENV] = json.dumps(
+        [entry for entry in staged_checkpoints if entry["kind"] == "dependency"]
+    )
     sys.stdout.flush()
     sys.stderr.flush()
     os.execve(sys.executable, [sys.executable, "-m", "tools.community_gpu_ci"], runtime_env)
@@ -364,11 +506,22 @@ def run(repository: Path, env: dict[str, str]) -> None:
     """Build native contracts, stage checkpoints, and execute selected E2E cases."""
     repository = repository.resolve()
     selected = _selection_from_env(env)
+    _reject_local_checkpoint_overrides(selected, env)
     staged = (
         _family_list(env[_STAGED_FAMILIES_ENV], _STAGED_FAMILIES_ENV)
         if _STAGED_FAMILIES_ENV in env
         else None
     )
+    checkpoint_env, cache_dir = _resolve_checkpoint_cache(env)
+    try:
+        raw_staged = json.loads(env.get("TRTMC_GPU_STAGED_CHECKPOINTS", "[]"))
+        if not isinstance(raw_staged, list):
+            raise ValueError("staged checkpoints must be a list")
+        raw_dependencies = json.loads(env.get(STAGED_DEPENDENCIES_ENV, "[]"))
+        if not isinstance(raw_dependencies, list):
+            raise ValueError("staged dependencies must be a list")
+    except json.JSONDecodeError as error:
+        raise CiError(f"staged checkpoint metadata is not valid JSON: {error}") from error
     failures: list[tuple[str, str]] = []
     plans: list[FamilyPlan] = []
     for family in selected:
@@ -381,6 +534,43 @@ def run(repository: Path, env: dict[str, str]) -> None:
             print(
                 f"Community GPU family failed during planning: {family}: {error}", file=sys.stderr
             )
+    if not plans:
+        details = "; ".join(f"{family}: {error}" for family, error in failures)
+        raise CiError(f"Community GPU family failures: {details}")
+
+    eligible_plans = []
+    staged_checkpoints = []
+    staged_dependencies = []
+    for plan in plans:
+        try:
+            if staged is None:
+                family_snapshots = _resolve_checkpoint_snapshots((plan,), cache_dir)
+            else:
+                family_snapshots = tuple(
+                    entry
+                    for entry in (*raw_staged, *raw_dependencies)
+                    if entry.get("family") == plan.family
+                )
+                if (plan.checkpoints or plan.dependencies) and not family_snapshots:
+                    raise CiError("checkpoint staging did not complete")
+            raw = tuple(
+                entry
+                for entry in family_snapshots
+                if entry.get("kind", "checkpoint") == "checkpoint"
+            )
+            dependencies = tuple(
+                entry for entry in family_snapshots if entry.get("kind") == "dependency"
+            )
+            staged_checkpoints.extend(_stage_checkpoints((plan,), raw) or ())
+            staged_dependencies.extend(_stage_dependencies(plan, dependencies))
+            eligible_plans.append(plan)
+        except (CiError, OSError, ValueError, RuntimeError) as error:
+            failures.append((plan.family, str(error)))
+            print(
+                f"Community GPU checkpoint staging failed for {plan.family}: {error}",
+                file=sys.stderr,
+            )
+    plans = eligible_plans
     if not plans:
         details = "; ".join(f"{family}: {error}" for family, error in failures)
         raise CiError(f"Community GPU family failures: {details}")
@@ -432,7 +622,6 @@ def run(repository: Path, env: dict[str, str]) -> None:
         limit=env.get("CPP_BUILD_TIMEOUT", "30m"),
     )
 
-    checkpoint_env = _checkpoint_env(env)
     for plan in plans:
         print(f"Running Community GPU E2E: {plan.family} ({', '.join(plan.testcases)})")
         try:
@@ -454,15 +643,18 @@ def run(repository: Path, env: dict[str, str]) -> None:
                 limit=env.get("CPP_BUILD_TIMEOUT", "30m"),
             )
             runtime_root = _runtime_root(build, plan, repository)
-            if staged is None:
-                _stage_checkpoints((plan,), Path(checkpoint_env["HF_HOME"]) / "hub")
             external_env = _stage_external_files(plan, build.parent / "trtmc-community-external")
             runtime_env = {
-                **checkpoint_env,
-                **external_env,
+                **_checkpoint_environment(plan.family, checkpoint_env, external_env),
                 "CMAKE_CUDA_ARCHITECTURES": build_env["CMAKE_CUDA_ARCHITECTURES"],
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
+                "TRTMC_GPU_STAGED_CHECKPOINTS": json.dumps(
+                    [entry for entry in staged_checkpoints if entry["family"] == plan.family]
+                ),
+                STAGED_DEPENDENCIES_ENV: json.dumps(
+                    [entry for entry in staged_dependencies if entry["family"] == plan.family]
+                ),
                 "PYTHONPATH": ":".join(
                     (
                         str(repository / "core/builder"),
@@ -492,7 +684,7 @@ def main() -> int:
     """Run the environment-driven Community GPU entrypoint."""
     try:
         env = dict(os.environ)
-        if any(env.get(key) for key in _HUB_TOKEN_ENV):
+        if any(env.get(key) for key in (*_HUB_TOKEN_ENV, "HF_TOKEN_PATH")):
             _stage_and_reexec(Path.cwd(), env)
         else:
             run(Path.cwd(), env)
