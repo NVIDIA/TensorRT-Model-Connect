@@ -194,6 +194,8 @@ class _Graph:
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("unispeech does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("unispeech does not support max_prefill_tokens")
     if (
         (request.task, request.precision, request.backend) != ("audio_features", "fp32", "trt")
         or (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size)

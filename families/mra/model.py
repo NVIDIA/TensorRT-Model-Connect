@@ -41,6 +41,8 @@ def _tokenizer_bytes() -> bytes:
 def build(request, writer) -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("mra does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("mra does not support max_prefill_tokens")
     if (request.task != TASK or request.backend != "trt" or request.precision != "fp32"
             or request.tensor_parallel_size != 1 or request.context_parallel_size != 1
             or request.max_batch_size != 1 or request.max_sequence_length not in (None, SEQUENCE)

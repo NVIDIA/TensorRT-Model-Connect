@@ -15,6 +15,8 @@ def build(request, writer):
         raise ValueError("LW-DETR requires fp32 precision")
     if request.dynamic_kv_cache:
         raise NotImplementedError("lw_detr does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("lw_detr does not support max_prefill_tokens")
     if (
         request.max_sequence_length not in (None, 1)
         or request.max_batch_size != 1

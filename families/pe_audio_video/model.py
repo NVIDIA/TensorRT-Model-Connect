@@ -61,6 +61,8 @@ def compile_engine(
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("pe_audio_video does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("pe_audio_video does not support max_prefill_tokens")
     if (
         request.task != "audio_video_text_embedding"
         or request.precision != "fp32"

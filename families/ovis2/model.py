@@ -263,6 +263,8 @@ def build(request, writer):
         raise NotImplementedError("ovis2 supports one image on one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("ovis2 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("ovis2 does not support max_prefill_tokens")
     if request.fp32_layers or any(
         v is not None
         for v in (request.max_sequence_length, request.mtp_seq_len, request.video_num_frames)

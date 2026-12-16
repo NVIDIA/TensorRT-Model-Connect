@@ -14,6 +14,8 @@ def build(request, writer):
     """Write one fixed-shape FP32 PoolFormer engine and its task metadata."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("poolformer does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("poolformer does not support max_prefill_tokens")
     options = (
         ("task", request.task, ("image_to_class_scores",)),
         ("backend", request.backend, ("trt",)),

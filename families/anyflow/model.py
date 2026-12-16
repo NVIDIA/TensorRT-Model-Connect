@@ -27,6 +27,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise ValueError("AnyFlow requires its fixed mixed-precision policy")
     if request.dynamic_kv_cache:
         raise NotImplementedError("anyflow does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("anyflow does not support max_prefill_tokens")
     if request.mtp_seq_len is not None or request.graph_transform is not None:
         raise ValueError("AnyFlow does not support MTP or graph transforms")
     if request.max_sequence_length not in (None, TEXT_TOKENS):

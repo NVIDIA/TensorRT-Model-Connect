@@ -55,6 +55,8 @@ def build(request, writer) -> None:
         raise ValueError("Mochi supports one request at a time on one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("mochi does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("mochi does not support max_prefill_tokens")
     if (
         request.quantization not in (None, "none")
         or request.fp32_layers

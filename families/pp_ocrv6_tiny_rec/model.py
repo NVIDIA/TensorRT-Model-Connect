@@ -71,6 +71,8 @@ def build(request, writer):
         raise ValueError("PP-OCRv6 tiny recognition requires images_text_to_text on trt")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pp_ocrv6_tiny_rec does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("pp_ocrv6_tiny_rec does not support max_prefill_tokens")
     if request.precision != "fp32":
         raise ValueError("PP-OCRv6 tiny recognition requires FP32")
     if (

@@ -119,6 +119,8 @@ def build(request, writer):
         raise ValueError("Pocket TTS does not support precision overrides or quantization")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pocket_tts does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("pocket_tts does not support max_prefill_tokens")
     if any(
         value is not None
         for value in (

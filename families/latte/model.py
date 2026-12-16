@@ -51,6 +51,8 @@ def build(request, writer) -> None:
         raise ValueError("Latte supports batch one and one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("latte does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("latte does not support max_prefill_tokens")
     if (
         request.quantization not in (None, "none")
         or request.fp32_layers

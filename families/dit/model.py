@@ -107,6 +107,8 @@ def build(request, writer) -> None:
         raise ValueError("dit supports single-image single-GPU execution only")
     if request.dynamic_kv_cache:
         raise NotImplementedError("dit does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("dit does not support max_prefill_tokens")
     if (
         request.fp32_layers
         or request.max_sequence_length is not None

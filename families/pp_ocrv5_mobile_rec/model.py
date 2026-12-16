@@ -58,6 +58,8 @@ def _plan(weights, recognize, verbose):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("pp_ocrv5_mobile_rec does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("pp_ocrv5_mobile_rec does not support max_prefill_tokens")
     config = _config(Path(request.model_dir) / "config.json")
     support = describe(ModelMetadata(config=config, model_index={}))
     if support is None:

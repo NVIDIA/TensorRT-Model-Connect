@@ -67,6 +67,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one GraniteMoeShared text-continuation bundle."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("granitemoeshared does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("granitemoeshared does not support max_prefill_tokens")
     if request.image_height is not None or request.image_width is not None:
         raise NotImplementedError(
             "granitemoeshared is a text-only family; image sizes do not apply"

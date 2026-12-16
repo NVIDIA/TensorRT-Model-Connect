@@ -297,6 +297,8 @@ def build(request, writer):
         )
     if request.dynamic_kv_cache:
         raise NotImplementedError("sana_video does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("sana_video does not support max_prefill_tokens")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("sana_video does not support mtp_seq_len")
     text_length = 300 if request.max_sequence_length is None else request.max_sequence_length

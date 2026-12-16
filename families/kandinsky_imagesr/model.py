@@ -116,6 +116,8 @@ def build(request: Any, writer: Any) -> None:
         )
     if request.dynamic_kv_cache:
         raise NotImplementedError("kandinsky_imagesr does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("kandinsky_imagesr does not support max_prefill_tokens")
     if request.fp32_layers:
         raise NotImplementedError(
             "kandinsky_imagesr uses fixed architectural FP32 boundaries and rejects fp32_layers"

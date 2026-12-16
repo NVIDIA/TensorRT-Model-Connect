@@ -275,6 +275,8 @@ def build(request, writer):
         raise ValueError(f"{FAMILY} supports batch one without parallel sharding")
     if request.dynamic_kv_cache:
         raise NotImplementedError("vibevoice_acoustic_tokenizer does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("vibevoice_acoustic_tokenizer does not support max_prefill_tokens")
     if request.graph_transform is not None:
         raise ValueError(f"{FAMILY} does not support graph_transform")
     if request.quantization not in (None, "none") or request.fp32_layers or request.mtp_seq_len:

@@ -263,6 +263,8 @@ def build(request, writer) -> None:
         raise ValueError("unsupported HunyuanVideo 1.5 build option")
     if request.dynamic_kv_cache:
         raise NotImplementedError("hunyuan_video1_5 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("hunyuan_video1_5 does not support max_prefill_tokens")
 
     root = Path(request.model_dir)
     model = read_json(root / "model_index.json")

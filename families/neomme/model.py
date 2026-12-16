@@ -122,6 +122,8 @@ def make_runtime_contract(
 def build(request: BuildRequest, writer: BundleWriter) -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("neomme does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("neomme does not support max_prefill_tokens")
     if request.family != FAMILY:
         raise ValueError(f"neomme builder received mismatched family {request.family!r}")
     if request.backend != "trt":

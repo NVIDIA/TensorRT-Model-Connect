@@ -38,6 +38,8 @@ def build(request, writer):
         raise ValueError("PRX supports bf16 and fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("prx does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("prx does not support max_prefill_tokens")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,

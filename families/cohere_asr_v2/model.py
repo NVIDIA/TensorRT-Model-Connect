@@ -91,6 +91,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError(f"{FAMILY}: quantization is not supported ({request.quantization!r})")
     if request.dynamic_kv_cache:
         raise NotImplementedError("cohere_asr_v2 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("cohere_asr_v2 does not support max_prefill_tokens")
     if request.tensor_parallel_size != 1:
         raise ValueError(f"{FAMILY}: tensor_parallel_size must be 1")
     if request.context_parallel_size != 1:

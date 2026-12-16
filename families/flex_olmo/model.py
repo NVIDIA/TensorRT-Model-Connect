@@ -177,6 +177,8 @@ def _build_plan(trt, writer, name, config, weights, capacity, verbose, block_ind
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("flex_olmo does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("flex_olmo does not support max_prefill_tokens")
     if (request.task, request.precision, request.backend) != ("text_continuation", "fp32", "trt"):
         raise ValueError("FlexOlmo requires text_continuation with FP32 TensorRT")
     for field, value, supported in (

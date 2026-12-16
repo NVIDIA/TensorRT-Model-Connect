@@ -43,6 +43,8 @@ def build(request, writer):
         )
     if request.dynamic_kv_cache:
         raise NotImplementedError("recurrent_gemma does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("recurrent_gemma does not support max_prefill_tokens")
     for key, actual, expected in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),

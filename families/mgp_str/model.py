@@ -214,6 +214,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("mgp_str requires context_parallel_size=1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("mgp_str does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("mgp_str does not support max_prefill_tokens")
     if request.video_num_frames is not None:
         raise NotImplementedError("mgp_str does not support video_num_frames")
     if request.mtp_seq_len is not None:

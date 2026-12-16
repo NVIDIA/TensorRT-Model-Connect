@@ -266,6 +266,8 @@ def validate(config, processor):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("kosmos2 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("kosmos2 does not support max_prefill_tokens")
     if (
         request.task != "vision_language_generation"
         or request.backend not in {"trt", "trt_rtx"}

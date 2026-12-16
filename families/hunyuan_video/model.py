@@ -123,6 +123,8 @@ def build(request, writer):
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("hunyuan_video does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("hunyuan_video does not support max_prefill_tokens")
     if (
         request.task != "image_generation"
         or request.precision != "fp32"

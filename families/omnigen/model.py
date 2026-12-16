@@ -144,6 +144,8 @@ def build(request, writer):
         raise ValueError("OmniGen requires single-image, single-device builds")
     if request.dynamic_kv_cache:
         raise NotImplementedError("omnigen does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("omnigen does not support max_prefill_tokens")
     if (request.quantization not in (None, "none") or request.fp32_layers
             or request.max_sequence_length not in (None, TEXT_TOKENS)
             or any(value is not None for value in (request.video_num_frames, request.mtp_seq_len, request.graph_transform))):

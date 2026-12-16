@@ -179,6 +179,8 @@ def build(request, writer):
             raise ValueError(f"VideoPrism requires {name}={expected}")
     if request.dynamic_kv_cache:
         raise NotImplementedError("videoprism does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("videoprism does not support max_prefill_tokens")
     if (
         request.quantization not in (None, "none")
         or request.fp32_layers

@@ -75,6 +75,8 @@ def build(request, writer):
         raise NotImplementedError("UniSpeech-SAT requires the FP32 TensorRT backend")
     if request.dynamic_kv_cache:
         raise NotImplementedError("unispeech_sat does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("unispeech_sat does not support max_prefill_tokens")
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1

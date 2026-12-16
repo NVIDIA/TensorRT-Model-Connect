@@ -46,6 +46,8 @@ def build(request, writer):
         raise ValueError("Lumina-Next serves one image on one device")
     if request.dynamic_kv_cache:
         raise NotImplementedError("lumina does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("lumina does not support max_prefill_tokens")
     if (
         request.quantization not in (None, "none")
         or request.fp32_layers

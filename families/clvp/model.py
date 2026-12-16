@@ -82,6 +82,8 @@ def build(request, writer):
     """Build decoder, ranker, acoustic conditioner, denoiser and vocoder plans."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("clvp does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("clvp does not support max_prefill_tokens")
     if (request.family, request.task, request.backend, request.precision) != (
         "clvp",
         "text_to_speech",

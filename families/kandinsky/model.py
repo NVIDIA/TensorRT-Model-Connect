@@ -125,6 +125,8 @@ def build(request, writer):
     """Write an isolated multi-engine bundle serving the existing TextToImage Task."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("kandinsky does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("kandinsky does not support max_prefill_tokens")
     if request.task != "text_to_image" or request.backend != "trt":
         raise ValueError("Kandinsky supports only the TensorRT text_to_image Task")
     if request.precision != "fp32" or request.quantization not in (None, "none"):

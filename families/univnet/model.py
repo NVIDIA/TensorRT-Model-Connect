@@ -170,6 +170,8 @@ def _create_network(trt, builder, weights, frames):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("univnet does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("univnet does not support max_prefill_tokens")
     if (
         request.family != "univnet"
         or request.task != "spectrogram_to_audio"

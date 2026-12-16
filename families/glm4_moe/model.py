@@ -62,6 +62,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError("GLM-4 MoE supports native BF16 weights only")
     if request.dynamic_kv_cache:
         raise NotImplementedError("glm4_moe does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("glm4_moe does not support max_prefill_tokens")
     for field, value in (
         ("image_height", request.image_height),
         ("image_width", request.image_width),

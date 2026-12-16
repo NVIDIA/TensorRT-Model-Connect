@@ -317,6 +317,8 @@ def build(request, writer) -> None:
         raise ValueError("ACE-Step 1.5 has no quantized or per-layer precision variants")
     if request.dynamic_kv_cache:
         raise NotImplementedError("ace_step_1_5 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("ace_step_1_5 does not support max_prefill_tokens")
     if any(
         value is not None
         for value in (
