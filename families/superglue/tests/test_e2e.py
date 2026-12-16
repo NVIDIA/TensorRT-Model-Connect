@@ -131,6 +131,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         )
     record_evidence("manifest", MANIFEST)
     files = _fixtures(tmp_path)
+    record_evidence("inputs", {"case_name": case_name, "images": files})
     with evidence_stage("reference"):
         candidates, reference = _reference(model_dir, files)
         assert len(reference) >= 20
@@ -174,6 +175,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         actual = np.asarray(result["matches"], dtype=np.float64)
 
     with evidence_stage("comparison"):
+        record_evidence("native", actual)
+        record_evidence("reference", reference)
         record_evidence("native_matches", destination)
         record_evidence("reference_matches", reference)
         record_evidence("thresholds", {"pixel_atol": 1, "score_atol": 0.002, "minimum_matches": 20})

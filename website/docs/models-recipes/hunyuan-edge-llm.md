@@ -2,6 +2,10 @@
 title: Hunyuan translation with Edge-LLM
 ---
 
+import Link from '@docusaurus/Link';
+
+<Link to="/models-recipes/model-recipes/families/hunyuan">Hunyuan model reference</Link>
+
 Hunyuan can use the Edge builder and C++ runtime for an original-weight
 translation checkpoint. Use the same patch release for the Python builder and
 the native SDK. Configure Model Connect with

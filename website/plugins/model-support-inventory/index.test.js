@@ -183,6 +183,7 @@ test('family-only semantic switches preserve identity and use implemented comman
     ['masked_image_text_to_image', 'generate-image'],
     ['batch_text_to_image', 'generate-image-batch'],
     ['initial_image_text_to_video', 'generate-video'],
+    ['audio_image_text_to_video', 'generate-video'],
     ['image_text_to_instance_masks', 'segment-prompted'],
     ['frames_text_to_mask_tracks', 'video-segment'],
     ['image_state_to_action_chunk', 'control'],

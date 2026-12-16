@@ -54,7 +54,9 @@ def _run_checked(argv):
 def _auxiliary_cache(root):
     from huggingface_hub import snapshot_download
 
-    staged = os.environ.get("TRTMC_CLVP_MODEL_DIR")
+    staged = os.environ.get("TRTMC_CLVP_EXTERNAL_FILES_DIR") or os.environ.get(
+        "TRTMC_CLVP_MODEL_DIR"
+    )
     if staged is None:
         snapshot = snapshot_download(TORTOISE_ID, revision=TORTOISE_REVISION, local_files_only=True)
         return None, Path(snapshot) / ".models"

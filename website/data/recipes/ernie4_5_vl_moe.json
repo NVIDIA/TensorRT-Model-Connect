@@ -1,0 +1,19 @@
+{
+  "operations": [
+    {
+      "command": "video-to-text",
+      "task": "video_text_to_text",
+      "title": "Describe a video",
+      "args": "--frame frame-01.png --frame frame-02.png --prompt \"What moves?\"",
+      "note": "Pass PNG or JPEG frames in presentation order."
+    }
+  ],
+  "illustration": {
+    "images_text_to_text": "ocr"
+  },
+  "run": [
+    "Read a sign",
+    "--image sign.png --prompt \"What single word is printed on the sign? Answer with only that word.\"",
+    "Use a sign with a single printed word."
+  ]
+}

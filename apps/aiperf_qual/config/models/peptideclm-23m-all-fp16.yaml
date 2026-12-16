@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+candidate:
+  model_directory: trtmc-reference/peptideclm-23m-all
+reference:
+  adapter: families/roformer/reference/adapter.py
+  requirements: families/roformer/requirements.txt
+  prepare: families/roformer/reference/prepare.py
+  prepare_inputs: [families/roformer/reference/prepare.py]
+  model_directory: trtmc-reference/peptideclm-23m-all
+  precision: fp32
+  timing_precision: fp32
+  options: {max_sequence_length: 128}
+benchmarks:
+  token_score_parity:
+    suite: peptideclm-23m-all-masked-token-parity
+    truncate_tokens: null
+    gate: {field: logits, min_cosine: 0.999, max_relative_l2: 0.05}
+    suite_definition:
+      suite: peptideclm-23m-all-masked-token-parity
+      version: 1
+      source:
+        kind: inline
+        records:
+          - {"id": "peptideclm-single-mask", "request": {"prompt": "CC(C)C[C@@H](N)[MASK]NCC(=O)N[C@@H](C)C(=O)O"}}
+          - {"id": "peptideclm-two-masks", "request": {"prompt": "N[C@@H](C)C(=O)[MASK][C@@H](C(C)C)[MASK]NCC(=O)O"}}
+          - {"id": "peptideclm-glycine", "request": {"prompt": "NCC(=O)[MASK]CC(=O)O"}}
+          - {"id": "peptideclm-alanine", "request": {"prompt": "C[C@@H](N)C(=O)N[C@@H]([MASK])C(=O)O"}}
+          - {"id": "peptideclm-proline", "request": {"prompt": "O=C(O)[C@@H]1CCCN1C(=O)[MASK]N"}}
+          - {"id": "peptideclm-serine", "request": {"prompt": "N[C@@H](CO)[MASK]N[C@@H](Cc1ccccc1)C(=O)O"}}
+      selection: {method: first, count: 6}
+      smoke_samples: 4
+performance:
+  suite: {from_benchmark: peptideclm-23m-all-masked-token-parity}

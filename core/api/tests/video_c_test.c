@@ -324,6 +324,31 @@ int main(int argc, char** argv) {
     const float pixels[] = {0.25F, 0, 0};
     const trtmc_image_input_v1 frames[] = {{pixels, sizeof(pixels), 1, 1, 3, TRTMC_IMAGE_FLOAT32},
                                            {pixels, sizeof(pixels), 1, 1, 3, TRTMC_IMAGE_FLOAT32}};
+    {
+        const float sound[] = {0.1F, -0.1F};
+        const trtmc_audio_view_v1 audio = {sound, 2, 1, 16000, 1};
+        if (core->model_get_task_api(model, str(TRTMC_TASK_AUDIO_IMAGE_TEXT_TO_VIDEO), 1, 0,
+                                     &header, &error) != TRTMC_OK)
+            return 2;
+        const trtmc_audio_image_text_to_video_api_v1* ai2v =
+            (const trtmc_audio_image_text_to_video_api_v1*)header;
+        trtmc_audio_image_text_to_video_request_v1 ai2v_input = {
+            audio, frames[0], str("p"), {NULL, 0}};
+        trtmc_result* ai2v_result = NULL;
+        trtmc_video_result_view_v1 ai2v_view = {0};
+        check(ai2v->run(model, &ai2v_input, NULL, &ai2v_result, &error) == TRTMC_OK,
+              "C audio-image-text-to-video call succeeds");
+        check(ai2v->result_view(ai2v_result, &ai2v_view, &error) == TRTMC_OK &&
+                  ai2v_view.frame_count == 3 && fabs(ai2v_view.frames[0].pixels[0] - 0.21) < 1e-6 &&
+                  fabs(ai2v_view.frames[0].pixels[1] - 0.35) < 1e-6,
+              "C audio-image-text-to-video passes audio and initial image");
+        core->result_release(ai2v_result);
+        ai2v_input.audio.samples = NULL;
+        check(ai2v->run(model, &ai2v_input, NULL, &rejected, &error) == TRTMC_INVALID_ARGUMENT &&
+                  rejected == NULL,
+              "NULL audio buffer fails before family execution");
+        release_error(core, &error);
+    }
     const double times[] = {0, 0.1};
     const trtmc_video_view_v1 history = {frames, 2, {times, 2}};
     if (core->model_get_task_api(model, str(TRTMC_TASK_VIDEO_TO_ACTION_SEQUENCE), 1, 0, &header,

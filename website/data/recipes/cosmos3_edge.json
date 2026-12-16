@@ -1,0 +1,183 @@
+{
+  "operations": [
+    {
+      "command": "run",
+      "task": "text_continuation",
+      "shared": true,
+      "title": "Ask a text question",
+      "args": "--task text_continuation --prompt \"Explain how a gripper works.\" --max-new-tokens 32 --use-chat-template true --enable-thinking false",
+      "note": "Use the chat template for an instruction. The output includes the answer and token IDs."
+    },
+    {
+      "command": "run",
+      "task": "images_text_to_text",
+      "shared": true,
+      "title": "Ask about an image",
+      "args": "--task images_text_to_text --image scene.png --prompt \"Describe the scene.\" --max-new-tokens 64",
+      "note": "Replace scene.png with a local RGB image. The video and mixed-media interfaces use the C++ API."
+    }
+  ],
+  "apis": [
+    {
+      "task": "text_continuation",
+      "label": "Continue a text prompt",
+      "signature": "model.task<trtmc::TextContinuation>().run(request, config)",
+      "inputs": "A string prefix. Use use_chat_template for an instruction-formatted prompt.",
+      "outputs": "Generated text and token IDs.",
+      "source": "families/cosmos3_edge/tests/cpp/run_model.cpp#L47-L57",
+      "example": "auto model = trtmc::Model::load(\"cosmos3-edge.bundle\");\ntrtmc::Config config{{\"max_new_tokens\", 32}, {\"use_chat_template\", true}};\nauto result = model.task<trtmc::TextContinuation>().run({\"Explain how a gripper works.\"}, config);"
+    },
+    {
+      "task": "images_text_to_text",
+      "label": "Reason over images",
+      "signature": "model.task<trtmc::ImagesTextToText>().run(request, config)",
+      "inputs": "One or more HWC RGB images and text in typed message parts. Pixels accept uint8 or finite float32 in [0, 1].",
+      "outputs": "Generated text and token IDs.",
+      "source": "families/cosmos3_edge/tests/cpp/run_model.cpp#L58-L64"
+    },
+    {
+      "task": "video_text_to_text",
+      "label": "Reason over video",
+      "signature": "model.task<trtmc::VideoTextToText>().run(request, config)",
+      "inputs": "Text and a VideoInput of equal-size frames in order. Optional timestamps are in seconds, finite, nonnegative and nondecreasing, one per frame. The default frame rate is 24 fps.",
+      "outputs": "Generated text and token IDs.",
+      "source": "families/cosmos3_edge/tests/cpp/run_model.cpp#L65-L71"
+    },
+    {
+      "task": "image_video_text_to_text",
+      "label": "Reason over still images and video",
+      "signature": "model.task<trtmc::ImageVideoTextToText>().run(request, config)",
+      "inputs": "Text, at least one still image and video input in a typed request. Keep video frames together as VideoInput.",
+      "outputs": "Generated text and token IDs.",
+      "source": "families/cosmos3_edge/tests/cpp/run_model.cpp#L72-L77"
+    }
+  ],
+  "controls": [
+    {
+      "name": "--precision",
+      "scope": "Build",
+      "type": "choice",
+      "default": "fp32",
+      "accepted": "fp32 selects native TensorRT. fp16 can use Edge offload or native. bf16 is available on native and lacks full-model quality qualification.",
+      "source": "families/cosmos3_edge/README.md#L56-L76"
+    },
+    {
+      "name": "--max-sequence-length",
+      "scope": "Build",
+      "type": "tokens",
+      "default": "2048",
+      "accepted": "1 through the checkpoint’s max_position_embeddings inclusive. Prompt and output share this capacity.",
+      "source": "families/cosmos3_edge/model.py#L21-L46"
+    },
+    {
+      "name": "--edge-build-flow",
+      "scope": "Build",
+      "type": "choice",
+      "default": "checkpoint-direct",
+      "accepted": "checkpoint-direct or onnx. The ONNX flow targets Edge SDK 0.12.1 FP16.",
+      "source": "families/cosmos3_edge/README.md#L37-L46"
+    },
+    {
+      "name": "Batch size, TP and CP",
+      "scope": "Build",
+      "type": "integer",
+      "default": "1 each",
+      "accepted": "Each must equal 1. The family accepts original unquantized weights.",
+      "source": "families/cosmos3_edge/model.py#L21-L46"
+    },
+    {
+      "name": "max_new_tokens",
+      "scope": "Request",
+      "type": "integer",
+      "default": "128",
+      "accepted": "Positive, fits int32. Prompt tokens plus the requested output budget must fit the built capacity.",
+      "source": "families/cosmos3_edge/runtime/edge_llm/request.h#L23-L35"
+    },
+    {
+      "name": "temperature",
+      "scope": "Request",
+      "type": "number",
+      "default": "1",
+      "accepted": "Finite and ≥ 0. Zero selects greedy decoding.",
+      "source": "families/cosmos3_edge/runtime/request.h#L17-L68"
+    },
+    {
+      "name": "top_k",
+      "scope": "Request",
+      "type": "integer",
+      "default": "1",
+      "accepted": "Fits int32. Edge requires ≥ 0. The native sampler allows nonpositive values to select the full vocabulary for top-k filtering.",
+      "source": "families/cosmos3_edge/runtime/edge_llm/request.h#L99-L110"
+    },
+    {
+      "name": "top_p",
+      "scope": "Request",
+      "type": "number",
+      "default": "1",
+      "accepted": "Finite. Native accepts [0, 1]. Edge accepts (0, 1].",
+      "source": "families/cosmos3_edge/runtime/edge_llm/request.h#L99-L110"
+    },
+    {
+      "name": "min_p",
+      "scope": "Request",
+      "type": "number",
+      "default": "0",
+      "accepted": "Finite in [0, 1] on native. Edge accepts only 0.",
+      "source": "families/cosmos3_edge/runtime/edge_llm/request.h#L99-L110"
+    },
+    {
+      "name": "repetition_penalty",
+      "scope": "Request",
+      "type": "number",
+      "default": "1",
+      "accepted": "Finite and > 0 on native. Edge accepts only 1.",
+      "source": "families/cosmos3_edge/runtime/edge_llm/request.h#L99-L110"
+    },
+    {
+      "name": "seed",
+      "scope": "Request",
+      "type": "integer",
+      "default": "−1",
+      "accepted": "−1 leaves the seed unspecified. Explicit seeds are 0 through 2,147,483,647.",
+      "source": "families/cosmos3_edge/runtime/request.h#L17-L68"
+    },
+    {
+      "name": "use_chat_template",
+      "scope": "Request",
+      "type": "boolean",
+      "default": "false for raw text, true for media",
+      "accepted": "true or false. Multi-message Edge requests require true.",
+      "source": "families/cosmos3_edge/runtime/request.h#L17-L68"
+    },
+    {
+      "name": "enable_thinking",
+      "scope": "Request",
+      "type": "boolean",
+      "default": "true",
+      "accepted": "true or false when formatting the reasoning prompt.",
+      "source": "families/cosmos3_edge/runtime/request.h#L17-L68"
+    },
+    {
+      "name": "system_prompt",
+      "scope": "Request",
+      "type": "string",
+      "default": "empty",
+      "accepted": "Optional system text. On Edge, enable chat formatting and supply the system message only once.",
+      "source": "families/cosmos3_edge/runtime/edge_llm/request.h#L99-L110"
+    }
+  ],
+  "illustration": "visual-reasoning",
+  "studies": [
+    {
+      "title": "Cosmos3-Edge reasoning",
+      "url": "/models-recipes/cosmos3-edge-llm"
+    }
+  ],
+  "cards": {
+    "nvidia/Cosmos3-Edge": {
+      "title": "Cosmos3-Edge",
+      "rank": 0,
+      "preferred": "cosmos3-edge-fp16"
+    }
+  }
+}

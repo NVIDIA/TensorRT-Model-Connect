@@ -252,7 +252,7 @@ def _request(model_dir: Path, **overrides):
         video_num_frames=None,
         max_batch_size=1,
         context_parallel_size=1,
-        task="encoding",
+        task="text_to_pooled_features",
         model_dir=str(model_dir),
         precision="fp16",
         max_sequence_length=SEQ,

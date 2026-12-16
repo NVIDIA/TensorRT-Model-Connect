@@ -1,11 +1,20 @@
 # PersonaPlex
 
 This family builds NVIDIA PersonaPlex (`nvidia/personaplex-7b-v1` in the
-manifests) for `speech_to_speech`: a full-duplex speech model with a 7B
+manifests) for `speech_to_speech_response`: a full-duplex speech model with a 7B
 temporal transformer (32 layers, hidden 4096, SwiGLU MLP 11264) that runs one
 step per 80 ms audio frame, a small depth transformer (16 engines, one per
 audio codebook) and the Mimi audio encoder and decoder. The manifests build
 fp16, batch 1, with optional tensor parallelism for unquantized builds.
+
+## Runtime and bundle rollout
+
+The response task ID is part of both the runtime plugin and bundle. Publish and
+deploy them as a versioned pair. Qualify the candidate pair with the
+PersonaPlex response E2E and AIPerf profile before routing readers to it, keep
+the previous pair available during rollout, and restore both artifacts
+together if rollback is needed. A runtime and bundle from different revisions
+fail closed when their task IDs differ.
 
 ## Quantization
 

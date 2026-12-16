@@ -1,0 +1,8 @@
+{
+  "localTitle": "OpenFold3",
+  "nativeInterface": {
+    "task": "structure_prediction",
+    "exampleSource": "examples/models/openfold3/README.md#L70-L82",
+    "note": "Use the family’s native interface with the exact request stored at build time. The shared prediction CLI expects a different interface."
+  }
+}

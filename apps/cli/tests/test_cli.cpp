@@ -8,6 +8,7 @@
 #include "cli/sdk_dispatch.h"
 #include "runtime/bundle/bundle_format.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -119,9 +120,11 @@ class BareTextTask final : public trtmc::ITask {
 class EmptyImageWorker final : public trtmc::IImageGeneration {
   public:
     trtmc::ImageGenerationConfig seen;
+    int calls{0};
 
     trtmc::ImageResult generate_image(const std::string&,
                                       const trtmc::ImageGenerationConfig& config) override {
+        ++calls;
         seen = config;
         trtmc::ImageResult result;
         result.num_frames = 0;
@@ -748,6 +751,60 @@ int main() {
           "empty context-parallel worker result is explicit");
     check(worker.seen.initial_latents == std::vector<float>({0.25F, -0.5F}),
           "video replay latents reach the Task API");
+    {
+        trtmc::cli::Command legacy_audio_cmd = worker_command;
+        legacy_audio_cmd.options.emplace("--audio", "speech.wav");
+        check(dispatch_throws(legacy_audio_cmd, worker),
+              "legacy generate-video rejects --audio instead of silently dropping it");
+        trtmc::cli::Command legacy_frames_cmd = worker_command;
+        legacy_frames_cmd.options.emplace("--num-frames", "93");
+        check(dispatch_throws(legacy_frames_cmd, worker),
+              "legacy generate-video rejects --num-frames instead of silently dropping it");
+        std::filesystem::path huge_dir;
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            const auto candidate =
+                std::filesystem::temp_directory_path() /
+                ("trtmc_test_huge_latents_" +
+                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
+                 std::to_string(attempt));
+            std::error_code dir_ec;
+            if (std::filesystem::create_directory(candidate, dir_ec) && !dir_ec) {
+                huge_dir = candidate;
+                break;
+            }
+        }
+        check(!huge_dir.empty(), "create private temp directory for oversized latent fixture");
+        struct DirGuard {
+            std::filesystem::path dir;
+            ~DirGuard() {
+                if (!dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(dir, ec);
+                }
+            }
+        } huge_guard{huge_dir};
+        const auto huge_latents_path = huge_dir / "oversized.f32";
+        if (!huge_dir.empty()) {
+            {
+                std::ofstream f(huge_latents_path, std::ios::binary | std::ios::trunc);
+            }
+            std::filesystem::resize_file(huge_latents_path, 256ULL * 1024ULL * 1024ULL + 4ULL);
+        }
+        trtmc::cli::Command legacy_huge_cmd = worker_command;
+        legacy_huge_cmd.options["--initial-latents-raw"] = huge_latents_path.string();
+        const int calls_before = worker.calls;
+        std::string size_err;
+        try {
+            std::ostringstream ignored;
+            (void)trtmc::cli::dispatch(legacy_huge_cmd, worker, ignored);
+        } catch (const std::invalid_argument& err) {
+            size_err = err.what();
+        }
+        check(size_err.find("exceeds the input size limit") != std::string::npos &&
+                  worker.calls == calls_before,
+              "legacy generate-video rejects --initial-latents-raw larger than 256 MiB before "
+              "calling generation");
+    }
     worker_command.kind = trtmc::cli::CommandKind::kGenerateImage;
     worker_command.name = "generate-image";
     worker_output.str("");

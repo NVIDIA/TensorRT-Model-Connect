@@ -616,10 +616,62 @@ void test_generated_modes(const std::filesystem::path& root, const trtmc::LoadOp
 }
 } // namespace
 
+void test_frame_features(const std::filesystem::path& root) {
+    using namespace trtmc;
+    const auto path = root / "audio-frame-features.bundle";
+    write_bundle(path, "frame_features");
+    LoadOptions options;
+    options.runtime_root = root.string();
+    auto model = Model::load(path.string(), options);
+    auto task = model.task<AudioToFrameFeatures>();
+    float samples[]{.5F, 1, -1, .25F};
+    AudioToFrameFeaturesRequest request{{{samples, 4}, 44100, 2}};
+    auto result = task.run(request);
+    check(result.features().rows == 2 && result.features().columns == 3 &&
+              result.features().values[0] == 1.5F && result.features().values[1] == 2 &&
+              result.features().values[2] == .25F,
+          "frame features preserve interleaved PCM and channels through the C ABI");
+    check(result.sample_rate() == 44100 && result.frame_stride_samples() == 80 &&
+              result.first_frame_center_samples() == 39.5,
+          "frame features retain the family timing grid without resampling");
+    auto bad = request;
+    bad.audio.channels = 0;
+    check(rejects([&] { (void)task.run(bad); }, TRTMC_INVALID_ARGUMENT),
+          "zero frame-feature channels rejected");
+    bad = request;
+    bad.audio.samples = {samples, 3};
+    check(rejects([&] { (void)task.run(bad); }, TRTMC_INVALID_ARGUMENT),
+          "incomplete PCM frames rejected");
+    bad = request;
+    bad.audio.sample_rate = 0;
+    check(rejects([&] { (void)task.run(bad); }, TRTMC_INVALID_ARGUMENT),
+          "invalid explicit rate rejected");
+    check(rejects([&] { (void)task.run(request, {{"unknown", 1}}); }, TRTMC_INVALID_CONFIG),
+          "undeclared feature config rejected");
+    request.audio.sample_rate = std::nullopt;
+    auto next = task.run(request);
+    check(next.features().values[0] == 2.5F && next.sample_rate() == 16000,
+          "invalid requests do not enter provider and absent input rate reaches family");
+    samples[0] = 99;
+    check(result.features().values[0] == 1.5F,
+          "feature result snapshot survives input mutation and later run");
+    auto retained = Model::load(path.string(), options).task<AudioToFrameFeatures>().run(request);
+    check(retained.features().values[0] == 100,
+          "feature result retains storage after public owners release");
+    for (const auto* mode : {"frame_features_bad_shape", "frame_features_bad_grid",
+                             "frame_features_bad_rate", "frame_features_nonfinite"}) {
+        write_bundle(path, mode);
+        auto malformed = Model::load(path.string(), options).task<AudioToFrameFeatures>();
+        check(rejects([&] { (void)malformed.run(request); }, TRTMC_INTERNAL_ERROR),
+              "malformed family feature matrices and timing cannot escape C ABI");
+    }
+    std::filesystem::remove(path);
+}
 int main(int argc, char** argv) {
     if (argc != 2)
         return 2;
     const std::filesystem::path root(argv[1]);
+    test_frame_features(root);
     const auto full = root / "audio-full.bundle";
     const auto restricted = root / "audio-asr.bundle";
     const auto explicit_language = root / "audio-explicit.bundle";

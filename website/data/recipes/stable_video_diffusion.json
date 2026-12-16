@@ -1,0 +1,7 @@
+{
+  "run": [
+    "Generate frames from an image",
+    "--image first.png --prompt '' --output frames",
+    "This image-conditioned model expects an empty text prompt."
+  ]
+}

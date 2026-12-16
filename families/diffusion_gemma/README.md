@@ -94,10 +94,11 @@ checkpoint qualification.
 The oracle compares all encoder K/V tensors, two complete fixed-canvas decoder
 logit tensors, and both self-conditioning outputs against the official model.
 It also checks that denoising leaves the encoder caches unchanged and runs a
-real instruction request through the public C++ Task API. Fixed canvases keep
-this numerical comparison independent of the implementations' random number
-generators. Raw observations and measured errors are retained in the artifact
-directory.
+real instruction request through the public C++ Task API. Fixed canvases keep this numerical comparison independent of the
+implementations' random number generators. Structured comparison evidence is
+recorded under `TRTMC_E2E_ARTIFACT_DIR/evidence/diffusion_gemma/` via
+`record_evidence`, while intermediate diagnostic tensors and logs stay under
+pytest `tmp_path`.
 
 Compilation and source checks alone establish no inference or parity result.
 Qualification requires the complete selected E2E above to pass on the target

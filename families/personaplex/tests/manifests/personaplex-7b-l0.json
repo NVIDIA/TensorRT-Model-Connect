@@ -9,7 +9,7 @@
   ],
   "bundle": "personaplex-7b-l0.bundle",
   "family": "personaplex",
-  "task": "speech_to_speech",
+  "task": "speech_to_speech_response",
   "precision": "fp16",
   "testcases": [
     {
@@ -18,8 +18,7 @@
       "reference_backend": "golden_snapshot",
       "test_input_audio": "data/Recording.wav",
       "speech_reference_tokens": "data/personaplex_recording_official_tokens_greedy.npy",
-      "speech_test_max_frames": 100,
-      "seed": 0
+      "speech_test_max_frames": 100
     }
   ],
   "tensor_parallel_size": 1,

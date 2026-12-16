@@ -163,8 +163,9 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
            "--num-steps", "--guidance-scale", "--cfg-scale"}}},
         {"generate-video",
          {CommandKind::kGenerateVideo,
-          {"--prompt", "--image", "--output", "--negative-prompt", "--height", "--width",
-           "--num-steps", "--seed", "--guidance-scale", "--cfg-scale", "--initial-latents-raw"}}},
+          {"--prompt", "--image", "--audio", "--output", "--negative-prompt", "--height", "--width",
+           "--num-frames", "--num-steps", "--seed", "--guidance-scale", "--cfg-scale",
+           "--initial-latents-raw"}}},
         {"solve", {CommandKind::kSolve, {"--branch", "--trunk"}}},
         {"forecast", {CommandKind::kForecast, {"--input", "--mask", "--frequency"}}},
         {"forecast-conditioned", {CommandKind::kForecastConditioned, {"--input"}}},
@@ -302,7 +303,7 @@ std::int32_t checked_count(std::size_t count, const std::string& field) {
     return static_cast<std::int32_t>(count);
 }
 
-std::vector<float> read_float32_file(const std::string& path) {
+std::vector<float> read_float32_file(const std::string& path, std::uint64_t max_bytes) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input)
         throw std::runtime_error("unable to open float32 file: " + path);
@@ -310,6 +311,8 @@ std::vector<float> read_float32_file(const std::string& path) {
     if (end <= 0)
         throw std::runtime_error("float32 file is empty: " + path);
     const auto bytes = static_cast<std::uint64_t>(end);
+    if (max_bytes > 0 && bytes > max_bytes)
+        throw std::invalid_argument("float32 file exceeds the input size limit: " + path);
     if (bytes % sizeof(float) != 0)
         throw std::runtime_error("float32 file size is not a multiple of 4 bytes: " + path);
     if (bytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
@@ -566,8 +569,14 @@ ImageGenerationConfig image_config(const Command& command) {
     config.seed = int_option(command, "--seed", -1);
     config.guidance_scale = float_option(command, "--guidance-scale", -1.0F);
     config.cfg_scale = float_option(command, "--cfg-scale", -1.0F);
-    if (has_option(command, "--initial-latents-raw"))
-        config.initial_latents = read_float32_file(command.options.at("--initial-latents-raw"));
+    if (has_option(command, "--initial-latents-raw")) {
+        const std::uint64_t max_bytes = (command.kind == CommandKind::kGenerateVideo ||
+                                         command.kind == CommandKind::kGenerateWorld)
+                                            ? (256ULL * 1024ULL * 1024ULL)
+                                            : 0ULL;
+        config.initial_latents =
+            read_float32_file(command.options.at("--initial-latents-raw"), max_bytes);
+    }
     if (has_option(command, "--guidance-scale") && config.guidance_scale < 0.0F)
         throw std::invalid_argument("--guidance-scale must be non-negative");
     if (has_option(command, "--cfg-scale") && config.cfg_scale < 0.0F)
@@ -1744,6 +1753,14 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         return EXIT_SUCCESS;
     }
     case CommandKind::kGenerateVideo: {
+        if (has_option(command, "--audio")) {
+            throw std::invalid_argument(
+                "--audio requires an audio_image_text_to_video Task bundle");
+        }
+        if (has_option(command, "--num-frames")) {
+            throw std::invalid_argument(
+                "--num-frames is not supported on the legacy generate-video route");
+        }
         const std::string directory = require_option(command, "--output");
         write_json(output, write_video(generate_image(command, task), directory));
         return EXIT_SUCCESS;

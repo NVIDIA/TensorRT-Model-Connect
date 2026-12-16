@@ -1,0 +1,8 @@
+{
+  "illustration": "caption",
+  "run": [
+    "Describe an image",
+    "--image scene.png --prompt \"Describe this image.\" --max-new-tokens 16",
+    "Pass one image and a captioning instruction."
+  ]
+}

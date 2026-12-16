@@ -168,7 +168,7 @@ void exercise(const trtmc::Model& model) {
         {{raw_actions, 4}, 2, 2}, schema, {0.1, 0.3}, {{1, 2}, {2, 3}}};
     const trtmc::ActionOutputSpec action_spec{schema, 2};
 
-    check(model.tasks().size() == 20, "all 20 video input signatures are discoverable");
+    check(model.tasks().size() == 21, "all 21 video input signatures are discoverable");
     auto text = model.task<trtmc::TextToVideo>().run({"p"});
     marker(text, 1, "text-to-video reaches its own family method");
     check(text.frames().size() == 3 && near(text.timestamps_seconds()[2], 0.3) &&
@@ -277,6 +277,22 @@ void exercise(const trtmc::Model& model) {
     const float sound[] = {0.1F, -0.1F};
     const trtmc::AudioView unknown_rate{{sound, 2}, std::nullopt, 1};
     const trtmc::AudioView known_rate{{sound, 2}, 16000, 1};
+    auto audio_image = model.task<trtmc::AudioImageTextToVideo>().run({known_rate, first, "p"});
+    marker(audio_image, 21, "audio-and-initial-image video Task is independent");
+    check(near(audio_image.frames()[0].pixels[1], 0.35),
+          "audio waveform and initial image both reach the audio-driven video Task");
+    auto audio_image_replay =
+        model.task<trtmc::AudioImageTextToVideo>().run({known_rate, first, "p", {replay_values}});
+    check(std::equal(first_pixels, first_pixels + 3, audio_image_replay.frames()[0].pixels) &&
+              near(audio_image_replay.frames()[1].pixels[0], -0.25) &&
+              near(audio_image_replay.frames()[1].pixels[2], 1),
+          "audio-driven video replay preserves first-image conditioning and raw latents");
+    rejects(
+        [&] {
+            (void)model.task<trtmc::AudioImageTextToVideo>().run(
+                {known_rate, first, "p", {replay_values, 3}});
+        },
+        TRTMC_INVALID_ARGUMENT, "audio-driven video family validates replay layout");
     const trtmc::VideoReference clip{history, unknown_rate, 0.02};
     auto av_refs = model.task<trtmc::ReferencesTextToAudioVideo>().run(
         {{clip, reference, known_rate}, "refs"});
