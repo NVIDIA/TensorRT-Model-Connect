@@ -9,7 +9,7 @@ def test_profile_rejections(tmp_path):
     with pytest.raises(ValueError, match="FP32"):
         build(
             BuildRequest(
-                tmp_path, tmp_path / "test.bundle", "fun_asr_nano", "transcription", "fp16"
+                tmp_path, tmp_path / "test.bundle", "fun_asr_nano", "speech_transcription", "fp16"
             ),
             None,
         )
@@ -19,7 +19,7 @@ def test_profile_rejections(tmp_path):
                 tmp_path,
                 tmp_path / "test.bundle",
                 "fun_asr_nano",
-                "transcription",
+                "speech_transcription",
                 "fp32",
                 dynamic_kv_cache=True,
             ),
@@ -31,7 +31,7 @@ def test_profile_rejections(tmp_path):
                 tmp_path,
                 tmp_path / "test.bundle",
                 "fun_asr_nano",
-                "transcription",
+                "speech_transcription",
                 "fp32",
                 max_sequence_length=256,
             ),

@@ -9,6 +9,8 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::ISpeechTranscription::kTask)
+        throw std::invalid_argument("fun_asr_nano requires a speech_transcription bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("fun_asr_nano does not support --kv-cache-size");
     auto section = [&](const char* name) {

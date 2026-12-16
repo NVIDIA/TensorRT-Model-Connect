@@ -7,6 +7,11 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
+def processor_language(language: str) -> str | None:
+    """The HF processor selects automatic prompting by omitting the language."""
+    return None if language in ("", "auto") else language
+
+
 class Adapter:
     def __init__(self, spec: Any, host: Any) -> None:
         from transformers import FunAsrNanoForConditionalGeneration, FunAsrNanoProcessor
@@ -25,7 +30,7 @@ class Adapter:
             raise self.host.Error("Fun-ASR-Nano requires 400 to 64000 samples at 16 kHz")
         inputs = self.processor.apply_transcription_request(
             samples,
-            language=request.get("language"),
+            language=processor_language(request.get("language", "en")),
             audio_kwargs={"padding": "max_length", "max_length": 67},
             return_tensors="pt",
         )

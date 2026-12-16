@@ -5,8 +5,8 @@ from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, f
 _describe = family_support(
     model_types=("fun_asr_nano",),
     architectures=("FunAsrNanoForConditionalGeneration",),
-    tasks=("transcription",),
-    default_task="transcription",
+    tasks=("speech_transcription",),
+    default_task="speech_transcription",
     default_precision="fp32",
 )
 

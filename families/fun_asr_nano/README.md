@@ -2,11 +2,11 @@
 
 This family builds `FunAudioLLM/Fun-ASR-Nano-2512-hf` at revision
 `7ef6cafdc445b5beff0b730cbeb51952c793ca6e` as FP32 TensorRT speech recognition.
-Its native `ITranscription` Task accepts finite mono PCM at 16000 Hz, from 400
+Its public `speech_transcription` v1.0 Task accepts finite mono PCM at 16000 Hz, from 400
 to 64000 samples (25 ms to four seconds). It supports automatic language prompts
 (`auto`) or `zh`, `en`, and `ja`, greedy decoding with up to 224 output tokens, and a
-512-position text capacity. The shared transcription API defaults to English;
-use `auto` for an unqualified language prompt.
+512-position text capacity. The family defaults to English when the optional source language is absent;
+use `auto` for an unqualified language prompt. Callers receive decoded text and generated token IDs. Rebuild legacy `transcription` bundles before using the C11 or header-only C++17 Task SDK.
 
 ```bash
 trtmc transcribe model.bundle --input speech-16khz.wav --max-output-tokens 32 --source-language auto
@@ -34,3 +34,7 @@ features, exact generated IDs and decoded text, all three language prompts,
 length boundaries, repeat requests, invalid-request recovery and CLI execution.
 The speech fixture is test input; plans and validation artifacts are external to
 the source branch.
+
+The default benchmark uses `tests/data/utterance.wav`, the two-second excerpt at
+frames 24000–55999 of the existing 16 kHz speech fixture. It is the same recorded
+input as the first checkpoint test, from the [maintainer recording](../../ASSET_LICENSES.md#maintainer-voice-recording-and-derived-asr-probes), distributed under Apache-2.0.
