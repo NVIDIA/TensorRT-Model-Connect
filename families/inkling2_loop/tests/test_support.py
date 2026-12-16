@@ -11,8 +11,11 @@ from pathlib import Path
 import pytest
 
 from families.inkling2_loop.config import Inkling2ImageProcessorConfig, Inkling2LoopConfig
+from families.inkling2_loop.model import (
+    _validate_tokenizer_doc,
+    validate_tokenizer_and_specials,
+)
 from families.inkling2_loop.model import build as build_inkling2_loop
-from families.inkling2_loop.model import validate_tokenizer_and_specials
 from families.inkling2_loop.support import describe
 from families.inkling2_loop.tests.synthetic_checkpoint import write_synthetic_checkpoint
 from tensorrt_model_connect import BuildRequest
@@ -472,11 +475,13 @@ def test_pass3_hardening_config_tokenizer_mxfp8_visual_and_notices(
         with pytest.raises(ValueError, match=req_flag):
             validate_tokenizer_and_specials(tok_path, cfg)
 
-    # Legacy string BPE merge table with #version header is accepted and matches HF tokenizers;
+    # Legacy string BPE merge table with #version header is accepted, applies the rule in the
+    # builder (reducing built-in effort prompt token count by 1), and matches HF tokenizers;
     # mixing #version string header with pair arrays is rejected.
     ver_tok = json.loads(orig_tok)
-    tok_items = sorted(ver_tok["model"]["vocab"].items(), key=lambda kv: kv[1])
-    t0, t1 = tok_items[33][0], tok_items[34][0]
+    t0, t1 = "T", "h"
+    assert t0 in ver_tok["model"]["vocab"] and t1 in ver_tok["model"]["vocab"]
+    assert (t0 + t1) not in ver_tok["model"]["vocab"]
     ver_tok["model"]["vocab"][t0 + t1] = len(ver_tok["model"]["vocab"])
     for a in ver_tok["added_tokens"]:
         a["id"] += 1
@@ -493,13 +498,17 @@ def test_pass3_hardening_config_tokenizer_mxfp8_visual_and_notices(
         image_token_id=cfg.image_token_id + 1,
     )
     tok_path.write_text(json.dumps(ver_tok), encoding="utf-8")
-    validate_tokenizer_and_specials(tok_path, ver_cfg)
+    _, min_with_rule = _validate_tokenizer_doc(tok_path, ver_cfg)
+    no_rule_tok = json.loads(json.dumps(ver_tok))
+    no_rule_tok["model"]["merges"] = ["#version: 0.2"]
+    tok_path.write_text(json.dumps(no_rule_tok), encoding="utf-8")
+    _, min_without_rule = _validate_tokenizer_doc(tok_path, ver_cfg)
+    assert min_with_rule == min_without_rule - 1
+    tok_path.write_text(json.dumps(ver_tok), encoding="utf-8")
     from tokenizers import Tokenizer as HFTokenizer
 
     hf_ver_tok = HFTokenizer.from_str(json.dumps(ver_tok))
-    assert hf_ver_tok.encode(t0 + t1).ids == [len(ver_tok["model"]["vocab"]) - 1]
-    no_rule_tok = json.loads(json.dumps(ver_tok))
-    no_rule_tok["model"]["merges"] = ["#version: 0.2"]
+    assert hf_ver_tok.encode(t0 + t1).ids == [ver_tok["model"]["vocab"][t0 + t1]]
     assert HFTokenizer.from_str(json.dumps(no_rule_tok)).encode(t0 + t1).ids == [
         ver_tok["model"]["vocab"][t0],
         ver_tok["model"]["vocab"][t1],

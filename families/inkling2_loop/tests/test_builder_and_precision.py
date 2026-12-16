@@ -458,6 +458,49 @@ def test_rms_norm_layer_norm_l2_clip_zero_small_and_extreme_fp32_inputs() -> Non
         f"small-epsilon BF16 LayerNorm mismatch: got={se_got[:4]}, ref={se_ref[:4]}"
     )
 
+    # Large-scale + large-epsilon LayerNorm (x split between 2^75 and 2^75 - 2^67, eps=2^127):
+    # (eps * inv_scale) * inv_scale preserves 2^-23, whereas eps * (inv_scale * inv_scale)
+    # underflows inv_scale^2 = 2^-150 to 0 in FP32 and corrupts BF16 magnitude 0.984375 -> 1.0.
+    large_eps = float(2.0**127)
+
+    def _define_large_eps_ln(g: TrtGraph) -> None:
+        x = g.input("x", trt.float32, (1, 16))
+        g.output(
+            g.layer_norm(
+                x,
+                np.ones((16,), dtype=np.float32),
+                np.zeros((16,), dtype=np.float32),
+                large_eps,
+                out_dtype=trt.bfloat16,
+            ),
+            "ln",
+        )
+
+    le_plan = build_engine(_define_large_eps_ln, [{"x": ((1, 16), (1, 16), (1, 16))}])
+    le_eng = runtime.deserialize_cuda_engine(le_plan)
+    le_ctx = le_eng.create_execution_context()
+    le_x = np.array([[float(2.0**75), float(2.0**75 - 2.0**67)] * 8], dtype=np.float32)
+    le_x_dev = torch.from_numpy(le_x).cuda()
+    le_out = torch.empty((1, 16), dtype=torch.bfloat16, device="cuda")
+    le_ctx.set_input_shape("x", (1, 16))
+    le_ctx.set_tensor_address("x", le_x_dev.data_ptr())
+    le_ctx.set_tensor_address("ln", le_out.data_ptr())
+    assert le_ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    le_got = le_out.cpu().to(torch.float32).numpy()[0]
+    le_x64 = le_x.astype(np.float64)
+    le_mean = le_x64.mean(axis=-1, keepdims=True)
+    le_var = ((le_x64 - le_mean) ** 2).mean(axis=-1, keepdims=True)
+    le_ref = (
+        torch.from_numpy(((le_x64 - le_mean) / np.sqrt(le_var + large_eps)).astype(np.float32))
+        .to(torch.bfloat16)
+        .to(torch.float32)
+        .numpy()[0]
+    )
+    assert np.array_equal(le_got, le_ref), (
+        f"large-scale/large-eps BF16 LayerNorm mismatch: got={le_got[:4]}, ref={le_ref[:4]}"
+    )
+
 
 @pytest.mark.trt
 def test_biased_bf16_linear_and_patch_pos_single_rounding_fp32() -> None:

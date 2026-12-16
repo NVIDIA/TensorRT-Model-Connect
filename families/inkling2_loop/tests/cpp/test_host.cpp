@@ -1045,9 +1045,10 @@ void test_review_round1_regressions() {
     ac_doc["added_tokens"].push_back(make_added_token(271, "bc", false));
     ac_doc["added_tokens"].push_back(make_added_token(272, "abcd", false));
     ac_doc["added_tokens"].push_back(make_added_token(273, "ab", false));
-    ac_doc["added_tokens"].push_back(make_added_token(99, "c", false));
     ac_doc["added_tokens"].push_back(make_added_token(274, "abx", false));
-    const Tokenizer ac_tok(ac_doc.dump(), 275);
+    ac_doc["added_tokens"].push_back(make_added_token(275, "bcy", false));
+    ac_doc["added_tokens"].push_back(make_added_token(276, "cy", false));
+    const Tokenizer ac_tok(ac_doc.dump(), 277);
     const std::string repeated_miss(32768U, 'a');
     check_throws_invalid([&] { (void)ac_tok.encode_with_special(repeated_miss, 8U); },
                          "repeated-prefix miss enforces max_tokens in linear time");
@@ -1057,8 +1058,8 @@ void test_review_round1_regressions() {
           "encode_chat_text encodes long non-special added token within 1-token budget");
     check(ac_tok.encode_with_special("abcd", 16U) == std::vector<std::int32_t>({272}),
           "Aho-Corasick preserves leftmost-longest match for overlapping abcd/bc");
-    check(ac_tok.encode_with_special("abc", 16U) == std::vector<std::int32_t>({273, 99}),
-          "streaming lookahead re-buckets deferred dict_link match 'c' after emitting 'ab'");
+    check(ac_tok.encode_with_special("abcy", 16U) == std::vector<std::int32_t>({273, 276}),
+          "streaming lookahead re-buckets deferred dict_link match 'cy' after emitting 'ab'");
 
     // Short added token 'a' + long near-miss 'a^1024 + x': 20000 'a's emitted in linear time.
     auto short_long_doc = build_minimal_tokenizer_doc();
