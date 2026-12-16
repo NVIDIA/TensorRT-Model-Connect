@@ -224,6 +224,7 @@ const TASKS = {
 
   text_to_video: ['Text to video', 'Computer Vision', 'text-to-video', 'generate-video'],
   initial_image_text_to_video: ['Initial image and text to video', 'Multimodal', 'image-text-to-video', 'generate-video'],
+  audio_image_text_to_video: ['Audio, initial image and text to video', 'Multimodal', null, 'generate-video'],
   boundary_frames_text_to_video: ['Boundary frames and text to video', 'Multimodal', 'image-text-to-video', null],
   timed_frames_text_to_video: ['Timed frames and text to video', 'Multimodal', 'image-text-to-video', null],
   video_text_to_video_edit: ['Video and text to edited video', 'Computer Vision', 'video-to-video', null],

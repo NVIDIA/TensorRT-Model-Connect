@@ -159,7 +159,269 @@ void conditioned_video(const std::filesystem::path& root, const std::filesystem:
              output.string()});
     check(unsupported_replay.status != 0 && unsupported_replay.output.empty(),
           "initial-image Task cannot silently discard an unsupported replay operand");
-    for (const auto& path : {image, four, matrix, per_frame, poses, malformed, camera_primary})
+    const auto audio = root / "video_cli_audio.wav";
+    const auto stereo_probe = root / "video_cli_stereo_probe.bundle";
+    bundle(stereo_probe, "check_stereo_24k");
+    const float samples[] = {0.1F, 0.25F, -0.1F, -0.25F};
+    trtmc::cli::io::write_wav_interleaved(trtmc::Span<const float>{samples}, 24000, 2,
+                                          audio.string());
+    const auto audio_conditioned =
+        run({"trtmc", "generate-video", stereo_probe.string(), "--runtime-root", root.string(),
+             "--prompt", "p_stereo", "--image", image.string(), "--audio", audio.string(),
+             "--output", output.string()});
+    check(audio_conditioned.status == 0,
+          "audio and image flags select audio-image-text-to-video semantics with WAV metadata");
+    if (audio_conditioned.status == 0) {
+        const auto frame = trtmc::cli::io::read_image((output / "frame-000000.png").string());
+        check(std::abs(frame.pixels[0] - 0.21F) <= 1.0F / 255 &&
+                  std::abs(frame.pixels[1] - 0.35F) <= 1.0F / 255,
+              "audio waveform and initial image both cross the typed CLI route");
+    }
+    std::filesystem::remove(stereo_probe);
+    const auto audio_replay =
+        run({"trtmc", "generate-video", model.string(), "--runtime-root", root.string(), "--prompt",
+             "p", "--image", image.string(), "--audio", audio.string(), "--initial-latents-raw",
+             initial.string(), "--output", output.string()});
+    check(audio_replay.status == 0, "audio-driven video CLI preserves initial-latent replay");
+    if (audio_replay.status == 0) {
+        const auto next = trtmc::cli::io::read_image((output / "frame-000001.png").string());
+        check(std::abs(next.pixels[0] - 0.3F) <= 1.0F / 255 &&
+                  std::abs(next.pixels[2] - 0.7F) <= 1.0F / 255,
+              "audio-driven video replay reaches output pixels");
+    }
+    const auto audio_missing_image =
+        run({"trtmc", "generate-video", model.string(), "--runtime-root", root.string(), "--prompt",
+             "p", "--audio", audio.string(), "--output", output.string()});
+    check(audio_missing_image.status != 0 && audio_missing_image.output.empty(),
+          "audio-image-text-to-video rejects missing --image");
+    const auto audio_wrong_task =
+        run({"trtmc", "generate-video", model.string(), "--runtime-root", root.string(), "--task",
+             "initial_image_text_to_video", "--prompt", "p", "--image", image.string(), "--audio",
+             audio.string(), "--output", output.string()});
+    check(audio_wrong_task.status != 0 && audio_wrong_task.output.empty(),
+          "initial-image Task rejects --audio");
+    const auto audio_missing_output =
+        run({"trtmc", "generate-video", model.string(), "--runtime-root", root.string(), "--prompt",
+             "p", "--image", (root / "missing_image.png").string(), "--audio",
+             (root / "missing_audio.wav").string()});
+    check(audio_missing_output.status != 0 && audio_missing_output.output.empty() &&
+              audio_missing_output.error.find("--output") != std::string::npos,
+          "audio-image-text-to-video diagnoses missing --output before reading inputs or running");
+    const auto huge_wav = root / "video_cli_huge.wav";
+    {
+        constexpr std::uint32_t kOverLimitData = 64U * 1024U * 1024U + 4U;
+        constexpr std::uint32_t kOverLimitRiff = kOverLimitData + 36U;
+        std::ofstream f(huge_wav, std::ios::binary | std::ios::trunc);
+        const char header[44] = {
+            'R',
+            'I',
+            'F',
+            'F',
+            static_cast<char>(kOverLimitRiff & 0xFFU),
+            static_cast<char>((kOverLimitRiff >> 8U) & 0xFFU),
+            static_cast<char>((kOverLimitRiff >> 16U) & 0xFFU),
+            static_cast<char>((kOverLimitRiff >> 24U) & 0xFFU),
+            'W',
+            'A',
+            'V',
+            'E',
+            'f',
+            'm',
+            't',
+            ' ',
+            16,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            static_cast<char>(0x80),
+            0x3E,
+            0,
+            0,
+            0,
+            0x7D,
+            0,
+            0,
+            2,
+            0,
+            16,
+            0,
+            'd',
+            'a',
+            't',
+            'a',
+            static_cast<char>(kOverLimitData & 0xFFU),
+            static_cast<char>((kOverLimitData >> 8U) & 0xFFU),
+            static_cast<char>((kOverLimitData >> 16U) & 0xFFU),
+            static_cast<char>((kOverLimitData >> 24U) & 0xFFU),
+        };
+        f.write(header, sizeof(header));
+        f.close();
+        std::filesystem::resize_file(huge_wav, static_cast<std::uintmax_t>(kOverLimitRiff) + 8U);
+    }
+    const auto audio_too_large = run({"trtmc", "generate-video", model.string(), "--runtime-root",
+                                      root.string(), "--prompt", "p", "--image", image.string(),
+                                      "--audio", huge_wav.string(), "--output", output.string()});
+    check(audio_too_large.status != 0 && audio_too_large.output.empty() &&
+              audio_too_large.error.find("size limit") != std::string::npos,
+          "audio-image-text-to-video rejects WAV exceeding CLI size cap before allocation");
+    const auto huge_latents = root / "video_cli_huge_latents.f32";
+    {
+        std::ofstream f(huge_latents, std::ios::binary | std::ios::trunc);
+        f.close();
+        std::filesystem::resize_file(huge_latents, 256ULL * 1024ULL * 1024ULL + 4ULL);
+    }
+    const auto latents_too_large =
+        run({"trtmc", "generate-video", model.string(), "--runtime-root", root.string(), "--prompt",
+             "p", "--image", image.string(), "--audio", audio.string(), "--initial-latents-raw",
+             huge_latents.string(), "--output", output.string()});
+    check(latents_too_large.status != 0 && latents_too_large.output.empty() &&
+              latents_too_large.error.find("size limit") != std::string::npos,
+          "audio-image-text-to-video rejects oversized --initial-latents-raw before allocation");
+    const auto huge_image = root / "video_cli_huge_image.bmp";
+    {
+        constexpr std::uint32_t kHugeDim = 10000U;
+        const unsigned char bmp_header[54] = {
+            'B',
+            'M',
+            54,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            54,
+            0,
+            0,
+            0,
+            40,
+            0,
+            0,
+            0,
+            static_cast<unsigned char>(kHugeDim & 0xFFU),
+            static_cast<unsigned char>((kHugeDim >> 8U) & 0xFFU),
+            static_cast<unsigned char>((kHugeDim >> 16U) & 0xFFU),
+            static_cast<unsigned char>((kHugeDim >> 24U) & 0xFFU),
+            static_cast<unsigned char>(kHugeDim & 0xFFU),
+            static_cast<unsigned char>((kHugeDim >> 8U) & 0xFFU),
+            static_cast<unsigned char>((kHugeDim >> 16U) & 0xFFU),
+            static_cast<unsigned char>((kHugeDim >> 24U) & 0xFFU),
+            1,
+            0,
+            24,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        };
+        std::ofstream f(huge_image, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(bmp_header), sizeof(bmp_header));
+    }
+    const auto image_too_large =
+        run({"trtmc", "generate-video", model.string(), "--runtime-root", root.string(), "--prompt",
+             "p", "--image", huge_image.string(), "--audio", audio.string(), "--output",
+             output.string()});
+    check(image_too_large.status != 0 && image_too_large.output.empty() &&
+              image_too_large.error.find("pixel limit") != std::string::npos,
+          "audio-image-text-to-video rejects oversized --image before decoding");
+    const auto decode_budget_image = root / "video_cli_decode_budget.bmp";
+    {
+        constexpr std::uint32_t kBudgetDim =
+            4096U; // 16 Mi-pixel (at pixel cap), 48 MiB RGB > 32 MiB decode cap
+        const unsigned char bmp_header[54] = {
+            'B',
+            'M',
+            54,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            54,
+            0,
+            0,
+            0,
+            40,
+            0,
+            0,
+            0,
+            static_cast<unsigned char>(kBudgetDim & 0xFFU),
+            static_cast<unsigned char>((kBudgetDim >> 8U) & 0xFFU),
+            static_cast<unsigned char>((kBudgetDim >> 16U) & 0xFFU),
+            static_cast<unsigned char>((kBudgetDim >> 24U) & 0xFFU),
+            static_cast<unsigned char>(kBudgetDim & 0xFFU),
+            static_cast<unsigned char>((kBudgetDim >> 8U) & 0xFFU),
+            static_cast<unsigned char>((kBudgetDim >> 16U) & 0xFFU),
+            static_cast<unsigned char>((kBudgetDim >> 24U) & 0xFFU),
+            1,
+            0,
+            24,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        };
+        std::ofstream f(decode_budget_image, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(bmp_header), sizeof(bmp_header));
+    }
+    const auto image_over_budget =
+        run({"trtmc", "generate-video", model.string(), "--runtime-root", root.string(), "--prompt",
+             "p", "--image", decode_budget_image.string(), "--audio", audio.string(), "--output",
+             output.string()});
+    check(image_over_budget.status != 0 && image_over_budget.output.empty() &&
+              image_over_budget.error.find("allocation budget") != std::string::npos,
+          "audio-image-text-to-video rejects --image exceeding decoder allocation budget");
+    for (const auto& path : {image, audio, huge_wav, huge_latents, huge_image, decode_budget_image,
+                             four, matrix, per_frame, poses, malformed, camera_primary})
         std::filesystem::remove(path);
 }
 void exercise(const std::filesystem::path& root) {
