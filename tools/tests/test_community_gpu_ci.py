@@ -799,6 +799,7 @@ def test_gpu_run_continues_after_one_family_fails(
     commands: list[list[str]] = []
     e2e_calls: list[str] = []
     checkpoint_calls: list[str] = []
+    checkpoint_resolution_calls: list[str] = []
 
     class FakeContext:
         def __init__(self, repository: Path, env: dict[str, str]):
@@ -823,6 +824,12 @@ def test_gpu_run_continues_after_one_family_fails(
     monkeypatch.setattr(community_gpu_ci, "CiContext", FakeContext)
     monkeypatch.setattr(community_gpu_ci, "E2ERunner", FakeE2ERunner)
     monkeypatch.setattr(community_gpu_ci, "_install_family_requirements", lambda *_args: None)
+
+    def resolve_checkpoints(plans, _cache_dir):
+        checkpoint_resolution_calls.extend(plan.family for plan in plans)
+        return ()
+
+    monkeypatch.setattr(community_gpu_ci, "_resolve_checkpoint_snapshots", resolve_checkpoints)
 
     def stage_checkpoints(plans, _staged):
         checkpoint_calls.extend(plan.family for plan in plans)
@@ -853,7 +860,10 @@ def test_gpu_run_continues_after_one_family_fails(
         community_gpu_ci.run(tmp_path, env)
 
     assert e2e_calls == expected_families
-    assert checkpoint_calls == (expected_families if staged_families is None else [])
+    assert checkpoint_calls == expected_families
+    assert checkpoint_resolution_calls == (
+        expected_families if staged_families is None else []
+    )
     family_builds = [
         command
         for command in commands
