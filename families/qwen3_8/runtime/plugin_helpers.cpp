@@ -7,6 +7,7 @@
 
 #include <dlfcn.h>
 #include <stdexcept>
+#include <stdlib.h>
 
 namespace trtmc::qwen3_8 {
 
@@ -14,16 +15,28 @@ namespace {
 
 constexpr const char* kNativePluginLibrary = "libtrtmc_qwen3_8_native_plugin.so";
 
+void* open_next_to(const std::string& library) {
+    const auto slash = library.find_last_of('/');
+    const std::string path =
+        (slash == std::string::npos ? std::string() : library.substr(0, slash + 1)) +
+        kNativePluginLibrary;
+    return dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+}
+
 void* open_native_plugin_library() {
     Dl_info info{};
     if (dladdr(reinterpret_cast<void*>(&open_native_plugin_library), &info) != 0 &&
         info.dli_fname != nullptr) {
-        std::string path(info.dli_fname);
-        const auto slash = path.find_last_of('/');
-        path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) +
-               kNativePluginLibrary;
-        if (void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL))
+        if (void* handle = open_next_to(info.dli_fname))
             return handle;
+        // The model library may be a symlink in a directory that holds only some runtime
+        // libraries; the plugin is then next to the real file.
+        if (char* real = realpath(info.dli_fname, nullptr)) {
+            void* handle = open_next_to(real);
+            free(real);
+            if (handle != nullptr)
+                return handle;
+        }
     }
     return dlopen(kNativePluginLibrary, RTLD_NOW | RTLD_GLOBAL);
 }
