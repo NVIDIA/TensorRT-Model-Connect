@@ -111,6 +111,26 @@ def test_model_dir_uses_declared_checkpoint_override(
     assert _model_dir({"hf_id": "unused/example", "hf_revision": "a" * 40}) == tmp_path
 
 
+def test_external_files_directory_does_not_override_manifest_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    snapshot = tmp_path / "pinned-snapshot"
+    monkeypatch.setenv("TRTMC_TIMM_XCIT_EXTERNAL_FILES_DIR", str(tmp_path / "external"))
+    for name in checkpoint_override_names(FAMILY):
+        monkeypatch.delenv(name, raising=False)
+
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=lambda **_kwargs: str(snapshot)),
+    )
+
+    assert _model_dir({"hf_id": "example/xcit", "hf_revision": "a" * 40}) == snapshot
+
+
 def _asset(case: dict) -> Path:
     path = TEST_ROOT / str(case["test_image"])
     assert path.is_file(), f"selected XCiT E2E image is missing: {path}"

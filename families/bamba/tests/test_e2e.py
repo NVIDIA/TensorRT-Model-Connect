@@ -41,6 +41,83 @@ def _selected(config, case_name):
     )
 
 
+def _checkpoint_evidence(model_dir: Path) -> dict[str, object]:
+    override = os.environ.get("TRTMC_BAMBA_MODEL_DIR")
+    staged_value = os.environ.get("TRTMC_GPU_STAGED_CHECKPOINTS")
+    staged_revision = None
+    if staged_value:
+        for entry in json.loads(staged_value):
+            if (
+                entry.get("family") == FAMILY
+                and entry.get("repo_id") == MANIFEST["hf_id"]
+                and Path(entry.get("path", "")).resolve() == model_dir.resolve()
+            ):
+                staged_revision = entry.get("resolved_revision")
+                break
+    if override:
+        source = "local_override"
+        checkpoint_id = None
+        revision = None
+    elif staged_value:
+        source = (
+            "community_staged_hub_snapshot" if staged_revision else "unresolved_staged_snapshot"
+        )
+        checkpoint_id = MANIFEST["hf_id"] if staged_revision else None
+        revision = staged_revision
+    else:
+        source = "manifest_local_snapshot"
+        checkpoint_id = MANIFEST["hf_id"]
+        revision = MANIFEST["hf_revision"]
+    return {
+        "requested_checkpoint_id": MANIFEST["hf_id"],
+        "requested_revision": MANIFEST["hf_revision"],
+        "effective_source": source,
+        "effective_checkpoint_id": checkpoint_id,
+        "effective_revision": revision,
+        "revision_verified": revision == MANIFEST["hf_revision"] and not override,
+    }
+
+
+def test_checkpoint_evidence_marks_local_override_unverified(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRTMC_BAMBA_MODEL_DIR", str(tmp_path))
+    monkeypatch.delenv("TRTMC_GPU_STAGED_CHECKPOINTS", raising=False)
+
+    evidence = _checkpoint_evidence(Path(tmp_path))
+
+    assert evidence == {
+        "requested_checkpoint_id": MANIFEST["hf_id"],
+        "requested_revision": MANIFEST["hf_revision"],
+        "effective_source": "local_override",
+        "effective_checkpoint_id": None,
+        "effective_revision": None,
+        "revision_verified": False,
+    }
+
+
+def test_checkpoint_evidence_uses_matching_staged_revision(monkeypatch, tmp_path):
+    monkeypatch.delenv("TRTMC_BAMBA_MODEL_DIR", raising=False)
+    monkeypatch.setenv(
+        "TRTMC_GPU_STAGED_CHECKPOINTS",
+        json.dumps(
+            [
+                {
+                    "family": FAMILY,
+                    "repo_id": MANIFEST["hf_id"],
+                    "resolved_revision": MANIFEST["hf_revision"],
+                    "path": str(tmp_path),
+                }
+            ]
+        ),
+    )
+
+    evidence = _checkpoint_evidence(Path(tmp_path))
+
+    assert evidence["effective_source"] == "community_staged_hub_snapshot"
+    assert evidence["effective_checkpoint_id"] == MANIFEST["hf_id"]
+    assert evidence["effective_revision"] == MANIFEST["hf_revision"]
+    assert evidence["revision_verified"] is True
+
+
 @pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
@@ -61,15 +138,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_bamba.so").is_file()
     bundle = tmp_path / MANIFEST["bundle"]
-    record_evidence(
-        "inputs",
-        {
-            "case_name": case_name,
-            "checkpoint_id": MANIFEST["hf_id"],
-            "revision": MANIFEST["hf_revision"],
-            "task": MANIFEST["task"],
-        },
-    )
+    record_evidence("inputs", {"case_name": case_name, "task": MANIFEST["task"]})
+    record_evidence("checkpoint", _checkpoint_evidence(Path(model_dir)))
     with evidence_stage("build"):
         build(
             BuildRequest(

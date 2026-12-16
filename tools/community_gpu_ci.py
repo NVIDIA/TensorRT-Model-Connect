@@ -320,6 +320,7 @@ def _checkpoint_environment(
     result = dict(environment)
     for name in checkpoint_override_names(family):
         result.pop(name, None)
+    result.pop(f"TRTMC_{family.upper()}_EXTERNAL_FILES_DIR", None)
     result.update(staged_environment)
     result.pop("HF_TOKEN", None)
     result.pop("HUGGING_FACE_HUB_TOKEN", None)
@@ -390,7 +391,7 @@ def _stage_external_files(plan: FamilyPlan, parent: Path) -> dict[str, str]:
     except Exception:
         shutil.rmtree(root)
         raise
-    return {f"TRTMC_{plan.family.upper()}_MODEL_DIR": str(root)}
+    return {f"TRTMC_{plan.family.upper()}_EXTERNAL_FILES_DIR": str(root)}
 
 
 def _install_family_requirements(context: CiContext, plans: tuple[FamilyPlan, ...]) -> None:

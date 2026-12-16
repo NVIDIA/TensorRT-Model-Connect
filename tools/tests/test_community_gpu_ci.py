@@ -344,6 +344,20 @@ def test_checkpoint_environment_removes_only_the_selected_model_directory() -> N
     assert environment["HF_TOKEN_PATH"] == "/credentialed/token"
 
 
+def test_external_assets_do_not_override_the_staged_checkpoint() -> None:
+    result = community_gpu_ci._checkpoint_environment(
+        "timm_xcit",
+        {
+            "TRTMC_TIMM_XCIT_MODEL_DIR": "/unverified-checkpoint",
+            "TRTMC_TIMM_XCIT_EXTERNAL_FILES_DIR": "/untrusted-assets",
+        },
+        {"TRTMC_TIMM_XCIT_EXTERNAL_FILES_DIR": "/staged-assets"},
+    )
+
+    assert "TRTMC_TIMM_XCIT_MODEL_DIR" not in result
+    assert result["TRTMC_TIMM_XCIT_EXTERNAL_FILES_DIR"] == "/staged-assets"
+
+
 def test_local_checkpoint_override_is_rejected_for_managed_gpu_runs() -> None:
     with pytest.raises(
         community_gpu_ci.CiError,
@@ -720,7 +734,7 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     monkeypatch.setattr(
         community_gpu_ci,
         "_stage_external_files",
-        lambda plan, _parent: {f"TRTMC_{plan.family.upper()}_MODEL_DIR": "/staged"},
+        lambda plan, _parent: {f"TRTMC_{plan.family.upper()}_EXTERNAL_FILES_DIR": "/staged-assets"},
     )
     monkeypatch.setattr(
         community_gpu_ci,
@@ -761,7 +775,8 @@ def test_gpu_run_builds_native_contract_before_family_e2e(
     assert runtime["HF_HUB_OFFLINE"] == "1"
     assert runtime["HF_HUB_CACHE"] == str((tmp_path / "shared-hub-cache").resolve())
     assert staged_families == ["alpha"]
-    assert runtime["TRTMC_ALPHA_MODEL_DIR"] == "/staged"
+    assert "TRTMC_ALPHA_MODEL_DIR" not in runtime
+    assert runtime["TRTMC_ALPHA_EXTERNAL_FILES_DIR"] == "/staged-assets"
 
 
 @pytest.mark.parametrize(
@@ -989,7 +1004,7 @@ def test_external_assets_stage_atomically_without_credentials(
         assert not list(tmp_path.iterdir())
     else:
         env = community_gpu_ci._stage_external_files(plan, tmp_path)
-        directory = Path(env["TRTMC_ALPHA_MODEL_DIR"])
+        directory = Path(env["TRTMC_ALPHA_EXTERNAL_FILES_DIR"])
         assert (directory / "weights/a.bin").read_bytes() == b"checkpoint"
         assert not list(directory.rglob("*.part"))
 
