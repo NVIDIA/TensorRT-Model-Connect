@@ -63,6 +63,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/gemma3n/tests/data/test_img.jpeg`
 - `families/glpn/tests/data/vehicle.jpg`
 - `families/hyperclovax_vision/tests/data/vehicle.jpeg`
+- `families/inkling2_loop/tests/data/test_img.jpeg`
 - `families/internvl/tests/data/test_img.jpeg`
 - `families/kandinsky_imagesr/tests/data/test_img.jpeg`
 - `families/lance/tests/data/test_img.jpeg`
