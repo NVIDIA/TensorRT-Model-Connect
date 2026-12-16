@@ -37,9 +37,14 @@ def test_dynamic_prefill_raises_the_default_cache_to_the_chunk() -> None:
     assert _resolve_lengths(CONTEXT, None, 8192, True) == (8192, 8192)
 
 
-def test_dynamic_prefill_with_a_too_small_explicit_cache_is_an_error() -> None:
-    with pytest.raises(ValueError, match="raise --max-sequence-length"):
-        _resolve_lengths(CONTEXT, 512, None, True)
+def test_dynamic_prefill_default_call_shrinks_to_a_small_explicit_cache() -> None:
+    assert _resolve_lengths(CONTEXT, 512, None, True) == (512, 512)
+    assert _resolve_lengths(CONTEXT, 256, None, True) == (256, 256)
+    assert _resolve_lengths(CONTEXT, 300, None, True) == (300, 256)
+    assert _resolve_lengths(CONTEXT, 40, None, True) == (40, 32)
+
+
+def test_dynamic_prefill_explicit_chunk_above_an_explicit_cache_is_an_error() -> None:
     with pytest.raises(ValueError, match="raise --max-sequence-length"):
         _resolve_lengths(CONTEXT, 2048, 4096, True)
 

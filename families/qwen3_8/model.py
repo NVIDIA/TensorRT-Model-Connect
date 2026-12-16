@@ -44,15 +44,20 @@ def _resolve_lengths(
 
     Without --max-sequence-length the cache is min(checkpoint context, 4096); a dynamic
     prefill engine takes up to prefill_chunk_len tokens in one call, so then the default
-    cache is raised to at least that. An explicit cache that cannot hold one dynamic call
-    is an error, not a silent clamp. An external draft keeps the smaller default of the paired
+    cache is raised to at least that. With an explicit, smaller cache the default call size
+    shrinks to fit it (as _native_prefill_chunk_len does); an explicit
+    --prefill-chunk-len that the cache cannot hold is an error, not a silent clamp. An external draft keeps the smaller default of the paired
     build (`default_cache_len`), which its own limits are checked against.
     """
-    if prefill_chunk_len is None:
+    default_chunk = prefill_chunk_len is None
+    if default_chunk:
         prefill_chunk_len = (
             _DEFAULT_DYNAMIC_PREFILL_MAX_LEN if prefill_dynamic else _DEFAULT_PREFILL_SEQ_LEN)
     if max_sequence_length:
         cache_len = _positive_int(max_sequence_length, "max_sequence_length")
+        if prefill_dynamic and default_chunk and prefill_chunk_len > cache_len >= 2:
+            prefill_chunk_len = ((cache_len // 64) * 64 if cache_len >= 64
+                                 else 1 << (cache_len.bit_length() - 1))
     else:
         cache_len = _positive_int(min(
             max_position_embeddings,
