@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from families.voice_isolator.tests import checkpoint
+from families.voice_isolator.tests import checkpoint, test_e2e
 from families.voice_isolator.tests.checkpoint import resolve_checkpoint
 
 
@@ -23,6 +23,42 @@ def test_local_checkpoint_override_is_not_reported_as_pinned():
 
     assert root == Path("custom-checkpoint")
     assert revision is None
+
+
+def test_managed_staged_checkpoint_beats_external_files_directory(tmp_path, monkeypatch):
+    staged_root = tmp_path / "pinned"
+    staged_root.mkdir()
+    (staged_root / "config.json").write_text("{}")
+    external_root = tmp_path / "external"
+    external_root.mkdir()
+    (external_root / "config.json").write_text("{}")
+    staged = [
+        {
+            "family": "voice_isolator",
+            "repo_id": MANIFEST["hf_id"],
+            "requested_revision": MANIFEST["hf_revision"],
+            "resolved_revision": MANIFEST["hf_revision"],
+            "path": str(staged_root),
+        }
+    ]
+    monkeypatch.setenv("TRTMC_VOICE_ISOLATOR_MODEL_DIR", str(external_root))
+    monkeypatch.setenv("TRTMC_GPU_STAGED_CHECKPOINTS", json.dumps(staged))
+
+    root, revision = test_e2e.checkpoint(tmp_path / "overlays")
+
+    assert root == staged_root
+    assert revision == MANIFEST["hf_revision"]
+
+
+def test_managed_staging_does_not_fall_back_to_external_files_directory(tmp_path, monkeypatch):
+    external_root = tmp_path / "external"
+    external_root.mkdir()
+    (external_root / "config.json").write_text("{}")
+    monkeypatch.setenv("TRTMC_VOICE_ISOLATOR_MODEL_DIR", str(external_root))
+    monkeypatch.setenv("TRTMC_GPU_STAGED_CHECKPOINTS", "[]")
+
+    with pytest.raises(ValueError, match="pinned Voice Isolator checkpoint was not staged"):
+        test_e2e.checkpoint(tmp_path / "overlays")
 
 
 def test_hugging_face_resolution_records_the_requested_immutable_revision():

@@ -13,29 +13,28 @@ def resolve_checkpoint(
     manifest,
     local_override,
     snapshot_download: Callable | None,
-    staged_checkpoints=(),
+    staged_checkpoints=None,
     overlay_root: Path | None = None,
 ):
-    if local_override:
-        root, revision = Path(local_override), None
-    else:
-        root = None
-        revision = None
-        for checkpoint in staged_checkpoints:
-            if (
-                checkpoint.get("family") == "voice_isolator"
-                and checkpoint.get("repo_id") == manifest["hf_id"]
-                and checkpoint.get("requested_revision") == manifest["hf_revision"]
-            ):
-                root = Path(checkpoint["path"])
-                revision = checkpoint["resolved_revision"]
-                break
+    root = None
+    revision = None
+    for checkpoint in staged_checkpoints or ():
+        if (
+            checkpoint.get("family") == "voice_isolator"
+            and checkpoint.get("repo_id") == manifest["hf_id"]
+            and checkpoint.get("requested_revision") == manifest["hf_revision"]
+        ):
+            root = Path(checkpoint["path"])
+            revision = checkpoint["resolved_revision"]
+            break
 
-        if root is None:
-            if snapshot_download is None:
-                raise ValueError("the pinned Voice Isolator checkpoint was not staged")
-            revision = manifest["hf_revision"]
-            root = Path(snapshot_download(manifest["hf_id"], revision=revision, local_files_only=True))
+    if root is None and staged_checkpoints is None and local_override:
+        root = Path(local_override)
+    elif root is None:
+        if snapshot_download is None:
+            raise ValueError("the pinned Voice Isolator checkpoint was not staged")
+        revision = manifest["hf_revision"]
+        root = Path(snapshot_download(manifest["hf_id"], revision=revision, local_files_only=True))
 
     config_source = manifest.get("checkpoint_config")
     if config_source is not None:

@@ -51,17 +51,21 @@ def pytest_generate_tests(metafunc):
 
 
 def checkpoint(overlay_root):
+    staged_metadata = os.environ.get("TRTMC_GPU_STAGED_CHECKPOINTS")
+    if staged_metadata is not None:
+        staged_checkpoints = json.loads(staged_metadata)
+        return resolve_checkpoint(
+            MANIFEST, None, None, staged_checkpoints, overlay_root
+        )
+
     local_override = os.environ.get("TRTMC_VOICE_ISOLATOR_MODEL_DIR")
-    staged_checkpoints = json.loads(os.environ.get("TRTMC_GPU_STAGED_CHECKPOINTS", "[]"))
     if local_override:
         return resolve_checkpoint(
-            MANIFEST, local_override, None, staged_checkpoints, overlay_root
+            MANIFEST, local_override, None, overlay_root=overlay_root
         )
     from huggingface_hub import snapshot_download
 
-    return resolve_checkpoint(
-        MANIFEST, None, snapshot_download, staged_checkpoints, overlay_root
-    )
+    return resolve_checkpoint(MANIFEST, None, snapshot_download, overlay_root=overlay_root)
 
 
 def fixtures(case):
