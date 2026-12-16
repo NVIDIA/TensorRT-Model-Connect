@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
+from torch.nn import functional as F
 
 
 class TextEncoder(torch.nn.Module):
@@ -21,17 +22,42 @@ class TextEncoder(torch.nn.Module):
         return states[:, self.prefix:]
 
 
-class Denoiser(torch.nn.Module):
-    def __init__(self, model, coordinates):
+class DenoiserInput(torch.nn.Module):
+    def __init__(self, model, coordinates, image_tokens):
         super().__init__()
-        self.model = model
-        self.register_buffer("coordinates", coordinates)
+        self.time_embed = model.time_embed
+        self.time_mod_proj = model.time_mod_proj
+        self.text_fusion = model.text_fusion
+        self.txt_in = model.txt_in
+        self.img_in = model.img_in
+        self.image_tokens = image_tokens
+        with torch.inference_mode():
+            cos, sin = model.rotary_emb(coordinates)
+        self.register_buffer("cos", cos)
+        self.register_buffer("sin", sin)
 
     def forward(self, latent, text, timestep, mask):
-        return self.model(
-            hidden_states=latent, encoder_hidden_states=text, timestep=timestep,
-            position_ids=self.coordinates, encoder_attention_mask=mask.bool(), return_dict=False,
-        )[0]
+        time_embedding = self.time_embed(timestep, dtype=latent.dtype)
+        modulation = self.time_mod_proj(F.gelu(time_embedding, approximate="tanh"))
+        text = self.text_fusion(text, attention_mask=mask.bool()[:, None, None, :])
+        hidden = torch.cat((self.txt_in(text), self.img_in(latent)), dim=1)
+        image_mask = mask.new_ones((mask.shape[0], self.image_tokens))
+        attention_mask = torch.cat((mask, image_mask), dim=1)[:, None, None, :]
+        return hidden, time_embedding, modulation, attention_mask, self.cos, self.sin
+
+
+class DenoiserOutput(torch.nn.Module):
+    def __init__(self, model, text_tokens):
+        super().__init__()
+        self.blocks = model.transformer_blocks
+        self.final_layer = model.final_layer
+        self.text_tokens = text_tokens
+
+    def forward(self, hidden, time_embedding, modulation, attention_mask, cos, sin):
+        attention_mask = attention_mask.bool()
+        for block in self.blocks:
+            hidden = block(hidden, modulation, (cos, sin), attention_mask)
+        return self.final_layer(hidden[:, self.text_tokens:], time_embedding)
 
 
 class ImageDecoder(torch.nn.Module):

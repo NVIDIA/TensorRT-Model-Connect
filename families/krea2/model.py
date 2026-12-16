@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the three TensorRT engines of the distilled Krea 2 image pipeline."""
+"""Build the TensorRT engines of the distilled Krea 2 image pipeline."""
 
 import gc
 import json
@@ -12,15 +12,15 @@ import tensorrt as trt
 import torch
 from torch.torch_version import TorchVersion
 
-from .networks import Denoiser, ImageDecoder, TextEncoder
+from .networks import DenoiserInput, DenoiserOutput, ImageDecoder, TextEncoder
 from .plan_stream import PlanWriter
 
 
-def _write_engine(builder, logger, model, inputs, names, output, section, writer, root, *, dynamo):
+def _write_engine(builder, logger, model, inputs, names, outputs, section, writer, root, *, dynamo):
     path = root / (section + ".onnx")
     with torch.inference_mode():
         torch.onnx.export(
-            model.eval(), inputs, str(path), input_names=names, output_names=[output],
+            model.eval(), inputs, str(path), input_names=names, output_names=outputs,
             dynamo=dynamo, opset_version=23 if dynamo else 18, external_data=True,
         )
     if section == "image":
@@ -148,32 +148,48 @@ def build(request, writer):
     coordinates = pipe.prepare_position_ids(length, height // 16, width // 16, torch.device("cpu"))
     logger = trt.Logger(trt.Logger.INFO if request.verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
-    denoiser = Denoiser(pipe.transformer, coordinates)
+    transformer = pipe.transformer
+    hidden_size = transformer.hidden_size
+    head_size = transformer.config.attention_head_dim
+    image_tokens = height * width // 256
+    # Build conditioning and the velocity network separately to keep both
+    # attention regions from being lowered together as one fused graph.
+    start = DenoiserInput(transformer, coordinates, image_tokens)
+    end = DenoiserOutput(transformer, length)
     text = TextEncoder(pipe.text_encoder.language_model, pipe.text_encoder_select_layers, prefix_tokens)
     image = ImageDecoder(pipe.vae)
     metadata = {"prompt_prefix": prefix, "suffix_ids": suffix, "pad_token": pipe.tokenizer.pad_token_id}
-    del pipe
+    del pipe, transformer
     gc.collect()
     writer.set_header(family="krea2", task=request.task, backend=request.backend)
 
     with TemporaryDirectory(prefix="krea2-text-") as path:
         _write_engine(builder, logger, text, (tokens, valid, positions), ["tokens", "valid", "positions"],
-                      "text", "text", writer, Path(path), dynamo=True)
+                      ["text"], "text", writer, Path(path), dynamo=True)
     del text
     gc.collect()
     with TemporaryDirectory(prefix="krea2-denoiser-") as path:
-        packed = torch.zeros((1, height * width // 256, 64), dtype=torch.bfloat16)
+        packed = torch.zeros((1, image_tokens, 64), dtype=torch.bfloat16)
         context = torch.zeros((1, length, 12, 2560), dtype=torch.bfloat16)
         time = torch.zeros(1, dtype=torch.bfloat16)
         mask = valid[:, prefix_tokens:].contiguous()
-        _write_engine(builder, logger, denoiser, (packed, context, time, mask),
-                      ["latent", "text", "time", "mask"], "velocity", "denoiser", writer,
+        conditioning = ["hidden", "time_embedding", "modulation", "attention_mask", "cos", "sin"]
+        _write_engine(builder, logger, start, (packed, context, time, mask),
+                      ["latent", "text", "time", "mask"], conditioning, "denoiser", writer,
                       Path(path), dynamo=True)
-    del denoiser
+        hidden = torch.zeros((1, length + image_tokens, hidden_size), dtype=torch.bfloat16)
+        time_embedding = torch.zeros((1, 1, hidden_size), dtype=torch.bfloat16)
+        modulation = torch.zeros((1, 1, 6 * hidden_size), dtype=torch.bfloat16)
+        attention_mask = torch.ones((1, 1, 1, length + image_tokens), dtype=torch.int32)
+        cos = torch.ones((length + image_tokens, head_size), dtype=torch.float32)
+        sin = torch.zeros_like(cos)
+        _write_engine(builder, logger, end, (hidden, time_embedding, modulation, attention_mask, cos, sin),
+                      conditioning, ["velocity"], "denoiser.core", writer, Path(path), dynamo=True)
+    del start, end
     gc.collect()
     with TemporaryDirectory(prefix="krea2-image-") as path:
         latent = torch.zeros(1, 16, 1, height // 8, width // 8)
-        _write_engine(builder, logger, image, (latent,), ["latents"], "image", "image", writer,
+        _write_engine(builder, logger, image, (latent,), ["latents"], ["image"], "image", writer,
                       Path(path), dynamo=True)
     writer.add_json("runtime.json", metadata)
     writer.add_bytes("tokenizer.json", tokenizer_contents)
