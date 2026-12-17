@@ -54,6 +54,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     assert not loading["missing_keys"]
     assert not loading["mismatched_keys"]
     reference = reference.eval()
+    # Small CPU rounding differences can amplify through the tapped encoder blocks.
+    reference.vision_tower.double()
+    reference.multi_modal_projector.double()
     pixels = np.random.default_rng(497).integers(0, 256, (336, 336, 3), dtype=np.uint8)
     # Prepare all fixtures on the supported single-image canvas.
     with Image.open(Path(__file__).parent / "data/vehicle.jpeg") as photograph:
@@ -84,16 +87,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             timeout=180,
         )
         actual = json.loads(result.stdout)
-        inputs = processor(images=image, return_tensors="pt")
-        assert tuple(inputs["pixel_values"].shape) == (1, 3, 336, 336)
+        pixel_values = processor(images=image, return_tensors="pt")["pixel_values"]
+        assert tuple(pixel_values.shape) == (1, 3, 336, 336)
         with torch.inference_mode():
             expected = (
-                reference.get_image_features(pixel_values=inputs["pixel_values"])
+                reference.get_image_features(pixel_values=pixel_values.double())
                 .pooler_output.reshape(1, 24, 24, 4096)
                 .permute(0, 3, 1, 2)
             )
             expected = [expected]
-        height, width = inputs["pixel_values"].shape[-2:]
+        height, width = pixel_values.shape[-2:]
         assert actual["processed_image_height"] == height
         assert actual["processed_image_width"] == width
         assert len(actual["maps"]) == len(expected) == 1

@@ -24,7 +24,9 @@ identity. Other input sizes and language generation are outside this slice.
 The direct test compares two generated images and a licensed vehicle photograph
 with the independent Transformers 5.2
 `VipLlavaModel.get_image_features` and the published processor at
-`atol=0.001`, `rtol=0.0001`. CPU tests compare native preprocessing.
+`atol=0.001`, `rtol=0.0001`. The CPU reference uses FP64 for the vision tower
+and projector to reduce rounding drift across hosts. CPU tests compare native
+preprocessing.
 The builder reads only vision/projector tensors from the indexed shards.
 
 After configuring the repository's native build, build the VIP-LLaVA plugin
