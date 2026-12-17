@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 from functools import cache
 from pathlib import Path
+import shutil
 import sysconfig
 from typing import Any
 
@@ -22,6 +23,9 @@ class _ByokUnavailableError(FileNotFoundError):
 
 def _search_roots() -> list[Path]:
     roots = list(cmake_prefixes())
+    trtmc_bin = shutil.which("trtmc")
+    if trtmc_bin:
+        roots.append(Path(trtmc_bin).parent)
     roots.append(Path(byok.__file__).resolve().parent / "bin")
     platlib = sysconfig.get_path("platlib")
     if platlib:
@@ -35,11 +39,12 @@ def _resolve_libraries() -> tuple[Path, Path]:
             family = directory / "libtrtmc_model_minicpm_ocr.so"
             if not family.is_file():
                 continue
+            staged_family = family.absolute()
             resolved_family = family.resolve()
             for candidate_dir in (directory, resolved_family.parent):
                 bridge = candidate_dir / "libtrtmc_byok_tvm_ffi.so"
                 if bridge.is_file():
-                    return resolved_family, bridge.resolve()
+                    return staged_family, bridge.resolve()
             raise _ByokUnavailableError(
                 f"Selected MiniCPM-OCR runtime at {directory} was built without "
                 "libtrtmc_byok_tvm_ffi.so"
@@ -58,7 +63,12 @@ def _runtime_root() -> Path:
 
 @cache
 def _libraries(family: Path, bridge: Path) -> tuple[ctypes.CDLL, Path]:
-    library = ctypes.CDLL(str(family), mode=ctypes.RTLD_LOCAL)
+    try:
+        library = ctypes.CDLL(str(family), mode=ctypes.RTLD_LOCAL)
+    except OSError as load_error:
+        raise _ByokUnavailableError(
+            f"Could not load MiniCPM-OCR native library at {family}: {load_error}"
+        ) from load_error
     has_gdn = getattr(library, "trtmc_minicpm_ocr_has_gdn_kernels", None)
     if has_gdn is not None:
         has_gdn.argtypes = []
@@ -67,7 +77,11 @@ def _libraries(family: Path, bridge: Path) -> tuple[ctypes.CDLL, Path]:
             raise _ByokUnavailableError(
                 f"MiniCPM-OCR native library at {family} was built without TVM-FFI BYOK GDN kernels"
             )
-    initialize = library.trtmc_minicpm_ocr_initialize_gdn_kernels
+    initialize = getattr(library, "trtmc_minicpm_ocr_initialize_gdn_kernels", None)
+    if initialize is None:
+        raise _ByokUnavailableError(
+            f"MiniCPM-OCR native library at {family} does not export TVM-FFI BYOK GDN kernels"
+        )
     initialize.argtypes = []
     initialize.restype = ctypes.c_char_p
     error = initialize()

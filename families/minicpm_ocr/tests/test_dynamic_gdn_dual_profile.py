@@ -421,9 +421,11 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
     def run_sequence(chunks: list[int]) -> tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]:
         ctx_p = engine.create_execution_context()
         ctx_d = engine.create_execution_context()
-        ctx_p.set_optimization_profile_async(0, stream.cuda_stream)
-        ctx_d.set_optimization_profile_async(1, stream.cuda_stream)
+        assert ctx_p.set_optimization_profile_async(0, stream.cuda_stream)
+        assert ctx_d.set_optimization_profile_async(1, stream.cuda_stream)
         stream.synchronize()
+        assert ctx_p.active_optimization_profile == 0
+        assert ctx_d.active_optimization_profile == 1
 
         conv_s = torch.zeros((conv_dim, d_conv), device="cuda", dtype=torch_work)
         conv_p = torch.empty_like(conv_s)
