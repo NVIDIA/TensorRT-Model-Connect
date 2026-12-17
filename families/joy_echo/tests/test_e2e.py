@@ -122,6 +122,8 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     inputs = tmp_path / "input.json"
     inputs.write_text(json.dumps({key: case[key] for key in ("prompt", "seed")}))
     native, reference = tmp_path / "native.json", tmp_path / "reference.npz"
+    native_video = native.with_name(f"{native.name}.video.f32")
+    native_audio = native.with_name(f"{native.name}.audio.f32")
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
@@ -152,6 +154,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             check=True,
             timeout=3600,
         )
+        record_evidence("native", {"output": native, "video": native_video, "audio": native_audio})
     with evidence_stage("reference"):
         interpreter = os.environ.get("TRTMC_JOY_ECHO_REFERENCE_PYTHON")
         if not interpreter:
@@ -176,6 +179,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             check=True,
             timeout=1800,
         )
+        record_evidence("reference", {"output": reference, "source_revision": REFERENCE["revision"]})
     info = json.loads(native.read_text())
     assert info == {
         "height": 256,
@@ -188,8 +192,8 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         "audio_values": 34560,
         "audio_start_seconds": 0.0,
     }
-    actual_video = np.fromfile(str(native) + ".video.f32", dtype=np.float32).reshape(9, 256, 256, 3)
-    actual_audio = np.fromfile(str(native) + ".audio.f32", dtype=np.float32).reshape(17280, 2)
+    actual_video = np.fromfile(native_video, dtype=np.float32).reshape(9, 256, 256, 3)
+    actual_audio = np.fromfile(native_audio, dtype=np.float32).reshape(17280, 2)
     with np.load(reference) as arrays:
         expected_video, expected_audio = arrays["video"], arrays["audio"]
     assert expected_video.shape == actual_video.shape and expected_audio.shape == actual_audio.shape
@@ -229,5 +233,3 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             <= MANIFEST["audio_thresholds"]["max_absolute_error"]
         )
         assert snr >= MANIFEST["audio_thresholds"]["minimum_snr_db"]
-    record_evidence("native", {"output": str(native)})
-    record_evidence("reference", {"output": str(reference), "source_revision": REFERENCE["revision"]})
