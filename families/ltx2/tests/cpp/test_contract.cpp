@@ -7,6 +7,7 @@
 
 #include <future>
 #include <set>
+#include <unistd.h>
 
 int main() {
     std::vector<float> sigmas;
@@ -76,6 +77,7 @@ int main() {
         std::ifstream tensor(run.path() / "value.i32", std::ios::binary);
         tensor.read(reinterpret_cast<char*>(&value), sizeof(value));
         if (!tensor || metadata.at("status") != "complete" ||
+            metadata.at("process_id") != ::getpid() ||
             metadata.at("request").at("writer") != value || !ids.insert(value).second)
             throw std::runtime_error("concurrent trace contents were mixed");
     }

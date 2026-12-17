@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unistd.h>
 #include <vector>
 
 namespace trtmc::ltx2 {
@@ -38,6 +39,7 @@ class Trace {
         metadata_ = {
             {"schema_version", 1},
             {"family", "ltx2"},
+            {"process_id", ::getpid()},
             {"status", "running"},
             {"endianness", *reinterpret_cast<const unsigned char*>(&one) == 1 ? "little" : "big"},
             {"tensors", nlohmann::json::object()}};

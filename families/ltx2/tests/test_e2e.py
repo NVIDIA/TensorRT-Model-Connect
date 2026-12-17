@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -127,7 +128,7 @@ def _reference(model_dir, manifest, case, output, trace_dir):
     subprocess.run(command, check=True)
 
 
-def _record_audio_trace(role, trace_dir, suffix):
+def _record_audio_trace(role, trace_dir, suffix, staged_dir=None):
     names = (
         "negative_audio_context",
         "positive_audio_context",
@@ -137,7 +138,50 @@ def _record_audio_trace(role, trace_dir, suffix):
         "first_audio_latents",
         "final_audio_latents",
     )
-    record_evidence(role, {name: trace_dir / f"{name}{suffix}" for name in names})
+    paths = {name: trace_dir / f"{name}{suffix}" for name in names}
+    if staged_dir is not None:
+        staged_dir.mkdir(exist_ok=True)
+        paths = {
+            name: Path(shutil.copyfile(path, staged_dir / path.name))
+            for name, path in paths.items()
+            if path.is_file() and not path.is_symlink()
+        }
+    record_evidence(role, paths)
+
+
+def _run_native_sdk(command, tmp_path, collect_trace):
+    env = os.environ.copy() if collect_trace else None
+    trace_root = (
+        env.setdefault("TRTMC_LTX2_TRACE_DIR", str(tmp_path / "native-trace"))
+        if env is not None
+        else ""
+    )
+    if not trace_root:
+        subprocess.run(command, env=env, check=True)
+        return
+
+    trace_root = Path(trace_root)
+    existing = set(trace_root.glob("run-*"))
+    with subprocess.Popen(command, env=env) as process:
+        subprocess.CompletedProcess(command, process.wait()).check_returncode()
+        pid = process.pid
+
+    for run_dir in sorted(set(trace_root.glob("run-*")) - existing):
+        if run_dir.is_symlink():
+            continue
+        try:
+            trace = json.loads((run_dir / "trace.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(trace, dict)
+            and trace.get("process_id") == pid
+            and trace.get("status") == "complete"
+        ):
+            _record_audio_trace(
+                "native_audio_trace", run_dir, ".f32", tmp_path / "native-audio-evidence"
+            )
+            return
 
 
 def test_direct_e2e(case_name, tmp_path):
@@ -240,16 +284,7 @@ def test_direct_e2e(case_name, tmp_path):
             str(case["seed"]),
         ]
         record_evidence("native_command", command)
-        native_trace = tmp_path / "native-trace"
-        native_env = None
-        if collect_trace:
-            native_env = os.environ.copy()
-            native_env.setdefault("TRTMC_LTX2_TRACE_DIR", str(native_trace))
-        subprocess.run(command, env=native_env, check=True)
-        if collect_trace:
-            for run_dir in sorted(native_trace.glob("run-*")):
-                if (run_dir / "final_audio_latents.f32").is_file():
-                    _record_audio_trace("native_audio_trace", run_dir, ".f32")
+        _run_native_sdk(command, tmp_path, collect_trace)
         # C and C++ exercise the same public Task from independently compiled consumers.
         subprocess.run(
             [
