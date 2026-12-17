@@ -88,6 +88,57 @@ class FixedTimestepEmbedding(nn.Module):
         return self.modulation[index], self.embedding[index]
 
 
+def preserve_bf16_elementwise_rounding(path):
+    """Retain the joint graph's separate PyTorch BF16 arithmetic boundaries."""
+    import onnx
+    from onnx import TensorProto, helper
+
+    # The joint weights stay in their external files. Shape inference only
+    # supplies the tensor types needed to select the BF16 arithmetic.
+    model = onnx.load(path, load_external_data=False)
+    typed = onnx.shape_inference.infer_shapes(model)
+    bf16 = {
+        value.name
+        for value in (*typed.graph.value_info, *typed.graph.output)
+        if value.type.tensor_type.elem_type == TensorProto.BFLOAT16
+    }
+    products = {node.output[0] for node in model.graph.node if node.op_type == "MatMul"}
+    nodes = []
+    for node in model.graph.node:
+        if node.op_type not in ("Add", "Mul") or node.output[0] not in bf16:
+            nodes.append(node)
+            continue
+        # PyTorch applies the bias inside its linear projection, so keep
+        # MatMul and its bias available for TensorRT to lower together.
+        if node.op_type == "Add" and products.intersection(node.input):
+            nodes.append(node)
+            continue
+        # A BF16 multiply and add can fuse into one rounding in TensorRT.
+        # Compute each operation in FP32 and round its result separately.
+        output = node.output[0]
+        name = node.name or output
+        for i, operand in enumerate(node.input):
+            promoted = f"{name}_operand_{i}_fp32"
+            nodes.append(
+                helper.make_node("Cast", [operand], [promoted], name=promoted, to=TensorProto.FLOAT)
+            )
+            node.input[i] = promoted
+        node.output[0] = f"{output}_fp32"
+        nodes.append(node)
+        nodes.append(
+            helper.make_node(
+                "Cast",
+                [node.output[0]],
+                [output],
+                name=f"{name}_round_bf16",
+                to=TensorProto.BFLOAT16,
+            )
+        )
+    del model.graph.node[:]
+    model.graph.node.extend(nodes)
+    onnx.save(model, path)
+
+
 def _rotary(x, values):
     cos, sin = values
     batch, heads, length, half = cos.shape
@@ -247,7 +298,9 @@ class JointGraph(nn.Module):
                 ("av_cross_attn_video_a2v_gate", timesteps * gate_scale),
                 ("av_cross_attn_audio_v2a_gate", timesteps * gate_scale),
             ):
-                setattr(model, name, FixedTimestepEmbedding(getattr(model, name), times, batch_size))
+                setattr(
+                    model, name, FixedTimestepEmbedding(getattr(model, name), times, batch_size)
+                )
         self.model = prepare_export(model)
         self.frames, self.height, self.width = frames, height, width
         self.audio_tokens = audio_tokens

@@ -9,7 +9,17 @@ from pathlib import Path
 import tempfile
 
 
-def _write_engine(writer, name, module, inputs, input_names, output_names, verbose):
+def _write_engine(
+    writer,
+    name,
+    module,
+    inputs,
+    input_names,
+    output_names,
+    verbose,
+    *,
+    round_bf16_elementwise=False,
+):
     import torch
     import tensorrt as trt
 
@@ -32,6 +42,10 @@ def _write_engine(writer, name, module, inputs, input_names, output_names, verbo
                 external_data=True,
                 do_constant_folding=True,
             )
+        if round_bf16_elementwise:
+            from .export import preserve_bf16_elementwise_rounding
+
+            preserve_bf16_elementwise_rounding(path)
         builder = trt.Builder(logger)
         network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
         parser = trt.OnnxParser(network, logger)
@@ -259,4 +273,5 @@ def build(request, writer):
         ],
         ["video_velocity", "audio_velocity"],
         request.verbose,
+        round_bf16_elementwise=True,
     )
