@@ -219,6 +219,7 @@ def write_language_decoder(
 
     resolved_byok_gdn = gdn_kernels_available() if use_byok_gdn is None else bool(use_byok_gdn)
     use_dual_profile = chunk > 1
+    full_attn_chunk = min(chunk, 16)
     _build_and_write_plan(
         writer, "embed.plan", chunk, _embed, dual_profile=use_dual_profile, verbose=verbose
     )
@@ -241,8 +242,10 @@ def write_language_decoder(
 
     hist_lin = config.linear_conv_kernel_dim - 1
     for layer_idx in range(config.num_hidden_layers):
+        is_linear = config.layer_types[layer_idx] == "linear_attention"
+        layer_chunk = chunk if is_linear else full_attn_chunk
 
-        def _layer(g: TrtGraph, rows, idx: int = layer_idx):
+        def _layer(g: TrtGraph, rows, idx: int = layer_idx, max_rows: int = layer_chunk):
             state: dict[str, trt.ITensor] = {}
             if idx + 1 in config.ple_layer_ids:
                 state["lexical_embeddings"] = rows("lexical_embeddings", bf16, config.ple_embed_dim)
@@ -281,7 +284,7 @@ def write_language_decoder(
                 checkpoint,
                 config,
                 idx,
-                chunk,
+                max_rows,
                 use_byok_gdn=resolved_byok_gdn,
             )
 
@@ -290,7 +293,9 @@ def write_language_decoder(
             f"layer.{layer_idx}.plan",
             chunk,
             _layer,
-            dual_profile=use_dual_profile,
+            max_rows_override=None if is_linear else full_attn_chunk,
+            opt_rows_override=None if is_linear else 1,
+            dual_profile=use_dual_profile if is_linear else False,
             verbose=verbose,
         )
         write_layer_experts(checkpoint, writer, layer_idx, config)
@@ -322,6 +327,7 @@ def write_language_decoder(
             "ple_conv_state_len": config.ple_conv_state_len,
             "ngram_eos": config.ngram_eos_token_id,
             "max_chunk": chunk,
+            "full_attention_max_chunk": full_attn_chunk,
             "dual_profile": use_dual_profile,
             "byok_gdn": resolved_byok_gdn,
             "capacity": capacity,

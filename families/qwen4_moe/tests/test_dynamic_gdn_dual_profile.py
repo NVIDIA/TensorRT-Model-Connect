@@ -96,6 +96,18 @@ def _torch_gdn_reference(
     )
 
 
+_TRT_LOGGER = None
+
+
+def _trt_logger():
+    global _TRT_LOGGER
+    if _TRT_LOGGER is None:
+        import tensorrt as trt
+
+        _TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
+    return _TRT_LOGGER
+
+
 def _build_byok_engine(
     *,
     k_heads: int,
@@ -115,7 +127,7 @@ def _build_byok_engine(
     conv_dim = 2 * k_heads * k_dim + val_total
     hist_len = kernel_size - 1
 
-    logger = trt.Logger(trt.Logger.WARNING)
+    logger = _trt_logger()
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
 
@@ -426,6 +438,39 @@ def test_byok_gdn_extreme_values_stay_finite():
     assert np.isfinite(got["new_state"]).all()
     assert np.isfinite(got["new_history"].astype(np.float32)).all()
 
+    # Nonzero initial state with zeroed qkv/history (disabled rank-1 update) verifies that
+    # large positive a=100, A_log=-5 preserves the exact stable softplus decay (~0.51)
+    # rather than overflowing softplus to inf and collapsing state to zero.
+    init_state = np.ones((v_heads, k_dim, v_dim), dtype=np.float32) * np.array(
+        [1.5, 2.0, 3.0, 4.0], dtype=np.float32
+    )[:, None, None]
+    decay_feeds = {
+        "qkv": np.zeros((1, conv_dim), dtype=ml_dtypes.bfloat16),
+        "z": np.zeros((1, val_total), dtype=np.float32),
+        "a_proj": np.array([[-100.0, 100.0, 0.0, 2.5]], dtype=np.float32),
+        "b_raw": np.zeros((1, v_heads), dtype=np.float32),
+        "history": np.zeros((kernel_size - 1, conv_dim), dtype=ml_dtypes.bfloat16),
+        "conv_w": np.zeros((conv_dim, kernel_size), dtype=np.float32),
+        "neg_exp_a": neg_exp_a,
+        "dt_bias": np.zeros((v_heads,), dtype=np.float32),
+        "norm_w": np.ones((v_dim,), dtype=np.float32),
+        "state": init_state,
+    }
+    for prof_idx in (0, 1):
+        decay_got = _run_engine(engine, decay_feeds, profile_idx=prof_idx)
+        assert np.isfinite(decay_got["new_state"]).all()
+        expected_decays = np.array(
+            [
+                1.0,
+                float(np.exp(-np.exp(-5.0) * 100.0)),
+                0.5,
+                float(np.exp(-np.exp(2.0) * np.log1p(np.exp(2.5)))),
+            ],
+            dtype=np.float32,
+        )
+        expected_state = init_state * expected_decays[:, None, None]
+        np.testing.assert_allclose(decay_got["new_state"], expected_state, rtol=1e-4, atol=1e-4)
+
     # Wide head (512) with 9e17 BF16 values overflows FP32 sum-of-squares unless
     # rescaling threshold scales with 1 / sqrt(dim).
     wide_dim = 512
@@ -459,6 +504,21 @@ def test_byok_gdn_extreme_values_stay_finite():
     assert float(np.abs(wide_out).min()) > 0.1
     assert np.isfinite(wide_got["new_state"]).all()
     assert float(np.abs(wide_got["new_state"]).max()) > 1e10
+
+    # Wide head (512) with 9e17 pre-norm output directly exercises RMSNorm's scaled rescaling
+    # guard (safe_v_limit = 1e18 / sqrt(v_dim) ~ 4.4e16): unit Q on a 9e17 state produces
+    # pre-norm y ~ 9e17 per channel, which would overflow FP32 sum-of-squares without rescaling.
+    rms_qkv = np.zeros((1, wide_conv_dim), dtype=np.float32)
+    rms_qkv[:, :wide_dim] = 1.0
+    rms_feeds = {
+        **wide_feeds,
+        "qkv": rms_qkv.astype(ml_dtypes.bfloat16),
+        "state": np.full((1, wide_dim, wide_dim), 9e17, dtype=np.float32),
+    }
+    rms_got = _run_engine(wide_engine, rms_feeds, profile_idx=1)
+    rms_out = rms_got["out"].astype(np.float32)
+    assert np.isfinite(rms_out).all()
+    np.testing.assert_allclose(rms_out, 0.5, rtol=5e-2, atol=5e-2)
 
 
 @covers_variant(precision="bf16")
@@ -531,14 +591,14 @@ def test_qwen4_moe_bundle_uses_dynamic_chunk_and_dual_profile(tmp_path):
     assert layout["dual_profile"] is True
     assert layout["byok_gdn"] is True
     assert layout["max_chunk"] == 127
+    assert layout["full_attention_max_chunk"] == 16
 
-    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    runtime = trt.Runtime(_trt_logger())
     for stage, dyn_input in (
         ("embed.plan", "ids"),
         ("expert.plan", "tokens"),
         ("combine.plan", "skip"),
         ("layer.0.plan", "hyper"),
-        ("layer.3.plan", "hyper"),
     ):
         engine = runtime.deserialize_cuda_engine(writer.sections[stage])
         assert engine is not None
@@ -547,6 +607,14 @@ def test_qwen4_moe_bundle_uses_dynamic_chunk_and_dual_profile(tmp_path):
         assert p0_min[0] == 1 and p0_max[0] == 127
         p1_min, p1_opt, p1_max = engine.get_tensor_profile_shape(dyn_input, 1)
         assert p1_min[0] == 1 and p1_opt[0] == 1 and p1_max[0] == 1
+
+    # Memory-heavy sparse full-attention layers keep one profile bounded to 16 rows so TRT
+    # never allocates duplicate prefill-sized activation contexts per sparse layer.
+    full_engine = runtime.deserialize_cuda_engine(writer.sections["layer.3.plan"])
+    assert full_engine is not None
+    assert full_engine.num_optimization_profiles == 1
+    f_min, f_opt, f_max = full_engine.get_tensor_profile_shape("hyper", 0)
+    assert f_min[0] == 1 and f_opt[0] == 1 and f_max[0] == 16
 
     head_engine = runtime.deserialize_cuda_engine(writer.sections["head.plan"])
     assert head_engine is not None
@@ -615,3 +683,28 @@ def test_qwen4_moe_full_attention_only_bundle_does_not_probe_gdn(tmp_path, monke
     qwen4_model.build(req, _DummyWriter())
     assert probed == []
     assert seen_byok == [False]
+
+
+def test_qwen4_moe_discovers_libraries_beside_cli_prefix(tmp_path, monkeypatch):
+    from families.qwen4_moe import native_kernels
+
+    prefix = tmp_path / "opt_trtmc"
+    bin_dir = prefix / "bin"
+    lib_dir = prefix / "lib"
+    bin_dir.mkdir(parents=True)
+    lib_dir.mkdir(parents=True)
+    cli = bin_dir / "trtmc"
+    cli.write_text("", encoding="utf-8")
+    family_lib = lib_dir / "libtrtmc_model_qwen4_moe.so"
+    bridge_lib = lib_dir / "libtrtmc_byok_tvm_ffi.so"
+    family_lib.write_bytes(b"")
+    bridge_lib.write_bytes(b"")
+
+    monkeypatch.setattr(native_kernels, "cmake_prefixes", lambda: [])
+    monkeypatch.setattr(native_kernels.byok, "__file__", str(tmp_path / "pkg" / "byok.py"))
+    monkeypatch.setattr(native_kernels.shutil, "which", lambda _name: str(cli))
+    monkeypatch.setattr(native_kernels.sysconfig, "get_path", lambda _name: None)
+
+    got_family, got_bridge = native_kernels._resolve_libraries()
+    assert got_family == family_lib
+    assert got_bridge == bridge_lib

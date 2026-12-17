@@ -101,6 +101,7 @@ struct NativeDecoder::Impl {
     ReadRows read_rows;
     std::int32_t capacity{0};
     std::int32_t chunk{0};
+    std::int32_t full_attn_chunk{0};
     std::int32_t vocab{0};
     std::int32_t hidden{0};
     std::int32_t hc_count{0};
@@ -171,6 +172,9 @@ struct NativeDecoder::Impl {
         if (capacity % compress_ratio != 0)
             throw std::invalid_argument("Qwen4-MoE capacity must be divisible by compress_ratio");
         chunk = require_int32(layout, "max_chunk", 1, capacity);
+        full_attn_chunk = layout.contains("full_attention_max_chunk")
+                              ? require_int32(layout, "full_attention_max_chunk", 1, chunk)
+                              : chunk;
         if (layout.contains("dual_profile")) {
             const auto& dp = layout.at("dual_profile");
             if (!dp.is_boolean())
@@ -247,9 +251,9 @@ struct NativeDecoder::Impl {
             return m;
         };
 
-        auto load_stage = [&](const std::string& name) {
+        auto load_stage = [&](const std::string& name, bool use_dual) {
             DualStage stage;
-            if (!dual_profile) {
+            if (!use_dual) {
                 stage.prefill = load_mod(name);
                 return stage;
             }
@@ -324,7 +328,7 @@ struct NativeDecoder::Impl {
             }
         };
 
-        embed = load_stage("embed");
+        embed = load_stage("embed", dual_profile);
         check_stage_io(embed, "embed", "ids", DType::kInt32, {-1}, true, {chunk});
         check_stage_io(embed, "embed", "media_mask", DType::kInt32, {-1, 1}, true, {chunk, 1});
         check_stage_io(embed, "embed", "media_vectors", DType::kBFloat16, {-1, hidden}, true,
@@ -335,7 +339,7 @@ struct NativeDecoder::Impl {
         check_io(*head, "head", "hyper", DType::kBFloat16, {-1, hc_hidden}, true, {1, hc_hidden});
         check_io(*head, "head", "logits", DType::kFloat32, {-1, vocab}, false);
 
-        expert = load_stage("expert");
+        expert = load_stage("expert", dual_profile);
         check_stage_io(expert, "expert", "tokens", DType::kBFloat16, {-1, hidden}, true,
                        {chunk, hidden});
         check_stage_io(expert, "expert", "gate_up_proj", DType::kBFloat16,
@@ -344,7 +348,7 @@ struct NativeDecoder::Impl {
                        {hidden, expert_geom.moe_intermediate_size}, true);
         check_stage_io(expert, "expert", "result", DType::kBFloat16, {-1, hidden}, false);
 
-        combine = load_stage("combine");
+        combine = load_stage("combine", dual_profile);
         check_stage_io(combine, "combine", "skip", DType::kBFloat16, {-1, hc_hidden}, true,
                        {chunk, hc_hidden});
         check_stage_io(combine, "combine", "inject", DType::kBFloat16, {-1, hc_count}, true,
@@ -365,9 +369,13 @@ struct NativeDecoder::Impl {
         layers.reserve(kinds.size());
         for (std::size_t i = 0; i < kinds.size(); ++i) {
             const std::string lname = "layer." + std::to_string(i);
-            auto mod = load_stage(lname);
+            const bool is_linear = kinds[i] == "linear_attention";
+            const std::int32_t layer_chunk = is_linear ? chunk : full_attn_chunk;
+            // Sparse full-attention layers keep a single profile with a bounded chunk so TRT
+            // never allocates duplicate prefill-sized activation contexts for the QSA gathers.
+            auto mod = load_stage(lname, is_linear && dual_profile);
             check_stage_io(mod, lname, "hyper", DType::kBFloat16, {-1, hc_hidden}, true,
-                           {chunk, hc_hidden});
+                           {layer_chunk, hc_hidden});
             check_stage_io(mod, lname, "skip", DType::kBFloat16, {-1, hc_hidden}, false);
             check_stage_io(mod, lname, "tokens", DType::kBFloat16, {-1, hidden}, false);
             check_stage_io(mod, lname, "selected", DType::kInt32,
@@ -378,12 +386,12 @@ struct NativeDecoder::Impl {
             check_stage_io(mod, lname, "inject", DType::kBFloat16, {-1, hc_count}, false);
 
             Cache c;
-            if (kinds[i] == "linear_attention") {
+            if (is_linear) {
                 c.emplace("history", make_zeros(DType::kBFloat16, {lin_conv_hist, lin_conv_dim}));
                 c.emplace("state",
                           make_zeros(DType::kFloat32, {lin_v_heads, lin_k_dim, lin_v_dim}));
             } else {
-                check_stage_io(mod, lname, "position", DType::kInt32, {-1}, true, {chunk});
+                check_stage_io(mod, lname, "position", DType::kInt32, {-1}, true, {layer_chunk});
                 check_stage_io(mod, lname, "rotary", DType::kFloat32, {capacity, rotary_dim}, true);
                 c.emplace("key", make_zeros(DType::kBFloat16, {capacity, kv_heads, head_dim}));
                 c.emplace("value", make_zeros(DType::kBFloat16, {capacity, kv_heads, head_dim}));
@@ -391,7 +399,7 @@ struct NativeDecoder::Impl {
             }
             if (static_cast<std::int32_t>(i) == ple_layer_idx) {
                 check_stage_io(mod, lname, "lexical_embeddings", DType::kBFloat16,
-                               {-1, ple_embed_dim}, true, {chunk, ple_embed_dim});
+                               {-1, ple_embed_dim}, true, {layer_chunk, ple_embed_dim});
                 c.emplace("lexical_history",
                           make_zeros(DType::kBFloat16, {ple_conv_state_len, hc_hidden}));
             }
@@ -408,6 +416,141 @@ struct NativeDecoder::Impl {
             caches.push_back(std::move(c));
             layers.push_back(std::move(mod));
         }
+    }
+
+    std::pair<SavedTensor, Cache> run_layer_slice(std::size_t layer_idx, Tensor hyper,
+                                                  const std::int32_t* pos_ptr,
+                                                  const std::uint16_t* lex_ptr,
+                                                  Cache& layer_cache) {
+        const std::int64_t rows = hyper.shape[0];
+        TensorMap inputs{{"hyper", hyper}};
+        if (static_cast<std::int32_t>(layer_idx) == ple_layer_idx) {
+            inputs.emplace("lexical_embeddings", Tensor{const_cast<std::uint16_t*>(lex_ptr),
+                                                        {rows, ple_embed_dim},
+                                                        DType::kBFloat16});
+        }
+        if (kinds[layer_idx] == "full_attention") {
+            inputs.emplace("position",
+                           Tensor{const_cast<std::int32_t*>(pos_ptr), {rows}, DType::kInt32});
+            inputs.emplace("rotary",
+                           Tensor{rotary.data(), {capacity, rotary_dim}, DType::kFloat32});
+        }
+        for (auto& [name, saved] : layer_cache)
+            inputs.emplace(name, saved.view());
+
+        const auto routed = layers[layer_idx].select(rows).forward(inputs);
+        auto expert_out = run_experts(
+            *expert.prefill, expert_geom, routed.at("tokens"), routed.at("selected"),
+            [&](std::int32_t expert_id) {
+                return read("expert." + std::to_string(layer_idx) + "." +
+                            std::to_string(expert_id) + ".bin");
+            },
+            expert.decode.get());
+
+        const TensorMap combine_in{
+            {"skip", routed.at("skip")},
+            {"shared", routed.at("shared")},
+            {"inject", routed.at("inject")},
+            {"weights", routed.at("weights")},
+            {"experts", Tensor{expert_out.data(),
+                               {rows, expert_geom.num_experts_per_tok, hidden},
+                               DType::kBFloat16}}};
+        const auto combined = combine.select(rows).forward(combine_in);
+        auto out_hyper =
+            save_checked(combined.at("hyper_out"), DType::kBFloat16, {rows, hc_hidden});
+
+        Cache delta;
+        for (const auto& [name, prev] : layer_cache) {
+            if (name == "key" || name == "value" || name == "index_key") {
+                auto delta_shape = prev.shape;
+                delta_shape[0] = rows;
+                delta.emplace(name,
+                              save_checked(routed.at("new_" + name), prev.dtype, delta_shape));
+            } else {
+                delta.emplace(name, save_checked(routed.at("new_" + name), prev.dtype, prev.shape));
+            }
+        }
+        return {std::move(out_hyper), std::move(delta)};
+    }
+
+    std::pair<SavedTensor, Cache> run_layer_subchunked(std::size_t layer_idx,
+                                                       const SavedTensor& working,
+                                                       const std::vector<std::int32_t>& slots,
+                                                       const std::vector<std::uint16_t>& lex_rows) {
+        const std::int64_t n = working.shape[0];
+        const std::size_t hc_row_bytes =
+            static_cast<std::size_t>(hc_hidden) * sizeof(std::uint16_t);
+        auto& layer_cache = caches[layer_idx];
+        const auto base_row = static_cast<std::size_t>(used);
+        const auto rows_u = static_cast<std::size_t>(n);
+        Cache saved_slice;
+        Cache layer_next;
+        for (const auto& [name, prev] : layer_cache) {
+            if (name == "key" || name == "value" || name == "index_key") {
+                const std::size_t row_bytes =
+                    prev.bytes.size() / static_cast<std::size_t>(capacity);
+                auto slice_shape = prev.shape;
+                slice_shape[0] = n;
+                SavedTensor backup{std::vector<char>(rows_u * row_bytes), slice_shape, prev.dtype};
+                std::memcpy(backup.bytes.data(), prev.bytes.data() + base_row * row_bytes,
+                            backup.bytes.size());
+                saved_slice.emplace(name, std::move(backup));
+                layer_next.emplace(name, make_zeros(prev.dtype, std::move(slice_shape)));
+            } else {
+                saved_slice.emplace(name, prev);
+            }
+        }
+        struct RollbackGuard {
+            Cache& target;
+            Cache& backup;
+            std::size_t start_row;
+            std::int32_t cap;
+            ~RollbackGuard() {
+                for (auto& [name, saved] : backup) {
+                    auto& dst = target.at(name);
+                    if (name == "key" || name == "value" || name == "index_key") {
+                        const std::size_t row_bytes =
+                            dst.bytes.size() / static_cast<std::size_t>(cap);
+                        std::memcpy(dst.bytes.data() + start_row * row_bytes, saved.bytes.data(),
+                                    saved.bytes.size());
+                    } else {
+                        dst = std::move(saved);
+                    }
+                }
+            }
+        } rollback{layer_cache, saved_slice, base_row, capacity};
+
+        SavedTensor working_out = make_zeros(DType::kBFloat16, {n, hc_hidden});
+        for (std::int64_t off = 0; off < n; off += full_attn_chunk) {
+            const std::int64_t sub = std::min<std::int64_t>(full_attn_chunk, n - off);
+            const auto off_u = static_cast<std::size_t>(off);
+            Tensor sub_hyper{const_cast<char*>(working.bytes.data()) + off_u * hc_row_bytes,
+                             {sub, hc_hidden},
+                             DType::kBFloat16};
+            const std::uint16_t* lex_ptr =
+                lex_rows.empty()
+                    ? nullptr
+                    : lex_rows.data() + off_u * static_cast<std::size_t>(ple_embed_dim);
+            auto [sub_out, sub_delta] =
+                run_layer_slice(layer_idx, sub_hyper, slots.data() + off, lex_ptr, layer_cache);
+            std::memcpy(working_out.bytes.data() + off_u * hc_row_bytes, sub_out.bytes.data(),
+                        sub_out.bytes.size());
+            for (auto& [name, next_tensor] : sub_delta) {
+                auto& work_dst = layer_cache.at(name);
+                if (name == "key" || name == "value" || name == "index_key") {
+                    const std::size_t row_bytes =
+                        work_dst.bytes.size() / static_cast<std::size_t>(capacity);
+                    std::memcpy(work_dst.bytes.data() + (base_row + off_u) * row_bytes,
+                                next_tensor.bytes.data(), next_tensor.bytes.size());
+                    std::memcpy(layer_next.at(name).bytes.data() + off_u * row_bytes,
+                                next_tensor.bytes.data(), next_tensor.bytes.size());
+                } else {
+                    work_dst = next_tensor;
+                    layer_next[name] = std::move(next_tensor);
+                }
+            }
+        }
+        return {std::move(working_out), std::move(layer_next)};
     }
 };
 
@@ -502,52 +645,18 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
     std::vector<Cache> next_caches;
     next_caches.reserve(d.layers.size());
     for (std::size_t i = 0; i < d.layers.size(); ++i) {
-        TensorMap inputs{{"hyper", working.view()}};
-        if (static_cast<std::int32_t>(i) == d.ple_layer_idx) {
-            inputs.emplace("lexical_embeddings",
-                           Tensor{lexical_rows.data(), {n, d.ple_embed_dim}, DType::kBFloat16});
+        if (d.kinds[i] == "full_attention" && n > d.full_attn_chunk) {
+            auto [next_working, layer_next] =
+                d.run_layer_subchunked(i, working, slots, lexical_rows);
+            working = std::move(next_working);
+            next_caches.push_back(std::move(layer_next));
+        } else {
+            const std::uint16_t* lex_ptr = lexical_rows.empty() ? nullptr : lexical_rows.data();
+            auto [next_working, layer_next] =
+                d.run_layer_slice(i, working.view(), slots.data(), lex_ptr, d.caches[i]);
+            working = std::move(next_working);
+            next_caches.push_back(std::move(layer_next));
         }
-        if (d.kinds[i] == "full_attention") {
-            inputs.emplace("position", Tensor{slots.data(), {n}, DType::kInt32});
-            inputs.emplace("rotary",
-                           Tensor{d.rotary.data(), {d.capacity, d.rotary_dim}, DType::kFloat32});
-        }
-        for (auto& [name, saved] : d.caches[i])
-            inputs.emplace(name, saved.view());
-
-        const auto routed = d.layers[i].select(n).forward(inputs);
-        auto expert_out = run_experts(
-            *d.expert.prefill, d.expert_geom, routed.at("tokens"), routed.at("selected"),
-            [&](std::int32_t expert_id) {
-                return d.read("expert." + std::to_string(i) + "." + std::to_string(expert_id) +
-                              ".bin");
-            },
-            d.expert.decode.get());
-
-        const TensorMap combine_in{
-            {"skip", routed.at("skip")},
-            {"shared", routed.at("shared")},
-            {"inject", routed.at("inject")},
-            {"weights", routed.at("weights")},
-            {"experts", Tensor{expert_out.data(),
-                               {n, d.expert_geom.num_experts_per_tok, d.hidden},
-                               DType::kBFloat16}}};
-        const auto combined = d.combine.select(n).forward(combine_in);
-        working = save_checked(combined.at("hyper_out"), DType::kBFloat16, {n, d.hc_hidden});
-
-        Cache layer_next;
-        for (const auto& [name, prev] : d.caches[i]) {
-            if (name == "key" || name == "value" || name == "index_key") {
-                auto delta_shape = prev.shape;
-                delta_shape[0] = n;
-                layer_next.emplace(name,
-                                   save_checked(routed.at("new_" + name), prev.dtype, delta_shape));
-            } else {
-                layer_next.emplace(name,
-                                   save_checked(routed.at("new_" + name), prev.dtype, prev.shape));
-            }
-        }
-        next_caches.push_back(std::move(layer_next));
     }
 
     std::vector<float> result;

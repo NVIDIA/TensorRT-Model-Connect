@@ -5,6 +5,7 @@
 
 #include "families/qwen4_moe/runtime/gdn_kernels.h"
 
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -611,12 +612,23 @@ cudaError_t launch_gdn_forward(const GdnForwardParams& params, cudaStream_t stre
         return cudaErrorInvalidValue;
     }
 
+    const std::int64_t val_total_64 =
+        static_cast<std::int64_t>(params.v_heads) * static_cast<std::int64_t>(params.v_dim);
+    const std::int64_t qk_total_64 =
+        2LL * static_cast<std::int64_t>(params.k_heads) * static_cast<std::int64_t>(params.k_dim);
+    if (val_total_64 > INT_MAX || qk_total_64 > INT_MAX - val_total_64 ||
+        static_cast<std::int64_t>(params.seq_len) * static_cast<std::int64_t>(params.v_heads) >
+            INT_MAX) {
+        return cudaErrorInvalidValue;
+    }
     const int hist_len = params.kernel_size - 1;
-    const int conv_dim = 2 * params.k_heads * params.k_dim + params.v_heads * params.v_dim;
-
+    const int conv_dim = static_cast<int>(qk_total_64 + val_total_64);
     const std::size_t hist_elems =
         static_cast<std::size_t>(hist_len) * static_cast<std::size_t>(conv_dim);
-    const int hist_blocks = static_cast<int>((hist_elems + 255U) / 256U);
+    const std::size_t hist_blocks_u = (hist_elems + 255U) / 256U;
+    if (hist_blocks_u > static_cast<std::size_t>(INT_MAX))
+        return cudaErrorInvalidValue;
+    const int hist_blocks = static_cast<int>(hist_blocks_u);
     gdn_update_history_kernel<<<hist_blocks, 256, 0, stream>>>(
         params.history, params.qkv, params.new_history, params.seq_len, hist_len, conv_dim);
     cudaError_t status = cudaGetLastError();
