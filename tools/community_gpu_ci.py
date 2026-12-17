@@ -100,7 +100,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
     checkpoint_config_files: set[tuple[str, str | None, str]] = set()
     dependency_snapshots: set[tuple[str, str | None]] = set()
     external_files: dict[str, str] = {}
-    stage_reference_source = False
+    isolated_reference = False
     manifests = sorted((root / "tests/manifests").glob("*.json"))
     for path in manifests:
         try:
@@ -141,7 +141,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                         raise ValueError("checkpoint_config requires a safe safetensors_file")
                     checkpoint_config_files.add((repo_id, revision, config_file))
             if selected_cases:
-                stage_reference_source |= manifest.get("stage_reference_source") is True
+                isolated_reference |= manifest.get("reference_environment") == "isolated"
                 dependencies = manifest.get("hf_dependencies", [])
                 if not isinstance(dependencies, list):
                     raise ValueError("hf_dependencies must be a list")
@@ -203,7 +203,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
             sorted(checkpoint_config_files, key=lambda item: (item[0], item[1] or "", item[2]))
         ),
         dependencies=tuple(sorted(dependency_snapshots, key=lambda item: (item[0], item[1] or ""))),
-        stage_reference_source=stage_reference_source,
+        stage_reference_source=isolated_reference and (root / "tests/reference-source.json").is_file(),
     )
 
 

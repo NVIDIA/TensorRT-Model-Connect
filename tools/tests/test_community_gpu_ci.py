@@ -71,7 +71,7 @@ def test_gpu_plan_rejects_malformed_or_inconsistent_selection(
 
 def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> None:
     """The runner passes explicit case names and immutable checkpoint inputs."""
-    _family(
+    root = _family(
         tmp_path,
         "alpha",
         [
@@ -80,7 +80,7 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
                 "hf_id": "example/alpha",
                 "hf_revision": "a" * 40,
                 "hf_dependencies": [{"repo_id": "example/reference", "revision": "b" * 40}],
-                "stage_reference_source": True,
+                "reference_environment": "isolated",
                 "testcases": [
                     {"name": "alpha-smoke", "premerge": True},
                     {"name": "alpha-nightly", "premerge": False},
@@ -91,6 +91,9 @@ def test_family_plan_selects_only_explicit_premerge_cases(tmp_path: Path) -> Non
                 "testcases": [{"name": "alpha-local", "premerge": True}],
             },
         ],
+    )
+    (root / "tests/reference-source.json").write_text(
+        json.dumps({"repository": "example/publisher", "revision": "c" * 40})
     )
 
     plan = community_gpu_ci.family_plan(tmp_path, "alpha")
