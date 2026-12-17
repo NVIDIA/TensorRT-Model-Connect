@@ -64,7 +64,7 @@ def _reference_gdn_forward(
 
     for t in range(seq_len):
         conv_state = np.concatenate([conv_state[:, 1:], qkv[t : t + 1].astype(np.float64).T], axis=1)
-        conv_out = (conv_state * cw).sum(axis=1) + cb
+        conv_out = ((conv_state * cw).sum(axis=1) + cb).astype(qkv.dtype).astype(np.float64)
         qkv_act = _silu(conv_out).astype(qkv.dtype).astype(np.float64)
 
         q = qkv_act[:qk_dim].reshape(num_kv_heads, head_dim)
@@ -459,6 +459,58 @@ def test_byok_gdn_low_norm_and_fp16_conv_silu_rounding(seq_len):
     np.testing.assert_allclose(got["present_ssm"], want_ssm, rtol=1e-3, atol=2e-3)
     np.testing.assert_allclose(got["out"], want_out, rtol=1e-3, atol=2e-3)
 
+    # Pre-SiLU FP16 conv rounding: acc = -2^-12 * 1126*2^-22 = -6.554e-8 rounds to -2^-24 in
+    # FP16, whose SiLU (-2.98023215e-8) rounds to exact 0.0 in FP16; omitting pre-SiLU rounding
+    # yields silu(-6.554e-8) = -3.277e-8 -> -2^-24 != 0, producing nonzero Q and output.
+    pre_w = np.zeros((conv_dim, d_conv), dtype=np.float16)
+    pre_w[:, -1] = np.float16(1126.0 * (2.0**-22))
+    pre_qkv = np.zeros((seq_len, conv_dim), dtype=np.float16)
+    pre_qkv[:, :qk_dim] = np.float16(-(2.0**-12))
+    pre_inputs = {
+        **inputs,
+        "qkv": pre_qkv,
+        "conv_w": pre_w,
+        "ssm_state": np.full((num_heads, head_dim, head_dim), 1.0, dtype=np.float32),
+    }
+    pre_got = _run_engine(engine, pre_inputs, ["out", "present_conv", "present_ssm"])
+    assert float(np.abs(pre_got["out"]).max()) == 0.0
+
+    # Mixed-magnitude decay within a 32-token chunk must not suffer FP32 prefix subtraction
+    # cancellation (large initial decay followed by small subsequent decays).
+    if seq_len == 35:
+        qkv_dec = np.zeros((32, conv_dim), dtype=np.float16)
+        qkv_dec[0, qk_dim:] = np.float16(1.0)
+        a_dec = np.full((32, num_heads), -12.0, dtype=np.float16)
+        a_dec[0, :] = np.float16(128.0)
+        dec_inputs = {
+            **inputs,
+            "qkv": qkv_dec,
+            "z": np.ones((32, d_inner), dtype=np.float16),
+            "a_raw": a_dec,
+            "b_raw": np.zeros((32, num_heads), dtype=np.float16),
+            "A": np.full((num_heads,), -128.0, dtype=np.float32),
+            "ssm_state": np.zeros((num_heads, head_dim, head_dim), dtype=np.float32),
+        }
+        dec_got = _run_engine(engine, dec_inputs, ["out", "present_conv", "present_ssm"])
+        _, _, want_dec_ssm = _reference_gdn_forward(
+            dec_inputs["qkv"],
+            dec_inputs["z"],
+            dec_inputs["a_raw"],
+            dec_inputs["b_raw"],
+            dec_inputs["conv_state"],
+            dec_inputs["conv_w"],
+            dec_inputs["conv_bias"],
+            dec_inputs["A"],
+            dec_inputs["dt_bias"],
+            dec_inputs["norm_w"],
+            dec_inputs["ssm_state"],
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            eps=1e-6,
+        )
+        np.testing.assert_allclose(dec_got["present_ssm"], want_dec_ssm, rtol=1e-3, atol=1e-4)
+
 
 def _tiny_gptq(rng, k: int, n: int):
     from families.qwen3_5_moe.quantization import gptq_projection
@@ -556,10 +608,10 @@ def _make_tiny_hybrid_model(rng):
         "layer.1.w_k": (rng.standard_normal((hidden, kv_size)) * 0.05).astype(np.float16),
         "layer.1.w_v": (rng.standard_normal((hidden, kv_size)) * 0.05).astype(np.float16),
         "layer.1.w_o": (rng.standard_normal((attn_size, hidden)) * 0.05).astype(np.float16),
-        "layer.1.w_gate": (rng.standard_normal((hidden, attn_size)) * 0.05).astype(np.float16),
         "layer.1.q_norm": np.ones(head_dim, dtype=np.float32),
         "layer.1.k_norm": np.ones(head_dim, dtype=np.float32),
         "layer.1.moe": _tiny_moe_weights(rng, hidden, 128, 4, 2),
+        "layer.1.w_gate_attn": (rng.standard_normal((hidden, attn_size)) * 0.05).astype(np.float16),
     }
     return cfg, w, max_cache
 
@@ -669,3 +721,102 @@ def test_tiny_split_engine_exceeds_64_rows_and_matches_token_by_token():
     # Layer-1 input_norm/k_norm amplify tiny FP16 dense-vs-sparse W4A16 MoE rounding on small synthetic vectors.
     np.testing.assert_allclose(prefill_out["present_k_0"], ck[:prompt_len], rtol=5e-2, atol=8e-2)
     np.testing.assert_allclose(prefill_out["present_v_0"], cv[:prompt_len], rtol=5e-2, atol=8e-2)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_trt_l2_norm_matches_sqrt_sum_sq_plus_eps_on_low_norm() -> None:
+    """Fallback TRT add_l2_norm matches BYOK x / sqrt(sum(x^2) + eps) on tiny-norm inputs."""
+    torch = pytest.importorskip("torch")
+    trt = pytest.importorskip("tensorrt")
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from families.qwen3_5_moe import graph_ops
+
+    logger = trt.Logger(trt.Logger.ERROR)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    inp = network.add_input("x", trt.float32, (1, 16))
+    out = graph_ops.add_l2_norm(network, inp, reduce_axis=1, eps=1e-6, dtype=np.float32)
+    out.name = "y"
+    network.mark_output(out)
+    cfg = builder.create_builder_config()
+    cfg.clear_flag(trt.BuilderFlag.TF32)
+    plan = builder.build_serialized_network(network, cfg)
+    assert plan is not None
+    engine = trt.Runtime(logger).deserialize_cuda_engine(plan)
+    assert engine is not None
+
+    x = np.zeros((1, 16), dtype=np.float32)
+    x[0, 0] = 1e-4
+    got = _run_engine(engine, {"x": x}, ["y"])["y"]
+    want = x / np.sqrt(np.sum(x * x, axis=-1, keepdims=True) + 1e-6)
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+    assert abs(float(got[0, 0]) - 0.09950372) < 1e-4
+
+
+def test_native_kernels_discovers_cli_prefix_and_distinguishes_bridge_vs_init(
+    tmp_path, monkeypatch
+) -> None:
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    prefix = tmp_path / "opt_trtmc"
+    bin_dir = prefix / "bin"
+    lib_dir = prefix / "lib"
+    bin_dir.mkdir(parents=True)
+    lib_dir.mkdir(parents=True)
+    cli = bin_dir / "trtmc"
+    cli.write_text("", encoding="utf-8")
+    family_lib = lib_dir / "libtrtmc_model_qwen3_5_moe.so"
+    bridge_lib = lib_dir / "libtrtmc_byok_tvm_ffi.so"
+    family_lib.write_bytes(b"")
+    bridge_lib.write_bytes(b"")
+
+    monkeypatch.setattr(native_kernels, "cmake_prefixes", lambda: [])
+    monkeypatch.setattr(native_kernels.byok, "__file__", str(tmp_path / "pkg" / "byok.py"))
+    monkeypatch.setattr(native_kernels.shutil, "which", lambda _name: str(cli))
+    monkeypatch.setattr(native_kernels.sysconfig, "get_path", lambda _name: None)
+
+    got_family, got_bridge = native_kernels._resolve_libraries()
+    assert got_family == family_lib
+    assert got_bridge == bridge_lib
+
+    # Missing bridge transitive dependency (e.g. libtvm_ffi.so) -> unavailable (fallback).
+    native_kernels._libraries.cache_clear()
+    monkeypatch.setattr(native_kernels, "_resolve_libraries", lambda: (family_lib, bridge_lib))
+
+    def _cdll_bridge_oserror(path, mode=None):
+        if Path(path) == bridge_lib:
+            raise OSError("libtvm_ffi.so: cannot open shared object file")
+        return SimpleNamespace(
+            trtmc_qwen3_5_moe_has_gdn_kernels=lambda: 1,
+            trtmc_qwen3_5_moe_initialize_gdn_kernels=lambda: None,
+            trtmc_qwen3_5_moe_gdn_workspace_bytes=object(),
+            __tvm_ffi_qwen3_5_moe_gdn_forward=object(),
+        )
+
+    monkeypatch.setattr(native_kernels.ctypes, "CDLL", _cdll_bridge_oserror)
+    assert native_kernels.gdn_kernels_available() is False
+
+    # Actual kernel-registration failure after bridge loads -> still hard RuntimeError.
+    native_kernels._libraries.cache_clear()
+
+    def _cdll_init_error(path, mode=None):
+        if Path(path) == bridge_lib:
+            return SimpleNamespace(
+                trtmc_load_byok_kernel=object(),
+                TVMFFIEnvGetStream=object(),
+                TVMFFIErrorSetRaisedFromCStr=object(),
+            )
+        return SimpleNamespace(
+            trtmc_qwen3_5_moe_has_gdn_kernels=lambda: 1,
+            trtmc_qwen3_5_moe_initialize_gdn_kernels=lambda: b"kernel registration failed",
+            trtmc_qwen3_5_moe_gdn_workspace_bytes=object(),
+            __tvm_ffi_qwen3_5_moe_gdn_forward=object(),
+        )
+
+    monkeypatch.setattr(native_kernels.ctypes, "CDLL", _cdll_init_error)
+    with pytest.raises(RuntimeError, match="kernel registration failed"):
+        native_kernels.gdn_kernels_available()
+    native_kernels._libraries.cache_clear()

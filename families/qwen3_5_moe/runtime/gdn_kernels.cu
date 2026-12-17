@@ -133,7 +133,8 @@ gdn_conv_step_kernel(const ActT* __restrict__ qkv, const ActT* __restrict__ conv
     const ActT newest = qkv[ch];
     present_conv[row + static_cast<std::size_t>(d_conv - 1)] = newest;
     acc += to_float(newest) * to_float(conv_w[row + static_cast<std::size_t>(d_conv - 1)]);
-    qkv_act[ch] = to_float(from_float<ActT>(silu_f(acc)));
+    const float conv_out = to_float(from_float<ActT>(acc));
+    qkv_act[ch] = to_float(from_float<ActT>(silu_f(conv_out)));
 }
 
 template <typename ActT>
@@ -406,8 +407,9 @@ gdn_conv_prefill_kernel(const ActT* __restrict__ qkv, const ActT* __restrict__ c
                 cached_w ? w_reg[j] : to_float(conv_w[w_row + static_cast<std::size_t>(j)]);
             acc += to_float(sample) * wj;
         }
+        const float conv_out = to_float(from_float<ActT>(acc));
         qkv_act[static_cast<std::size_t>(t) * conv_dim + ch] =
-            to_float(from_float<ActT>(silu_f(acc)));
+            to_float(from_float<ActT>(silu_f(conv_out)));
     }
 }
 
@@ -435,23 +437,13 @@ __global__ void gdn_prep_chunk_kernel(const float* __restrict__ qkv_act,
     const int32_t qk_dim = num_kv_heads * head_dim;
     const float q_scale = rsqrtf(static_cast<float>(head_dim));
 
-    __shared__ float s_g[kChunk];
-
     if (tid < len) {
         const int32_t t = t0 + tid;
         const std::size_t row = static_cast<std::size_t>(t) * num_heads + h;
-        s_g[tid] = A[h] * softplus_f(to_float(a_raw[row]) + dt_bias[h]);
+        ws_gcum[static_cast<std::size_t>(h) * seq_len + t] =
+            A[h] * softplus_f(to_float(a_raw[row]) + dt_bias[h]);
         ws_beta[static_cast<std::size_t>(h) * seq_len + t] =
             to_float(from_float<ActT>(sigmoid_f(to_float(b_raw[row]))));
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        float acc = 0.0f;
-        for (int32_t i = 0; i < len; ++i) {
-            acc += s_g[i];
-            ws_gcum[static_cast<std::size_t>(h) * seq_len + (t0 + i)] = acc;
-        }
     }
 
     const int32_t warp = tid >> 5;
@@ -544,7 +536,10 @@ __global__ void gdn_intra_chunk_kernel(const float* __restrict__ ws_q,
         float a_val = 0.0f;
         float qk_val = 0.0f;
         if (i < len && j <= i) {
-            const float decay = expf(s_g[i] - s_g[j]);
+            double log_decay = 0.0;
+            for (int32_t m = j + 1; m <= i; ++m)
+                log_decay += static_cast<double>(s_g[m]);
+            const float decay = static_cast<float>(exp(log_decay));
             const float* q_i = s_q + static_cast<std::size_t>(i) * head_dim;
             const float* k_i = s_k + static_cast<std::size_t>(i) * head_dim;
             const float* k_j = s_k + static_cast<std::size_t>(j) * head_dim;
@@ -578,12 +573,22 @@ __global__ void gdn_intra_chunk_kernel(const float* __restrict__ ws_q,
         }
     }
 
+    double g_prefix = 0.0;
+    if (tid < len) {
+        for (int32_t m = 0; m <= tid; ++m)
+            g_prefix += static_cast<double>(s_g[m]);
+    }
+    __syncthreads();
+    if (tid < len)
+        s_g[tid] = static_cast<float>(exp(g_prefix));
+    __syncthreads();
+
     // Reuse s_q for v_scaled and scale s_k in place to k_scaled while column inverse completes.
     // Wait for step 1 reads of s_q/s_k (already complete above) before overwriting.
     for (int32_t idx = tid; idx < chunk_elems; idx += static_cast<int32_t>(blockDim.x)) {
         const int32_t j = idx / head_dim;
         const float bj = s_beta[j];
-        s_k[idx] = s_k[idx] * (bj * expf(s_g[j]));
+        s_k[idx] = s_k[idx] * (bj * s_g[j]);
         s_q[idx] = u_chunk[idx] * bj;
     }
     __syncthreads();
@@ -666,9 +671,20 @@ gdn_inter_chunk_kernel(const float* __restrict__ ws_q, const float* __restrict__
             s_mat[idx] = w_chunk[idx];
         __syncthreads();
 
-        const float g_last = s_gcum[len - 1];
-        if (tid < len)
-            s_kdecay[tid] = expf(g_last - s_gcum[tid]);
+        double g_prefix = 0.0;
+        double g_suffix = 0.0;
+        if (tid < len) {
+            for (int32_t m = 0; m <= tid; ++m)
+                g_prefix += static_cast<double>(s_gcum[m]);
+            for (int32_t m = tid + 1; m < len; ++m)
+                g_suffix += static_cast<double>(s_gcum[m]);
+        }
+        __syncthreads();
+        if (tid < len) {
+            s_gcum[tid] = static_cast<float>(exp(g_prefix));
+            s_kdecay[tid] = static_cast<float>(exp(g_suffix));
+        }
+        __syncthreads();
 
         // Step A: v_new = U - W @ S (from SMEM s_mat and s_state).
         const int32_t chunk_v_elems = len * v_tile;
@@ -709,7 +725,7 @@ gdn_inter_chunk_kernel(const float* __restrict__ ws_q, const float* __restrict__
                 for (int32_t j = 0; j <= i; ++j)
                     intra += qk_row[j] * s_vnew[j * v_tile + vl];
                 out_raw[static_cast<std::size_t>(t0 + i) * d_inner +
-                        static_cast<std::size_t>(h) * head_dim + vg] = expf(s_gcum[i]) * qs + intra;
+                        static_cast<std::size_t>(h) * head_dim + vg] = s_gcum[i] * qs + intra;
             }
         }
         __syncthreads();
@@ -722,7 +738,7 @@ gdn_inter_chunk_kernel(const float* __restrict__ ws_q, const float* __restrict__
         __syncthreads();
 
         // Step C: S = exp(g_last) * S + (K_dec)^T @ v_new.
-        const float decay_last = expf(g_last);
+        const float decay_last = s_gcum[len - 1];
         for (int32_t idx = tid; idx < state_elems; idx += static_cast<int32_t>(blockDim.x)) {
             const int32_t k = idx / v_tile;
             const int32_t vl = idx % v_tile;

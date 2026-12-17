@@ -250,6 +250,9 @@ void gdn_forward(const DLTensor& qkv, const DLTensor& z, const DLTensor& a_raw,
                                       &A, &dt_bias, &norm_w, &ssm_state_in})
             require_separate(*writable, *input);
     }
+    for (const DLTensor* input : {&qkv, &z, &a_raw, &b_raw, &conv_state_in, &conv_w, &conv_bias, &A,
+                                  &dt_bias, &norm_w, &ssm_state_in})
+        require_separate(workspace, *input);
     require_separate(out, present_conv);
     require_separate(out, present_ssm);
     require_separate(present_conv, present_ssm);
