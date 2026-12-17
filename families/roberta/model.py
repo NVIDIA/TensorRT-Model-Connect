@@ -50,20 +50,20 @@ def _detect_prefix(readers) -> str:
 
 
 class _TorchReader:
-    """Tensor-only reader for the original Data2VecText PyTorch checkpoint."""
+    """Tensor-only reader for original PyTorch encoder checkpoints."""
 
     def __init__(self, path: Path):
         import torch
         from packaging.version import Version
 
         if Version(torch.__version__) < Version("2.10"):
-            raise RuntimeError("Data2VecText .bin checkpoints require PyTorch 2.10 or newer")
+            raise RuntimeError("RoBERTa .bin checkpoints require PyTorch 2.10 or newer")
         self.state = torch.load(path, map_location="cpu", weights_only=True)
         if not isinstance(self.state, dict) or not all(
             isinstance(key, str) and isinstance(value, torch.Tensor)
             for key, value in self.state.items()
         ):
-            raise ValueError("Data2VecText checkpoint must be a tensor state dictionary")
+            raise ValueError("RoBERTa checkpoint must be a tensor state dictionary")
 
     def keys(self):
         return self.state.keys()
@@ -73,7 +73,7 @@ class _TorchReader:
 
 
 def _checkpoint_readers(model_dir: Path, config: ModelConfig):
-    if (config.model_type == "data2vec-text"
+    if (config.model_type in {"data2vec-text", "xlm-roberta"}
             and not (model_dir / "model.safetensors").is_file()
             and not (model_dir / "model.safetensors.index.json").is_file()
             and (model_dir / "pytorch_model.bin").is_file()):
