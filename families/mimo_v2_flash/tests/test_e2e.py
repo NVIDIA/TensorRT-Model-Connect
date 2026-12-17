@@ -181,26 +181,18 @@ def adapt_reference_key_projections(model):
 def reference(root, case):
     import torch
     import transformers
-    from transformers import AutoConfig, AutoTokenizer, FineGrainedFP8Config, MiMoV2FlashForCausalLM
+    from transformers import AutoTokenizer
+
+    from families.mimo_v2_flash.tests.reference import load_reference_checkpoint
 
     assert transformers.__version__ == MANIFEST["transformers_version"]
     torch.set_num_threads(8)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    config = AutoConfig.from_pretrained(root, local_files_only=True, trust_remote_code=False)
-    quantization = FineGrainedFP8Config.from_dict(config.quantization_config)
-    # The published head is BF16 and has no scale tensor. Keep that original
-    # storage instead of allowing the loader to invent an FP8 head scale.
-    quantization.modules_to_not_convert = list(quantization.modules_to_not_convert) + ["lm_head"]
-    model, info = MiMoV2FlashForCausalLM.from_pretrained(
+    model, info = load_reference_checkpoint(
         root,
-        dtype=torch.bfloat16,
-        local_files_only=True,
-        output_loading_info=True,
-        attn_implementation="eager",
         device_map="auto",
         max_memory={0: "140GiB", "cpu": "170GiB"},
-        quantization_config=quantization,
         offload_buffers=True,
     )
     assert all(
@@ -210,6 +202,7 @@ def reference(root, case):
     assert model.model.layers[0].self_attn.q_proj.weight.dtype == torch.float8_e4m3fn
     assert model.model.layers[1].mlp.experts.gate_up_proj.dtype == torch.float8_e4m3fn
     assert model.lm_head.weight.dtype == torch.bfloat16
+    assert model.model.layers[1].mlp.gate.weight.dtype == torch.float32
     assert model.model.layers[1].mlp.gate.e_score_correction_bias.dtype == torch.float32
     adapt_reference_key_projections(model)
     model.eval()

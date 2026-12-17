@@ -11,9 +11,8 @@ Install this directory's requirements in the builder and reference environment.
 Cache the manifest-pinned version 4 snapshot of
 `kernels-community/finegrained-fp8` before running offline. The test registers
 the local kernel for Transformers 5.19.0's built-in MiMo reference. Its loader
-keeps `lm_head` unquantized because the published checkpoint stores that head in
-BF16 without an FP8 scale tensor. MTP weights are outside this greedy decoder's
-scope.
+keeps the published FP32 router weights and the unquantized BF16 vocabulary
+head. MTP weights are outside this greedy decoder's scope.
 
 ```bash
 trtmc build /path/to/MiMo-V2-Flash -o mimo-v2-flash.bundle --precision bf16

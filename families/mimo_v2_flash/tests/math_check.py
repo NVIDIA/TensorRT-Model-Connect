@@ -94,9 +94,9 @@ def miniature_checkpoint(root):
         model = MiMoV2FlashForCausalLM(config).eval()
     finally:
         torch.set_default_dtype(previous)
-    model.model.layers[1].mlp.gate.e_score_correction_bias = torch.linspace(
-        -0.02, 0.03, 4, dtype=torch.float32
-    )
+    router = model.model.layers[1].mlp.gate
+    router.weight = torch.nn.Parameter(router.weight.detach().float() + 0.0000123)
+    router.e_score_correction_bias = torch.linspace(-0.02, 0.03, 4, dtype=torch.float32)
     raw = {}
     for key, value in model.state_dict().items():
         if ".experts." in key:
@@ -148,8 +148,9 @@ def miniature_checkpoint(root):
 
 
 def check_math():
-    from transformers import AutoConfig, FineGrainedFP8Config, MiMoV2FlashForCausalLM
     from transformers.integrations.finegrained_fp8 import FP8Experts, FP8Linear
+
+    from families.mimo_v2_flash.tests.reference import load_reference_checkpoint
 
     torch.manual_seed(391)
     torch.set_num_threads(8)
@@ -157,27 +158,17 @@ def check_math():
     with tempfile.TemporaryDirectory(prefix="mimo-fp8-math-") as folder:
         root = Path(folder)
         c, weights = miniature_checkpoint(root)
-        config = AutoConfig.from_pretrained(root, local_files_only=True)
-        quantization = FineGrainedFP8Config.from_dict(config.quantization_config)
-        quantization.modules_to_not_convert = list(quantization.modules_to_not_convert) + [
-            "lm_head"
-        ]
-        model, info = MiMoV2FlashForCausalLM.from_pretrained(
-            root,
-            dtype=torch.bfloat16,
-            device_map="cuda",
-            local_files_only=True,
-            attn_implementation="eager",
-            output_loading_info=True,
-            quantization_config=quantization,
-        )
+        model, info = load_reference_checkpoint(root, device_map="cuda")
     assert all(
         not info.get(key)
         for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")
     ), info
     assert isinstance(model.model.layers[0].self_attn.q_proj, FP8Linear)
     assert isinstance(model.model.layers[1].mlp.experts, FP8Experts)
-    assert model.model.layers[1].mlp.gate.e_score_correction_bias.dtype == torch.float32
+    router = model.model.layers[1].mlp.gate
+    assert router.weight.dtype == torch.float32
+    np.testing.assert_array_equal(numpy(router.weight), weights["model.layers.1.mlp.gate.weight"])
+    assert router.e_score_correction_bias.dtype == torch.float32
     for sliding, kind in ((False, "full_attention"), (True, "sliding_attention")):
         np.testing.assert_array_equal(
             frequencies(c, sliding), numpy(getattr(model.model.rotary_emb, kind + "_inv_freq"))
