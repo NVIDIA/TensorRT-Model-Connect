@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import numpy as np
 import pytest
 from tensorrt_model_connect import BuildRequest, build
@@ -85,11 +86,12 @@ def bundle(checkpoint, tmp_path_factory):
     return target
 
 
-@pytest.fixture
-def reference(checkpoint):
+def run_reference(checkpoint, case_name, output_path):
     import torch
     from diffusers import NucleusMoEImagePipeline
 
+    case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
+    torch.use_deterministic_algorithms(True)
     torch.set_float32_matmul_precision("highest")
     torch.backends.cudnn.allow_tf32 = False
     pipeline = NucleusMoEImagePipeline.from_pretrained(
@@ -97,12 +99,25 @@ def reference(checkpoint):
     )
     pipeline.set_progress_bar_config(disable=True)
     pipeline.enable_model_cpu_offload()
-    yield pipeline
-    del pipeline
-    import gc
-
-    gc.collect()
-    torch.cuda.empty_cache()
+    with torch.inference_mode():
+        pixels = pipeline(
+            case["prompt"],
+            height=512,
+            width=512,
+            num_inference_steps=case["num_steps"],
+            guidance_scale=case["guidance_scale"],
+            latents=pipeline._pack_latents(
+                torch.from_numpy(initial_noise(case["seed"])).cuda(),
+                1,
+                16,
+                64,
+                64,
+                pipeline.transformer.config.patch_size,
+            ),
+            max_sequence_length=256,
+            output_type="np",
+        ).images[0]
+    np.save(output_path, pixels, allow_pickle=False)
 
 
 @pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
@@ -131,7 +146,10 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     with evidence_stage("native"):
         subprocess.run(
             [
-                str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_nucleus_image_sdk_cpp"),
+                str(
+                    Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime)
+                    / "test_nucleus_image_sdk_cpp"
+                ),
                 str(target),
                 str(runtime),
                 str(source),
@@ -144,32 +162,23 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         )
         actual = np.fromfile(str(destination) + ".f32", dtype=np.float32).reshape(512, 512, 3)
         metadata = json.loads(destination.read_text())
-    import torch
-
-    pipeline = request.getfixturevalue("reference")
-    with evidence_stage("reference"), torch.inference_mode():
-        try:
-            expected = pipeline(
-                case["prompt"],
-                height=512,
-                width=512,
-                num_inference_steps=case["num_steps"],
-                guidance_scale=case["guidance_scale"],
-                latents=pipeline._pack_latents(
-                    torch.from_numpy(noise).cuda(),
-                    1,
-                    16,
-                    64,
-                    64,
-                    pipeline.transformer.config.patch_size,
-                ),
-                max_sequence_length=256,
-                output_type="np",
-            ).images[0]
-        finally:
-            pipeline.remove_all_hooks()
-            pipeline.to("cpu")
-            torch.cuda.empty_cache()
+    reference_path = tmp_path / "reference.npy"
+    with evidence_stage("reference"):
+        # Set the workspace before CUDA creates any cuBLAS handles and
+        # isolate PyTorch's deterministic settings from the other tests.
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "families.nucleus_image.tests.test_e2e",
+                str(directory),
+                case_name,
+                str(reference_path),
+            ],
+            check=True,
+            env={**os.environ, "CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
+        )
+        expected = np.load(reference_path, allow_pickle=False)
     record_evidence(
         "thresholds", {"absolute_pixel_error": 0.002, "mean_absolute_error": 0.001, "psnr_db": 45.0}
     )
@@ -183,3 +192,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         assert psnr >= 45.0
     record_evidence("native", {"pixels": str(destination) + ".f32"})
     record_evidence("reference", {"shape": list(expected.shape), "psnr_db": float(psnr)})
+
+
+if __name__ == "__main__":
+    run_reference(*sys.argv[1:])

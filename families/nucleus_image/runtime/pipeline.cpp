@@ -7,6 +7,7 @@
 
 #include "families/nucleus_image/runtime/sampling.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -86,15 +87,22 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     auto encode = [&](std::string_view prompt) {
         auto ids =
             tokenizer_->encode(config_.prompt_prefix + std::string(prompt) + config_.prompt_suffix);
-        if (ids.size() > 256)
-            ids.resize(256);
+        const auto max_tokens = static_cast<size_t>(config_.text_tokens);
+        if (ids.size() > max_tokens)
+            ids.resize(max_tokens);
+        // Match the upstream tokenizer's eight-token alignment. Older
+        // bundles carry static text and denoiser engines.
+        const size_t tokens = text->input_is_dynamic("input_ids")
+                                  ? std::max(size_t{8}, ((ids.size() + 7) / 8) * 8)
+                                  : max_tokens;
+        const auto sequence = static_cast<int64_t>(tokens);
         std::vector<int32_t> mask(ids.size(), 1);
-        ids.resize(256, config_.pad_token_id);
-        mask.resize(256, 0);
+        ids.resize(tokens, config_.pad_token_id);
+        mask.resize(tokens, 0);
         auto embedding =
-            output(text->forward({{"input_ids", {ids.data(), {1, 256}, DType::kInt32}},
-                                  {"attention_mask", {mask.data(), {1, 256}, DType::kInt32}}}),
-                   "conditioning", 256 * 4096);
+            output(text->forward({{"input_ids", {ids.data(), {1, sequence}, DType::kInt32}},
+                                  {"attention_mask", {mask.data(), {1, sequence}, DType::kInt32}}}),
+                   "conditioning", tokens * config_.text_width);
         return std::make_pair(std::move(embedding), std::move(mask));
     };
     auto condition = encode(request.prompt);
@@ -116,11 +124,15 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     for (const auto& step : config_.schedules[steps]) {
         float time = step.time;
         auto predict = [&](auto& conditioning) {
+            const auto sequence = static_cast<int64_t>(conditioning.second.size());
             return output(
                 denoiser->forward(
                     {{"sample", {latents.data(), {1, 16, 64, 64}, DType::kFloat32}},
-                     {"conditioning", {conditioning.first.data(), {1, 256, 4096}, DType::kFloat32}},
-                     {"attention_mask", {conditioning.second.data(), {1, 256}, DType::kInt32}},
+                     {"conditioning",
+                      {conditioning.first.data(),
+                       {1, sequence, config_.text_width},
+                       DType::kFloat32}},
+                     {"attention_mask", {conditioning.second.data(), {1, sequence}, DType::kInt32}},
                      {"timestep", {&time, {1}, DType::kFloat32}}}),
                 "prediction", latents.size());
         };

@@ -7,44 +7,91 @@ import pytest
 
 
 @pytest.mark.parametrize("columns", [1, 3])
-def test_exported_scatter_preserves_score_sums_and_shared_base(tmp_path, columns):
-    import torch
+def test_exported_experts_accumulate_in_source_order(tmp_path, columns):
     import tensorrt as trt
-    from families.nucleus_image.graph import export_plan
+    import torch
+    from families.nucleus_image.graph import accumulate_by_expert, export_plan
 
     if not torch.cuda.is_available():
-        pytest.skip("TensorRT scatter execution requires CUDA")
+        pytest.skip("TensorRT expert accumulation requires CUDA")
 
-    class Scatter(torch.nn.Module):
+    class Accumulate(torch.nn.Module):
         def forward(self, base, indices, updates):
-            index = indices if base.ndim == 1 else indices[:, None].expand(-1, base.shape[1])
-            return base.scatter_add(0, index, updates)
+            return accumulate_by_expert(base, indices, updates)
 
-    base = torch.tensor([1.0, 2.0, 3.0, 4.0])
-    updates = torch.tensor([0.5, 2.0, 0.25, 1.0, -0.75])
-    if columns > 1:
-        base = base[:, None].repeat(1, columns)
-        updates = updates[:, None].repeat(1, columns)
-    indices = torch.tensor([1, 3, 1, 0, 1], dtype=torch.int64)
-    expected = Scatter()(base, indices, updates)
-    plan = export_plan(
-        Scatter(), (base, indices, updates), ("base", "indices", "updates"), "result", tmp_path
+    base = torch.tensor([1.0, 2.0, 3.0, 4.0])[:, None].repeat(1, columns)
+    indices = torch.tensor([[1, 3], [1, 0], [1, 2]], dtype=torch.int64)
+    updates = torch.tensor([[1e8, 0.25], [-1e8, 1.0], [1.0, -0.75]])
+    updates = updates[:, :, None].repeat(1, 1, columns)
+    expected = base.scatter_add(
+        0, indices.reshape(-1, 1).expand(-1, columns), updates.reshape(-1, columns)
     )
+    names = ("base", "indices", "updates")
+    plan = export_plan(Accumulate(), (base, indices, updates), names, "result", tmp_path)
     logger = trt.Logger(trt.Logger.WARNING)
     runtime = trt.Runtime(logger)
     engine = runtime.deserialize_cuda_engine(plan)
+    assert engine is not None
     context = engine.create_execution_context()
-    inputs = {
-        name: value.cuda().contiguous()
-        for name, value in zip(("base", "indices", "updates"), (base, indices, updates))
-    }
-    for name, value in inputs.items():
-        context.set_tensor_address(name, value.data_ptr())
-    result = torch.empty_like(inputs["base"])
-    context.set_tensor_address("result", result.data_ptr())
-    assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+    assert context is not None
+    inputs = (base.cuda(), indices.cuda(), updates.cuda())
+    for name, value in zip(names, inputs, strict=True):
+        assert context.set_tensor_address(name, value.data_ptr())
+    result = torch.empty_like(inputs[0])
+    assert context.set_tensor_address("result", result.data_ptr())
+    stream = torch.cuda.current_stream()
+    for _ in range(3):
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+
+
+def test_exported_rotary_accepts_runtime_text_lengths(tmp_path):
+    import tensorrt as trt
+    import torch
+    from families.nucleus_image.graph import export_plan, rotate
+
+    if not torch.cuda.is_available():
+        pytest.skip("TensorRT text profile execution requires CUDA")
+
+    class Rotary(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            axis = (torch.arange(256) % 2).view(-1, 1).expand(-1, 2).float()
+            self.register_buffer("cosine", axis)
+            self.register_buffer("sine", 1 - axis)
+
+        def forward(self, hidden, attention_mask):
+            tokens = hidden.shape[1]
+            rotated = rotate(hidden, self.cosine[:tokens], self.sine[:tokens])
+            return rotated * attention_mask[:, :, None, None]
+
+    graph = Rotary()
+    names = ("hidden", "attention_mask")
+    example = (torch.ones(1, 256, 2, 4), torch.ones(1, 256, dtype=torch.int32))
+    plan = export_plan(graph, example, names, "output", tmp_path, text_inputs=names)
+    logger = trt.Logger(trt.Logger.WARNING)
+    runtime = trt.Runtime(logger)
+    engine = runtime.deserialize_cuda_engine(plan)
+    assert engine is not None
+    context = engine.create_execution_context()
+    assert context is not None
+    stream = torch.cuda.current_stream()
+    graph.cuda()
+    for tokens in (80, 72, 256, 8):
+        hidden = torch.arange(tokens * 8, device="cuda", dtype=torch.float32).reshape(
+            1, tokens, 2, 4
+        )
+        mask = torch.ones(1, tokens, dtype=torch.int32, device="cuda")
+        mask[:, -1] = 0
+        for name, tensor in zip(names, (hidden, mask), strict=True):
+            assert context.set_input_shape(name, tuple(tensor.shape))
+            assert context.set_tensor_address(name, tensor.data_ptr())
+        result = torch.empty(tuple(context.get_tensor_shape("output")), device="cuda")
+        assert context.set_tensor_address("output", result.data_ptr())
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        torch.testing.assert_close(result, graph(hidden, mask), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -62,10 +109,10 @@ def test_timestep_frequency_lattice_survives_moving_to_the_export_device(device)
     torch.testing.assert_close(fixed(times.cpu()), expected, atol=1.3e-7, rtol=1e-6)
 
 
-def test_batched_experts_match_separate_experts():
+def test_equal_capacity_experts_match_upstream():
     import torch
     from diffusers.models.transformers.transformer_nucleusmoe_image import SwiGLUExperts
-    from families.nucleus_image.graph import BatchedExperts
+    from families.nucleus_image.graph import EqualCapacityExperts
 
     torch.manual_seed(95)
     original = SwiGLUExperts(16, 24, 4, use_grouped_mm=False).eval()
@@ -75,7 +122,7 @@ def test_batched_experts_match_separate_experts():
         hidden = torch.randn(20, 16)
         counts = torch.full((4,), 5, dtype=torch.long)
         torch.testing.assert_close(
-            BatchedExperts(original)(hidden, counts), original(hidden, counts), atol=1e-6, rtol=1e-5
+            EqualCapacityExperts(original)(hidden), original(hidden, counts), atol=1e-6, rtol=1e-5
         )
 
 
@@ -94,7 +141,8 @@ def test_real_rotary_matches_complex_product():
     )
 
 
-def test_complete_denoising_matches_upstream_with_masked_text():
+@pytest.mark.parametrize("text_tokens", [80, 256])
+def test_complete_denoising_matches_upstream_with_masked_text(text_tokens):
     import copy
     import torch
     from diffusers import NucleusMoEImageTransformer2DModel
@@ -124,8 +172,8 @@ def test_complete_denoising_matches_upstream_with_masked_text():
                 module.down_proj.normal_(0, 0.1)
     exported = DenoisingGraph(copy.deepcopy(original)).eval()
     sample = torch.randn(1, 16, 64, 64)
-    conditioning = torch.randn(1, 256, 24)
-    mask = torch.ones(1, 256, dtype=torch.int32)
+    conditioning = torch.randn(1, text_tokens, 24)
+    mask = torch.ones(1, text_tokens, dtype=torch.int32)
     mask[:, 73:] = 0
     time = torch.tensor([0.6])
     packed = sample.reshape(1, 16, 32, 2, 32, 2).permute(0, 2, 4, 1, 3, 5).reshape(1, 1024, 64)
@@ -145,7 +193,8 @@ def test_complete_denoising_matches_upstream_with_masked_text():
     torch.testing.assert_close(actual, expected, atol=3e-6, rtol=2e-5)
 
 
-def test_masked_text_hidden_index_matches_upstream():
+@pytest.mark.parametrize("text_tokens", [80, 256])
+def test_masked_text_hidden_index_matches_upstream(text_tokens):
     import torch
     from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
     from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextModel
@@ -164,7 +213,7 @@ def test_masked_text_hidden_index_matches_upstream():
     )
     config._attn_implementation = "eager"
     model = Qwen3VLTextModel(config).eval()
-    ids = torch.randint(3, 40, (1, 256), dtype=torch.int32)
+    ids = torch.randint(3, 40, (1, text_tokens), dtype=torch.int32)
     mask = torch.ones_like(ids)
     mask[:, 73:] = 0
     ids[:, 73:] = 0

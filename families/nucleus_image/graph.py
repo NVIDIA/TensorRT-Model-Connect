@@ -19,20 +19,22 @@ class TextGraph(torch.nn.Module):
         self.register_buffer("causal", positions[None] <= positions[:, None])
 
     def forward(self, input_ids, attention_mask):
-        allowed = self.causal[None, None] & attention_mask[:, None, None, :].bool()
+        tokens = input_ids.shape[1]
+        causal = self.causal[:tokens, :tokens]
+        allowed = causal[None, None] & attention_mask[:, None, None, :].bool()
         mask = torch.where(allowed, 0.0, torch.finfo(torch.float32).min)
         return self.model(
             input_ids=input_ids.long(),
             attention_mask=mask,
-            position_ids=self.positions,
+            position_ids=self.positions[:, :tokens],
             use_cache=False,
             output_hidden_states=True,
             return_dict=True,
         ).hidden_states[-8]
 
 
-class BatchedExperts(torch.nn.Module):
-    """Equal-capacity expert choice as two ordinary batched matrix products."""
+class EqualCapacityExperts(torch.nn.Module):
+    """Express the source's per-expert SwiGLU products in the exported graph."""
 
     def __init__(self, original):
         super().__init__()
@@ -41,11 +43,28 @@ class BatchedExperts(torch.nn.Module):
         self.num_experts = original.num_experts
         self.hidden_size = original.hidden_size
 
-    def forward(self, hidden, num_tokens_per_expert):
+    def forward(self, hidden):
         shape = hidden.shape
-        hidden = hidden.reshape(self.num_experts, -1, self.hidden_size)
-        gate, up = torch.bmm(hidden, self.gate_up_proj).chunk(2, dim=-1)
-        return torch.bmm(torch.nn.functional.silu(gate) * up, self.down_proj).reshape(shape)
+        by_expert = hidden.reshape(self.num_experts, -1, self.hidden_size)
+        outputs = []
+        # Preserve each expert's independent matrix products. A batched
+        # matrix product changes rounding enough to affect subsequent routing.
+        for values, gate_up, down in zip(
+            by_expert.unbind(0), self.gate_up_proj.unbind(0), self.down_proj.unbind(0), strict=True
+        ):
+            gate, up = torch.mm(values, gate_up).chunk(2, dim=-1)
+            outputs.append(torch.mm(torch.nn.functional.silu(gate) * up, down))
+        return torch.stack(outputs).reshape(shape)
+
+
+def accumulate_by_expert(base, indices, updates):
+    # Each expert's TopK selects unique tokens. Update one expert at a time
+    # to preserve the source's accumulation order without colliding writes.
+    for tokens, values in zip(indices.unbind(0), updates.unbind(0), strict=True):
+        total = base[tokens] + values
+        rows = tokens[:, None].expand(-1, base.shape[1])
+        base = base.scatter(0, rows, total)
+    return base
 
 
 class ExpertChoice(torch.nn.Module):
@@ -55,7 +74,7 @@ class ExpertChoice(torch.nn.Module):
         super().__init__()
         self.gate = original.gate
         self.shared_expert = original.shared_expert
-        self.experts = BatchedExperts(original.experts)
+        self.experts = EqualCapacityExperts(original.experts)
         self.capacity_factor = original.capacity_factor
         self.num_experts = original.num_experts
         self.use_sigmoid = original.use_sigmoid
@@ -74,27 +93,25 @@ class ExpertChoice(torch.nn.Module):
         )
         affinity = scores.transpose(1, 2)
         capacity = max(1, math.ceil(self.capacity_factor * sequence / self.num_experts))
-        indices = affinity.topk(capacity, dim=-1).indices
-        gating = affinity.gather(-1, indices).reshape(-1, 1)
-        indices = indices.reshape(-1)
-        score_sums = torch.zeros(sequence, device=gating.device, dtype=gating.dtype).scatter_add(
-            0, indices, gating.reshape(-1)
-        )
-        gating = gating / (score_sums[indices, None] + 1e-12) * self.route_scale
-        routed = self.experts(hidden_states.reshape(sequence, dim)[indices], None) * gating
+        selected = affinity.topk(capacity, dim=-1).indices
+        indices = selected.reshape(self.num_experts, capacity)
+        gating = affinity.gather(-1, selected).reshape(self.num_experts, capacity, 1)
+        score_sums = accumulate_by_expert(gating.new_zeros((sequence, 1)), indices, gating)
+        gating = gating / (score_sums[indices] + 1e-12) * self.route_scale
+        routed = self.experts(hidden_states.reshape(sequence, dim)[indices.flatten()])
+        routed = routed.reshape(self.num_experts, capacity, dim) * gating
         shared = self.shared_expert(hidden_states).reshape(sequence, dim)
-        return shared.scatter_add(0, indices[:, None].expand(-1, dim), routed).reshape(
-            batch, sequence, dim
-        )
+        return accumulate_by_expert(shared, indices, routed).reshape(batch, sequence, dim)
 
 
 def rotate(hidden, cosine, sine):
     # The source complex product uses adjacent real/imaginary pairs.
-    paired = hidden.reshape(*hidden.shape[:-1], -1, 2)
-    real, imaginary = paired[..., 0], paired[..., 1]
+    real, imaginary = hidden[..., 0::2], hidden[..., 1::2]
     cosine, sine = cosine[None, :, None], sine[None, :, None]
+    # Keep the cosine product first in both components to match the source
+    # complex multiply's fused FP32 rounding.
     return torch.stack(
-        (real * cosine - imaginary * sine, real * sine + imaginary * cosine), dim=-1
+        (real * cosine - imaginary * sine, imaginary * cosine + real * sine), dim=-1
     ).flatten(-2)
 
 
@@ -201,7 +218,8 @@ class DenoisingGraph(torch.nn.Module):
             dim=1,
         )
         mask = torch.where(allowed[:, None, None], 0.0, torch.finfo(torch.float32).min)
-        rotary = (self.image_cos, self.image_sin, self.text_cos, self.text_sin)
+        tokens = conditioning.shape[1]
+        rotary = (self.image_cos, self.image_sin, self.text_cos[:tokens], self.text_sin[:tokens])
         for block in self.model.transformer_blocks:
             hidden = block(
                 hidden_states=hidden,
@@ -290,11 +308,14 @@ class DecodeGraph(torch.nn.Module):
         return (image / 2 + 0.5).clamp(0, 1).permute(0, 2, 3, 1)
 
 
-def export_plan(module, inputs, names, output, directory: Path, verbose=False):
+def export_plan(module, inputs, names, output, directory: Path, verbose=False, *, text_inputs=()):
     import tensorrt as trt
 
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "graph.onnx"
+    dynamic_axes = {name: {1: "text_tokens"} for name in text_inputs}
+    if dynamic_axes and output == "conditioning":
+        dynamic_axes[output] = {1: "text_tokens"}
     with torch.inference_mode():
         torch.onnx.export(
             module.cpu().eval(),
@@ -302,6 +323,7 @@ def export_plan(module, inputs, names, output, directory: Path, verbose=False):
             str(path),
             input_names=list(names),
             output_names=[output],
+            dynamic_axes=dynamic_axes or None,
             opset_version=17,
             dynamo=False,
             external_data=True,
@@ -313,7 +335,7 @@ def export_plan(module, inputs, names, output, directory: Path, verbose=False):
     gc.collect()
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     if not trt.init_libnvinfer_plugins(logger, ""):
-        raise RuntimeError("nucleus_image cannot initialize TensorRT's standard scatter plugin")
+        raise RuntimeError("nucleus_image cannot initialize TensorRT plugins")
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     parser = trt.OnnxParser(network, logger)
@@ -327,6 +349,19 @@ def export_plan(module, inputs, names, output, directory: Path, verbose=False):
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
+    if text_inputs:
+        profile = builder.create_optimization_profile()
+        for name, tensor in zip(names, inputs, strict=True):
+            if name in text_inputs:
+                batch, _, *features = tensor.shape
+                profile.set_shape(
+                    name,
+                    (batch, 8, *features),
+                    (batch, 128, *features),
+                    (batch, 256, *features),
+                )
+        if config.add_optimization_profile(profile) < 0:
+            raise ValueError("nucleus_image cannot add the text profile")
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("nucleus_image TensorRT component build failed")
