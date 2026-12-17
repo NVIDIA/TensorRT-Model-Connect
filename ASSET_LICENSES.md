@@ -63,18 +63,23 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/gemma3n/tests/data/test_img.jpeg`
 - `families/glpn/tests/data/vehicle.jpg`
 - `families/hyperclovax_vision/tests/data/vehicle.jpeg`
+- `families/inkling2_loop/tests/data/test_img.jpeg`
 - `families/internvl/tests/data/test_img.jpeg`
+- `families/kandinsky_imagesr/tests/data/test_img.jpeg`
 - `families/lance/tests/data/test_img.jpeg`
 - `families/llava_onevision/tests/data/test_img.jpeg`
 - `families/locateanything/tests/data/test_img.jpeg`
+- `families/lw_detr/tests/data/test_img.jpeg`
 - `families/marigold/tests/data/test_img.jpeg`
 - `families/metaclip_2/tests/data/test_img.jpeg`
 - `families/minicpmv4_6/tests/data/test_img.jpeg`
+- `families/mirage/tests/data/test_img.jpeg`
 - `families/mm_grounding_dino/tests/data/test_img.jpeg`
 - `families/moge/tests/data/test_img.jpeg`
 - `families/molmo2/tests/data/test_img.jpeg`
 - `families/omdet_turbo/tests/data/test_img.jpeg`
 - `families/oneformer/tests/data/test_img.jpeg`
+- `families/mllama/tests/data/test_img.jpeg`
 - `families/paligemma/tests/data/test_img.jpeg`
 - `families/phi4_multimodal/tests/data/test_img.jpeg`
 - `families/owlvit/tests/data/test_img.jpeg`
@@ -101,6 +106,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/video_llava/tests/data/test_img.jpeg`
 - `families/videomae/tests/data/test_img.jpeg` (the E2E cuts a 16-frame
   camera pan of 224x224 crops from it)
+- `families/videoprism/tests/data/test_img.jpeg`
 - `families/x_clip/tests/data/test_img.jpeg`
 
 `families/gemma3n/tests/data/test_img_car.jpeg` is a byte-identical copy of
@@ -136,6 +142,15 @@ Byte-identical copies of that PNG are stored at:
 `families/timm_resnet/tests/data/test_img_car.jpeg` is a crop of the same
 photograph (columns 260 to 639, rows 60 to 381, saved again as JPEG) and is
 distributed under the same terms.
+
+## IRS tax-form fixtures
+
+The following fixtures are rasterized first pages of blank forms published by
+the U.S. Internal Revenue Service. The forms are U.S. government works in the
+public domain in the United States.
+
+- `families/donut/tests/data/form-1040.png` — [2023 Form 1040](https://www.irs.gov/pub/irs-prior/f1040--2023.pdf), page 1 at 135 DPI.
+- `families/donut/tests/data/schedule-c.png` — [2023 Schedule C (Form 1040)](https://www.irs.gov/pub/irs-prior/f1040sc--2023.pdf), page 1 at 135 DPI.
 
 ## Project-created image fixtures
 
@@ -180,6 +195,9 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/llava_next/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
 - `families/llava_next/tests/data/stop.png` — synthetic sign drawn with Pillow's default Aileron Regular font
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/longcat_video_avatar/tests/data/speaker_portrait.png` — procedural 832x480 RGB portrait scene generated for audio-image-text-to-video E2E parity testing
+- `families/mirage/tests/data/park-sign.png` — byte-identical copy of
+  `families/deepseek_vl/tests/data/park-sign.png`
 - `families/timm_hrnet/tests/data/stop.png` — byte-identical copy of
   `families/llava_next/tests/data/stop.png`, the input of the FP8 E2E case (its top-1
   class has a clear margin and separates under-scaled FP8 builds by the logit cosine)
@@ -226,6 +244,10 @@ distributed under the Apache License 2.0 with the rest of the project:
   default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/qwen4_moe_fp8/tests/data/printed-tensor.png` — synthetic OCR text drawn with
   Pillow's default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/slanext/tests/data/inventory.png` — synthetic inventory table drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/slanext/tests/data/schedule.png` — synthetic schedule table drawn with Pillow's
+  default Aileron Regular font (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
 - `families/swin2sr/tests/data/rectangle.png` — synthetic color and edge pattern drawn with Pillow
 - `families/swin2sr/tests/data/square.png` — synthetic landscape pattern drawn with Pillow
 - `families/timm_inception/tests/data/orc_test_img.jpeg` — byte-identical copy of
@@ -243,6 +265,9 @@ distributed under the Apache License 2.0 with the rest of the project:
   `printed_tall.png` — printed text lines written by the checked-in
   `families/trocr/tests/data/generate.py` with Pillow's built-in default font,
   Aileron Regular (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/unlimited_ocr/tests/data/printed_total.png`, `printed_receipt.png`
+  and `printed_tall.png` — byte-identical copies of the corresponding
+  Apache-2.0 fixtures in `families/trocr/tests/data/`.
 - `families/vitpose/tests/data/person.png` — a 480 x 640 photograph-style image
   of a person in a yoga pose, generated for the ViTPose E2E with
   `black-forest-labs/FLUX.2-klein-4B` (Apache-2.0) at revision
@@ -278,6 +303,18 @@ project maintainer for inclusion and redistribution under the Apache License
 - `website/static/img/readme/model-connect-overview.png`
 - `website/static/img/readme/tensorrt-stack.png`
 - `TRTMCHERO-small.gif`
+
+## Model recipe illustrations
+
+The WebP diagrams in `website/static/img/model-hub/examples/` were drawn
+for this project with the Canvas 2D API using shapes and illustrative text.
+They use synthetic examples to explain tasks and are distributed with the
+project under the Apache License 2.0. They contain no third-party photographs
+or model outputs.
+
+The browser uses Inter from `@fontsource-variable/inter` and icons from
+`lucide-react`. The site build copies both packages' license notices to
+`model-recipe-notices.txt` in the published site.
 
 ## AI-native development blog artwork
 
@@ -323,6 +360,7 @@ stored at:
 
 - `families/granite_speech5/tests/data/maintainer-recording-16k-mono.wav`
 - `families/nemotron3_diarization/tests/data/maintainer-recording-16k-mono.wav`
+- `families/unispeech_sat/tests/data/maintainer-recording-16k-mono.wav`
 - `families/voxtral/tests/data/probe_02_clean_16k_mono_no_resample.wav`
 - `families/xcodec/tests/data/speech_16k_mono.wav`
 
@@ -361,12 +399,14 @@ The following files are byte-identical PCM WAV conversions of utterance
 distributes as FLAC in SLR12 under the Creative Commons Attribution 4.0
 International license:
 
+- `families/cohere_asr_v2/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/data2vec_audio/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/glmasr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/granite_speech5/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/higgs_audio_v2_tokenizer/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/hubert/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/kyutai_speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/lasr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/mimi/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/moonshine_streaming/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/nemotron3_diarization/tests/data/librispeech-test-clean-6930-75918-0003.wav`
@@ -376,14 +416,17 @@ International license:
 - `families/speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/univnet/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/unispeech/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/unispeech_sat/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/vibevoice_acoustic_tokenizer/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/voxtral/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/voxtral_realtime/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/wav2vec2_bert/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/wavlm/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/whisper/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 
-`families/wavlm/tests/data/librispeech-test-clean-6930-75918-0003.txt` is the
-utterance's transcript from the same LibriSpeech release.
+The matching `.txt` files in `families/voxtral_realtime/tests/data/` and
+`families/wavlm/tests/data/` hold the utterance's transcript from the same LibriSpeech release.
 
 LibriSpeech was prepared by Vassil Panayotov with the assistance of Daniel Povey
 and is derived from LibriVox public-domain audiobooks.
@@ -439,6 +482,16 @@ revision, episode, frame, and tensor shapes.
 - `observation.images.top.png`: decoded RGB frame
 - `observation.state.f32`: little-endian float32 joint state
 - `recorded_observation.json`: source and shape metadata
+
+## LeRobot Pi 0 recorded-observation fixtures
+
+The following images are lossless PNG decodings of episode 0, frame 0 from
+[danaaubakirova/koch_test](https://huggingface.co/datasets/danaaubakirova/koch_test/tree/384c413b9c738408b5890ae1adeddca1cc1aed3e),
+distributed under Apache-2.0. The fixture metadata names the source videos,
+state, and instruction.
+
+- `families/pi0/tests/data/koch/camera0.png` — laptop view.
+- `families/pi0/tests/data/koch/camera1.png` — phone view.
 
 ## LeRobot Pi 0.5 recorded-observation fixtures
 
@@ -639,3 +692,21 @@ Stereo*, CVPR 2007.
 ## SuperGlue image fixture
 
 The family owns the E2E fixture at `families/superglue/tests/data/astronaut.png`. It is NASA's photograph of astronaut Eileen Collins, distributed in the public domain with [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/astronaut.png). See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.astronaut).
+
+## LongCat-Video-Avatar 1.6 synthetic audio fixture
+
+The `longcat_video_avatar` family owns a deterministic, project-created synthetic audio fixture generated for TensorRT Model Connect E2E parity testing and distributed under the Apache License 2.0 with the rest of the project:
+
+- `families/longcat_video_avatar/tests/data/speech_sample.wav` — procedural 4.0 s, 16 kHz mono harmonic formant waveform
+
+## Irodori-TTS v5 Small checkpoint and DACVAE codec
+
+`families/irodori_tts` targets the [`Aratako/Irodori-TTS-v5-Small`](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)
+checkpoint at revision `4d96f8a7c51ae62c70b89ee34b735e521eb074c6` (MIT license,
+including its `tokenizer/tokenizer.json` derived from `sbintuitions/modernbert-ja-310m`, MIT)
+and the external [`Aratako/Semantic-DACVAE-Japanese-32dim`](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)
+audio codec at revision `47376ee24834d7a05a48ebabfe3cde29b3c5e214` (MIT license;
+derived from Meta's `dacvae`, Apache-2.0). The official upstream reference
+implementation is [`Aratako/Irodori-TTS`](https://github.com/Aratako/Irodori-TTS)
+(MIT license). Neither checkpoint weights nor tokenizer binaries are committed to
+this repository; the E2E manifest pins both revisions via `external_files`.

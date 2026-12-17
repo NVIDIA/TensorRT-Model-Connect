@@ -192,6 +192,13 @@ class VideoInputs {
 
         return {image_input(input.initial_image), string_view(input.prompt)};
     }
+    internal::AudioImageTextToVideoRequest
+    convert(const trtmc_audio_image_text_to_video_request_v1& input) {
+
+        return {audio_view(input.audio), image_input(input.initial_image),
+                string_view(input.prompt),
+                checked_span(input.initial_latents.data, input.initial_latents.size)};
+    }
     internal::BoundaryFramesTextToVideoRequest
     convert(const trtmc_boundary_frames_text_to_video_request_v1& input) {
 
@@ -509,6 +516,12 @@ const trtmc_initial_image_text_to_video_api_v1 initial_image_text_to_video_api =
     result_view<VideoStorage, trtmc_video_result_view_v1>};
 static_assert(offsetof(trtmc_initial_image_text_to_video_api_v1, header) == 0);
 
+const trtmc_audio_image_text_to_video_api_v1 audio_image_text_to_video_api = {
+    {1, 0, sizeof(trtmc_audio_image_text_to_video_api_v1)},
+    run<internal::IAudioImageTextToVideo, trtmc_audio_image_text_to_video_request_v1, VideoStorage>,
+    result_view<VideoStorage, trtmc_video_result_view_v1>};
+static_assert(offsetof(trtmc_audio_image_text_to_video_api_v1, header) == 0);
+
 const trtmc_boundary_frames_text_to_video_api_v1 boundary_frames_text_to_video_api = {
     {1, 0, sizeof(trtmc_boundary_frames_text_to_video_api_v1)},
     run<internal::IBoundaryFramesTextToVideo, trtmc_boundary_frames_text_to_video_request_v1,
@@ -806,6 +819,7 @@ const TaskBinding bindings[] = {
     {internal::IBatchTextToVideo::kTask, 1, 0, &batch_text_to_video_api.header},
     {internal::ITextToVideo::kTask, 1, 0, &text_to_video_api.header},
     {internal::IInitialImageTextToVideo::kTask, 1, 0, &initial_image_text_to_video_api.header},
+    {internal::IAudioImageTextToVideo::kTask, 1, 0, &audio_image_text_to_video_api.header},
     {internal::IBoundaryFramesTextToVideo::kTask, 1, 0, &boundary_frames_text_to_video_api.header},
     {internal::ITimedFramesTextToVideo::kTask, 1, 0, &timed_frames_text_to_video_api.header},
     {internal::IVideoTextToVideoEdit::kTask, 1, 0, &video_text_to_video_edit_api.header},

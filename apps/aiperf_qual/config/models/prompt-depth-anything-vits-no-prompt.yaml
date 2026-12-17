@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/prompt_depth_anything/reference/adapter.py
+  requirements: families/prompt_depth_anything/requirements.txt
+
+# Prompt Depth Anything validates square RGB inputs; letterbox COCO val2017 images to its native 756x756 square.
+absolute: [{name: depth_parity, letterbox: {image: [756, 756]}}]
+performance:
+  suite: {from_benchmark: depth-parity}

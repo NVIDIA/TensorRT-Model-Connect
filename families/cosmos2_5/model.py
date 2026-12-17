@@ -68,6 +68,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("cosmos2_5 does not support dynamic_kv_cache")
     if request.mtp_seq_len is not None or request.graph_transform is not None:
         raise ValueError("Cosmos Transfer2.5 does not support MTP or graph transforms")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("cosmos2_5 does not support max_prefill_tokens")
     if request.max_sequence_length not in (None, MAX_TOKENS):
         raise ValueError(f"Cosmos Transfer2.5 requires {MAX_TOKENS} prompt tokens")
 

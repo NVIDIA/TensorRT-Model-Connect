@@ -6,26 +6,21 @@
 #include "trtmc/bundle.h"
 
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
+#include <string>
 #include <vector>
 
 namespace trtmc::qwen3_8_flash_next {
-// Materialize exactly one validated table section, not the whole native bundle.
-// The existing public reader streams sections but does not expose an absolute
-// section range. Do not reparse the shared header to guess a data offset.
+// Read only the requested packed rows; the caller owns the bundle reader.
 class LexicalTable {
   public:
     explicit LexicalTable(const BundleReader& bundle);
-    ~LexicalTable();
     LexicalTable(const LexicalTable&) = delete;
     LexicalTable& operator=(const LexicalTable&) = delete;
     std::vector<std::uint8_t> rows(const std::vector<std::int64_t>& ids);
 
   private:
-    std::filesystem::path directory_;
-    std::ifstream stream_;
-    std::uint64_t bytes_;
-    void cleanup() noexcept;
+    const BundleReader& bundle_;
+    std::vector<std::int64_t> ends_;
+    std::vector<std::string> names_;
 };
 } // namespace trtmc::qwen3_8_flash_next

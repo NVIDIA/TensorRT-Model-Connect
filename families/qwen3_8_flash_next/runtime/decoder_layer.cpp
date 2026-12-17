@@ -20,10 +20,12 @@ SavedTensor save(const Tensor& tensor, const Tensor& expected) {
 
 LayerOutput run_decoder_layer(ITrtModule& layer, ITrtModule& expert, ITrtModule& combine,
                               const TensorMap& inputs,
-                              const std::function<std::vector<char>(std::int32_t)>& load_expert) {
+                              const std::function<std::vector<char>(std::int32_t)>& load_expert,
+                              ExpertFormat format) {
     const auto& hyper = inputs.at("hyper");
     const auto routed = layer.forward(inputs);
-    auto answers = run_experts(expert, routed.at("tokens"), routed.at("selected"), load_expert);
+    auto answers =
+        run_experts(expert, routed.at("tokens"), routed.at("selected"), load_expert, format);
     const auto rows = routed.at("tokens").shape.at(0);
     const TensorMap parts{{"skip", routed.at("skip")},
                           {"shared", routed.at("shared")},

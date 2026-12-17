@@ -72,6 +72,8 @@ def _serialize(writer, name, define, verbose):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("cohere_compass does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("cohere_compass does not support max_prefill_tokens")
     if (request.family, request.task, request.backend, request.precision) != (
         "cohere_compass",
         "images_text_to_text",

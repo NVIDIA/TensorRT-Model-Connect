@@ -1,0 +1,25 @@
+{
+  "name": "allegro",
+  "hf_id": "rhymes-ai/Allegro",
+  "hf_revision": "c1b9207bb5cb79e2aa08f3d139c17d26c0de55b6",
+  "bundle": "allegro.bundle",
+  "family": "allegro",
+  "task": "text_to_video",
+  "precision": "bf16",
+  "video_num_frames": 88,
+  "image_height": 720,
+  "image_width": 1280,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "allegro-text-to-video",
+      "premerge": true,
+      "prompt": "A red sailboat glides across a calm blue lake under a clear sky.",
+      "negative_prompt": "blurry, distorted",
+      "seed": 42,
+      "num_steps": 32,
+      "guidance_scale": 7.5,
+      "fps": 15
+    }
+  ]
+}

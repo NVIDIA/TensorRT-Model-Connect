@@ -210,3 +210,83 @@ def test_openpi_and_isaac_groot_profiles_resolve_live_reference_qualification():
     assert "gripper_component" not in groot["absolute"][0]["gate"]
     assert groot["absolute"][0]["suite_definition"]["source"]["module"] == "families/lerobot_groot/reference/isaac_inputs.py"
     assert groot["performance"]["suite"]["source"]["module"] == "families/lerobot_groot/reference/isaac_inputs.py"
+
+
+def test_batch3_text_to_image_profiles_resolve_without_unstated_defaults():
+    from trtmc_aiperf_qual import models, selection
+
+    env = Environment({"repo": str(REPOSITORY)})
+    catalog = {p.name: p for p in selection.catalog(REPOSITORY)}
+    cases = (
+        ("auraflow-v03-768", "families/aura_flow/reference/adapter.py", "fp32",
+         "families/aura_flow/reference/inputs.py"),
+        ("cogview4-6b", "families/cogview4/reference/adapter.py", "bf16",
+         "families/cogview4/reference/inputs.py"),
+        ("glm-image", "families/glm_image/reference/adapter.py", "bf16",
+         "families/glm_image/reference/inputs.py"),
+        ("hunyuandit-distilled-1024", "families/hunyuandit/reference/adapter.py", "bf16",
+         "families/hunyuandit/reference/inputs.py"),
+        ("dit-xl-2-256-fp32", "families/dit/reference/adapter.py", "fp32",
+         "families/dit/reference/inputs.py"),
+        ("dit-xl-2-256-fp16", "families/dit/reference/adapter.py", "fp32",
+         "families/dit/reference/inputs.py"),
+        ("dit-xl-2-256-bf16", "families/dit/reference/adapter.py", "fp32",
+         "families/dit/reference/inputs.py"),
+    )
+    for name, adapter, precision, module in cases:
+        assert catalog[name].excluded is None, f"{name} unexpectedly excluded: {catalog[name].excluded}"
+        resolved = models.resolve_model(name, env)
+        assert resolved["reference"]["adapter"] == adapter
+        assert resolved["reference"]["precision"] == precision
+        if name in ("glm-image", "hunyuandit-distilled-1024"):
+            assert [check["entry"] for check in resolved["supplementary"]] == ["vbench-objects"]
+            assert resolved["supplementary"][0]["metric"] == "clip_t"
+        else:
+            assert resolved["supplementary"] == []
+        assert resolved["absolute"][0]["metric"] == "family_parity"
+        assert resolved["absolute"][0]["gate"]["keep_artifacts"] is True
+        assert resolved["absolute"][0]["suite_definition"]["source"]["module"] == module
+        assert resolved["performance"]["suite"]["source"]["module"] == module
+
+
+def test_batch4a_nonmlm_profiles_resolve_supported_reference_adapters():
+    from trtmc_aiperf_qual import models, selection
+
+    env = Environment({"repo": str(REPOSITORY)})
+    catalog = {p.name: p for p in selection.catalog(REPOSITORY)}
+    cases = (
+        ("prompt-depth-anything-vits-no-prompt", "families/prompt_depth_anything/reference/adapter.py", "depth_parity"),
+        ("xcodec-hubert-general", "families/xcodec/reference/adapter.py", "family_parity"),
+        ("univnet-dev", "families/univnet/reference/adapter.py", "family_parity"),
+    )
+    for name, adapter, metric in cases:
+        assert catalog[name].excluded is None, f"{name} unexpectedly excluded: {catalog[name].excluded}"
+        resolved = models.resolve_model(name, env)
+        assert resolved["reference"]["backend"] == "reference"
+        assert resolved["reference"]["adapter"] == adapter
+        assert resolved["absolute"][0]["metric"] == metric
+
+
+def test_batch4b_mlm_profiles_resolve_supported_reference_adapters():
+    from trtmc_aiperf_qual import models, selection
+
+    env = Environment({"repo": str(REPOSITORY)})
+    catalog = {p.name: p for p in selection.catalog(REPOSITORY)}
+    cases = (
+        ("xlm-en-2048", "families/xlm/reference/adapter.py"),
+        ("language-perceiver", "families/perceiver/reference/adapter.py"),
+        ("yoso-4096", "families/yoso/reference/adapter.py"),
+        ("mra-base-512-4", "families/mra/reference/adapter.py"),
+        ("nystromformer-512", "families/nystromformer/reference/adapter.py"),
+        ("roc-bert-base-zh", "families/roc_bert/reference/adapter.py"),
+        ("neomme-260m-fp32", "families/neomme/reference/adapter.py"),
+        ("peptideclm-23m-all", "families/roformer/reference/adapter.py"),
+        ("peptideclm-23m-all-fp16", "families/roformer/reference/adapter.py"),
+        ("peptideclm-23m-all-bf16", "families/roformer/reference/adapter.py"),
+    )
+    for name, adapter in cases:
+        assert catalog[name].excluded is None, f"{name} unexpectedly excluded: {catalog[name].excluded}"
+        resolved = models.resolve_model(name, env)
+        assert resolved["reference"]["backend"] == "reference"
+        assert resolved["reference"]["adapter"] == adapter
+        assert resolved["absolute"][0]["metric"] == "vector_parity"

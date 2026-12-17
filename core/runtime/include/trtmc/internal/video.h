@@ -126,6 +126,13 @@ struct InitialImageTextToVideoRequest {
     ImageView initial_image;
     std::string_view prompt;
 };
+struct AudioImageTextToVideoRequest {
+    AudioView audio;
+    ImageView initial_image;
+    std::string_view prompt;
+    // Optional initial latents for deterministic replay alongside initial_image conditioning.
+    Span<const float> initial_latents{};
+};
 struct BoundaryFramesTextToVideoRequest {
     ImageView first_frame;
     ImageView last_frame;
@@ -230,6 +237,14 @@ class IInitialImageTextToVideo {
     static constexpr std::string_view kTask = "initial_image_text_to_video";
     virtual ~IInitialImageTextToVideo() = default;
     virtual VideoResult run(const InitialImageTextToVideoRequest&, ConfigView) = 0;
+};
+
+class IAudioImageTextToVideo {
+  public:
+    using TaskInterface = IAudioImageTextToVideo;
+    static constexpr std::string_view kTask = "audio_image_text_to_video";
+    virtual ~IAudioImageTextToVideo() = default;
+    virtual VideoResult run(const AudioImageTextToVideoRequest&, ConfigView) = 0;
 };
 
 class IBoundaryFramesTextToVideo {

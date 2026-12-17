@@ -18,6 +18,8 @@ from .quantization import (
 
 
 def _validate_tokenizer(tokenizer):
+    if any(token.get("single_word", False) for token in tokenizer.get("added_tokens", [])):
+        raise ValueError("Nemotron embedding does not support single_word added tokens")
     pretokenizer = tokenizer.get("pre_tokenizer") or {}
     parts = pretokenizer.get("pretokenizers", [])
     if (
@@ -167,6 +169,7 @@ def build_engine(weights, cfg, length, precision="bf16", verbose=False, fp8_scal
         const(weights["language_model.embed_tokens.weight"]), ids, 0
     ).get_output(0)
     valid_float = net.add_cast(valid, trt.float32).get_output(0)
+    count = net.add_reduce(valid_float, trt.ReduceOperation.SUM, 1, True).get_output(0)
     # Padded keys are excluded from every query row; padded rows are excluded from pooling.
     if work == trt.float32:
         # The fp32 engine keeps the explicit grouped attention: it is faster than
@@ -177,10 +180,14 @@ def build_engine(weights, cfg, length, precision="bf16", verbose=False, fp8_scal
         )
         reshape = net.add_shuffle(mask)
         reshape.reshape_dims = (1, 1, 1, 1, length)
+        mask = reshape.get_output(0)
+        kv_lengths = None
     else:
-        reshape = net.add_shuffle(net.add_cast(valid, trt.bool).get_output(0))
-        reshape.reshape_dims = (1, 1, 1, length)
-    mask = reshape.get_output(0)
+        # Pass the contiguous valid prefix length to padded fused IAttention
+        # instead of broadcasting a bool mask (avoids Myelin formats.cpp:2942
+        # NVBug 7227494 while preserving O(seq) fused FMHA memory up to 16K).
+        mask = None
+        kv_lengths = net.add_cast(count, trt.int32).get_output(0)
     q_width = heads * dim
 
     def grouped(x, groups):
@@ -209,8 +216,7 @@ def build_engine(weights, cfg, length, precision="bf16", verbose=False, fp8_scal
             layer = net.add_attention(
                 mul(query, scale), key, value, trt.AttentionNormalizationOp.SOFTMAX, False
             )
-            layer.decomposable = True
-            layer.mask = mask
+            layer.key_value_lengths = kv_lengths
             attended = layer.get_output(0)
             transpose = (0, 2, 1, 3)
         reshape = net.add_shuffle(attended)
@@ -246,7 +252,6 @@ def build_engine(weights, cfg, length, precision="bf16", verbose=False, fp8_scal
     total = net.add_reduce(
         mul(hidden, reshape.get_output(0)), trt.ReduceOperation.SUM, 1, True
     ).get_output(0)
-    count = net.add_reduce(valid_float, trt.ReduceOperation.SUM, 1, True).get_output(0)
     reshape = net.add_shuffle(count)
     reshape.reshape_dims = (1, 1)
     mean = op(total, reshape.get_output(0), trt.ElementWiseOperation.DIV)
@@ -299,11 +304,18 @@ def build(request, writer):
     ):
         raise ValueError("Expected the bidirectional Nemotron embedding Ministral3 checkpoint")
     length = request.max_sequence_length or 256
-    if length <= 0 or length > cfg["rope_parameters"]["original_max_position_embeddings"]:
-        raise ValueError("Nemotron embedding profile must remain inside the original RoPE context")
+    max_length = min(16384, cfg["rope_parameters"]["original_max_position_embeddings"])
+    if not 0 < length <= max_length:
+        raise ValueError(f"Nemotron embedding profile must contain 1 to {max_length} tokens")
     pooling = json.loads((directory / "1_Pooling/config.json").read_text())
-    if not pooling.get("pooling_mode_mean_tokens") or not pooling.get("include_prompt"):
-        raise ValueError("Nemotron embedding requires mean pooling including prompt tokens")
+    enabled_modes = {key for key, value in pooling.items() if key.startswith("pooling_mode_") and value}
+    if enabled_modes != {"pooling_mode_mean_tokens"} or not pooling.get("include_prompt"):
+        raise ValueError("Nemotron embedding requires mean-only pooling including prompt tokens")
+    prompts = json.loads((directory / "config_sentence_transformers.json").read_text()).get("prompts")
+    if not isinstance(prompts, dict) or any(
+        not isinstance(prompts.get(role), str) for role in ("query", "document")
+    ):
+        raise ValueError("Nemotron embedding requires string query and document prompts")
     from safetensors import safe_open
 
     index = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
@@ -320,7 +332,6 @@ def build(request, writer):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(directory)
-    prompts = json.loads((directory / "config_sentence_transformers.json").read_text())["prompts"]
     writer.set_header(family="nemotron_embed", task=request.task, backend=request.backend)
     writer.add_bytes(
         "model.plan",

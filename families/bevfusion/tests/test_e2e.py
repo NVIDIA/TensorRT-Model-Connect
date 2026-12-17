@@ -83,13 +83,13 @@ def test_bevfusion_e2e(case_name, request, tmp_path):
     import torch
 
     manifest = CASES[case_name]
-    for variable in (
-        "TRTMC_BEVFUSION_MODEL_DIR",
-        "TRTMC_RUNTIME_ROOT",
-        "TRTMC_NATIVE_BUILD_DIR",
-    ):
+    for variable in ("TRTMC_RUNTIME_ROOT", "TRTMC_NATIVE_BUILD_DIR"):
         assert os.environ.get(variable), f"selected BEVFusion E2E requires {variable}"
-    model_dir = Path(os.environ["TRTMC_BEVFUSION_MODEL_DIR"])
+    model_dir_value = os.environ.get("TRTMC_BEVFUSION_EXTERNAL_FILES_DIR") or os.environ.get(
+        "TRTMC_BEVFUSION_MODEL_DIR"
+    )
+    assert model_dir_value, "selected BEVFusion E2E requires staged external files"
+    model_dir = Path(model_dir_value)
     source = model_dir / "reference"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
@@ -117,6 +117,7 @@ def test_bevfusion_e2e(case_name, request, tmp_path):
         },
     )
     case = manifest["testcases"][0]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     limits = json.loads((ROOT / "thresholds" / f"{case_name}.json").read_text())[
         "threshold_overrides"
     ]
@@ -164,17 +165,27 @@ def test_bevfusion_e2e(case_name, request, tmp_path):
                 np.fromfile(path, np.float32).reshape(shape)
                 for path, shape in zip(paths[:2], shapes)
             ]
+            record_evidence("inputs", {
+                "seed": seed,
+                "text": f"Seed {seed}: camera BEV {camera.shape}, LiDAR BEV {lidar.shape}",
+                "camera_prefix": camera.ravel()[:64],
+                "lidar_prefix": lidar.ravel()[:64],
+            })
+            record_evidence("native", None)
+            record_evidence("reference", None)
             with evidence_stage("reference"), torch.inference_mode():
                 expected = (
                     reference(torch.from_numpy(camera).cuda(), torch.from_numpy(lidar).cuda())
                     .cpu()
                     .numpy()
                 )
+            record_evidence("reference", {"scores": expected, "seed": seed})
             argv = [str(qualifier), str(bundle), str(runtime), *(str(path) for path in paths)]
             record_evidence("commands", {"argv": argv})
             with evidence_stage("native"):
                 subprocess.run(argv, check=True, capture_output=True, text=True)
                 actual = np.fromfile(paths[2], np.float32).reshape(1, 6, 200, 200)
+                record_evidence("native", {"scores": actual, "seed": seed})
                 c_output = tmp_path / f"{seed}-c-output.f32"
                 subprocess.run(
                     [str(c_consumer), *argv[1:5], str(c_output)],

@@ -1,0 +1,77 @@
+Cohere Transcribe 2.0 (cohere_asr_v2) family attribution:
+
+1. Hugging Face Transformers — Cohere ASR feature extractor
+   https://github.com/huggingface/transformers/tree/v5.27.0/src/transformers/models/cohere_asr
+   Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+   Licensed under the Apache License, Version 2.0. See the repository LICENSE.
+   runtime/frontend.cpp adapts the energy-based long-audio chunk splitter and Slaney log-mel
+   spectrogram preprocessing from CohereAsrFeatureExtractor.
+
+2. Hugging Face Transformers — Cohere ASR v2 implementation
+   https://github.com/huggingface/transformers/tree/v5.27.0/src/transformers/models/cohere_asr_v2
+   Copyright 2026 Cohere and the HuggingFace Inc. team. All rights reserved.
+   Licensed under the Apache License, Version 2.0. See the repository LICENSE.
+   runtime/text.cpp adapts the prompt token layout and CJK-aware chunk reassembly from
+   CohereAsrV2Processor; encoder_builder.py and decoder_builder.py mirror the
+   CohereAsrV2ForConditionalGeneration mathematical graph.
+
+3. Hugging Face Transformers — Slaney mel filterbank (`audio_utils.py`)
+   https://github.com/huggingface/transformers/blob/v5.27.0/src/transformers/audio_utils.py
+   Copyright 2023 The HuggingFace Inc. team and the librosa & torchaudio authors.
+   Licensed under the Apache License, Version 2.0. See the repository LICENSE.
+   config.py (`slaney_mel_filterbank`) adapts the Slaney-scale triangular mel filterbank
+   construction and area normalization from `mel_filter_bank`.
+
+4. PyTorch ATen — CPU MT19937 and 16-element Box-Muller normal sampler
+   https://github.com/pytorch/pytorch/tree/v2.12.0
+   runtime/frontend.cpp (`TorchCpuRng` / `fill_torch_normal`) adapts the 24-bit uniform draw
+   and 16-element Box-Muller block transform from PyTorch v2.12.0
+   (`aten/src/ATen/core/TransformationHelper.h`, `aten/src/ATen/core/MT19937RNGEngine.h`, and
+   `aten/src/ATen/native/cpu/DistributionTemplates.h`).
+
+   PyTorch is licensed under the BSD-3-Clause License:
+
+   From PyTorch:
+
+   Copyright (c) 2016-     Facebook, Inc            (Adam Paszke)
+   Copyright (c) 2014-     Facebook, Inc            (Soumith Chintala)
+   Copyright (c) 2011-2014 Idiap Research Institute (Ronan Collobert)
+   Copyright (c) 2012-2014 Deepmind Technologies    (Koray Kavukcuoglu)
+   Copyright (c) 2011-2012 NEC Laboratories America (Koray Kavukcuoglu)
+   Copyright (c) 2011-2013 NYU                      (Clement Farabet)
+   Copyright (c) 2006-2010 NEC Laboratories America (Ronan Collobert, Leon Bottou, Iain Melvin, Jason Weston)
+   Copyright (c) 2006      Idiap Research Institute (Samy Bengio)
+   Copyright (c) 2001-2004 Idiap Research Institute (Ronan Collobert, Samy Bengio, Johnny Mariethoz)
+
+   All rights reserved.
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+
+   2. Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+
+   3. Neither the names of Facebook, Deepmind Technologies, NYU, NEC Laboratories America
+      and IDIAP Research Institute nor the names of its contributors may be
+      used to endorse or promote products derived from this software without
+      specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGE.
+
+5. CohereLabs/cohere-transcribe-2.0 checkpoint
+   https://huggingface.co/CohereLabs/cohere-transcribe-2.0
+   Licensed under the Apache License, Version 2.0.

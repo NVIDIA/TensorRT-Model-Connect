@@ -169,11 +169,9 @@ def sparse_attention(network, hidden, positions, rotary, past, weights, epsilon)
     return linear(gated, "o_proj", 2560, 6144), (k, v, ik), mask
 
 
-def sparse_attention_sublayer(network, hyper, positions, rotary, past, checkpoint, layer, epsilon):
+def sparse_attention_sublayer(network, hyper, positions, rotary, past, checkpoint, prefix, epsilon):
     """Apply both parts of the attention sublayer; preserve its K/V and index state."""
     from .residual import gated_sublayer
-
-    prefix = f"model.language_model.layers.{layer}"
 
     class Projections:
         # sparse_attention checks the exact shape at each use. Normalize the

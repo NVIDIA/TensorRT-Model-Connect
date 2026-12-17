@@ -1,0 +1,23 @@
+{
+  "name": "inkling-2-mini-bf16",
+  "family": "inkling2_loop",
+  "hf_id": "thinkingmachines/Inkling-2-Mini",
+  "hf_revision": "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c",
+  "bundle": "inkling-2-mini-bf16.bundle",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [
+    {
+      "name": "inkling-2-mini-bf16-image",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg",
+      "prompt": "What color is the car? Answer with one word.",
+      "expected_answer": "white",
+      "max_new_tokens": 64,
+      "text_prompt": "The first five prime numbers are 2, 3, 5,",
+      "text_max_new_tokens": 16
+    }
+  ]
+}

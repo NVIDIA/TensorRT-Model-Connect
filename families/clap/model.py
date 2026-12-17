@@ -103,6 +103,8 @@ def build(request, writer):
         raise NotImplementedError(
             "CLAP supports one fp16 or fp32 text embedding, quantization fp8 or none"
         )
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("clap does not support max_prefill_tokens")
     from transformers import AutoTokenizer, ClapConfig
     from safetensors import safe_open
 

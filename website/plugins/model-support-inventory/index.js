@@ -5,9 +5,11 @@
 
 const fs = require('fs');
 const path = require('path');
+const {buildCatalog} = require('./catalog');
 
 const TASKS = {
   audio_codec: ['Audio codec', 'Audio', null, ['encode-audio', 'decode-audio']],
+  audio_to_audio: ['Audio to audio', 'Audio', 'audio-to-audio', null],
   audio_features: ['Audio frame features', 'Audio', null, 'extract-audio-features'],
   multi_vector_retrieval: ['Multi-vector retrieval', 'Multimodal', 'feature-extraction', 'retrieve-embeddings'],
   video_language_generation: ['Video-language generation', 'Multimodal', 'video-text-to-text', 'describe-video'],
@@ -87,6 +89,7 @@ const TASKS = {
   spatial_features_to_class_scores: ['Spatial feature class scores', 'Computer Vision', null, null],
   image_to_pooled_features: ['Pooled image features', 'Computer Vision', 'image-feature-extraction', 'extract-features'],
   image_to_embedding: ['Image embedding', 'Computer Vision', 'image-feature-extraction', 'embed'],
+  audio_to_speaker_embedding: ['Speaker embedding', 'Audio', null, null],
   image_text_to_embedding: ['Image and text embedding', 'Multimodal', null, 'embed'],
   document_words_to_token_features: ['Document words to token features', 'Multimodal', null, null],
   points_to_embedding: ['Point-cloud embedding', 'Computer Vision', null, null],
@@ -105,7 +108,9 @@ const TASKS = {
   batch_text_to_token_features: ['Batch text token features', 'Natural Language Processing', 'feature-extraction', null],
   batch_image_to_token_and_pooled_features: ['Batch image token and pooled features', 'Computer Vision', 'image-feature-extraction', null],
 
+  class_id_to_image: ['Class ID to image', 'Computer Vision', null, null],
   text_to_image: ['Text to image', 'Computer Vision', 'text-to-image', 'generate-image'],
+  embedding_to_image: ['Embedding-conditioned image generation', 'Computer Vision', null, null],
   text_to_mesh: ['Text to mesh', 'Computer Vision', null, null],
   images_text_to_image_edit: ['Images and text to edited image', 'Multimodal', 'image-text-to-image', 'generate-image'],
   masked_image_text_to_image: ['Masked image and text to image', 'Computer Vision', 'image-to-image', 'generate-image'],
@@ -119,6 +124,7 @@ const TASKS = {
   speech_transcription: ['Speech transcription', 'Audio', 'automatic-speech-recognition', 'transcribe'],
   speech_translation: ['Speech translation', 'Audio', null, 'transcribe'],
   audio_language_identification: ['Audio language identification', 'Audio', 'audio-classification', null],
+  audio_to_frame_features: ['Audio frame features', 'Audio', null, null],
   audio_to_class_scores: ['Audio to class scores', 'Audio', 'audio-classification', 'classify'],
   audio_to_timed_labels: ['Audio to timed labels', 'Audio', 'voice-activity-detection', null],
   spectrogram_to_audio: ['Spectrogram to audio', 'Audio', null, null],
@@ -136,6 +142,7 @@ const TASKS = {
   tool_speech_dialogue: ['Speech dialogue with tools', 'Audio', null, null],
 
   images_text_to_text: ['Images and text to text', 'Multimodal', 'image-text-to-text', 'run'],
+  protein_text_to_text: ['Protein and text to text', 'Biology', null, null],
   video_text_to_text: ['Video and text to text', 'Multimodal', 'video-text-to-text', null],
   image_video_text_to_text: ['Image, video and text to text', 'Multimodal', null, null],
   audio_text_to_text: ['Audio and text to text', 'Multimodal', 'audio-text-to-text', null],
@@ -202,6 +209,7 @@ const TASKS = {
   crop_pose_tracking: ['Crop-based pose tracking', 'Robotics', null, null],
   rgbd_initialized_pose_to_tracked_pose: ['RGB-D and initialized pose to tracked pose', 'Robotics', null, null],
   image_state_to_action_chunk: ['Image and state to action chunk', 'Robotics', null, 'control'],
+  trajectory_to_control_predictions: ['Trajectory control predictions', 'Robotics', null, null],
   image_state_action_queue: ['Image and state action queue', 'Robotics', null, null],
   images_state_text_to_action_chunk: ['Images, state and text to action chunk', 'Robotics', null, null],
 
@@ -216,6 +224,7 @@ const TASKS = {
 
   text_to_video: ['Text to video', 'Computer Vision', 'text-to-video', 'generate-video'],
   initial_image_text_to_video: ['Initial image and text to video', 'Multimodal', 'image-text-to-video', 'generate-video'],
+  audio_image_text_to_video: ['Audio, initial image and text to video', 'Multimodal', null, 'generate-video'],
   boundary_frames_text_to_video: ['Boundary frames and text to video', 'Multimodal', 'image-text-to-video', null],
   timed_frames_text_to_video: ['Timed frames and text to video', 'Multimodal', 'image-text-to-video', null],
   video_text_to_video_edit: ['Video and text to edited video', 'Computer Vision', 'video-to-video', null],
@@ -244,7 +253,10 @@ const TASKS = {
   batch_initial_image_text_to_audio_video: ['Batch initial image and text to audio and video', 'Multimodal', null, null],
 };
 
-function taskCommands(taskName) {
+function taskCommands(taskName, videoNumFrames) {
+  if (taskName === 'image_generation' && Number.isInteger(videoNumFrames) && videoNumFrames > 1) {
+    return ['generate-video'];
+  }
   const commands = TASKS[taskName][3];
   return commands ? (Array.isArray(commands) ? [...commands] : [commands]) : [];
 }
@@ -327,7 +339,9 @@ function profileFromManifest(repoRoot, family, filePath) {
     task: manifest.task,
     tasks: [...tasks],
     taskSlugs: [...tasks].map((name) => name.replaceAll('_', '-')),
-    cliCommands: [...new Set([...tasks].flatMap(taskCommands))].sort(),
+    cliCommands: [...new Set([...tasks]
+      .flatMap((name) => taskCommands(name, manifest.video_num_frames)))].sort(),
+    ...(Number.isInteger(manifest.video_num_frames) ? {videoNumFrames: manifest.video_num_frames} : {}),
     precision: manifest.precision,
     quantization: manifest.quantization || 'none',
     parallelMode,
@@ -361,7 +375,8 @@ function taskRecipe(taskName, profiles) {
       slug: family.replaceAll('_', '-'),
       recipeCount: familyProfiles.length,
       hfIds: [...new Set(familyProfiles.map((profile) => profile.hfId))].sort(),
-      cliCommands: taskCommands(taskName),
+      cliCommands: [...new Set(familyProfiles
+        .flatMap((profile) => taskCommands(taskName, profile.videoNumFrames)))],
     })).sort((left, right) => left.family.localeCompare(right.family)),
   };
 }
@@ -414,14 +429,25 @@ function collectModelSupportInventory(repoRoot) {
 function modelSupportInventoryPlugin(context) {
   return {
     name: 'model-support-inventory',
-    loadContent() {
-      return collectModelSupportInventory(path.resolve(context.siteDir, '..'));
+    async postBuild({outDir}) {
+      const notices = ['@fontsource-variable/inter', 'lucide-react'].map((pkg) =>
+        pkg + '\n\n' + fs.readFileSync(require.resolve(pkg + '/LICENSE'), 'utf8'));
+      await fs.promises.writeFile(path.join(outDir, 'model-recipe-notices.txt'), notices.join('\n\n'));
+    },
+    async loadContent() {
+      const {generate} = require('@docusaurus/utils');
+      const root = path.resolve(context.siteDir, '..');
+      const inventory = collectModelSupportInventory(root);
+      const catalog = await buildCatalog(root, inventory, TASKS, taskCommands);
+      // Only recipe routes import the generated catalog. Keep it out of the site-wide bundle.
+      await generate(context.generatedFilesDir, 'model-recipes.json', JSON.stringify(catalog));
+      return inventory;
     },
     contentLoaded({content, actions}) {
-      actions.setGlobalData(content);
       const routeBase = context.baseUrl.replace(/\/$/, '');
-      const taskPage = path.join(context.siteDir, 'src/components/ModelRecipes/TaskPage.js');
-      const familyPage = path.join(context.siteDir, 'src/components/ModelRecipes/FamilyPage.js');
+      // Docusaurus publishes these module IDs in its client route registry.
+      const taskPage = '@site/src/components/ModelRecipes/TaskPage.js';
+      const familyPage = '@site/src/components/ModelRecipes/FamilyPage.js';
       for (const task of content.taskRecipes) {
         actions.addRoute({
           path: `${routeBase}/models-recipes/model-recipes/tasks/${task.slug}`,

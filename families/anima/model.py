@@ -90,11 +90,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("anima does not support dynamic_kv_cache")
     if (
-        request.task != "image_generation"
+        request.task != "text_to_image"
         or request.precision != "fp32"
         or request.backend != "trt"
     ):
-        raise ValueError("anima requires FP32 image_generation with backend=trt")
+        raise ValueError("anima requires FP32 text_to_image with backend=trt")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -107,6 +107,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("anima does not support quantization, precision overrides or MTP")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("anima does not support max_prefill_tokens")
     if request.max_sequence_length not in (None, 64):
         raise ValueError("anima requires a 64-token text profile")
     if (

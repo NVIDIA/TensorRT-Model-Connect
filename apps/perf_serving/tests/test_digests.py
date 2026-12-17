@@ -29,6 +29,8 @@ def test_audio_digest_from_wav_or_array_and_other_operations_untouched(tmp_path)
     soundfile.write(tmp_path / "output.1.wav", tone, 24000, subtype="FLOAT")
     digest = add_media_digests({"sample_rate": 24000}, "generate_audio", tmp_path)["audio_digest"]
     assert abs(digest["seconds"] - 1.0) < 1e-6 and abs(digest["rms"] - 0.5 / 2 ** 0.5) < 1e-3
+    for op in ("codec_audio", "vocode", "decode_audio_codes"):
+        assert "audio_digest" in add_media_digests({"sample_rate": 24000}, op, tmp_path)
     assert add_media_digests({"text": "x"}, "generate", tmp_path) == {"text": "x"}
 
 

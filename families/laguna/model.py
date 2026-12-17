@@ -134,6 +134,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("laguna does not expose mixed-precision layer selection")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("laguna does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("laguna does not support max_prefill_tokens")
     precision = str(request.precision).lower()
     if precision not in _STORAGE:
         raise ValueError("laguna precision must be bf16 (native) or fp32")

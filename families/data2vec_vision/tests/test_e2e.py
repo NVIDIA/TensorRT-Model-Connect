@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "data2vec_vision"
 TASKS = frozenset({"image_to_token_features"})
@@ -43,6 +44,7 @@ def _selected(config, case_name):
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select data2vec_vision with an explicit E2E selector")
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     import torch
     from PIL import Image
     from transformers import AutoImageProcessor, Data2VecVisionModel
@@ -79,6 +81,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         image = Image.fromarray(source)
         path = tmp_path / f"input-{index}.png"
         image.save(path)
+        record_evidence("inputs", {"image": path})
         result = subprocess.run(
             [
                 str(binary),
@@ -101,8 +104,10 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             expected = reference(
                 **processor(images=image, return_tensors="pt")
             ).last_hidden_state.numpy()
+        record_evidence("reference", expected)
         assert actual["last_hidden_state_shape"] == list(expected.shape)
         native = np.asarray(actual["last_hidden_state"], dtype=np.float32).reshape(expected.shape)
+        record_evidence("native", native)
         assert np.isfinite(native).all()
         np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
         tokens = actual["tokens"]

@@ -143,11 +143,16 @@ def resolve(model_dir, weights: dict) -> dict:
         raise NotImplementedError(f"gte builds the exact gelu only, not {activation!r}")
 
     type_vocab = int(config.get("type_vocab_size", 0) or 0)
-    if type_vocab > 0:
+    multilingual = config.get("model_type") == "gte"
+    if type_vocab > 0 and not (multilingual and type_vocab == 1):
         raise NotImplementedError(
             "gte builds the token-type-free embedding; this checkpoint declares "
             f"type_vocab_size={type_vocab}")
-    if "embeddings.token_type_embeddings.weight" in weights:
+    if type_vocab == 1 and multilingual:
+        table = np.asarray(weights.get("embeddings.token_type_embeddings.weight"))
+        if table.shape != (1, hidden_size):
+            raise ValueError("gte multilingual token-type table must have shape [1, hidden_size]")
+    elif "embeddings.token_type_embeddings.weight" in weights:
         raise ValueError("gte found a token_type_embeddings table the config denies")
 
     if config.get("logn_attention_scale", False):
@@ -172,6 +177,19 @@ def resolve(model_dir, weights: dict) -> dict:
     if max_positions <= 0:
         raise ValueError("gte config does not state a position limit")
 
+    parameters = config.get("rope_parameters")
+    if parameters is not None:
+        if not multilingual or parameters.get("rope_type") != "linear":
+            raise NotImplementedError("gte rope_parameters requires the multilingual linear rotary")
+        if config.get("rope_scaling") is not None:
+            raise ValueError("gte cannot combine two rotary scaling declarations")
+        theta = float(parameters["rope_theta"])
+        linear_factor = float(parameters["factor"])
+        if not np.isfinite([theta, linear_factor]).all() or theta <= 0 or linear_factor < 1:
+            raise ValueError("gte linear rotary parameters must be finite and positive")
+    else:
+        theta, linear_factor = float(config.get("rope_theta", 10000.0)), 1.0
+
     return {
         "vocab_size": int(vocab_size),
         "hidden_size": int(hidden_size),
@@ -180,8 +198,10 @@ def resolve(model_dir, weights: dict) -> dict:
         "num_heads": num_heads,
         "head_dim": head_dim,
         "eps": float(config.get("layer_norm_eps", 1e-12)),
-        "rope_theta": float(config.get("rope_theta", 10000.0)),
+        "rope_theta": theta,
         "rope_scaling_factor": _rope_scaling(config),
+        "rope_linear_factor": linear_factor,
+        "type_vocab_size": type_vocab,
         "max_positions": max_positions,
         "pad_token_id": int(config.get("pad_token_id", 0)),
     }

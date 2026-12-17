@@ -1,0 +1,23 @@
+{
+  "name": "auraflow-v03-768-bf16",
+  "hf_id": "fal/AuraFlow-v0.3",
+  "hf_revision": "2cd8588f04c886002be4571697d84654a50e3af3",
+  "bundle": "auraflow-v03-768-bf16.bundle",
+  "family": "aura_flow",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "image_height": 768,
+  "image_width": 768,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "auraflow-v03-768-bf16",
+      "premerge": true,
+      "prompt": "A whimsical watercolor illustration of a red fox holding a yellow umbrella in a rainy pine forest.",
+      "negative_prompt": "blurry, text, watermark",
+      "num_inference_steps": 30,
+      "guidance_scale": 3.5,
+      "seed": 410
+    }
+  ]
+}

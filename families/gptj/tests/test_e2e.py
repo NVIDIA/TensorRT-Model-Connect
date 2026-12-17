@@ -76,6 +76,28 @@ def _reference(model_dir, prompts, max_new_tokens):
     return results
 
 
+def native_paths():
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    configured = (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK)
+    helper = native_build / "gptj_e2e"
+    targets = [helper.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime and (runtime / "trtmc").is_file():
+        binary = runtime / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if configured:
+        command = ["cmake", "--build", str(native_build), "--target", *targets]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
+    for exe in (binary, helper):
+        assert exe.is_file() and os.access(exe, os.X_OK), f"missing native executable: {exe}"
+    return runtime, binary, helper
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     case = next(item for item in MANIFEST["testcases"] if item["name"] == case_name)
     assert case["reference_precision"] == "fp32"
@@ -83,17 +105,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     check_cached_decoder()
     model_dir = _checkpoint()
     assert resolve_family(load_model_metadata(model_dir))[0] == "gptj"
-    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "gptj_e2e"]
     with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
-    binary = Path(os.environ["TRTMC_BINARY"])
+        runtime, binary, consumer = native_paths()
     assert (runtime / "libtrtmc_model_gptj.so").is_file()
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
-    consumer = native_build / "gptj_e2e"
-    assert consumer.is_file()
+    assert case["prompt"] == case["prompts"][0]
     prompts = [*case["prompts"], case["prompts"][0]]
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": MANIFEST["hf_id"],

@@ -225,10 +225,12 @@ def build(request, writer):
     """Build one family-owned LED bundle, with a fixed source/cache capacity."""
     if request.backend != "trt":
         raise NotImplementedError("led currently supports backend=trt")
-    if request.task != "text_generation" or request.precision != "fp32":
-        raise ValueError("led supports text_generation with precision=fp32")
+    if request.task != "conditional_text_generation" or request.precision != "fp32":
+        raise ValueError("led supports conditional_text_generation with precision=fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("led does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("led does not support max_prefill_tokens")
     for field, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
         ("tensor_parallel_size", request.tensor_parallel_size, 1),

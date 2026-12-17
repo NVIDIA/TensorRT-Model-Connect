@@ -23,6 +23,13 @@ def test_architecture_also_resolves():
     assert support.default_task == "text_to_embedding"
 
 
+def test_community_multilingual_model_type_resolves():
+    support = describe(ModelMetadata(config={"model_type": "gte"}, model_index={}))
+    assert support is not None
+    assert support.tasks == ("text_to_embedding",)
+    assert support.default_task == "text_to_embedding"
+
+
 def test_other_text_encoders_are_not_claimed():
     # The BERT-shaped families next door cover these. This checkpoint shares
     # their tokenizer and almost nothing else: rotary positions instead of a

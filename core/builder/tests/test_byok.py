@@ -54,7 +54,8 @@ def test_add_kernel_keeps_borrowed_field_buffers_alive(
     seen = []
 
     class Creator:
-        def create_plugin(self, name, fields):
+        def create_plugin(self, name, fields, phase):
+            assert phase == fake_trt.TensorRTPhase.BUILD
             gc.collect()
             assert all(field.token in alive for field in fields), (
                 "PluginField payload was released before create_plugin"
@@ -69,6 +70,7 @@ def test_add_kernel_keeps_borrowed_field_buffers_alive(
         PluginField=BorrowedField,
         PluginFieldCollection=lambda fields: fields,
         PluginFieldType=SimpleNamespace(CHAR="char"),
+        TensorRTPhase=SimpleNamespace(BUILD="build"),
         get_plugin_registry=lambda: SimpleNamespace(get_creator=lambda *args: Creator()),
     )
     monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
@@ -78,7 +80,7 @@ def test_add_kernel_keeps_borrowed_field_buffers_alive(
         SimpleNamespace(dumps=lambda *args, **kwargs: TrackedString(json.dumps(*args, **kwargs))),
     )
     layer = SimpleNamespace(num_outputs=1, get_output=lambda index: "output")
-    network = SimpleNamespace(add_plugin_v2=lambda inputs, plugin: layer)
+    network = SimpleNamespace(add_plugin_v3=lambda inputs, shape_inputs, plugin: layer)
 
     assert byok.add_kernel(
         network,
@@ -110,20 +112,22 @@ def test_add_kernel_uses_one_explicit_plugin_library(
             fields.append(self)
 
     class Creator:
-        def create_plugin(self, name, collection):
+        def create_plugin(self, name, collection, phase):
             assert name == "tvm_ffi_kernel"
             assert len(collection) == 2
+            assert phase == fake_trt.TensorRTPhase.BUILD
             return object()
 
     class Registry:
         def get_creator(self, name, version, namespace):
-            assert (name, version, namespace) == ("TvmFfiKernel", "1", "")
+            assert (name, version, namespace) == ("TvmFfiKernel", "2", "")
             return Creator()
 
     fake_trt = SimpleNamespace(
         PluginField=PluginField,
         PluginFieldCollection=lambda values: values,
         PluginFieldType=SimpleNamespace(CHAR="char"),
+        TensorRTPhase=SimpleNamespace(BUILD="build"),
         get_plugin_registry=lambda: Registry(),
     )
     monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
@@ -138,8 +142,9 @@ def test_add_kernel_uses_one_explicit_plugin_library(
 
     class Network:
         @staticmethod
-        def add_plugin_v2(inputs, plugin):
+        def add_plugin_v3(inputs, shape_inputs, plugin):
             assert inputs == ["input"]
+            assert shape_inputs == []
             assert plugin is not None
             return Layer()
 

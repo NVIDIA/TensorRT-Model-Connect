@@ -1,0 +1,15 @@
+{
+  "name": "acestep-1-5-turbo-bf16",
+  "hf_id": "ACE-Music/Ace-Step1.5",
+  "hf_revision": "19671f406d603126926c1b7e2adc169acbcade22",
+  "bundle": "acestep-1-5-turbo-bf16.bundle",
+  "family": "ace_step_1_5",
+  "task": "text_to_audio",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "testcases": [
+    {"name": "acestep-1-5-turbo-jazz", "premerge": true, "prompt_file": "jazz.txt", "seed": 42},
+    {"name": "acestep-1-5-turbo-synthwave", "premerge": true, "prompt_file": "synthwave.txt", "seed": 42}
+  ]
+}

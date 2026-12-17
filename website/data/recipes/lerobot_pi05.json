@@ -1,0 +1,11 @@
+{
+  "studies": [
+    {
+      "title": "Pi0.5 action chunks with Edge-LLM",
+      "url": "/models-recipes/pi05-edge-llm"
+    }
+  ],
+  "cliBuildFields": [
+    "pi05_policy_config"
+  ]
+}

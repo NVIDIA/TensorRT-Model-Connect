@@ -1,0 +1,26 @@
+{
+  "name": "latte-1",
+  "hf_id": "maxin-cn/Latte-1",
+  "hf_revision": "0653024365272f061fc44d1078134df22842b687",
+  "bundle": "latte-1.bundle",
+  "family": "latte",
+  "task": "text_to_video",
+  "precision": "fp32",
+  "trust_remote_code": false,
+  "image_height": 512,
+  "image_width": 512,
+  "video_num_frames": 16,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "latte-1-fp32",
+      "premerge": true,
+      "prompt": "A red sailboat glides on a blue lake surrounded by pine trees.",
+      "negative_prompt": "",
+      "seed": 42,
+      "num_steps": 40,
+      "guidance_scale": 7.5,
+      "fps": 8
+    }
+  ]
+}
