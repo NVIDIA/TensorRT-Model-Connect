@@ -126,7 +126,10 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     with evidence_stage("native"):
         subprocess.run(
             [
-                str(Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime) / "test_kandinsky5_sdk_cpp"),
+                str(
+                    Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime)
+                    / "test_kandinsky5_sdk_cpp"
+                ),
                 str(target),
                 str(runtime),
                 str(source),
@@ -165,10 +168,19 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     with evidence_stage("compare"):
         assert metadata == {"height": 1024, "width": 1024, "channels": 3}
         assert np.isfinite(actual).all() and np.isfinite(expected).all()
-        np.testing.assert_allclose(actual, expected, atol=0.01, rtol=0)
         error = actual.astype(np.float64) - expected.astype(np.float64)
-        assert np.abs(error).mean() <= 0.002
-        psnr = -10 * np.log10(max(np.square(error).mean(), 1e-30))
+        mean_absolute_error = float(np.abs(error).mean())
+        psnr = float(-10 * np.log10(max(np.square(error).mean(), 1e-30)))
+        record_evidence(
+            "comparison",
+            {
+                "maximum_absolute_pixel_error": float(np.abs(error).max()),
+                "mean_absolute_error": mean_absolute_error,
+                "psnr_db": psnr,
+            },
+        )
+        np.testing.assert_allclose(actual, expected, atol=0.01, rtol=0)
+        assert mean_absolute_error <= 0.002
         assert psnr >= 40.0
     record_evidence("native", {"pixels": str(destination) + ".f32"})
     record_evidence("reference", {"shape": list(expected.shape), "psnr_db": float(psnr)})
