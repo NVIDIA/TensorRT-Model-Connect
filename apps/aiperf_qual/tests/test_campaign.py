@@ -1121,6 +1121,33 @@ def test_hosts_that_may_merge_show_the_same_campaign_inputs(tmp_path):
     assert digests[0] == digests[1]  # only each host's own runtime build and dependency set differ
     assert digests[2] != digests[0]
 
+
+def test_run_context_aggregates_repeated_queue_fragments_per_host(tmp_path):
+    """Dynamic-queue campaigns produce hundreds of fragments; run_context collapses them per (host, inputs)."""
+    required = {"code": "c", "harness": "h", "tensorrt": "11.4", "torch": "2.9", "transformers": "5.0"}
+    roots = []
+    for frag, host, started in (
+        ("q001-1", "host-a", 1000.0),
+        ("q002-1", "host-b", 1100.0),
+        ("q003-1", "host-a", 2000.0),
+        ("q004-1", "host-b", 2500.0),
+    ):
+        root = tmp_path / frag
+        (root / f"m-{frag}").mkdir(parents=True)
+        (root / campaign.PLAN).write_text(json.dumps({"host": host, "fragment": frag, "inputs": required}))
+        (root / f"m-{frag}" / "report.json").write_text(json.dumps({
+            "task": "t", "started": started, "verdict": {"category": "measured"},
+        }))
+        roots.append(root)
+
+    context = campaign.run_context(roots)
+    entries = context.split(" · ")
+    assert len(entries) == 2
+    assert "host host-a (2 fragments)" in entries[0]
+    assert "host host-b (2 fragments)" in entries[1]
+    assert "q001-1" not in context and "q003-1" not in context
+
+
 def test_html_pass_rate_excludes_inconclusive_accuracy(tmp_path):
     from trtmc_aiperf_qual.report_html import render
 
