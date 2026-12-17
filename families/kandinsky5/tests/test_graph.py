@@ -111,3 +111,77 @@ def test_rotary_export_retains_publisher_precision(tmp_path, monkeypatch):
     assert len(rotary_products) == 2 * (
         source.config.num_text_blocks + source.config.num_visual_blocks
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dynamic", [False, True], ids=["visual", "text"])
+def test_rotary_tensor_rt_matches_separate_fp32_products(tmp_path, dynamic):
+    import tensorrt as trt
+    import torch
+    from diffusers.models.transformers.transformer_kandinsky import (
+        Kandinsky5RoPE1D,
+        Kandinsky5RoPE3D,
+    )
+
+    from families.kandinsky5.rotary import bind_rotary
+
+    class Rotation(torch.nn.Module):
+        def forward(self, table, values):
+            rotated = (table * values).sum(-1)
+            return rotated.reshape(*values.shape[:4], 2).to(torch.bfloat16).float()
+
+    generator = torch.Generator().manual_seed(53)
+    if dynamic:
+        table = Kandinsky5RoPE1D(64)(torch.arange(512)).unsqueeze(0)
+    else:
+        sizes = (1, 64, 64)
+        table = Kandinsky5RoPE3D((16, 24, 24))(
+            (1, *sizes), [torch.arange(size) for size in sizes]
+        ).flatten(1, 3)
+    values = torch.randn(1, table.shape[1], 4, 32, 1, 2, generator=generator)
+    rotation = Rotation()
+    export_inputs = (table[:, :32], values[:, :32]) if dynamic else (table, values)
+    path = tmp_path / "rotation.onnx"
+    with torch.inference_mode():
+        torch.onnx.export(
+            rotation,
+            export_inputs,
+            str(path),
+            opset_version=17,
+            dynamo=False,
+            input_names=["table", "values"],
+            output_names=["rotation"],
+            dynamic_axes={name: {1: "sequence"} for name in ("table", "values", "rotation")}
+            if dynamic
+            else None,
+        )
+
+    logger = trt.Logger(trt.Logger.ERROR)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    parser = trt.OnnxParser(network, logger)
+    assert parser.parse_from_file(str(path))
+    bind_rotary(network, path, 1)
+    config = builder.create_builder_config()
+    config.clear_flag(trt.BuilderFlag.TF32)
+    if dynamic:
+        profile = builder.create_optimization_profile()
+        profile.set_shape("table", (1, 1, 1, 32, 2, 2), (1, 32, 1, 32, 2, 2), table.shape)
+        profile.set_shape("values", (1, 1, 4, 32, 1, 2), (1, 32, 4, 32, 1, 2), values.shape)
+        assert config.add_optimization_profile(profile) == 0
+    serialized = builder.build_serialized_network(network, config)
+    assert serialized is not None
+    runtime = trt.Runtime(logger)
+    engine = runtime.deserialize_cuda_engine(serialized)
+    assert engine is not None
+    context = engine.create_execution_context()
+    table, values = table.cuda(), values.cuda()
+    expected = rotation(table, values)
+    actual = torch.empty_like(expected)
+    for name, tensor in (("table", table), ("values", values)):
+        assert context.set_input_shape(name, tensor.shape)
+        assert context.set_tensor_address(name, tensor.data_ptr())
+    assert context.set_tensor_address("rotation", actual.data_ptr())
+    assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

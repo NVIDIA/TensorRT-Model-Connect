@@ -125,6 +125,13 @@ def export_plan(module, inputs, names, output, directory: Path, *, mode, verbose
             "kandinsky5 import failed: "
             + "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
         )
+    if mode == "denoiser":
+        from .rotary import bind_rotary
+
+        model_config = module.model.config
+        bind_rotary(
+            network, path, 2 * (model_config.num_text_blocks + model_config.num_visual_blocks)
+        )
     if [network.get_input(i).name for i in range(network.num_inputs)] != list(names):
         raise ValueError("kandinsky5 graph inputs disagree with its native contract")
     config = builder.create_builder_config()

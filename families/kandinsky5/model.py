@@ -142,6 +142,7 @@ def build(request, writer):
             "latent_side": 128,
             "text_tokens": 512,
             "text_width": 3584,
+            "requires_rotary_kernel": True,
             "pad_token_id": pipeline.tokenizer.tokenizer.pad_token_id,
             "clip_eos_token_id": pipeline.tokenizer_2.eos_token_id,
             "clip_pad_token_id": pipeline.tokenizer_2.pad_token_id,

@@ -9,6 +9,45 @@
 
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+
+#ifdef TRTMC_KANDINSKY5_HAS_BYOK
+#include "trtmc/byok.h"
+
+#include <dlfcn.h>
+#include <filesystem>
+#endif
+
+extern "C" const char* trtmc_kandinsky5_register_rotary() noexcept {
+#ifdef TRTMC_KANDINSKY5_HAS_BYOK
+    try {
+        static const bool registered = [] {
+            Dl_info info{};
+            if (!dladdr(reinterpret_cast<const void*>(&trtmc_kandinsky5_register_rotary), &info) ||
+                !info.dli_fname) {
+                throw std::runtime_error("Kandinsky 5 could not locate its native model library");
+            }
+            trtmc::load_byok_kernel(std::filesystem::canonical(info.dli_fname).string(),
+                                    "kandinsky5_rotary", "kandinsky5.rotary_fp32_v1");
+            return true;
+        }();
+        static_cast<void>(registered);
+        return nullptr;
+    } catch (const std::exception& exception) {
+        try {
+            static thread_local std::string error;
+            error = exception.what();
+            return error.c_str();
+        } catch (...) {
+            return "Kandinsky 5 rotary registration failed";
+        }
+    } catch (...) {
+        return "Kandinsky 5 rotary registration failed";
+    }
+#else
+    return "Kandinsky 5 FP32 rotary requires TVM-FFI BYOK";
+#endif
+}
+
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("kandinsky5 does not support --kv-cache-size");
@@ -16,6 +55,11 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
         throw std::invalid_argument("kandinsky5 bundle task is unsupported");
     const auto raw = context.reader.read_section("runtime.json");
     const auto j = nlohmann::json::parse(raw.begin(), raw.end());
+    if (j.value("requires_rotary_kernel", false)) {
+        if (const auto* error = trtmc_kandinsky5_register_rotary()) {
+            throw std::runtime_error(error);
+        }
+    }
     trtmc::kandinsky5::RuntimeConfig config;
     config.height = j.at("height");
     config.width = j.at("width");
