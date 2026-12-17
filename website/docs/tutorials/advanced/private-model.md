@@ -91,10 +91,22 @@ the same PyTorch answers and the same acceptance criteria.
 <Tabs>
 <TabItem value="agent" label="Generate with an agent">
 
-Open the checkout in an agent approved for the source code. Share the
-inference code and the instructions below. Keep real weights outside the
-agent's accessible files. Ask it to stop after writing the family so you
-can review and run the build yourself.
+Give the agent a **separate workspace**. The build checkout now contains
+weights, inputs and answers, even if Git ignores them. In the build shell,
+prepare a directory containing only this guide and the inference script.
+
+```bash
+kit=$(mktemp -d)
+mkdir -p "$kit/examples/private_model" "$kit/families"
+cp examples/private_model/{README.md,reference.py} "$kit/examples/private_model/"
+echo "$kit"
+```
+
+Allow the agent to access only the printed directory. Open it as the
+workspace root and send the prompt below. The README in that directory
+contains the interface notes. For a private project, share only approved
+code and the tensor schema. Keep the original checkpoint and the entire
+build checkout outside the agent's environment.
 
 ```text
 Read examples/private_model/reference.py and the interface notes in the
@@ -112,8 +124,10 @@ Export trtmc_create_family(const trtmc::FamilyContext&). Use context.reader
 to read the plan and context.backend to create the module.
 Implement trtmc::IImageClassification. Its classify(const float* pixels,
 int32_t height, int32_t width) method receives interleaved RGB in [0,1].
-Require 224x224, normalize by the checkpoint mean and std, transpose HWC to CHW
-and call the engine. Return trtmc::ClassificationResult with all logits,
+Require 224x224. Normalize RGB by (x - mean) / std. Check the checkpoint's
+pretrained_cfg at build time against mean [0.485, 0.456, 0.406] and std
+[0.229, 0.224, 0.225]. Transpose HWC to CHW and call the engine.
+Return trtmc::ClassificationResult with all logits,
 top_class (argmax) and top_score (winning softmax probability).
 
 Leave the original checkpoint, core, reference and tests unchanged.
@@ -146,11 +160,18 @@ family without looking at the reference solution.
   Keep the normalized CHW vector alive during the call. Wrap it as
   `trtmc::Tensor input{data.data(), {1, 3, 224, 224}, trtmc::DType::kFloat32};`.
   Use `auto outputs = module->forward({{"pixels", input}});` and
-  `outputs.at("logits")`. Check the returned tensor's `shape`, `dtype` and
-  `data` fields. Copy all 1,000 floats into the `result.logits` vector before
+  `outputs.at("logits")`. This call returns host-readable output. Check
+  the returned tensor's `shape`, `dtype` and `data` fields. Copy all 1,000 floats into the `result.logits` vector before
   the next call.
 
 </details>
+
+After review, copy the generated directory back from the isolated workspace
+in your original build shell. This command leaves an existing family intact.
+
+```bash
+test ! -e families/private_resnet18 && cp -R "$kit/families/private_resnet18" families/
+```
 
 Check that the agent wrote only the new family. The C++ classifier must
 normalize the three channels exactly once and turn the interleaved pixels
@@ -297,6 +318,9 @@ cd build-private-resnet18/deploy
 ./trtmc classify resnet18.bundle --runtime-root . --image ../inputs/car.png
 ```
 
+When capturing the result, parse standard output alone. Timing messages
+go to standard error and can interrupt the JSON if both streams are merged.
+
 Look for `"top_class":817`, `"top_score"` near 0.696 and 1,000 logits.
 The CLI uses native C++. The build machine retains the PyTorch project
 and original checkpoint.
@@ -337,11 +361,12 @@ native CLI. Use the reported `family` for `TRTMC_BUILD_FAMILIES` and the
 `trtmc_model_<family>` target. The header's Task tells you which
 [CLI operation](../../api/cli-reference.md) to use.
 
-| Example | Family and Task | Request |
-| --- | --- | --- |
-| ResNet-18 in this tutorial | `private_resnet18` · `classification` | `classify` with `--image` |
-| Qwen3-0.6B | `qwen` · `text_continuation` | `run` with `--prompt` or a JSON array in `--token-ids` |
-| all-MiniLM-L6-v2 | `bert` · `embedding` | Build with `--task embedding` and run `embed` with `--text` |
+- **ResNet-18** uses `private_resnet18` and `classification`. Pass the PNG
+  with `classify` and `--image`.
+- **Qwen3-0.6B** uses `qwen` and `text_continuation`. Use `run` with `--prompt`
+  or a JSON array in `--token-ids`.
+- **all-MiniLM-L6-v2** uses `bert`. Build with `--task embedding`, then
+  call `embed` with `--text` to obtain the normalized sentence vector.
 
 For generation, match the tokenizer, chat template, precision and
 generation limit. Use `--temperature 0 --top-k 1` for greedy decoding.
