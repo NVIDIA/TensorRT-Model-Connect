@@ -50,10 +50,14 @@ export CMAKE_PREFIX_PATH="$TRTMC_RUNTIME_ROOT${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX
 ```
 
 Prepare the isolated publisher environment with
-`MODEL=joy_echo python -m tools.ci pipeline setup`. You can also set
-`TRTMC_JOY_ECHO_REFERENCE_PYTHON` to a Python executable in an environment with
-`families/joy_echo/tests/requirements.txt` installed. The isolated environment
-uses the publisher's Transformers 4.57.6 pin. The SDK uses Transformers 5.2.0.
+`MODEL=joy_echo python -m tools.ci pipeline setup`. This command first installs
+and verifies the cached native wheel or the single compatible wheel in `dist/`.
+If you need to build that wheel, run `python -m tools.ci pipeline package` first.
+
+For a source-only build, install `families/joy_echo/tests/requirements.txt` in a
+separate Python environment with CUDA-enabled PyTorch. Set
+`TRTMC_JOY_ECHO_REFERENCE_PYTHON` to that environment's Python executable.
+The publisher environment uses Transformers 4.57.6. The SDK uses Transformers 5.2.0.
 Run `python -m pytest families/joy_echo/tests/test_e2e.py --e2e-model joy_echo`.
 The reference changes only the random-number
 provider to replay the documented stream, checking every draw's shape and
