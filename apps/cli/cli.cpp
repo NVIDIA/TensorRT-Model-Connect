@@ -308,6 +308,8 @@ std::int32_t checked_count(std::size_t count, const std::string& field) {
     return static_cast<std::int32_t>(count);
 }
 
+constexpr std::uint64_t kMaxRawLatentBytes = 256ULL * 1024ULL * 1024ULL;
+
 std::vector<float> read_float32_file(const std::string& path, std::uint64_t max_bytes) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input)
@@ -577,7 +579,7 @@ ImageGenerationConfig image_config(const Command& command) {
     if (has_option(command, "--initial-latents-raw")) {
         const std::uint64_t max_bytes = (command.kind == CommandKind::kGenerateVideo ||
                                          command.kind == CommandKind::kGenerateWorld)
-                                            ? (256ULL * 1024ULL * 1024ULL)
+                                            ? kMaxRawLatentBytes
                                             : 0ULL;
         config.initial_latents =
             read_float32_file(command.options.at("--initial-latents-raw"), max_bytes);
@@ -1600,8 +1602,10 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         config.seed = int_option(command, "--seed", config.seed, -1);
         if (has_option(command, "--negative-prompt"))
             config.negative_prompt = command.options.at("--negative-prompt");
-        if (has_option(command, "--initial-latents-raw"))
-            config.initial_latents = read_float32_file(command.options.at("--initial-latents-raw"));
+        if (has_option(command, "--initial-latents-raw")) {
+            config.initial_latents =
+                read_float32_file(command.options.at("--initial-latents-raw"), kMaxRawLatentBytes);
+        }
         const auto path = require_option(command, "--output");
         const auto result = require_interface<IAudioDiffusionGeneration>(task).generate_audio(
             require_option(command, "--prompt"), config);

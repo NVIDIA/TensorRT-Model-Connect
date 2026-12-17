@@ -90,6 +90,12 @@ int main(int argc, char** argv) {
             check(invalid.code != 0 && invalid.out.empty(),
                   "invalid audio diffusion request accepted");
         }
+        std::filesystem::resize_file(latents, 256ULL * 1024ULL * 1024ULL + sizeof(float));
+        const auto oversized = invoke({"--prompt", "defaults", "--output", output.string(),
+                                       "--initial-latents-raw", latents.string()});
+        check(oversized.code != 0 && oversized.out.empty() &&
+                  oversized.error.find("exceeds the input size limit") != std::string::npos,
+              "audio diffusion did not reject oversized latents at the input size check");
         std::filesystem::remove(bundle);
         std::filesystem::remove(latents);
         std::filesystem::remove(output);
