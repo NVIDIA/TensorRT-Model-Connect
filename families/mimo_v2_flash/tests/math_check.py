@@ -186,10 +186,13 @@ def check_math():
         plan, parameters = compile_engine(dict(weights), c, mode, layer, capacity=72, debug=debug)
         engine = runtime.deserialize_cuda_engine(plan)
         assert engine
-        engines[(mode, layer, debug)] = engine, engine.create_execution_context(), parameters
+        engines[(mode, layer, debug)] = engine, parameters
 
     def run(key, inputs):
-        engine, context, parameters = engines[key]
+        engine, parameters = engines[key]
+        # Each native prefix replay loads a fresh layer execution context.
+        context = engine.create_execution_context()
+        assert context
         return execute(
             engine,
             context,
