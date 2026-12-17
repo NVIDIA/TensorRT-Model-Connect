@@ -12,7 +12,7 @@ import pytest
 def native_build_prefix():
     roots = [
         value
-        for key in ("TRTMC_NATIVE_BUILD_DIR", "TRTMC_RUNTIME_ROOT")
+        for key in ("TRTMC_RUNTIME_ROOT", "TRTMC_NATIVE_BUILD_DIR")
         if (value := os.environ.get(key))
     ]
     with pytest.MonkeyPatch.context() as env:

@@ -470,8 +470,9 @@ def test_dual_profile_dynamic_gdn_native_kv_matches_single_engine(
 
 @pytest.mark.gpu
 @pytest.mark.trt
-def test_dual_profile_media_matches_single_engine(tmp_path: Path) -> None:
-    """Dual-profile engine with media_inputs=True matches single-token media stepping."""
+@pytest.mark.parametrize("precision", ["fp32", "fp16"])
+def test_dual_profile_media_matches_single_engine(tmp_path: Path, precision: str) -> None:
+    """Dual-profile engine with media_inputs=True matches single-token media in FP32 and FP16."""
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     if not native_kernels.gdn_kernels_available():
@@ -485,13 +486,15 @@ def test_dual_profile_media_matches_single_engine(tmp_path: Path) -> None:
     instance = model._Qwen35Model()
     weights = instance.load_weights(str(tmp_path), config)
 
-    single = _engine(instance.build_engine(config, weights, 32, precision="fp32", media_inputs=True))
+    single = _engine(
+        instance.build_engine(config, weights, 32, precision=precision, media_inputs=True)
+    )
     dual = _engine(
         instance.build_engine(
             config,
             weights,
             32,
-            precision="fp32",
+            precision=precision,
             media_inputs=True,
             prefill_rows=32,
             dual_profile=True,
@@ -502,13 +505,16 @@ def test_dual_profile_media_matches_single_engine(tmp_path: Path) -> None:
     assert dual.num_optimization_profiles == 2
 
     hidden = config.hidden_size
-    features = torch.randn(len(PROMPT), hidden, generator=torch.Generator().manual_seed(1))
+    visual_dtype = torch.float16 if precision == "fp16" else torch.float32
+    features = torch.randn(len(PROMPT), hidden, generator=torch.Generator().manual_seed(1)).to(
+        visual_dtype
+    )
     image = {2 + i: (2, 2 + i // 3, 2 + i % 3) for i in range(6)}
     positions = [image.get(p, (p - 3, p - 3, p - 3) if p >= 8 else (p, p, p)) for p in range(len(PROMPT))]
     decode_shift = 8 - len(PROMPT)
 
     def row_inputs(start, rows, offsets_1d):
-        offsets, use, visual = [], [], torch.zeros(rows, hidden)
+        offsets, use, visual = [], [], torch.zeros(rows, hidden, dtype=visual_dtype)
         for row in range(rows):
             position = start + row
             if position < len(PROMPT):
@@ -536,9 +542,15 @@ def test_dual_profile_media_matches_single_engine(tmp_path: Path) -> None:
     got_prefill = prefill.run(PROMPT, 0, row_inputs(0, len(PROMPT), False))
     got_decode = decode.run([NEXT_TOKEN], len(PROMPT), row_inputs(len(PROMPT), 1, False))
 
+    tol = 2e-2 if precision == "fp16" else 5e-3
     for step_name, got, want_v in (("prefill", got_prefill, want[-2]), ("decode", got_decode, want[-1])):
-        assert np.argmax(got) == np.argmax(want_v), step_name
-        assert np.abs(got - want_v).max() / max(np.abs(want_v).max(), 1e-6) < 5e-3
+        assert np.argmax(got) == np.argmax(want_v), f"{precision} {step_name}"
+        assert np.abs(got - want_v).max() / max(np.abs(want_v).max(), 1e-6) < tol
+    for name in sorted(want_state):
+        want_arr = want_state[name].float().cpu().numpy()
+        got_arr = got_state[name].float().cpu().numpy()
+        denom = max(float(np.abs(want_arr).max()), 1e-6)
+        assert float(np.abs(got_arr - want_arr).max()) / denom < tol, f"{precision} {name}"
 
 
 @pytest.mark.gpu
@@ -777,3 +789,198 @@ def test_byok_gdn_low_norm_and_fp16_silu_rounding() -> None:
         torch.cuda.synchronize()
         np.testing.assert_allclose(out_h.float().cpu().numpy(), want_out, rtol=2e-3, atol=2e-3)
         np.testing.assert_allclose(ssm_out_h.cpu().numpy(), want_ssm, rtol=2e-3, atol=2e-3)
+
+    # Case 4 (FP16): subnormal recurrent output underflows to exact 0.0 when rounded to FP16
+    # before RMSNorm (without pre-norm ActT rounding, RMSNorm amplifies 3e-8 to ~1.55e-5).
+    ssm_tiny = torch.full((num_heads, head_dim, head_dim), 3.0e-8, dtype=torch.float32)
+    A_half = torch.full((num_heads,), -0.5, dtype=torch.float32)
+    for seq_len in (1, 4):
+        qkv_h = torch.zeros((seq_len, conv_dim), dtype=torch.float16)
+        qkv_h[:, :qk_dim] = 1.0
+        z_h = torch.ones((seq_len, d_inner), dtype=torch.float16)
+        a_h = torch.zeros((seq_len, num_heads), dtype=torch.float16)
+        b_h = torch.zeros((seq_len, num_heads), dtype=torch.float16)
+        inputs = {
+            "qkv": qkv_h.cuda(),
+            "z": z_h.cuda(),
+            "a_raw": a_h.cuda(),
+            "b_raw": b_h.cuda(),
+            "conv_state_in": conv_s_zero.half().cuda(),
+            "conv_w": conv_w_id.half().cuda(),
+            "conv_bias": conv_b_zero.half().cuda(),
+            "A": A_half.cuda(),
+            "dt_bias": dt_t.cuda(),
+            "norm_w": norm_w_t.cuda(),
+            "ssm_state_in": ssm_tiny.cuda(),
+        }
+        for name, tensor in inputs.items():
+            if -1 in tuple(engine_fp16.get_tensor_shape(name)):
+                assert ctx_fp16.set_input_shape(name, tuple(tensor.shape))
+            ctx_fp16.set_tensor_address(name, tensor.data_ptr())
+        out_h = torch.empty((seq_len, d_inner), dtype=torch.float16, device="cuda")
+        conv_out_h = torch.empty((conv_dim, d_conv), dtype=torch.float16, device="cuda")
+        ssm_out_h = torch.empty((num_heads, head_dim, head_dim), dtype=torch.float32, device="cuda")
+        ctx_fp16.set_tensor_address("out", out_h.data_ptr())
+        ctx_fp16.set_tensor_address("present_conv", conv_out_h.data_ptr())
+        ctx_fp16.set_tensor_address("present_ssm", ssm_out_h.data_ptr())
+        assert ctx_fp16.execute_async_v3(stream)
+        torch.cuda.synchronize()
+        assert float(out_h.float().abs().max().item()) == 0.0, f"seq_len={seq_len}"
+
+    # Case 5 (FP16): large initial decay followed by small subsequent decays must not suffer
+    # cumulative FP32 prefix subtraction cancellation in chunked prefill.
+    head_dim_128 = 128
+    conv_dim_128 = (2 * num_kv_heads + num_heads) * head_dim_128
+    d_inner_128 = num_heads * head_dim_128
+    qk_dim_128 = num_kv_heads * head_dim_128
+    engine_128 = _build_standalone_gdn_engine(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim_128,
+        d_conv=d_conv,
+        max_tokens=32,
+        trt_dtype=trt.float16,
+    )
+    ctx_128 = engine_128.create_execution_context()
+    qkv_dec = torch.zeros((32, conv_dim_128), dtype=torch.float16)
+    qkv_dec[0, qk_dim_128:] = 1.0
+    z_dec = torch.ones((32, d_inner_128), dtype=torch.float16)
+    a_dec = torch.full((32, num_heads), -12.0, dtype=torch.float16)
+    a_dec[0, :] = 128.0
+    b_dec = torch.zeros((32, num_heads), dtype=torch.float16)
+    conv_w_128 = torch.zeros((conv_dim_128, d_conv), dtype=torch.float32)
+    conv_w_128[:, d_conv - 1] = 1.0
+    conv_s_128 = torch.zeros((conv_dim_128, d_conv), dtype=torch.float32)
+    conv_b_128 = torch.zeros((conv_dim_128,), dtype=torch.float32)
+    A_128 = torch.full((num_heads,), -128.0, dtype=torch.float32)
+    norm_128 = torch.ones((d_inner_128,), dtype=torch.float32)
+    ssm_128 = torch.zeros((num_heads, head_dim_128, head_dim_128), dtype=torch.float32)
+    _, _, want_ssm_128 = _reference_gdn_fp64(
+        qkv_dec.float().numpy(),
+        z_dec.float().numpy(),
+        a_dec.float().numpy(),
+        b_dec.float().numpy(),
+        conv_s_128.numpy(),
+        conv_w_128.numpy(),
+        conv_b_128.numpy(),
+        A_128.numpy(),
+        dt_t.numpy(),
+        norm_128.numpy(),
+        ssm_128.numpy(),
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim_128,
+        act_torch_dtype=torch.float16,
+    )
+    inputs_128 = {
+        "qkv": qkv_dec.cuda(),
+        "z": z_dec.cuda(),
+        "a_raw": a_dec.cuda(),
+        "b_raw": b_dec.cuda(),
+        "conv_state_in": conv_s_128.half().cuda(),
+        "conv_w": conv_w_128.half().cuda(),
+        "conv_bias": conv_b_128.half().cuda(),
+        "A": A_128.cuda(),
+        "dt_bias": dt_t.cuda(),
+        "norm_w": norm_128.cuda(),
+        "ssm_state_in": ssm_128.cuda(),
+    }
+    for name, tensor in inputs_128.items():
+        if -1 in tuple(engine_128.get_tensor_shape(name)):
+            assert ctx_128.set_input_shape(name, tuple(tensor.shape))
+        ctx_128.set_tensor_address(name, tensor.data_ptr())
+    out_128 = torch.empty((32, d_inner_128), dtype=torch.float16, device="cuda")
+    conv_out_128 = torch.empty((conv_dim_128, d_conv), dtype=torch.float16, device="cuda")
+    ssm_out_128 = torch.empty((num_heads, head_dim_128, head_dim_128), dtype=torch.float32, device="cuda")
+    ctx_128.set_tensor_address("out", out_128.data_ptr())
+    ctx_128.set_tensor_address("present_conv", conv_out_128.data_ptr())
+    ctx_128.set_tensor_address("present_ssm", ssm_out_128.data_ptr())
+    assert ctx_128.execute_async_v3(stream)
+    torch.cuda.synchronize()
+    np.testing.assert_allclose(ssm_out_128.cpu().numpy(), want_ssm_128, rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_native_l2_norm_matches_byok_low_norm_formula() -> None:
+    """Native TRT fallback add_l2_norm matches CUDA BYOK sqrt(sum_sq + eps) on tiny-norm vectors."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+
+    from .. import graph_ops
+
+    logger = trt.Logger(trt.Logger.ERROR)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    x_in = network.add_input("x", trt.float32, (2, 16))
+    y_out = graph_ops.add_l2_norm(network, x_in, 1, eps=1e-6, dtype=np.float32)
+    y_out.name = "y"
+    network.mark_output(y_out)
+    cfg = builder.create_builder_config()
+    cfg.clear_flag(trt.BuilderFlag.TF32)
+    plan = builder.build_serialized_network(network, cfg)
+    assert plan is not None
+    engine = trt.Runtime(logger).deserialize_cuda_engine(plan)
+    ctx = engine.create_execution_context()
+
+    # ||x|| = 1e-4, eps = 1e-6: sqrt(sum_sq + eps) gives ||y|| ~ 0.0995 (vs 1.0 for max(norm, eps)).
+    x = torch.full((2, 16), 1e-4 / np.sqrt(16.0), dtype=torch.float32, device="cuda")
+    y = torch.empty_like(x)
+    ctx.set_tensor_address("x", x.data_ptr())
+    ctx.set_tensor_address("y", y.data_ptr())
+    assert ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    expected = x.cpu().numpy() / np.sqrt((x.cpu().numpy() ** 2).sum(axis=-1, keepdims=True) + 1e-6)
+    np.testing.assert_allclose(y.cpu().numpy(), expected, rtol=1e-4, atol=1e-5)
+
+
+def test_byok_discovery_searches_cli_install_prefix(tmp_path: Path, monkeypatch) -> None:
+    """Installing trtmc under <prefix>/bin discovers DSOs under <prefix>/lib."""
+    prefix = tmp_path / "opt_trtmc"
+    (prefix / "bin").mkdir(parents=True)
+    (prefix / "lib").mkdir(parents=True)
+    cli = prefix / "bin" / "trtmc"
+    cli.write_text("#!/bin/sh\n", encoding="utf-8")
+    cli.chmod(0o755)
+    family = prefix / "lib" / "libtrtmc_model_qwen3_5.so"
+    bridge = prefix / "lib" / "libtrtmc_byok_tvm_ffi.so"
+    family.write_bytes(b"")
+    bridge.write_bytes(b"")
+
+    monkeypatch.setattr(native_kernels, "cmake_prefixes", lambda: [])
+    monkeypatch.setattr(native_kernels.byok, "__file__", str(tmp_path / "pkg" / "byok.py"))
+    monkeypatch.setattr(native_kernels.shutil, "which", lambda name: str(cli) if name == "trtmc" else None)
+    found_family, found_bridge = native_kernels._resolve_libraries()
+    assert found_family == family.absolute()
+    assert found_bridge == bridge.absolute()
+
+
+def test_broken_provisioned_byok_bridge_raises_instead_of_falling_back(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When family advertises BYOK support and a bridge is present, broken bridge fails loudly."""
+    from types import SimpleNamespace
+
+    family = tmp_path / "libtrtmc_model_qwen3_5.so"
+    bridge = tmp_path / "libtrtmc_byok_tvm_ffi.so"
+    family.write_bytes(b"")
+    bridge.write_bytes(b"not-an-elf")
+
+    native_kernels._libraries.cache_clear()
+    monkeypatch.setattr(native_kernels, "_resolve_libraries", lambda: (family, bridge))
+    monkeypatch.setattr(
+        native_kernels.ctypes,
+        "CDLL",
+        lambda path, mode=None: SimpleNamespace(
+            trtmc_qwen3_5_has_gdn_kernels=lambda: 1,
+            trtmc_qwen3_5_initialize_gdn_kernels=lambda: None,
+            trtmc_qwen3_5_gdn_workspace_bytes=object(),
+            __tvm_ffi_qwen3_5_gdn_forward=object(),
+        )
+        if Path(path) == family
+        else SimpleNamespace(),
+    )
+    with pytest.raises(RuntimeError, match="trtmc_load_byok_kernel"):
+        native_kernels.gdn_kernels_available()
+    native_kernels._libraries.cache_clear()
+

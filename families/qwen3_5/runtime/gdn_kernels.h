@@ -58,13 +58,18 @@ std::int64_t gdn_workspace_bytes(std::int64_t max_tokens, std::int32_t conv_dim,
 cudaError_t launch_gdn_forward(const GdnForwardParams& params, cudaStream_t stream);
 
 // Register the TVM-FFI BYOK GDN kernel for TensorRT build and runtime use.
-void initialize_gdn_kernels();
+void initialize_gdn_kernels(const char* bridge_path = nullptr);
+
+using TvmFfiGetStreamFn = void* (*)(int32_t, int32_t);
+using TvmFfiSetErrorFn = void (*)(const char*, const char*);
+void bind_tvm_ffi_env(TvmFfiGetStreamFn get_stream, TvmFfiSetErrorFn set_error) noexcept;
 
 } // namespace trtmc::qwen3_5
 
 extern "C" {
 int trtmc_qwen3_5_has_gdn_kernels() noexcept;
 const char* trtmc_qwen3_5_initialize_gdn_kernels() noexcept;
+const char* trtmc_qwen3_5_initialize_gdn_kernels_from_bridge(const char* bridge_path) noexcept;
 std::int64_t trtmc_qwen3_5_gdn_workspace_bytes(std::int64_t max_tokens, std::int32_t conv_dim,
                                                std::int32_t num_heads,
                                                std::int32_t head_dim) noexcept;

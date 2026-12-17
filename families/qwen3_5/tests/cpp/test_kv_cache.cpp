@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/qwen3_5/runtime/kv_cache.h"
+#include "trtmc/runtime/trt_backend.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -151,6 +153,118 @@ void test_native_kv_cache_tracks_bounds_without_present_copies() {
     check(rejected, "Native advance past capacity must fail explicitly");
     check(cache.position() == 3, "Rejected native advance modified position");
 }
+
+struct StubTensorSpec {
+    trtmc::DType dtype;
+    std::vector<int64_t> shape;
+    bool dynamic{false};
+};
+
+class StubTrtModule final : public trtmc::ITrtModule {
+  public:
+    std::map<std::string, StubTensorSpec> inputs;
+    std::map<std::string, StubTensorSpec> outputs;
+    std::map<std::string, void*> bound;
+
+    trtmc::TensorMap forward(const trtmc::TensorMap&) override { return {}; }
+    trtmc::DeviceTensorMap forward_device(const trtmc::DeviceTensorMap&) override { return {}; }
+    void forward_device_async(const trtmc::DeviceTensorMap&) override {}
+    void forward_async(const trtmc::TensorMap&) override {}
+    void sync() override {}
+    cudaStream_t stream() const override { return nullptr; }
+    void enable_cuda_graph() override {}
+    bool cuda_graph_active() const override { return false; }
+    bool cuda_graph_captured() const override { return false; }
+    int32_t profile_idx() const override { return 0; }
+    std::vector<trtmc::TensorInfo> input_info() const override { return {}; }
+    std::vector<trtmc::TensorInfo> output_info() const override { return {}; }
+    bool has_input(const std::string& name) const override { return inputs.count(name) != 0; }
+    bool has_output(const std::string& name) const override { return outputs.count(name) != 0; }
+    trtmc::DType tensor_dtype(const std::string& name) const override {
+        if (const auto it = inputs.find(name); it != inputs.end())
+            return it->second.dtype;
+        return outputs.at(name).dtype;
+    }
+    std::vector<int64_t> tensor_shape(const std::string& name) const override {
+        if (const auto it = inputs.find(name); it != inputs.end())
+            return it->second.shape;
+        return outputs.at(name).shape;
+    }
+    std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
+                                             trtmc::ProfileShapeSelector) const override {
+        return {};
+    }
+    int32_t optimization_profile_count() const override { return 1; }
+    void* device_ptr(const std::string& name) const override {
+        const auto it = bound.find(name);
+        return it == bound.end() ? nullptr : it->second;
+    }
+    void bind_external(const std::string& name, void* ptr) override { bound[name] = ptr; }
+    void bind_external(const std::string& name, void* ptr, const std::vector<int64_t>&) override {
+        bound[name] = ptr;
+    }
+    int32_t input_rank(const std::string& name) const override {
+        return static_cast<int32_t>(inputs.at(name).shape.size());
+    }
+    bool input_is_dynamic(const std::string& name) const override {
+        return inputs.at(name).dynamic;
+    }
+    void reset_execution_context() override {}
+    void set_timing_label(std::string) override {}
+    bool ok() const override { return true; }
+    void keep_alive(std::shared_ptr<void>) override {}
+};
+
+void test_native_bind_validates_every_layer_before_binding() {
+    trtmc::Qwen35KvCacheLayout layout;
+    layout.native = true;
+    layout.num_kv_heads = 1;
+    trtmc::Qwen35KvCache cache(2, kRows, kWidth, nullptr, trtmc::DType::kFloat32, {}, layout);
+    check(cache.ok(), "Two-layer native KV cache allocation failed");
+
+    auto make_valid_module = []() {
+        StubTrtModule mod;
+        mod.inputs["cache_write_idx"] = {trtmc::DType::kInt32, {1}, false};
+        mod.inputs["kv_len"] = {trtmc::DType::kInt32, {1}, false};
+        for (int i = 0; i < 2; ++i) {
+            mod.inputs["cache_k_" + std::to_string(i)] = {
+                trtmc::DType::kFloat32, {1, 1, kRows, kWidth}, false};
+            mod.inputs["cache_v_" + std::to_string(i)] = {
+                trtmc::DType::kFloat32, {1, 1, kRows, kWidth}, false};
+        }
+        return mod;
+    };
+
+    // Valid two-layer module binds all 4 tensors.
+    auto valid = make_valid_module();
+    cache.bind_to(valid);
+    check(valid.bound.size() == 4, "Expected all 4 native KV tensors to bind");
+
+    // Layer 1 has larger capacity than runtime.json while layer 0 matches: must reject before any
+    // bind.
+    auto bad_shape = make_valid_module();
+    bad_shape.inputs["cache_v_1"].shape = {1, 1, kRows + 4, kWidth};
+    bool rejected_shape = false;
+    try {
+        cache.bind_to(bad_shape);
+    } catch (const std::runtime_error&) {
+        rejected_shape = true;
+    }
+    check(rejected_shape, "Mismatched layer 1 native KV shape must be rejected");
+    check(bad_shape.bound.empty(), "Rejected bind_to must not bind layer 0 externally");
+
+    // Missing layer 1 input must also be rejected before binding layer 0.
+    auto missing_layer = make_valid_module();
+    missing_layer.inputs.erase("cache_k_1");
+    bool rejected_missing = false;
+    try {
+        cache.bind_to(missing_layer);
+    } catch (const std::runtime_error&) {
+        rejected_missing = true;
+    }
+    check(rejected_missing, "Missing layer 1 native KV input must be rejected");
+    check(missing_layer.bound.empty(), "Rejected bind_to must not partially bind tensors");
+}
 } // namespace
 
 extern "C" cudaError_t CUDARTAPI cudaMalloc(void** pointer, std::size_t size) {
@@ -185,6 +299,7 @@ int main() {
     try {
         test_advance_stops_at_a_full_cache();
         test_native_kv_cache_tracks_bounds_without_present_copies();
+        test_native_bind_validates_every_layer_before_binding();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

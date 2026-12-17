@@ -193,7 +193,7 @@ def add_l2_norm(
     eps: float = 1e-12,
     dtype: np.dtype = np.float32,
 ) -> trt.ITensor:
-    """L2 normalize: x / max(||x||_2, eps) along reduce_axis.
+    """L2 normalize: x / sqrt(||x||_2^2 + eps) along reduce_axis.
 
     Used for DeltaNet Q/K normalization (Gated DeltaNet architecture).
 
@@ -208,13 +208,14 @@ def add_l2_norm(
     sum_sq = network.add_reduce(
         sq.get_output(0), trt.ReduceOperation.SUM, 1 << reduce_axis, keep_dims=True
     )
-    norm = network.add_unary(sum_sq.get_output(0), trt.UnaryOperation.SQRT)
-    # max(norm, eps) to avoid division by zero
     eps_const = add_constant(
         network, (1,) * (reduce_axis + 1), np.array([eps], dtype=np.float32), dtype=np.float32
     )
-    safe_norm = network.add_elementwise(norm.get_output(0), eps_const, trt.ElementWiseOperation.MAX)
-    recip = network.add_unary(safe_norm.get_output(0), trt.UnaryOperation.RECIP)
+    sum_sq_eps = network.add_elementwise(
+        sum_sq.get_output(0), eps_const, trt.ElementWiseOperation.SUM
+    )
+    norm = network.add_unary(sum_sq_eps.get_output(0), trt.UnaryOperation.SQRT)
+    recip = network.add_unary(norm.get_output(0), trt.UnaryOperation.RECIP)
     normalized = network.add_elementwise(inp, recip.get_output(0), trt.ElementWiseOperation.PROD)
     result = normalized.get_output(0)
     if need_cast:

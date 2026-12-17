@@ -193,22 +193,26 @@ void Qwen35KvCache::bind_to(ITrtModule& module) {
     bound_module_ = &module;
     has_position_input_ = module.has_input(names_.position_id);
     if (native_) {
-        const auto cache_shape = module.tensor_shape(names_.cache_k.front());
         const std::vector<int64_t> expected_cache_shape{1, num_kv_heads_, max_length_, head_dim_};
-        if (module.input_rank(names_.cache_k.front()) != 4 ||
-            module.input_is_dynamic(names_.cache_k.front()) ||
-            cache_shape != expected_cache_shape) {
-            throw std::runtime_error("qwen3_5 decoder does not match its native KV-cache contract");
-        }
         if (!module.has_input(names_.cache_write_idx) || !module.has_input(names_.kv_len)) {
             throw std::runtime_error("qwen3_5 native KV decoder is missing cache_write_idx/kv_len");
         }
         for (int32_t i = 0; i < num_layers_; ++i) {
             const auto layer = static_cast<std::size_t>(i);
-            if (module.tensor_dtype(names_.cache_k[layer]) != cache_dtype_ ||
-                module.tensor_dtype(names_.cache_v[layer]) != cache_dtype_)
-                throw std::runtime_error(
-                    "qwen3_5 decoder KV storage dtype disagrees with runtime.json");
+            for (const auto* name : {&names_.cache_k[layer], &names_.cache_v[layer]}) {
+                if (!module.has_input(*name) || module.input_rank(*name) != 4 ||
+                    module.input_is_dynamic(*name) ||
+                    module.tensor_shape(*name) != expected_cache_shape) {
+                    throw std::runtime_error(
+                        "qwen3_5 decoder does not match its native KV-cache contract");
+                }
+                if (module.tensor_dtype(*name) != cache_dtype_)
+                    throw std::runtime_error(
+                        "qwen3_5 decoder KV storage dtype disagrees with runtime.json");
+            }
+        }
+        for (int32_t i = 0; i < num_layers_; ++i) {
+            const auto layer = static_cast<std::size_t>(i);
             // Updated cache outputs alias the inputs through IKVCacheUpdateLayer.
             module.bind_external(names_.cache_k[layer], cache_k_[layer].data());
             module.bind_external(names_.cache_v[layer], cache_v_[layer].data());
@@ -216,24 +220,32 @@ void Qwen35KvCache::bind_to(ITrtModule& module) {
         return;
     }
 
-    const auto cache_shape = module.tensor_shape(names_.cache_k.front());
     const std::vector<int64_t> expected_cache_shape{max_length_, kv_dim_};
-    if (module.input_rank(names_.cache_k.front()) != 2 ||
-        module.input_is_dynamic(names_.cache_k.front()) || cache_shape != expected_cache_shape) {
-        throw std::runtime_error("qwen3_5 decoder does not match its fixed KV-cache contract");
-    }
     const int32_t mask_rank = module.input_rank(names_.attention_mask);
     if (mask_rank != 2)
         throw std::runtime_error("qwen3_5 decoder has an invalid attention-mask rank");
 
     for (int32_t i = 0; i < num_layers_; ++i) {
         const auto layer = static_cast<std::size_t>(i);
-        for (const auto* name : {&names_.cache_k[layer], &names_.cache_v[layer],
-                                 &names_.present_k[layer], &names_.present_v[layer]}) {
+        for (const auto* name : {&names_.cache_k[layer], &names_.cache_v[layer]}) {
+            if (!module.has_input(*name) || module.input_rank(*name) != 2 ||
+                module.input_is_dynamic(*name) ||
+                module.tensor_shape(*name) != expected_cache_shape) {
+                throw std::runtime_error(
+                    "qwen3_5 decoder does not match its fixed KV-cache contract");
+            }
             if (module.tensor_dtype(*name) != cache_dtype_)
                 throw std::runtime_error(
                     "qwen3_5 decoder KV storage dtype disagrees with runtime.json");
         }
+        for (const auto* name : {&names_.present_k[layer], &names_.present_v[layer]}) {
+            if (!module.has_output(*name) || module.tensor_dtype(*name) != cache_dtype_)
+                throw std::runtime_error(
+                    "qwen3_5 decoder KV storage dtype disagrees with runtime.json");
+        }
+    }
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        const auto layer = static_cast<std::size_t>(i);
         module.bind_external(names_.cache_k[layer], cache_k_[layer].data());
         module.bind_external(names_.cache_v[layer], cache_v_[layer].data());
         module.bind_external(names_.present_k[layer], present_k_[layer].data());
@@ -244,12 +256,24 @@ void Qwen35KvCache::bind_to(ITrtModule& module) {
 void Qwen35KvCache::bind_cache_inputs(ITrtModule& module) {
     // A verifier borrows cache data, not the target decoder's input schema.
     // Keep has_position_input_ from bind_to(); verification uses position_ids.
+    const std::vector<int64_t> expected_cache_shape =
+        native_ ? std::vector<int64_t>{1, num_kv_heads_, max_length_, head_dim_}
+                : std::vector<int64_t>{max_length_, kv_dim_};
+    const int32_t expected_rank = native_ ? 4 : 2;
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        if (module.tensor_dtype(names_.cache_k[li]) != cache_dtype_ ||
-            module.tensor_dtype(names_.cache_v[li]) != cache_dtype_)
-            throw std::runtime_error(
-                "qwen3_5 consumer KV storage dtype disagrees with runtime.json");
+        for (const auto* name : {&names_.cache_k[li], &names_.cache_v[li]}) {
+            if (!module.has_input(*name) || module.input_rank(*name) != expected_rank ||
+                module.input_is_dynamic(*name) ||
+                module.tensor_shape(*name) != expected_cache_shape)
+                throw std::runtime_error("qwen3_5 consumer does not match its KV-cache contract");
+            if (module.tensor_dtype(*name) != cache_dtype_)
+                throw std::runtime_error(
+                    "qwen3_5 consumer KV storage dtype disagrees with runtime.json");
+        }
+    }
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        auto li = static_cast<std::size_t>(i);
         module.bind_external(names_.cache_k[li], cache_k_[li].data());
         module.bind_external(names_.cache_v[li], cache_v_[li].data());
     }
