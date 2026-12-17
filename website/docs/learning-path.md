@@ -17,6 +17,8 @@ and need a command for speech, diffusion, text, or another task. Use
 For checkpoint-specific builds, media inputs and robot policies, browse the
 [case studies](tutorials/case-studies.md).
 
+Already have a working PyTorch model? Start with [Deploy a Private PyTorch Model](tutorials/advanced/private-model.md) to build a family with an agent and run it in your environment.
+
 ## Course contract
 
 Each module has four parts, adapted from strong public technical courses and

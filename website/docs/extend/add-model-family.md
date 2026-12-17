@@ -2,6 +2,11 @@
 title: Add a Model Family
 ---
 
+To keep a model in your own environment, start with
+[Deploy a Private PyTorch Model](../tutorials/advanced/private-model.md).
+The lab covers the files needed for local inference. The contribution path
+below also covers tests and manifests for the shared repository.
+
 Create one directory:
 
 ```text

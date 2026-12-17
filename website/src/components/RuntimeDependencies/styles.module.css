@@ -1,0 +1,106 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+.diagram {
+  container-type: inline-size;
+  margin: 1rem 0 1.5rem;
+}
+
+.diagram figcaption {
+  margin-bottom: 0.8rem;
+  font-size: 0.9rem;
+  color: var(--trtmc-muted);
+}
+
+.parts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+
+.parts > div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.parts > div > svg {
+  color: var(--trtmc-muted);
+  margin-bottom: 0.25rem;
+}
+
+.block {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  padding: 1rem;
+  background: var(--trtmc-surface);
+  border: 1px solid var(--trtmc-border);
+  border-radius: 6px;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  line-height: 1.4;
+}
+
+.block strong {
+  display: block;
+  margin: 0 0.4rem;
+}
+
+.block span {
+  display: block;
+  color: var(--trtmc-muted);
+  font-size: 0.9rem;
+  margin-top: 0.3rem;
+}
+
+.block svg {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.45rem;
+}
+
+.diagram > .block {
+  background: color-mix(in srgb, var(--ifm-color-primary) 9%, var(--trtmc-surface));
+}
+
+.block:hover, .block:focus-visible, .block[aria-expanded='true'] {
+  border-color: var(--ifm-color-primary);
+  box-shadow: inset 0 0 0 1px var(--ifm-color-primary);
+}
+
+.detail {
+  border-left: 3px solid var(--ifm-color-primary);
+  padding: 1rem;
+  background: var(--trtmc-surface);
+  overflow-wrap: anywhere;
+  margin-top: 0.8rem;
+}
+
+.detail p {
+  margin: 0.4rem 0 0.7rem;
+}
+
+.detail details {
+  margin: 0;
+}
+
+@container (max-width: 540px) {
+  .parts {
+    gap: 0.3rem;
+  }
+  .parts .block {
+    font-size: clamp(0.75rem, 3.8cqw, 0.95rem);
+    padding: 1.4rem 0.1rem 0.7rem;
+  }
+  .parts strong {
+    margin: 0;
+  }
+  .parts span {
+    display: none;
+  }
+}
