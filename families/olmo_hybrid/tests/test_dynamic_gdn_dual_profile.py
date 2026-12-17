@@ -302,7 +302,7 @@ def test_byok_gdn_extreme_decay_and_streaming_continuity() -> None:
         pytest.skip("requires CUDA")
 
     torch.manual_seed(42)
-    num_heads, key_dim, value_dim, kernel_size = 4, 24, 48, 4
+    num_heads, key_dim, value_dim, kernel_size = 4, 96, 48, 4
     conv_width = num_heads * (2 * key_dim + value_dim)
     value_width = num_heads * value_dim
     total = 50
@@ -317,7 +317,7 @@ def test_byok_gdn_extreme_decay_and_streaming_continuity() -> None:
     a_log = torch.tensor([100.0, -10.0, 91.0, 10.0], device="cuda", dtype=torch.float32)
     dt_bias = torch.zeros(num_heads, device="cuda", dtype=torch.float32)
     norm_w = torch.ones(value_dim, device="cuda", dtype=torch.float32)
-    state_in = torch.zeros(num_heads, key_dim, value_dim, device="cuda", dtype=torch.float32)
+    state_in = torch.randn(num_heads, key_dim, value_dim, device="cuda", dtype=torch.float32) * 0.25
 
     assert gdn_workspace_bytes(1024, 30, 96, 192) > 0
     runner = _run_byok_gdn(
@@ -343,18 +343,32 @@ def test_byok_gdn_extreme_decay_and_streaming_continuity() -> None:
     assert torch.isfinite(full_state).all()
 
     split = 17
-    o1, c1, s1 = runner(qkv[:split], gate[:split], a_raw[:split], b_raw[:split], conv_state_in, state_in)
-    o2, c2, s2 = runner(qkv[split:], gate[split:], a_raw[split:], b_raw[split:], c1, s1)
+    o1, c1, s1 = runner(
+        qkv[:split].clone(),
+        gate[:split].clone(),
+        a_raw[:split].clone(),
+        b_raw[:split].clone(),
+        conv_state_in,
+        state_in,
+    )
+    o2, c2, s2 = runner(
+        qkv[split:].clone(),
+        gate[split:].clone(),
+        a_raw[split:].clone(),
+        b_raw[split:].clone(),
+        c1,
+        s1,
+    )
     torch.testing.assert_close(c2, full_conv, rtol=0, atol=0)
     torch.testing.assert_close(s2, full_state, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(torch.cat([o1, o2], dim=0).float(), full_out.float(), rtol=1e-2, atol=1e-2)
 
     # Single-token decode step equivalence from split state.
     o_step, c_step, s_step = runner(
-        qkv[split : split + 1],
-        gate[split : split + 1],
-        a_raw[split : split + 1],
-        b_raw[split : split + 1],
+        qkv[split : split + 1].clone(),
+        gate[split : split + 1].clone(),
+        a_raw[split : split + 1].clone(),
+        b_raw[split : split + 1].clone(),
         c1,
         s1,
     )
@@ -387,9 +401,9 @@ def test_dynamic_network_matches_legacy_single_token_logits() -> None:
             "tie_word_embeddings": False,
             "layer_types": [
                 "linear_attention",
-                "linear_attention",
-                "linear_attention",
                 "full_attention",
+                "linear_attention",
+                "linear_attention",
             ],
             "linear_num_key_heads": 2,
             "linear_num_value_heads": 2,
@@ -436,31 +450,34 @@ def test_dynamic_network_matches_legacy_single_token_logits() -> None:
     legacy_v = torch.zeros((max_cache, cfg.kv_width), device="cuda", dtype=torch.bfloat16)
     pk = torch.empty((1, cfg.kv_width), device="cuda", dtype=torch.bfloat16)
     pv = torch.empty((1, cfg.kv_width), device="cuda", dtype=torch.bfloat16)
+    linear_layers = (0, 2, 3)
     l_convs = {
         i: torch.zeros((cfg.kernel_size - 1, cfg.conv_width), device="cuda", dtype=torch.bfloat16)
-        for i in range(3)
+        for i in linear_layers
     }
     l_pconvs = {i: torch.empty_like(t) for i, t in l_convs.items()}
     l_states = {
-        i: torch.zeros(cfg.recurrent_shape, device="cuda", dtype=torch.float32) for i in range(3)
+        i: torch.zeros(cfg.recurrent_shape, device="cuda", dtype=torch.float32)
+        for i in linear_layers
     }
     l_pstates = {i: torch.empty_like(t) for i, t in l_states.items()}
     mask = torch.zeros((1, 1, 1, max_cache + 1), device="cuda", dtype=torch.float32)
     mask[0, 0, 0, max_cache] = 1.0
     legacy_logits = torch.empty((1, cfg.vocab_size), device="cuda", dtype=torch.float32)
+    legacy_prefill_logits = None
 
     for pos, tok in enumerate(tokens):
         tok_t = torch.tensor([tok], device="cuda", dtype=torch.int32)
         addrs = {
             "token_id": tok_t,
             "attention_mask": mask,
-            "cache_k_3": legacy_k,
-            "cache_v_3": legacy_v,
-            "present_k_3": pk,
-            "present_v_3": pv,
+            "cache_k_1": legacy_k,
+            "cache_v_1": legacy_v,
+            "present_k_1": pk,
+            "present_v_1": pv,
             "logits": legacy_logits,
         }
-        for i in range(3):
+        for i in linear_layers:
             addrs[f"cache_conv_{i}"] = l_convs[i]
             addrs[f"present_conv_{i}"] = l_pconvs[i]
             addrs[f"cache_state_{i}"] = l_states[i]
@@ -469,12 +486,15 @@ def test_dynamic_network_matches_legacy_single_token_logits() -> None:
             assert ctx1.set_tensor_address(name, tensor.data_ptr())
         assert ctx1.execute_async_v3(torch.cuda.current_stream().cuda_stream)
         torch.cuda.synchronize()
+        if pos == len(tokens) - 2:
+            legacy_prefill_logits = legacy_logits.clone()
         legacy_k[pos] = pk[0]
         legacy_v[pos] = pv[0]
         mask[0, 0, 0, pos] = 1.0
-        for i in range(3):
+        for i in linear_layers:
             l_convs[i].copy_(l_pconvs[i])
             l_states[i].copy_(l_pstates[i])
+    assert legacy_prefill_logits is not None
 
     # Build dual-profile dynamic network and run prefill (8 tokens) + decode (1 token).
     b2 = trt.Builder(logger)
@@ -502,11 +522,12 @@ def test_dynamic_network_matches_legacy_single_token_logits() -> None:
     dyn_v = torch.zeros((1, cfg.num_attention_heads, max_cache, cfg.head_dim), device="cuda", dtype=torch.bfloat16)
     d_convs = {
         i: torch.zeros((cfg.kernel_size - 1, cfg.conv_width), device="cuda", dtype=torch.bfloat16)
-        for i in range(3)
+        for i in linear_layers
     }
     d_pconvs = {i: torch.empty_like(t) for i, t in d_convs.items()}
     d_states = {
-        i: torch.zeros(cfg.recurrent_shape, device="cuda", dtype=torch.float32) for i in range(3)
+        i: torch.zeros(cfg.recurrent_shape, device="cuda", dtype=torch.float32)
+        for i in linear_layers
     }
     d_pstates = {i: torch.empty_like(t) for i, t in d_states.items()}
     dyn_logits = torch.empty((1, cfg.vocab_size), device="cuda", dtype=torch.float32)
@@ -520,13 +541,13 @@ def test_dynamic_network_matches_legacy_single_token_logits() -> None:
             "token_id": tok_t,
             "cache_write_idx": widx,
             "kv_len": kvlen,
-            "cache_k_3": dyn_k,
-            "cache_v_3": dyn_v,
-            "cache_k_out_3": dyn_k,
-            "cache_v_out_3": dyn_v,
+            "cache_k_1": dyn_k,
+            "cache_v_1": dyn_v,
+            "cache_k_out_1": dyn_k,
+            "cache_v_out_1": dyn_v,
             "logits": dyn_logits,
         }
-        for i in range(3):
+        for i in linear_layers:
             addrs[f"cache_conv_{i}"] = d_convs[i]
             addrs[f"present_conv_{i}"] = d_pconvs[i]
             addrs[f"cache_state_{i}"] = d_states[i]
@@ -535,12 +556,12 @@ def test_dynamic_network_matches_legacy_single_token_logits() -> None:
             assert ctx.set_tensor_address(name, tensor.data_ptr())
         assert ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
         torch.cuda.synchronize()
-        for i in range(3):
+        for i in linear_layers:
             d_convs[i].copy_(d_pconvs[i])
             d_states[i].copy_(d_pstates[i])
 
     # Step-by-step T=1 through Profile 1 must match legacy single-token tightly.
-    for i in range(3):
+    for i in linear_layers:
         d_convs[i].zero_()
         d_states[i].zero_()
     dyn_k.zero_()
@@ -551,13 +572,16 @@ def test_dynamic_network_matches_legacy_single_token_logits() -> None:
     assert int(dyn_logits.argmax().item()) == int(legacy_logits.argmax().item())
 
     # Batched prefill (Profile 0, T=8) + decode (Profile 1, T=1) vs legacy single-token:
-    # allow BF16 GEMM-vs-GEMV rounding drift across 4 layers while preserving top-1 token.
-    for i in range(3):
+    # verify BOTH prefill logits (before decode overwrites them) and decode logits.
+    for i in linear_layers:
         d_convs[i].zero_()
         d_states[i].zero_()
     dyn_k.zero_()
     dyn_v.zero_()
     run_chunk(ctx_prefill, tokens[:-1], 0)
+    prefill_logits = dyn_logits.clone()
+    torch.testing.assert_close(prefill_logits, legacy_prefill_logits, rtol=8e-2, atol=8e-2)
+    assert int(prefill_logits.argmax().item()) == int(legacy_prefill_logits.argmax().item())
     run_chunk(ctx_decode, tokens[-1:], len(tokens) - 1)
 
     torch.testing.assert_close(dyn_logits, legacy_logits, rtol=8e-2, atol=8e-2)

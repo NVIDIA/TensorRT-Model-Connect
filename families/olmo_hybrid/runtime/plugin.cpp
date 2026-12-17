@@ -109,7 +109,7 @@ Config read_config(const BundleReader& reader) {
             data.at("decoder_mode").get<std::string>() != "dual_profile_native_kv")
             throw std::runtime_error("Olmo Hybrid runtime.json has an unsupported decoder_mode");
         cfg.dual_profile = true;
-        cfg.num_attention_heads = integer(data.at("num_attention_heads"), 1, 256);
+        cfg.num_attention_heads = integer(data.at("num_attention_heads"), 1, cfg.kv_width);
         if (cfg.kv_width % cfg.num_attention_heads != 0)
             throw std::runtime_error(
                 "Olmo Hybrid kv_width is not divisible by num_attention_heads");

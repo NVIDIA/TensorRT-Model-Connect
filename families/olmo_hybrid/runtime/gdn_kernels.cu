@@ -113,7 +113,9 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* shared_warps
             shared_warps[0] = out;
     }
     __syncthreads();
-    return shared_warps[0];
+    const float result = shared_warps[0];
+    __syncthreads();
+    return result;
 }
 
 __device__ __forceinline__ float block_reduce_max(float val, float* shared_warps) {
@@ -132,7 +134,9 @@ __device__ __forceinline__ float block_reduce_max(float val, float* shared_warps
             shared_warps[0] = out;
     }
     __syncthreads();
-    return shared_warps[0];
+    const float result = shared_warps[0];
+    __syncthreads();
+    return result;
 }
 
 __device__ __forceinline__ float compute_log_decay(float a_val, float dt_bias, float a_log) {

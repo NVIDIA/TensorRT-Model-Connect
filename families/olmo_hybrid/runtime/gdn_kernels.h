@@ -46,6 +46,7 @@ void initialize_gdn_kernels();
 } // namespace trtmc::olmo_hybrid
 
 extern "C" {
+int trtmc_olmo_hybrid_has_gdn_kernels() noexcept;
 const char* trtmc_olmo_hybrid_initialize_gdn_kernels() noexcept;
 std::int64_t trtmc_olmo_hybrid_gdn_workspace_bytes(std::int64_t max_tokens, std::int32_t num_heads,
                                                    std::int32_t key_dim,
