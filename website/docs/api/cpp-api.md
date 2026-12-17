@@ -5,6 +5,8 @@ title: C and C++ Task SDK
 The new SDK is experimental until its first stable release is announced.
 It applies to families migrated to the internal semantic Task contracts.
 Adding a shared contract does not advertise it on an unmigrated model.
+Use [Task interfaces](task-interfaces.md) to find family declarations,
+public headers and examples for each shared Task ID.
 
 ## One binary boundary
 

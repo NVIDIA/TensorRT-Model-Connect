@@ -66,6 +66,22 @@
   fixtures when they are required to validate multilingual functionality.
 - Never change the test passing criteria for the purpose of passing CI. If you believe the test is faulty, escalate to a human
 
+## Model requests
+
+When a user says “support this model” or gives a model ID, directory or
+inference file for onboarding, use `transform-model`. For Task declarations
+and call sites, start with [Find a Task interface](website/docs/api/task-interfaces.md)
+or run `python3 -B website/plugins/model-support-inventory/contracts.py --tasks`.
+Search `core/runtime/include/trtmc/internal/`, `core/runtime/include/trtmc/task.h`
+and `core/api/include/trtmc/` before concluding that an interface is missing.
+Manifests cover only some declarations.
+
+Use the requested behavior, the approved source and the available interfaces
+to judge how to proceed and whether a question would help. Keep private work
+local. In an authorized build environment, verify the deployment against the
+reference. For source-only requests, keep the full checkout available and
+leave the weights, execution and validation on the trusted machine.
+
 ## Repo Skills
 
 - Codex skills packaged for this repo are registered through
@@ -81,7 +97,7 @@
 
 | Task | Skill |
 | --- | --- |
-| Onboard a Hugging Face model, or extend a family, to produce a bundle | `transform-model` |
+| Support a model from a local directory, inference source or Hugging Face ID | `transform-model` |
 | TensorRT output disagrees with the reference, or validation fails numerically | `debug-trt-mismatch` |
 | FP16/BF16 dtype threading and explicit FP32 boundaries | `fp16-trt-network` |
 | Evaluate a precision or quantization format for a model | `optimize-model-precision` |

@@ -144,6 +144,19 @@ Byte-identical copies of that PNG are stored at:
 photograph (columns 260 to 639, rows 60 to 381, saved again as JPEG) and is
 distributed under the same terms.
 
+## Private model tutorial images
+
+The files under `examples/private_model/images/` are byte-identical copies
+of images already distributed in this repository.
+
+- `minivan.jpeg` and `car.jpeg` are the shared vehicle photograph and its
+  crop described above, distributed under Apache License 2.0.
+- `lighthouse.png` is the project-created coastal lighthouse illustration.
+- `plant.jpg` is the Middlebury Aloe left image from the stereo pair credited
+  below to Daniel Scharstein and Chris Pal, CVPR 2007.
+- `person.jpg` is the [OpenCV 4.12.0 sample messi5.jpg](https://github.com/opencv/opencv/blob/4.12.0/samples/data/messi5.jpg).
+  See the [OpenCV license](https://github.com/opencv/opencv/blob/4.12.0/LICENSE).
+
 ## IRS tax-form fixtures
 
 The following fixtures are rasterized first pages of blank forms published by

@@ -197,6 +197,7 @@ class UnitTestRunner:
                     for path in sorted(self.context.repository.glob("families/*/tests/test_support.py"))
                     if path.is_file()
                 ),
+                "plugins/trtmc-agent-skills/skills/transform-model/tests",
                 "-q",
                 "-x",
                 "-m",

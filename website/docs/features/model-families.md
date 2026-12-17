@@ -203,7 +203,7 @@ exact profiles are not implied to run in CI.
 
 The directory name is also the runtime DSO identity:
 `libtrtmc_model_<family>.so`. The family factory implements one or more
-abstract interfaces in `trtmc/task.h` and owns all preprocessing,
+[Task interfaces](../api/task-interfaces.md) and owns all preprocessing,
 postprocessing, dispatch, state, sampling, and engine binding.
 
 Tests, exact checkpoint manifests, fixtures, thresholds, and reference/oracle

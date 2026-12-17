@@ -5,6 +5,8 @@ from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata
 
 
 def describe(metadata: ModelMetadata) -> FamilySupport | None:
-    if metadata.model_type != "@MODEL_TYPE@":
+    if metadata.model_type != "private_resnet18":
         return None
-    return FamilySupport(tasks=("classification",), default_task="classification", default_precision="fp32")
+    return FamilySupport(
+        tasks=("classification",), default_task="classification", default_precision="fp32"
+    )

@@ -9,7 +9,7 @@
     "diagrams:check": "node scripts/render-diagrams.mjs --check",
     "serve": "docusaurus serve",
     "start": "docusaurus start --host 0.0.0.0",
-    "test:model-support": "node --test plugins/model-support-inventory/index.test.js plugins/model-support-inventory/catalog.test.js && python3 -B plugins/model-support-inventory/check_signatures.py"
+    "test:model-support": "node --test plugins/model-support-inventory/index.test.js plugins/model-support-inventory/catalog.test.js && python3 -B plugins/model-support-inventory/check_signatures.py && python3 -B plugins/model-support-inventory/test_task_interfaces.py"
   },
   "dependencies": {
     "@docusaurus/core": "3.10.2",
