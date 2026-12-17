@@ -141,6 +141,12 @@ const shared = {
     '--prompt "A gentle piano melody" --output output.wav',
     'Write the generated sound to a WAV file.',
   ],
+  'generate-audio-diffusion': [
+    'Audio',
+    'Generate audio with diffusion',
+    '--prompt "A gentle piano melody" --seed 437 --output output.wav',
+    'Write a WAV file from a text prompt. Use a fixed seed to replay the same initial latents.',
+  ],
   transcribe: [
     'Audio',
     'Transcribe speech',
