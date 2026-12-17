@@ -30,15 +30,32 @@ from .checkpoint_mapper import (
 from . import graph_ops
 from . import graph_blocks
 from . import deltanet_rows
+from . import native_kernels
 from .quantization import (
     PackedLinear, load_attention_kv_scales, load_fp8_kv_scales, load_projection, prepared_format, prepare_fp8_cache,
 )
 
 
-# Prefill engine rows; the chunked delta rule pads its solve to this size.
-PREFILL_MAX_TOKENS = deltanet_rows.SOLVE_ROWS
-PREFILL_OPT_TOKENS = 32
+# Prefill engine rows: TVM-FFI BYOK dynamic GDN lifts the 64-row triangular solve cap.
+PREFILL_MAX_TOKENS = 512
+PREFILL_OPT_TOKENS = 128
+PREFILL_FALLBACK_MAX_TOKENS = deltanet_rows.SOLVE_ROWS
+PREFILL_FALLBACK_OPT_TOKENS = 32
 PREFILL_OPTIMIZATION_LEVEL = 2
+
+
+def _resolve_byok_gdn(use_byok_gdn: bool | None) -> bool:
+    """Use family-owned TVM-FFI BYOK dynamic GDN kernels when available unless overridden."""
+    if use_byok_gdn is None:
+        return native_kernels.gdn_kernels_available()
+    return bool(use_byok_gdn)
+
+
+def _prefill_limits(use_byok_gdn: bool) -> tuple[int, int]:
+    """Return ``(max_rows, opt_rows)`` supported by the active DeltaNet prefill backend."""
+    if use_byok_gdn:
+        return PREFILL_MAX_TOKENS, PREFILL_OPT_TOKENS
+    return PREFILL_FALLBACK_MAX_TOKENS, PREFILL_FALLBACK_OPT_TOKENS
 
 
 def _projection_matmul(network, dtype):
@@ -434,6 +451,7 @@ class _Qwen35MoeModel:
         export_hidden_state: bool = False,
         feature_layers: tuple[int, ...] = (),
         prefill_rows: int | None = None,
+        use_byok_gdn: bool | None = None,
     ) -> memoryview:
         """Build hybrid TRT engine with DeltaNet + attention layers.
 
@@ -443,10 +461,12 @@ class _Qwen35MoeModel:
         logits come from the last row; present K/V cover all rows and the recurrent outputs hold the state
         after the last row. Decoding stays on the one-token engine.
         """
+        byok_gdn = _resolve_byok_gdn(use_byok_gdn)
+        prefill_limit, prefill_opt_tokens = _prefill_limits(byok_gdn)
         if prefill_rows is not None and (export_hidden_state or feature_layers or debug_layer_outputs):
             raise NotImplementedError("Qwen3.5-MoE prefill engines have no hidden-state, draft or debug outputs")
-        if prefill_rows is not None and not 1 <= prefill_rows <= PREFILL_MAX_TOKENS:
-            raise ValueError(f"Qwen3.5-MoE prefill_rows must be in 1..{PREFILL_MAX_TOKENS}")
+        if prefill_rows is not None and not 1 <= prefill_rows <= prefill_limit:
+            raise ValueError(f"Qwen3.5-MoE prefill_rows must be in 1..{prefill_limit}")
         sequence_length = None if prefill_rows else 1
         hidden = config.hidden_size
         vocab = config.vocab_size
@@ -510,9 +530,10 @@ class _Qwen35MoeModel:
             "attention_mask", trt.float32, (row_dim, -1 if prefill_rows else attention_window)
         )
         profile = None
+        max_rows = 1
         if prefill_rows:
             max_rows = min(prefill_rows, max_cache_length)
-            opt_rows = min(PREFILL_OPT_TOKENS, max_rows)
+            opt_rows = min(prefill_opt_tokens, max_rows)
             profile = builder.create_optimization_profile()
             for name in ("token_id", "position_id"):
                 profile.set_shape(name, (1,), (opt_rows,), (max_rows,))
@@ -700,6 +721,8 @@ class _Qwen35MoeModel:
                     mlp_size=mlp_size,
                     dtype=layer_np_dtype,
                     sequence_length=sequence_length,
+                    use_byok_gdn=byok_gdn,
+                    max_gdn_tokens=max_rows,
                 )
                 hidden_state = result["hidden"]
                 present_conv_outputs.append(result["present_conv"])
@@ -1320,6 +1343,7 @@ class _Qwen35MoeModel:
 
             mamba_counter = 0
             attn_counter = 0
+            byok_gdn = _resolve_byok_gdn(None)
             for layer_idx in range(num_layers):
                 prefix = f"layer.{layer_idx}"
                 lt = layer_types[layer_idx]
@@ -1342,7 +1366,9 @@ class _Qwen35MoeModel:
                         head_dim=deltanet_head_dim,
                         mlp_size=mlp_size,
                         dtype=work_np_dtype,
-                                )
+                        use_byok_gdn=byok_gdn,
+                        max_gdn_tokens=1,
+                    )
                     hidden_state = result["hidden"]
                     running_conv[mamba_counter] = result["present_conv"]
                     running_ssm[mamba_counter] = result["present_ssm"]
@@ -1525,6 +1551,62 @@ def _mark_debug_output(
     network.mark_output(out)
 
 
+def _add_deltanet_byok_core(
+    network: trt.INetworkDefinition,
+    *,
+    qkv: trt.ITensor,
+    z: trt.ITensor,
+    a_raw: trt.ITensor,
+    b_raw: trt.ITensor,
+    conv_state_in: trt.ITensor,
+    ssm_state_in: trt.ITensor,
+    weights: WeightDict,
+    prefix: str,
+    d_inner: int,
+    d_conv: int,
+    conv_dim: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    dtype: np.dtype,
+    max_gdn_tokens: int,
+) -> tuple[trt.ITensor, trt.ITensor, trt.ITensor]:
+    """Run conv1d, dynamic chunked delta-rule recurrence, and gated RMSNorm via TVM-FFI BYOK."""
+    conv_w = graph_ops.add_constant(
+        network, (conv_dim, d_conv), weights[f"{prefix}.conv1d_weight"], dtype=dtype
+    )
+    conv_bias = graph_ops.add_constant(
+        network, (conv_dim,), weights[f"{prefix}.conv1d_bias"], dtype=dtype
+    )
+    a_const = graph_ops.add_constant(network, (num_heads,), weights[f"{prefix}.A"], dtype=np.float32)
+    dt_bias = graph_ops.add_constant(
+        network, (num_heads,), weights[f"{prefix}.dt_bias"], dtype=np.float32
+    )
+    norm_w = graph_ops.add_constant(
+        network, (d_inner,), weights[f"{prefix}.deltanet_norm"], dtype=np.float32
+    )
+    return native_kernels.add_gdn_forward(
+        network,
+        qkv=qkv,
+        z=z,
+        a_raw=a_raw,
+        b_raw=b_raw,
+        conv_state_in=conv_state_in,
+        conv_w=conv_w,
+        conv_bias=conv_bias,
+        A=a_const,
+        dt_bias=dt_bias,
+        norm_w=norm_w,
+        ssm_state_in=ssm_state_in,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        max_tokens=max_gdn_tokens,
+        gate_type="silu",
+        eps=1e-6,
+    )
+
+
 def _add_deltanet_layer(
     *,
     network: trt.INetworkDefinition,
@@ -1544,6 +1626,8 @@ def _add_deltanet_layer(
     mlp_size: int,
     dtype: np.dtype = np.float32,
     sequence_length: int | None = 1,
+    use_byok_gdn: bool = False,
+    max_gdn_tokens: int = 1,
 ) -> dict[str, trt.ITensor]:
     """Add one Gated DeltaNet layer over one row, or ``S`` rows when ``sequence_length`` is None.
 
@@ -1588,89 +1672,114 @@ def _add_deltanet_layer(
         network, normed, hidden_size, num_heads, weights[f"{prefix}.deltanet_b_proj"], dtype=dtype
     )
 
-    mixer = _add_deltanet_mixer_rows if sequence_length is None else _add_deltanet_mixer_step
-    mixer_output, present_conv, present_ssm = mixer(
-        network,
-        qkv=qkv,
-        a_raw=a_raw,
-        b_raw=b_raw,
-        conv_state_in=conv_state_in,
-        ssm_state_in=ssm_state_in,
-        weights=weights,
-        prefix=prefix,
-        d_inner=d_inner,
-        d_conv=d_conv,
-        conv_dim=conv_dim,
-        num_heads=num_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=head_dim,
-        dtype=dtype,
-    )
-
-    # ===== 10. Gated RMSNorm per-head: weight * norm(output) * silu(z) =====
-    # The reference recurrent kernel returns the attention output in the model
-    # storage dtype before Qwen3_5RMSNormGated casts it back to FP32.
-    recurrent_output = mixer_output
-    rows = 1 if sequence_length is not None else -1
-    head_shape = (num_heads, head_dim) if sequence_length is not None else (-1, num_heads, head_dim)
-    if recurrent_output.dtype != hidden.dtype:
-        recurrent_output = network.add_cast(recurrent_output, hidden.dtype).get_output(0)
-
-    # HF norm operates per head_v_dim: reshape to [num_heads, head_dim], norm, reshape back
-    deltanet_norm_w = weights[f"{prefix}.deltanet_norm"]
-    # Use same eps as HF Qwen3_5RMSNormGated (config.rms_norm_eps = 1e-6)
-    eps_small = graph_ops.add_constant(
-        network, (1, 1), np.array([1e-6], dtype=np.float32), dtype=np.float32
-    )
-
-    # Reshape output and z to [num_heads, head_dim] for per-head norm
-    output_heads = network.add_shuffle(recurrent_output)
-    output_heads.reshape_dims = head_shape
-    norm_input = output_heads.get_output(0)
-    norm_output_dtype = norm_input.dtype
-    if dtype != np.float32:
-        norm_input = network.add_cast(norm_input, trt.float32).get_output(0)
-
-    # Per-head RMSNorm: norm each head independently
-    sq = network.add_elementwise(norm_input, norm_input, trt.ElementWiseOperation.PROD)
-    head_axis = len(head_shape) - 1
-    mean = network.add_reduce(
-        sq.get_output(0), trt.ReduceOperation.AVG, 1 << head_axis, keep_dims=True
-    )
-    if head_axis == 2:
-        eps_small = network.add_shuffle(eps_small)
-        eps_small.reshape_dims = (1, 1, 1)
-        eps_small = eps_small.get_output(0)
-    denom_in = network.add_elementwise(mean.get_output(0), eps_small, trt.ElementWiseOperation.SUM)
-    sqrt_l = network.add_unary(denom_in.get_output(0), trt.UnaryOperation.SQRT)
-    recip = network.add_unary(sqrt_l.get_output(0), trt.UnaryOperation.RECIP)
-    normalized = network.add_elementwise(
-        norm_input, recip.get_output(0), trt.ElementWiseOperation.PROD
-    )
-
-    # Reshape back and apply weight
-    norm_flat = network.add_shuffle(normalized.get_output(0))
-    norm_flat.reshape_dims = (rows, d_inner)
-    gamma_t = graph_ops.add_constant(network, (1, d_inner), deltanet_norm_w, dtype=np.float32)
-    normed_output = network.add_elementwise(
-        norm_flat.get_output(0), gamma_t, trt.ElementWiseOperation.PROD
-    )
-    normed_output_tensor = normed_output.get_output(0)
-    if normed_output_tensor.dtype != norm_output_dtype:
-        normed_output_tensor = network.add_cast(normed_output_tensor, norm_output_dtype).get_output(
-            0
+    if use_byok_gdn:
+        gated_out, present_conv, present_ssm = _add_deltanet_byok_core(
+            network,
+            qkv=qkv,
+            z=z,
+            a_raw=a_raw,
+            b_raw=b_raw,
+            conv_state_in=conv_state_in,
+            ssm_state_in=ssm_state_in,
+            weights=weights,
+            prefix=prefix,
+            d_inner=d_inner,
+            d_conv=d_conv,
+            conv_dim=conv_dim,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            max_gdn_tokens=max_gdn_tokens,
+        )
+    else:
+        mixer = _add_deltanet_mixer_rows if sequence_length is None else _add_deltanet_mixer_step
+        mixer_output, present_conv, present_ssm = mixer(
+            network,
+            qkv=qkv,
+            a_raw=a_raw,
+            b_raw=b_raw,
+            conv_state_in=conv_state_in,
+            ssm_state_in=ssm_state_in,
+            weights=weights,
+            prefix=prefix,
+            d_inner=d_inner,
+            d_conv=d_conv,
+            conv_dim=conv_dim,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
         )
 
-    # Gate: multiply by silu(z)
-    z_activated = graph_ops.add_activation(network, z, "silu", dtype=dtype)
-    gated = network.add_elementwise(
-        normed_output_tensor, z_activated, trt.ElementWiseOperation.PROD
-    )
+        # ===== 10. Gated RMSNorm per-head: weight * norm(output) * silu(z) =====
+        # The reference recurrent kernel returns the attention output in the model
+        # storage dtype before Qwen3_5RMSNormGated casts it back to FP32.
+        recurrent_output = mixer_output
+        rows = 1 if sequence_length is not None else -1
+        head_shape = (
+            (num_heads, head_dim) if sequence_length is not None else (-1, num_heads, head_dim)
+        )
+        if recurrent_output.dtype != hidden.dtype:
+            recurrent_output = network.add_cast(recurrent_output, hidden.dtype).get_output(0)
+
+        # HF norm operates per head_v_dim: reshape to [num_heads, head_dim], norm, reshape back
+        deltanet_norm_w = weights[f"{prefix}.deltanet_norm"]
+        # Use same eps as HF Qwen3_5RMSNormGated (config.rms_norm_eps = 1e-6)
+        eps_small = graph_ops.add_constant(
+            network, (1, 1), np.array([1e-6], dtype=np.float32), dtype=np.float32
+        )
+
+        # Reshape output and z to [num_heads, head_dim] for per-head norm
+        output_heads = network.add_shuffle(recurrent_output)
+        output_heads.reshape_dims = head_shape
+        norm_input = output_heads.get_output(0)
+        norm_output_dtype = norm_input.dtype
+        if dtype != np.float32:
+            norm_input = network.add_cast(norm_input, trt.float32).get_output(0)
+
+        # Per-head RMSNorm: norm each head independently
+        sq = network.add_elementwise(norm_input, norm_input, trt.ElementWiseOperation.PROD)
+        head_axis = len(head_shape) - 1
+        mean = network.add_reduce(
+            sq.get_output(0), trt.ReduceOperation.AVG, 1 << head_axis, keep_dims=True
+        )
+        if head_axis == 2:
+            eps_small = network.add_shuffle(eps_small)
+            eps_small.reshape_dims = (1, 1, 1)
+            eps_small = eps_small.get_output(0)
+        denom_in = network.add_elementwise(
+            mean.get_output(0), eps_small, trt.ElementWiseOperation.SUM
+        )
+        sqrt_l = network.add_unary(denom_in.get_output(0), trt.UnaryOperation.SQRT)
+        recip = network.add_unary(sqrt_l.get_output(0), trt.UnaryOperation.RECIP)
+        normalized = network.add_elementwise(
+            norm_input, recip.get_output(0), trt.ElementWiseOperation.PROD
+        )
+
+        # Reshape back and apply weight
+        norm_flat = network.add_shuffle(normalized.get_output(0))
+        norm_flat.reshape_dims = (rows, d_inner)
+        gamma_t = graph_ops.add_constant(network, (1, d_inner), deltanet_norm_w, dtype=np.float32)
+        normed_output = network.add_elementwise(
+            norm_flat.get_output(0), gamma_t, trt.ElementWiseOperation.PROD
+        )
+        normed_output_tensor = normed_output.get_output(0)
+        if normed_output_tensor.dtype != norm_output_dtype:
+            normed_output_tensor = network.add_cast(
+                normed_output_tensor, norm_output_dtype
+            ).get_output(0)
+
+        # Gate: multiply by silu(z)
+        z_activated = graph_ops.add_activation(network, z, "silu", dtype=dtype)
+        gated_out = network.add_elementwise(
+            normed_output_tensor, z_activated, trt.ElementWiseOperation.PROD
+        ).get_output(0)
 
     # ===== 11. Output projection + residual =====
     out = graph_ops.add_matmul_rhs_constant(
         network,
-        gated.get_output(0),
+        gated_out,
         d_inner,
         hidden_size,
         weights[f"{prefix}.deltanet_out_proj"],
@@ -2533,10 +2642,11 @@ def _build_native(request: "BuildRequest", writer: "BundleWriter", *, require_mt
     writer.add_bytes("engine.plan", plan)
     del plan  # The section is staged; do not retain a full plan during the next build.
     if split:
+        prefill_max_rows = _prefill_limits(_resolve_byok_gdn(None))[0]
         try:
             writer.add_bytes("prefill.plan", model.build_engine(
                 config, weights, max_sequence_length, precision=precision,
-                verbose=bool(request.verbose), media_inputs=visual, prefill_rows=PREFILL_MAX_TOKENS,
+                verbose=bool(request.verbose), media_inputs=visual, prefill_rows=prefill_max_rows,
             ))
         finally:
             # Also after a failed graph construction: the stacked expert copies must not outlive this build.

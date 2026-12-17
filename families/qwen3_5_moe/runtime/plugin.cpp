@@ -4,6 +4,7 @@
  */
 
 #include "families/qwen3_5_moe/runtime/chat_templates.h"
+#include "families/qwen3_5_moe/runtime/gdn_kernels.h"
 #include "families/qwen3_5_moe/runtime/hybrid_state.h"
 #include "families/qwen3_5_moe/runtime/native_media.h"
 #include "families/qwen3_5_moe/runtime/pipeline.h"
@@ -166,6 +167,9 @@ std::string chat_template(const BundleReader& bundle) {
 } // namespace
 
 ITask* create_native(const FamilyContext& context, const RuntimeConfig& config) {
+#if TRTMC_QWEN3_5_MOE_HAS_GDN_KERNELS
+    initialize_gdn_kernels();
+#endif
     const auto plan = require_section(context.reader, "engine.plan");
     auto decoder = context.backend.create_module(plan.data(), plan.size(), {});
     if (!decoder || !decoder->ok())
