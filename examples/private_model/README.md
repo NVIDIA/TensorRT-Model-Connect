@@ -70,9 +70,22 @@ overwrite an existing implementation. The helper renders the
 
 ### Or generate the implementation with an agent
 
-Skip `install`. Open the checkout in an agent approved for your code.
-Do not give it access to private weights. Give it the inference script,
-configuration schema and the following instructions.
+Skip `install`. Give the agent a **separate workspace**. The build checkout now contains
+weights, inputs and answers, even if Git ignores them. In the build shell,
+prepare a directory containing only this guide and the inference script.
+
+```bash
+kit=$(mktemp -d)
+mkdir -p "$kit/examples/private_model" "$kit/families"
+cp examples/private_model/{README.md,reference.py} "$kit/examples/private_model/"
+echo "$kit"
+```
+
+Allow the agent to access only the printed directory. Open it as the
+workspace root and send the prompt below. The README in that directory
+contains the interface notes. For a private project, share only approved
+code and the tensor schema. Keep the original checkpoint and the entire
+build checkout outside the agent's environment.
 
 ```text
 Read examples/private_model/reference.py and the interface notes in the
@@ -90,8 +103,10 @@ Export trtmc_create_family(const trtmc::FamilyContext&). Use context.reader
 to read the plan and context.backend to create the module.
 Implement trtmc::IImageClassification. Its classify(const float* pixels,
 int32_t height, int32_t width) method receives interleaved RGB in [0,1].
-Require 224x224, normalize by the checkpoint mean and std, transpose HWC to CHW
-and call the engine. Return trtmc::ClassificationResult with all logits,
+Require 224x224. Normalize RGB by (x - mean) / std. Check the checkpoint's
+pretrained_cfg at build time against mean [0.485, 0.456, 0.406] and std
+[0.229, 0.224, 0.225]. Transpose HWC to CHW and call the engine.
+Return trtmc::ClassificationResult with all logits,
 top_class (argmax) and top_score (winning softmax probability).
 
 Leave the original checkpoint, core, reference and tests unchanged.
@@ -124,11 +139,18 @@ family without looking at the reference solution.
   Keep the normalized CHW vector alive during the call. Wrap it as
   `trtmc::Tensor input{data.data(), {1, 3, 224, 224}, trtmc::DType::kFloat32};`.
   Use `auto outputs = module->forward({{"pixels", input}});` and
-  `outputs.at("logits")`. Check the returned tensor's `shape`, `dtype` and
-  `data` fields. Copy all 1,000 floats into the `result.logits` vector before
+  `outputs.at("logits")`. This call returns host-readable output. Check
+  the returned tensor's `shape`, `dtype` and `data` fields. Copy all 1,000 floats into the `result.logits` vector before
   the next call.
 
 </details>
+
+After review, copy the generated directory back from the isolated workspace
+in your original build shell. This command leaves an existing family intact.
+
+```bash
+test ! -e families/private_resnet18 && cp -R "$kit/families/private_resnet18" families/
+```
 
 Review the generated builder and C++ implementation. The engine starts
 after normalization. The application supplies the resized and cropped
@@ -191,6 +213,9 @@ from the checkout root, run the following.
 cd build-private-resnet18/deploy
 ./trtmc classify resnet18.bundle --runtime-root . --image ../inputs/car.png
 ```
+
+When capturing the result, parse standard output alone. Timing messages
+go to standard error and can interrupt the JSON if both streams are merged.
 
 To check that nothing in the build tree is required, try the same request
 from a new directory in the same shell inside `deploy/`.
