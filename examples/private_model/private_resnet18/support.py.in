@@ -7,4 +7,4 @@ from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata
 def describe(metadata: ModelMetadata) -> FamilySupport | None:
     if metadata.model_type != "@MODEL_TYPE@":
         return None
-    return FamilySupport(tasks=("embedding",), default_task="embedding", default_precision="fp32")
+    return FamilySupport(tasks=("classification",), default_task="classification", default_precision="fp32")
