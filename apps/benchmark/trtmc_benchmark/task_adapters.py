@@ -62,6 +62,7 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "image_to_semantic_segmentation": ("segment", 50, 500),
     "image_points_to_masks": ("segment", 50, 500),
     "image_text_to_instance_masks": ("segment_prompted", 10, 100),
+    "image_text_to_foreground_probability_map": ("segment_prompted", 10, 100),
     "stereo_images_to_disparity": ("disparity", 3, 100),
     "image_to_metric_geometry": ("geometry", 3, 100),
     "monocular_geometry": ("geometry", 3, 100),
@@ -178,6 +179,7 @@ _SEMANTIC_REMAINING = frozenset({
     "image_text_action_to_video", "image_to_class_scores", "image_to_token_and_pooled_features",
     "image_to_token_features", "image_to_pooled_features", "image_to_spatial_features",
     "image_to_semantic_segmentation", "image_points_to_masks", "image_text_to_instance_masks",
+    "image_text_to_foreground_probability_map",
     "image_text_to_boxes", "image_text_to_points", "text_entity_pair_to_relation_scores",
     "image_text_to_boxes", "image_trimap_to_alpha",
     "stereo_images_to_disparity", "text_to_pooled_features", "text_to_token_features",
@@ -1091,7 +1093,7 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
                 request["prompt"] = prompt
             else:
                 request["prompt"] = ""
-        elif task in {"image_points_to_masks", "image_text_to_instance_masks",
+        elif task in {"image_points_to_masks", "image_text_to_instance_masks", "image_text_to_foreground_probability_map",
                       "image_text_to_boxes"}:
             prompt = _explicit(case, "prompt", "test_prompt", "source_text", "prompt_file", "prompt_repeat")
             if task == "image_points_to_masks":

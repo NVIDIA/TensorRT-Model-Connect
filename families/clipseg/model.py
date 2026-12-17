@@ -207,8 +207,8 @@ def build_mask(weights, cfg, size, verbose=False, precision="fp32"):
 
 
 def build(request, writer):
-    if request.task != "text_prompted_segmentation" or request.backend != "trt":
-        raise ValueError("CLIPSeg requires text_prompted_segmentation and backend=trt")
+    if request.task != "image_text_to_foreground_probability_map" or request.backend != "trt":
+        raise ValueError("CLIPSeg requires image_text_to_foreground_probability_map and backend=trt")
     if request.dynamic_kv_cache:
         raise NotImplementedError("clipseg does not support dynamic_kv_cache")
     if (

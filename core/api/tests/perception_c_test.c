@@ -342,6 +342,49 @@ static void required_pose_outputs(const char* root, const trtmc_load_options_v1*
     check(!result, "C invalid family Config produces no partial pose result");
 }
 
+static void foreground_probability(const char* root, const trtmc_load_options_v1* options) {
+    trtmc_model* model =
+        load_required_mode(root, TRTMC_TASK_IMAGE_TEXT_TO_FOREGROUND_PROBABILITY_MAP, options);
+    if (!model)
+        return;
+    const trtmc_image_text_to_foreground_probability_map_api_v1* task =
+        (const trtmc_image_text_to_foreground_probability_map_api_v1*)table(
+            model, TRTMC_TASK_IMAGE_TEXT_TO_FOREGROUND_PROBABILITY_MAP);
+    if (!task) {
+        api->model_release(model);
+        return;
+    }
+    float pixels[18] = {0};
+    trtmc_image_query_request_v1 request = {{pixels, sizeof(pixels), 2, 3, 3, TRTMC_IMAGE_FLOAT32},
+                                            str("")};
+    trtmc_result* result = NULL;
+    trtmc_error* error = NULL;
+    checked(task->run(model, &request, NULL, &result, &error), TRTMC_INVALID_ARGUMENT, &error,
+            "empty mask query rejected");
+    request.text = str("bird");
+    const float invalid[] = {NAN, INFINITY, -0.01F, 1.01F};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        pixels[0] = invalid[i];
+        checked(task->run(model, &request, NULL, &result, &error), TRTMC_INVALID_ARGUMENT, &error,
+                "invalid float RGB rejected at the public boundary");
+        check(result == NULL, "no result returned for invalid RGB");
+    }
+    pixels[0] = 0;
+    checked(task->run(model, &request, NULL, &result, &error), TRTMC_OK, &error,
+            "C foreground probability run");
+    api->model_release(model);
+    if (result) {
+        trtmc_foreground_probability_map_view_v1 view = {0};
+        checked(task->result_view(result, &view, &error), TRTMC_OK, &error,
+                "C foreground map survives model release");
+        const float expected[4] = {0, 0.25F, 0.75F, 1};
+        check(view.probabilities.rows == 2 && view.probabilities.columns == 2 &&
+                  view.probabilities.count == 4 &&
+                  memcmp(view.probabilities.data, expected, sizeof(expected)) == 0,
+              "C foreground map retains all probabilities on output grid");
+        api->result_release(result);
+    }
+}
 static void unknown_semantic_identity(const char* root, const trtmc_load_options_v1* options) {
     const char* modes[] = {"semantic_unknown_named", "semantic_unknown_unnamed",
                            "semantic_unknown_bad_names", "semantic_unknown_no_ids"};
@@ -731,6 +774,7 @@ int main(int argc, char** argv) {
     bundle(restricted_path, "pose_only");
     options.struct_size = sizeof(options);
     options.runtime_root = str(argv[1]);
+    foreground_probability(argv[1], &options);
     unknown_semantic_identity(argv[1], &options);
     checked(api->model_load(str(full), &options, &model, &error), TRTMC_OK, &error,
             "C perception model load");

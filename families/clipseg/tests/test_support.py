@@ -3,13 +3,13 @@
 from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
 
 
-def test_clipseg_owns_text_prompted_segmentation():
+def test_clipseg_owns_image_text_to_foreground_probability_map():
     family, support = resolve_family(
         ModelMetadata(
             {"model_type": "clipseg", "architectures": ["CLIPSegForImageSegmentation"]}, {}
         )
     )
     assert family == "clipseg"
-    assert support.tasks == ("text_prompted_segmentation",)
-    assert support.default_task == "text_prompted_segmentation"
+    assert support.tasks == ("image_text_to_foreground_probability_map",)
+    assert support.default_task == "image_text_to_foreground_probability_map"
     assert support.default_precision == "fp16"
