@@ -61,8 +61,9 @@ struct RuntimeConfig {
     // "dual_profile": one prefill_engine.plan with two optimization profiles (prefill with a
     // dynamic token count, decode with one token) that share the weights.
     bool dual_profile;
-    bool prefill_dynamic; // engine takes any token count in [1, prefill_chunk_len]
-    bool kv_native;       // engines update the KV cache in place (see Qwen38KvCacheLayout)
+    bool prefill_dynamic;  // engine takes any token count in [1, prefill_chunk_len]
+    bool kv_native;        // engines update the KV cache in place (see Qwen38KvCacheLayout)
+    bool byok_gdn_kernels; // dynamic prefill plan uses TVM-FFI BYOK GDN kernels
 };
 
 template <typename T>
@@ -90,13 +91,14 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     const bool has_prefill_field = json.contains("prefill_chunk_len");
     const bool has_dynamic_field = json.contains("prefill_dynamic");
     const bool has_native_field = json.contains("kv_native");
+    const bool has_byok_gdn_field = json.contains("byok_gdn_kernels");
     if (has_dynamic_field && !has_prefill_field)
         throw std::runtime_error(
             "qwen3_8 runtime.json has prefill_dynamic without prefill_chunk_len");
     if (json.size() != 22U + (has_prefill_field ? 1U : 0U) + (has_dynamic_field ? 1U : 0U) +
                            (json.contains("kv_cache_quantization") ? 1U : 0U) +
                            (json.contains("tensor_parallel_size") ? 1U : 0U) +
-                           (has_native_field ? 1U : 0U))
+                           (has_native_field ? 1U : 0U) + (has_byok_gdn_field ? 1U : 0U))
         throw std::runtime_error("qwen3_8 runtime.json has an unexpected field set");
     const auto layout = require_value<std::string>(json, "decoder_engine_layout");
     if (layout != "single" && layout != "chunked" && layout != "dual_profile")
@@ -134,6 +136,7 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         layout == "dual_profile",
         has_dynamic_field ? require_value<bool>(json, "prefill_dynamic") : false,
         has_native_field ? require_value<bool>(json, "kv_native") : false,
+        has_byok_gdn_field ? require_value<bool>(json, "byok_gdn_kernels") : false,
     };
     const auto layer_types = require_value<std::vector<std::string>>(json, "layer_types");
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_attention_heads <= 0 ||
@@ -176,6 +179,9 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     if (config.dual_profile && (!config.prefill_dynamic || !config.kv_native))
         throw std::runtime_error(
             "qwen3_8 dual_profile layout requires a dynamic prefill engine with a native KV cache");
+    if (config.byok_gdn_kernels && !config.prefill_dynamic)
+        throw std::runtime_error(
+            "qwen3_8 runtime.json has byok_gdn_kernels without prefill_dynamic");
     return config;
 }
 
@@ -199,7 +205,15 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
                      const ModuleCreateOptions& options) {
     const bool parallel = config.tensor_parallel_size == 2;
     std::string byok_error;
-    if (config.prefill_dynamic) {
+    if (config.byok_gdn_kernels) {
+#if TRTMC_QWEN3_8_HAS_GDN_KERNELS
+        initialize_gdn_kernels();
+#else
+        throw std::runtime_error(
+            "qwen3_8 bundle requires TVM-FFI BYOK GDN kernels, but this runtime was built "
+            "without TRTMC_ENABLE_BYOK");
+#endif
+    } else if (config.prefill_dynamic) {
 #if TRTMC_QWEN3_8_HAS_GDN_KERNELS
         try {
             initialize_gdn_kernels();

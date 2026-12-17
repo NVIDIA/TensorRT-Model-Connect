@@ -204,6 +204,8 @@ def _runtime_config(model_dir: Path, config: ModelConfig, model: Qwen38Model, **
         fields.add("prefill_dynamic")
     if runtime.get("kv_native"):
         fields.add("kv_native")
+    if runtime.get("byok_gdn_kernels"):
+        fields.add("byok_gdn_kernels")
     missing = fields - runtime.keys()
     if missing:
         raise ValueError(f"Qwen3.8 runtime config is missing {sorted(missing)}")
@@ -559,6 +561,7 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
             **({"kv_cache_quantization": "fp8"} if weights.get("_fp8_kv_cache", False) else {}),
             prefill_dynamic=prefill_dynamic,
             kv_native=native_kv,
+            byok_gdn_kernels=prefill_dynamic,
         ),
     )
     if draft_config is not None:

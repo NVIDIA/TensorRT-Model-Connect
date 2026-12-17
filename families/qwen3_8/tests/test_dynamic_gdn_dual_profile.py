@@ -206,6 +206,7 @@ def test_visual_dynamic_bundle_uses_dual_profile_with_media_inputs(monkeypatch, 
     assert runtime["decoder_engine_layout"] == "dual_profile"
     assert runtime["prefill_dynamic"] is True
     assert runtime["kv_native"] is True
+    assert runtime["byok_gdn_kernels"] is True
 
 
 def test_visual_static_bundle_retains_single_token_decoder(monkeypatch, tmp_path) -> None:
@@ -281,14 +282,16 @@ def _reference_gdn_forward(
     q = qkv_act[:, :qk_dim].view(seq_len, num_kv_heads, head_dim)
     k = qkv_act[:, qk_dim : 2 * qk_dim].view(seq_len, num_kv_heads, head_dim)
     v = qkv_act[:, 2 * qk_dim :].view(seq_len, num_heads, head_dim)
-    q = q / torch.sqrt((q * q).sum(dim=-1, keepdim=True) + eps) * (head_dim ** -0.5)
-    k = k / torch.sqrt((k * k).sum(dim=-1, keepdim=True) + eps)
+    q = (q / torch.sqrt((q * q).sum(dim=-1, keepdim=True) + eps)).to(qkv.dtype).float() * (
+        head_dim ** -0.5
+    )
+    k = (k / torch.sqrt((k * k).sum(dim=-1, keepdim=True) + eps)).to(qkv.dtype).float()
     if group > 1:
         q = q.repeat_interleave(group, dim=1)
         k = k.repeat_interleave(group, dim=1)
 
     g = A.float().unsqueeze(0) * F.softplus(a_raw.float() + dt_bias.float().unsqueeze(0))
-    beta = torch.sigmoid(b_raw.float())
+    beta = torch.sigmoid(b_raw.float()).to(qkv.dtype).float()
 
     state = ssm_state.float().clone()
     outs = []
@@ -297,7 +300,7 @@ def _reference_gdn_forward(
         kv_mem = torch.einsum("hkv,hk->hv", state, k[t])
         delta = (v[t] - kv_mem) * beta[t].view(num_heads, 1)
         state = state + torch.einsum("hk,hv->hkv", k[t], delta)
-        o = torch.einsum("hkv,hk->hv", state, q[t])
+        o = torch.einsum("hkv,hk->hv", state, q[t]).to(qkv.dtype).float()
         rms = torch.sqrt((o * o).mean(dim=-1, keepdim=True) + eps)
         o = (o / rms).reshape(d_inner) * norm_w.float() * F.silu(z[t].float())
         outs.append(o)
@@ -370,7 +373,11 @@ def test_byok_gdn_forward_matches_reference(precision: str) -> None:
     norm_w = 1.0 + torch.randn(d_inner, generator=gen, device="cuda") * 0.1
 
     def run_engine(ctx, profile_idx, qkv, z, a, b, cs, ssm):
-        ctx.set_optimization_profile_async(profile_idx, torch.cuda.current_stream().cuda_stream)
+        assert ctx.set_optimization_profile_async(
+            profile_idx, torch.cuda.current_stream().cuda_stream
+        )
+        torch.cuda.synchronize()
+        assert ctx.active_optimization_profile == profile_idx
         seq = qkv.shape[0]
         ctx.set_input_shape("qkv", (seq, conv_dim))
         ctx.set_input_shape("z", (seq, d_inner))
@@ -435,7 +442,8 @@ def test_byok_gdn_forward_matches_reference(precision: str) -> None:
         qkv_edge[:, 2 * qk_dim :] = 0.5
         z_edge = torch.full((seq, d_inner), 0.5, dtype=torch_dtype, device="cuda")
         a_edge = torch.zeros((seq, H), dtype=torch_dtype, device="cuda")
-        b_edge = torch.zeros((seq, H), dtype=torch_dtype, device="cuda")
+        b_edge = torch.full((seq, H), 9.0, dtype=torch_dtype, device="cuda")
+        b_edge[:, : H // 2] = 0.0
         cs_edge = torch.zeros((conv_dim, d_conv), dtype=torch_dtype, device="cuda")
         ssm_edge = torch.full((H, D, D), 0.1, dtype=torch.float32, device="cuda")
 
@@ -485,7 +493,7 @@ def test_dynamic_dual_profile_tiny_model_media_parity(precision: str) -> None:
     chunk_len = 32
 
     single_plan = builder.build_engine(
-        cfg, weights, max_cache, precision=precision, media_inputs=True
+        cfg, weights, max_cache, precision="fp32", media_inputs=True
     )
     dual_plan = builder.build_engine_prefill(
         cfg, weights, max_cache, chunk_len, precision=precision,
@@ -514,11 +522,11 @@ def test_dynamic_dual_profile_tiny_model_media_parity(precision: str) -> None:
     ]
     decode_pos0 = 8
 
-    # Run reference single-token media engine step-by-step
+    # Run reference single-token FP32 media engine step-by-step
     conv_s = [torch.zeros((256, 4), dtype=torch.float32, device="cuda") for _ in range(3)]
     ssm_s = [torch.zeros((4, 32, 32), dtype=torch.float32, device="cuda") for _ in range(3)]
-    ck_s = torch.zeros((max_cache, 64), dtype=torch_dtype, device="cuda")
-    cv_s = torch.zeros((max_cache, 64), dtype=torch_dtype, device="cuda")
+    ck_s = torch.zeros((max_cache, 64), dtype=torch.float32, device="cuda")
+    cv_s = torch.zeros((max_cache, 64), dtype=torch.float32, device="cuda")
     mask_s = torch.full((1, max_cache + 1), -1e4, dtype=torch.float32, device="cuda")
 
     def run_single(pos, tok, vis_row, is_vis, offsets):
@@ -531,14 +539,14 @@ def test_dynamic_dual_profile_tiny_model_media_parity(precision: str) -> None:
         uv_t = torch.tensor([[is_vis]], dtype=torch.int32, device="cuda")
         off_t = torch.tensor(offsets, dtype=torch.int32, device="cuda")
         logits = torch.empty((1, 256), dtype=torch.float32, device="cuda")
-        pk = torch.empty((1, 64), dtype=torch_dtype, device="cuda")
-        pv = torch.empty((1, 64), dtype=torch_dtype, device="cuda")
+        pk = torch.empty((1, 64), dtype=torch.float32, device="cuda")
+        pv = torch.empty((1, 64), dtype=torch.float32, device="cuda")
         pconv = [torch.empty_like(c) for c in conv_s]
         pssm = [torch.empty_like(s) for s in ssm_s]
         hidden = torch.empty((1, 128), dtype=torch.float32, device="cuda")
         bindings = {
             "token_id": tok_t, "position_id": pos_t, "attention_mask": mask_s,
-            "visual_embedding": vis_row.unsqueeze(0), "use_visual_embedding": uv_t,
+            "visual_embedding": vis_row.float().unsqueeze(0), "use_visual_embedding": uv_t,
             "rotary_position_offsets": off_t, "cache_k_0": ck_s, "cache_v_0": cv_s,
             "present_k_0": pk, "present_v_0": pv, "logits": logits, "hidden_state": hidden,
         }
@@ -576,9 +584,11 @@ def test_dynamic_dual_profile_tiny_model_media_parity(precision: str) -> None:
     cv_d = torch.zeros((1, 2, max_cache + chunk_len, 32), dtype=torch_dtype, device="cuda")
 
     def run_dual(profile_idx, pos0, toks, vis_mat, uv_col, off_mat):
-        dual_ctx.set_optimization_profile_async(
+        assert dual_ctx.set_optimization_profile_async(
             profile_idx, torch.cuda.current_stream().cuda_stream
         )
+        torch.cuda.synchronize()
+        assert dual_ctx.active_optimization_profile == profile_idx
         rows = len(toks)
         tok_t = torch.tensor(toks, dtype=torch.int32, device="cuda")
         pos_t = torch.arange(pos0, pos0 + rows, dtype=torch.int32, device="cuda")
