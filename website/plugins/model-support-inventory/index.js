@@ -5,8 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const execFile = require('node:util').promisify(require('node:child_process').execFile);
-const {buildCatalog} = require('./catalog');
+const {readContracts, buildCatalog} = require('./catalog');
 
 const TASKS = {
   audio_codec: ['Audio codec', 'Audio', null, ['encode-audio', 'decode-audio']],
@@ -440,12 +439,12 @@ function modelSupportInventoryPlugin(context) {
       const {generate} = require('@docusaurus/utils');
       const root = path.resolve(context.siteDir, '..');
       const inventory = collectModelSupportInventory(root);
-      const catalog = await buildCatalog(root, inventory, TASKS, taskCommands);
+      const contracts = await readContracts(root);
+      const catalog = await buildCatalog(root, inventory, TASKS, taskCommands, contracts);
       // Only recipe routes import the generated catalog. Keep it out of the site-wide bundle.
       await generate(context.generatedFilesDir, 'model-recipes.json', JSON.stringify(catalog));
-      // A Task can exist without a recipe. Read the same declarations agents see offline.
-      const {stdout} = await execFile('python3', ['-B', path.join(__dirname, 'contracts.py'), '--tasks']);
-      const interfaces = JSON.parse(stdout).map((row) => ({
+      // A Task can exist without a recipe. Use the same declarations agents see offline.
+      const interfaces = contracts.interfaces.map((row) => ({
         ...row,
         label: TASKS[row.id]?.[0],
         topic: TASKS[row.id]?.[2],

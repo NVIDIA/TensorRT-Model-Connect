@@ -114,10 +114,12 @@ python3 -m tensorrt_model_connect build "$checkpoint" "${build_options[@]}" -o "
 python3 "$helpers/deploy.py" "$run/model.bundle" --out "$run"
 ```
 
-The helper reads the bundle with the native CLI, selects the exact family and
-backend, builds the native targets and stages a fresh deployment. Inspect its
-receipt. A staged bundle is not a successful inference. Check additional
-DSOs, distributed launch or runtime assets with the family when applicable.
+The helper inspects a private copy of the bundle with the native CLI. It
+requires both tensor and context parallel sizes to be recorded as 1.
+For older bundles without those fields, check the original build settings
+and follow the family's deployment instructions. The helper builds and
+stages the matching libraries. Its receipt covers staging only. Check for
+additional runtime assets and run a real inference.
 
 - Run the actual staged command, or a matching SDK consumer, from an isolated
   working directory. Separate JSON stdout from diagnostics. Use the same

@@ -73,14 +73,16 @@ def _targets(info: dict) -> list[str]:
         s["length"] for name, s in info["sections"].items() if not name.startswith("trtmc.")
     ):
         raise ValueError("Bundle contains no family data")
-    provenance = info.get("provenance") or {}
-    if not isinstance(provenance, dict) or not isinstance(provenance.get("build") or {}, dict):
-        raise ValueError("Invalid bundle build provenance")
-    build = provenance.get("build") or {}
-    if any(
-        build.get(key) not in (None, 1) for key in ("tensor_parallel_size", "context_parallel_size")
-    ):
-        raise ValueError("A distributed bundle needs a family-specific deployment")
+    provenance = info.get("provenance")
+    build = provenance.get("build") if isinstance(provenance, dict) else None
+    for key in ("tensor_parallel_size", "context_parallel_size"):
+        size = build.get(key) if isinstance(build, dict) else None
+        if type(size) is not int or size < 1:
+            raise ValueError(
+                f"Cannot verify {key} from bundle provenance. Check the family deployment instructions."
+            )
+        if size != 1:
+            raise ValueError("A distributed bundle needs a family-specific deployment")
     family = info["family"]
     targets = ["trtmc_backend_trt", f"trtmc_model_{family}"]
     declaration = load_family_cli(family)
@@ -104,28 +106,30 @@ def deploy(bundle: Path, out: Path, sm: int | None = None) -> dict:
         raise ValueError("Expected a numeric CUDA architecture, for example --sm 103")
 
     native.mkdir(parents=True, mode=0o700)
-    _build(native, sm, "", ["trtmc"])
-    info = _inspect(native, bundle)
-    family = info["family"]
-    targets = _targets(info)
-    _build(native, sm, family, targets)
-    files = ["trtmc", "libtrtmc_core.so", "libtrtmc_runtime.so", "libtrtmc_c.so.1"]
-    files.extend(f"lib{target}.so" for target in targets)
-    if f"trtmc_cli_{family}" in targets:
-        files.append(f"families/{family}/cli.json")
-    extra = {p.name for p in native.glob("lib*.so*")} - set(files) - {"libtrtmc_c.so"}
-    if extra:
-        raise ValueError(f"Additional native libraries need manual deployment: {sorted(extra)}")
-    if bundle.name in files or bundle.name == "families":
-        raise ValueError("Bundle filename collides with the native runtime")
-
     with TemporaryDirectory(dir=out) as temporary:
         stage = Path(temporary)
+        # The source path can be replaced while CMake runs. Inspect and
+        # publish a single private copy, even if another build has the same header.
+        snapshot = stage / bundle.name
+        shutil.copyfile(bundle, snapshot)
+        _build(native, sm, "", ["trtmc"])
+        info = _inspect(native, snapshot)
+        family = info["family"]
+        targets = _targets(info)
+        files = ["trtmc", "libtrtmc_core.so", "libtrtmc_runtime.so", "libtrtmc_c.so.1"]
+        files.extend(f"lib{target}.so" for target in targets)
+        if f"trtmc_cli_{family}" in targets:
+            files.append(f"families/{family}/cli.json")
+        if bundle.name in files or bundle.name == "families":
+            raise ValueError("Bundle filename collides with the native runtime")
+        _build(native, sm, family, targets)
+        extra = {p.name for p in native.glob("lib*.so*")} - set(files) - {"libtrtmc_c.so"}
+        if extra:
+            raise ValueError(f"Additional native libraries need manual deployment: {sorted(extra)}")
         for name in files:
             (stage / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(native / name, stage / name)
-        shutil.copyfile(bundle, stage / bundle.name)
-        if _inspect(stage, stage / bundle.name) != info:
+        if _inspect(stage, snapshot) != info:
             raise ValueError("Staged bundle metadata differs from the input")
         if deploy_dir.exists() or deploy_dir.is_symlink():
             raise FileExistsError(f"Refusing to replace {deploy_dir}")

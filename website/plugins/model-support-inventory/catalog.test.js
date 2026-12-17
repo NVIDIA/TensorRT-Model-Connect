@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 const assert = require('node:assert/strict');
+const execFile = require('node:util').promisify(require('node:child_process').execFile);
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {before, after, test} = require('node:test');
+const {readContracts} = require('./catalog');
 const inventoryPlugin = require('./index');
 
 const siteDir = path.resolve(__dirname, '../..');
@@ -23,6 +25,37 @@ before(async () => {
   profiles = new Map(catalog.recipes.map((recipe) => [recipe.name, recipe]));
 });
 after(() => fs.rmSync(generatedFilesDir, {recursive: true, force: true}));
+
+test('the separate Task index matches the offline lookup, including Tasks without recipes', async () => {
+  const file = path.join(generatedFilesDir, 'task-interfaces.json');
+  const {revision, interfaces} = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const {stdout} = await execFile('python3', ['-B', path.join(__dirname, 'contracts.py'), '--tasks']);
+  assert.equal(revision, catalog.revision);
+  assert.equal(Object.hasOwn(catalog, 'interfaces'), false);
+  assert.deepEqual(interfaces.map(({label, topic, ...row}) => row), JSON.parse(stdout));
+  for (const {id, cHeader} of interfaces) {
+    if (catalog.tasks[id]?.sdk) assert.equal(catalog.tasks[id].sdk.cHeader, cHeader.split('#')[0]);
+  }
+});
+
+test('inventory errors explain how to diagnose Python failures without echoing process output', async () => {
+  for (const [failure, message] of [
+    [{code: 'ENOENT'}, /Python 3\.10.*python3.*PATH/],
+    [{code: 2}, /exit code 2.*python3 -B .*contracts\.py/],
+    [{signal: 'SIGTERM'}, /SIGTERM.*python3 -B .*contracts\.py/],
+    [null, /invalid JSON.*python3 -B .*contracts\.py/],
+  ]) {
+    const run = async () => {
+      if (failure) throw Object.assign(new Error('private output'), failure);
+      return {stdout: 'private output'};
+    };
+    await assert.rejects(readContracts(root, run), (error) => {
+      assert.match(error.message, message);
+      assert.doesNotMatch(error.message, /private output/);
+      return true;
+    });
+  }
+});
 
 test('the public site configuration and route registry omit the checkout path', () => {
   const {plugins} = require('../../docusaurus.config');

@@ -20,6 +20,7 @@ INFO = {
     "family": "example",
     "task": "embedding",
     "backend": "trt",
+    "provenance": {"build": {"tensor_parallel_size": 1, "context_parallel_size": 1}},
     "sections": {"weights": {"offset": 0, "length": 1}},
 }
 
@@ -47,6 +48,9 @@ if sys.argv[1] == "--build":
             shutil.copytree("families", dest / "families")
         else:
             (dest / ("lib" + target + ".so")).touch()
+            replacement = Path("replacement")
+            if replacement.exists():
+                replacement.replace("my model.bundle")
             if Path("plugin").exists():
                 (dest / "libextra.so").touch()
 """)
@@ -132,6 +136,26 @@ def test_does_not_publish_a_failed_staged_inspection(tmp_path, stage):
     assert not (tmp_path / "run/deploy").exists()
 
 
+def test_stages_inspected_bytes_when_source_path_is_replaced(tmp_path, stage):
+    original = tmp_path / "my model.bundle"
+    before = original.read_bytes()
+    # Different bytes with an identical inspect result.
+    (tmp_path / "replacement").write_text(json.dumps(INFO, indent=2))
+    result = stage()
+    assert result.returncode == 0, result.stderr
+    assert original.read_bytes() != before
+    assert json.loads(original.read_bytes()) == INFO
+    assert Path(json.loads(result.stdout)["bundle"]).read_bytes() == before
+
+
+def test_missing_provenance_blocks_staging(tmp_path, stage):
+    (tmp_path / "my model.bundle").write_text(json.dumps({**INFO, "provenance": None}))
+    result = stage()
+    assert result.returncode != 0 and "Cannot verify" in result.stderr
+    assert not (tmp_path / "run/deploy").exists()
+    assert len((tmp_path / "commands").read_text().splitlines()) == 2
+
+
 def test_extra_dependencies_are_not_silently_dropped(tmp_path, stage):
     (tmp_path / "plugin").touch()
     result = stage()
@@ -160,8 +184,12 @@ def test_default_uses_current_cuda_device(tmp_path, monkeypatch):
         {"backend": "trt_rtx"},
         {"sections": {}},
         {"provenance": {"build": "unrecognized"}},
-        {"provenance": {"build": {"tensor_parallel_size": 2}}},
-        {"provenance": {"build": {"context_parallel_size": 4}}},
+        {"provenance": {}},
+        {"provenance": {"build": {"tensor_parallel_size": 1}}},
+        {"provenance": {"build": {"context_parallel_size": 1}}},
+        {"provenance": {"build": {"tensor_parallel_size": True, "context_parallel_size": 1}}},
+        {"provenance": {"build": {"tensor_parallel_size": 2, "context_parallel_size": 1}}},
+        {"provenance": {"build": {"context_parallel_size": 4, "tensor_parallel_size": 1}}},
     ],
 )
 def test_rejects_unsupported_bundles_before_family_build(invalid):

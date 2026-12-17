@@ -6,12 +6,11 @@
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import sys
 
 from PIL import Image
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load
 from torchvision import models, transforms
 
 IMAGE_DIR = Path(__file__).resolve().parent / "images"
@@ -27,8 +26,9 @@ WEIGHTS_SHA256 = "80c49dee3da4822c009c5a7fe591e9223c5a2cfcf95a4067ca4dfb5a7b89c6
 
 @torch.inference_mode()
 def prepare(source: Path, lab: Path) -> None:
-    weights = source / "model.safetensors"
-    if hashlib.sha256(weights.read_bytes()).hexdigest() != WEIGHTS_SHA256:
+    # Use the same verified bytes for the local build and the PyTorch reference.
+    weights = (source / "model.safetensors").read_bytes()
+    if hashlib.sha256(weights).hexdigest() != WEIGHTS_SHA256:
         raise ValueError("Use the timm/resnet18.a1_in1k revision listed in README.md")
     config = json.loads((source / "config.json").read_text())
     cfg = config["pretrained_cfg"]
@@ -38,13 +38,13 @@ def prepare(source: Path, lab: Path) -> None:
     checkpoint = lab / "checkpoint"
     if checkpoint.resolve() == source.resolve():
         raise ValueError("Keep the original checkpoint separate from the tutorial workspace")
-    checkpoint.mkdir(parents=True, exist_ok=True)
+    checkpoint.mkdir(parents=True)
     config["model_type"] = "private_resnet18"
     (checkpoint / "config.json").write_text(json.dumps(config, indent=2))
-    shutil.copyfile(weights, checkpoint / weights.name)
+    (checkpoint / "model.safetensors").write_bytes(weights)
 
     model = models.resnet18(weights=None)
-    model.load_state_dict(load_file(weights), strict=True)
+    model.load_state_dict(load(weights), strict=True)
     model.eval()
     resize = transforms.Resize(int(224 / cfg["crop_pct"]), transforms.InterpolationMode.BICUBIC)
     crop = transforms.CenterCrop(224)
