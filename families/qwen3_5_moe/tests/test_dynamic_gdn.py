@@ -10,10 +10,8 @@ import json
 import numpy as np
 import pytest
 
-from families.qwen3_5_moe import deltanet_rows, native_kernels, native_model
+from families.qwen3_5_moe import native_kernels
 from families.qwen3_5_moe.config import ModelConfig
-from families.qwen3_5_moe.moe import ExpertWeights, MoEWeights
-from families.qwen3_5_moe.quantization import gptq_projection
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -67,14 +65,14 @@ def _reference_gdn_forward(
     for t in range(seq_len):
         conv_state = np.concatenate([conv_state[:, 1:], qkv[t : t + 1].astype(np.float64).T], axis=1)
         conv_out = (conv_state * cw).sum(axis=1) + cb
-        qkv_act = _silu(conv_out)
+        qkv_act = _silu(conv_out).astype(qkv.dtype).astype(np.float64)
 
         q = qkv_act[:qk_dim].reshape(num_kv_heads, head_dim)
         k = qkv_act[qk_dim : 2 * qk_dim].reshape(num_kv_heads, head_dim)
         v = qkv_act[2 * qk_dim :].reshape(num_heads, head_dim)
 
-        q = q / np.maximum(np.linalg.norm(q, axis=-1, keepdims=True), eps)
-        k = k / np.maximum(np.linalg.norm(k, axis=-1, keepdims=True), eps)
+        q = q / np.sqrt(np.sum(q * q, axis=-1, keepdims=True) + eps)
+        k = k / np.sqrt(np.sum(k * k, axis=-1, keepdims=True) + eps)
         q = np.repeat(q, heads_per_group, axis=0) * (head_dim ** -0.5)
         k = np.repeat(k, heads_per_group, axis=0)
 
@@ -218,6 +216,9 @@ def _run_engine(engine, inputs: dict[str, np.ndarray], outputs: list[str]) -> di
 
 
 def test_prefill_limits_follow_byok_availability():
+    pytest.importorskip("tensorrt")
+    from families.qwen3_5_moe import deltanet_rows, native_model
+
     assert native_model._prefill_limits(True) == (
         native_model.PREFILL_MAX_TOKENS,
         native_model.PREFILL_OPT_TOKENS,
@@ -227,6 +228,9 @@ def test_prefill_limits_follow_byok_availability():
 
 
 def test_fallback_rejects_prefill_rows_above_solve_rows():
+    pytest.importorskip("tensorrt")
+    from families.qwen3_5_moe import deltanet_rows, native_model
+
     model = native_model._Qwen35MoeModel()
     cfg = ModelConfig.from_json(
         json.dumps(
@@ -388,14 +392,86 @@ def test_byok_gdn_cross_chunk_continuity_and_extreme_values():
         assert np.all(np.isfinite(arr))
 
 
+@pytest.mark.gpu
+@pytest.mark.trt
+@pytest.mark.parametrize("seq_len", [1, 35])
+def test_byok_gdn_low_norm_and_fp16_conv_silu_rounding(seq_len):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or not native_kernels.gdn_kernels_available():
+        pytest.skip("requires CUDA and built Qwen3.5-MoE BYOK GDN kernels")
+
+    num_heads, num_kv_heads, head_dim, d_conv = 4, 2, 128, 4
+    conv_dim = (2 * num_kv_heads + num_heads) * head_dim
+    d_inner = num_heads * head_dim
+    engine = _build_byok_gdn_engine(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        d_conv=d_conv,
+        max_tokens=64,
+        np_dtype=np.float16,
+    )
+
+    conv_w = np.zeros((conv_dim, d_conv), dtype=np.float16)
+    conv_w[:, -1] = np.float16(1.0)
+    conv_bias = np.zeros((conv_dim,), dtype=np.float16)
+    qkv = np.zeros((seq_len, conv_dim), dtype=np.float16)
+    qk_dim = num_kv_heads * head_dim
+    # Strongly negative conv outputs round to zero in FP16 after SiLU.
+    qkv[:, :qk_dim] = np.float16(-21.0)
+    # Low-norm K exercises sqrt(sum_sq + eps) vs max(sqrt(sum_sq), eps).
+    qkv[:, qk_dim : 2 * qk_dim] = np.float16(2e-4)
+    qkv[:, 2 * qk_dim :] = np.float16(0.5)
+
+    inputs = {
+        "qkv": qkv,
+        "z": np.full((seq_len, d_inner), 0.5, dtype=np.float16),
+        "a_raw": np.zeros((seq_len, num_heads), dtype=np.float16),
+        "b_raw": np.zeros((seq_len, num_heads), dtype=np.float16),
+        "conv_state": np.zeros((conv_dim, d_conv), dtype=np.float16),
+        "conv_w": conv_w,
+        "conv_bias": conv_bias,
+        "A": np.full((num_heads,), -0.5, dtype=np.float32),
+        "dt_bias": np.zeros((num_heads,), dtype=np.float32),
+        "norm_w": np.ones((d_inner,), dtype=np.float32),
+        "ssm_state": np.full((num_heads, head_dim, head_dim), 0.1, dtype=np.float32),
+    }
+
+    got = _run_engine(engine, inputs, ["out", "present_conv", "present_ssm"])
+    want_out, want_conv, want_ssm = _reference_gdn_forward(
+        inputs["qkv"],
+        inputs["z"],
+        inputs["a_raw"],
+        inputs["b_raw"],
+        inputs["conv_state"],
+        inputs["conv_w"],
+        inputs["conv_bias"],
+        inputs["A"],
+        inputs["dt_bias"],
+        inputs["norm_w"],
+        inputs["ssm_state"],
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        eps=1e-6,
+    )
+    np.testing.assert_allclose(got["present_conv"], want_conv, atol=0.0)
+    np.testing.assert_allclose(got["present_ssm"], want_ssm, rtol=1e-3, atol=2e-3)
+    np.testing.assert_allclose(got["out"], want_out, rtol=1e-3, atol=2e-3)
+
+
 def _tiny_gptq(rng, k: int, n: int):
+    from families.qwen3_5_moe.quantization import gptq_projection
+
     qweight = rng.integers(0, 2**32, size=(k // 8, n), dtype=np.uint64).astype(np.uint32).view(np.int32)
     qzeros = np.full((k // 128, n // 8), 0x88888888, np.uint32).view(np.int32)
     scales = (rng.uniform(0.5, 1.5, (k // 128, n)) / 64).astype(np.float16)
     return gptq_projection(qweight, qzeros, scales, (np.arange(k) // 128).astype(np.int32))
 
 
-def _tiny_moe_weights(rng, hidden: int, width: int, experts: int, top_k: int) -> MoEWeights:
+def _tiny_moe_weights(rng, hidden: int, width: int, experts: int, top_k: int):
+    from families.qwen3_5_moe.moe import ExpertWeights, MoEWeights
+
     routed = tuple(
         ExpertWeights(_tiny_gptq(rng, hidden, width), _tiny_gptq(rng, hidden, width), _tiny_gptq(rng, width, hidden))
         for _ in range(experts)
@@ -456,7 +532,7 @@ def _make_tiny_hybrid_model(rng):
         "_mlp_size": 128,
         "_partial_rotary_factor": 0.25,
         "_rope_theta": 10000.0,
-        "embedding": (rng.standard_normal((vocab, hidden)) * 0.05).astype(np.float16),
+        "embedding": (rng.standard_normal((vocab, hidden)) * 0.5).astype(np.float16),
         "final_norm": np.ones(hidden, dtype=np.float32),
         "w_lm_head": (rng.standard_normal((hidden, vocab)) * 0.05).astype(np.float16),
         # Layer 0: DeltaNet
@@ -497,6 +573,8 @@ def test_tiny_split_engine_exceeds_64_rows_and_matches_token_by_token():
         pytest.skip("requires CUDA and built Qwen3.5-MoE BYOK GDN kernels")
 
     rng = np.random.default_rng(2026)
+    from families.qwen3_5_moe import native_model
+
     cfg, w, max_cache = _make_tiny_hybrid_model(rng)
     model = native_model._Qwen35MoeModel()
     runtime = _trt_runtime()

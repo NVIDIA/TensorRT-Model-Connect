@@ -1115,6 +1115,7 @@ class _Qwen35MoeModel:
         self, config: ModelConfig, weights: WeightDict,
         max_cache_length: int, seq_len: int, *, precision: str = "fp32",
         verbose: bool = False, media_inputs: bool = False,
+        use_byok_gdn: bool | None = None,
     ) -> memoryview:
         """Build a TRT engine that processes `seq_len` NEW tokens in one call,
         emitting `seq_len` rows of logits -- one prediction per position.
@@ -1343,7 +1344,7 @@ class _Qwen35MoeModel:
 
             mamba_counter = 0
             attn_counter = 0
-            byok_gdn = _resolve_byok_gdn(None)
+            byok_gdn = _resolve_byok_gdn(use_byok_gdn)
             for layer_idx in range(num_layers):
                 prefix = f"layer.{layer_idx}"
                 lt = layer_types[layer_idx]
@@ -2627,6 +2628,7 @@ def _build_native(request: "BuildRequest", writer: "BundleWriter", *, require_mt
     # Single-GPU GPTQ bundles add an engine that prefills the prompt (text and media rows) in chunks.
     split = _wants_prefill_engine(weights, readers, tensor_parallel_size=int(request.tensor_parallel_size or 1),
                                   require_mtp=require_mtp, has_draft=draft_config is not None)
+    use_byok_gdn = _resolve_byok_gdn(None)
     plan = model.build_engine(
         config,
         weights,
@@ -2637,16 +2639,18 @@ def _build_native(request: "BuildRequest", writer: "BundleWriter", *, require_mt
         media_inputs=visual,
         export_hidden_state=require_mtp,
         feature_layers=() if draft_config is None else draft_config.feature_layers,
+        use_byok_gdn=use_byok_gdn,
     )
 
     writer.add_bytes("engine.plan", plan)
     del plan  # The section is staged; do not retain a full plan during the next build.
     if split:
-        prefill_max_rows = _prefill_limits(_resolve_byok_gdn(None))[0]
+        prefill_max_rows = _prefill_limits(use_byok_gdn)[0]
         try:
             writer.add_bytes("prefill.plan", model.build_engine(
                 config, weights, max_sequence_length, precision=precision,
                 verbose=bool(request.verbose), media_inputs=visual, prefill_rows=prefill_max_rows,
+                use_byok_gdn=use_byok_gdn,
             ))
         finally:
             # Also after a failed graph construction: the stacked expert copies must not outlive this build.
@@ -2659,7 +2663,7 @@ def _build_native(request: "BuildRequest", writer: "BundleWriter", *, require_mt
         ))
         writer.add_bytes("multi_token_engine.plan", model.build_engine_multi_token(
             config, weights, max_sequence_length, 4, precision=precision,
-            verbose=bool(request.verbose), media_inputs=visual,
+            verbose=bool(request.verbose), media_inputs=visual, use_byok_gdn=use_byok_gdn,
         ))
     if visual:
         from .vision import build_vision_engine, load_vision_weights
@@ -2696,6 +2700,7 @@ def _build_native(request: "BuildRequest", writer: "BundleWriter", *, require_mt
             precision=precision,
             max_cache_length=max_sequence_length,
             decoder_engine_layout="split" if split else "single",
+            **({"byok_gdn": True} if use_byok_gdn else {}),
             **({"has_mtp": True, "mtp_num_draft_tokens": 3} if require_mtp else {}),
             **({"kv_cache_quantization": "fp8"} if weights.get("_fp8_kv_cache", False) else {}),
         ),

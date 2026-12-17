@@ -51,6 +51,7 @@ struct RuntimeConfig {
     std::int32_t tensor_parallel_size;
     // A second engine prefills prompt chunks; decoding stays on engine.plan.
     bool split;
+    bool byok_gdn;
 };
 
 template <typename T>
@@ -91,7 +92,8 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         throw std::runtime_error("qwen3_5_moe runtime.json must be an object");
     if (json.size() != 20 + static_cast<std::size_t>(json.contains("kv_cache_quantization")) +
                            (json.contains("has_mtp") ? 2 : 0) +
-                           static_cast<std::size_t>(json.contains("tensor_parallel_size")))
+                           static_cast<std::size_t>(json.contains("tensor_parallel_size")) +
+                           static_cast<std::size_t>(json.contains("byok_gdn")))
         throw std::runtime_error("qwen3_5_moe runtime.json has an unexpected field set");
     const auto layout = require_value<std::string>(json, "decoder_engine_layout");
     if (layout != "single" && layout != "split")
@@ -125,6 +127,7 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
             ? require_value<std::int32_t>(json, "tensor_parallel_size")
             : 1,
         layout == "split",
+        json.contains("byok_gdn") ? require_value<bool>(json, "byok_gdn") : false,
     };
     if (config.split && (config.tensor_parallel_size != 1 || config.has_mtp))
         throw std::runtime_error("qwen3_5_moe split bundles are single-GPU without MTP");
@@ -167,9 +170,8 @@ std::string chat_template(const BundleReader& bundle) {
 } // namespace
 
 ITask* create_native(const FamilyContext& context, const RuntimeConfig& config) {
-#if TRTMC_QWEN3_5_MOE_HAS_GDN_KERNELS
-    initialize_gdn_kernels();
-#endif
+    if (config.byok_gdn)
+        initialize_gdn_kernels();
     const auto plan = require_section(context.reader, "engine.plan");
     auto decoder = context.backend.create_module(plan.data(), plan.size(), {});
     if (!decoder || !decoder->ok())
