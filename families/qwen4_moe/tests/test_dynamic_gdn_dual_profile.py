@@ -551,3 +551,67 @@ def test_qwen4_moe_bundle_uses_dynamic_chunk_and_dual_profile(tmp_path):
     head_engine = runtime.deserialize_cuda_engine(writer.sections["head.plan"])
     assert head_engine is not None
     assert head_engine.num_optimization_profiles == 1
+
+
+def test_qwen4_moe_full_attention_only_bundle_does_not_probe_gdn(tmp_path, monkeypatch):
+    import io
+    import json
+    from types import SimpleNamespace
+
+    from families.qwen4_moe import decoder as qwen4_decoder
+    from families.qwen4_moe import model as qwen4_model
+    from families.qwen4_moe.tests.synthetic_checkpoint import create_tiny_qwen4_moe_checkpoint
+
+    ckpt = create_tiny_qwen4_moe_checkpoint(tmp_path / "ckpt_full_only")
+    cfg_path = ckpt / "config.json"
+    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_data["text_config"]["layer_types"] = [
+        "full_attention" for _ in cfg_data["text_config"]["layer_types"]
+    ]
+    cfg_data["text_config"]["ple_layer_ids"] = []
+    cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+    probed = []
+    monkeypatch.setattr(qwen4_model, "ensure_gdn_kernels", lambda: probed.append(1))
+    seen_byok = []
+
+    def _fake_write_language_decoder(_ckpt, _writer, _cfg, **_kwargs):
+        seen_byok.append(_kwargs["use_byok_gdn"])
+
+    monkeypatch.setattr(qwen4_decoder, "write_language_decoder", _fake_write_language_decoder)
+
+    class _DummyWriter:
+        def set_header(self, **_kw):
+            pass
+
+        def add_bytes(self, *_a, **_kw):
+            pass
+
+        def add_json(self, *_a, **_kw):
+            pass
+
+        def open_section(self, _name):
+            return io.BytesIO()
+
+    req = SimpleNamespace(
+        model_dir=ckpt,
+        family="qwen4_moe",
+        task="text_continuation",
+        backend="trt",
+        precision="bf16",
+        quantization=None,
+        max_sequence_length=128,
+        max_batch_size=1,
+        tensor_parallel_size=1,
+        context_parallel_size=1,
+        dynamic_kv_cache=False,
+        fp32_layers=(),
+        image_height=None,
+        image_width=None,
+        video_num_frames=None,
+        mtp_seq_len=None,
+        verbose=False,
+    )
+    qwen4_model.build(req, _DummyWriter())
+    assert probed == []
+    assert seen_byok == [False]

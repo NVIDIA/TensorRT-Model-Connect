@@ -10,7 +10,7 @@ import shutil
 
 from .checkpoint import SafetensorsCheckpoint
 from .config import Qwen4MoeConfig, _load_json_strict, load_config
-from .native_kernels import gdn_kernels_available
+from .native_kernels import ensure_gdn_kernels
 from .support import TASKS
 
 _DEFAULT_CAPACITY = 4096
@@ -256,7 +256,10 @@ def build(request, writer) -> None:
     input_limit = min(4096, capacity - 1)
     if input_limit < 1:
         raise ValueError("qwen4_moe max_sequence_length must leave room for generation")
-    use_byok_gdn = gdn_kernels_available()
+    has_linear_attention = any(lt == "linear_attention" for lt in cfg.text.layer_types)
+    if has_linear_attention:
+        ensure_gdn_kernels()
+    use_byok_gdn = has_linear_attention
     default_chunk = _DEFAULT_DYNAMIC_CHUNK if use_byok_gdn else _DEFAULT_CHUNK
     chunk = min(default_chunk, input_limit)
     verbose = bool(request.verbose)

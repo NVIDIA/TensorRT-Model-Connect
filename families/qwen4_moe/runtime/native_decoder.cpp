@@ -262,6 +262,17 @@ struct NativeDecoder::Impl {
                                          name);
             pair.prefill->set_timing_label(name + ".prefill");
             pair.decode->set_timing_label(name + ".decode");
+            // Reuse static/capacity-sized input allocations (KV caches, index keys, rotary table,
+            // expert weights) across both serially-executed profiles to avoid duplicating gigabytes
+            // of device memory on long-context bundles.
+            for (const auto& info : pair.decode->input_info()) {
+                if (!pair.decode->input_is_dynamic(info.name) &&
+                    !pair.prefill->input_is_dynamic(info.name) &&
+                    pair.decode->tensor_shape(info.name) == pair.prefill->tensor_shape(info.name)) {
+                    if (void* ptr = pair.prefill->device_ptr(info.name))
+                        pair.decode->bind_external(info.name, ptr);
+                }
+            }
             if (!shared_stream)
                 shared_stream = pair.prefill->stream();
             stage.prefill = std::move(pair.prefill);

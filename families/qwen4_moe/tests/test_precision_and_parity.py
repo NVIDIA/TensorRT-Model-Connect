@@ -220,6 +220,9 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
     res = subprocess.run([str(runner), str(bundle), runtime_root, str(req_path), str(out_path)],
                          capture_output=True, text=True, env=env, check=False)
     assert res.returncode == 0, res.stderr
+    for stage in ("embed", "layer.0", "layer.3", "expert", "combine"):
+        assert f'[trtmc.engine_timing] label="{stage}.prefill"' in res.stderr, res.stderr
+        assert f'[trtmc.engine_timing] label="{stage}.decode"' in res.stderr, res.stderr
     native_text = json.loads(out_path.read_text(encoding="utf-8"))
 
     # Tokenize "hello hello hello hello" -> [259, 32, 259, 32, 259, 32, 259] (exact BPE for tiny vocab)
