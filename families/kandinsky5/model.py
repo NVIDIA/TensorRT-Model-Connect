@@ -66,9 +66,10 @@ def build(request, writer):
     if (
         not isinstance(pipeline.scheduler, FlowMatchEulerDiscreteScheduler)
         or pipeline.scheduler.config.use_dynamic_shifting
+        or pipeline.scheduler.config.stochastic_sampling
     ):
         raise NotImplementedError(
-            "kandinsky5 requires the published static-shift flow Euler scheduler"
+            "kandinsky5 requires the published deterministic static-shift flow Euler scheduler"
         )
     prefix, suffix = pipeline.prompt_template.split("{}")
     writer.set_header(family="kandinsky5", task=request.task, backend=request.backend)
@@ -103,9 +104,9 @@ def build(request, writer):
             graph.export_plan(
                 graph.DenoisingGraph(pipeline.transformer),
                 (
-                    torch.zeros((1, 16, 128, 128)),
-                    torch.zeros((1, 32, 3584)),
-                    torch.zeros((1, 768)),
+                    torch.zeros((1, 16, 128, 128), dtype=torch.float32),
+                    torch.zeros((1, 32, 3584), dtype=torch.float32),
+                    torch.zeros((1, 768), dtype=torch.float32),
                     torch.ones((1,), dtype=torch.float32),
                 ),
                 ("sample", "conditioning", "pooled", "timestep"),
@@ -119,7 +120,7 @@ def build(request, writer):
             "decoder.plan",
             graph.export_plan(
                 graph.DecodeGraph(pipeline.vae),
-                (torch.zeros((1, 16, 128, 128)),),
+                (torch.zeros((1, 16, 128, 128), dtype=torch.float32),),
                 ("latents",),
                 "image",
                 root / "decoder",
