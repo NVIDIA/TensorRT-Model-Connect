@@ -34,7 +34,7 @@ def cli_options():
     return commands, common
 
 
-def sdk_types(*, link_c_declarations=False):
+def sdk_types():
     root = ROOT / "core/api/include/trtmc"
     public = {}
     for path in sorted(root.glob("*.h")):
@@ -44,9 +44,7 @@ def sdk_types(*, link_c_declarations=False):
             table = "trtmc_" + task + "_api_v1"
             public[task] = dict(
                 macro=macro,
-                cHeader=location(path, text, match)
-                if link_c_declarations
-                else path.relative_to(ROOT).as_posix(),
+                cHeader=location(path, text, match),
                 table=table
                 if table in text or f"TRTMC_TRACK_FACTORY_API({task}," in text
                 else None,
@@ -188,10 +186,11 @@ def main():
         help="List shared Task interfaces, optionally matching a Task ID or interface name.",
     )
     args = parser.parse_args()
-    sdk = sdk_types(link_c_declarations=args.tasks is not None)
+    sdk = sdk_types()
     legacy = legacy_methods(ROOT / "core/runtime/include/trtmc/task.h")
+    interfaces = task_interfaces(sdk, legacy, args.tasks or "")
     if args.tasks is not None:
-        print(json.dumps(task_interfaces(sdk, legacy, args.tasks), indent=2))
+        print(json.dumps(interfaces, indent=2))
         return
     builder, tools = shared_commands(ROOT)
     native, common = cli_options()
@@ -199,6 +198,7 @@ def main():
     print(
         json.dumps(
             dict(
+                interfaces=interfaces,
                 families=directory,
                 sdk=sdk,
                 legacy=legacy,
