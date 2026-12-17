@@ -11,10 +11,10 @@ owner, follow [Add a Model Family](add-model-family.md).
 
 ## 1. Choose the existing Task contract
 
-Start from the user-visible operation in
-`core/runtime/include/trtmc/task.h`. Implement an existing interface whenever
-it expresses the requested behavior. Add a shared Task interface only for a
-genuinely new application contract, not to expose family internals.
+Start from the user-visible operation. [Find the Task declaration and a
+usage example](../api/task-interfaces.md) in the checkout. The semantic
+interfaces are under `core/runtime/include/trtmc/internal/`. Older families
+can implement the interfaces in `core/runtime/include/trtmc/task.h`.
 
 Record the family, task string, bundle sections, engine bindings, request and
 result types, preprocessing/postprocessing, and validation oracle before

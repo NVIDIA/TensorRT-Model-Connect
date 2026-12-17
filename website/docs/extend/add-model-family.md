@@ -7,6 +7,10 @@ To keep a model in your own environment, start with
 The lab covers the files needed for local inference. The contribution path
 below also covers tests and manifests for the shared repository.
 
+[Find a Task interface](../api/task-interfaces.md) by its ID, operation or
+interface name. Check the family declaration and caller together before inferring
+support from a manifest.
+
 Create one directory:
 
 ```text

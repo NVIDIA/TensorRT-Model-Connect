@@ -10,49 +10,49 @@ import styles from './styles.module.css';
 
 const stages = [
   {
-    title: 'Get the model',
+    title: 'Identify',
     icon: Box,
-    question: 'What do I need from my engineer?',
-    detail: 'Ask for the inference code, the matching weights and one input with its expected output. Run it in PyTorch first. That answer is your check on the deployed model.',
-    example: 'car.png → PyTorch → class 817',
-    action: 'Prepare the model',
-    anchor: '1-get-a-working-pytorch-example',
+    question: 'Which model is this?',
+    detail: 'The agent reads local metadata and checks the requested inputs and outputs against existing families.',
+    example: 'Checkpoint → family and Task',
+    action: 'How discovery works',
+    anchor: 'identify-the-model',
   },
   {
-    title: 'Ask the agent',
+    title: 'Implement',
     icon: Bot,
-    question: 'What does the agent write?',
-    detail: 'A family teaches Model Connect how to build and run your model. The agent maps the input and output to an existing operation, then writes a Python builder and the C++ code that handles each request.',
-    example: 'RGB image → classifier → 1,000 scores',
-    action: 'See the agent instructions',
-    anchor: '2-ask-an-agent-to-write-the-family',
+    question: 'Is new code needed?',
+    detail: 'The agent compares the requested behavior with Task declarations and real callers to see which parts a family already implements.',
+    example: 'Inference source → model family',
+    action: 'See the family files',
+    anchor: 'reuse-or-implement-a-family',
   },
   {
     title: 'Build',
     icon: PackageCheck,
-    question: 'What goes into the deployment?',
-    detail: 'Build a bundle from the weights and compile the family into a shared library. Put both beside the Model Connect runtime in the deployment directory.',
-    example: 'Weights → .bundle    ·    C++ code → .so',
-    action: 'Build the deployment directory',
-    anchor: '3-build-the-deployment-directory',
+    question: 'What gets built?',
+    detail: 'The Python builder writes the TensorRT engine into a bundle. CMake compiles the CLI and the shared libraries that run it.',
+    example: 'Bundle + CLI + shared libraries → deploy/',
+    action: 'See the deployment steps',
+    anchor: 'build-the-deployment',
   },
   {
     title: 'Compare',
     icon: ListChecks,
-    question: 'How do I know the result is correct?',
-    detail: 'Give PyTorch and Model Connect the same inputs. Compare the outputs against your accuracy criteria and inspect the HTML report. Try a different image to see what a failure looks like.',
-    example: '5 images · 5,000 logits · 5 winning classes',
-    action: 'Run the comparison',
-    anchor: '4-compare-with-pytorch',
+    question: 'Do the answers agree?',
+    detail: 'The agent compares both implementations on the same inputs and checks a deliberately wrong input separately.',
+    example: 'ResNet-18 · 5 images · 5,000 scores',
+    action: 'Read the report',
+    anchor: 'compare-with-pytorch',
   },
   {
     title: 'Deploy',
     icon: Terminal,
-    question: 'What happens when a request arrives?',
-    detail: 'Model Connect reads the bundle and loads the private family and TensorRT backend. The family prepares the input, runs the engine on the GPU and returns the result. The original PyTorch project stays on the build machine.',
-    example: 'car.png → class 817 · sports car',
-    action: 'Run the deployed model',
-    anchor: '5-deploy-on-your-gpu',
+    question: 'What do I receive?',
+    detail: 'Copy deploy/ to a compatible machine and run the same image through the native CLI.',
+    example: 'Car image → class 817 · sports car',
+    action: 'Try the native command',
+    anchor: 'run-on-the-target',
   },
 ];
 
@@ -63,7 +63,7 @@ export default function PrivateModelFlow() {
 
   return (
     <figure className={styles.flow} aria-label="From PyTorch to a private deployment">
-      <figcaption>Select a step to see what happens and how to do it.</figcaption>
+      <figcaption>Select a step to see what happens behind the request.</figcaption>
       <div className={styles.steps}>
         {stages.map(({title, icon: Icon}, index) => {
           const open = selected === index;

@@ -5,6 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const execFile = require('node:util').promisify(require('node:child_process').execFile);
 const {buildCatalog} = require('./catalog');
 
 const TASKS = {
@@ -442,6 +443,15 @@ function modelSupportInventoryPlugin(context) {
       const catalog = await buildCatalog(root, inventory, TASKS, taskCommands);
       // Only recipe routes import the generated catalog. Keep it out of the site-wide bundle.
       await generate(context.generatedFilesDir, 'model-recipes.json', JSON.stringify(catalog));
+      // A Task can exist without a recipe. Read the same declarations agents see offline.
+      const {stdout} = await execFile('python3', ['-B', path.join(__dirname, 'contracts.py'), '--tasks']);
+      const interfaces = JSON.parse(stdout).map((row) => ({
+        ...row,
+        label: TASKS[row.id]?.[0],
+        topic: TASKS[row.id]?.[2],
+      }));
+      await generate(context.generatedFilesDir, 'task-interfaces.json',
+        JSON.stringify({revision: catalog.revision, interfaces}));
       return inventory;
     },
     contentLoaded({content, actions}) {

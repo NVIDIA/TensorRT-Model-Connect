@@ -14,13 +14,13 @@ import torch
 from safetensors.torch import load_file
 from torchvision import models, transforms
 
-# Already distributed test inputs, relative to the root of a source checkout.
+IMAGE_DIR = Path(__file__).resolve().parent / "images"
 IMAGES = {
-    "car": "timm_resnet/tests/data/test_img_car.jpeg",
-    "lighthouse": "kandinsky6/tests/data/coastal_lighthouse.png",
-    "plant": "efficientloftr/tests/data/aloe-left.jpg",
-    "person": "florence2/tests/data/person.jpg",
-    "minivan": "timm_resnet/tests/data/test_img.jpeg",
+    "car": "car.jpeg",
+    "lighthouse": "lighthouse.png",
+    "plant": "plant.jpg",
+    "person": "person.jpg",
+    "minivan": "minivan.jpeg",
 }
 WEIGHTS_SHA256 = "80c49dee3da4822c009c5a7fe591e9223c5a2cfcf95a4067ca4dfb5a7b89c612"
 
@@ -51,8 +51,8 @@ def prepare(source: Path, lab: Path) -> None:
     normalize = transforms.Normalize(cfg["mean"], cfg["std"])
     inputs = lab / "inputs"
     inputs.mkdir(exist_ok=True)
-    for name, relative in IMAGES.items():
-        with Image.open(Path("families") / relative) as original:
+    for name, filename in IMAGES.items():
+        with Image.open(IMAGE_DIR / filename) as original:
             image = crop(resize(original.convert("RGB")))
         image.save(inputs / f"{name}.png")
         x = normalize(transforms.ToTensor()(image))

@@ -151,6 +151,7 @@ module.exports = {
       items: [
         'api/cli-reference',
         'api/python-builder',
+        'api/task-interfaces',
         'api/cpp-api',
         'architecture/bundle-format',
         'features/config-and-backends',

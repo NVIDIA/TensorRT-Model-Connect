@@ -39,3 +39,9 @@ Run the inventory tests from the repository root. Set `CXX` to select the compil
 ```sh
 npm --prefix website run test:model-support
 ```
+
+The [Task interface reference](../../docs/api/task-interfaces.md) also lists
+contracts without recipes. `python3 -B website/plugins/model-support-inventory/contracts.py --tasks`
+reads the runtime declarations, SDK headers and typed calls directly.
+When adding a Task, include a caller in the SDK or family tests. Keep
+the lookup independent of checkpoint names and deployment policy.

@@ -22,8 +22,8 @@ def test_resnet18_e2e(case_name, request):
     selected = request.config.getoption("--e2e-testcase")
     if selected and case_name not in selected:
         pytest.skip("Another input was selected")
-    lab = Path("build-private-resnet18").resolve()
-    image = Path(os.environ.get("RESNET18_INPUTS", lab / "inputs")) / f"{case_name}.png"
+    lab = request.config.rootpath
+    image = Path(os.environ.get("RESNET18_INPUTS", lab / "inputs")).resolve() / f"{case_name}.png"
     record_evidence("inputs", {"image": image.name})
     with evidence_stage("reference"):
         ref = json.loads((lab / "inputs" / f"{case_name}.json").read_text())
