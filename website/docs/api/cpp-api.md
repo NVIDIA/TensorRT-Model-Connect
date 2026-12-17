@@ -362,3 +362,10 @@ execution belong to the family.
 The media method takes a mono PCM span and ordered `VideoFrameView` values.
 Callers synchronize the inputs and select the frames. The family defines its
 supported profiles and handles preprocessing, hidden-state alignment, and model execution.
+
+### Text-conditioned foreground probabilities
+
+`ImageTextToForegroundProbabilityMap` accepts an RGB image and a nonempty text query.
+The C11 task ID is `image_text_to_foreground_probability_map`. Its result owns a
+row-major matrix of finite foreground probabilities in [0, 1]. Rows and columns
+describe the model’s output grid. Keep the result alive while reading the view.

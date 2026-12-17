@@ -1025,6 +1025,20 @@ int main(int argc, char** argv) {
         run(false);
         request["request"] = {{"image_path", left.string()}, {"point_x", "0.5"}};
         run(false);
+        select("image_text_to_foreground_probability_map", "perception_fixture", "segment_prompted",
+               {{"image_path", left.string()}, {"prompt", "bird"}});
+        const auto foreground = run();
+        for (const auto& observation : foreground.at("observations"))
+            check(!observation.contains("masks") && observation.at("mask_pixels") == 4 &&
+                      observation.at("generated_masks") == 1,
+                  "foreground observations retain counts and timing");
+        summary = foreground.at("output_summary");
+        check(summary.at("num_masks") == 1 && summary.at("mask_pixels") == 4 &&
+                  summary.at("height") == 2 && summary.at("width") == 2 &&
+                  summary.at("masks") == Json::array({0, 0.25, 0.75, 1}),
+              "text-conditioned map retains model-grid probabilities");
+        request["request"]["point_x"] = 0.5;
+        run(false);
         select("image_text_to_instance_masks", "perception_fixture", "segment_prompted",
                {{"image_path", left.string()}, {"prompt", "object"}});
         summary = run().at("output_summary");

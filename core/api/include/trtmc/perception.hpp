@@ -52,6 +52,10 @@ struct ImageMaskToMasksRequest {
 struct ImageToMaskProposalsRequest {
     ImageInput image;
 };
+struct ImageTextToForegroundProbabilityMapRequest {
+    ImageInput image;
+    std::string text;
+};
 struct ImageTextToInstanceMasksRequest {
     ImageInput image;
     std::string text;
@@ -131,6 +135,7 @@ struct RgbdMeshMaskToObjectPoseRequest {
 };
 
 using SemanticSegmentationResult = detail::ViewResult<trtmc_semantic_segmentation_view_v1>;
+using ForegroundProbabilityMapResult = detail::ViewResult<trtmc_foreground_probability_map_view_v1>;
 using MasksResult = detail::ViewResult<trtmc_masks_view_v1>;
 struct ImageTrimapView {
     Span<const uint8_t> states;
@@ -207,6 +212,10 @@ inline auto perception_request(const ImageMaskToMasksRequest& input) {
     out.wire.points = out.points.data();
     out.wire.point_count = out.points.size();
     return out;
+}
+inline auto perception_request(const ImageTextToForegroundProbabilityMapRequest& input) {
+    return PerceptionRequest<trtmc_image_query_request_v1>(
+        {input.image.wire, c_string(input.text)});
 }
 inline auto perception_request(const ImageTextToInstanceMasksRequest& input) {
     return PerceptionRequest<trtmc_image_query_request_v1>(
@@ -361,6 +370,10 @@ TRTMC_PERCEPTION_WRAPPER(ImageMaskToMasks, TRTMC_TASK_IMAGE_MASK_TO_MASKS,
                          trtmc_image_mask_to_masks_api_v1, MasksResult)
 TRTMC_PERCEPTION_WRAPPER(ImageToMaskProposals, TRTMC_TASK_IMAGE_TO_MASK_PROPOSALS,
                          trtmc_image_to_mask_proposals_api_v1, MasksResult)
+TRTMC_PERCEPTION_WRAPPER(ImageTextToForegroundProbabilityMap,
+                         TRTMC_TASK_IMAGE_TEXT_TO_FOREGROUND_PROBABILITY_MAP,
+                         trtmc_image_text_to_foreground_probability_map_api_v1,
+                         ForegroundProbabilityMapResult)
 TRTMC_PERCEPTION_WRAPPER(ImageTextToInstanceMasks, TRTMC_TASK_IMAGE_TEXT_TO_INSTANCE_MASKS,
                          trtmc_image_text_to_instance_masks_api_v1, MasksResult)
 TRTMC_PERCEPTION_WRAPPER(ImageBoxExemplarsToInstanceMasks,

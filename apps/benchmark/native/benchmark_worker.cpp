@@ -3472,12 +3472,37 @@ Json run_segment(const trtmc::Model& model, const Json& request, const Timing& t
                 return output;
             });
     }
-    if (!prompted || primary != trtmc::ImageTextToInstanceMasks::kTask)
+    if (!prompted || (primary != trtmc::ImageTextToInstanceMasks::kTask &&
+                      primary != trtmc::ImageTextToForegroundProbabilityMap::kTask))
         throw std::invalid_argument("segmentation inputs do not match the selected Task");
     for (const auto* key : {"point_x", "point_y", "is_foreground"})
         if (request.contains(key))
             throw std::invalid_argument("text-instance masks do not accept point controls");
     const auto prompt = request.at("prompt").get<std::string>();
+    if (primary == trtmc::ImageTextToForegroundProbabilityMap::kTask) {
+        const auto task =
+            task_for_operation<trtmc::ImageTextToForegroundProbabilityMap>(model, task_id);
+        const auto config =
+            sdk_config(request, task.config_fields(), {"image_path", "batch_size", "prompt"});
+        Json final_values;
+        int measured_requests = 0;
+        auto measured = with_image(
+            task, config,
+            [&](const auto& image) {
+                return trtmc::ImageTextToForegroundProbabilityMapRequest{sdk_image_view(image),
+                                                                         prompt};
+            },
+            [&](const trtmc::ForegroundProbabilityMapResult& result) {
+                const auto map = result.view().probabilities;
+                if (++measured_requests == timing.iterations)
+                    final_values = json_values(map.data, map.count);
+                return Json{{"segmented_images", 1}, {"generated_masks", 1},
+                            {"num_masks", 1},        {"height", map.rows},
+                            {"width", map.columns},  {"mask_pixels", map.count}};
+            });
+        measured["output_summary"]["masks"] = std::move(final_values);
+        return measured;
+    }
     const auto task = task_for_operation<trtmc::ImageTextToInstanceMasks>(model, task_id);
     const auto config =
         sdk_config(request, task.config_fields(), {"image_path", "batch_size", "prompt"});
