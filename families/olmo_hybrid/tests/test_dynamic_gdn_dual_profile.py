@@ -360,50 +360,124 @@ def test_byok_gdn_extreme_decay_and_streaming_continuity() -> None:
     torch.testing.assert_close(full_state, ref_full_state, rtol=1e-3, atol=5e-4)
     torch.testing.assert_close(full_out.float(), ref_full_out.float(), rtol=1.5e-2, atol=1.5e-2)
 
-    # Large decay followed by small decay within the same chunk must not suffer
-    # prefix-sum cancellation (e.g. a_raw=[8, -15], a_log=3.0).
-    a_cancel = torch.full((2, num_heads), -15.0, device="cuda", dtype=torch.bfloat16)
-    a_cancel[0] = 8.0
+    # Large cumulative decay followed by 17 small decays within the same 32-token chunk must not
+    # suffer FP32 prefix-sum cancellation. At t=0..14, g_t = -exp(3) * 8 = -160.68, so prefix sum
+    # reaches ~-2410. At t=14 we write a controlled rank-1 state (k & v), at t=20 we probe that
+    # state with unit q (testing intra-chunk interval decay (14, 20]), and for t=15..31 we keep
+    # small decays g_t ~ -9.6e-5 per step (testing suffix decay (14, 31] into present_state).
+    t_cancel = 32
+    key_width = num_heads * key_dim
+    conv_w_id = torch.zeros((kernel_size, conv_width), device="cuda", dtype=torch.bfloat16)
+    conv_w_id[kernel_size - 1] = 1.0
+    qkv_cancel = torch.zeros((t_cancel, conv_width), device="cuda", dtype=torch.bfloat16)
+    qkv_cancel[14] = 20.0
+    qkv_cancel[20, :key_width] = 1.0
+    gate_cancel = torch.ones((t_cancel, num_heads * value_dim), device="cuda", dtype=torch.bfloat16)
+    b_cancel = torch.zeros((t_cancel, num_heads), device="cuda", dtype=torch.bfloat16)
+    a_cancel = torch.full((t_cancel, num_heads), -12.25, device="cuda", dtype=torch.bfloat16)
+    a_cancel[:15] = 8.0
     a_log_cancel = torch.full((num_heads,), 3.0, device="cuda", dtype=torch.float32)
+    dt_bias_zero = torch.zeros((num_heads,), device="cuda", dtype=torch.float32)
+    conv_zero = torch.zeros((kernel_size - 1, conv_width), device="cuda", dtype=torch.bfloat16)
+    state_zero = torch.zeros((num_heads, key_dim, value_dim), device="cuda", dtype=torch.float32)
     runner_cancel = _run_byok_gdn(
-        qkv[:2].clone(),
-        gate[:2].clone(),
+        qkv_cancel,
+        gate_cancel,
         a_cancel,
-        b_raw[:2].clone(),
-        conv_state_in,
-        conv_w,
+        b_cancel,
+        conv_zero,
+        conv_w_id,
         a_log_cancel,
-        dt_bias,
+        dt_bias_zero,
         norm_w,
-        state_in,
+        state_zero,
         num_heads=num_heads,
         key_dim=key_dim,
         value_dim=value_dim,
         scale_beta=True,
-        max_tokens=8,
+        max_tokens=t_cancel,
     )
     cancel_out, cancel_conv, cancel_state = runner_cancel(
-        qkv[:2].clone(), gate[:2].clone(), a_cancel, b_raw[:2].clone(), conv_state_in, state_in
+        qkv_cancel, gate_cancel, a_cancel, b_cancel, conv_zero, state_zero
     )
     ref_cancel_out, ref_cancel_conv, ref_cancel_state = _ref_gdn_forward(
-        qkv[:2],
-        gate[:2],
+        qkv_cancel,
+        gate_cancel,
         a_cancel,
-        b_raw[:2],
-        conv_state_in,
-        conv_w,
+        b_cancel,
+        conv_zero,
+        conv_w_id,
         a_log_cancel,
-        dt_bias,
+        dt_bias_zero,
         norm_w,
-        state_in,
+        state_zero,
         num_heads=num_heads,
         key_dim=key_dim,
         value_dim=value_dim,
         scale_beta=True,
     )
+    # Negative control: dropping the t=15..31 decays (what FP32 prefix subtraction produces) must
+    # diverge well past the assertion tolerance.
+    _, _, ref_state_at_14 = _ref_gdn_forward(
+        qkv_cancel[:15],
+        gate_cancel[:15],
+        a_cancel[:15],
+        b_cancel[:15],
+        conv_zero,
+        conv_w_id,
+        a_log_cancel,
+        dt_bias_zero,
+        norm_w,
+        state_zero,
+        num_heads=num_heads,
+        key_dim=key_dim,
+        value_dim=value_dim,
+        scale_beta=True,
+    )
+    assert float((ref_state_at_14 - ref_cancel_state).abs().max().item()) > 1e-3
     torch.testing.assert_close(cancel_conv, ref_cancel_conv, rtol=0, atol=0)
-    torch.testing.assert_close(cancel_state, ref_cancel_state, rtol=1e-3, atol=5e-4)
+    torch.testing.assert_close(cancel_state, ref_cancel_state, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(cancel_out[20].float(), ref_cancel_out[20].float(), rtol=1.5e-2, atol=1.5e-2)
     torch.testing.assert_close(cancel_out.float(), ref_cancel_out.float(), rtol=1.5e-2, atol=1.5e-2)
+
+    # Overflow safety when scale_beta=True (beta -> 2.0) and v is near BF16 max (2e38):
+    # beta * v = 4e38 exceeds FLT_MAX, while k_d * (beta * v) ~ 4.08e37 remains finite in FP32/BF16.
+    for t_ovf in (1, 4):
+        qkv_ovf = torch.zeros((t_ovf, conv_width), device="cuda", dtype=torch.bfloat16)
+        qkv_ovf[:, : 2 * key_width] = 1.0
+        qkv_ovf[0, 2 * key_width :] = 2.0e38
+        gate_ovf = torch.ones((t_ovf, num_heads * value_dim), device="cuda", dtype=torch.bfloat16)
+        a_ovf = torch.zeros((t_ovf, num_heads), device="cuda", dtype=torch.bfloat16)
+        b_ovf = torch.full((t_ovf, num_heads), 20.0, device="cuda", dtype=torch.bfloat16)
+        a_log_ovf = torch.full((num_heads,), -2.0, device="cuda", dtype=torch.float32)
+        ovf_runner = _run_byok_gdn(
+            qkv_ovf,
+            gate_ovf,
+            a_ovf,
+            b_ovf,
+            conv_zero,
+            conv_w_id,
+            a_log_ovf,
+            dt_bias_zero,
+            norm_w,
+            state_zero,
+            num_heads=num_heads,
+            key_dim=key_dim,
+            value_dim=value_dim,
+            scale_beta=True,
+            max_tokens=4,
+        )
+        ovf_out, _, ovf_state = ovf_runner(
+            qkv_ovf, gate_ovf, a_ovf, b_ovf, conv_zero, state_zero
+        )
+        assert torch.isfinite(ovf_out).all(), f"t_ovf={t_ovf}"
+        assert torch.isfinite(ovf_state).all(), f"t_ovf={t_ovf}"
+        assert float(ovf_state.abs().max().item()) > 1e35
+
+    with pytest.raises(RuntimeError):
+        gdn_workspace_bytes(16, num_heads, 512, value_dim)
+    with pytest.raises(ValueError):
+        gdn_workspace_bytes(0, num_heads, key_dim, value_dim)
 
     split = 17
     o1, c1, s1 = runner(
@@ -580,8 +654,8 @@ def test_dynamic_network_matches_legacy_single_token_logits() -> None:
     assert e2.num_optimization_profiles == 2
     ctx_prefill = e2.create_execution_context()
     ctx_decode = e2.create_execution_context()
-    ctx_prefill.set_optimization_profile_async(0, torch.cuda.current_stream().cuda_stream)
-    ctx_decode.set_optimization_profile_async(1, torch.cuda.current_stream().cuda_stream)
+    assert ctx_prefill.set_optimization_profile_async(0, torch.cuda.current_stream().cuda_stream)
+    assert ctx_decode.set_optimization_profile_async(1, torch.cuda.current_stream().cuda_stream)
 
     dyn_k = torch.zeros((1, cfg.num_attention_heads, max_cache, cfg.head_dim), device="cuda", dtype=torch.bfloat16)
     dyn_v = torch.zeros((1, cfg.num_attention_heads, max_cache, cfg.head_dim), device="cuda", dtype=torch.bfloat16)
@@ -637,17 +711,20 @@ def test_dynamic_network_matches_legacy_single_token_logits() -> None:
     assert int(dyn_logits.argmax().item()) == int(legacy_logits.argmax().item())
 
     # Batched prefill (Profile 0, T=8) + decode (Profile 1, T=1) vs legacy single-token:
-    # verify BOTH prefill logits (before decode overwrites them) and decode logits.
+    # deliberately poison the entire aliased KV buffers with NaN before the first chunk so that
+    # unwritten rows contain NaN; parity proves unused rows never contaminate attention output.
     for i in linear_layers:
         d_convs[i].zero_()
         d_states[i].zero_()
-    dyn_k.zero_()
-    dyn_v.zero_()
+    dyn_k.fill_(float("nan"))
+    dyn_v.fill_(float("nan"))
     run_chunk(ctx_prefill, tokens[:-1], 0)
     prefill_logits = dyn_logits.clone()
+    assert torch.isfinite(prefill_logits).all()
     torch.testing.assert_close(prefill_logits, legacy_prefill_logits, rtol=8e-2, atol=8e-2)
     assert int(prefill_logits.argmax().item()) == int(legacy_prefill_logits.argmax().item())
     run_chunk(ctx_decode, tokens[-1:], len(tokens) - 1)
 
+    assert torch.isfinite(dyn_logits).all()
     torch.testing.assert_close(dyn_logits, legacy_logits, rtol=8e-2, atol=8e-2)
     assert int(dyn_logits.argmax().item()) == int(legacy_logits.argmax().item())

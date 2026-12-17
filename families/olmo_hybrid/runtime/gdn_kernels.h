@@ -41,13 +41,14 @@ std::int64_t gdn_workspace_bytes(std::int64_t max_tokens, std::int32_t num_heads
 
 cudaError_t launch_gdn_forward(const GdnForwardParams& params, cudaStream_t stream) noexcept;
 
-void initialize_gdn_kernels();
+void initialize_gdn_kernels(const char* bridge_path = nullptr);
 
 } // namespace trtmc::olmo_hybrid
 
 extern "C" {
 int trtmc_olmo_hybrid_has_gdn_kernels() noexcept;
 const char* trtmc_olmo_hybrid_initialize_gdn_kernels() noexcept;
+const char* trtmc_olmo_hybrid_initialize_gdn_kernels_from_bridge(const char* bridge_path) noexcept;
 std::int64_t trtmc_olmo_hybrid_gdn_workspace_bytes(std::int64_t max_tokens, std::int32_t num_heads,
                                                    std::int32_t key_dim,
                                                    std::int32_t value_dim) noexcept;

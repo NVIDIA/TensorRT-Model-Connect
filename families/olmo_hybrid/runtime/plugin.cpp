@@ -42,7 +42,6 @@ struct Config {
     std::vector<bool> full_attention;
     Shape conv_shape;
     Shape state_shape;
-    bool dual_profile{false};
     std::int32_t num_attention_heads{0};
     std::int32_t max_prefill_chunk{1};
 };
@@ -74,9 +73,7 @@ Config read_config(const BundleReader& reader) {
         return true;
     };
     const auto data = Json::parse(bytes.begin(), bytes.end(), unique);
-    const bool has_dual = data.is_object() && data.contains("decoder_mode");
-    const std::size_t expected_fields = has_dual ? 10 : 7;
-    if (!data.is_object() || data.size() != expected_fields)
+    if (!data.is_object() || data.size() != 10U)
         throw std::runtime_error("Olmo Hybrid runtime.json has an unexpected field set");
     Config cfg{};
     cfg.vocab = integer(data.at("vocab_size"), 256, 262144);
@@ -104,17 +101,13 @@ Config read_config(const BundleReader& reader) {
     cfg.state_shape = {heads, key, value};
     const auto width = heads * (2 * key + value);
     cfg.conv_shape = {integer(conv[0], 1, 7), integer(conv[1], width, width)};
-    if (has_dual) {
-        if (!data.at("decoder_mode").is_string() ||
-            data.at("decoder_mode").get<std::string>() != "dual_profile_native_kv")
-            throw std::runtime_error("Olmo Hybrid runtime.json has an unsupported decoder_mode");
-        cfg.dual_profile = true;
-        cfg.num_attention_heads = integer(data.at("num_attention_heads"), 1, cfg.kv_width);
-        if (cfg.kv_width % cfg.num_attention_heads != 0)
-            throw std::runtime_error(
-                "Olmo Hybrid kv_width is not divisible by num_attention_heads");
-        cfg.max_prefill_chunk = integer(data.at("max_prefill_chunk"), 1, cfg.max_length);
-    }
+    if (!data.at("decoder_mode").is_string() ||
+        data.at("decoder_mode").get<std::string>() != "dual_profile_native_kv")
+        throw std::runtime_error("Olmo Hybrid runtime.json has an unsupported decoder_mode");
+    cfg.num_attention_heads = integer(data.at("num_attention_heads"), 1, cfg.kv_width);
+    if (cfg.kv_width % cfg.num_attention_heads != 0)
+        throw std::runtime_error("Olmo Hybrid kv_width is not divisible by num_attention_heads");
+    cfg.max_prefill_chunk = integer(data.at("max_prefill_chunk"), 1, cfg.max_length);
     return cfg;
 }
 
@@ -128,44 +121,24 @@ struct CacheTensor {
     std::string output;
     DeviceTensor history;
     DeviceTensor present;
-    bool append;
     bool aliased{false};
 };
 
 class SequenceState {
   public:
-    explicit SequenceState(const Config& cfg)
-        : dual_profile_(cfg.dual_profile), max_length_(cfg.max_length),
-          mask_(cfg.dual_profile ? 0 : static_cast<std::size_t>(max_length_) + 1) {
-        if (!dual_profile_)
-            mask_.back() = 1.0F; // The legacy engine appends the current key after the cache.
-        const std::int64_t head_dim = dual_profile_ ? (cfg.kv_width / cfg.num_attention_heads) : 0;
+    explicit SequenceState(const Config& cfg) : max_length_(cfg.max_length) {
+        const std::int64_t head_dim = cfg.kv_width / cfg.num_attention_heads;
         for (std::size_t layer = 0; layer < cfg.full_attention.size(); ++layer) {
             if (cfg.full_attention[layer]) {
-                if (dual_profile_) {
-                    const Shape kv_shape{1, cfg.num_attention_heads, max_length_, head_dim};
-                    add_aliased(layer, "k", kBF16, kv_shape);
-                    add_aliased(layer, "v", kBF16, kv_shape);
-                } else {
-                    add(layer, "k", kBF16, {max_length_, cfg.kv_width}, {1, cfg.kv_width}, true);
-                    add(layer, "v", kBF16, {max_length_, cfg.kv_width}, {1, cfg.kv_width}, true);
-                }
+                const Shape kv_shape{1, cfg.num_attention_heads, max_length_, head_dim};
+                add_aliased(layer, "k", kBF16, kv_shape);
+                add_aliased(layer, "v", kBF16, kv_shape);
             } else {
-                add(layer, "conv", kBF16, cfg.conv_shape, cfg.conv_shape, false);
-                add(layer, "state", kFP32, cfg.state_shape, cfg.state_shape, false);
+                add(layer, "conv", kBF16, cfg.conv_shape);
+                add(layer, "state", kFP32, cfg.state_shape);
             }
         }
         cuda_check(cudaStreamSynchronize(nullptr), "Olmo Hybrid cache allocation failed");
-    }
-
-    std::vector<ModuleExternalBinding> bindings() {
-        std::vector<ModuleExternalBinding> result;
-        for (auto& t : tensors_) {
-            result.push_back({t.input, t.history.data(), t.history.nbytes()});
-            if (!t.aliased)
-                result.push_back({t.output, t.present.data(), t.present.nbytes()});
-        }
-        return result;
     }
 
     void bind_to(ITrtModule& module) {
@@ -183,21 +156,7 @@ class SequenceState {
         }
     }
 
-    void validate(const ITrtModule& module, const Config& cfg) const {
-        if (module.input_info().size() != tensors_.size() + 2 ||
-            module.output_info().size() != tensors_.size() + 1)
-            throw std::runtime_error("Olmo Hybrid engine tensor count disagrees with runtime.json");
-        require_tensor(module, "token_id", DType::kInt32, {1}, true);
-        require_tensor(module, "attention_mask", kFP32, {1, 1, 1, max_length_ + 1}, true);
-        require_tensor(module, "logits", kFP32, {1, cfg.vocab}, false);
-        for (const auto& t : tensors_) {
-            require_tensor(module, t.input, t.history.dtype(), t.history.shape(), true);
-            require_tensor(module, t.output, t.present.dtype(), t.present.shape(), false);
-        }
-    }
-
-    void validate_dual(const ITrtModule& prefill, const ITrtModule& decode,
-                       const Config& cfg) const {
+    void validate(const ITrtModule& prefill, const ITrtModule& decode, const Config& cfg) const {
         for (const auto* mod : {&prefill, &decode}) {
             if (mod->input_info().size() != tensors_.size() + 3 ||
                 mod->output_info().size() != tensors_.size() + 1)
@@ -218,46 +177,18 @@ class SequenceState {
     }
 
     void reset(cudaStream_t stream) {
+        // Clear both recurrent states and aliased KV buffers so unwritten KV rows never hold
+        // uninitialized memory or stale NaNs if attention decomposes over full cache capacity.
         for (auto& t : tensors_) {
-            if (!dual_profile_ || !t.aliased) {
-                cuda_check(cudaMemsetAsync(t.history.data(), 0, t.history.nbytes(), stream),
-                           "Olmo Hybrid cache reset failed");
-            }
+            cuda_check(cudaMemsetAsync(t.history.data(), 0, t.history.nbytes(), stream),
+                       "Olmo Hybrid cache reset failed");
         }
-        if (!dual_profile_)
-            std::fill(mask_.begin(), mask_.end() - 1, 0.0F);
         position_ = 0;
     }
 
     std::int32_t position() const noexcept { return position_; }
 
-    TensorMap inputs(std::int32_t& token_id) {
-        if (position_ >= max_length_)
-            throw std::runtime_error("Olmo Hybrid capacity exhausted");
-        Tensor token;
-        token.data = &token_id;
-        token.shape = {1};
-        token.dtype = DType::kInt32;
-        Tensor mask;
-        mask.data = mask_.data();
-        mask.shape = {1, 1, 1, max_length_ + 1};
-        mask.dtype = kFP32;
-        return {{"token_id", token}, {"attention_mask", mask}};
-    }
-
-    void advance(cudaStream_t stream) {
-        for (auto& t : tensors_) {
-            auto* target = static_cast<char*>(t.history.data());
-            if (t.append)
-                target += static_cast<std::size_t>(position_) * t.present.nbytes();
-            cuda_check(cudaMemcpyAsync(target, t.present.data(), t.present.nbytes(),
-                                       cudaMemcpyDeviceToDevice, stream),
-                       "Olmo Hybrid cache update failed");
-        }
-        mask_[static_cast<std::size_t>(position_++)] = 1.0F;
-    }
-
-    void advance_dual(cudaStream_t stream, std::int32_t count) {
+    void advance(cudaStream_t stream, std::int32_t count) {
         for (auto& t : tensors_) {
             if (t.aliased)
                 continue;
@@ -287,12 +218,11 @@ class SequenceState {
                                      name);
     }
 
-    void add(std::size_t layer, const char* type, DType dtype, const Shape& history,
-             const Shape& present, bool append) {
+    void add(std::size_t layer, const char* type, DType dtype, const Shape& shape) {
         const std::string suffix = std::string(type) + "_" + std::to_string(layer);
         tensors_.push_back({"cache_" + suffix, "present_" + suffix,
-                            DeviceTensor(history, dtype, nullptr),
-                            DeviceTensor(present, dtype, nullptr), append, false});
+                            DeviceTensor::zeros(shape, dtype, nullptr),
+                            DeviceTensor::zeros(shape, dtype, nullptr), false});
         if (!tensors_.back().history.ok() || !tensors_.back().present.ok())
             throw std::runtime_error("Olmo Hybrid could not allocate cache tensor " + suffix);
     }
@@ -301,15 +231,13 @@ class SequenceState {
         const std::string in_name = "cache_" + std::string(type) + "_" + std::to_string(layer);
         const std::string out_name = "cache_" + std::string(type) + "_out_" + std::to_string(layer);
         tensors_.push_back(
-            {in_name, out_name, DeviceTensor(shape, dtype, nullptr), DeviceTensor(), false, true});
+            {in_name, out_name, DeviceTensor::zeros(shape, dtype, nullptr), DeviceTensor(), true});
         if (!tensors_.back().history.ok())
             throw std::runtime_error("Olmo Hybrid could not allocate KV cache tensor " + in_name);
     }
 
-    bool dual_profile_;
     std::int32_t max_length_;
     std::int32_t position_{0};
-    std::vector<float> mask_;
     std::vector<CacheTensor> tensors_;
 };
 
@@ -352,28 +280,17 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         if (tokenizer_->max_id() != cfg_.vocab - 1 || !tokenizer_->is_special(cfg_.eos))
             throw std::runtime_error("Olmo Hybrid tokenizer disagrees with runtime.json");
         const auto plan = section(context.reader, "engine.plan");
-        if (cfg_.dual_profile) {
-            initialize_gdn_kernels();
-            auto modules =
-                context.backend.create_dual_profile_modules(plan.data(), plan.size(), {});
-            if (!modules.prefill || !modules.prefill->ok() || !modules.decode ||
-                !modules.decode->ok())
-                throw std::runtime_error("Olmo Hybrid could not load the dual-profile engine");
-            prefill_module_ = std::move(modules.prefill);
-            module_ = std::move(modules.decode);
-            state_.validate_dual(*prefill_module_, *module_, cfg_);
-            state_.bind_to(*prefill_module_);
-            state_.bind_to(*module_);
-            prefill_module_->set_timing_label("olmo_hybrid prefill");
-            module_->set_timing_label("olmo_hybrid decode");
-        } else {
-            module_ = context.backend.create_module_prebound(plan.data(), plan.size(), {},
-                                                             state_.bindings());
-            if (!module_ || !module_->ok())
-                throw std::runtime_error("Olmo Hybrid could not load the TensorRT engine");
-            state_.validate(*module_, cfg_);
-            module_->set_timing_label("olmo_hybrid token step");
-        }
+        initialize_gdn_kernels();
+        auto modules = context.backend.create_dual_profile_modules(plan.data(), plan.size(), {});
+        if (!modules.prefill || !modules.prefill->ok() || !modules.decode || !modules.decode->ok())
+            throw std::runtime_error("Olmo Hybrid could not load the dual-profile engine");
+        prefill_module_ = std::move(modules.prefill);
+        module_ = std::move(modules.decode);
+        state_.validate(*prefill_module_, *module_, cfg_);
+        state_.bind_to(*prefill_module_);
+        state_.bind_to(*module_);
+        prefill_module_->set_timing_label("olmo_hybrid prefill");
+        module_->set_timing_label("olmo_hybrid decode");
     }
 
     ~Pipeline() override {
@@ -438,8 +355,8 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     }
 
   private:
-    void step_dual(const std::int32_t* tokens, std::int32_t count, std::vector<float>& logits,
-                   bool read_logits) {
+    void step_chunk(const std::int32_t* tokens, std::int32_t count, std::vector<float>& logits,
+                    bool read_logits) {
         if (count <= 0 || count > cfg_.max_prefill_chunk ||
             state_.position() + count > cfg_.max_length)
             throw std::runtime_error("Olmo Hybrid capacity exhausted");
@@ -464,24 +381,8 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         } else {
             mod.forward_async(inputs);
         }
-        state_.advance_dual(mod.stream(), count);
+        state_.advance(mod.stream(), count);
         cuda_check(cudaStreamSynchronize(mod.stream()), "Olmo Hybrid chunk sync failed");
-    }
-
-    void step(std::int32_t id, std::vector<float>& logits) {
-        if (cfg_.dual_profile) {
-            step_dual(&id, 1, logits, true);
-            return;
-        }
-        const auto outputs = module_->forward(state_.inputs(id));
-        const auto found = outputs.find("logits");
-        if (found == outputs.end() || found->second.data == nullptr ||
-            found->second.dtype != kFP32 || found->second.shape != Shape{1, cfg_.vocab})
-            throw std::runtime_error("Olmo Hybrid engine did not return its logits");
-        std::memcpy(logits.data(), found->second.data, logits.size() * sizeof(float));
-        if (std::any_of(logits.begin(), logits.end(), [](float x) { return !std::isfinite(x); }))
-            throw std::runtime_error("Olmo Hybrid engine returned non-finite logits");
-        state_.advance(module_->stream());
     }
 
     TextResult generate(const std::vector<std::int32_t>& prompt, std::int32_t max_new,
@@ -490,23 +391,17 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         state_.reset(module_->stream());
         cuda_check(cudaStreamSynchronize(module_->stream()), "Olmo Hybrid state reset sync failed");
         module_->reset_execution_context();
-        if (prefill_module_)
-            prefill_module_->reset_execution_context();
+        prefill_module_->reset_execution_context();
         auto start = std::chrono::steady_clock::now();
         std::vector<float> logits(static_cast<std::size_t>(cfg_.vocab));
-        if (cfg_.dual_profile) {
-            std::size_t offset = 0;
-            while (offset < prompt.size()) {
-                const auto remaining = prompt.size() - offset;
-                const auto chunk = static_cast<std::int32_t>(std::min<std::size_t>(
-                    remaining, static_cast<std::size_t>(cfg_.max_prefill_chunk)));
-                const bool is_last = (offset + static_cast<std::size_t>(chunk) == prompt.size());
-                step_dual(prompt.data() + offset, chunk, logits, is_last);
-                offset += static_cast<std::size_t>(chunk);
-            }
-        } else {
-            for (auto id : prompt)
-                step(id, logits);
+        std::size_t offset = 0;
+        while (offset < prompt.size()) {
+            const auto remaining = prompt.size() - offset;
+            const auto chunk = static_cast<std::int32_t>(
+                std::min<std::size_t>(remaining, static_cast<std::size_t>(cfg_.max_prefill_chunk)));
+            const bool is_last = (offset + static_cast<std::size_t>(chunk) == prompt.size());
+            step_chunk(prompt.data() + offset, chunk, logits, is_last);
+            offset += static_cast<std::size_t>(chunk);
         }
         const auto prefill_ms = milliseconds(start);
         start = std::chrono::steady_clock::now();
@@ -516,7 +411,7 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
             generated.push_back(next.token_id);
             if (next.is_eos || i + 1 == max_new)
                 break;
-            step(next.token_id, logits);
+            step_chunk(&next.token_id, 1, logits, true);
         }
         module_->sync();
         return TextResult(tokenizer_->decode(generated), generated, prefill_ms,

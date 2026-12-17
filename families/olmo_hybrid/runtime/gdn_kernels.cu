@@ -5,6 +5,7 @@
 
 #include "families/olmo_hybrid/runtime/gdn_kernels.h"
 
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -33,7 +34,6 @@ struct WorkspaceLayout {
     std::size_t w_off{0};
     std::size_t u_off{0};
     std::size_t g_off{0};
-    std::size_t gcum_off{0};
     std::size_t beta_off{0};
     std::size_t a_mat_off{0};
     std::size_t l_mat_off{0};
@@ -43,14 +43,29 @@ struct WorkspaceLayout {
 
 bool compute_layout(std::int64_t seq_len, std::int32_t num_heads, std::int32_t key_dim,
                     std::int32_t value_dim, WorkspaceLayout& out) noexcept {
-    if (seq_len <= 0 || num_heads <= 0 || key_dim <= 0 || value_dim <= 0)
+    if (seq_len <= 0 || seq_len > INT_MAX || num_heads <= 0 || key_dim <= 0 ||
+        key_dim > kInterTy * kMaxKReg || value_dim <= 0)
         return false;
     const std::size_t t = static_cast<std::size_t>(seq_len);
     const std::size_t h = static_cast<std::size_t>(num_heads);
     const std::size_t k = static_cast<std::size_t>(key_dim);
     const std::size_t v = static_cast<std::size_t>(value_dim);
-    const std::size_t conv_width = h * (2 * k + v);
+    constexpr std::size_t kMaxSize = std::numeric_limits<std::size_t>::max();
+    if (v > static_cast<std::size_t>(INT_MAX) - 2 * k)
+        return false;
+    const std::size_t per_head_conv = 2 * k + v;
+    if (h > static_cast<std::size_t>(INT_MAX) / per_head_conv)
+        return false;
+    const std::size_t conv_width = h * per_head_conv;
+    if (t > kMaxSize / conv_width || h > kMaxSize / t)
+        return false;
+    const std::size_t ht = h * t;
+    if (ht > kMaxSize / k || ht > kMaxSize / v)
+        return false;
     const std::size_t num_chunks = (t + static_cast<std::size_t>(kChunkSize) - 1) / kChunkSize;
+    const std::size_t c2 = static_cast<std::size_t>(kChunkSize) * kChunkSize;
+    if (h > kMaxSize / num_chunks || (h * num_chunks) > kMaxSize / c2)
+        return false;
 
     auto add = [](std::size_t& cursor, std::size_t count, std::size_t elem_size,
                   std::size_t& offset) -> bool {
@@ -67,15 +82,12 @@ bool compute_layout(std::int64_t seq_len, std::int32_t num_heads, std::int32_t k
     };
 
     std::size_t cursor = 0;
-    const std::size_t ht = h * t;
-    const std::size_t c2 = static_cast<std::size_t>(kChunkSize) * kChunkSize;
     if (!add(cursor, t * conv_width, sizeof(__nv_bfloat16), out.qkv_act_off) ||
         !add(cursor, ht * k, sizeof(float), out.q_off) ||
         !add(cursor, ht * k, sizeof(float), out.k_off) ||
         !add(cursor, ht * k, sizeof(float), out.w_off) ||
-        !add(cursor, ht * v, sizeof(float), out.u_off) ||
+        !add(cursor, ht * v, sizeof(double), out.u_off) ||
         !add(cursor, ht, sizeof(float), out.g_off) ||
-        !add(cursor, ht, sizeof(float), out.gcum_off) ||
         !add(cursor, ht, sizeof(float), out.beta_off) ||
         !add(cursor, h * num_chunks * c2, sizeof(float), out.a_mat_off) ||
         !add(cursor, h * num_chunks * c2, sizeof(float), out.l_mat_off) ||
@@ -293,15 +305,15 @@ gdn_decode_step_kernel(const __nv_bfloat16* __restrict__ qkv_act, const float* _
     s_red[ty][tx] = ks_part;
     __syncthreads();
 
-    float upd = 0.0F;
+    double upd = 0.0;
     if (v < value_dim) {
-        float ks = 0.0F;
+        double ks = 0.0;
         for (std::int32_t i = 0; i < kInterTy; ++i)
-            ks += s_red[i][tx];
+            ks += static_cast<double>(s_red[i][tx]);
         const std::size_t v_base = 2 * static_cast<std::size_t>(num_heads) * key_dim +
                                    static_cast<std::size_t>(h) * value_dim;
-        const float v_val = __bfloat162float(qkv_act[v_base + v]);
-        upd = beta * (v_val - ks);
+        const double v_val = static_cast<double>(__bfloat162float(qkv_act[v_base + v]));
+        upd = static_cast<double>(beta) * (v_val - ks);
     }
     __syncthreads();
 
@@ -309,7 +321,9 @@ gdn_decode_step_kernel(const __nv_bfloat16* __restrict__ qkv_act, const float* _
     if (v < value_dim) {
         for (std::int32_t k = ty; k < key_dim; k += kInterTy) {
             const std::size_t idx = state_head_off + static_cast<std::size_t>(k) * value_dim + v;
-            const float s_new = state_in[idx] * decay + k_ptr[k] * upd;
+            const float s_new =
+                static_cast<float>(static_cast<double>(state_in[idx]) * static_cast<double>(decay) +
+                                   static_cast<double>(k_ptr[k]) * upd);
             present_state[idx] = s_new;
             o_part += q_ptr[k] * s_new;
         }
@@ -327,10 +341,10 @@ gdn_decode_step_kernel(const __nv_bfloat16* __restrict__ qkv_act, const float* _
 
 __global__ void gdn_chunk_wy_kernel(const float* __restrict__ ws_q, const float* __restrict__ ws_k,
                                     const float* __restrict__ ws_g,
-                                    const float* __restrict__ ws_beta, float* __restrict__ ws_gcum,
-                                    float* __restrict__ ws_a, float* __restrict__ ws_l,
-                                    float* __restrict__ ws_w, std::int32_t seq_len,
-                                    std::int32_t num_heads, std::int32_t key_dim) {
+                                    const float* __restrict__ ws_beta, float* __restrict__ ws_a,
+                                    float* __restrict__ ws_l, float* __restrict__ ws_w,
+                                    std::int32_t seq_len, std::int32_t num_heads,
+                                    std::int32_t key_dim) {
     const std::int32_t h = static_cast<std::int32_t>(blockIdx.x);
     const std::int32_t c = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t t0 = c * kChunkSize;
@@ -339,20 +353,19 @@ __global__ void gdn_chunk_wy_kernel(const float* __restrict__ ws_q, const float*
         return;
 
     __shared__ float s_g[kChunkSize];
-    __shared__ float s_gcum[kChunkSize];
+    __shared__ float s_exp_pref[kChunkSize];
     __shared__ float s_beta[kChunkSize];
     __shared__ float s_m[kChunkSize][kChunkSize];
     __shared__ float s_a[kChunkSize][kChunkSize];
 
     const std::size_t h_off = static_cast<std::size_t>(h) * seq_len;
     if (threadIdx.x == 0) {
-        float sum = 0.0F;
+        double sum = 0.0;
         for (std::int32_t i = 0; i < clen; ++i) {
             const float gi = ws_g[h_off + t0 + i];
             s_g[i] = gi;
-            sum += gi;
-            s_gcum[i] = sum;
-            ws_gcum[h_off + t0 + i] = sum;
+            sum += static_cast<double>(gi);
+            s_exp_pref[i] = static_cast<float>(exp(sum));
             s_beta[i] = ws_beta[h_off + t0 + i];
         }
     }
@@ -375,12 +388,12 @@ __global__ void gdn_chunk_wy_kernel(const float* __restrict__ ws_q, const float*
             const float* qi = ws_q + (h_off + t0 + i) * key_dim;
             const float* ki = ws_k + (h_off + t0 + i) * key_dim;
             const float* kj = ws_k + (h_off + t0 + j) * key_dim;
-            // Sum per-token log-decays over (j, i] directly so large earlier decays do not
-            // cancel small subsequent decays in a prefix-sum subtraction.
-            float g_interval = 0.0F;
+            // Sum per-token log-decays over (j, i] in FP64 so mixed-magnitude decays within a
+            // chunk never lose precision to cancellation or FP32 accumulation rounding.
+            double g_interval = 0.0;
             for (std::int32_t m = j + 1; m <= i; ++m)
-                g_interval += s_g[m];
-            const float decay = expf(g_interval);
+                g_interval += static_cast<double>(s_g[m]);
+            const float decay = static_cast<float>(exp(g_interval));
             float qk = 0.0F;
             float kk = 0.0F;
             for (std::int32_t d = 0; d < key_dim; ++d) {
@@ -426,7 +439,7 @@ __global__ void gdn_chunk_wy_kernel(const float* __restrict__ ws_q, const float*
         const std::int32_t d = idx % key_dim;
         float acc = 0.0F;
         for (std::int32_t j = 0; j <= i; ++j) {
-            const float scale = s_beta[j] * expf(s_gcum[j]);
+            const float scale = s_beta[j] * s_exp_pref[j];
             acc += s_a[i][j] * scale * ws_k[(h_off + t0 + j) * key_dim + d];
         }
         ws_w[(h_off + t0 + i) * key_dim + d] = acc;
@@ -436,7 +449,7 @@ __global__ void gdn_chunk_wy_kernel(const float* __restrict__ ws_q, const float*
 __global__ void gdn_compute_u_raw_kernel(const __nv_bfloat16* __restrict__ qkv_act,
                                          const float* __restrict__ ws_a,
                                          const float* __restrict__ ws_beta,
-                                         float* __restrict__ ws_u, std::int32_t seq_len,
+                                         double* __restrict__ ws_u, std::int32_t seq_len,
                                          std::int32_t num_heads, std::int32_t key_dim,
                                          std::int32_t value_dim) {
     const std::int32_t h = static_cast<std::int32_t>(blockIdx.x);
@@ -450,7 +463,7 @@ __global__ void gdn_compute_u_raw_kernel(const __nv_bfloat16* __restrict__ qkv_a
         return;
 
     __shared__ float s_a[kChunkSize][kChunkSize];
-    __shared__ float s_bv[kChunkSize][kVTile];
+    __shared__ double s_bv[kChunkSize][kVTile];
 
     const std::size_t num_chunks =
         static_cast<std::size_t>((seq_len + kChunkSize - 1) / kChunkSize);
@@ -466,11 +479,11 @@ __global__ void gdn_compute_u_raw_kernel(const __nv_bfloat16* __restrict__ qkv_a
     const std::size_t h_off = static_cast<std::size_t>(h) * seq_len;
 
     for (std::int32_t j = ty; j < clen; j += kInterTy) {
-        float val = 0.0F;
+        double val = 0.0;
         if (v < value_dim) {
-            const float vj =
-                __bfloat162float(qkv_act[static_cast<std::size_t>(t0 + j) * conv_width + v_col]);
-            val = ws_beta[h_off + t0 + j] * vj;
+            const double vj = static_cast<double>(
+                __bfloat162float(qkv_act[static_cast<std::size_t>(t0 + j) * conv_width + v_col]));
+            val = static_cast<double>(ws_beta[h_off + t0 + j]) * vj;
         }
         s_bv[j][tx] = val;
     }
@@ -478,9 +491,9 @@ __global__ void gdn_compute_u_raw_kernel(const __nv_bfloat16* __restrict__ qkv_a
 
     if (v < value_dim) {
         for (std::int32_t i = ty; i < clen; i += kInterTy) {
-            float acc = 0.0F;
+            double acc = 0.0;
             for (std::int32_t j = 0; j <= i; ++j)
-                acc += s_a[i][j] * s_bv[j][tx];
+                acc += static_cast<double>(s_a[i][j]) * s_bv[j][tx];
             ws_u[(h_off + t0 + i) * value_dim + v] = acc;
         }
     }
@@ -488,7 +501,7 @@ __global__ void gdn_compute_u_raw_kernel(const __nv_bfloat16* __restrict__ qkv_a
 
 __global__ void gdn_inter_chunk_kernel(
     const float* __restrict__ ws_q, const float* __restrict__ ws_k, const float* __restrict__ ws_w,
-    const float* __restrict__ ws_u, const float* __restrict__ ws_g, const float* __restrict__ ws_l,
+    const double* __restrict__ ws_u, const float* __restrict__ ws_g, const float* __restrict__ ws_l,
     const float* __restrict__ state_in, float* __restrict__ ws_o, float* __restrict__ present_state,
     std::int32_t seq_len, std::int32_t num_heads, std::int32_t key_dim, std::int32_t value_dim) {
     const std::int32_t h = static_cast<std::int32_t>(blockIdx.x);
@@ -499,10 +512,10 @@ __global__ void gdn_inter_chunk_kernel(
         return;
 
     __shared__ float s_g[kChunkSize];
-    __shared__ float s_gcum[kChunkSize];
-    __shared__ float s_gsuf[kChunkSize];
+    __shared__ float s_exp_pref[kChunkSize];
+    __shared__ float s_exp_suf[kChunkSize];
     __shared__ float s_l[kChunkSize][kChunkSize];
-    __shared__ float s_unew[kChunkSize][kVTile];
+    __shared__ double s_unew[kChunkSize][kVTile];
     __shared__ float s_ointer[kChunkSize][kVTile];
     __shared__ float s_red[kInterTy][kVTile];
 
@@ -535,15 +548,15 @@ __global__ void gdn_inter_chunk_kernel(
             s_l[idx / kChunkSize][idx % kChunkSize] = l_src[idx];
         __syncthreads();
         if (tid == 0) {
-            float pref = 0.0F;
+            double pref = 0.0;
             for (std::int32_t i = 0; i < clen; ++i) {
-                pref += s_g[i];
-                s_gcum[i] = pref;
+                pref += static_cast<double>(s_g[i]);
+                s_exp_pref[i] = static_cast<float>(exp(pref));
             }
-            float suf = 0.0F;
+            double suf = 0.0;
             for (std::int32_t i = clen - 1; i >= 0; --i) {
-                s_gsuf[i] = suf;
-                suf += s_g[i];
+                s_exp_suf[i] = static_cast<float>(exp(suf));
+                suf += static_cast<double>(s_g[i]);
             }
         }
         __syncthreads();
@@ -564,10 +577,10 @@ __global__ void gdn_inter_chunk_kernel(
             s_red[ty][tx] = ws_part;
             __syncthreads();
             if (ty == 0) {
-                float ws = 0.0F;
+                double ws = 0.0;
                 for (std::int32_t p = 0; p < kInterTy; ++p)
-                    ws += s_red[p][tx];
-                s_unew[i][tx] = v < value_dim ? (ws_u[ht * value_dim + v] - ws) : 0.0F;
+                    ws += static_cast<double>(s_red[p][tx]);
+                s_unew[i][tx] = v < value_dim ? (ws_u[ht * value_dim + v] - ws) : 0.0;
             }
             __syncthreads();
 
@@ -577,32 +590,32 @@ __global__ void gdn_inter_chunk_kernel(
                 float qs = 0.0F;
                 for (std::int32_t p = 0; p < kInterTy; ++p)
                     qs += s_red[p][tx];
-                s_ointer[i][tx] = expf(s_gcum[i]) * qs;
+                s_ointer[i][tx] = s_exp_pref[i] * qs;
             }
             __syncthreads();
         }
 
         if (v < value_dim) {
             for (std::int32_t i = ty; i < clen; i += kInterTy) {
-                float intra = 0.0F;
+                double intra = 0.0;
                 for (std::int32_t j = 0; j <= i; ++j)
-                    intra += s_l[i][j] * s_unew[j][tx];
+                    intra += static_cast<double>(s_l[i][j]) * s_unew[j][tx];
                 const std::size_t out_idx =
                     (static_cast<std::size_t>(t0 + i) * num_heads + h) * value_dim + v;
-                ws_o[out_idx] = s_ointer[i][tx] + intra;
+                ws_o[out_idx] = static_cast<float>(static_cast<double>(s_ointer[i][tx]) + intra);
             }
         }
 
-        const float g_last = s_gcum[clen - 1];
-        const float decay_c = expf(g_last);
+        const double decay_c = static_cast<double>(s_exp_pref[clen - 1]);
         for (std::int32_t r = 0; r < n_reg; ++r) {
             const std::int32_t k = ty + r * kInterTy;
-            float acc = 0.0F;
+            double acc = 0.0;
             for (std::int32_t i = 0; i < clen; ++i) {
-                const float k_decay = expf(s_gsuf[i]);
-                acc += (k_decay * ws_k[(h_off + t0 + i) * key_dim + k]) * s_unew[i][tx];
+                const double k_dec = static_cast<double>(s_exp_suf[i]) *
+                                     static_cast<double>(ws_k[(h_off + t0 + i) * key_dim + k]);
+                acc += k_dec * s_unew[i][tx];
             }
-            s_reg[r] = decay_c * s_reg[r] + acc;
+            s_reg[r] = static_cast<float>(decay_c * static_cast<double>(s_reg[r]) + acc);
         }
         __syncthreads();
     }
@@ -687,9 +700,8 @@ cudaError_t launch_gdn_forward(const GdnForwardParams& params, cudaStream_t stre
     auto* ws_q = reinterpret_cast<float*>(ws + layout.q_off);
     auto* ws_k = reinterpret_cast<float*>(ws + layout.k_off);
     auto* ws_w = reinterpret_cast<float*>(ws + layout.w_off);
-    auto* ws_u = reinterpret_cast<float*>(ws + layout.u_off);
+    auto* ws_u = reinterpret_cast<double*>(ws + layout.u_off);
     auto* ws_g = reinterpret_cast<float*>(ws + layout.g_off);
-    auto* ws_gcum = reinterpret_cast<float*>(ws + layout.gcum_off);
     auto* ws_beta = reinterpret_cast<float*>(ws + layout.beta_off);
     auto* ws_a = reinterpret_cast<float*>(ws + layout.a_mat_off);
     auto* ws_l = reinterpret_cast<float*>(ws + layout.l_mat_off);
@@ -733,9 +745,9 @@ cudaError_t launch_gdn_forward(const GdnForwardParams& params, cudaStream_t stre
         const unsigned int num_chunks =
             static_cast<unsigned int>((params.seq_len + kChunkSize - 1) / kChunkSize);
         const dim3 wy_grid(static_cast<unsigned int>(params.num_heads), num_chunks);
-        gdn_chunk_wy_kernel<<<wy_grid, 256, 0, stream>>>(ws_q, ws_k, ws_g, ws_beta, ws_gcum, ws_a,
-                                                         ws_l, ws_w, params.seq_len,
-                                                         params.num_heads, params.key_dim);
+        gdn_chunk_wy_kernel<<<wy_grid, 256, 0, stream>>>(ws_q, ws_k, ws_g, ws_beta, ws_a, ws_l,
+                                                         ws_w, params.seq_len, params.num_heads,
+                                                         params.key_dim);
 
         const dim3 u_grid(static_cast<unsigned int>(params.num_heads), num_chunks, v_tiles);
         const dim3 u_block(kVTile, kInterTy);
