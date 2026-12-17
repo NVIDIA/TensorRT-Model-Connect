@@ -83,7 +83,10 @@ RecurrentPipeline::RecurrentPipeline(std::unique_ptr<ITrtModule> decoder,
         throw std::runtime_error("Qwen native media decoder has an incomplete input contract");
     if (decoder_) {
         media_inputs_ = media_bindings == 3;
-        if (prefill_runner_ && prefill_runner_->has_media_inputs() != media_inputs_)
+        if (prefill_runner_ &&
+            (prefill_runner_->has_media_inputs() != media_inputs_ ||
+             (media_inputs_ && (prefill_runner_->media_dtype() != media_dtype_ ||
+                                prefill_runner_->media_hidden_size() != media_hidden_size_))))
             throw std::runtime_error("Qwen decoder and prefill media contracts disagree");
     } else if (prefill_runner_ && prefill_runner_->has_media_inputs()) {
         media_inputs_ = true;

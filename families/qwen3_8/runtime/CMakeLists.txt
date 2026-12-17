@@ -53,9 +53,9 @@ if(TARGET trtmc_byok_tvm_ffi)
     ${TRTMC_TVM_FFI_INCLUDE_DIR}
   )
   target_link_libraries(trtmc_model_qwen3_8 PRIVATE
-    trtmc_byok_tvm_ffi
     ${TRTMC_TVM_FFI_LIBRARY}
   )
+  add_dependencies(trtmc_model_qwen3_8 trtmc_byok_tvm_ffi)
   target_compile_definitions(trtmc_model_qwen3_8 PRIVATE TRTMC_QWEN3_8_HAS_GDN_KERNELS=1)
   target_compile_options(trtmc_model_qwen3_8 PRIVATE
     "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=true;--prec-div=true;--prec-sqrt=true;--ftz=false>"

@@ -10,14 +10,60 @@
 #include <string>
 
 #if TRTMC_QWEN3_8_HAS_GDN_KERNELS
-#include "trtmc/byok.h"
-
 #include <dlfcn.h>
 #include <filesystem>
 #include <mutex>
 #endif
 
 namespace trtmc::qwen3_8 {
+
+#if TRTMC_QWEN3_8_HAS_GDN_KERNELS
+namespace {
+
+using ByokLoadKernelFn = const char* (*)(const char*, const char*, const char*) noexcept;
+
+std::filesystem::path find_byok_bridge(const std::filesystem::path& loaded_path,
+                                       const std::filesystem::path& canonical_path) {
+    constexpr const char* kBridgeName = "libtrtmc_byok_tvm_ffi.so";
+    std::error_code ec;
+    const auto staged = loaded_path.parent_path() / kBridgeName;
+    if (std::filesystem::is_regular_file(staged, ec))
+        return std::filesystem::canonical(staged);
+    ec.clear();
+    const auto sibling = canonical_path.parent_path() / kBridgeName;
+    if (std::filesystem::is_regular_file(sibling, ec))
+        return std::filesystem::canonical(sibling);
+    throw std::runtime_error("Qwen3.8 could not locate libtrtmc_byok_tvm_ffi.so next to " +
+                             loaded_path.string() + " or " + canonical_path.string());
+}
+
+void load_gdn_kernel_via_bridge(const std::filesystem::path& loaded_path,
+                                const std::filesystem::path& canonical_path) {
+    const auto bridge_path = find_byok_bridge(loaded_path, canonical_path);
+    dlerror();
+    void* bridge = dlopen(bridge_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!bridge) {
+        const char* detail = dlerror();
+        throw std::runtime_error(std::string("Qwen3.8 could not load TVM-FFI BYOK bridge '") +
+                                 bridge_path.string() +
+                                 "': " + (detail ? detail : "unknown dlopen error"));
+    }
+    dlerror();
+    auto* loader = reinterpret_cast<ByokLoadKernelFn>(dlsym(bridge, "trtmc_load_byok_kernel"));
+    const char* sym_error = dlerror();
+    if (!loader || sym_error) {
+        throw std::runtime_error(
+            std::string("TVM-FFI BYOK bridge missing trtmc_load_byok_kernel: ") +
+            (sym_error ? sym_error : "symbol not found"));
+    }
+    const char* error =
+        loader(canonical_path.c_str(), "qwen3_8_gdn_forward", "qwen3_8.gdn_forward_v1");
+    if (error)
+        throw std::runtime_error(error);
+}
+
+} // namespace
+#endif
 
 void initialize_gdn_kernels() {
 #if TRTMC_QWEN3_8_HAS_GDN_KERNELS
@@ -27,8 +73,9 @@ void initialize_gdn_kernels() {
         if (!dladdr(reinterpret_cast<const void*>(&trtmc_qwen3_8_initialize_gdn_kernels), &info) ||
             !info.dli_fname)
             throw std::runtime_error("Qwen3.8 could not locate its native kernel library");
-        const auto library = std::filesystem::canonical(info.dli_fname).string();
-        load_byok_kernel(library, "qwen3_8_gdn_forward", "qwen3_8.gdn_forward_v1");
+        const auto loaded_path = std::filesystem::path(info.dli_fname);
+        const auto canonical_path = std::filesystem::canonical(loaded_path);
+        load_gdn_kernel_via_bridge(loaded_path, canonical_path);
     });
 #else
     throw std::runtime_error("Qwen3.8 dynamic GDN kernels require the TVM-FFI BYOK bridge");
@@ -54,6 +101,14 @@ extern "C" const char* trtmc_qwen3_8_initialize_gdn_kernels() noexcept {
     } catch (...) {
         return "Qwen3.8 GDN kernel initialization failed";
     }
+}
+
+extern "C" int32_t trtmc_qwen3_8_has_gdn_kernels() noexcept {
+#if TRTMC_QWEN3_8_HAS_GDN_KERNELS
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 extern "C" std::int64_t trtmc_qwen3_8_gdn_workspace_bytes(std::int64_t max_tokens,

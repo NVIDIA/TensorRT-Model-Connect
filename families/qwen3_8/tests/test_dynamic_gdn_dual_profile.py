@@ -276,7 +276,7 @@ def _reference_gdn_forward(
     conv_out = torch.zeros((qkv.shape[1], seq_len), dtype=torch.float32, device=qkv.device)
     for j in range(d_conv):
         conv_out = conv_out + ext[:, 1 + j : 1 + j + seq_len] * conv_w.float()[:, j : j + 1]
-    qkv_act = F.silu(conv_out + conv_bias.float().unsqueeze(1)).T
+    qkv_act = F.silu(conv_out + conv_bias.float().unsqueeze(1)).to(qkv.dtype).float().T
 
     q = qkv_act[:, :qk_dim].view(seq_len, num_kv_heads, head_dim)
     k = qkv_act[:, qk_dim : 2 * qk_dim].view(seq_len, num_kv_heads, head_dim)
@@ -422,6 +422,48 @@ def test_byok_gdn_forward_matches_reference(precision: str) -> None:
     assert torch.allclose(torch.cat([y1, y2], dim=0).float(), y_all.float(), atol=atol, rtol=atol)
     assert torch.allclose(pc2.float(), pc_all.float(), atol=1e-3, rtol=1e-3)
     assert torch.allclose(ps2, ps_all, atol=atol, rtol=atol)
+
+    # Low-norm Q/K (sqrt(sum_sq + eps)) and negative conv+SiLU rounding in ActT.
+    for seq, prof_idx in ((1, 1), (35, 0)):
+        conv_w_id = torch.zeros((conv_dim, d_conv), dtype=torch_dtype, device="cuda")
+        conv_w_id[:, -1] = 1.0
+        conv_b_zero = torch.zeros((conv_dim,), dtype=torch_dtype, device="cuda")
+        qkv_edge = torch.zeros((seq, conv_dim), dtype=torch_dtype, device="cuda")
+        qk_dim = NKV * D
+        qkv_edge[:, :qk_dim] = -21.0
+        qkv_edge[:, qk_dim : 2 * qk_dim] = 2e-4
+        qkv_edge[:, 2 * qk_dim :] = 0.5
+        z_edge = torch.full((seq, d_inner), 0.5, dtype=torch_dtype, device="cuda")
+        a_edge = torch.zeros((seq, H), dtype=torch_dtype, device="cuda")
+        b_edge = torch.zeros((seq, H), dtype=torch_dtype, device="cuda")
+        cs_edge = torch.zeros((conv_dim, d_conv), dtype=torch_dtype, device="cuda")
+        ssm_edge = torch.full((H, D, D), 0.1, dtype=torch.float32, device="cuda")
+
+        ctx.set_optimization_profile_async(prof_idx, torch.cuda.current_stream().cuda_stream)
+        ctx.set_input_shape("qkv", (seq, conv_dim))
+        ctx.set_input_shape("z", (seq, d_inner))
+        ctx.set_input_shape("a", (seq, H))
+        ctx.set_input_shape("b", (seq, H))
+        y_edge = torch.empty((seq, d_inner), dtype=torch_dtype, device="cuda")
+        pc_edge = torch.empty((conv_dim, d_conv), dtype=torch_dtype, device="cuda")
+        ps_edge = torch.empty((H, D, D), dtype=torch.float32, device="cuda")
+        for name, tensor in {
+            "qkv": qkv_edge, "z": z_edge, "a": a_edge, "b": b_edge,
+            "conv_state": cs_edge, "conv_w": conv_w_id, "conv_b": conv_b_zero,
+            "A": A, "dt_bias": dt_b, "norm_w": norm_w, "ssm_state": ssm_edge,
+            "out": y_edge, "present_conv": pc_edge, "present_ssm": ps_edge,
+        }.items():
+            ctx.set_tensor_address(name, tensor.data_ptr())
+        assert ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        ref_y, ref_pc, ref_ps = _reference_gdn_forward(
+            qkv_edge, z_edge, a_edge, b_edge, cs_edge, conv_w_id, conv_b_zero,
+            A, dt_b, norm_w, ssm_edge, H, NKV, D,
+        )
+        edge_tol = 2e-3 if precision == "fp16" else 1e-2
+        assert torch.allclose(y_edge.float(), ref_y, atol=edge_tol, rtol=edge_tol)
+        assert torch.allclose(pc_edge.float(), ref_pc, atol=0.0, rtol=0.0)
+        assert torch.allclose(ps_edge, ref_ps, atol=edge_tol, rtol=edge_tol)
 
 
 @pytest.mark.gpu

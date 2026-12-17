@@ -133,7 +133,7 @@ gdn_conv_step_kernel(const ActT* __restrict__ qkv, const ActT* __restrict__ conv
     const ActT newest = qkv[ch];
     present_conv[row + static_cast<std::size_t>(d_conv - 1)] = newest;
     acc += to_float(newest) * to_float(conv_w[row + static_cast<std::size_t>(d_conv - 1)]);
-    qkv_act[ch] = silu_f(acc);
+    qkv_act[ch] = to_float(from_float<ActT>(silu_f(acc)));
 }
 
 template <typename ActT>
@@ -177,10 +177,9 @@ gdn_decode_step_kernel(const float* __restrict__ qkv_act, const ActT* __restrict
         q_sq += qv * qv;
         k_sq += kv * kv;
     }
-    const float q_norm = fmaxf(sqrtf(block_reduce_sum(q_sq, s_warp)), eps);
-    const float k_norm = fmaxf(sqrtf(block_reduce_sum(k_sq, s_warp)), eps);
-    const float q_inv = (1.0f / q_norm) * rsqrtf(static_cast<float>(head_dim));
-    const float k_inv = 1.0f / k_norm;
+    const float q_inv =
+        rsqrtf(block_reduce_sum(q_sq, s_warp) + eps) * rsqrtf(static_cast<float>(head_dim));
+    const float k_inv = rsqrtf(block_reduce_sum(k_sq, s_warp) + eps);
     for (int32_t d = tid; d < head_dim; d += static_cast<int32_t>(blockDim.x)) {
         s_q[d] *= q_inv;
         s_k[d] *= k_inv;
@@ -275,10 +274,9 @@ __global__ void gdn_decode_step_fast_kernel(
         q_sq = qv * qv;
         k_sq = kv * kv;
     }
-    const float q_norm = fmaxf(sqrtf(block_reduce_sum(q_sq, s_warp)), eps);
-    const float k_norm = fmaxf(sqrtf(block_reduce_sum(k_sq, s_warp)), eps);
-    const float q_inv = (1.0f / q_norm) * rsqrtf(static_cast<float>(head_dim));
-    const float k_inv = 1.0f / k_norm;
+    const float q_inv =
+        rsqrtf(block_reduce_sum(q_sq, s_warp) + eps) * rsqrtf(static_cast<float>(head_dim));
+    const float k_inv = rsqrtf(block_reduce_sum(k_sq, s_warp) + eps);
     if (tid < head_dim) {
         s_q[tid] *= q_inv;
         s_k[tid] *= k_inv;
@@ -406,7 +404,8 @@ gdn_conv_prefill_kernel(const ActT* __restrict__ qkv, const ActT* __restrict__ c
                 cached_w ? w_reg[j] : to_float(conv_w[w_row + static_cast<std::size_t>(j)]);
             acc += to_float(sample) * wj;
         }
-        qkv_act[static_cast<std::size_t>(t) * conv_dim + ch] = silu_f(acc);
+        qkv_act[static_cast<std::size_t>(t) * conv_dim + ch] =
+            to_float(from_float<ActT>(silu_f(acc)));
     }
 }
 
@@ -477,8 +476,8 @@ __global__ void gdn_prep_chunk_kernel(const float* __restrict__ qkv_act,
             q_sq += __shfl_xor_sync(0xffffffffU, q_sq, offset);
             k_sq += __shfl_xor_sync(0xffffffffU, k_sq, offset);
         }
-        const float q_inv = q_scale / fmaxf(sqrtf(q_sq), eps);
-        const float k_inv = 1.0f / fmaxf(sqrtf(k_sq), eps);
+        const float q_inv = q_scale * rsqrtf(q_sq + eps);
+        const float k_inv = rsqrtf(k_sq + eps);
 
         const std::size_t dst =
             (static_cast<std::size_t>(h) * seq_len + static_cast<std::size_t>(t)) * head_dim;

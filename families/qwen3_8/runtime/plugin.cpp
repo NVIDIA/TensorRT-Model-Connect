@@ -198,11 +198,18 @@ std::string chat_template(const BundleReader& bundle) {
 ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, int rank,
                      const ModuleCreateOptions& options) {
     const bool parallel = config.tensor_parallel_size == 2;
+    std::string byok_error;
     if (config.prefill_dynamic) {
 #if TRTMC_QWEN3_8_HAS_GDN_KERNELS
-        initialize_gdn_kernels();
+        try {
+            initialize_gdn_kernels();
+        } catch (const std::exception& error) {
+            byok_error = error.what();
+        }
 #endif
     }
+    const std::string byok_hint =
+        byok_error.empty() ? std::string{} : ("; TVM-FFI BYOK GDN kernels: " + byok_error);
     // Legacy engines built with the cuTile GDN plugins refer to them by name; register them if
     // present.
     const bool plugin_loaded = load_native_plugin_library();
@@ -224,8 +231,8 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
         // One read of the plan: a second copy next to it would double the host memory at load.
         const auto plan = require_section(context.reader, "prefill_engine.plan");
         // The engine always uses the GDN plugin, so a missing library is the likely cause.
-        const std::string load_error =
-            "qwen3_8 failed to load the two-profile engine" + native_plugin_hint(plugin_loaded);
+        const std::string load_error = "qwen3_8 failed to load the two-profile engine" +
+                                       native_plugin_hint(plugin_loaded) + byok_hint;
         BackendDualProfileModules modules;
         try {
             modules = context.backend.create_dual_profile_modules(plan.data(), plan.size(), {});
@@ -239,9 +246,13 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
         prefill_module = std::move(modules.prefill);
         decode_profile_module = std::move(modules.decode);
     } else if (config.chunked) {
-        prefill_module =
-            load_engine(context.backend, require_section(context.reader, "prefill_engine.plan"),
-                        "qwen3_8 prefill");
+        try {
+            prefill_module =
+                load_engine(context.backend, require_section(context.reader, "prefill_engine.plan"),
+                            "qwen3_8 prefill");
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string(error.what()) + byok_hint);
+        }
     } else {
         decoder = [&] {
             const auto plan = require_section(
@@ -337,10 +348,15 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
 
     std::unique_ptr<Qwen38PrefillRunner> prefill_runner;
     if (config.prefill_chunk_len > 0) {
-        if (!prefill_module)
-            prefill_module =
-                load_engine(context.backend, require_section(context.reader, "prefill_engine.plan"),
-                            "qwen3_8 prefill");
+        if (!prefill_module) {
+            try {
+                prefill_module = load_engine(context.backend,
+                                             require_section(context.reader, "prefill_engine.plan"),
+                                             "qwen3_8 prefill");
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string(error.what()) + byok_hint);
+            }
+        }
         prefill_runner = std::make_unique<Qwen38PrefillRunner>(
             std::move(prefill_module), *state, config.prefill_chunk_len, config.hidden_size,
             config.vocab_size, stream, config.prefill_dynamic, std::move(decode_profile_module));
