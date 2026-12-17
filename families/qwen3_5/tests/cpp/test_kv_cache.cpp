@@ -120,6 +120,37 @@ void test_advance_stops_at_a_full_cache() {
     cache.advance();
     check(cache.position() == 1, "The cache did not recover after reset");
 }
+
+void test_native_kv_cache_tracks_bounds_without_present_copies() {
+    allocations.clear();
+    const int copies_before = copies;
+    trtmc::Qwen35KvCacheLayout layout;
+    layout.native = true;
+    layout.num_kv_heads = 1;
+    trtmc::Qwen35KvCache cache(1, kRows, kWidth, nullptr, trtmc::DType::kFloat32, {}, layout);
+    check(cache.ok() && cache.is_native(), "Native KV cache initialization failed");
+    check(allocations.size() == 2, "Native KV cache must allocate only cache_k and cache_v");
+
+    trtmc::TensorMap inputs;
+    cache.prepare_step(inputs, 3);
+    check(inputs.count("cache_write_idx") == 1 && inputs.count("kv_len") == 1,
+          "Native prepare_step did not populate cache_write_idx and kv_len");
+    check(*static_cast<const int32_t*>(inputs.at("cache_write_idx").data) == 0,
+          "Expected write index 0");
+    check(*static_cast<const int32_t*>(inputs.at("kv_len").data) == 3, "Expected kv_len 3");
+    cache.advance(3);
+    check(cache.position() == 3, "Native advance(3) did not move position to 3");
+    check(copies == copies_before, "Native KV advance must not issue device copies");
+
+    bool rejected = false;
+    try {
+        cache.advance(3);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected, "Native advance past capacity must fail explicitly");
+    check(cache.position() == 3, "Rejected native advance modified position");
+}
 } // namespace
 
 extern "C" cudaError_t CUDARTAPI cudaMalloc(void** pointer, std::size_t size) {
@@ -153,6 +184,7 @@ extern "C" cudaError_t CUDARTAPI cudaMemsetAsync(void* destination, int value, s
 int main() {
     try {
         test_advance_stops_at_a_full_cache();
+        test_native_kv_cache_tracks_bounds_without_present_copies();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
