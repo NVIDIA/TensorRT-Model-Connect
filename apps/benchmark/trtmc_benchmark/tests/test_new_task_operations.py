@@ -118,3 +118,20 @@ def test_pose_refinement_requests_carry_the_catalog_controls(tmp_path):
     resolved = resolve_task_case("pose_hypothesis_refinement", case, tmp_path)
     assert resolved.operation == "refine_pose"
     assert resolved.request == {"hypothesis_count": 3, "refinement_iterations": 2, "mesh_diameter_meters": 0.18}
+
+def test_conditioned_forecast_consumes_the_declared_covariates(tmp_path):
+    import json
+
+    task = "series_and_covariates_to_point_forecast"
+    request = {"past_values": [0, 2], "observed_mask": [0, 1], "past_time_features": [[1], [2]],
+               "future_time_features": [[3], [4]], "static_categorical_features": [1],
+               "static_real_features": [0.5]}
+    (tmp_path / "series.json").write_text(json.dumps(request))
+    for inputs in (request, {"request_path": "series.json"}):
+        spec = resolve_task_case(task, {"inputs": inputs}, tmp_path)
+        assert spec.operation == "solve"
+        assert spec.request == request
+    with pytest.raises(BenchmarkError):
+        resolve_task_case(task, {"inputs": {"past_values": [1]}}, tmp_path)
+    with pytest.raises(BenchmarkError):
+        resolve_task_case(task, {"inputs": {**request, "request_path": "series.json"}}, tmp_path)

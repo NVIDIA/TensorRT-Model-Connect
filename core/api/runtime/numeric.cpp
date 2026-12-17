@@ -62,6 +62,33 @@ internal::SeriesHistory history(const trtmc_series_request_v1& input) {
         require(value <= 1, "observed mask must contain zero or one");
     return {values, observed};
 }
+internal::SeriesAndCovariatesToPointForecastRequest
+covariate_request(const trtmc_series_covariates_request_v1& input) {
+    const auto aligned = [](const auto* data, std::uint64_t count) {
+        using Element = std::remove_pointer_t<decltype(data)>;
+        require(!count || reinterpret_cast<std::uintptr_t>(data) % alignof(Element) == 0,
+                "unaligned conditioned forecast input");
+    };
+    aligned(input.history.past_values.data, input.history.past_values.count);
+    aligned(input.past_time_features.data, input.past_time_features.count);
+    aligned(input.future_time_features.data, input.future_time_features.count);
+    aligned(input.static_categorical_features.data, input.static_categorical_features.size);
+    aligned(input.static_real_features.data, input.static_real_features.size);
+    const auto series = history(input.history);
+    const auto past = matrix_input(input.past_time_features, true);
+    const auto future = matrix_input(input.future_time_features, true);
+    const auto categorical = checked_span(input.static_categorical_features.data,
+                                          input.static_categorical_features.size);
+    const auto real =
+        checked_span(input.static_real_features.data, input.static_real_features.size);
+    require(past.values.empty() || series.past_values.rows == 0 ||
+                past.rows == series.past_values.rows,
+            "past covariate rows must match the declared history");
+    for (const auto values : {past.values, future.values, real})
+        for (const float value : values)
+            require(std::isfinite(value), "forecast covariates must be finite");
+    return {series, past, future, categorical, real};
+}
 void matching(const internal::FloatMatrixView& required,
               const internal::FloatMatrixView& optional) {
     require(optional.values.empty() ||
@@ -301,6 +328,8 @@ trtmc_status run(trtmc_model* model, const Request* request, const trtmc_config_
         return run<internal::Interface, Store>(                                                    \
             model, input, config, out, error, [](const CRequest& request) { return Conversion; }); \
     }
+TRTMC_NUMERIC_RUN(covariate_point, ISeriesAndCovariatesToPointForecast, PointStorage,
+                  trtmc_series_covariates_request_v1, covariate_request(request))
 TRTMC_NUMERIC_RUN(point, ISeriesToPointForecast, PointStorage, trtmc_series_request_v1,
                   internal::SeriesToPointForecastRequest{history(request)})
 TRTMC_NUMERIC_RUN(quantile, ISeriesToQuantileForecast, QuantileStorage, trtmc_series_request_v1,
@@ -426,6 +455,10 @@ const trtmc_batch_series_to_point_and_quantile_forecast_api_v1
                                  trtmc_point_and_quantile_forecast_view_v1>};
 static_assert(offsetof(trtmc_batch_series_to_point_and_quantile_forecast_api_v1, header) == 0);
 
+const trtmc_series_and_covariates_to_point_forecast_api_v1 covariate_point_api{
+    {1, 0, sizeof(covariate_point_api)},
+    covariate_point,
+    view_result<PointStorage, trtmc_point_forecast_view_v1>};
 const trtmc_series_to_point_forecast_api_v1 point_api{
     {1, 0, sizeof(point_api)}, point, view_result<PointStorage, trtmc_point_forecast_view_v1>};
 const trtmc_series_to_quantile_forecast_api_v1 quantile_api{
@@ -467,6 +500,7 @@ Span<const TaskBinding> numeric_task_bindings() noexcept {
         {internal::IBatchSeriesToPointAndQuantileForecast::kTask, 1, 0,
          &batch_series_to_point_and_quantile_forecast_api.header},
         {internal::ISeriesToPointAndQuantileForecast::kTask, 1, 0, &point_quantile_api.header},
+        {internal::ISeriesAndCovariatesToPointForecast::kTask, 1, 0, &covariate_point_api.header},
         {internal::ISeriesToPointForecast::kTask, 1, 0, &point_api.header},
         {internal::ISeriesToQuantileForecast::kTask, 1, 0, &quantile_api.header},
         {internal::ISeriesToRegressionDistribution::kTask, 1, 0, &regression_api.header},
