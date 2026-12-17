@@ -22,8 +22,10 @@ std::string require_text_section(const BundleReader& bundle, std::string_view na
 }
 
 std::unique_ptr<ITrtModule> load_engine(IBackend& backend, const std::vector<char>& plan,
-                                        const char* label) {
-    auto engine = backend.create_module(plan.data(), plan.size(), {});
+                                        const char* label, bool weight_streaming) {
+    ModuleCreateOptions options;
+    options.weight_streaming = weight_streaming;
+    auto engine = backend.create_module(plan.data(), plan.size(), options);
     if (engine == nullptr || !engine->ok())
         throw std::runtime_error(std::string("deepseek_v2 failed to load ") + label);
     engine->set_timing_label(label);

@@ -66,7 +66,7 @@ def inverse_frequencies(head_dim: int, theta: float, scaling_factor: float = 1.0
 
 
 def tables(seq_len: int, head_dim: int, theta: float,
-           scaling_factor: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+           scaling_factor: float = 1.0, *, linear_factor: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(cos, sin)``, each ``[seq_len, head_dim]``, in float32.
 
     ``freqs = outer(positions, inv_freq)``, then ``cat((freqs, freqs), -1)``
@@ -76,6 +76,10 @@ def tables(seq_len: int, head_dim: int, theta: float,
     different values, so a mix-up is not a build error.
     """
     inv_freq = inverse_frequencies(head_dim, theta, scaling_factor)
+    if not np.isfinite(linear_factor) or linear_factor < 1:
+        raise ValueError("gte linear rotary factor must be finite and at least one")
+    if linear_factor != 1.0:
+        inv_freq = inv_freq / np.float32(linear_factor)
     positions = np.arange(seq_len, dtype=np.float32)
     freqs = np.einsum("i,j->ij", positions, inv_freq).astype(np.float32)
     cos = np.concatenate([np.cos(freqs), np.cos(freqs)], axis=-1).astype(np.float32)

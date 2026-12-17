@@ -1,0 +1,40 @@
+{
+  "name": "longcat-video-avatar-1.6-480p",
+  "hf_id": "meituan-longcat/LongCat-Video-Avatar-1.6",
+  "hf_revision": "acfc628244201fc53fb6fe8a8903c5bac9bdf68f",
+  "hf_dependencies": [
+    {
+      "repo_id": "meituan-longcat/LongCat-Video",
+      "revision": "03b55529b1d1d4045f5fbe14d65c8c6e8116b278"
+    }
+  ],
+  "bundle": "longcat-video-avatar-1.6-480p.bundle",
+  "family": "longcat_video_avatar",
+  "task": "audio_image_text_to_video",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "image_height": 480,
+  "image_width": 832,
+  "video_num_frames": 93,
+  "max_sequence_length": 512,
+  "testcases": [
+    {
+      "name": "longcat-video-avatar-1.6-480p-ai2v",
+      "premerge": true,
+      "image": "data/speaker_portrait.png",
+      "audio": "data/speech_sample.wav",
+      "prompt": "A speaker talking warmly to the camera in soft daylight, natural subtle head motion and synchronized lip movement, steady medium portrait framing.",
+      "seed": 42,
+      "num_steps": 8,
+      "guidance_scale": 1.0,
+      "fps": 25.0,
+      "video_psnr_min_db": 26.0,
+      "video_rmse_max": 0.055,
+      "video_cosine_min": 0.99,
+      "video_motion_cosine_min": 0.45,
+      "video_temporal_delta_cosine_min": 0.10,
+      "video_motion_relative_l2_max": 0.90,
+      "runtime_timeout_s": 7200
+    }
+  ]
+}

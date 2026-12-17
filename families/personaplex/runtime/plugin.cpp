@@ -102,6 +102,8 @@ SpeechConfig parse_config(const BundleReader& bundle, const nlohmann::json& json
 } // namespace trtmc::personaplex_factory
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::ISpeechToSpeechResponse::kTask)
+        throw std::invalid_argument("personaplex requires the speech_to_speech_response task");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("personaplex does not support --kv-cache-size");
     using namespace trtmc;

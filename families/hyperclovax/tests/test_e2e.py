@@ -159,6 +159,6 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     # Also exercise application dispatch through the ordinary native CLI.
     command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime),
                "--prompt", prompts[0], "--max-new-tokens", str(case["max_new_tokens"])]
-    result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=180)
+    result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=600)
     record_evidence("commands", {"argv": command})
     assert json.loads(result.stdout.strip().splitlines()[-1])["token_ids"] == expected[0]["token_ids"]

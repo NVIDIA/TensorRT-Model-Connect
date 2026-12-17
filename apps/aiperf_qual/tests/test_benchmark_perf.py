@@ -126,6 +126,26 @@ def test_offline_rejudge_removes_native_floor_without_changing_scores(tmp_path, 
     assert json.loads((tmp_path / "report.original.json").read_text())["accuracy"] == quality
 
 
+def test_offline_rejudge_preserves_smoke_verdict_on_quality_reports(tmp_path):
+    from trtmc_aiperf_qual.cli import rejudge_reports
+
+    quality = [{"suite": "mmlu-0shot", "source": "absolute", "status": "pass", "samples": 1, "expected_samples": 1}]
+    report = {
+        **capture(tmp_path, [row(0, 40)], [row(0, 20)], quality),
+        "mode": "smoke",
+        "provenance": {},
+        "verdict": {"acc": "pass", "perf": "measured", "lights": {}, "category": "smoke-pass", "failing": []},
+    }
+    (tmp_path / "report.json").write_text(json.dumps(report))
+    (tmp_path / "model.json").write_text(json.dumps({"absolute": [{"suite": "mmlu-0shot"}], "supplementary": []}))
+    rejudge_reports([tmp_path])
+    updated = json.loads((tmp_path / "report.json").read_text())
+    assert updated["mode"] == "smoke"
+    assert updated["verdict"]["acc"] == "pass"
+    assert updated["verdict"]["perf"] == "measured"
+    assert updated["verdict"]["category"] == "smoke-pass"
+
+
 @pytest.mark.parametrize("performance_source", ["quality", None])
 def test_rejudge_decides_an_inconclusive_task_check_on_its_regression(tmp_path, performance_source):
     from trtmc_aiperf_qual.cli import rejudge_reports

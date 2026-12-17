@@ -82,6 +82,12 @@ struct InitialImageTextToVideoRequest {
     ImageInput initial_image;
     std::string prompt;
 };
+struct AudioImageTextToVideoRequest {
+    AudioView audio;
+    ImageInput initial_image;
+    std::string prompt;
+    Span<const float> initial_latents{};
+};
 struct BoundaryFramesTextToVideoRequest {
     ImageInput first_frame;
     ImageInput last_frame;
@@ -393,6 +399,13 @@ class VideoWireInputs {
 
         return {input.initial_image.wire, c_string(input.prompt)};
     }
+    trtmc_audio_image_text_to_video_request_v1 convert(const AudioImageTextToVideoRequest& input) {
+
+        return {c_audio(input.audio),
+                input.initial_image.wire,
+                c_string(input.prompt),
+                {input.initial_latents.data(), input.initial_latents.size()}};
+    }
     trtmc_boundary_frames_text_to_video_request_v1
     convert(const BoundaryFramesTextToVideoRequest& input) {
 
@@ -558,6 +571,13 @@ struct InitialImageTextToVideoTraits {
     using Table = trtmc_initial_image_text_to_video_api_v1;
 };
 
+struct AudioImageTextToVideoTraits {
+    static constexpr std::string_view kTask = TRTMC_TASK_AUDIO_IMAGE_TEXT_TO_VIDEO;
+    using Request = AudioImageTextToVideoRequest;
+    using Result = VideoGenerationResult;
+    using Table = trtmc_audio_image_text_to_video_api_v1;
+};
+
 struct BoundaryFramesTextToVideoTraits {
     static constexpr std::string_view kTask = TRTMC_TASK_BOUNDARY_FRAMES_TEXT_TO_VIDEO;
     using Request = BoundaryFramesTextToVideoRequest;
@@ -689,6 +709,7 @@ struct ReferencesTextToAudioVideoTraits {
 
 using TextToVideo = detail::VideoTask<detail::TextToVideoTraits>;
 using InitialImageTextToVideo = detail::VideoTask<detail::InitialImageTextToVideoTraits>;
+using AudioImageTextToVideo = detail::VideoTask<detail::AudioImageTextToVideoTraits>;
 using BoundaryFramesTextToVideo = detail::VideoTask<detail::BoundaryFramesTextToVideoTraits>;
 using TimedFramesTextToVideo = detail::VideoTask<detail::TimedFramesTextToVideoTraits>;
 using VideoTextToVideoEdit = detail::VideoTask<detail::VideoTextToVideoEditTraits>;

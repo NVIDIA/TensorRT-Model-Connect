@@ -1,0 +1,26 @@
+{
+  "name": "rag-sequence-nq-fp32",
+  "family": "rag",
+  "task": "context_question_answering",
+  "hf_id": "facebook/rag-sequence-nq",
+  "hf_revision": "c0d9c6ceda8a69c78091abb7aa734a97b75b89fd",
+  "bundle": "rag.bundle",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "rag-capital-context",
+      "context": "Paris is the capital of France. Berlin is the capital of Germany.",
+      "question": "What is the capital of France?",
+      "max_new_tokens": 16,
+      "premerge": true
+    },
+    {
+      "name": "rag-birthplace-context",
+      "context": "William Shakespeare was born in Stratford-upon-Avon. He later worked in London.",
+      "question": "Where was William Shakespeare born?",
+      "max_new_tokens": 16,
+      "premerge": true
+    }
+  ]
+}

@@ -2,7 +2,11 @@
 title: Cosmos3-Edge reasoning
 ---
 
+import Link from '@docusaurus/Link';
+
 # Cosmos3-Edge reasoning
+
+<Link to="/models-recipes/model-recipes/families/cosmos3-edge">Cosmos3-Edge model reference</Link>
 
 An installed Model Connect wheel uses its own native Edge SDK, not a
 different SDK on `CMAKE_PREFIX_PATH`. To switch releases, use a matching
@@ -16,8 +20,7 @@ The family owns optional Edge-LLM offload and a native TensorRT Python-graph /
 Model Connect C++ fallback without ONNX. Compatible wheel-installed Python tools
 and source-installed tools use the same native SDK discovery contract.
 
-Configure MC with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.0 SDK.
-During migration, add `TRTMC_EDGELLM_RELEASE=0.12.1` to select the patch.
+Configure MC with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.1 SDK.
 Build on the target GPU and use a runtime built for the same SDK patch:
 
 ```sh

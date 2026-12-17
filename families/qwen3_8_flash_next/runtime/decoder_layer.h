@@ -27,6 +27,7 @@ struct LayerOutput {
 // states together only after success, or discard them on failure/cancellation.
 LayerOutput run_decoder_layer(ITrtModule& layer, ITrtModule& expert, ITrtModule& combine,
                               const TensorMap& inputs,
-                              const std::function<std::vector<char>(std::int32_t)>& load_expert);
+                              const std::function<std::vector<char>(std::int32_t)>& load_expert,
+                              ExpertFormat format = ExpertFormat::kTargetNvfp4);
 
 } // namespace trtmc::qwen3_8_flash_next

@@ -100,6 +100,7 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
          {CommandKind::kEmbed,
           {"--text", "--token-ids", "--image", "--title", "--body", "--role"}}},
         {"retrieve-embeddings", {CommandKind::kRetrieveEmbeddings, {"--query", "--image"}}},
+        {"embed-av", {CommandKind::kEmbedAudioVideo, {"--text", "--audio", "--frame"}}},
         {"rerank", {CommandKind::kRerank, {"--query", "--document", "--image", "--documents"}}},
         {"classify", {CommandKind::kClassify, {"--image", "--audio"}}},
         {"classify-video", {CommandKind::kClassifyVideo, {"--frame"}}},
@@ -162,8 +163,9 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
            "--num-steps", "--guidance-scale", "--cfg-scale"}}},
         {"generate-video",
          {CommandKind::kGenerateVideo,
-          {"--prompt", "--image", "--output", "--negative-prompt", "--height", "--width",
-           "--num-steps", "--seed", "--guidance-scale", "--cfg-scale", "--initial-latents-raw"}}},
+          {"--prompt", "--image", "--audio", "--output", "--negative-prompt", "--height", "--width",
+           "--num-frames", "--num-steps", "--seed", "--guidance-scale", "--cfg-scale",
+           "--initial-latents-raw"}}},
         {"solve", {CommandKind::kSolve, {"--branch", "--trunk"}}},
         {"forecast", {CommandKind::kForecast, {"--input", "--mask", "--frequency"}}},
         {"forecast-conditioned", {CommandKind::kForecastConditioned, {"--input"}}},
@@ -301,7 +303,7 @@ std::int32_t checked_count(std::size_t count, const std::string& field) {
     return static_cast<std::int32_t>(count);
 }
 
-std::vector<float> read_float32_file(const std::string& path) {
+std::vector<float> read_float32_file(const std::string& path, std::uint64_t max_bytes) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input)
         throw std::runtime_error("unable to open float32 file: " + path);
@@ -309,6 +311,8 @@ std::vector<float> read_float32_file(const std::string& path) {
     if (end <= 0)
         throw std::runtime_error("float32 file is empty: " + path);
     const auto bytes = static_cast<std::uint64_t>(end);
+    if (max_bytes > 0 && bytes > max_bytes)
+        throw std::invalid_argument("float32 file exceeds the input size limit: " + path);
     if (bytes % sizeof(float) != 0)
         throw std::runtime_error("float32 file size is not a multiple of 4 bytes: " + path);
     if (bytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
@@ -565,8 +569,14 @@ ImageGenerationConfig image_config(const Command& command) {
     config.seed = int_option(command, "--seed", -1);
     config.guidance_scale = float_option(command, "--guidance-scale", -1.0F);
     config.cfg_scale = float_option(command, "--cfg-scale", -1.0F);
-    if (has_option(command, "--initial-latents-raw"))
-        config.initial_latents = read_float32_file(command.options.at("--initial-latents-raw"));
+    if (has_option(command, "--initial-latents-raw")) {
+        const std::uint64_t max_bytes = (command.kind == CommandKind::kGenerateVideo ||
+                                         command.kind == CommandKind::kGenerateWorld)
+                                            ? (256ULL * 1024ULL * 1024ULL)
+                                            : 0ULL;
+        config.initial_latents =
+            read_float32_file(command.options.at("--initial-latents-raw"), max_bytes);
+    }
     if (has_option(command, "--guidance-scale") && config.guidance_scale < 0.0F)
         throw std::invalid_argument("--guidance-scale must be non-negative");
     if (has_option(command, "--cfg-scale") && config.cfg_scale < 0.0F)
@@ -742,9 +752,13 @@ int dispatch_run(const Command& command, ITask& task, std::ostream& output) {
     }
     if (!has_option(command, "--image")) {
         auto& interface = require_interface<ITextGeneration>(task);
-        config.max_new_tokens =
-            int_option(command, "--max-new-tokens", interface.default_max_new_tokens(), 1);
-        write_json(output, text_json(interface.generate(prompt, config)));
+        if (has_option(command, "--max-new-tokens")) {
+            config.max_new_tokens = int_option(command, "--max-new-tokens", 1, 1);
+            write_json(output, text_json(interface.generate(prompt, config)));
+        } else {
+            config.max_new_tokens = interface.default_max_new_tokens();
+            write_json(output, text_json(interface.generate_with_default_limit(prompt, config)));
+        }
         return EXIT_SUCCESS;
     }
     const io::LoadedImage image = read_image(require_option(command, "--image"));
@@ -919,6 +933,46 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         write_json(
             output,
             {{"data", result.data}, {"num_vectors", result.num_vectors}, {"dim", result.dim}});
+        return EXIT_SUCCESS;
+    }
+    case CommandKind::kEmbedAudioVideo: {
+        auto& embedding = require_interface<IAudioVideoTextEmbedding>(task);
+        const bool text_mode = has_option(command, "--text");
+        const bool media_mode = has_option(command, "--audio") || !command.frames.empty();
+        if (text_mode == media_mode)
+            throw std::invalid_argument(
+                "embed-av requires --text or paired --audio and --frame inputs");
+        if (text_mode) {
+            write_json(output,
+                       embedding_json(embedding.embed_text(require_option(command, "--text"))));
+            return EXIT_SUCCESS;
+        }
+        if (!has_option(command, "--audio") || command.frames.empty())
+            throw std::invalid_argument("embed-av requires --audio and at least one --frame");
+        constexpr std::uint64_t kMaxMediaWavBytes = 16 * 1024 * 1024;
+        const auto profile = embedding.audio_profile();
+        const auto audio = io::read_wav_interleaved(require_option(command, "--audio"),
+                                                    kMaxMediaWavBytes, profile.sample_count);
+        if (audio.channels != 1)
+            throw std::invalid_argument("embed-av requires mono audio");
+        if (profile.sample_count && audio.samples.size() != profile.sample_count)
+            throw std::invalid_argument("embed-av requires " +
+                                        std::to_string(profile.sample_count) + " audio samples");
+        if (profile.sample_rate && audio.sample_rate != profile.sample_rate)
+            throw std::invalid_argument("embed-av requires audio at " +
+                                        std::to_string(profile.sample_rate) + " Hz");
+        std::vector<io::LoadedImage> images;
+        images.reserve(command.frames.size());
+        for (const auto& path : command.frames)
+            images.push_back(read_image(path));
+        std::vector<VideoFrameView> frames;
+        frames.reserve(images.size());
+        for (const auto& image : images)
+            frames.push_back({image.pixels.data(), image.pixels.size(), image.height, image.width,
+                              VideoFrameFormat::kRgbFloat32});
+        write_json(output, embedding_json(embedding.embed_audio_video(
+                               {audio.samples.data(), audio.samples.size()}, audio.sample_rate,
+                               {frames.data(), frames.size()})));
         return EXIT_SUCCESS;
     }
     case CommandKind::kRerank: {
@@ -1699,6 +1753,14 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         return EXIT_SUCCESS;
     }
     case CommandKind::kGenerateVideo: {
+        if (has_option(command, "--audio")) {
+            throw std::invalid_argument(
+                "--audio requires an audio_image_text_to_video Task bundle");
+        }
+        if (has_option(command, "--num-frames")) {
+            throw std::invalid_argument(
+                "--num-frames is not supported on the legacy generate-video route");
+        }
         const std::string directory = require_option(command, "--output");
         write_json(output, write_video(generate_image(command, task), directory));
         return EXIT_SUCCESS;
@@ -2016,7 +2078,7 @@ void print_usage(std::ostream& output) {
               "  run, encode, encode-document, embed, rerank, classify, detect, layout, "
               "extract-features,\n"
               "  classify-video, extract-audio-features, retrieve-embeddings, detect-keypoints,\n"
-              "  predict-structure, disparity, depth, geometry,\n"
+              "  embed-av, predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
               "  segment-prompted, describe-video, video-segment, generate-audio, transcribe,\n"
               "  encode-audio, decode-audio,\n"

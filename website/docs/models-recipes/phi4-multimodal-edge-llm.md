@@ -2,7 +2,11 @@
 title: Phi4 Multimodal with Edge-LLM
 ---
 
+import Link from '@docusaurus/Link';
+
 # Phi4 Multimodal with Edge-LLM
+
+<Link to="/models-recipes/model-recipes/families/phi4-multimodal">Phi-4 Multimodal model reference</Link>
 
 An installed Model Connect wheel uses its own native Edge SDK, not a
 different SDK on `CMAKE_PREFIX_PATH`. To switch releases, use a matching
@@ -10,8 +14,7 @@ wheel or a standalone Model Connect builder and runner together.
 
 ## Edge 0.12: original vision checkpoint
 
-Build MC with `TRTMC_ENABLE_EDGELLM=ON`. The default SDK is 0.12.0 during migration;
-add `TRTMC_EDGELLM_RELEASE=0.12.1` to select the patch. The Python builder and
+Build MC with `TRTMC_ENABLE_EDGELLM=ON`. The default SDK is 0.12.1. The Python builder and
 the C++ runtime must match the selected SDK. Bundles from another patch are
 rejected; switching SDKs requires rebuilding the bundle.
 For `microsoft/Phi-4-multimodal-instruct`, the family command is:

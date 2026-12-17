@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "trtmc/audio.hpp"
 #include "trtmc/core.hpp"
 #include "trtmc/features.h"
 #include "trtmc/image.hpp"
@@ -118,6 +119,9 @@ struct ImageToPooledFeaturesRequest {
 };
 struct ImageToEmbeddingRequest {
     ImageInput image;
+};
+struct AudioToSpeakerEmbeddingRequest {
+    AudioView audio;
 };
 struct ImageTextToEmbeddingRequest {
     ImageInput image;
@@ -607,6 +611,10 @@ feature_request(const ImageToPooledFeaturesRequest& input) {
 inline trtmc_image_to_embedding_request_v1 feature_request(const ImageToEmbeddingRequest& input) {
     return {input.image.wire};
 }
+inline trtmc_audio_to_speaker_embedding_request_v1
+feature_request(const AudioToSpeakerEmbeddingRequest& input) {
+    return {c_audio(input.audio)};
+}
 inline trtmc_image_text_to_embedding_request_v1
 feature_request(const ImageTextToEmbeddingRequest& input) {
     return {input.image.wire, c_string(input.text)};
@@ -777,6 +785,12 @@ struct ImageToEmbeddingTraits {
     using Result = SemanticEmbeddingResult;
     using Table = trtmc_image_to_embedding_api_v1;
 };
+struct AudioToSpeakerEmbeddingTraits {
+    static constexpr std::string_view kTask = TRTMC_TASK_AUDIO_TO_SPEAKER_EMBEDDING;
+    using Request = AudioToSpeakerEmbeddingRequest;
+    using Result = SemanticEmbeddingResult;
+    using Table = trtmc_audio_to_speaker_embedding_api_v1;
+};
 struct ImageTextToEmbeddingTraits {
     static constexpr std::string_view kTask = TRTMC_TASK_IMAGE_TEXT_TO_EMBEDDING;
     using Request = ImageTextToEmbeddingRequest;
@@ -842,6 +856,7 @@ using ImageToTokenFeatures = detail::FeatureTask<detail::ImageToTokenFeaturesTra
 using ImageToSpatialFeatures = detail::FeatureTask<detail::ImageToSpatialFeaturesTraits>;
 using ImageToPooledFeatures = detail::FeatureTask<detail::ImageToPooledFeaturesTraits>;
 using ImageToEmbedding = detail::FeatureTask<detail::ImageToEmbeddingTraits>;
+using AudioToSpeakerEmbedding = detail::FeatureTask<detail::AudioToSpeakerEmbeddingTraits>;
 using ImageTextToEmbedding = detail::FeatureTask<detail::ImageTextToEmbeddingTraits>;
 using PointsToEmbedding = detail::FeatureTask<detail::PointsToEmbeddingTraits>;
 using TextPairToRelevance = detail::FeatureTask<detail::TextPairToRelevanceTraits>;

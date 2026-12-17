@@ -2,75 +2,32 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-
 import React from 'react';
+import useBrokenLinks from '@docusaurus/useBrokenLinks';
 import Link from '@docusaurus/Link';
 import Layout from '@theme/Layout';
-import {usePluginData} from '@docusaurus/useGlobalData';
 import RecipePageLayout from './RecipePageLayout';
+import {byFamily, bySlug, homePath} from './data';
 
-function parallelLabel(profile) {
-  if (profile.parallelMode === 'single_device') return 'single device';
-  return `${profile.parallelMode === 'tensor_parallel' ? 'TP' : 'CP'}${profile.parallelSize}`;
-}
-
-export default function ModelFamilyRecipePage({familySlug}) {
-  const {familyRecipes, taskRecipes} = usePluginData('model-support-inventory');
-  const family = familyRecipes.find((candidate) => candidate.slug === familySlug);
-  if (!family) {
+export default function FamilyPage({familySlug}) {
+  const family = bySlug.get(familySlug) || familySlug;
+  const {collectAnchor} = useBrokenLinks();
+  const profiles = byFamily.get(family);
+  if (!profiles?.length) {
     return (
-      <Layout title="Model family not found">
-        <main className="container margin-vert--lg"><h1>Model family not found</h1></main>
+      <Layout title={family + ' model recipes'}>
+        <main className="container margin-vert--lg">
+          <h1>{family}</h1>
+          <p>This family has no published recipes yet.</p>
+          <Link to={homePath}>Browse available models</Link>
+        </main>
       </Layout>
     );
   }
-  const taskBySlug = new Map(taskRecipes.map((task) => [task.slug, task]));
-  return (
-    <RecipePageLayout
-      title={`${family.family} model recipes`}
-      description={`Family-owned recipes for ${family.family}.`}
-    >
-      <article>
-        <p><Link to="/models-recipes/model-recipes">← All model recipe tasks</Link></p>
-        <h1><code>{family.family}</code></h1>
-        <p>
-          This directory owns its Python builder, native runtime DSO, bundle section semantics,
-          and tests. It has no source dependency on another family.
-        </p>
-        <h2>Task interfaces</h2>
-        <ul>
-          {family.taskSlugs.map((slug) => (
-            <li key={slug}>
-              <Link to={`/models-recipes/model-recipes/tasks/${slug}`}>
-                {taskBySlug.get(slug)?.label || slug}
-              </Link>
-            </li>
-          ))}
-        </ul>
-        <h2>Owned recipes</h2>
-        <table>
-          <thead>
-            <tr>
-              <th>Recipe</th>
-              <th>Checkpoint</th>
-              <th>Task interfaces (primary first)</th>
-              <th>Build</th>
-              <th>Manifest</th>
-            </tr>
-          </thead>
-          <tbody>
-            {family.profiles.map((profile) => (
-              <tr key={profile.sourcePath}>
-                <td><code>{profile.profile}</code></td>
-                <td><code>{profile.hfId}</code></td>
-                <td>{profile.tasks.map((task) => <div key={task}><code>{task}</code></div>)}</td>
-                <td>{profile.precision}; {parallelLabel(profile)}</td>
-                <td><code>{profile.sourcePath}</code></td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </article>
-    </RecipePageLayout>
-  );
+  for (const recipe of profiles) {
+    collectAnchor('recipe-' + recipe.name);
+    for (const task of recipe.interfaces) collectAnchor('api-' + task);
+  }
+  for (const id of ['apis', 'recipes', 'parameters', 'commands']) collectAnchor(id);
+  return <RecipePageLayout title={family + ' model recipes'} family={family} />;
 }

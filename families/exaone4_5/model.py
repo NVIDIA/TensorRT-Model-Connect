@@ -152,6 +152,8 @@ def build(request, writer):
         raise ValueError("EXAONE 4.5 requires native BF16 weights")
     if request.dynamic_kv_cache:
         raise NotImplementedError("exaone4_5 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("exaone4_5 does not support max_prefill_tokens")
     for name, value in (
         ("image_height", request.image_height),
         ("image_width", request.image_width),

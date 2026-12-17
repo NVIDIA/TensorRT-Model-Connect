@@ -17,6 +17,9 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
             throw std::runtime_error(std::string("dia missing ") + name);
         return context.reader.read_section(name);
     };
+    const auto& primary = context.reader.info().task;
+    if (primary != "audio_generation" && primary != trtmc::internal::ITextToSpeech::kTask)
+        throw std::invalid_argument("dia requires a speech synthesis bundle");
     const auto bytes = section("runtime.json");
     const auto j = nlohmann::json::parse(bytes.begin(), bytes.end());
     if (j.at("schema_version") != 1 || j.at("text_capacity") != 256 ||
@@ -32,5 +35,5 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     return new trtmc::dia::Pipeline(
         context.backend.create_module(encoder.data(), encoder.size(), {}),
         context.backend.create_module(decoder.data(), decoder.size(), {}),
-        context.backend.create_module(codec.data(), codec.size(), {}));
+        context.backend.create_module(codec.data(), codec.size(), {}), primary);
 }

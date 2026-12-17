@@ -1,0 +1,9 @@
+# ColUltraVBERT
+
+`athrael-soju/ColUltraVBERT` supplies image-document relevance through `text_image_to_relevance`. The FP32 TensorRT path includes SigLIP, the normalized pixel-shuffle connector, all 24 UltraBERT layers with their distinct full/sliding attention and rotary positions, the 768-dimensional Dense head, token normalization, and native MaxSim scoring.
+
+The initial profile accepts one square UInt8 RGB document with side 1–4096 and one ASCII query of at most 8192 input bytes and 512 processed tokens. The publisher’s tile cap selects 2560 pixels for square images: 25 local tiles and one global tile, each 512 pixels. All 1734 document tokens and ten query augmentation tokens participate in scoring. Image placeholders in query text are rejected. The output is one floating-point relevance score obtained by summing the maximum token similarity for each query token.
+
+Build with `trtmc build CHECKPOINT --family colultravbert --task text_image_to_relevance --precision fp32 --output model.bundle`. Install `requirements.txt` for build and reference dependencies. Production inference uses the family DSO and public SDK.
+
+Configure a native build with `cmake -S . -B BUILD_DIR -DTRTMC_BUILD_TESTS=ON`, then run `cmake --build BUILD_DIR --target test_colultravbert_sdk_cpp trtmc_model_colultravbert trtmc_backend_trt`. Set `TRTMC_NATIVE_BUILD_DIR` to the directory containing the test executable and `TRTMC_RUNTIME_ROOT` to the directory containing both `libtrtmc_model_colultravbert.so` and `libtrtmc_backend_trt.so`. Cache checkpoint revision `486d2f2f1cf9b1cb23b250b0a04dc43a38971e80` in the Hugging Face cache. If you set `TRTMC_COLULTRAVBERT_MODEL_DIR`, use that cached snapshot. Run `pytest families/colultravbert/tests --e2e-model colultravbert`. The pinned SentenceTransformers reference uses the publisher’s audited configuration, model, and processor code. The tests compare two document and query pairs and every preprocessed image pixel.

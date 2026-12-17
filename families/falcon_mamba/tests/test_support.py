@@ -10,6 +10,6 @@ def test_distinct_falcon_mamba_owner():
         "architectures": ["FalconMambaForCausalLM"]}, model_index={})
     family, support = resolve_family(metadata)
     assert family == "falcon_mamba"
-    assert support.default_task == "text_generation"
+    assert support.default_task == "text_continuation"
     assert support.default_precision == "fp32"
     assert describe(ModelMetadata(config={"model_type": "mamba"}, model_index={})) is None

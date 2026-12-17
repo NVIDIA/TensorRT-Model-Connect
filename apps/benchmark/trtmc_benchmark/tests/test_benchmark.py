@@ -343,6 +343,20 @@ def test_semantic_speech_limit_alias_preserves_value_and_rejects_duplicate(tmp_p
         resolve_task_case("speech_to_speech_response", {**case, "max_new_tokens": 5}, tmp_path)
 
 
+def test_semantic_speech_response_preserves_listen_tail_without_legacy_seed(tmp_path: Path) -> None:
+    (tmp_path / "input.wav").write_bytes(b"fixture")
+    result = resolve_task_case(
+        "speech_to_speech_response",
+        {"inputs": {"audio": "input.wav"}, "max_new_tokens": 300, "tail_frames": 125},
+        tmp_path,
+    )
+    assert result.request == {
+        "audio_path": str(tmp_path / "input.wav"),
+        "max_new_tokens": 300,
+        "tail_frames": 125,
+    }
+
+
 def test_semantic_vlm_benchmark_keeps_image_and_rejects_bad_config(tmp_path: Path) -> None:
     image = tmp_path / "image.ppm"
     image.write_bytes(b"P6\n1 1\n255\nabc")

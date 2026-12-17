@@ -351,6 +351,51 @@ def test_task_sdk_migrations_keep_their_tasks_qualification():
     assert rerank["performance"]["output_grader"] == "parity_scores"
 
 
+def test_speech_to_speech_response_uses_generic_task_defaults():
+    import yaml
+
+    from trtmc_aiperf_qual.config import CONFIG_ROOT
+
+    tasks = yaml.safe_load((CONFIG_ROOT / "tasks.yaml").read_text())["tasks"]
+    response = tasks["speech_to_speech_response"]
+    assert "absolute" not in response
+    assert response["performance"]["output_grader"] == "parity_audio"
+
+
+def test_personaplex_profiles_enable_response_parity_with_the_same_gate():
+    from trtmc_aiperf_qual.models import resolve_model
+
+    environment = _environment()
+    base = resolve_model("personaplex-7b", environment)
+    fp8 = resolve_model("personaplex-7b-fp8", environment)
+    assert base["task"] == fp8["task"] == "speech_to_speech_response"
+    base_parity = next(
+        item for item in base["absolute"] if item["suite"] == "speech-response-parity"
+    )
+    fp8_parity = next(
+        item for item in fp8["absolute"] if item["suite"] == "speech-response-parity"
+    )
+
+    assert base_parity["metric"] == fp8_parity["metric"] == "audio_parity"
+    assert base_parity["suite_definition"]["request"] == fp8_parity["suite_definition"]["request"] == {
+        "max_new_tokens": 300,
+        "tail_frames": 125,
+    }
+    assert base_parity["suite_definition"]["suite"] == "librispeech-test-clean-speech-20"
+    assert fp8_parity["suite_definition"] == base_parity["suite_definition"]
+    assert (
+        base_parity["gate"]
+        == fp8_parity["gate"]
+        == {
+            "min_duration_ratio": 0.8,
+            "max_duration_ratio": 1.2,
+            "min_rms_ratio": 0.5,
+            "max_rms_ratio": 2.0,
+            "max_log_spectral_distance": 3.0,
+        }
+    )
+
+
 def test_image_to_boxes_keeps_coco_without_the_threshold_its_tasks_do_not_declare():
     """The Task SDK detection families fix their score threshold in the bundle and reject a score_threshold config
     (422): image_to_boxes keeps COCO mAP and the box parity, and no longer sends the suite's threshold."""

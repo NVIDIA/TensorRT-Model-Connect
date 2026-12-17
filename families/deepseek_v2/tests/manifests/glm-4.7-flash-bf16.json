@@ -1,0 +1,22 @@
+{
+  "name": "glm-4.7-flash-bf16",
+  "hf_id": "zai-org/GLM-4.7-Flash",
+  "hf_revision": "7dd20894a642a0aa287e9827cb1a1f7f91386b67",
+  "bundle": "glm-4.7-flash-bf16.bundle",
+  "family": "deepseek_v2",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "trust_remote_code": false,
+  "max_sequence_length": 32,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "glm-4.7-flash-bf16-continuation",
+      "premerge": true,
+      "prompt": "The capital of France is",
+      "max_new_tokens": 8,
+      "expected_prompt_token_ids": [785, 6722, 315, 9621, 374],
+      "expected_continuation_token_ids": [12089, 13, 576, 6722, 315, 279, 3639, 15060]
+    }
+  ]
+}

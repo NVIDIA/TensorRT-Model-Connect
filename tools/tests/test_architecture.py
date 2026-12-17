@@ -525,6 +525,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "tools/__init__.py",
         "tools/brev_exec.py",
         "tools/check_cyclomatic_complexity.py",
+        "tools/checkpoint_overrides.py",
         "tools/community_ci.py",
         "tools/community_gpu_ci.py",
         "tools/e2e_evidence.py",
@@ -535,6 +536,7 @@ def test_shared_python_and_native_trees_are_closed_minimal_sets() -> None:
         "tools/nightly_waive_list.json",
         "tools/model_benchmark.py",
         "tools/pr_metadata.py",
+        "tools/staged_hf_dependencies.py",
         "tools/test_impact.py",
         "tools/variant_coverage.py",
         "tools/ci/__init__.py",
@@ -1073,7 +1075,7 @@ def test_dependency_declarations_are_thin_and_family_owned() -> None:
         "serve",
         "test",
     }
-    assert 'edgellm = ["tensorrt-edgellm==0.12.0"]' in optional
+    assert 'edgellm = ["tensorrt-edgellm==0.12.1"]' in optional
 
     requirements = sorted(FAMILIES.glob("*/requirements.txt")) + sorted(
         FAMILIES.glob("*/tests/requirements.txt")

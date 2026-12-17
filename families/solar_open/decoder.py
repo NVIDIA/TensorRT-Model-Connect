@@ -100,26 +100,33 @@ def moe(g, x, p, c, debug=False):
         g.output(weights, "expert_weights")
 
     def expert_weights(name):
-        return g.constant(np.stack([
-            g.weight(p + f".experts.{i}.{name}.weight", ml_dtypes.bfloat16)
-            for i in range(experts)
-        ]))
+        return g.constant(
+            np.stack(
+                [
+                    g.weight(p + f".experts.{i}.{name}.weight", ml_dtypes.bfloat16)
+                    for i in range(experts)
+                ]
+            )
+        )
 
     gate_weights = expert_weights("gate_proj")
     up_weights = expert_weights("up_proj")
     down_weights = expert_weights("down_proj")
-    features = g.reshape(flat, (-1, 1, 1, hidden))
+    features = g.reshape(flat, (-1, 1, hidden))
     projections = []
     # Gather one expert slot per token. At 72 tokens the combined gather for
-    # all eight slots exceeds TensorRT's per-tensor element limit.
+    # all eight slots exceeds TensorRT's per-tensor element limit. Keep the
+    # per-slot matmuls 3D (-1, 1, H) x (-1, out, in)^T so Myelin does not
+    # misclassify the dynamic-shape MoE subgraph as 4D attention (NVBug 7227495).
     for slot in range(topk):
-        selected = g.take(indices, [slot], 1)
+        selected = g.reshape(g.take(indices, [slot], 1), (-1,))
         gate = g.n.add_gather(gate_weights, selected, 0).get_output(0)
         up = g.n.add_gather(up_weights, selected, 0).get_output(0)
         down = g.n.add_gather(down_weights, selected, 0).get_output(0)
-        activated = g.mul(g.silu(g.matmul(features, gate, transpose=True)),
-                          g.matmul(features, up, transpose=True))
-        projections.append(g.matmul(activated, down, transpose=True))
+        activated = g.mul(
+            g.silu(g.matmul(features, gate, transpose=True)), g.matmul(features, up, transpose=True)
+        )
+        projections.append(g.reshape(g.matmul(activated, down, transpose=True), (-1, 1, 1, hidden)))
     value = projections[0] if len(projections) == 1 else g.cat(projections, 1)
     # The selected original grouped backend multiplies and reduces in FP32.
     value = g.mul(g.cast(value, trt.float32), g.reshape(weights, (-1, topk, 1, 1)))

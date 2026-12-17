@@ -1,0 +1,8 @@
+{
+  "illustration": "ocr",
+  "run": [
+    "Extract printed text",
+    "--image page.png --prompt \"Extract all text from the image.\"",
+    "Provide a page image for text extraction."
+  ]
+}

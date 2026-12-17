@@ -19,6 +19,28 @@
 // The last chunk of a prompt may be partial (n < chunk_len()). The engine
 // takes valid_len=n and keeps padding rows from touching the recurrent state,
 // so no special handling is needed here beyond passing n.
+//
+// With a native KV cache (Qwen38KvCacheLayout, runtime.json kv_native) the engine writes the K/V
+// rows into the cache itself and reads only the filled rows: the runner passes cache_write_idx (the
+// position) and kv_len (position + rows) instead of an attention mask, binds only the cache
+// inputs (the cache outputs alias them), keeps no K/V scratch, and only moves the cache position
+// afterwards.
+//
+// A dynamic engine whose cache_k/cache_v inputs are dynamic too takes only the filled rows of
+// the cache: each call binds them with shape (position, kv_dim) on the same buffers, and the
+// attention mask is (rows, position + rows), so attention covers the filled positions plus the
+// new rows, not the whole cache capacity.
+//
+// `decode_module` is a second context of the same engine, set to its one-token optimization profile
+// (decoder_engine_layout "dual_profile"): a call of one row runs on it, every other call on
+// `module`.
+// Both bind the same state buffers.
+//
+// A dynamic engine (`dynamic` constructor flag) takes any row count
+// 1 <= n <= chunk_len() directly: token_ids/position_id/attention_mask are
+// shaped for n rows, there are no padding rows, and chunk_len() is only the
+// largest call. A prompt longer than chunk_len() is still fed in chunks of
+// chunk_len() plus a shorter last chunk, as for a static engine.
 
 #include "families/qwen3_8/runtime/hybrid_state.h"
 #include "trtmc/runtime/trt_module.h"
@@ -33,7 +55,8 @@ class Qwen38PrefillRunner {
   public:
     Qwen38PrefillRunner(std::unique_ptr<ITrtModule> module, Qwen38HybridState& state,
                         int32_t chunk_len, int32_t hidden_size, int32_t vocab_size,
-                        cudaStream_t stream);
+                        cudaStream_t stream, bool dynamic = false,
+                        std::unique_ptr<ITrtModule> decode_module = nullptr);
 
     // Bind the shared state's buffers and this runner's scratch to the engine.
     // Call once per generation, after the state is reset. Does not touch the
@@ -41,6 +64,7 @@ class Qwen38PrefillRunner {
     void bind_state();
 
     int32_t chunk_len() const { return chunk_len_; }
+    bool dynamic() const { return dynamic_; }
 
     // True if a chunk of n tokens still fits in the KV cache.
     bool fits(int32_t n) const;
@@ -54,11 +78,15 @@ class Qwen38PrefillRunner {
 
   private:
     std::unique_ptr<ITrtModule> module_;
+    std::unique_ptr<ITrtModule> decode_module_; // one-token profile; null without one
     Qwen38HybridState& state_;
     cudaStream_t stream_;
     int32_t chunk_len_;
     int32_t hidden_size_;
     int32_t vocab_size_;
+    bool dynamic_;
+    bool dynamic_cache_{false}; // cache_k/cache_v are bound with the filled length each call
+    bool native_{false};        // the KV cache is updated in place by the engine
 
     std::vector<DeviceTensor> present_k_;
     std::vector<DeviceTensor> present_v_;
@@ -67,8 +95,11 @@ class Qwen38PrefillRunner {
     std::vector<int32_t> positions_buf_;
     std::vector<float> mask_buf_;
     void* logits_ptr_{nullptr};
+    void* decode_logits_ptr_{nullptr};
     void* hidden_ptr_{nullptr};
     bool bound_{false};
+
+    void bind_module_state(ITrtModule& module);
 };
 
 } // namespace trtmc

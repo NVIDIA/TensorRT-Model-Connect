@@ -173,11 +173,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("idefics2 does not support dynamic_kv_cache")
     if (
-        request.task != "vision_language_generation"
+        request.task not in {"images_text_to_text", "vision_language_generation"}
         or request.backend not in {"trt", "trt_rtx"}
         or request.precision != "fp32"
     ):
-        raise ValueError("idefics2 supports FP32 vision_language_generation on TensorRT")
+        raise ValueError("idefics2 supports the FP32 image-conditioned generation profile on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -191,6 +191,8 @@ def build(request, writer):
         or request.video_num_frames is not None
     ):
         raise ValueError("idefics2 does not support quantization, mixed precision, MTP or video")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("idefics2 does not support max_prefill_tokens")
     if request.image_height not in {None, 378} or request.image_width not in {None, 378}:
         raise ValueError("idefics2 builds the published 378x378 crop profile")
     if request.max_sequence_length not in {None, 512}:

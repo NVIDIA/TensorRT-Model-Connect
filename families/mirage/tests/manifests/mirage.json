@@ -1,0 +1,30 @@
+{
+  "name": "mirage-fp32",
+  "hf_id": "Cactus-Compute/mirage",
+  "hf_revision": "3d03cee88c0acbe4e71b94b567ab14e6e55f40c9",
+  "bundle": "mirage-fp32.bundle",
+  "family": "mirage",
+  "task": "images_text_to_text",
+  "precision": "fp32",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "mirage-fp32",
+      "premerge": true,
+      "test_images": [
+        "data/test_img.jpeg",
+        "data/park-sign.png"
+      ],
+      "limited": {
+        "test_image": "data/test_img.jpeg",
+        "max_new_tokens": 16
+      },
+      "multilingual": {
+        "test_image": "data/test_img.jpeg",
+        "language": "de",
+        "max_new_tokens": 24
+      }
+    }
+  ]
+}

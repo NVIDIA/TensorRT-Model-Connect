@@ -15,6 +15,7 @@
 // =============================================================================
 
 #include "families/personaplex/runtime/speech_delay_cache.h"
+#include "families/personaplex/runtime/speech_generation_policy.h"
 #include "families/personaplex/runtime/speech_mimi_encode_plan.h"
 #include "families/personaplex/runtime/speech_waveform_postprocess.h"
 
@@ -178,6 +179,87 @@ void test_mimi_encode_plan_keeps_only_the_causal_input_prefix() {
     check(oversized.valid_frames == 0, "Mimi oversized input exposes no encoded frames");
 }
 
+void test_mimi_reply_window_plan_checks_capacity_before_allocation() {
+    const auto exact = trtmc::build_mimi_reply_window_plan(960, 1023, 960, 1920, 512);
+    check(exact.input_fits, "Mimi reply padding fits exact preprocessing capacity");
+    check(exact.padded_samples == 983040, "Mimi reply plan records padded sample count");
+
+    const auto oversized = trtmc::build_mimi_reply_window_plan(960, 1024, 960, 1920, 512);
+    check(!oversized.input_fits, "Mimi reply padding beyond preprocessing capacity is rejected");
+    check(oversized.padded_samples == 0, "oversized Mimi reply plan exposes no allocation size");
+
+    const auto invalid = trtmc::build_mimi_reply_window_plan(1000, 1, 0, 1920, 512);
+    check(!invalid.input_fits, "Mimi reply plan rejects an invalid frame size");
+
+    const auto int32_overflow = trtmc::build_mimi_reply_window_plan(
+        1, std::numeric_limits<int32_t>::max() - 1, std::numeric_limits<int32_t>::max(),
+        std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::max());
+    check(!int32_overflow.input_fits, "Mimi reply plan rejects samples outside int32 range");
+}
+
+void test_mimi_resample_plan_checks_expanded_size_before_allocation() {
+    const auto exact = trtmc::build_mimi_resample_plan(40000, 24000, 24000, 1920, 512);
+    check(exact.input_fits && exact.resampled_samples == 40000,
+          "Mimi resample plan keeps an in-capacity sample count");
+
+    const auto expansion = trtmc::build_mimi_resample_plan(48000, 1, 24000, 1920, 512);
+    check(!expansion.input_fits,
+          "Mimi resample plan rejects excessive expansion before allocating output");
+    check(expansion.resampled_samples == 0,
+          "rejected Mimi resample plan exposes no allocation size");
+
+    const auto invalid = trtmc::build_mimi_resample_plan(1, 0, 24000, 1920, 512);
+    check(!invalid.input_fits, "Mimi resample plan rejects invalid rates");
+}
+
+void test_listen_before_answer_requires_tail_frames() {
+    check(!trtmc::speech_tail_frames_valid_for_mode(true, 0),
+          "listen-before-answer rejects a zero tail that prevents a response");
+    check(trtmc::speech_tail_frames_valid_for_mode(true, 1),
+          "listen-before-answer accepts a positive response tail");
+    check(trtmc::speech_tail_frames_valid_for_mode(false, 0),
+          "ordinary speech keeps the zero-tail default");
+}
+
+void test_speech_output_plan_fits_context_before_reservation() {
+    const trtmc::SpeechOutputPlan plan{10, 1, 5, 14};
+    check(trtmc::speech_output_plan_fits_temporal_capacity(plan, 13, true),
+          "unprimed output plan accounts for the seed iteration");
+    check(!trtmc::speech_output_plan_fits_temporal_capacity(plan, 12, true),
+          "unprimed output plan rejects insufficient temporal capacity");
+    check(trtmc::speech_output_plan_fits_temporal_capacity(plan, 14, false),
+          "primed output plan uses every planned temporal step");
+    check(!trtmc::speech_output_plan_fits_temporal_capacity(plan, 13, false),
+          "primed output plan rejects insufficient temporal capacity");
+
+    trtmc::SpeechOutputPlanInput large_input;
+    large_input.num_frames = std::numeric_limits<int32_t>::max();
+    large_input.tail_frames = std::numeric_limits<int32_t>::max();
+    large_input.max_output_frames = std::numeric_limits<int32_t>::max();
+    large_input.max_delay = 1;
+    const auto large_plan = trtmc::ComputeSpeechOutputPlan(large_input);
+    check(large_plan.output_frames == std::numeric_limits<int32_t>::max(),
+          "large output plan is retained for capacity validation");
+    check(large_plan.total_iters == std::numeric_limits<int32_t>::max(),
+          "large output iteration count saturates before capacity validation");
+    check(!trtmc::speech_output_plan_fits_temporal_capacity(large_plan, 4096, true),
+          "large output allocation is rejected by the finite context bound");
+}
+
+void test_listen_before_answer_requires_response_budget() {
+    const trtmc::SpeechOutputPlan too_short{10, 1, 16, 25};
+    check(!trtmc::speech_listen_response_fits_plan(too_short, true, 99, 0, 8),
+          "listen-before-answer rejects a budget that ends before the response");
+    const trtmc::SpeechOutputPlan enough{10, 1, 16, 25};
+    check(trtmc::speech_listen_response_fits_plan(enough, true, 8, 0, 8),
+          "listen-before-answer reaches the response after its listen window");
+    const trtmc::SpeechOutputPlan primed{10, 1, 100, 100};
+    check(trtmc::speech_listen_response_fits_plan(primed, true, 84, 109, 1),
+          "primed input offset does not consume the current response budget");
+    check(trtmc::speech_listen_response_fits_plan(enough, false, 99, 0, 8),
+          "ordinary speech does not require a listen response boundary");
+}
+
 int count_allowed_mimi_keys(const trtmc::MimiRingAttentionInputs& inputs, int32_t query) {
     int allowed = 0;
     for (int32_t column = 0; column < trtmc::kMimiAttentionContext; ++column) {
@@ -231,6 +313,11 @@ int main() {
     test_waveform_trim_and_peak_normalize();
     test_waveform_postprocess_skips_invalid_or_safe_inputs();
     test_mimi_encode_plan_keeps_only_the_causal_input_prefix();
+    test_mimi_reply_window_plan_checks_capacity_before_allocation();
+    test_mimi_resample_plan_checks_expanded_size_before_allocation();
+    test_listen_before_answer_requires_tail_frames();
+    test_speech_output_plan_fits_context_before_reservation();
+    test_listen_before_answer_requires_response_budget();
     test_mimi_ring_attention_matches_official_cache_wrap();
 
     if (g_failures != 0) {

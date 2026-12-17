@@ -3,6 +3,8 @@
 
 """UMT5 text encoding, including per-block position bias and pad masking."""
 
+from __future__ import annotations
+
 import numpy as np
 import tensorrt as trt
 
@@ -47,11 +49,12 @@ def build_encoder(g, weights, config, length):
     if table.shape != (config.vocabulary, config.width):
         raise ValueError(f"invalid UMT5 token embedding shape {table.shape}")
     x = g.net.add_gather(g.constant(table), ids, 0).get_output(0)
-    valid = g.net.add_cast(mask, trt.float32).get_output(0)
+    valid = g.net.add_cast(mask, g.dtype).get_output(0)
     valid_keys = g.reshape(valid, (1, 1, 1, length))
-    pads = g.mul(g.sub(g.scalar(1.0, valid_keys), valid_keys), g.scalar(np.finfo(np.float32).min, valid_keys))
+    pad_value = -1.0e4 if g.dtype == trt.bfloat16 else float(np.finfo(np.float32).min)
+    pads = g.mul(g.sub(g.scalar(1.0, valid_keys), valid_keys), g.scalar(pad_value, valid_keys))
     buckets = relative_position_buckets(length, config.relative_buckets, config.relative_distance)
     for index in range(config.layers):
         x = _block(g, weights, x, pads, buckets, config, length, f"encoder.block.{index}.layer")
     x = _norm(g, x, weights["encoder.final_layer_norm.weight"], config.epsilon)
-    g.output(g.mul(x, g.reshape(valid, (1, length, 1))), "text_embeddings")
+    g.output(g.cast(g.mul(x, g.reshape(valid, (1, length, 1))), trt.float32), "text_embeddings")

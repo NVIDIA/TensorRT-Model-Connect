@@ -186,6 +186,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("deberta_v2 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("deberta_v2 does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("deberta_v2 does not support max_prefill_tokens")
 
     # fp32 (the default) or fp16. Measured on deberta-v3-base and -large against
     # the reference on 800 held-out texts, fp16 keeps the token features at

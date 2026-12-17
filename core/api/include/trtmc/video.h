@@ -150,6 +150,13 @@ typedef struct {
     trtmc_string_view prompt;
 } trtmc_initial_image_text_to_video_request_v1;
 typedef struct {
+    trtmc_audio_view_v1 audio;
+    trtmc_image_input_v1 initial_image;
+    trtmc_string_view prompt;
+    /* Optional initial latents for deterministic replay alongside initial_image conditioning. */
+    trtmc_f32_view initial_latents;
+} trtmc_audio_image_text_to_video_request_v1;
+typedef struct {
     trtmc_image_input_v1 first_frame;
     trtmc_image_input_v1 last_frame;
     trtmc_string_view prompt;
@@ -265,6 +272,15 @@ typedef struct {
     trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_video_result_view_v1*,
                                           trtmc_error**);
 } trtmc_initial_image_text_to_video_api_v1;
+
+#define TRTMC_TASK_AUDIO_IMAGE_TEXT_TO_VIDEO "audio_image_text_to_video"
+typedef struct {
+    trtmc_api_header header;
+    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_audio_image_text_to_video_request_v1*,
+                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_video_result_view_v1*,
+                                          trtmc_error**);
+} trtmc_audio_image_text_to_video_api_v1;
 
 #define TRTMC_TASK_BOUNDARY_FRAMES_TEXT_TO_VIDEO "boundary_frames_text_to_video"
 typedef struct {

@@ -34,7 +34,8 @@ def _patch_tensor_io(
     monkeypatch.setattr(model, "_load_tensor", load)
 
 
-def test_load_weights_preserves_router_bias_and_scoring_metadata(monkeypatch) -> None:
+@pytest.mark.parametrize("scoring_func", ["sigmoid", None])
+def test_load_weights_preserves_router_bias_and_scoring_metadata(monkeypatch, scoring_func) -> None:
     raw = {
         "qk_nope_head_dim": 3,
         "qk_rope_head_dim": 1,
@@ -49,11 +50,12 @@ def test_load_weights_preserves_router_bias_and_scoring_metadata(monkeypatch) ->
         "moe_intermediate_size": 5,
         "norm_topk_prob": True,
         "routed_scaling_factor": 1.5,
-        "scoring_func": "sigmoid",
         "topk_method": "noaux_tc",
         "n_group": 1,
         "topk_group": 1,
     }
+    if scoring_func is not None:
+        raw["scoring_func"] = scoring_func
     config = ModelConfig(
         model_type="deepseek_v3",
         vocab_size=6,
@@ -111,6 +113,51 @@ def test_noaux_router_contract_is_supported() -> None:
         n_group=8,
         topk_group=4,
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_noaux_router_excludes_groups_with_negative_corrected_scores() -> None:
+    import tensorrt as trt
+    import torch
+
+    logger = trt.Logger(trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    hidden = network.add_input("hidden", trt.float32, (1, 4))
+    indices, scores = moe_routing.add_router(
+        network,
+        hidden,
+        np.zeros((4, 4), dtype=np.float32),
+        hidden_size=4,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        scoring_func="sigmoid",
+        topk_method="noaux_tc",
+        correction_bias=np.array([-0.9, -1, -2, -3], dtype=np.float32),
+        n_group=2,
+        topk_group=1,
+        norm_topk_prob=True,
+        routed_scaling_factor=1.0,
+    )
+    for name, tensor in (("indices", indices), ("scores", scores)):
+        tensor.name = name
+        network.mark_output(tensor)
+    plan = builder.build_serialized_network(network, builder.create_builder_config())
+    assert plan is not None
+    runtime = trt.Runtime(logger)
+    engine = runtime.deserialize_cuda_engine(plan)
+    context = engine.create_execution_context()
+    inp = torch.zeros(1, 4, device="cuda", dtype=torch.float32)
+    selected = torch.empty(1, 2, device="cuda", dtype=torch.int32)
+    weights = torch.empty(1, 2, device="cuda", dtype=torch.float32)
+    for name, tensor in (("hidden", inp), ("indices", selected), ("scores", weights)):
+        assert context.set_tensor_address(name, tensor.data_ptr())
+    stream = torch.cuda.current_stream()
+    assert context.execute_async_v3(stream.cuda_stream)
+    stream.synchronize()
+    assert selected.tolist() == [[0, 1]]
+    torch.testing.assert_close(weights.cpu(), torch.full((1, 2), 0.5))
 
 
 def test_non_finite_router_score_bias_is_rejected() -> None:

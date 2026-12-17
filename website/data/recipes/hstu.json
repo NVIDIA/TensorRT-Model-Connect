@@ -1,0 +1,144 @@
+{
+  "local": "/tmp/dlrmv3/model",
+  "preparation": [
+    {
+      "title": "Prepare the dense checkpoint",
+      "syntax": "python -m families.hstu.checkpoint /tmp/dlrmv3/model --source /tmp/dlrmv3/non_sparse.ckpt --history-length 512 --candidates 128",
+      "note": "Save the MLCommons dense checkpoint as /tmp/dlrmv3/non_sparse.ckpt before running the converter.",
+      "source": "families/hstu/README.md#L30-L45"
+    }
+  ],
+  "apis": [
+    {
+      "task": "structured_ranking",
+      "label": "Score candidates · C++",
+      "signature": "model.task<trtmc::StructuredRanking>().run(request)",
+      "inputs": "Ten named contiguous host tensors. History item and category embeddings are FP32 [B,T,512], candidate item and category embeddings FP32 [B,C,512], and user embeddings FP32 [B,1,512]. Also supply history_lengths, history_timestamps, history_actions, query_timestamp and num_candidates.",
+      "outputs": "Owned FP32 candidate probabilities [B,C]. Input order is preserved and padded candidates score zero.",
+      "source": "families/hstu/README.md#L75-L105",
+      "example": "auto model = trtmc::Model::load(\"dlrmv3.bundle\");\nauto ranking = model.task<trtmc::StructuredRanking>();\n// features holds ten trtmc::RankingFeatureView entries.\nauto result = ranking.run({{features.data(), features.size()}});\nauto scores = result.scores();"
+    },
+    {
+      "task": "structured_ranking",
+      "label": "Score candidates · C",
+      "signature": "task->run(model, &request, NULL, &result, &error)",
+      "inputs": "Load the model with the core C API, bind TRTMC_TASK_STRUCTURED_RANKING version 1.0, and pass a trtmc_structured_ranking_request_v1 containing the same named feature views.",
+      "outputs": "An owned trtmc_result. Read the score matrix and score kind through result_view, then release the result.",
+      "source": "families/hstu/tests/sdk_consumer.c#L45-L66"
+    },
+    {
+      "task": "structured_ranking",
+      "label": "Configure the ranking cache",
+      "signature": "ranking.configure_cache(bytes, memory_ratio)",
+      "inputs": "An explicit byte cap or a fraction of available device memory. Call before enabling history restoration.",
+      "outputs": "Updates the cache budget. A cap below the engine’s reserved scratch allocation fails.",
+      "source": "families/hstu/runtime/staged_pipeline.cpp#L89-L103"
+    },
+    {
+      "task": "structured_ranking",
+      "label": "Read cache statistics",
+      "signature": "ranking.cache_stats()",
+      "inputs": "The bound StructuredRanking task.",
+      "outputs": "Supported flag, budget, reserved, used and peak bytes, active sequences, and allocation failures.",
+      "source": "families/hstu/runtime/sdk.cpp#L54-L57"
+    }
+  ],
+  "controls": [
+    {
+      "name": "serving.history_length (T)",
+      "scope": "Build profile",
+      "type": "integer",
+      "default": "512",
+      "accepted": "1–16,384 inclusive. Each request uses the compiled history capacity.",
+      "source": "families/hstu/config.py#L11-L27"
+    },
+    {
+      "name": "serving.candidates (C)",
+      "scope": "Build profile",
+      "type": "integer",
+      "default": "128",
+      "accepted": "1–2,048 inclusive. Pad the candidate tensors to C and set num_candidates per row.",
+      "source": "families/hstu/config.py#L11-L27"
+    },
+    {
+      "name": "serving.batching",
+      "scope": "Build profile",
+      "type": "choice",
+      "default": "dynamic",
+      "accepted": "dynamic or fixed. Fixed requires each request’s batch to equal max_batch_size.",
+      "source": "families/hstu/config.py#L64-L77"
+    },
+    {
+      "name": "--max-batch-size",
+      "scope": "Build",
+      "type": "integer",
+      "default": "1; recipes use 4",
+      "accepted": "Dynamic profiles require 1 ≤ min_batch_size ≤ opt_batch_size ≤ max_batch_size ≤ 64. For fixed profiles min and opt equal max.",
+      "source": "families/hstu/config.py#L64-L77"
+    },
+    {
+      "name": "--precision",
+      "scope": "Build",
+      "type": "choice",
+      "default": "fp32",
+      "accepted": "fp32 or bf16. Backend trt, TP1 and CP1.",
+      "source": "families/hstu/model.py#L39-L55"
+    },
+    {
+      "name": "bf16_policy",
+      "scope": "Build profile",
+      "type": "choice",
+      "default": "expanded",
+      "accepted": "expanded or conservative. Conservative BF16 requires at least one of the five blocks to use reduced precision.",
+      "source": "families/hstu/config.py#L64-L77"
+    },
+    {
+      "name": "fp32_block_indices",
+      "scope": "Build profile",
+      "type": "integer list",
+      "default": "[0, 1, 2]",
+      "accepted": "Unique indices from 0 through 4.",
+      "source": "families/hstu/config.py#L34-L53"
+    },
+    {
+      "name": "history_lengths / num_candidates",
+      "scope": "Request",
+      "type": "INT32 [B,1]",
+      "default": "required",
+      "accepted": "0 through T and 0 through C, respectively.",
+      "source": "families/hstu/config.py#L82-L95"
+    },
+    {
+      "name": "history_actions",
+      "scope": "Request",
+      "type": "INT32 [B,T]",
+      "default": "required",
+      "accepted": "Bitmask from 0 through 31 inclusive.",
+      "source": "families/hstu/config.py#L82-L95"
+    },
+    {
+      "name": "history_timestamps / query_timestamp",
+      "scope": "Request",
+      "type": "INT64 seconds",
+      "default": "required",
+      "accepted": "[B,T] and [B,1], respectively. Each value is 0 through 2⁴⁰ inclusive.",
+      "source": "families/hstu/config.py#L82-L95"
+    },
+    {
+      "name": "bytes / memory_ratio",
+      "scope": "Cache",
+      "type": "uint64 / double",
+      "default": "0 / 0",
+      "accepted": "Choose positive bytes with ratio 0, or bytes 0 with a finite ratio in (0,1]. Both zero select the engine’s scratch allocation. Effective budget must cover the full engine profile.",
+      "source": "families/hstu/runtime/staged_pipeline.cpp#L89-L103"
+    }
+  ],
+  "cards": {
+    "/tmp/dlrmv3/model": {
+      "title": "HSTU · DLRMv3",
+      "rank": 5,
+      "preferred": "dlrmv3-bf16",
+      "publisher": "MLCommons"
+    }
+  }
+}

@@ -77,11 +77,11 @@
   vertical-align: top;
 }
 
-.markdown h2 {
+.markdown h2:where(:not(.mh-surface *)) {
   margin-top: 2.25rem;
 }
 
-.markdown h3 {
+.markdown h3:where(:not(.mh-surface *)) {
   margin-top: 1.8rem;
 }
 
@@ -267,4 +267,15 @@ details summary {
 
 .trtmc-log-template p:last-child {
   margin-bottom: 0;
+}
+
+html[class*='docs-doc-id-models-recipes/'] .theme-doc-markdown table:where(:not(.mh-surface *)) {
+  display: block;
+  overflow-x: auto;
+  max-width: 100%;
+  width: fit-content;
+}
+
+html[class*='docs-doc-id-models-recipes/'] .theme-doc-markdown {
+  overflow-wrap: anywhere;
 }

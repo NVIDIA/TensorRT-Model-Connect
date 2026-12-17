@@ -6,8 +6,9 @@
 #pragma once
 
 #include "families/led/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <memory>
 
@@ -24,12 +25,16 @@ struct Config {
     std::int32_t pad_token_id{0};
 };
 
-class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
+class Pipeline final : public internal::IModel, public internal::IConditionalTextGeneration {
   public:
     Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
              std::unique_ptr<ITokenizer> tokenizer, Config config);
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override;
-    std::int32_t default_max_new_tokens() const override;
+    const char* task() const noexcept override {
+        return internal::IConditionalTextGeneration::kTask.data();
+    }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::ConditionalTextGenerationRequest&,
+                   internal::ConfigView) override;
 
   private:
     std::unique_ptr<ITrtModule> encoder_;

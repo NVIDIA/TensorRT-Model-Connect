@@ -1,0 +1,686 @@
+{
+ "state": {
+  "system": "checkout cluster",
+  "window": "last 110 minutes",
+  "events": [
+   {
+    "minute": 0,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 20
+   },
+   {
+    "minute": 1,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 57
+   },
+   {
+    "minute": 2,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 94
+   },
+   {
+    "minute": 3,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 131
+   },
+   {
+    "minute": 4,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 168
+   },
+   {
+    "minute": 5,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 25
+   },
+   {
+    "minute": 6,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 62
+   },
+   {
+    "minute": 7,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 99
+   },
+   {
+    "minute": 8,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 136
+   },
+   {
+    "minute": 9,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 173
+   },
+   {
+    "minute": 10,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 30
+   },
+   {
+    "minute": 11,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 67
+   },
+   {
+    "minute": 12,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 104
+   },
+   {
+    "minute": 13,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 141
+   },
+   {
+    "minute": 14,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 178
+   },
+   {
+    "minute": 15,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 35
+   },
+   {
+    "minute": 16,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 72
+   },
+   {
+    "minute": 17,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 109
+   },
+   {
+    "minute": 18,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 146
+   },
+   {
+    "minute": 19,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 183
+   },
+   {
+    "minute": 20,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 40
+   },
+   {
+    "minute": 21,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 77
+   },
+   {
+    "minute": 22,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 114
+   },
+   {
+    "minute": 23,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 151
+   },
+   {
+    "minute": 24,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 188
+   },
+   {
+    "minute": 25,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 45
+   },
+   {
+    "minute": 26,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 82
+   },
+   {
+    "minute": 27,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 119
+   },
+   {
+    "minute": 28,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 156
+   },
+   {
+    "minute": 29,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 193
+   },
+   {
+    "minute": 30,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 50
+   },
+   {
+    "minute": 31,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 87
+   },
+   {
+    "minute": 32,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 124
+   },
+   {
+    "minute": 33,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 161
+   },
+   {
+    "minute": 34,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 198
+   },
+   {
+    "minute": 35,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 55
+   },
+   {
+    "minute": 36,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 92
+   },
+   {
+    "minute": 37,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 129
+   },
+   {
+    "minute": 38,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 166
+   },
+   {
+    "minute": 39,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 23
+   },
+   {
+    "minute": 40,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 60
+   },
+   {
+    "minute": 41,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 97
+   },
+   {
+    "minute": 42,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 134
+   },
+   {
+    "minute": 43,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 171
+   },
+   {
+    "minute": 44,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 28
+   },
+   {
+    "minute": 45,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 65
+   },
+   {
+    "minute": 46,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 102
+   },
+   {
+    "minute": 47,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 139
+   },
+   {
+    "minute": 48,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 176
+   },
+   {
+    "minute": 49,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 33
+   },
+   {
+    "minute": 50,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 70
+   },
+   {
+    "minute": 51,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 107
+   },
+   {
+    "minute": 52,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 144
+   },
+   {
+    "minute": 53,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 181
+   },
+   {
+    "minute": 54,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 38
+   },
+   {
+    "minute": 55,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 75
+   },
+   {
+    "minute": 56,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 112
+   },
+   {
+    "minute": 57,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 149
+   },
+   {
+    "minute": 58,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 186
+   },
+   {
+    "minute": 59,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 43
+   },
+   {
+    "minute": 60,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 80
+   },
+   {
+    "minute": 61,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 117
+   },
+   {
+    "minute": 62,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 154
+   },
+   {
+    "minute": 63,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 191
+   },
+   {
+    "minute": 64,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 48
+   },
+   {
+    "minute": 65,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 85
+   },
+   {
+    "minute": 66,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 122
+   },
+   {
+    "minute": 67,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 159
+   },
+   {
+    "minute": 68,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 196
+   },
+   {
+    "minute": 69,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 53
+   },
+   {
+    "minute": 70,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 90
+   },
+   {
+    "minute": 71,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 127
+   },
+   {
+    "minute": 72,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 164
+   },
+   {
+    "minute": 73,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 21
+   },
+   {
+    "minute": 74,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 58
+   },
+   {
+    "minute": 75,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 95
+   },
+   {
+    "minute": 76,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 132
+   },
+   {
+    "minute": 77,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 169
+   },
+   {
+    "minute": 78,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 26
+   },
+   {
+    "minute": 79,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 63
+   },
+   {
+    "minute": 80,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 100
+   },
+   {
+    "minute": 81,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 137
+   },
+   {
+    "minute": 82,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 174
+   },
+   {
+    "minute": 83,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 31
+   },
+   {
+    "minute": 84,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 68
+   },
+   {
+    "minute": 85,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 105
+   },
+   {
+    "minute": 86,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 142
+   },
+   {
+    "minute": 87,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 179
+   },
+   {
+    "minute": 88,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 36
+   },
+   {
+    "minute": 89,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 73
+   },
+   {
+    "minute": 90,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 110
+   },
+   {
+    "minute": 91,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 147
+   },
+   {
+    "minute": 92,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 184
+   },
+   {
+    "minute": 93,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 41
+   },
+   {
+    "minute": 94,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 78
+   },
+   {
+    "minute": 95,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 115
+   },
+   {
+    "minute": 96,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 152
+   },
+   {
+    "minute": 97,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 189
+   },
+   {
+    "minute": 98,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 46
+   },
+   {
+    "minute": 99,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 83
+   },
+   {
+    "minute": 100,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 120
+   },
+   {
+    "minute": 101,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 157
+   },
+   {
+    "minute": 102,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 194
+   },
+   {
+    "minute": 103,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 51
+   },
+   {
+    "minute": 104,
+    "service": "search",
+    "status": "ok",
+    "latency_ms": 88
+   },
+   {
+    "minute": 105,
+    "service": "storage",
+    "status": "ok",
+    "latency_ms": 125
+   },
+   {
+    "minute": 106,
+    "service": "mailer",
+    "status": "ok",
+    "latency_ms": 162
+   },
+   {
+    "minute": 107,
+    "service": "reports",
+    "status": "ok",
+    "latency_ms": 199
+   },
+   {
+    "minute": 108,
+    "service": "auth",
+    "status": "ok",
+    "latency_ms": 56
+   },
+   {
+    "minute": 109,
+    "service": "billing",
+    "status": "ok",
+    "latency_ms": 93
+   }
+  ]
+ },
+ "questions": {
+  "failure": {
+   "type": "noul",
+   "instructions": "Did any service report an error in this window?"
+  },
+  "worst": {
+   "type": "choice",
+   "instructions": "Which service reported the most errors?",
+   "criteria": {
+    "auth": null,
+    "billing": null,
+    "search": null,
+    "storage": null,
+    "mailer": null,
+    "reports": null
+   }
+  }
+ }
+}

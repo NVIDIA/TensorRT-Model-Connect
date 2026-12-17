@@ -36,6 +36,14 @@ void test_tokenizer() {
     // The pre-tokenizer and decoder describe the supported Flint pipeline.
     const auto config = json::parse(
         R"flint({"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"ab":3,"bc":4,"abc":5,"1":6,"2":7,"3":8,"4":9,"12":10,"123":11,"1234":12,"Ġ":13,"Ġa":14,"Ã":15,"©":16,"Ã©":17,"ð":18,"Ł":19,"ĺ":20,"Ģ":21,"Ċ":22,"ĉ":23,"<x>":24,"<x>suffix":25,"aa":26,"aaa":27},"merges":[["b","c"],["a","b"],["a","bc"],["ab","c"],["a","a"],["aa","a"],["1","2"],["12","3"],["123","4"],["Ġ","a"],["Ã","©"]]},"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"[一-龥぀-ゟ゠-ヿ]+"},"behavior":"Isolated","invert":false},{"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},"normalizer":null,"post_processor":null,"added_tokens":[{"id":24,"content":"<x>","special":true},{"id":25,"content":"<x>suffix","special":true}]})flint");
+    for (const auto& bad : std::vector<json>{4294967297ULL, 1.75, true, -1}) {
+        auto broken = config;
+        broken["model"]["vocab"]["a"] = bad;
+        rejects(broken);
+        broken = config;
+        broken["added_tokens"][0]["id"] = bad;
+        rejects(broken);
+    }
     const auto tokenizer = load(config);
     const std::vector<std::pair<std::string, std::vector<std::int32_t>>> cases = {
         {"", {}},

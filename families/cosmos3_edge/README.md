@@ -35,8 +35,7 @@ python -m tensorrt_model_connect build /path/to/Cosmos3-Edge \
 ```
 
 The family selects the optional native Edge SDK at MC build time. Configure MC
-with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.0 SDK, or add
-`TRTMC_EDGELLM_RELEASE=0.12.1` to select the patch during migration.
+with `TRTMC_ENABLE_EDGELLM=ON` for the default 0.12.1 SDK.
 The runtime requires a bundle built for its SDK patch. For 0.11, set
 `TRTMC_EDGELLM_RELEASE=0.11.0`. Use a local SDK
 built for the worker's GPU, CUDA and TensorRT. Compatible Python tools can

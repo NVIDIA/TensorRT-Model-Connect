@@ -21,10 +21,28 @@ ImageInput image_view(const io::LoadedImage& image) {
             static_cast<std::uint32_t>(image.width)};
 }
 
+constexpr std::uint64_t kMaxVideoAudioWavBytes = 64ULL * 1024ULL * 1024ULL;
+
+io::LoadedAudio read_audio(const std::string& path) {
+    auto audio = io::read_wav_interleaved(path, kMaxVideoAudioWavBytes);
+    if (audio.samples.empty())
+        throw std::runtime_error("WAV contains no audio: " + path);
+    return audio;
+}
+
+AudioView audio_view(const io::LoadedAudio& audio) {
+    return {{audio.samples.data(), audio.samples.size()},
+            static_cast<std::uint32_t>(audio.sample_rate),
+            static_cast<std::uint32_t>(audio.channels)};
+}
+
+constexpr std::uint64_t kMaxInitialLatentsBytes = 256ULL * 1024ULL * 1024ULL;
+
 std::vector<float> initial_latents(const Command& command) {
-    return has_option(command, "--initial-latents-raw")
-               ? detail::read_float32_file(command.options.at("--initial-latents-raw"))
-               : std::vector<float>{};
+    if (!has_option(command, "--initial-latents-raw"))
+        return {};
+    return detail::read_float32_file(command.options.at("--initial-latents-raw"),
+                                     kMaxInitialLatentsBytes);
 }
 
 std::vector<float> intrinsics(const Command& command) {
@@ -127,6 +145,9 @@ std::string_view video_task_for_command(const Command& command, const Model& mod
     if (!command.selected_task.empty())
         return {};
     if (command.kind == CommandKind::kGenerateVideo) {
+        if (has_option(command, "--audio") ||
+            model.info().bundle_task == AudioImageTextToVideo::kTask)
+            return AudioImageTextToVideo::kTask;
         if (has_option(command, "--image") ||
             model.info().bundle_task == InitialImageTextToVideo::kTask)
             return InitialImageTextToVideo::kTask;
@@ -153,29 +174,57 @@ bool dispatch_sdk_video(const Command& command, const Model& model, std::string_
         generate_world(command, model, id, output);
         return true;
     }
+    if (command.kind == CommandKind::kGenerateVideo && id == AudioImageTextToVideo::kTask) {
+        const auto audio_path = require_option(command, "--audio");
+        const auto image_path = require_option(command, "--image");
+        const auto prompt = require_option(command, "--prompt");
+        const auto directory = require_option(command, "--output");
+        const auto task = model.task<AudioImageTextToVideo>();
+        const auto config = detail::task_config(
+            command, task.config_fields(),
+            {"--audio", "--image", "--prompt", "--output", "--initial-latents-raw"});
+        constexpr std::size_t kMaxConditioningImagePixels = 16U * 1024U * 1024U;
+        constexpr std::size_t kMaxConditioningImageDecodeBytes = 32U * 1024U * 1024U;
+        const auto audio = read_audio(audio_path);
+        const auto image = detail::read_image(image_path, kMaxConditioningImagePixels,
+                                              kMaxConditioningImageDecodeBytes);
+        const auto initial = initial_latents(command);
+        const auto result = task.run(
+            {audio_view(audio), image_view(image), prompt, {initial.data(), initial.size()}},
+            config);
+        detail::write_json(output, write_video(result, directory));
+        return true;
+    }
     if (command.kind == CommandKind::kGenerateVideo && id == InitialImageTextToVideo::kTask) {
+        if (has_option(command, "--audio"))
+            throw std::invalid_argument("an audio input requires an audio-conditioned video Task");
         if (has_option(command, "--initial-latents-raw"))
             throw std::invalid_argument("InitialImageTextToVideo does not accept a replay operand");
-        const auto image = detail::read_image(require_option(command, "--image"));
+        const auto image_path = require_option(command, "--image");
+        const auto prompt = require_option(command, "--prompt");
+        const auto directory = require_option(command, "--output");
         const auto task = model.task<InitialImageTextToVideo>();
         const auto config =
             detail::task_config(command, task.config_fields(), {"--image", "--prompt", "--output"});
-        const auto result =
-            task.run({image_view(image), require_option(command, "--prompt")}, config);
-        detail::write_json(output, write_video(result, require_option(command, "--output")));
+        const auto image = detail::read_image(image_path);
+        const auto result = task.run({image_view(image), prompt}, config);
+        detail::write_json(output, write_video(result, directory));
         return true;
     }
     if (command.kind != CommandKind::kGenerateVideo || id != TextToVideo::kTask)
         return false;
+    if (has_option(command, "--audio"))
+        throw std::invalid_argument("an audio input requires an audio-conditioned video Task");
     if (has_option(command, "--image"))
         throw std::invalid_argument("an initial image requires an image-conditioned video Task");
+    const auto prompt = require_option(command, "--prompt");
+    const auto directory = require_option(command, "--output");
     const auto task = model.task<TextToVideo>();
     const auto config = detail::task_config(command, task.config_fields(),
                                             {"--prompt", "--output", "--initial-latents-raw"});
     const auto initial = initial_latents(command);
-    const auto result =
-        task.run({require_option(command, "--prompt"), {initial.data(), initial.size()}}, config);
-    detail::write_json(output, write_video(result, require_option(command, "--output")));
+    const auto result = task.run({prompt, {initial.data(), initial.size()}}, config);
+    detail::write_json(output, write_video(result, directory));
     return true;
 }
 

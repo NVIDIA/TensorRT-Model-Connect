@@ -1,0 +1,24 @@
+{
+  "name": "anyflow-wan2.1-t2v",
+  "hf_id": "nvidia/AnyFlow-Wan2.1-T2V-1.3B-Diffusers",
+  "hf_revision": "4c2ec05c7fa4dbafbca131ad32430905c7ff2974",
+  "bundle": "anyflow-wan2.1-t2v.bundle",
+  "family": "anyflow",
+  "task": "text_to_video",
+  "precision": "bf16",
+  "trust_remote_code": false,
+  "image_height": 480,
+  "image_width": 832,
+  "video_num_frames": 17,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "anyflow-wan2.1-t2v-one-step",
+      "premerge": true,
+      "prompt": "A white sailboat glides across a calm blue lake with green mountains in the background.",
+      "seed": 41,
+      "num_steps": 1,
+      "fps": 16
+    }
+  ]
+}
