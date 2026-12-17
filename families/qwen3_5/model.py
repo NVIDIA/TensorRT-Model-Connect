@@ -2795,7 +2795,10 @@ def _build_native(request: "BuildRequest", writer: "BundleWriter", *, require_mt
     batched_prefill = not require_mtp and draft_config is None
     dual_profile = batched_prefill and native_kernels.gdn_kernels_available()
     split = batched_prefill and not dual_profile
-    fp32_attn = any(weights["_layer_types"][i] == "attention" for i in request.fp32_layers)
+    layer_types = weights["_layer_types"]
+    fp32_attn = any(
+        0 <= i < len(layer_types) and layer_types[i] == "attention" for i in request.fp32_layers
+    )
     native_kv = (
         dual_profile
         and not visual

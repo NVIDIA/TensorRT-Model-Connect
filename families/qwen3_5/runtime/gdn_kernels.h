@@ -63,6 +63,7 @@ void initialize_gdn_kernels();
 } // namespace trtmc::qwen3_5
 
 extern "C" {
+int trtmc_qwen3_5_has_gdn_kernels() noexcept;
 const char* trtmc_qwen3_5_initialize_gdn_kernels() noexcept;
 std::int64_t trtmc_qwen3_5_gdn_workspace_bytes(std::int64_t max_tokens, std::int32_t conv_dim,
                                                std::int32_t num_heads,

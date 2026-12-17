@@ -39,6 +39,7 @@ def _reference_gdn_fp64(
     head_dim: int,
     gate_type: str = "silu",
     eps: float = 1e-6,
+    act_torch_dtype=None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Exact token-by-token FP64 reference of Qwen3.5 Gated DeltaNet."""
     seq_len, conv_dim = qkv.shape
@@ -67,13 +68,15 @@ def _reference_gdn_fp64(
             conv_state = x[:, None]
         conv_out = (conv_state * conv_w64).sum(axis=1) + conv_b64
         act = conv_out * sigmoid(conv_out)
+        if act_torch_dtype is not None:
+            act = torch.from_numpy(act.astype(np.float32)).to(act_torch_dtype).double().numpy()
 
         q = act[:qk_dim].reshape(num_kv_heads, head_dim)
         k = act[qk_dim : 2 * qk_dim].reshape(num_kv_heads, head_dim)
         v = act[2 * qk_dim :].reshape(num_heads, head_dim)
 
-        q = q / np.maximum(np.sqrt((q * q).sum(axis=-1, keepdims=True)), eps)
-        k = k / np.maximum(np.sqrt((k * k).sum(axis=-1, keepdims=True)), eps)
+        q = q / np.sqrt((q * q).sum(axis=-1, keepdims=True) + eps)
+        k = k / np.sqrt((k * k).sum(axis=-1, keepdims=True) + eps)
         q = np.repeat(q, groups, axis=0) / np.sqrt(float(head_dim))
         k = np.repeat(k, groups, axis=0)
 
@@ -229,6 +232,7 @@ def test_byok_gdn_kernel_matches_fp64_reference_across_dynamic_lengths(
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             gate_type=gate_type,
+            act_torch_dtype=torch_dtype,
         )
 
         gpu_inputs = {
@@ -557,3 +561,140 @@ def test_dual_profile_nvfp4_matches_single_engine(tmp_path: Path) -> None:
     for step_name, got, want_v in (("prefill", got_prefill, want[-2]), ("decode", got_decode, want[-1])):
         assert np.argmax(got) == np.argmax(want_v), step_name
         assert np.abs(got - want_v).max() / max(np.abs(want_v).max(), 1e-6) < 3e-2
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_byok_gdn_low_norm_and_fp16_silu_rounding() -> None:
+    """Verify sqrt(sum_sq + eps) normalization on tiny vectors and FP16 conv+SiLU rounding."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if not native_kernels.gdn_kernels_available():
+        pytest.skip("requires TVM-FFI BYOK GDN native library")
+
+    num_heads, num_kv_heads, head_dim, d_conv, max_tokens = 2, 2, 128, 4, 8
+    conv_dim = (2 * num_kv_heads + num_heads) * head_dim
+    d_inner = num_heads * head_dim
+    qk_dim = num_kv_heads * head_dim
+
+    # Case 1 (FP32): tiny-norm key vector (norm=1e-4, eps=1e-6) distinguishes
+    # sqrt(sum_sq + eps) (~0.0995) from max(sqrt(sum_sq), eps) (1.0).
+    engine_fp32 = _build_standalone_gdn_engine(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        d_conv=d_conv,
+        max_tokens=max_tokens,
+        trt_dtype=trt.float32,
+    )
+    ctx_fp32 = engine_fp32.create_execution_context()
+    stream = torch.cuda.current_stream().cuda_stream
+    conv_w_id = torch.zeros((conv_dim, d_conv), dtype=torch.float32)
+    conv_w_id[:, -1] = 1.0
+    conv_b_zero = torch.zeros((conv_dim,), dtype=torch.float32)
+    conv_s_zero = torch.zeros((conv_dim, d_conv), dtype=torch.float32)
+    A_t = torch.full((num_heads,), -0.5, dtype=torch.float32)
+    dt_t = torch.zeros((num_heads,), dtype=torch.float32)
+    norm_w_t = torch.ones((d_inner,), dtype=torch.float32)
+    ssm_zero = torch.zeros((num_heads, head_dim, head_dim), dtype=torch.float32)
+
+    for seq_len in (1, 4):
+        qkv_t = torch.zeros((seq_len, conv_dim), dtype=torch.float32)
+        qkv_t[:, :qk_dim] = 1.0
+        # silu(x) ~ x / 2 near 0, so x = 2e-4 / sqrt(head_dim) gives ||k|| ~ 1e-4.
+        qkv_t[:, qk_dim : 2 * qk_dim] = 2e-4 / np.sqrt(float(head_dim))
+        qkv_t[:, 2 * qk_dim :] = 1.0
+        z_t = torch.ones((seq_len, d_inner), dtype=torch.float32)
+        a_t = torch.zeros((seq_len, num_heads), dtype=torch.float32)
+        b_t = torch.zeros((seq_len, num_heads), dtype=torch.float32)
+        want_out, _, want_ssm = _reference_gdn_fp64(
+            qkv_t.numpy(),
+            z_t.numpy(),
+            a_t.numpy(),
+            b_t.numpy(),
+            conv_s_zero.numpy(),
+            conv_w_id.numpy(),
+            conv_b_zero.numpy(),
+            A_t.numpy(),
+            dt_t.numpy(),
+            norm_w_t.numpy(),
+            ssm_zero.numpy(),
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            act_torch_dtype=torch.float32,
+        )
+        inputs = {
+            "qkv": qkv_t.cuda(),
+            "z": z_t.cuda(),
+            "a_raw": a_t.cuda(),
+            "b_raw": b_t.cuda(),
+            "conv_state_in": conv_s_zero.cuda(),
+            "conv_w": conv_w_id.cuda(),
+            "conv_bias": conv_b_zero.cuda(),
+            "A": A_t.cuda(),
+            "dt_bias": dt_t.cuda(),
+            "norm_w": norm_w_t.cuda(),
+            "ssm_state_in": ssm_zero.cuda(),
+        }
+        for name, tensor in inputs.items():
+            if -1 in tuple(engine_fp32.get_tensor_shape(name)):
+                assert ctx_fp32.set_input_shape(name, tuple(tensor.shape))
+            ctx_fp32.set_tensor_address(name, tensor.data_ptr())
+        out_t = torch.empty((seq_len, d_inner), dtype=torch.float32, device="cuda")
+        conv_out_t = torch.empty((conv_dim, d_conv), dtype=torch.float32, device="cuda")
+        ssm_out_t = torch.empty((num_heads, head_dim, head_dim), dtype=torch.float32, device="cuda")
+        ctx_fp32.set_tensor_address("out", out_t.data_ptr())
+        ctx_fp32.set_tensor_address("present_conv", conv_out_t.data_ptr())
+        ctx_fp32.set_tensor_address("present_ssm", ssm_out_t.data_ptr())
+        assert ctx_fp32.execute_async_v3(stream)
+        torch.cuda.synchronize()
+        np.testing.assert_allclose(out_t.cpu().numpy(), want_out, rtol=1e-3, atol=1e-4)
+        np.testing.assert_allclose(ssm_out_t.cpu().numpy(), want_ssm, rtol=1e-3, atol=1e-4)
+
+    # Case 2 (FP16): key pre-activation -21 rounds SiLU(-21) to 0 in FP16, so
+    # both T=1 decode and multi-token prefill must produce zero state/output.
+    engine_fp16 = _build_standalone_gdn_engine(
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        d_conv=d_conv,
+        max_tokens=max_tokens,
+        trt_dtype=trt.float16,
+    )
+    ctx_fp16 = engine_fp16.create_execution_context()
+    for seq_len in (1, 4):
+        qkv_h = torch.zeros((seq_len, conv_dim), dtype=torch.float16)
+        qkv_h[:, :qk_dim] = 1.0
+        qkv_h[:, qk_dim : 2 * qk_dim] = -21.0
+        qkv_h[:, 2 * qk_dim :] = 2.0
+        z_h = torch.ones((seq_len, d_inner), dtype=torch.float16)
+        a_h = torch.zeros((seq_len, num_heads), dtype=torch.float16)
+        b_h = torch.zeros((seq_len, num_heads), dtype=torch.float16)
+        inputs = {
+            "qkv": qkv_h.cuda(),
+            "z": z_h.cuda(),
+            "a_raw": a_h.cuda(),
+            "b_raw": b_h.cuda(),
+            "conv_state_in": conv_s_zero.half().cuda(),
+            "conv_w": conv_w_id.half().cuda(),
+            "conv_bias": conv_b_zero.half().cuda(),
+            "A": A_t.cuda(),
+            "dt_bias": dt_t.cuda(),
+            "norm_w": norm_w_t.cuda(),
+            "ssm_state_in": ssm_zero.cuda(),
+        }
+        for name, tensor in inputs.items():
+            if -1 in tuple(engine_fp16.get_tensor_shape(name)):
+                assert ctx_fp16.set_input_shape(name, tuple(tensor.shape))
+            ctx_fp16.set_tensor_address(name, tensor.data_ptr())
+        out_h = torch.empty((seq_len, d_inner), dtype=torch.float16, device="cuda")
+        conv_out_h = torch.empty((conv_dim, d_conv), dtype=torch.float16, device="cuda")
+        ssm_out_h = torch.empty((num_heads, head_dim, head_dim), dtype=torch.float32, device="cuda")
+        ctx_fp16.set_tensor_address("out", out_h.data_ptr())
+        ctx_fp16.set_tensor_address("present_conv", conv_out_h.data_ptr())
+        ctx_fp16.set_tensor_address("present_ssm", ssm_out_h.data_ptr())
+        assert ctx_fp16.execute_async_v3(stream)
+        torch.cuda.synchronize()
+        assert float(out_h.float().abs().max().item()) == 0.0, f"seq_len={seq_len}"
+        assert float(ssm_out_h.abs().max().item()) == 0.0, f"seq_len={seq_len}"
