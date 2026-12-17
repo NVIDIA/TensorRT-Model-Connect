@@ -15,7 +15,7 @@
     {
       "name": "audioldm2",
       "premerge": true,
-      "reference_precision": "fp32",
+      "reference_precision": "fp32_with_fp64_unet",
       "prompts": [
         "A dog is barking.",
         "Rain.",

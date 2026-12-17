@@ -47,9 +47,11 @@ UNet blocks, VAE blocks, vocoder output, and DDIM updates at 5e-5 absolute and
 relative tolerance. Full-checkpoint validation compares every waveform sample
 at 0.0002 absolute and relative tolerance and checks exact native repeats,
 negative prompts, UTF-8 input, invalid request recovery, seeded generation,
-and float32 WAV output. The Transformers v5 reference adapter restores only
-GPT2Model's generic generation bookkeeping callback; upstream numerical modules
-and AudioLDM2Pipeline orchestration remain unchanged.
+and float32 WAV output. The pinned Diffusers reference evaluates the UNet in
+FP64 because the first DDIM update amplifies FP32 rounding differences across
+GPUs. The UNet noise prediction is cast back to FP32 before DDIM. The rest of
+the pipeline uses FP32. The Transformers v5 reference adapter restores
+GPT2Model's generic generation bookkeeping callback.
 
 Native compilation requires ICU and SentencePiece. Quantization, sharding,
 variable audio duration, transcription conditioning, waveform ranking, and KV

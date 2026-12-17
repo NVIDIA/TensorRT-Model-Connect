@@ -126,14 +126,32 @@ def reference(root, case, initial, tmp_path):
     pipe.language_model._update_model_kwargs_for_generation = types.MethodType(
         GenerationMixin._update_model_kwargs_for_generation, pipe.language_model
     )
+    # The first DDIM step amplifies FP32 UNet rounding differences between GPUs.
+    # Evaluate the upstream UNet in FP64 and return FP32 noise to the pipeline.
+    pipe.unet.double()
+
+    def promote_unet_inputs(_module, args, kwargs):
+        sample, timestep = args
+        return (sample.double(), timestep), kwargs | {
+            "encoder_hidden_states": kwargs["encoder_hidden_states"].double(),
+            "encoder_hidden_states_1": kwargs["encoder_hidden_states_1"].double(),
+            "encoder_attention_mask_1": kwargs["encoder_attention_mask_1"].double(),
+        }
+
+    def restore_unet_output(_module, _args, output):
+        (noise,) = output
+        return (noise.float(),)
+
+    pipe.unet.register_forward_pre_hook(promote_unet_inputs, with_kwargs=True)
+    pipe.unet.register_forward_hook(restore_unet_output)
     pipe.to("cuda")
     pipe.set_progress_bar_config(disable=True)
+    assert all(p.dtype == torch.float64 for p in pipe.unet.parameters())
     for name in (
         "text_encoder",
         "text_encoder_2",
         "projection_model",
         "language_model",
-        "unet",
         "vae",
         "vocoder",
     ):
@@ -174,7 +192,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     import soundfile as sf
 
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
-    assert case["reference_precision"] == "fp32"
+    assert case["reference_precision"] == "fp32_with_fp64_unet"
     root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert resolve_family(load_model_metadata(root))[0] == "audioldm2"
     assert (runtime / "libtrtmc_model_audioldm2.so").is_file()
