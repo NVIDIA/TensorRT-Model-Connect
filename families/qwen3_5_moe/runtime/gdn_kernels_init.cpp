@@ -49,6 +49,19 @@ void load_gdn_kernel_via_bridge(const std::filesystem::path& loaded_path,
                                  "': " + (detail ? detail : "unknown dlopen error"));
     }
     dlerror();
+    auto* get_stream = reinterpret_cast<TvmFfiGetStreamFn>(dlsym(bridge, "TVMFFIEnvGetStream"));
+    const char* stream_error = dlerror();
+    dlerror();
+    auto* set_error =
+        reinterpret_cast<TvmFfiSetErrorFn>(dlsym(bridge, "TVMFFIErrorSetRaisedFromCStr"));
+    const char* set_err_symbol_error = dlerror();
+    if (!get_stream || stream_error || !set_error || set_err_symbol_error) {
+        throw std::runtime_error(
+            "TVM-FFI BYOK bridge is missing required TVM-FFI C runtime symbols");
+    }
+    bind_tvm_ffi_env(get_stream, set_error);
+
+    dlerror();
     auto* loader = reinterpret_cast<ByokLoadKernelFn>(dlsym(bridge, "trtmc_load_byok_kernel"));
     const char* sym_error = dlerror();
     if (!loader || sym_error) {

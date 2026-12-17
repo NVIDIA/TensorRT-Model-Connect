@@ -71,20 +71,20 @@ def _reference_gdn_forward(
         k = qkv_act[qk_dim : 2 * qk_dim].reshape(num_kv_heads, head_dim)
         v = qkv_act[2 * qk_dim :].reshape(num_heads, head_dim)
 
-        q = q / np.sqrt(np.sum(q * q, axis=-1, keepdims=True) + eps)
-        k = k / np.sqrt(np.sum(k * k, axis=-1, keepdims=True) + eps)
+        q = (q / np.sqrt(np.sum(q * q, axis=-1, keepdims=True) + eps)).astype(qkv.dtype).astype(np.float64)
+        k = (k / np.sqrt(np.sum(k * k, axis=-1, keepdims=True) + eps)).astype(qkv.dtype).astype(np.float64)
         q = np.repeat(q, heads_per_group, axis=0) * (head_dim ** -0.5)
         k = np.repeat(k, heads_per_group, axis=0)
 
         g = a64 * _softplus(a_raw[t].astype(np.float64) + dt64)
         decay = np.exp(g)[:, None, None]
-        beta = _sigmoid(b_raw[t].astype(np.float64))[:, None]
+        beta = _sigmoid(b_raw[t].astype(np.float64)).astype(qkv.dtype).astype(np.float64)[:, None]
 
         decayed = ssm_state * decay
         kv_mem = np.einsum("hkv,hk->hv", decayed, k)
         delta = (v - kv_mem) * beta
         ssm_state = decayed + np.einsum("hk,hv->hkv", k, delta)
-        raw = np.einsum("hkv,hk->hv", ssm_state, q)
+        raw = np.einsum("hkv,hk->hv", ssm_state, q).astype(qkv.dtype).astype(np.float64)
 
         rms = np.sqrt(np.mean(raw * raw, axis=-1, keepdims=True) + eps)
         normed = (raw / rms) * nw
@@ -427,7 +427,7 @@ def test_byok_gdn_low_norm_and_fp16_conv_silu_rounding(seq_len):
         "qkv": qkv,
         "z": np.full((seq_len, d_inner), 0.5, dtype=np.float16),
         "a_raw": np.zeros((seq_len, num_heads), dtype=np.float16),
-        "b_raw": np.zeros((seq_len, num_heads), dtype=np.float16),
+        "b_raw": np.full((seq_len, num_heads), 9.0, dtype=np.float16),
         "conv_state": np.zeros((conv_dim, d_conv), dtype=np.float16),
         "conv_w": conv_w,
         "conv_bias": conv_bias,

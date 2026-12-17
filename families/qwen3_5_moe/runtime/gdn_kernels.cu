@@ -177,18 +177,18 @@ gdn_decode_step_kernel(const float* __restrict__ qkv_act, const ActT* __restrict
         q_sq += qv * qv;
         k_sq += kv * kv;
     }
-    const float q_inv =
-        rsqrtf(block_reduce_sum(q_sq, s_warp) + eps) * rsqrtf(static_cast<float>(head_dim));
+    const float q_inv = rsqrtf(block_reduce_sum(q_sq, s_warp) + eps);
+    const float q_scale = rsqrtf(static_cast<float>(head_dim));
     const float k_inv = rsqrtf(block_reduce_sum(k_sq, s_warp) + eps);
     for (int32_t d = tid; d < head_dim; d += static_cast<int32_t>(blockDim.x)) {
-        s_q[d] *= q_inv;
-        s_k[d] *= k_inv;
+        s_q[d] = to_float(from_float<ActT>(s_q[d] * q_inv)) * q_scale;
+        s_k[d] = to_float(from_float<ActT>(s_k[d] * k_inv));
     }
     __syncthreads();
 
     const float g_val = A[h] * softplus_f(to_float(a_raw[h]) + dt_bias[h]);
     const float decay_exp = expf(g_val);
-    const float beta = sigmoid_f(to_float(b_raw[h]));
+    const float beta = to_float(from_float<ActT>(sigmoid_f(to_float(b_raw[h]))));
 
     const std::size_t state_offset = static_cast<std::size_t>(h) *
                                      static_cast<std::size_t>(head_dim) *
@@ -214,8 +214,9 @@ gdn_decode_step_kernel(const float* __restrict__ qkv_act, const ActT* __restrict
             s_dst[idx] = s_new;
             out_v += s_new * s_q[k];
         }
-        s_out[v] = out_v;
-        out_sq += out_v * out_v;
+        const float out_act = to_float(from_float<ActT>(out_v));
+        s_out[v] = out_act;
+        out_sq += out_act * out_act;
     }
 
     const float inv_rms =
@@ -274,18 +275,18 @@ __global__ void gdn_decode_step_fast_kernel(
         q_sq = qv * qv;
         k_sq = kv * kv;
     }
-    const float q_inv =
-        rsqrtf(block_reduce_sum(q_sq, s_warp) + eps) * rsqrtf(static_cast<float>(head_dim));
+    const float q_inv = rsqrtf(block_reduce_sum(q_sq, s_warp) + eps);
+    const float q_scale = rsqrtf(static_cast<float>(head_dim));
     const float k_inv = rsqrtf(block_reduce_sum(k_sq, s_warp) + eps);
     if (tid < head_dim) {
-        s_q[tid] *= q_inv;
-        s_k[tid] *= k_inv;
+        s_q[tid] = to_float(from_float<ActT>(s_q[tid] * q_inv)) * q_scale;
+        s_k[tid] = to_float(from_float<ActT>(s_k[tid] * k_inv));
     }
     __syncthreads();
 
     const float g_val = A[h] * softplus_f(to_float(a_raw[h]) + dt_bias[h]);
     const float decay_exp = expf(g_val);
-    const float beta = sigmoid_f(to_float(b_raw[h]));
+    const float beta = to_float(from_float<ActT>(sigmoid_f(to_float(b_raw[h]))));
 
     const std::size_t state_offset = static_cast<std::size_t>(h) *
                                      static_cast<std::size_t>(head_dim) *
@@ -334,7 +335,8 @@ __global__ void gdn_decode_step_fast_kernel(
 
     float out_sq = 0.0f;
     if (grp == 0 && v < head_dim) {
-        const float ov = s_part[0][v] + s_part[1][v] + s_part[2][v] + s_part[3][v];
+        const float ov =
+            to_float(from_float<ActT>(s_part[0][v] + s_part[1][v] + s_part[2][v] + s_part[3][v]));
         s_out[v] = ov;
         out_sq = ov * ov;
     }
@@ -439,7 +441,8 @@ __global__ void gdn_prep_chunk_kernel(const float* __restrict__ qkv_act,
         const int32_t t = t0 + tid;
         const std::size_t row = static_cast<std::size_t>(t) * num_heads + h;
         s_g[tid] = A[h] * softplus_f(to_float(a_raw[row]) + dt_bias[h]);
-        ws_beta[static_cast<std::size_t>(h) * seq_len + t] = sigmoid_f(to_float(b_raw[row]));
+        ws_beta[static_cast<std::size_t>(h) * seq_len + t] =
+            to_float(from_float<ActT>(sigmoid_f(to_float(b_raw[row]))));
     }
     __syncthreads();
 
@@ -476,14 +479,14 @@ __global__ void gdn_prep_chunk_kernel(const float* __restrict__ qkv_act,
             q_sq += __shfl_xor_sync(0xffffffffU, q_sq, offset);
             k_sq += __shfl_xor_sync(0xffffffffU, k_sq, offset);
         }
-        const float q_inv = q_scale * rsqrtf(q_sq + eps);
+        const float q_inv = rsqrtf(q_sq + eps);
         const float k_inv = rsqrtf(k_sq + eps);
 
         const std::size_t dst =
             (static_cast<std::size_t>(h) * seq_len + static_cast<std::size_t>(t)) * head_dim;
         for (int32_t d = lane; d < head_dim; d += 32) {
-            ws_q[dst + d] = q_src[d] * q_inv;
-            ws_k[dst + d] = k_src[d] * k_inv;
+            ws_q[dst + d] = to_float(from_float<ActT>(q_src[d] * q_inv)) * q_scale;
+            ws_k[dst + d] = to_float(from_float<ActT>(k_src[d] * k_inv));
             ws_u[dst + d] = v_src[d];
         }
     }
@@ -762,14 +765,15 @@ __global__ void gdn_gated_norm_kernel(const float* __restrict__ out_raw, const A
     __shared__ float s_warp[32];
     float sq_sum = 0.0f;
     for (int32_t d = tid; d < head_dim; d += static_cast<int32_t>(blockDim.x)) {
-        const float v = out_raw[base + d];
+        const float v = to_float(from_float<ActT>(out_raw[base + d]));
         sq_sum += v * v;
     }
     const float inv_rms =
         rsqrtf(block_reduce_sum(sq_sum, s_warp) / static_cast<float>(head_dim) + eps);
 
     for (int32_t d = tid; d < head_dim; d += static_cast<int32_t>(blockDim.x)) {
-        const float normed = out_raw[base + d] * inv_rms * norm_w[head_off + d];
+        const float v = to_float(from_float<ActT>(out_raw[base + d]));
+        const float normed = v * inv_rms * norm_w[head_off + d];
         const float zv = to_float(z[base + d]);
         const float gate =
             (gate_type == static_cast<int32_t>(GdnGateType::kSigmoid)) ? sigmoid_f(zv) : silu_f(zv);

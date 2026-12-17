@@ -57,6 +57,13 @@ std::int64_t gdn_workspace_bytes(std::int64_t max_tokens, std::int32_t conv_dim,
 
 cudaError_t launch_gdn_forward(const GdnForwardParams& params, cudaStream_t stream);
 
+using TvmFfiGetStreamFn = void* (*)(std::int32_t, std::int32_t);
+using TvmFfiSetErrorFn = void (*)(const char*, const char*);
+
+// Bind TVM-FFI C runtime helpers resolved from the loaded BYOK bridge so the family
+// library does not require a direct DT_NEEDED link against libtvm_ffi.so.
+void bind_tvm_ffi_env(TvmFfiGetStreamFn get_stream, TvmFfiSetErrorFn set_error) noexcept;
+
 // Register the TVM-FFI BYOK GDN kernel for TensorRT build and runtime use.
 void initialize_gdn_kernels();
 
