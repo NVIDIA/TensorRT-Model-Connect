@@ -12,6 +12,7 @@ import tensorrt as trt
 
 from .checkpoint import BF16
 from .config import FULL_ATTENTION, ModelConfig
+from .native_kernels import add_gdn_forward
 
 
 _EW = trt.ElementWiseOperation
@@ -246,4 +247,131 @@ def define_network(network, cfg: ModelConfig, weights: dict[str, np.ndarray], ma
         hidden = g.ew(hidden, feed, _EW.SUM)
     final = g.rms_norm(hidden, weights["model.norm.weight"], cfg.rms_norm_eps)
     g.output("logits", g.cast(g.linear(final, weights["lm_head.weight"]), _F32))
+    return g
+
+
+def _attention_dynamic(g, cfg, weights, prefix, hidden, cache_k, cache_v, cache_write_idx, kv_len):
+    def weight(name):
+        return weights[f"{prefix}.{name}.weight"]
+
+    def heads_4d(tensor):
+        layer = g.net.add_shuffle(tensor)
+        layer.reshape_dims = (1, -1, cfg.num_attention_heads, cfg.head_dim)
+        layer.second_transpose = (0, 2, 1, 3)
+        return layer.get_output(0)
+
+    q = g.rms_norm(g.linear(hidden, weight("q_proj")), weight("q_norm"), cfg.rms_norm_eps)
+    k = g.rms_norm(g.linear(hidden, weight("k_proj")), weight("k_norm"), cfg.rms_norm_eps)
+    v = g.linear(hidden, weight("v_proj"))
+    q_4d = heads_4d(q)
+    k_4d = heads_4d(k)
+    v_4d = heads_4d(v)
+
+    update_k = g.net.add_kv_cache_update(cache_k, k_4d, cache_write_idx, trt.KVCacheMode.LINEAR)
+    update_v = g.net.add_kv_cache_update(cache_v, v_4d, cache_write_idx, trt.KVCacheMode.LINEAR)
+    if update_k is None or update_v is None:
+        raise RuntimeError("Olmo Hybrid: TensorRT failed to create KV cache update layers")
+    cache_k_out = update_k.get_output(0)
+    cache_v_out = update_v.get_output(0)
+    zero_bf16 = g.cast(g.scalar(0.0, 4), _BF16)
+    key_attn = g.ew(cache_k_out, zero_bf16, _EW.SUM)
+    val_attn = g.ew(cache_v_out, zero_bf16, _EW.SUM)
+
+    scale = g.scalar(1.0 / math.sqrt(cfg.head_dim), 4)
+    q_scaled = g.cast(g.ew(g.cast(q_4d, _F32), scale, _EW.PROD), _BF16)
+    attention = g.net.add_attention(
+        q_scaled, key_attn, val_attn, trt.AttentionNormalizationOp.SOFTMAX, False
+    )
+    if attention is None:
+        raise RuntimeError("Olmo Hybrid: TensorRT rejected native KV attention layer")
+    attention.decomposable = True
+    attention.key_value_lengths = kv_len
+    attention.causal_kind = trt.CausalMaskKind.LOWER_RIGHT
+    mixed = g.reshape(attention.get_output(0), (-1, cfg.hidden_size), (0, 2, 1, 3))
+    return g.linear(mixed, weight("o_proj")), cache_k_out, cache_v_out
+
+
+def _linear_attention_dynamic(g, cfg, weights, prefix, hidden, conv, state, max_chunk: int):
+    def weight(name):
+        return weights[f"{prefix}.{name}"]
+
+    qkv = g.concat([g.linear(hidden, weight(f"{name}_proj.weight")) for name in "qkv"], 1)
+    gate = g.linear(hidden, weight("g_proj.weight"))
+    a_raw = g.linear(hidden, weight("a_proj.weight"))
+    b_raw = g.linear(hidden, weight("b_proj.weight"))
+    conv_weight = np.concatenate([weight(f"{name}_conv1d.weight") for name in "qkv"])[:, 0, :].T
+    conv_w = g.const(np.ascontiguousarray(conv_weight))
+    a_log = g.const(np.ascontiguousarray(weight("A_log").astype(np.float32)))
+    dt_bias = g.const(np.ascontiguousarray(weight("dt_bias").astype(np.float32)))
+    norm_w = g.const(np.ascontiguousarray(weight("o_norm.weight").astype(np.float32)))
+
+    gated, conv_out, state_out = add_gdn_forward(
+        g.net,
+        qkv=qkv,
+        gate=gate,
+        a_raw=a_raw,
+        b_raw=b_raw,
+        conv_state_in=conv,
+        conv_w=conv_w,
+        a_log=a_log,
+        dt_bias=dt_bias,
+        norm_w=norm_w,
+        state_in=state,
+        num_heads=cfg.linear_heads,
+        key_dim=cfg.key_dim,
+        value_dim=cfg.value_dim,
+        kernel_size=cfg.kernel_size,
+        scale_beta=cfg.scale_beta,
+        max_tokens=max_chunk,
+        norm_eps=1e-5,
+    )
+    return g.linear(gated, weight("o_proj.weight")), conv_out, state_out
+
+
+def define_dynamic_network(
+    network,
+    cfg: ModelConfig,
+    weights: dict[str, np.ndarray],
+    max_cache: int,
+    max_chunk: int,
+) -> Graph:
+    g = Graph(network)
+    token = network.add_input("token_id", trt.int32, (-1,))
+    cache_write_idx = network.add_input("cache_write_idx", trt.int32, (1,))
+    kv_len = network.add_input("kv_len", trt.int32, (1,))
+    hidden = network.add_gather(g.const(weights["model.embed_tokens.weight"]), token, 0).get_output(0)
+    kv_shape = (1, cfg.num_attention_heads, max_cache, cfg.head_dim)
+    for layer, kind in enumerate(cfg.layer_types):
+        prefix = f"model.layers.{layer}"
+        if kind == FULL_ATTENTION:
+            k = network.add_input(f"cache_k_{layer}", _BF16, kv_shape)
+            v = network.add_input(f"cache_v_{layer}", _BF16, kv_shape)
+            mixed, k_out, v_out = _attention_dynamic(
+                g, cfg, weights, f"{prefix}.self_attn", hidden, k, v, cache_write_idx, kv_len
+            )
+            mixed = g.rms_norm(mixed, weights[f"{prefix}.post_attention_layernorm.weight"], cfg.rms_norm_eps)
+            g.output(f"cache_k_out_{layer}", k_out)
+            g.output(f"cache_v_out_{layer}", v_out)
+        else:
+            conv = network.add_input(f"cache_conv_{layer}", _BF16, (cfg.kernel_size - 1, cfg.conv_width))
+            state = network.add_input(f"cache_state_{layer}", _F32, cfg.recurrent_shape)
+            norm = g.rms_norm(hidden, weights[f"{prefix}.input_layernorm.weight"], cfg.rms_norm_eps)
+            mixed, conv_out, state_out = _linear_attention_dynamic(
+                g, cfg, weights, f"{prefix}.linear_attn", norm, conv, state, max_chunk
+            )
+            g.output(f"present_conv_{layer}", conv_out)
+            g.output(f"present_state_{layer}", state_out)
+        hidden = g.ew(hidden, mixed, _EW.SUM)
+        feed_input = hidden
+        if kind != FULL_ATTENTION:
+            feed_input = g.rms_norm(hidden, weights[f"{prefix}.post_attention_layernorm.weight"], cfg.rms_norm_eps)
+        feed = g.swiglu(feed_input, *(weights[f"{prefix}.mlp.{name}_proj.weight"] for name in ("gate", "up", "down")))
+        if kind == FULL_ATTENTION:
+            feed = g.rms_norm(feed, weights[f"{prefix}.post_feedforward_layernorm.weight"], cfg.rms_norm_eps)
+        hidden = g.ew(hidden, feed, _EW.SUM)
+    final = g.rms_norm(hidden, weights["model.norm.weight"], cfg.rms_norm_eps)
+    seq_len = g.cast(network.add_shape(token).get_output(0), trt.int32)
+    last_idx = g.ew(seq_len, g.const(np.array([1], dtype=np.int32)), _EW.SUB)
+    last_hidden = network.add_gather(final, last_idx, 0).get_output(0)
+    g.output("logits", g.cast(g.linear(last_hidden, weights["lm_head.weight"]), _F32))
     return g

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 add_library(trtmc_model_olmo_hybrid SHARED
+  gdn_kernels_init.cpp
   plugin.cpp
   sampler.cpp
   tokenizer.cpp
@@ -14,12 +15,40 @@ target_include_directories(trtmc_model_olmo_hybrid SYSTEM PRIVATE ${TRTMC_CUDA_I
 target_link_libraries(trtmc_model_olmo_hybrid PRIVATE
   trtmc_core nlohmann_json::nlohmann_json ${TRTMC_CUDART_LIBRARY} ${CMAKE_DL_LIBS}
 )
-target_compile_options(trtmc_model_olmo_hybrid PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(trtmc_model_olmo_hybrid PRIVATE
+  "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>"
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>"
+)
 set_target_properties(trtmc_model_olmo_hybrid PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   BUILD_RPATH "\$ORIGIN"
   INSTALL_RPATH "\$ORIGIN"
 )
+if(TARGET trtmc_byok_tvm_ffi)
+  target_sources(trtmc_model_olmo_hybrid PRIVATE
+    gdn_kernels.cu
+    gdn_kernels_ffi.cpp
+  )
+  target_include_directories(trtmc_model_olmo_hybrid SYSTEM PRIVATE
+    ${TRTMC_TVM_FFI_INCLUDE_DIR}
+  )
+  target_link_libraries(trtmc_model_olmo_hybrid PRIVATE
+    trtmc_byok_tvm_ffi
+    ${TRTMC_TVM_FFI_LIBRARY}
+  )
+  target_compile_definitions(trtmc_model_olmo_hybrid PRIVATE TRTMC_OLMO_HYBRID_HAS_GDN_KERNELS=1)
+  target_compile_options(trtmc_model_olmo_hybrid PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=true;--prec-div=true;--prec-sqrt=true;--ftz=false>"
+  )
+  set_property(TARGET trtmc_model_olmo_hybrid APPEND PROPERTY
+    BUILD_RPATH "${TRTMC_TVM_FFI_LIBRARY_DIR}"
+  )
+  set_property(TARGET trtmc_model_olmo_hybrid APPEND PROPERTY
+    INSTALL_RPATH "\$ORIGIN/../../tvm_ffi/lib;${TRTMC_TVM_FFI_LIBRARY_DIR}"
+  )
+else()
+  target_compile_definitions(trtmc_model_olmo_hybrid PRIVATE TRTMC_OLMO_HYBRID_HAS_GDN_KERNELS=0)
+endif()
 install(TARGETS trtmc_model_olmo_hybrid LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../UNICODE_LICENSE.txt
   DESTINATION ${CMAKE_INSTALL_DATADIR}/trtmc/families/olmo_hybrid

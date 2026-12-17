@@ -12,8 +12,11 @@ import tensorrt as trt
 
 from .checkpoint import load_weights
 from .config import ModelConfig, read_json
-from .graph import define_network
+from .graph import define_dynamic_network, define_network
+from .native_kernels import gdn_kernels_available
 from .tokenizer import validated_tokenizer
+
+_MAX_PREFILL_CHUNK = 1024
 
 
 if TYPE_CHECKING:
@@ -45,14 +48,27 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     weights = load_weights(directory, cfg)
     weights["lm_head.weight"] = weights["lm_head.weight"][:token_count]
 
+    use_dual = gdn_kernels_available()
+    max_prefill_chunk = min(max_cache, _MAX_PREFILL_CHUNK)
+
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
-    config.builder_optimization_level = 1
+    config.builder_optimization_level = 3 if use_dual else 1
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
     config.clear_flag(trt.BuilderFlag.TF32)
-    graph = define_network(network, cfg, weights, max_cache)
+    if use_dual:
+        graph = define_dynamic_network(network, cfg, weights, max_cache, max_prefill_chunk)
+        opt_chunk = min(128, max_prefill_chunk)
+        prefill_profile = builder.create_optimization_profile()
+        prefill_profile.set_shape("token_id", (1,), (opt_chunk,), (max_prefill_chunk,))
+        config.add_optimization_profile(prefill_profile)
+        decode_profile = builder.create_optimization_profile()
+        decode_profile.set_shape("token_id", (1,), (1,), (1,))
+        config.add_optimization_profile(decode_profile)
+    else:
+        graph = define_network(network, cfg, weights, max_cache)
     plan = builder.build_serialized_network(network, config)
     del graph, weights
     if plan is None:
@@ -62,15 +78,21 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     with writer.open_section("engine.plan") as section:
         section.write(plan)
     writer.add_bytes("tokenizer.json", tokenizer_bytes)
-    writer.add_json(
-        "runtime.json",
-        {
-            "vocab_size": token_count,
-            "eos_token_id": cfg.eos_token_id,
-            "max_cache_length": max_cache,
-            "kv_width": cfg.kv_width,
-            "layer_types": cfg.layer_types,
-            "conv_shape": (cfg.kernel_size - 1, cfg.conv_width),
-            "state_shape": cfg.recurrent_shape,
-        },
-    )
+    runtime_metadata = {
+        "vocab_size": token_count,
+        "eos_token_id": cfg.eos_token_id,
+        "max_cache_length": max_cache,
+        "kv_width": cfg.kv_width,
+        "layer_types": cfg.layer_types,
+        "conv_shape": (cfg.kernel_size - 1, cfg.conv_width),
+        "state_shape": cfg.recurrent_shape,
+    }
+    if use_dual:
+        runtime_metadata.update(
+            {
+                "decoder_mode": "dual_profile_native_kv",
+                "num_attention_heads": cfg.num_attention_heads,
+                "max_prefill_chunk": max_prefill_chunk,
+            }
+        )
+    writer.add_json("runtime.json", runtime_metadata)

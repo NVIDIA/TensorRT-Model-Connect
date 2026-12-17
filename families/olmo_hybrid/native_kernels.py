@@ -1,0 +1,143 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Family-owned dynamic Gated DeltaNet kernels bound through the TVM-FFI BYOK contract."""
+
+from __future__ import annotations
+
+import ctypes
+from functools import cache
+from pathlib import Path
+import sysconfig
+from typing import Any
+
+import tensorrt_model_connect.byok as byok
+from tensorrt_model_connect.build import cmake_prefixes
+from tensorrt_model_connect.byok import add_kernel
+
+
+def _runtime_root() -> Path:
+    roots = [*cmake_prefixes(), Path(byok.__file__).resolve().parent / "bin"]
+    platlib = sysconfig.get_path("platlib")
+    if platlib:
+        roots.append(Path(platlib) / "tensorrt_model_connect/bin")
+    for root in roots:
+        for directory in (root, root / "lib", root / "lib64"):
+            if (directory / "libtrtmc_model_olmo_hybrid.so").is_file() and (
+                directory / "libtrtmc_byok_tvm_ffi.so"
+            ).is_file():
+                return directory.resolve()
+    raise FileNotFoundError(
+        "Olmo Hybrid dynamic GDN kernels require libtrtmc_model_olmo_hybrid.so and "
+        "libtrtmc_byok_tvm_ffi.so; install the native wheel or include the native "
+        "build directory in CMAKE_PREFIX_PATH"
+    )
+
+
+@cache
+def _libraries(root: Path) -> tuple[ctypes.CDLL, Path]:
+    family = root / "libtrtmc_model_olmo_hybrid.so"
+    bridge = root / "libtrtmc_byok_tvm_ffi.so"
+    library = ctypes.CDLL(str(family), mode=ctypes.RTLD_GLOBAL)
+    initialize = library.trtmc_olmo_hybrid_initialize_gdn_kernels
+    initialize.argtypes = []
+    initialize.restype = ctypes.c_char_p
+    error = initialize()
+    if error is not None:
+        raise RuntimeError(error.decode("utf-8", errors="replace"))
+    return library, bridge
+
+
+def gdn_kernels_available() -> bool:
+    """Return True when the native TVM-FFI BYOK GDN kernel library is loadable."""
+    try:
+        _libraries(_runtime_root())
+    except (FileNotFoundError, OSError, AttributeError, RuntimeError):
+        return False
+    return True
+
+
+def gdn_workspace_bytes(
+    max_tokens: int, num_heads: int, key_dim: int, value_dim: int
+) -> int:
+    """Query exact scratch workspace bytes required for dynamic sequences 1..max_tokens."""
+    library, _ = _libraries(_runtime_root())
+    query = library.trtmc_olmo_hybrid_gdn_workspace_bytes
+    query.argtypes = [ctypes.c_int64, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+    query.restype = ctypes.c_int64
+    size = int(query(max_tokens, num_heads, key_dim, value_dim))
+    if size <= 0:
+        raise RuntimeError(
+            f"Could not size Olmo Hybrid GDN workspace for max_tokens={max_tokens}, "
+            f"num_heads={num_heads}, key_dim={key_dim}, value_dim={value_dim}"
+        )
+    return size
+
+
+def add_gdn_forward(
+    network: Any,
+    *,
+    qkv: Any,
+    gate: Any,
+    a_raw: Any,
+    b_raw: Any,
+    conv_state_in: Any,
+    conv_w: Any,
+    a_log: Any,
+    dt_bias: Any,
+    norm_w: Any,
+    state_in: Any,
+    num_heads: int,
+    key_dim: int,
+    value_dim: int,
+    kernel_size: int,
+    scale_beta: bool,
+    max_tokens: int,
+    norm_eps: float = 1e-5,
+) -> tuple[Any, Any, Any]:
+    """Add one dynamic Olmo Hybrid Gated DeltaNet TVM-FFI BYOK layer to ``network``.
+
+    Accepts ``[T, ...]`` BF16 inputs for any dynamic ``1 <= T <= max_tokens`` and returns
+    ``(gated_out [T, num_heads * value_dim], present_conv [kernel_size - 1, conv_width],
+    present_state [num_heads, key_dim, value_dim])``.
+    """
+    import tensorrt as trt
+
+    if qkv.dtype != trt.bfloat16:
+        raise ValueError(f"Unsupported Olmo Hybrid GDN activation dtype: {qkv.dtype}")
+
+    _, bridge = _libraries(_runtime_root())
+    ws_bytes = gdn_workspace_bytes(max_tokens, num_heads, key_dim, value_dim)
+
+    out, present_conv, present_state = add_kernel(
+        network,
+        plugin_library=bridge,
+        kernel_name="olmo_hybrid.gdn_forward_v1",
+        inputs=[
+            qkv,
+            gate,
+            a_raw,
+            b_raw,
+            conv_state_in,
+            conv_w,
+            a_log,
+            dt_bias,
+            norm_w,
+            state_in,
+        ],
+        output_specs=[
+            {"dims": "same_as_input_1", "dtype": "bfloat16"},
+            {"dims": "same_as_input_4", "dtype": "bfloat16"},
+            {"dims": "same_as_input_9", "dtype": "float32"},
+        ],
+        workspace_bytes=ws_bytes,
+        extra_args=[
+            {"type": "int", "value": int(num_heads)},
+            {"type": "int", "value": int(key_dim)},
+            {"type": "int", "value": int(value_dim)},
+            {"type": "int", "value": int(kernel_size)},
+            {"type": "int", "value": 1 if scale_beta else 0},
+            {"type": "float", "value": float(norm_eps)},
+        ],
+    )
+    return out, present_conv, present_state
