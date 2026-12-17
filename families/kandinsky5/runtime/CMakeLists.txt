@@ -16,6 +16,8 @@ target_include_directories(trtmc_model_kandinsky5 PRIVATE ${PROJECT_SOURCE_DIR} 
 target_include_directories(trtmc_model_kandinsky5 SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
 target_link_libraries(trtmc_model_kandinsky5 PRIVATE trtmc_core nlohmann_json::nlohmann_json ${TRTMC_CUDART_LIBRARY})
 target_compile_options(trtmc_model_kandinsky5 PRIVATE -Wall -Wextra -Wpedantic)
+# Match the reference's separate FP32 multiplies and adds in guidance and Euler updates.
+set_source_files_properties(pipeline.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 set_target_properties(trtmc_model_kandinsky5 PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
 install(TARGETS trtmc_model_kandinsky5 LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
