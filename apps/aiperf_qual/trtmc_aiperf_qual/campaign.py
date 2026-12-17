@@ -599,9 +599,9 @@ def signal_reason(profile: str, row: Mapping[str, Any]) -> str:
 
 
 def run_context(roots: Sequence[Path]) -> str:
-    """Which run the roots hold: each root's host, the assignment and campaign inputs it ran under (``plan.json``),
-    and when its first and last results started. The campaign inputs' digest covers the part hosts must share, so
-    hosts that may merge show the same one (each host's own runtime build and dependency set are informational)."""
+    """Which run the roots hold: each host's assignment and campaign inputs (``plan.json``), and when its first
+    and last results started. Dynamic-queue fragment roots sharing a host, assignment, and campaign-inputs digest
+    are collapsed into one summary entry per host instead of repeating one entry per fragment."""
     import datetime
     import hashlib
 
@@ -610,18 +610,52 @@ def run_context(roots: Sequence[Path]) -> str:
     def day(stamp: float) -> str:
         return datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-    parts = []
+    entries: list[dict[str, Any]] = []
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
     for root in roots:
         plan = json.loads((root / PLAN).read_text()) if (root / PLAN).is_file() else {}
         times = [row["time"] for row in (_row(path) for path in root.iterdir() if path.is_dir()) if row]
         inputs = plan.get("inputs")
         digest = (hashlib.sha256(json.dumps(required_inputs(inputs), sort_keys=True).encode()).hexdigest()[:12]
                   if inputs else "")
-        parts.append(f"{root.name}: host {plan.get('host') or '-'}"
-                     + (f", assignment {str(plan['assignment'])[:12]}" if plan.get("assignment") else "")
-                     + (f", fragment {plan['fragment']}" if plan.get("fragment") else "")
-                     + (f", campaign inputs {digest}" if digest else "")
-                     + (f", {day(min(times))} to {day(max(times))}" if times else ""))
+        host = str(plan.get("host") or "-")
+        assignment = str(plan["assignment"])[:12] if plan.get("assignment") else ""
+        fragment = str(plan.get("fragment") or "")
+        if fragment:
+            key = (host, assignment, digest)
+            bucket = grouped.get(key)
+            if bucket is None:
+                bucket = {"kind": "fragments", "host": host, "assignment": assignment, "digest": digest,
+                          "roots": [root.name], "fragments": [fragment], "times": list(times)}
+                grouped[key] = bucket
+                entries.append(bucket)
+            else:
+                bucket["roots"].append(root.name)
+                bucket["fragments"].append(fragment)
+                bucket["times"].extend(times)
+        else:
+            entries.append({"kind": "single", "root": root.name, "host": host, "assignment": assignment,
+                            "digest": digest, "times": list(times)})
+
+    parts = []
+    for item in entries:
+        times = item["times"]
+        if item["kind"] == "fragments" and len(item["fragments"]) > 1:
+            parts.append(f"host {item['host']} ({len(item['fragments'])} fragments)"
+                         + (f", assignment {item['assignment']}" if item["assignment"] else "")
+                         + (f", campaign inputs {item['digest']}" if item["digest"] else "")
+                         + (f", {day(min(times))} to {day(max(times))}" if times else ""))
+        elif item["kind"] == "fragments":
+            parts.append(f"{item['roots'][0]}: host {item['host']}"
+                         + (f", assignment {item['assignment']}" if item["assignment"] else "")
+                         + f", fragment {item['fragments'][0]}"
+                         + (f", campaign inputs {item['digest']}" if item["digest"] else "")
+                         + (f", {day(min(times))} to {day(max(times))}" if times else ""))
+        else:
+            parts.append(f"{item['root']}: host {item['host']}"
+                         + (f", assignment {item['assignment']}" if item["assignment"] else "")
+                         + (f", campaign inputs {item['digest']}" if item["digest"] else "")
+                         + (f", {day(min(times))} to {day(max(times))}" if times else ""))
     return " · ".join(parts)
 
 
