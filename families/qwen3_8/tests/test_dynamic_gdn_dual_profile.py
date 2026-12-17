@@ -277,7 +277,8 @@ def _reference_gdn_forward(
     conv_out = torch.zeros((qkv.shape[1], seq_len), dtype=torch.float32, device=qkv.device)
     for j in range(d_conv):
         conv_out = conv_out + ext[:, 1 + j : 1 + j + seq_len] * conv_w.float()[:, j : j + 1]
-    qkv_act = F.silu(conv_out + conv_bias.float().unsqueeze(1)).to(qkv.dtype).float().T
+    conv_out = (conv_out + conv_bias.float().unsqueeze(1)).to(qkv.dtype).float()
+    qkv_act = F.silu(conv_out).to(qkv.dtype).float().T
 
     q = qkv_act[:, :qk_dim].view(seq_len, num_kv_heads, head_dim)
     k = qkv_act[:, qk_dim : 2 * qk_dim].view(seq_len, num_kv_heads, head_dim)
@@ -430,7 +431,19 @@ def test_byok_gdn_forward_matches_reference(precision: str) -> None:
     assert torch.allclose(pc2.float(), pc_all.float(), atol=1e-3, rtol=1e-3)
     assert torch.allclose(ps2, ps_all, atol=atol, rtol=atol)
 
-    # Low-norm Q/K (sqrt(sum_sq + eps)) and negative conv+SiLU rounding in ActT.
+    step_ys = []
+    cur_cs, cur_ssm = cs0, ssm0
+    for t in range(75):
+        yt, cur_cs, cur_ssm = run_engine(
+            ctx, 1, qkv[t : t + 1], z[t : t + 1], a[t : t + 1], b[t : t + 1], cur_cs, cur_ssm
+        )
+        step_ys.append(yt)
+    assert torch.allclose(torch.cat(step_ys, dim=0).float(), y_all.float(), atol=atol, rtol=atol)
+    assert torch.allclose(cur_cs.float(), pc_all.float(), atol=1e-3, rtol=1e-3)
+    assert torch.allclose(cur_ssm, ps_all, atol=atol, rtol=atol)
+
+    # Low-norm Q/K (sqrt(sum_sq + eps)), negative conv+SiLU rounding in ActT,
+    # and ActT beta rounding (b=9.0 in FP16, b=6.25 in BF16).
     for seq, prof_idx in ((1, 1), (35, 0)):
         conv_w_id = torch.zeros((conv_dim, d_conv), dtype=torch_dtype, device="cuda")
         conv_w_id[:, -1] = 1.0
@@ -442,12 +455,17 @@ def test_byok_gdn_forward_matches_reference(precision: str) -> None:
         qkv_edge[:, 2 * qk_dim :] = 0.5
         z_edge = torch.full((seq, d_inner), 0.5, dtype=torch_dtype, device="cuda")
         a_edge = torch.zeros((seq, H), dtype=torch_dtype, device="cuda")
-        b_edge = torch.full((seq, H), 9.0, dtype=torch_dtype, device="cuda")
+        beta_hi = 9.0 if precision == "fp16" else 6.25
+        b_edge = torch.full((seq, H), beta_hi, dtype=torch_dtype, device="cuda")
         b_edge[:, : H // 2] = 0.0
         cs_edge = torch.zeros((conv_dim, d_conv), dtype=torch_dtype, device="cuda")
         ssm_edge = torch.full((H, D, D), 0.1, dtype=torch.float32, device="cuda")
 
-        ctx.set_optimization_profile_async(prof_idx, torch.cuda.current_stream().cuda_stream)
+        assert ctx.set_optimization_profile_async(
+            prof_idx, torch.cuda.current_stream().cuda_stream
+        )
+        torch.cuda.synchronize()
+        assert ctx.active_optimization_profile == prof_idx
         ctx.set_input_shape("qkv", (seq, conv_dim))
         ctx.set_input_shape("z", (seq, d_inner))
         ctx.set_input_shape("a", (seq, H))
@@ -472,6 +490,71 @@ def test_byok_gdn_forward_matches_reference(precision: str) -> None:
         assert torch.allclose(y_edge.float(), ref_y, atol=edge_tol, rtol=edge_tol)
         assert torch.allclose(pc_edge.float(), ref_pc, atol=0.0, rtol=0.0)
         assert torch.allclose(ps_edge, ref_ps, atol=edge_tol, rtol=edge_tol)
+
+        # Explicitly isolate ActT beta rounding (b=9.0 in FP16 -> 1.0, b=6.25 in BF16 -> 1.0)
+        # with unit Q/K and large V so unrounded FP32 sigmoid(b) would exceed tolerance.
+        qkv_beta = torch.zeros((seq, conv_dim), dtype=torch_dtype, device="cuda")
+        qkv_beta[:, : 2 * qk_dim] = 1.0
+        qkv_beta[:, 2 * qk_dim :] = 100.0
+        b_only = torch.full((seq, H), beta_hi, dtype=torch_dtype, device="cuda")
+        ssm_zero_b = torch.zeros((H, D, D), dtype=torch.float32, device="cuda")
+        y_b = torch.empty((seq, d_inner), dtype=torch_dtype, device="cuda")
+        ps_b = torch.empty((H, D, D), dtype=torch.float32, device="cuda")
+        for name, tensor in {
+            "qkv": qkv_beta, "z": z_edge, "a": a_edge, "b": b_only,
+            "conv_state": cs_edge, "conv_w": conv_w_id, "conv_b": conv_b_zero,
+            "A": A, "dt_bias": dt_b, "norm_w": norm_w, "ssm_state": ssm_zero_b,
+            "out": y_b, "present_conv": pc_edge, "present_ssm": ps_b,
+        }.items():
+            ctx.set_tensor_address(name, tensor.data_ptr())
+        assert ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+        _, _, ref_ps_b = _reference_gdn_forward(
+            qkv_beta, z_edge, a_edge, b_only, cs_edge, conv_w_id, conv_b_zero,
+            A, dt_b, norm_w, ssm_zero_b, H, NKV, D,
+        )
+        assert torch.allclose(ps_b, ref_ps_b, atol=5e-3, rtol=5e-4)
+
+    # Mixed-magnitude decay within a 32-token chunk must not lose precision to FP32 prefix
+    # subtraction cancellation.
+    conv_w_id = torch.zeros((conv_dim, d_conv), dtype=torch_dtype, device="cuda")
+    conv_w_id[:, -1] = 1.0
+    conv_b_zero = torch.zeros((conv_dim,), dtype=torch_dtype, device="cuda")
+    qkv_dec = torch.zeros((32, conv_dim), dtype=torch_dtype, device="cuda")
+    qkv_dec[0, NKV * D :] = 1.0
+    z_dec = torch.ones((32, d_inner), dtype=torch_dtype, device="cuda")
+    a_dec = torch.full((32, H), -12.0, dtype=torch_dtype, device="cuda")
+    a_dec[0, :] = 128.0
+    b_dec = torch.zeros((32, H), dtype=torch_dtype, device="cuda")
+    A_dec = torch.full((H,), -128.0, dtype=torch.float32, device="cuda")
+    dt_zero = torch.zeros((H,), dtype=torch.float32, device="cuda")
+    nw_one = torch.ones((d_inner,), dtype=torch.float32, device="cuda")
+    cs_zero = torch.zeros((conv_dim, d_conv), dtype=torch_dtype, device="cuda")
+    ssm_zero = torch.zeros((H, D, D), dtype=torch.float32, device="cuda")
+
+    assert ctx.set_optimization_profile_async(0, torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    ctx.set_input_shape("qkv", (32, conv_dim))
+    ctx.set_input_shape("z", (32, d_inner))
+    ctx.set_input_shape("a", (32, H))
+    ctx.set_input_shape("b", (32, H))
+    y_dec = torch.empty((32, d_inner), dtype=torch_dtype, device="cuda")
+    pc_dec = torch.empty((conv_dim, d_conv), dtype=torch_dtype, device="cuda")
+    ps_dec = torch.empty((H, D, D), dtype=torch.float32, device="cuda")
+    for name, tensor in {
+        "qkv": qkv_dec, "z": z_dec, "a": a_dec, "b": b_dec,
+        "conv_state": cs_zero, "conv_w": conv_w_id, "conv_b": conv_b_zero,
+        "A": A_dec, "dt_bias": dt_zero, "norm_w": nw_one, "ssm_state": ssm_zero,
+        "out": y_dec, "present_conv": pc_dec, "present_ssm": ps_dec,
+    }.items():
+        ctx.set_tensor_address(name, tensor.data_ptr())
+    assert ctx.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    _, _, ref_ps_dec = _reference_gdn_forward(
+        qkv_dec, z_dec, a_dec, b_dec, cs_zero, conv_w_id, conv_b_zero,
+        A_dec, dt_zero, nw_one, ssm_zero, H, NKV, D,
+    )
+    assert torch.allclose(ps_dec, ref_ps_dec, atol=1e-4, rtol=1e-3)
 
 
 @pytest.mark.gpu
@@ -650,3 +733,75 @@ def test_dynamic_dual_profile_tiny_model_media_parity(precision: str) -> None:
         assert torch.allclose(dual_logits, ref_decode_logits[step], atol=atol, rtol=atol)
         assert (dual_logits - ref_decode_logits[step]).abs().mean().item() < (5e-3 if precision == "fp16" else 2e-2)
         assert int(dual_logits.argmax()) == int(ref_decode_logits[step].argmax())
+
+
+def test_native_kernels_cli_prefix_and_auto_fallback_vs_dynamic_error(
+    tmp_path, monkeypatch
+) -> None:
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from families.qwen3_8 import native_kernels
+
+    prefix = tmp_path / "opt_trtmc"
+    bin_dir = prefix / "bin"
+    lib_dir = prefix / "lib"
+    bin_dir.mkdir(parents=True)
+    lib_dir.mkdir(parents=True)
+    cli = bin_dir / "trtmc"
+    cli.write_text("", encoding="utf-8")
+    family_lib = lib_dir / "libtrtmc_model_qwen3_8.so"
+    bridge_lib = lib_dir / "libtrtmc_byok_tvm_ffi.so"
+    family_lib.write_bytes(b"")
+    bridge_lib.write_bytes(b"")
+
+    monkeypatch.setattr(native_kernels, "cmake_prefixes", lambda: [])
+    monkeypatch.setattr(native_kernels.byok, "__file__", str(tmp_path / "pkg" / "byok.py"))
+    monkeypatch.setattr(native_kernels.shutil, "which", lambda _name: str(cli))
+    monkeypatch.setattr(native_kernels.sysconfig, "get_path", lambda _name: None)
+
+    got_family, got_bridge = native_kernels._resolve_libraries()
+    assert got_family == family_lib
+    assert got_bridge == bridge_lib
+
+    # Bridge load/registration failure -> availability reason: auto falls back, dynamic raises.
+    monkeypatch.setattr(native_kernels, "_resolve_libraries", lambda: (family_lib, bridge_lib))
+
+    def _cdll_init_error(path, mode=None):
+        if Path(path) == bridge_lib:
+            return SimpleNamespace(
+                trtmc_load_byok_kernel=object(),
+                TVMFFIEnvGetStream=object(),
+                TVMFFIErrorSetRaisedFromCStr=object(),
+            )
+        return SimpleNamespace(
+            trtmc_qwen3_8_has_gdn_kernels=lambda: 1,
+            trtmc_qwen3_8_initialize_gdn_kernels=lambda: b"bridge registration failed",
+            trtmc_qwen3_8_gdn_workspace_bytes=object(),
+            __tvm_ffi_qwen3_8_gdn_forward=object(),
+        )
+
+    native_kernels._libraries.cache_clear()
+    monkeypatch.setattr(native_kernels.ctypes, "CDLL", _cdll_init_error)
+    reason = native_kernels.gdn_kernels_unavailable_reason()
+    assert reason == "bridge registration failed"
+
+    use_dynamic, static_reason = model._choose_prefill_engine(
+        "auto",
+        precision="fp16",
+        mtp=False,
+        prefill_chunk_len=128,
+        plugin_unavailable=native_kernels.gdn_kernels_unavailable_reason,
+    )
+    assert use_dynamic is False
+    assert static_reason == "bridge registration failed"
+
+    with pytest.raises(ValueError, match="bridge registration failed"):
+        model._choose_prefill_engine(
+            "dynamic",
+            precision="fp16",
+            mtp=False,
+            prefill_chunk_len=128,
+            plugin_unavailable=native_kernels.gdn_kernels_unavailable_reason,
+        )
+    native_kernels._libraries.cache_clear()

@@ -22,7 +22,29 @@ void check_cuda(cudaError_t status, const char* what) {
                                  cudaGetErrorString(status));
 }
 
-bool inspect_media_contract(const ITrtModule& module, int32_t& hidden_size, DType& dtype) {
+void validate_media_rows(const ITrtModule& module, const TensorInfo& input, int64_t expected_cols,
+                         int32_t min_rows, int32_t max_rows) {
+    if (input.shape.size() != 2 || input.shape[1] != expected_cols)
+        throw std::runtime_error("Qwen38PrefillRunner: media input '" + input.name +
+                                 "' has invalid shape");
+    if (input.shape[0] >= 0) {
+        if (min_rows != max_rows || input.shape[0] != min_rows)
+            throw std::runtime_error("Qwen38PrefillRunner: static media input '" + input.name +
+                                     "' row dimension does not match required range");
+        return;
+    }
+    const auto p_min =
+        module.input_profile_shape(input.name, module.profile_idx(), ProfileShapeSelector::kMin);
+    const auto p_max =
+        module.input_profile_shape(input.name, module.profile_idx(), ProfileShapeSelector::kMax);
+    if (p_min.size() != 2 || p_max.size() != 2 || p_min[1] != expected_cols ||
+        p_max[1] != expected_cols || p_min[0] <= 0 || p_min[0] > min_rows || p_max[0] < max_rows)
+        throw std::runtime_error("Qwen38PrefillRunner: media input '" + input.name +
+                                 "' profile bounds do not cover required row range");
+}
+
+bool inspect_media_contract(const ITrtModule& module, int32_t& hidden_size, DType& dtype,
+                            int32_t min_rows, int32_t max_rows, bool validate_rows) {
     int media_bindings = 0;
     for (const auto& input : module.input_info()) {
         if (input.name == "visual_embedding") {
@@ -31,6 +53,8 @@ bool inspect_media_contract(const ITrtModule& module, int32_t& hidden_size, DTyp
                  input.dtype != DType::kFloat32))
                 throw std::runtime_error(
                     "Qwen38PrefillRunner: media visual_embedding has invalid geometry/dtype");
+            if (validate_rows)
+                validate_media_rows(module, input, input.shape[1], min_rows, max_rows);
             hidden_size = static_cast<int32_t>(input.shape[1]);
             dtype = input.dtype;
             ++media_bindings;
@@ -38,11 +62,15 @@ bool inspect_media_contract(const ITrtModule& module, int32_t& hidden_size, DTyp
             if (input.shape.size() != 2 || input.shape[1] != 1 || input.dtype != DType::kInt32)
                 throw std::runtime_error(
                     "Qwen38PrefillRunner: media use_visual_embedding has invalid metadata");
+            if (validate_rows)
+                validate_media_rows(module, input, 1, min_rows, max_rows);
             ++media_bindings;
         } else if (input.name == "rotary_position_offsets") {
             if (input.shape.size() != 2 || input.shape[1] != 3 || input.dtype != DType::kInt32)
                 throw std::runtime_error(
                     "Qwen38PrefillRunner: media rotary_position_offsets has invalid metadata");
+            if (validate_rows)
+                validate_media_rows(module, input, 3, min_rows, max_rows);
             ++media_bindings;
         }
     }
@@ -80,7 +108,8 @@ Qwen38PrefillRunner::Qwen38PrefillRunner(std::unique_ptr<ITrtModule> module,
             throw std::runtime_error("Qwen38PrefillRunner: failed to allocate present K/V scratch");
     }
     dynamic_cache_ = module_->has_input("cache_k_0") && module_->input_is_dynamic("cache_k_0");
-    media_inputs_ = inspect_media_contract(*module_, media_hidden_size_, media_dtype_);
+    media_inputs_ =
+        inspect_media_contract(*module_, media_hidden_size_, media_dtype_, 1, chunk_len_, dynamic_);
     if (media_inputs_) {
         if (!dynamic_)
             throw std::runtime_error(
@@ -89,7 +118,7 @@ Qwen38PrefillRunner::Qwen38PrefillRunner(std::unique_ptr<ITrtModule> module,
             int32_t decode_hidden = 0;
             DType decode_dtype = DType::kFloat16;
             const bool decode_media =
-                inspect_media_contract(*decode_module_, decode_hidden, decode_dtype);
+                inspect_media_contract(*decode_module_, decode_hidden, decode_dtype, 1, 1, true);
             if (!decode_media || decode_hidden != media_hidden_size_ ||
                 decode_dtype != media_dtype_)
                 throw std::runtime_error(
@@ -99,7 +128,7 @@ Qwen38PrefillRunner::Qwen38PrefillRunner(std::unique_ptr<ITrtModule> module,
     } else if (decode_module_) {
         int32_t decode_hidden = 0;
         DType decode_dtype = DType::kFloat16;
-        if (inspect_media_contract(*decode_module_, decode_hidden, decode_dtype))
+        if (inspect_media_contract(*decode_module_, decode_hidden, decode_dtype, 1, 1, false))
             throw std::runtime_error(
                 "Qwen38PrefillRunner: prefill and decode profile media contracts disagree");
     }
@@ -224,6 +253,13 @@ void Qwen38PrefillRunner::run_chunk(const int32_t* tokens, int32_t n, std::vecto
             use_visual_buf_.assign(static_cast<std::size_t>(rows), 0);
             offsets_buf_.assign(static_cast<std::size_t>(rows) * 3, 0);
             if (media_prompt != nullptr) {
+                if (media_prompt->hidden_size != media_hidden_size_ ||
+                    media_prompt->dtype != media_dtype_ ||
+                    media_prompt->feature_rows.size() != media_prompt->positions.size())
+                    throw std::invalid_argument(
+                        "Qwen38PrefillRunner: media prompt metadata does not match engine");
+                const std::size_t total_feature_rows =
+                    visual_row_bytes_ > 0 ? media_prompt->features.size() / visual_row_bytes_ : 0;
                 const auto prompt_len = media_prompt->positions.size();
                 const int32_t decode_delta =
                     media_prompt->decode_position - static_cast<int32_t>(prompt_len);
@@ -237,6 +273,11 @@ void Qwen38PrefillRunner::run_chunk(const int32_t* tokens, int32_t n, std::vecto
                                 media_prompt->positions[u_pos][static_cast<std::size_t>(axis)] -
                                 pos;
                         const int32_t feature_row = media_prompt->feature_rows[u_pos];
+                        if (feature_row < -1 ||
+                            (feature_row >= 0 &&
+                             static_cast<std::size_t>(feature_row) >= total_feature_rows))
+                            throw std::invalid_argument(
+                                "Qwen38PrefillRunner: media prompt feature row out of bounds");
                         if (feature_row >= 0) {
                             use_visual_buf_[u_row] = 1;
                             std::memcpy(visual_buf_.data() + u_row * visual_row_bytes_,

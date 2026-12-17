@@ -52,19 +52,10 @@ if(TARGET trtmc_byok_tvm_ffi)
   target_include_directories(trtmc_model_qwen3_8 SYSTEM PRIVATE
     ${TRTMC_TVM_FFI_INCLUDE_DIR}
   )
-  target_link_libraries(trtmc_model_qwen3_8 PRIVATE
-    ${TRTMC_TVM_FFI_LIBRARY}
-  )
   add_dependencies(trtmc_model_qwen3_8 trtmc_byok_tvm_ffi)
   target_compile_definitions(trtmc_model_qwen3_8 PRIVATE TRTMC_QWEN3_8_HAS_GDN_KERNELS=1)
   target_compile_options(trtmc_model_qwen3_8 PRIVATE
     "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=true;--prec-div=true;--prec-sqrt=true;--ftz=false>"
-  )
-  set_property(TARGET trtmc_model_qwen3_8 APPEND PROPERTY
-    BUILD_RPATH "${TRTMC_TVM_FFI_LIBRARY_DIR}"
-  )
-  set_property(TARGET trtmc_model_qwen3_8 APPEND PROPERTY
-    INSTALL_RPATH "\$ORIGIN/../../tvm_ffi/lib;${TRTMC_TVM_FFI_LIBRARY_DIR}"
   )
 else()
   target_compile_definitions(trtmc_model_qwen3_8 PRIVATE TRTMC_QWEN3_8_HAS_GDN_KERNELS=0)
