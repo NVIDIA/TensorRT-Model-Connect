@@ -177,6 +177,13 @@ struct NativeDecoder::Impl {
                 throw std::invalid_argument("Qwen4-MoE dual_profile must be a boolean");
             dual_profile = dp.get<bool>() && chunk > 1;
         }
+        bool byok_gdn = false;
+        if (layout.contains("byok_gdn")) {
+            const auto& bg = layout.at("byok_gdn");
+            if (!bg.is_boolean())
+                throw std::invalid_argument("Qwen4-MoE byok_gdn must be a boolean");
+            byok_gdn = bg.get<bool>();
+        }
 
         lin_conv_hist = require_int32(layout, "linear_conv_kernel_dim", 2, 32) - 1;
         lin_conv_dim = require_int32(layout, "linear_conv_dim", 1, 65536);
@@ -223,12 +230,8 @@ struct NativeDecoder::Impl {
                 break;
             }
         }
-#if TRTMC_QWEN4_MOE_HAS_GDN_KERNELS
-        if (has_linear_attention)
+        if (has_linear_attention && byok_gdn)
             initialize_gdn_kernels();
-#else
-        (void)has_linear_attention;
-#endif
 
         cudaStream_t shared_stream = nullptr;
         auto load_mod = [&](const std::string& name) {

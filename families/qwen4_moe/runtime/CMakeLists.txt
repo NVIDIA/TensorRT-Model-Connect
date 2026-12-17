@@ -50,8 +50,8 @@ if(TARGET trtmc_byok_tvm_ffi)
   target_include_directories(trtmc_model_qwen4_moe SYSTEM PRIVATE
     ${TRTMC_TVM_FFI_INCLUDE_DIR}
   )
+  add_dependencies(trtmc_model_qwen4_moe trtmc_byok_tvm_ffi)
   target_link_libraries(trtmc_model_qwen4_moe PRIVATE
-    trtmc_byok_tvm_ffi
     ${TRTMC_TVM_FFI_LIBRARY}
   )
   target_compile_definitions(trtmc_model_qwen4_moe PRIVATE TRTMC_QWEN4_MOE_HAS_GDN_KERNELS=1)

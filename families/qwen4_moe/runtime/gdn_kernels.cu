@@ -439,12 +439,13 @@ gdn_recurrence_general_kernel(const std::uint16_t* __restrict__ qkv,
         }
         __syncthreads();
 
+        const float safe_k_limit = inv_sqrt_kdim * 1.0e18F;
         const float max_q =
             fmaxf(fmaxf(sh_wmax_q[0], sh_wmax_q[1]), fmaxf(sh_wmax_q[2], sh_wmax_q[3]));
         const float max_k =
             fmaxf(fmaxf(sh_wmax_k[0], sh_wmax_k[1]), fmaxf(sh_wmax_k[2], sh_wmax_k[3]));
-        const float scale_q = (max_q > 1.0e18F) ? (1.0F / max_q) : 1.0F;
-        const float scale_k = (max_k > 1.0e18F) ? (1.0F / max_k) : 1.0F;
+        const float scale_q = (max_q > safe_k_limit) ? (1.0F / max_q) : 1.0F;
+        const float scale_k = (max_k > safe_k_limit) ? (1.0F / max_k) : 1.0F;
 
         float local_sum_q = 0.0F;
         float local_sum_k = 0.0F;
@@ -464,12 +465,11 @@ gdn_recurrence_general_kernel(const std::uint16_t* __restrict__ qkv,
 
         const float sum_q = sh_wsum_q[0] + sh_wsum_q[1] + sh_wsum_q[2] + sh_wsum_q[3];
         const float sum_k = sh_wsum_k[0] + sh_wsum_k[1] + sh_wsum_k[2] + sh_wsum_k[3];
-        const float q_factor =
-            rsqrtf(sum_q + 1.0e-6F * scale_q * scale_q) * scale_q * inv_sqrt_kdim;
-        const float k_factor = rsqrtf(sum_k + 1.0e-6F * scale_k * scale_k) * scale_k;
+        const float q_inv_scaled = rsqrtf(sum_q + 1.0e-6F * scale_q * scale_q) * inv_sqrt_kdim;
+        const float k_inv_scaled = rsqrtf(sum_k + 1.0e-6F * scale_k * scale_k);
         for (int ki = tid; ki < k_dim; ki += kBlockThreads) {
-            sh_q[ki] *= q_factor;
-            sh_k[ki] *= k_factor;
+            sh_q[ki] = (sh_q[ki] * scale_q) * q_inv_scaled;
+            sh_k[ki] = (sh_k[ki] * scale_k) * k_inv_scaled;
         }
         __syncthreads();
 
@@ -571,8 +571,9 @@ __global__ void gdn_gated_rmsnorm_inplace_kernel(std::uint16_t* __restrict__ out
         sh_wmax[warp_id] = wmax;
     __syncthreads();
 
+    const float safe_v_limit = rsqrtf(static_cast<float>(v_dim)) * 1.0e18F;
     const float max_abs = fmaxf(fmaxf(sh_wmax[0], sh_wmax[1]), fmaxf(sh_wmax[2], sh_wmax[3]));
-    const float scale = (max_abs > 1.0e18F) ? (1.0F / max_abs) : 1.0F;
+    const float scale = (max_abs > safe_v_limit) ? (1.0F / max_abs) : 1.0F;
 
     float local_sum = 0.0F;
     for (int j = tid; j < v_dim; j += kBlockThreads) {
@@ -586,16 +587,16 @@ __global__ void gdn_gated_rmsnorm_inplace_kernel(std::uint16_t* __restrict__ out
 
     const float mean_sq =
         (sh_wsum[0] + sh_wsum[1] + sh_wsum[2] + sh_wsum[3]) / static_cast<float>(v_dim);
-    const float inv_rms = rsqrtf(mean_sq + eps * scale * scale) * scale;
+    const float inv_rms_scaled = rsqrtf(mean_sq + eps * scale * scale);
 
     for (int j = tid; j < v_dim; j += kBlockThreads) {
         const std::size_t idx = base + static_cast<std::size_t>(j);
-        const float y = bf16_to_f32(out[idx]);
+        const float ys = bf16_to_f32(out[idx]) * scale;
         const float zv = z[idx];
         const float gate = (gate_type == static_cast<int>(GdnGateType::kSigmoid))
                                ? safe_sigmoid(zv)
                                : (zv * safe_sigmoid(zv));
-        const float gated = y * inv_rms * norm_w[j] * gate;
+        const float gated = (ys * inv_rms_scaled) * norm_w[j] * gate;
         out[idx] = f32_to_bf16(gated);
     }
     (void)v_heads;

@@ -46,5 +46,6 @@ void initialize_gdn_kernels();
 } // namespace trtmc::qwen4_moe
 
 extern "C" {
+int trtmc_qwen4_moe_has_gdn_kernels() noexcept;
 const char* trtmc_qwen4_moe_initialize_gdn_kernels() noexcept;
 }

@@ -246,6 +246,8 @@ def delta_attention_sublayer(
     layer_idx: int,
     config: Qwen4MoeTextConfig,
     max_chunk_tokens: int,
+    *,
+    use_byok: bool | None = None,
 ):
     prefix = f"model.language_model.layers.{layer_idx}"
 
@@ -259,6 +261,7 @@ def delta_attention_sublayer(
             prefix + ".linear_attn",
             config,
             max_chunk_tokens,
+            use_byok=use_byok,
         )
 
     return gated_sublayer(

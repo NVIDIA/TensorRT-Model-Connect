@@ -426,6 +426,40 @@ def test_byok_gdn_extreme_values_stay_finite():
     assert np.isfinite(got["new_state"]).all()
     assert np.isfinite(got["new_history"].astype(np.float32)).all()
 
+    # Wide head (512) with 9e17 BF16 values overflows FP32 sum-of-squares unless
+    # rescaling threshold scales with 1 / sqrt(dim).
+    wide_dim = 512
+    wide_conv_dim = 2 * 1 * wide_dim + 1 * wide_dim
+    wide_engine = _build_byok_engine(
+        k_heads=1,
+        v_heads=1,
+        k_dim=wide_dim,
+        v_dim=wide_dim,
+        kernel_size=4,
+        max_tokens=2,
+        gate_type="sigmoid",
+    )
+    wide_feeds = {
+        "qkv": np.full((1, wide_conv_dim), 9e17, dtype=np.float32).astype(ml_dtypes.bfloat16),
+        "z": np.zeros((1, wide_dim), dtype=np.float32),
+        "a_proj": np.zeros((1, 1), dtype=np.float32),
+        "b_raw": np.zeros((1, 1), dtype=np.float32),
+        "history": np.zeros((3, wide_conv_dim), dtype=ml_dtypes.bfloat16),
+        "conv_w": np.pad(
+            np.ones((wide_conv_dim, 1), dtype=np.float32), ((0, 0), (3, 0))
+        ),
+        "neg_exp_a": np.array([-0.5], dtype=np.float32),
+        "dt_bias": np.zeros((1,), dtype=np.float32),
+        "norm_w": np.ones((wide_dim,), dtype=np.float32),
+        "state": np.zeros((1, wide_dim, wide_dim), dtype=np.float32),
+    }
+    wide_got = _run_engine(wide_engine, wide_feeds, profile_idx=1)
+    wide_out = wide_got["out"].astype(np.float32)
+    assert np.isfinite(wide_out).all()
+    assert float(np.abs(wide_out).min()) > 0.1
+    assert np.isfinite(wide_got["new_state"]).all()
+    assert float(np.abs(wide_got["new_state"]).max()) > 1e10
+
 
 @covers_variant(precision="bf16")
 def test_qwen4_moe_bundle_uses_dynamic_chunk_and_dual_profile(tmp_path):
@@ -495,6 +529,7 @@ def test_qwen4_moe_bundle_uses_dynamic_chunk_and_dual_profile(tmp_path):
 
     layout = writer.jsons["decoder_layout.json"]
     assert layout["dual_profile"] is True
+    assert layout["byok_gdn"] is True
     assert layout["max_chunk"] == 127
 
     runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))

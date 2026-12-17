@@ -256,7 +256,8 @@ def build(request, writer) -> None:
     input_limit = min(4096, capacity - 1)
     if input_limit < 1:
         raise ValueError("qwen4_moe max_sequence_length must leave room for generation")
-    default_chunk = _DEFAULT_DYNAMIC_CHUNK if gdn_kernels_available() else _DEFAULT_CHUNK
+    use_byok_gdn = gdn_kernels_available()
+    default_chunk = _DEFAULT_DYNAMIC_CHUNK if use_byok_gdn else _DEFAULT_CHUNK
     chunk = min(default_chunk, input_limit)
     verbose = bool(request.verbose)
 
@@ -316,7 +317,13 @@ def build(request, writer) -> None:
             del plan
 
         write_language_decoder(
-            checkpoint, writer, cfg.text, chunk=chunk, capacity=capacity, verbose=verbose
+            checkpoint,
+            writer,
+            cfg.text,
+            chunk=chunk,
+            capacity=capacity,
+            use_byok_gdn=use_byok_gdn,
+            verbose=verbose,
         )
 
     with writer.open_section("tokenizer.json") as out, tokenizer_path.open("rb") as src:

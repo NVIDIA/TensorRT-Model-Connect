@@ -64,6 +64,8 @@ def decoder_layer(
     config: Qwen4MoeTextConfig,
     layer_idx: int,
     max_chunk: int,
+    *,
+    use_byok_gdn: bool | None = None,
 ) -> dict[str, trt.ITensor]:
     """Compose one Qwen4-MoE decoder layer up to MoE routing (experts run via expert.plan)."""
     updated: dict[str, trt.ITensor] = {}
@@ -81,7 +83,15 @@ def decoder_layer(
     kind = config.layer_types[layer_idx]
     if kind == "linear_attention":
         hyper, (updated["new_history"], updated["new_state"]) = delta_attention_sublayer(
-            g, hyper, state["history"], state["state"], checkpoint, layer_idx, config, max_chunk
+            g,
+            hyper,
+            state["history"],
+            state["state"],
+            checkpoint,
+            layer_idx,
+            config,
+            max_chunk,
+            use_byok=use_byok_gdn,
         )
     elif kind == "full_attention":
         past = (state["key"], state["value"], state["index_key"])
@@ -161,6 +171,7 @@ def write_language_decoder(
     *,
     chunk: int,
     capacity: int,
+    use_byok_gdn: bool | None = None,
     verbose: bool = False,
 ) -> None:
     """Build and serialize all language decoder TRT plans, PLE table, and BF16 expert sections."""
@@ -204,6 +215,9 @@ def write_language_decoder(
             )
         }
 
+    from .native_kernels import gdn_kernels_available
+
+    resolved_byok_gdn = gdn_kernels_available() if use_byok_gdn is None else bool(use_byok_gdn)
     use_dual_profile = chunk > 1
     _build_and_write_plan(
         writer, "embed.plan", chunk, _embed, dual_profile=use_dual_profile, verbose=verbose
@@ -261,7 +275,14 @@ def write_language_decoder(
                     "index_key", bf16, (capacity, config.indexer_head_dim)
                 )
             return decoder_layer(
-                g, rows("hyper", bf16, config.hc_hidden_size), state, checkpoint, config, idx, chunk
+                g,
+                rows("hyper", bf16, config.hc_hidden_size),
+                state,
+                checkpoint,
+                config,
+                idx,
+                chunk,
+                use_byok_gdn=resolved_byok_gdn,
             )
 
         _build_and_write_plan(
@@ -302,6 +323,7 @@ def write_language_decoder(
             "ngram_eos": config.ngram_eos_token_id,
             "max_chunk": chunk,
             "dual_profile": use_dual_profile,
+            "byok_gdn": resolved_byok_gdn,
             "capacity": capacity,
             "layers": list(config.layer_types),
         },
