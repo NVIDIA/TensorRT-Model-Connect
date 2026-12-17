@@ -17,8 +17,23 @@ import tensorrt as trt
 
 from .checkpoint import Checkpoint, ModelConfig
 from .graph import Graph
+from .native_kernels import add_gdn_forward, gdn_kernels_available
 
 MASKED_SCORE = -1.0e4
+DYNAMIC_PREFILL_MAX_TOKENS = 1024
+DYNAMIC_PREFILL_OPT_TOKENS = 256
+
+
+def dynamic_decoder_max_chunk(config: ModelConfig, capacity: int) -> int | None:
+    """Return max prefill chunk size when TVM-FFI BYOK dynamic GDN is available."""
+    t = config.text
+    if (
+        not gdn_kernels_available()
+        or t.linear_key_dim != t.linear_value_dim
+        or t.linear_value_heads % t.linear_key_heads != 0
+    ):
+        return None
+    return min(DYNAMIC_PREFILL_MAX_TOKENS, capacity)
 
 
 def rope_tables(positions: int, rotary_dim: int, theta: float) -> tuple[np.ndarray, np.ndarray]:
@@ -142,6 +157,52 @@ class _Builder:
                        self.projection(f"{p}.out_proj.weight", t.hidden_size, self.value_dim))
         return out, present_conv, state
 
+    def delta_net_dynamic(self, x, conv_state, ssm_state, prefix: str, max_chunk: int):
+        g, t = self.g, self.t
+        p = f"{prefix}.linear_attn"
+        heads, key_heads, head_dim = t.linear_value_heads, t.linear_key_heads, t.linear_value_dim
+        qkv = g.linear(x, self.projection(f"{p}.in_proj_qkv.weight", self.conv_dim, t.hidden_size))
+        z = g.linear(x, self.projection(f"{p}.in_proj_z.weight", self.value_dim, t.hidden_size))
+        b = g.linear(x, self.projection(f"{p}.in_proj_b.weight", heads, t.hidden_size))
+        a = g.linear(x, self.projection(f"{p}.in_proj_a.weight", heads, t.hidden_size))
+
+        kernel = t.linear_conv_kernel
+        conv_w = g.constant(
+            self.weight(f"{p}.conv1d.weight", (self.conv_dim, 1, kernel)).reshape(self.conv_dim, kernel),
+            g.np_work,
+        )
+        if self.ck.has(f"{p}.conv1d.bias"):
+            conv_bias_arr = self.weight(f"{p}.conv1d.bias", (self.conv_dim,))
+        else:
+            conv_bias_arr = np.zeros((self.conv_dim,), dtype=np.float32)
+        conv_bias = g.constant(conv_bias_arr, g.np_work)
+        a_log = self.weight(f"{p}.A_log", (heads,))
+        a_const = g.constant(-np.exp(g.rounded(a_log)).astype(np.float32), np.float32)
+        dt_bias = g.constant(g.rounded(self.weight(f"{p}.dt_bias", (heads,))).astype(np.float32), np.float32)
+        norm_w = g.constant(g.rounded(self.weight(f"{p}.norm.weight", (head_dim,))).astype(np.float32), np.float32)
+
+        gated, present_conv, present_ssm = add_gdn_forward(
+            g.network,
+            qkv=qkv,
+            z=z,
+            a_raw=a,
+            b_raw=b,
+            conv_state_in=conv_state,
+            conv_w=conv_w,
+            conv_bias=conv_bias,
+            A=a_const,
+            dt_bias=dt_bias,
+            norm_w=norm_w,
+            ssm_state_in=ssm_state,
+            num_heads=heads,
+            num_kv_heads=key_heads,
+            head_dim=head_dim,
+            max_tokens=max_chunk,
+            eps=t.rms_norm_eps,
+        )
+        out = g.linear(gated, self.projection(f"{p}.out_proj.weight", t.hidden_size, self.value_dim))
+        return out, present_conv, present_ssm
+
     def attention(self, x, cache_k, cache_v, mask, position, cos, sin, prefix: str):
         g, t = self.g, self.t
         p = f"{prefix}.self_attn"
@@ -183,9 +244,183 @@ class _Builder:
         out = g.linear(gated, self.projection(f"{p}.o_proj.weight", t.hidden_size, heads * head_dim))
         return out, k_row, v_row
 
+    def attention_dynamic(
+        self, x, cache_k, cache_v, cache_write_idx, kv_len, position, cos, sin, prefix: str
+    ):
+        g, t = self.g, self.t
+        p = f"{prefix}.self_attn"
+        heads, kv_heads, head_dim = t.num_heads, t.num_kv_heads, t.head_dim
+        q_proj = self.projection(f"{p}.q_proj.weight", 2 * heads * head_dim, t.hidden_size)
+        columns = np.arange(2 * heads * head_dim).reshape(heads, 2 * head_dim)
+        query = g.linear(x, np.ascontiguousarray(q_proj[:, columns[:, :head_dim].reshape(-1)]))
+        gate = g.linear(x, np.ascontiguousarray(q_proj[:, columns[:, head_dim:].reshape(-1)]))
+        key = g.linear(x, self.projection(f"{p}.k_proj.weight", self.kv_dim, t.hidden_size))
+        value = g.linear(x, self.projection(f"{p}.v_proj.weight", self.kv_dim, t.hidden_size))
+
+        pos_2d = g.reshape(position, (1, -1))
+
+        def norm_and_rotate(tensor, count, name):
+            rows = g.reshape(tensor, (-1, count, head_dim))
+            normed = g.rms_norm(
+                rows, 1.0 + self.weight(f"{p}.{name}.weight", (head_dim,)), t.rms_norm_eps
+            )
+            heads_4d = g.transpose(g.reshape(normed, (1, -1, count, head_dim)), (0, 2, 1, 3))
+            layer = g.network.add_rotary_embedding(heads_4d, cos, sin, False, t.rotary_dim)
+            layer.set_input(3, pos_2d)
+            return layer.get_output(0)
+
+        q_4d = norm_and_rotate(query, heads, "q_norm")
+        k_4d = norm_and_rotate(key, kv_heads, "k_norm")
+        v_4d = g.transpose(g.reshape(value, (1, -1, kv_heads, head_dim)), (0, 2, 1, 3))
+
+        update_k = g.network.add_kv_cache_update(
+            cache_k, k_4d, cache_write_idx, trt.KVCacheMode.LINEAR
+        )
+        update_v = g.network.add_kv_cache_update(
+            cache_v, v_4d, cache_write_idx, trt.KVCacheMode.LINEAR
+        )
+        if update_k is None or update_v is None:
+            raise RuntimeError("minicpm_ocr: TensorRT failed to create KV cache update layers")
+        cache_k_out = update_k.get_output(0)
+        cache_v_out = update_v.get_output(0)
+        zero = g.scalar(0.0, g.work, 4)
+        key_attn = g.add(cache_k_out, zero)
+        val_attn = g.add(cache_v_out, zero)
+        q_scaled = g.mul(q_4d, g.scalar(head_dim ** -0.5, g.work, 4))
+        attn = g.network.add_attention(
+            q_scaled, key_attn, val_attn, trt.AttentionNormalizationOp.SOFTMAX, False
+        )
+        if attn is None:
+            raise RuntimeError("minicpm_ocr: TensorRT rejected the native KV attention layer")
+        attn.decomposable = True
+        attn.key_value_lengths = kv_len
+        attn.causal_kind = trt.CausalMaskKind.LOWER_RIGHT
+        ctx = g.transpose(attn.get_output(0), (0, 2, 1, 3))
+        ctx = g.reshape(ctx, (-1, heads * head_dim))
+        gated = g.mul(ctx, g.activation(gate, trt.ActivationType.SIGMOID))
+        out = g.linear(gated, self.projection(f"{p}.o_proj.weight", t.hidden_size, heads * head_dim))
+        return out, cache_k_out, cache_v_out
+
+
+def _build_dynamic_decoder_engine(
+    checkpoint: Checkpoint,
+    config: ModelConfig,
+    precision: str,
+    capacity: int,
+    max_chunk: int,
+    verbose: bool,
+) -> bytes:
+    t = config.text
+    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    build_config = builder.create_builder_config()
+    build_config.builder_optimization_level = 3
+    if precision == "fp32":
+        build_config.clear_flag(trt.BuilderFlag.TF32)
+    else:
+        build_config.set_flag(trt.BuilderFlag.TF32)
+    g = Graph(network, trt.float16 if precision == "fp16" else trt.float32)
+    b = _Builder(g, checkpoint, config, capacity)
+
+    token = network.add_input("token_id", trt.int32, (-1,))
+    position = network.add_input("position_id", trt.int32, (-1,))
+    visual = network.add_input("visual_embedding", g.work, (-1, t.hidden_size))
+    use_visual = network.add_input("use_visual_embedding", trt.int32, (-1, 1))
+    cache_write_idx = network.add_input("cache_write_idx", trt.int32, (1,))
+    kv_len = network.add_input("kv_len", trt.int32, (1,))
+
+    linear_layers = [i for i, kind in enumerate(t.layer_types) if kind == "linear_attention"]
+    attention_layers = [i for i, kind in enumerate(t.layer_types) if kind == "full_attention"]
+    conv_shape = (b.conv_dim, t.linear_conv_kernel)
+    ssm_shape = (t.linear_value_heads, t.linear_key_dim, t.linear_value_dim)
+    kv_shape = (1, t.num_kv_heads, capacity, t.head_dim)
+    conv_inputs = [network.add_input(f"conv_state_{i}", g.work, conv_shape) for i in range(len(linear_layers))]
+    ssm_inputs = [network.add_input(f"ssm_state_{i}", trt.float32, ssm_shape) for i in range(len(linear_layers))]
+    cache_k = [network.add_input(f"cache_k_{i}", g.work, kv_shape) for i in range(len(attention_layers))]
+    cache_v = [network.add_input(f"cache_v_{i}", g.work, kv_shape) for i in range(len(attention_layers))]
+
+    opt_chunk = min(DYNAMIC_PREFILL_OPT_TOKENS, max_chunk)
+    prefill_profile = builder.create_optimization_profile()
+    prefill_profile.set_shape("token_id", (1,), (opt_chunk,), (max_chunk,))
+    prefill_profile.set_shape("position_id", (1,), (opt_chunk,), (max_chunk,))
+    prefill_profile.set_shape("visual_embedding", (1, t.hidden_size), (opt_chunk, t.hidden_size),
+                              (max_chunk, t.hidden_size))
+    prefill_profile.set_shape("use_visual_embedding", (1, 1), (opt_chunk, 1), (max_chunk, 1))
+    build_config.add_optimization_profile(prefill_profile)
+
+    decode_profile = builder.create_optimization_profile()
+    decode_profile.set_shape("token_id", (1,), (1,), (1,))
+    decode_profile.set_shape("position_id", (1,), (1,), (1,))
+    decode_profile.set_shape("visual_embedding", (1, t.hidden_size), (1, t.hidden_size), (1, t.hidden_size))
+    decode_profile.set_shape("use_visual_embedding", (1, 1), (1, 1), (1, 1))
+    build_config.add_optimization_profile(decode_profile)
+
+    embedding = checkpoint.tensor("model.language_model.embed_tokens.weight", (t.vocab_size, t.hidden_size))
+    table = g.constant(embedding, g.np_work)
+    x = network.add_gather(table, token, 0).get_output(0)
+    x = network.add_select(g.cast(use_visual, trt.bool), visual, g.reshape(x, (-1, t.hidden_size))).get_output(0)
+
+    cos, sin = rope_tables(capacity + 1, t.rotary_dim, t.rope_theta)
+    cos_t, sin_t = g.constant(cos, g.np_work), g.constant(sin, g.np_work)
+    presents = []
+    linear_index = attention_index = 0
+    for layer, kind in enumerate(t.layer_types):
+        prefix = f"model.language_model.layers.{layer}"
+        normed = b.centred_norm(x, f"{prefix}.input_layernorm.weight", t.hidden_size)
+        if kind == "linear_attention":
+            out, present_conv, present_ssm = b.delta_net_dynamic(
+                normed, conv_inputs[linear_index], ssm_inputs[linear_index], prefix, max_chunk
+            )
+            presents += [
+                (f"present_conv_{linear_index}", present_conv, g.work),
+                (f"present_ssm_{linear_index}", present_ssm, trt.float32),
+            ]
+            linear_index += 1
+        else:
+            out, ck_out, cv_out = b.attention_dynamic(
+                normed,
+                cache_k[attention_index],
+                cache_v[attention_index],
+                cache_write_idx,
+                kv_len,
+                position,
+                cos_t,
+                sin_t,
+                prefix,
+            )
+            presents += [
+                (f"cache_k_out_{attention_index}", ck_out, g.work),
+                (f"cache_v_out_{attention_index}", cv_out, g.work),
+            ]
+            attention_index += 1
+        x = g.add(x, out)
+        x = g.add(x, b.mlp(b.centred_norm(x, f"{prefix}.post_attention_layernorm.weight", t.hidden_size), prefix))
+
+    seq_shape = network.add_shape(token).get_output(0)
+    last_idx = g.sub(seq_shape, g.constant(np.array([1], dtype=np.int64), np.int64))
+    x_last = network.add_gather(x, last_idx, 0).get_output(0)
+    x_last = b.centred_norm(x_last, "model.language_model.norm.weight", t.hidden_size)
+    logits = g.linear(x_last, np.ascontiguousarray(embedding.T))
+    logits = g.fp32(logits)
+    logits.name = "logits"
+    network.mark_output(logits)
+    for name, tensor, dtype in presents:
+        tensor = g.cast(tensor, dtype)
+        tensor.name = name
+        network.mark_output(tensor)
+
+    plan = builder.build_serialized_network(network, build_config)
+    if plan is None:
+        raise RuntimeError("minicpm_ocr: TensorRT failed to build the dynamic dual-profile decoder engine")
+    return bytes(plan)
+
 
 def build_decoder_engine(checkpoint: Checkpoint, config: ModelConfig, precision: str, capacity: int,
                          verbose: bool) -> bytes:
+    max_chunk = dynamic_decoder_max_chunk(config, capacity)
+    if max_chunk is not None:
+        return _build_dynamic_decoder_engine(checkpoint, config, precision, capacity, max_chunk, verbose)
     t = config.text
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
