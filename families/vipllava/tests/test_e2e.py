@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "vipllava"
 TASKS = frozenset({"image_to_spatial_features"})
@@ -66,9 +67,15 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         ("flipped-noise", Image.fromarray(pixels[::-1].copy())),
         ("vehicle-photo", vehicle),
     )
+    image_paths = {name: tmp_path / f"{name}.png" for name, _ in fixtures}
     for name, image in fixtures:
-        path = tmp_path / f"{name}.png"
-        image.save(path)
+        image.save(image_paths[name])
+    record_evidence(
+        "inputs", {"images": list(image_paths.values()), "fixture_names": list(image_paths)}
+    )
+    atol, rtol = 0.001, 0.0001
+    record_evidence("thresholds", {"atol": atol, "rtol": rtol})
+    for name, image in fixtures:
         result = subprocess.run(
             [
                 str(binary),
@@ -79,7 +86,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 "--task",
                 MANIFEST["task"],
                 "--image",
-                str(path),
+                str(image_paths[name]),
             ],
             check=True,
             capture_output=True,
@@ -107,9 +114,11 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             assert native["axes"] == ["channel", "y", "x"]
             assert native["stride_y"] == native["stride_x"] == 14
             values = np.asarray(native["values"], dtype=np.float32).reshape(features.shape)
+            record_evidence("native", {"fixture": name, "values": values})
+            record_evidence("reference", {"fixture": name, "values": features})
             assert np.isfinite(values).all()
             np.testing.assert_allclose(
-                values, features, atol=0.001, rtol=0.0001, err_msg=f"fixture: {name}"
+                values, features, atol=atol, rtol=rtol, err_msg=f"fixture: {name}"
             )
         transform = actual["source_to_processed"]
         assert transform["scale_y"] == transform["scale_x"] == 1.0
