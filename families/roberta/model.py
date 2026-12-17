@@ -337,6 +337,12 @@ def _native_tokenizer_json(model_dir: Path) -> bytes:
         model["type"] = model_type
     elif declared_type != model_type:
         raise ValueError("RoBERTa tokenizer.json model.type does not match model.vocab")
+    if model_type == "Unigram" and (payload.get("pre_tokenizer") or {}).get("type") == "Metaspace":
+        # Note (Jiaxin Deng): Transformers can normalize legacy Metaspace behavior when loading.
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True, use_fast=True)
+        payload = json.loads(tokenizer.backend_tokenizer.to_str())
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
