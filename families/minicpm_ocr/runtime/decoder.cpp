@@ -74,7 +74,8 @@ Decoder::Decoder(std::unique_ptr<ITrtModule> engine, DecoderGeometry geometry,
         throw std::runtime_error("Invalid MiniCPM-OCR decoder geometry");
     if (g.dual_profile) {
         if (!prefill_ || !prefill_->ok() || g.num_kv_heads <= 0 || g.head_dim <= 0 ||
-            g.num_kv_heads * g.head_dim != g.kv_dim || g.max_prefill_chunk <= 0)
+            static_cast<int64_t>(g.num_kv_heads) * g.head_dim != g.kv_dim ||
+            g.max_prefill_chunk <= 0)
             throw std::runtime_error("Invalid MiniCPM-OCR dual-profile decoder geometry");
     }
     stream_ = engine_->stream();
