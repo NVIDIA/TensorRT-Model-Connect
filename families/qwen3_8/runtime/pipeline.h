@@ -34,17 +34,6 @@ struct RecurrentGenConfig {
     std::string chat_template_format{};
 };
 
-// Request-owned visual rows and provider MRoPE coordinates. Byte storage preserves
-// the decoder precision; a row is substituted only at its matching prompt token.
-struct Qwen38MediaPrompt {
-    std::vector<std::array<int32_t, 3>> positions;
-    std::vector<int32_t> feature_rows; // -1 for text, otherwise a row in features
-    std::vector<uint8_t> features;
-    DType dtype{DType::kFloat16};
-    int32_t hidden_size{0};
-    int32_t decode_position{0}; // next logical position, independent of KV length
-};
-
 class RecurrentPipeline final : public ITextGeneration {
   public:
     RecurrentPipeline(std::unique_ptr<ITrtModule> decoder,

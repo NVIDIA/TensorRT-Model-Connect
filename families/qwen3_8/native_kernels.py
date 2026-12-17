@@ -1,0 +1,156 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Family-owned dynamic Gated DeltaNet kernels bound through the TVM-FFI BYOK contract."""
+
+from __future__ import annotations
+
+import ctypes
+from functools import cache
+from pathlib import Path
+import sysconfig
+from typing import Any
+
+import tensorrt_model_connect.byok as byok
+from tensorrt_model_connect.build import cmake_prefixes
+from tensorrt_model_connect.byok import add_kernel
+
+
+def _runtime_root() -> Path:
+    roots = [*cmake_prefixes(), Path(byok.__file__).resolve().parent / "bin"]
+    platlib = sysconfig.get_path("platlib")
+    if platlib:
+        roots.append(Path(platlib) / "tensorrt_model_connect/bin")
+    for root in roots:
+        for directory in (root, root / "lib", root / "lib64"):
+            if (directory / "libtrtmc_model_qwen3_8.so").is_file() and (
+                directory / "libtrtmc_byok_tvm_ffi.so"
+            ).is_file():
+                return directory.resolve()
+    raise FileNotFoundError(
+        "Qwen3.8 dynamic GDN kernels require libtrtmc_model_qwen3_8.so and "
+        "libtrtmc_byok_tvm_ffi.so; install the native wheel or include the native "
+        "build directory in CMAKE_PREFIX_PATH"
+    )
+
+
+@cache
+def _libraries(root: Path) -> tuple[ctypes.CDLL, Path]:
+    family = root / "libtrtmc_model_qwen3_8.so"
+    bridge = root / "libtrtmc_byok_tvm_ffi.so"
+    library = ctypes.CDLL(str(family), mode=ctypes.RTLD_GLOBAL)
+    initialize = library.trtmc_qwen3_8_initialize_gdn_kernels
+    initialize.argtypes = []
+    initialize.restype = ctypes.c_char_p
+    error = initialize()
+    if error is not None:
+        raise RuntimeError(error.decode("utf-8", errors="replace"))
+    return library, bridge
+
+
+def gdn_kernels_unavailable_reason() -> str | None:
+    """Return None when the TVM-FFI BYOK GDN kernel library is loadable, else why not."""
+    try:
+        _libraries(_runtime_root())
+    except (FileNotFoundError, OSError, AttributeError, RuntimeError) as error:
+        return str(error)
+    return None
+
+
+def gdn_kernels_available() -> bool:
+    """Return True when the native TVM-FFI BYOK GDN kernel library is loadable."""
+    return gdn_kernels_unavailable_reason() is None
+
+
+def gdn_workspace_bytes(max_tokens: int, conv_dim: int, num_heads: int, head_dim: int) -> int:
+    """Query exact scratch workspace bytes required for dynamic sequences 1..max_tokens."""
+    library, _ = _libraries(_runtime_root())
+    query = library.trtmc_qwen3_8_gdn_workspace_bytes
+    query.argtypes = [ctypes.c_int64, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+    query.restype = ctypes.c_int64
+    size = int(query(max_tokens, conv_dim, num_heads, head_dim))
+    if size <= 0:
+        raise RuntimeError(
+            f"Could not size Qwen3.8 GDN workspace for max_tokens={max_tokens}, "
+            f"conv_dim={conv_dim}, num_heads={num_heads}, head_dim={head_dim}"
+        )
+    return size
+
+
+def add_gdn_forward(
+    network: Any,
+    *,
+    qkv: Any,
+    z: Any,
+    a_raw: Any,
+    b_raw: Any,
+    conv_state_in: Any,
+    conv_w: Any,
+    conv_bias: Any,
+    A: Any,
+    dt_bias: Any,
+    norm_w: Any,
+    ssm_state_in: Any,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    max_tokens: int,
+    gate_type: str = "silu",
+    eps: float = 1e-6,
+) -> tuple[Any, Any, Any]:
+    """Add one dynamic Gated DeltaNet TVM-FFI BYOK layer to ``network``.
+
+    Accepts ``[T, ...]`` inputs for any dynamic ``1 <= T <= max_tokens`` and returns
+    ``(gated_norm_out [T, d_inner], present_conv [conv_dim, d_conv],
+    present_ssm [num_heads, head_dim, head_dim])``.
+    """
+    import tensorrt as trt
+
+    dtype_names = {
+        trt.float32: "float32",
+        trt.float16: "float16",
+        trt.bfloat16: "bfloat16",
+    }
+    if qkv.dtype not in dtype_names:
+        raise ValueError(f"Unsupported Qwen3.8 GDN activation dtype: {qkv.dtype}")
+    act_name = dtype_names[qkv.dtype]
+    gate_code = {"silu": 0, "sigmoid": 1}.get(gate_type)
+    if gate_code is None:
+        raise ValueError(f"Unsupported Qwen3.8 GDN gate_type: {gate_type!r}")
+
+    _, bridge = _libraries(_runtime_root())
+    conv_dim = (2 * num_kv_heads + num_heads) * head_dim
+    ws_bytes = gdn_workspace_bytes(max_tokens, conv_dim, num_heads, head_dim)
+
+    out, present_conv, present_ssm = add_kernel(
+        network,
+        plugin_library=bridge,
+        kernel_name="qwen3_8.gdn_forward_v1",
+        inputs=[
+            qkv,
+            z,
+            a_raw,
+            b_raw,
+            conv_state_in,
+            conv_w,
+            conv_bias,
+            A,
+            dt_bias,
+            norm_w,
+            ssm_state_in,
+        ],
+        output_specs=[
+            {"dims": "same_as_input_1", "dtype": act_name},
+            {"dims": "same_as_input_4", "dtype": act_name},
+            {"dims": "same_as_input_10", "dtype": "float32"},
+        ],
+        workspace_bytes=ws_bytes,
+        extra_args=[
+            {"type": "int", "value": int(num_heads)},
+            {"type": "int", "value": int(num_kv_heads)},
+            {"type": "int", "value": int(head_dim)},
+            {"type": "int", "value": int(gate_code)},
+            {"type": "float", "value": float(eps)},
+        ],
+    )
+    return out, present_conv, present_ssm

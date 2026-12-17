@@ -81,7 +81,15 @@ RecurrentPipeline::RecurrentPipeline(std::unique_ptr<ITrtModule> decoder,
     }
     if (media_bindings != 0 && media_bindings != 3)
         throw std::runtime_error("Qwen native media decoder has an incomplete input contract");
-    media_inputs_ = media_bindings == 3;
+    if (decoder_) {
+        media_inputs_ = media_bindings == 3;
+        if (prefill_runner_ && prefill_runner_->has_media_inputs() != media_inputs_)
+            throw std::runtime_error("Qwen decoder and prefill media contracts disagree");
+    } else if (prefill_runner_ && prefill_runner_->has_media_inputs()) {
+        media_inputs_ = true;
+        media_hidden_size_ = prefill_runner_->media_hidden_size();
+        media_dtype_ = prefill_runner_->media_dtype();
+    }
     if (media_inputs_) {
         if (external_draft_)
             throw std::runtime_error("Qwen native media and external drafts cannot be combined");
@@ -184,7 +192,10 @@ RecurrentPipeline::generate_media_ids(const std::vector<int32_t>& input_ids,
         // Drain before releasing request-owned feature storage. A later request
         // resets state and must not inherit this request's positions or pixels.
         try {
-            decoder_->sync();
+            if (decoder_)
+                decoder_->sync();
+            else if (prefill_runner_)
+                prefill_runner_->sync();
         } catch (...) {
         }
         if (mtp_scheduler_) {
@@ -296,7 +307,7 @@ std::size_t RecurrentPipeline::prefill_chunks(const std::vector<int32_t>& input_
         if (!prefill_runner_->fits(n))
             break;
         prefill_runner_->run_chunk(input_ids.data() + consumed, n, logits,
-                                   hidden != nullptr ? &rows : nullptr);
+                                   hidden != nullptr ? &rows : nullptr, media_prompt_);
         if (hidden != nullptr) {
             const std::size_t hs = rows.size() / static_cast<std::size_t>(n);
             // MTP warm-up pairs each token with the hidden state of the one before it;
@@ -574,7 +585,7 @@ void RecurrentPipeline::run_step(int32_t token_id, std::vector<float>& logits,
         // Only plain decoding runs without a decoder (the constructor rejects speculative modes).
         if (hidden_state_out != nullptr)
             throw std::logic_error(std::string(name_) + ": no decoder hidden state to return");
-        prefill_runner_->run_chunk(&token_id, 1, logits);
+        prefill_runner_->run_chunk(&token_id, 1, logits, nullptr, media_prompt_);
         return;
     }
     auto t0 = SteadyClock::now();

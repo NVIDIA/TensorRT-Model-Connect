@@ -6,6 +6,8 @@
 #include "families/qwen3_8/runtime/prefill_runner.h"
 
 #include <algorithm>
+#include <climits>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -18,6 +20,35 @@ void check_cuda(cudaError_t status, const char* what) {
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("Qwen38PrefillRunner: ") + what + ": " +
                                  cudaGetErrorString(status));
+}
+
+bool inspect_media_contract(const ITrtModule& module, int32_t& hidden_size, DType& dtype) {
+    int media_bindings = 0;
+    for (const auto& input : module.input_info()) {
+        if (input.name == "visual_embedding") {
+            if (input.shape.size() != 2 || input.shape[1] <= 0 || input.shape[1] > INT32_MAX ||
+                (input.dtype != DType::kFloat16 && input.dtype != DType::kBFloat16 &&
+                 input.dtype != DType::kFloat32))
+                throw std::runtime_error(
+                    "Qwen38PrefillRunner: media visual_embedding has invalid geometry/dtype");
+            hidden_size = static_cast<int32_t>(input.shape[1]);
+            dtype = input.dtype;
+            ++media_bindings;
+        } else if (input.name == "use_visual_embedding") {
+            if (input.shape.size() != 2 || input.shape[1] != 1 || input.dtype != DType::kInt32)
+                throw std::runtime_error(
+                    "Qwen38PrefillRunner: media use_visual_embedding has invalid metadata");
+            ++media_bindings;
+        } else if (input.name == "rotary_position_offsets") {
+            if (input.shape.size() != 2 || input.shape[1] != 3 || input.dtype != DType::kInt32)
+                throw std::runtime_error(
+                    "Qwen38PrefillRunner: media rotary_position_offsets has invalid metadata");
+            ++media_bindings;
+        }
+    }
+    if (media_bindings != 0 && media_bindings != 3)
+        throw std::runtime_error("Qwen38PrefillRunner: incomplete media input contract");
+    return media_bindings == 3;
 }
 } // namespace
 
@@ -49,8 +80,38 @@ Qwen38PrefillRunner::Qwen38PrefillRunner(std::unique_ptr<ITrtModule> module,
             throw std::runtime_error("Qwen38PrefillRunner: failed to allocate present K/V scratch");
     }
     dynamic_cache_ = module_->has_input("cache_k_0") && module_->input_is_dynamic("cache_k_0");
+    media_inputs_ = inspect_media_contract(*module_, media_hidden_size_, media_dtype_);
+    if (media_inputs_) {
+        if (!dynamic_)
+            throw std::runtime_error(
+                "Qwen38PrefillRunner: media prefill requires a dynamic prefill engine");
+        if (decode_module_) {
+            int32_t decode_hidden = 0;
+            DType decode_dtype = DType::kFloat16;
+            const bool decode_media =
+                inspect_media_contract(*decode_module_, decode_hidden, decode_dtype);
+            if (!decode_media || decode_hidden != media_hidden_size_ ||
+                decode_dtype != media_dtype_)
+                throw std::runtime_error(
+                    "Qwen38PrefillRunner: prefill and decode profile media contracts disagree");
+        }
+        visual_row_bytes_ = static_cast<std::size_t>(media_hidden_size_) * dtype_size(media_dtype_);
+    } else if (decode_module_) {
+        int32_t decode_hidden = 0;
+        DType decode_dtype = DType::kFloat16;
+        if (inspect_media_contract(*decode_module_, decode_hidden, decode_dtype))
+            throw std::runtime_error(
+                "Qwen38PrefillRunner: prefill and decode profile media contracts disagree");
+    }
     tokens_buf_.resize(static_cast<std::size_t>(chunk_len_));
     positions_buf_.resize(static_cast<std::size_t>(chunk_len_));
+}
+
+void Qwen38PrefillRunner::sync() {
+    if (module_)
+        module_->sync();
+    if (decode_module_)
+        decode_module_->sync();
 }
 
 void Qwen38PrefillRunner::bind_state() {
@@ -88,7 +149,8 @@ bool Qwen38PrefillRunner::fits(int32_t n) const {
 }
 
 void Qwen38PrefillRunner::run_chunk(const int32_t* tokens, int32_t n, std::vector<float>& logits,
-                                    std::vector<float>* hidden_rows) {
+                                    std::vector<float>* hidden_rows,
+                                    const Qwen38MediaPrompt* media_prompt) {
     if (!bound_)
         throw std::runtime_error("Qwen38PrefillRunner: bind_state() must be called first");
     if (n < 1 || n > chunk_len_)
@@ -156,6 +218,45 @@ void Qwen38PrefillRunner::run_chunk(const int32_t* tokens, int32_t n, std::vecto
             t.shape = {rows, kv_len};
             t.dtype = DType::kFloat32;
             inputs["attention_mask"] = t;
+        }
+        if (media_inputs_) {
+            visual_buf_.assign(static_cast<std::size_t>(rows) * visual_row_bytes_, 0);
+            use_visual_buf_.assign(static_cast<std::size_t>(rows), 0);
+            offsets_buf_.assign(static_cast<std::size_t>(rows) * 3, 0);
+            if (media_prompt != nullptr) {
+                const auto prompt_len = media_prompt->positions.size();
+                const int32_t decode_delta =
+                    media_prompt->decode_position - static_cast<int32_t>(prompt_len);
+                for (int32_t i = 0; i < rows; ++i) {
+                    const int32_t pos = pos0 + i;
+                    const auto u_pos = static_cast<std::size_t>(pos);
+                    const auto u_row = static_cast<std::size_t>(i);
+                    if (u_pos < prompt_len) {
+                        for (int axis = 0; axis < 3; ++axis)
+                            offsets_buf_[u_row * 3 + static_cast<std::size_t>(axis)] =
+                                media_prompt->positions[u_pos][static_cast<std::size_t>(axis)] -
+                                pos;
+                        const int32_t feature_row = media_prompt->feature_rows[u_pos];
+                        if (feature_row >= 0) {
+                            use_visual_buf_[u_row] = 1;
+                            std::memcpy(visual_buf_.data() + u_row * visual_row_bytes_,
+                                        media_prompt->features.data() +
+                                            static_cast<std::size_t>(feature_row) *
+                                                visual_row_bytes_,
+                                        visual_row_bytes_);
+                        }
+                    } else {
+                        for (int axis = 0; axis < 3; ++axis)
+                            offsets_buf_[u_row * 3 + static_cast<std::size_t>(axis)] = decode_delta;
+                    }
+                }
+            }
+            inputs["visual_embedding"] =
+                Tensor{visual_buf_.data(), {rows, media_hidden_size_}, media_dtype_};
+            inputs["use_visual_embedding"] =
+                Tensor{use_visual_buf_.data(), {rows, 1}, DType::kInt32};
+            inputs["rotary_position_offsets"] =
+                Tensor{offsets_buf_.data(), {rows, 3}, DType::kInt32};
         }
     }
 

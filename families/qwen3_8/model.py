@@ -94,7 +94,7 @@ def _choose_prefill_engine(
     if prefill_chunk_len == 0:  # no prefill engine at all (build_request rejects 'dynamic' here)
         return False, None
     if precision == "fp32":
-        reason = "the dynamic prefill engine needs fp16 or bf16 (cuTile GDN plugin)"
+        reason = "the dynamic prefill engine needs fp16 or bf16 (TVM-FFI BYOK GDN kernel)"
     elif mtp:
         reason = "MTP engines are not supported with the dynamic prefill engine yet"
     elif fp32_layers:
@@ -253,7 +253,7 @@ def _native_prefill_chunk_len(request, capacity, *, visual=False, external_draft
     single-token path; an explicit incompatible chunk request is never ignored.
     """
     requested = request.prefill_chunk_len
-    single_token = (visual or external_draft or fp8_cache or prepared_mtp
+    single_token = ((visual and not dynamic) or external_draft or fp8_cache or prepared_mtp
                     or request.tensor_parallel_size != 1)
     if single_token:
         if requested not in (None, 0):
@@ -446,9 +446,9 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
     )
     prefill_dynamic = prefill_dynamic and prefill_chunk_len >= 2
     # Native KV cache: the engines write the cache in place and attention reads only the filled
-    # rows. The MTP engines share the cache buffers with the old layout, and media, drafts, FP8 KV
-    # storage and TP2 keep the old one.
-    native_ok = (not has_mtp and not visual and draft_dir is None
+    # rows. The MTP engines share the cache buffers with the old layout, and drafts, FP8 KV
+    # storage, static media, and TP2 keep the old one.
+    native_ok = (not has_mtp and (not visual or prefill_dynamic) and draft_dir is None
                  and not weights.get("_fp8_kv_cache", False) and request.tensor_parallel_size == 1
                  and not request.fp32_layers)
     layout = "single"
@@ -464,8 +464,8 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
         prefill_dynamic = False
     if request.prefill_engine == "dynamic" and not prefill_dynamic:
         raise ValueError(
-            "--prefill-engine dynamic is not available: this build (media, an external draft, "
-            "an FP8 KV cache or the chunked layout) cannot use a dynamic prefill engine")
+            "--prefill-engine dynamic is not available: this build (an external draft, "
+            "an FP8 KV cache, TP2, or the chunked layout) cannot use a dynamic prefill engine")
     if request.tensor_parallel_size == 2:
         _build_tensor_parallel(request, writer, model_dir, config, model, weights,
                                max_sequence_length, visual_config, visual_metadata, readers)
@@ -505,6 +505,7 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
                 precision=precision, quant_ctx=quant_ctx, verbose=bool(request.verbose),
                 dynamic=prefill_dynamic, opt_len=prefill_opt_len, dynamic_cache=True,
                 native_kv=native_kv, decode_profile=layout == "dual_profile", plan_stream=section,
+                **({"media_inputs": True} if visual else {}),
             )
     else:
         prefill_chunk_len = 0

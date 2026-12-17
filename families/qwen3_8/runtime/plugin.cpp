@@ -7,6 +7,7 @@
 #include "families/qwen3_8/runtime/dflash2.h"
 #include "families/qwen3_8/runtime/domino.h"
 #include "families/qwen3_8/runtime/dspark.h"
+#include "families/qwen3_8/runtime/gdn_kernels.h"
 #include "families/qwen3_8/runtime/hybrid_state.h"
 #include "families/qwen3_8/runtime/mtp_scheduler.h"
 #include "families/qwen3_8/runtime/native_media.h"
@@ -197,15 +198,22 @@ std::string chat_template(const BundleReader& bundle) {
 ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, int rank,
                      const ModuleCreateOptions& options) {
     const bool parallel = config.tensor_parallel_size == 2;
-    // Engines built with the cuTile GDN plugins refer to them by name; register them first.
+    if (config.prefill_dynamic) {
+#if TRTMC_QWEN3_8_HAS_GDN_KERNELS
+        initialize_gdn_kernels();
+#endif
+    }
+    // Legacy engines built with the cuTile GDN plugins refer to them by name; register them if
+    // present.
     const bool plugin_loaded = load_native_plugin_library();
     const bool prefill_only = config.chunked || config.dual_profile;
-    if (prefill_only && (context.reader.find_section("native_visual.json") ||
-                         context.reader.find_section("native_dspark.json") ||
-                         context.reader.find_section("native_dflash2.json") ||
-                         context.reader.find_section("native_domino.json")))
+    const bool has_visual = context.reader.find_section("native_visual.json") != nullptr;
+    if ((config.chunked && has_visual) ||
+        (prefill_only && (context.reader.find_section("native_dspark.json") ||
+                          context.reader.find_section("native_dflash2.json") ||
+                          context.reader.find_section("native_domino.json"))))
         throw std::runtime_error(
-            "qwen3_8 prefill-only bundles cannot carry media or draft companions");
+            "qwen3_8 prefill-only bundles cannot carry incompatible media or draft companions");
     // Free the decoder plan's host copy once it is deserialized: the prefill and MTP plans are
     // read below, and an FP8 27B bundle's prefill plan is as large as the decoder plan (27 GiB
     // each), which does not fit twice next to the engines on 128 GB of unified memory.
