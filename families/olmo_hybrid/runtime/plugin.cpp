@@ -171,8 +171,15 @@ class SequenceState {
     void bind_to(ITrtModule& module) {
         for (auto& t : tensors_) {
             module.bind_external(t.input, t.history.data());
-            if (!t.aliased)
+            if (t.aliased) {
+                if (module.device_ptr(t.input) != t.history.data() ||
+                    module.device_ptr(t.output) != t.history.data()) {
+                    throw std::runtime_error("Olmo Hybrid engine KV output '" + t.output +
+                                             "' does not alias input '" + t.input + "'");
+                }
+            } else {
                 module.bind_external(t.output, t.present.data());
+            }
         }
     }
 

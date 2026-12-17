@@ -12,7 +12,6 @@ import pytest
 
 from families.olmo_hybrid.checkpoint import BF16, expected_tensors
 from families.olmo_hybrid.config import ModelConfig
-from families.olmo_hybrid.graph import define_dynamic_network, define_network
 from families.olmo_hybrid.native_kernels import (
     add_gdn_forward,
     gdn_kernels_available,
@@ -341,6 +340,70 @@ def test_byok_gdn_extreme_decay_and_streaming_continuity() -> None:
     full_out, full_conv, full_state = runner(qkv, gate, a_raw, b_raw, conv_state_in, state_in)
     assert torch.isfinite(full_out).all()
     assert torch.isfinite(full_state).all()
+    ref_full_out, ref_full_conv, ref_full_state = _ref_gdn_forward(
+        qkv,
+        gate,
+        a_raw,
+        b_raw,
+        conv_state_in,
+        conv_w,
+        a_log,
+        dt_bias,
+        norm_w,
+        state_in,
+        num_heads=num_heads,
+        key_dim=key_dim,
+        value_dim=value_dim,
+        scale_beta=True,
+    )
+    torch.testing.assert_close(full_conv, ref_full_conv, rtol=0, atol=0)
+    torch.testing.assert_close(full_state, ref_full_state, rtol=1e-3, atol=5e-4)
+    torch.testing.assert_close(full_out.float(), ref_full_out.float(), rtol=1.5e-2, atol=1.5e-2)
+
+    # Large decay followed by small decay within the same chunk must not suffer
+    # prefix-sum cancellation (e.g. a_raw=[8, -15], a_log=3.0).
+    a_cancel = torch.full((2, num_heads), -15.0, device="cuda", dtype=torch.bfloat16)
+    a_cancel[0] = 8.0
+    a_log_cancel = torch.full((num_heads,), 3.0, device="cuda", dtype=torch.float32)
+    runner_cancel = _run_byok_gdn(
+        qkv[:2].clone(),
+        gate[:2].clone(),
+        a_cancel,
+        b_raw[:2].clone(),
+        conv_state_in,
+        conv_w,
+        a_log_cancel,
+        dt_bias,
+        norm_w,
+        state_in,
+        num_heads=num_heads,
+        key_dim=key_dim,
+        value_dim=value_dim,
+        scale_beta=True,
+        max_tokens=8,
+    )
+    cancel_out, cancel_conv, cancel_state = runner_cancel(
+        qkv[:2].clone(), gate[:2].clone(), a_cancel, b_raw[:2].clone(), conv_state_in, state_in
+    )
+    ref_cancel_out, ref_cancel_conv, ref_cancel_state = _ref_gdn_forward(
+        qkv[:2],
+        gate[:2],
+        a_cancel,
+        b_raw[:2],
+        conv_state_in,
+        conv_w,
+        a_log_cancel,
+        dt_bias,
+        norm_w,
+        state_in,
+        num_heads=num_heads,
+        key_dim=key_dim,
+        value_dim=value_dim,
+        scale_beta=True,
+    )
+    torch.testing.assert_close(cancel_conv, ref_cancel_conv, rtol=0, atol=0)
+    torch.testing.assert_close(cancel_state, ref_cancel_state, rtol=1e-3, atol=5e-4)
+    torch.testing.assert_close(cancel_out.float(), ref_cancel_out.float(), rtol=1.5e-2, atol=1.5e-2)
 
     split = 17
     o1, c1, s1 = runner(
@@ -383,6 +446,8 @@ def test_dynamic_network_matches_legacy_single_token_logits() -> None:
         pytest.skip("requires CUDA")
     if not gdn_kernels_available():
         pytest.skip("Olmo Hybrid native BYOK GDN kernel library is not available")
+
+    from families.olmo_hybrid.graph import define_dynamic_network, define_network
 
     cfg = ModelConfig.from_dict(
         {
