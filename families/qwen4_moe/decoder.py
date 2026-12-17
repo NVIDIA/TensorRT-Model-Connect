@@ -113,19 +113,26 @@ def _build_and_write_plan(
     define,
     *,
     max_rows_override: int | None = None,
+    opt_rows_override: int | None = None,
+    dual_profile: bool = False,
     verbose: bool = False,
 ) -> None:
     max_rows = chunk if max_rows_override is None else max_rows_override
+    opt_rows = min(64, max_rows) if opt_rows_override is None else min(opt_rows_override, max_rows)
+    use_dual = bool(dual_profile and max_rows > 1)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     profile = builder.create_optimization_profile()
+    decode_profile = builder.create_optimization_profile() if use_dual else None
     g = TrtGraph(network)
 
     def _rows(name: str, dtype: trt.DataType, *tail: int) -> trt.ITensor:
         tensor = network.add_input(name, dtype, (-1, *tail))
         tensor.set_dimension_name(0, "token_rows")
-        profile.set_shape(name, (1, *tail), (min(4, max_rows), *tail), (max_rows, *tail))
+        profile.set_shape(name, (1, *tail), (opt_rows, *tail), (max_rows, *tail))
+        if decode_profile is not None:
+            decode_profile.set_shape(name, (1, *tail), (1, *tail), (1, *tail))
         return tensor
 
     for name, tensor in define(g, _rows).items():
@@ -136,6 +143,8 @@ def _build_and_write_plan(
     cfg.builder_optimization_level = 3
     cfg.clear_flag(trt.BuilderFlag.TF32)
     cfg.add_optimization_profile(profile)
+    if decode_profile is not None:
+        cfg.add_optimization_profile(decode_profile)
     plan = builder.build_serialized_network(network, cfg)
     if plan is None:
         raise RuntimeError(f"TensorRT failed to build Qwen4-MoE stage {section}")
@@ -195,10 +204,23 @@ def write_language_decoder(
             )
         }
 
-    _build_and_write_plan(writer, "embed.plan", chunk, _embed, verbose=verbose)
+    use_dual_profile = chunk > 1
+    _build_and_write_plan(
+        writer, "embed.plan", chunk, _embed, dual_profile=use_dual_profile, verbose=verbose
+    )
     _build_and_write_plan(writer, "head.plan", chunk, _head, max_rows_override=1, verbose=verbose)
-    _build_and_write_plan(writer, "expert.plan", chunk, _expert, verbose=verbose)
-    _build_and_write_plan(writer, "combine.plan", chunk, _combine, verbose=verbose)
+    _build_and_write_plan(
+        writer,
+        "expert.plan",
+        chunk,
+        _expert,
+        opt_rows_override=min(16, chunk),
+        dual_profile=use_dual_profile,
+        verbose=verbose,
+    )
+    _build_and_write_plan(
+        writer, "combine.plan", chunk, _combine, dual_profile=use_dual_profile, verbose=verbose
+    )
 
     if config.ple_layer_ids:
         write_ngram_table(checkpoint, config, writer)
@@ -242,7 +264,14 @@ def write_language_decoder(
                 g, rows("hyper", bf16, config.hc_hidden_size), state, checkpoint, config, idx, chunk
             )
 
-        _build_and_write_plan(writer, f"layer.{layer_idx}.plan", chunk, _layer, verbose=verbose)
+        _build_and_write_plan(
+            writer,
+            f"layer.{layer_idx}.plan",
+            chunk,
+            _layer,
+            dual_profile=use_dual_profile,
+            verbose=verbose,
+        )
         write_layer_experts(checkpoint, writer, layer_idx, config)
 
     writer.add_json(
@@ -272,6 +301,7 @@ def write_language_decoder(
             "ple_conv_state_len": config.ple_conv_state_len,
             "ngram_eos": config.ngram_eos_token_id,
             "max_chunk": chunk,
+            "dual_profile": use_dual_profile,
             "capacity": capacity,
             "layers": list(config.layer_types),
         },

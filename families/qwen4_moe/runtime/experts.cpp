@@ -14,7 +14,8 @@ namespace trtmc::qwen4_moe {
 
 std::vector<std::uint16_t> run_experts(ITrtModule& module, const ExpertGeometry& geom,
                                        const Tensor& tokens, const Tensor& selected,
-                                       const std::function<std::vector<char>(std::int32_t)>& load) {
+                                       const std::function<std::vector<char>(std::int32_t)>& load,
+                                       ITrtModule* decode_module) {
     if (geom.hidden_size <= 0 || geom.moe_intermediate_size <= 0 || geom.num_experts <= 0 ||
         geom.num_experts_per_tok <= 0 || geom.num_experts_per_tok > geom.num_experts)
         throw std::invalid_argument("Invalid Qwen4-MoE expert geometry");
@@ -83,7 +84,8 @@ std::vector<std::uint16_t> run_experts(ITrtModule& module, const ExpertGeometry&
             "down_proj",
             Tensor{packed.data() + 4U + gu_bytes, {geom.hidden_size, inter}, DType::kBFloat16});
 
-        const auto outputs = module.forward(inputs);
+        ITrtModule& active = (rows == 1 && decode_module != nullptr) ? *decode_module : module;
+        const auto outputs = active.forward(inputs);
         const auto& y = outputs.at("result");
         if (!y.data || y.dtype != DType::kBFloat16 ||
             y.shape != std::vector<std::int64_t>{rows, geom.hidden_size})

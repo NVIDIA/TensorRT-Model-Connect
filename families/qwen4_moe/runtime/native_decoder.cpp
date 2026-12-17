@@ -5,6 +5,7 @@
 #include "native_decoder.h"
 
 #include "experts.h"
+#include "gdn_kernels.h"
 #include "json_util.h"
 #include "ngram.h"
 
@@ -31,6 +32,15 @@ struct SavedTensor {
 
 using Cache = std::unordered_map<std::string, SavedTensor>;
 using Module = std::unique_ptr<ITrtModule>;
+
+struct DualStage {
+    Module prefill;
+    Module decode;
+
+    ITrtModule& select(std::int64_t rows) const {
+        return (rows == 1 && decode) ? *decode : *prefill;
+    }
+};
 
 nlohmann::json read_json_section(const NativeDecoder::ReadSection& read, const char* name) {
     const auto raw = read(name);
@@ -116,8 +126,10 @@ struct NativeDecoder::Impl {
     std::optional<NgramLookup> ngram;
     std::array<std::int32_t, 2> ngram_history{0, 0};
     std::vector<float> rotary;
-    Module embed, head, expert, combine;
-    std::vector<Module> layers;
+    bool dual_profile{false};
+    DualStage embed, expert, combine;
+    Module head;
+    std::vector<DualStage> layers;
     std::vector<Cache> caches;
 
     Impl(IBackend& backend, const ReadSection& sections, ReadRows rows,
@@ -159,6 +171,12 @@ struct NativeDecoder::Impl {
         if (capacity % compress_ratio != 0)
             throw std::invalid_argument("Qwen4-MoE capacity must be divisible by compress_ratio");
         chunk = require_int32(layout, "max_chunk", 1, capacity);
+        if (layout.contains("dual_profile")) {
+            const auto& dp = layout.at("dual_profile");
+            if (!dp.is_boolean())
+                throw std::invalid_argument("Qwen4-MoE dual_profile must be a boolean");
+            dual_profile = dp.get<bool>() && chunk > 1;
+        }
 
         lin_conv_hist = require_int32(layout, "linear_conv_kernel_dim", 2, 32) - 1;
         lin_conv_dim = require_int32(layout, "linear_conv_dim", 1, 65536);
@@ -198,16 +216,54 @@ struct NativeDecoder::Impl {
             ngram_history = ngram->initial_history();
         }
 
+        bool has_linear_attention = false;
+        for (const auto& k : kinds) {
+            if (k == "linear_attention") {
+                has_linear_attention = true;
+                break;
+            }
+        }
+#if TRTMC_QWEN4_MOE_HAS_GDN_KERNELS
+        if (has_linear_attention)
+            initialize_gdn_kernels();
+#else
+        (void)has_linear_attention;
+#endif
+
+        cudaStream_t shared_stream = nullptr;
         auto load_mod = [&](const std::string& name) {
             const auto plan = read(name + ".plan");
             ModuleCreateOptions opts{};
-            if (embed)
-                opts.stream = embed->stream();
+            opts.stream = shared_stream;
             auto m = backend.create_module(plan.data(), plan.size(), opts);
             if (!m || !m->ok())
                 throw std::runtime_error("Cannot load Qwen4-MoE TensorRT plan: " + name);
             m->set_timing_label(name);
+            if (!shared_stream)
+                shared_stream = m->stream();
             return m;
+        };
+
+        auto load_stage = [&](const std::string& name) {
+            DualStage stage;
+            if (!dual_profile) {
+                stage.prefill = load_mod(name);
+                return stage;
+            }
+            const auto plan = read(name + ".plan");
+            ModuleCreateOptions opts{};
+            opts.stream = shared_stream;
+            auto pair = backend.create_dual_profile_modules(plan.data(), plan.size(), opts);
+            if (!pair.prefill || !pair.prefill->ok() || !pair.decode || !pair.decode->ok())
+                throw std::runtime_error("Cannot load Qwen4-MoE dual-profile TensorRT plan: " +
+                                         name);
+            pair.prefill->set_timing_label(name + ".prefill");
+            pair.decode->set_timing_label(name + ".decode");
+            if (!shared_stream)
+                shared_stream = pair.prefill->stream();
+            stage.prefill = std::move(pair.prefill);
+            stage.decode = std::move(pair.decode);
+            return stage;
         };
 
         auto check_io = [&](const ITrtModule& mod, const std::string& stage,
@@ -240,40 +296,54 @@ struct NativeDecoder::Impl {
             }
         };
 
-        embed = load_mod("embed");
-        check_io(*embed, "embed", "ids", DType::kInt32, {-1}, true, {chunk});
-        check_io(*embed, "embed", "media_mask", DType::kInt32, {-1, 1}, true, {chunk, 1});
-        check_io(*embed, "embed", "media_vectors", DType::kBFloat16, {-1, hidden}, true,
-                 {chunk, hidden});
-        check_io(*embed, "embed", "hyper", DType::kBFloat16, {-1, hc_hidden}, false);
+        auto check_stage_io = [&](const DualStage& stage_mod, const std::string& stage,
+                                  const std::string& name, DType dtype,
+                                  const std::vector<std::int64_t>& shape, bool is_input,
+                                  const std::vector<std::int64_t>& max_profile = {}) {
+            check_io(*stage_mod.prefill, stage, name, dtype, shape, is_input, max_profile);
+            if (stage_mod.decode) {
+                auto decode_max = max_profile;
+                if (!decode_max.empty())
+                    decode_max[0] = 1;
+                check_io(*stage_mod.decode, stage + ".decode", name, dtype, shape, is_input,
+                         decode_max);
+            }
+        };
+
+        embed = load_stage("embed");
+        check_stage_io(embed, "embed", "ids", DType::kInt32, {-1}, true, {chunk});
+        check_stage_io(embed, "embed", "media_mask", DType::kInt32, {-1, 1}, true, {chunk, 1});
+        check_stage_io(embed, "embed", "media_vectors", DType::kBFloat16, {-1, hidden}, true,
+                       {chunk, hidden});
+        check_stage_io(embed, "embed", "hyper", DType::kBFloat16, {-1, hc_hidden}, false);
 
         head = load_mod("head");
         check_io(*head, "head", "hyper", DType::kBFloat16, {-1, hc_hidden}, true, {1, hc_hidden});
         check_io(*head, "head", "logits", DType::kFloat32, {-1, vocab}, false);
 
-        expert = load_mod("expert");
-        check_io(*expert, "expert", "tokens", DType::kBFloat16, {-1, hidden}, true,
-                 {chunk, hidden});
-        check_io(*expert, "expert", "gate_up_proj", DType::kBFloat16,
-                 {2 * expert_geom.moe_intermediate_size, hidden}, true);
-        check_io(*expert, "expert", "down_proj", DType::kBFloat16,
-                 {hidden, expert_geom.moe_intermediate_size}, true);
-        check_io(*expert, "expert", "result", DType::kBFloat16, {-1, hidden}, false);
+        expert = load_stage("expert");
+        check_stage_io(expert, "expert", "tokens", DType::kBFloat16, {-1, hidden}, true,
+                       {chunk, hidden});
+        check_stage_io(expert, "expert", "gate_up_proj", DType::kBFloat16,
+                       {2 * expert_geom.moe_intermediate_size, hidden}, true);
+        check_stage_io(expert, "expert", "down_proj", DType::kBFloat16,
+                       {hidden, expert_geom.moe_intermediate_size}, true);
+        check_stage_io(expert, "expert", "result", DType::kBFloat16, {-1, hidden}, false);
 
-        combine = load_mod("combine");
-        check_io(*combine, "combine", "skip", DType::kBFloat16, {-1, hc_hidden}, true,
-                 {chunk, hc_hidden});
-        check_io(*combine, "combine", "inject", DType::kBFloat16, {-1, hc_count}, true,
-                 {chunk, hc_count});
-        check_io(*combine, "combine", "shared", DType::kFloat32, {-1, hidden}, true,
-                 {chunk, hidden});
-        check_io(*combine, "combine", "weights", DType::kBFloat16,
-                 {-1, expert_geom.num_experts_per_tok}, true,
-                 {chunk, expert_geom.num_experts_per_tok});
-        check_io(*combine, "combine", "experts", DType::kBFloat16,
-                 {-1, expert_geom.num_experts_per_tok, hidden}, true,
-                 {chunk, expert_geom.num_experts_per_tok, hidden});
-        check_io(*combine, "combine", "hyper_out", DType::kBFloat16, {-1, hc_hidden}, false);
+        combine = load_stage("combine");
+        check_stage_io(combine, "combine", "skip", DType::kBFloat16, {-1, hc_hidden}, true,
+                       {chunk, hc_hidden});
+        check_stage_io(combine, "combine", "inject", DType::kBFloat16, {-1, hc_count}, true,
+                       {chunk, hc_count});
+        check_stage_io(combine, "combine", "shared", DType::kFloat32, {-1, hidden}, true,
+                       {chunk, hidden});
+        check_stage_io(combine, "combine", "weights", DType::kBFloat16,
+                       {-1, expert_geom.num_experts_per_tok}, true,
+                       {chunk, expert_geom.num_experts_per_tok});
+        check_stage_io(combine, "combine", "experts", DType::kBFloat16,
+                       {-1, expert_geom.num_experts_per_tok, hidden}, true,
+                       {chunk, expert_geom.num_experts_per_tok, hidden});
+        check_stage_io(combine, "combine", "hyper_out", DType::kBFloat16, {-1, hc_hidden}, false);
 
         rotary.resize(static_cast<std::size_t>(capacity) * static_cast<std::size_t>(rotary_dim));
 
@@ -281,17 +351,17 @@ struct NativeDecoder::Impl {
         layers.reserve(kinds.size());
         for (std::size_t i = 0; i < kinds.size(); ++i) {
             const std::string lname = "layer." + std::to_string(i);
-            auto mod = load_mod(lname);
-            check_io(*mod, lname, "hyper", DType::kBFloat16, {-1, hc_hidden}, true,
-                     {chunk, hc_hidden});
-            check_io(*mod, lname, "skip", DType::kBFloat16, {-1, hc_hidden}, false);
-            check_io(*mod, lname, "tokens", DType::kBFloat16, {-1, hidden}, false);
-            check_io(*mod, lname, "selected", DType::kInt32, {-1, expert_geom.num_experts_per_tok},
-                     false);
-            check_io(*mod, lname, "weights", DType::kBFloat16,
-                     {-1, expert_geom.num_experts_per_tok}, false);
-            check_io(*mod, lname, "shared", DType::kFloat32, {-1, hidden}, false);
-            check_io(*mod, lname, "inject", DType::kBFloat16, {-1, hc_count}, false);
+            auto mod = load_stage(lname);
+            check_stage_io(mod, lname, "hyper", DType::kBFloat16, {-1, hc_hidden}, true,
+                           {chunk, hc_hidden});
+            check_stage_io(mod, lname, "skip", DType::kBFloat16, {-1, hc_hidden}, false);
+            check_stage_io(mod, lname, "tokens", DType::kBFloat16, {-1, hidden}, false);
+            check_stage_io(mod, lname, "selected", DType::kInt32,
+                           {-1, expert_geom.num_experts_per_tok}, false);
+            check_stage_io(mod, lname, "weights", DType::kBFloat16,
+                           {-1, expert_geom.num_experts_per_tok}, false);
+            check_stage_io(mod, lname, "shared", DType::kFloat32, {-1, hidden}, false);
+            check_stage_io(mod, lname, "inject", DType::kBFloat16, {-1, hc_count}, false);
 
             Cache c;
             if (kinds[i] == "linear_attention") {
@@ -299,26 +369,26 @@ struct NativeDecoder::Impl {
                 c.emplace("state",
                           make_zeros(DType::kFloat32, {lin_v_heads, lin_k_dim, lin_v_dim}));
             } else {
-                check_io(*mod, lname, "position", DType::kInt32, {-1}, true, {chunk});
-                check_io(*mod, lname, "rotary", DType::kFloat32, {capacity, rotary_dim}, true);
+                check_stage_io(mod, lname, "position", DType::kInt32, {-1}, true, {chunk});
+                check_stage_io(mod, lname, "rotary", DType::kFloat32, {capacity, rotary_dim}, true);
                 c.emplace("key", make_zeros(DType::kBFloat16, {capacity, kv_heads, head_dim}));
                 c.emplace("value", make_zeros(DType::kBFloat16, {capacity, kv_heads, head_dim}));
                 c.emplace("index_key", make_zeros(DType::kBFloat16, {capacity, idx_head_dim}));
             }
             if (static_cast<std::int32_t>(i) == ple_layer_idx) {
-                check_io(*mod, lname, "lexical_embeddings", DType::kBFloat16, {-1, ple_embed_dim},
-                         true, {chunk, ple_embed_dim});
+                check_stage_io(mod, lname, "lexical_embeddings", DType::kBFloat16,
+                               {-1, ple_embed_dim}, true, {chunk, ple_embed_dim});
                 c.emplace("lexical_history",
                           make_zeros(DType::kBFloat16, {ple_conv_state_len, hc_hidden}));
             }
             for (const auto& [cname, saved] : c) {
-                check_io(*mod, lname, cname, saved.dtype, saved.shape, true);
+                check_stage_io(mod, lname, cname, saved.dtype, saved.shape, true);
                 if (cname == "key" || cname == "value" || cname == "index_key") {
                     auto delta_shape = saved.shape;
                     delta_shape[0] = -1;
-                    check_io(*mod, lname, "new_" + cname, saved.dtype, delta_shape, false);
+                    check_stage_io(mod, lname, "new_" + cname, saved.dtype, delta_shape, false);
                 } else {
-                    check_io(*mod, lname, "new_" + cname, saved.dtype, saved.shape, false);
+                    check_stage_io(mod, lname, "new_" + cname, saved.dtype, saved.shape, false);
                 }
             }
             caches.push_back(std::move(c));
@@ -409,7 +479,7 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
                   d.rotary.begin() + static_cast<std::ptrdiff_t>(slots[i]) * d.rotary_dim);
     }
 
-    const auto emb_out = d.embed->forward(
+    const auto emb_out = d.embed.select(n).forward(
         {{"ids", {const_cast<std::int32_t*>(ids.data()), {n}, DType::kInt32}},
          {"media_mask", {mask.data(), {n, 1}, DType::kInt32}},
          {"media_vectors", {media_vectors.data(), {n, d.hidden}, DType::kBFloat16}}});
@@ -431,12 +501,14 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
         for (auto& [name, saved] : d.caches[i])
             inputs.emplace(name, saved.view());
 
-        const auto routed = d.layers[i]->forward(inputs);
-        auto expert_out = run_experts(*d.expert, d.expert_geom, routed.at("tokens"),
-                                      routed.at("selected"), [&](std::int32_t expert_id) {
-                                          return d.read("expert." + std::to_string(i) + "." +
-                                                        std::to_string(expert_id) + ".bin");
-                                      });
+        const auto routed = d.layers[i].select(n).forward(inputs);
+        auto expert_out = run_experts(
+            *d.expert.prefill, d.expert_geom, routed.at("tokens"), routed.at("selected"),
+            [&](std::int32_t expert_id) {
+                return d.read("expert." + std::to_string(i) + "." + std::to_string(expert_id) +
+                              ".bin");
+            },
+            d.expert.decode.get());
 
         const TensorMap combine_in{
             {"skip", routed.at("skip")},
@@ -446,7 +518,7 @@ std::vector<float> NativeDecoder::forward(const std::vector<std::int32_t>& ids,
             {"experts", Tensor{expert_out.data(),
                                {n, d.expert_geom.num_experts_per_tok, d.hidden},
                                DType::kBFloat16}}};
-        const auto combined = d.combine->forward(combine_in);
+        const auto combined = d.combine.select(n).forward(combine_in);
         working = save_checked(combined.at("hyper_out"), DType::kBFloat16, {n, d.hc_hidden});
 
         Cache layer_next;

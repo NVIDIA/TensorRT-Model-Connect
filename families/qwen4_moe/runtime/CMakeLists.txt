@@ -8,6 +8,7 @@ set_source_files_properties(native_visual.cpp PROPERTIES COMPILE_OPTIONS -ffp-co
 add_library(trtmc_model_qwen4_moe SHARED
   chat_encoder.cpp
   experts.cpp
+  gdn_kernels_init.cpp
   lexical_table.cpp
   native_decoder.cpp
   native_visual.cpp
@@ -21,20 +22,51 @@ target_include_directories(trtmc_model_qwen4_moe PRIVATE
   ${PROJECT_SOURCE_DIR}
   ${PROJECT_SOURCE_DIR}/core/runtime/include
 )
+target_include_directories(trtmc_model_qwen4_moe SYSTEM PRIVATE
+  ${TRTMC_CUDA_INCLUDE_DIR}
+)
 target_link_libraries(trtmc_model_qwen4_moe PRIVATE
   trtmc_core
   nlohmann_json::nlohmann_json
   ICU::uc
   ICU::i18n
+  ${TRTMC_CUDART_LIBRARY}
+  ${CMAKE_DL_LIBS}
 )
 target_compile_options(trtmc_model_qwen4_moe PRIVATE
   "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>"
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>"
 )
 set_target_properties(trtmc_model_qwen4_moe PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   BUILD_RPATH "\$ORIGIN"
   INSTALL_RPATH "\$ORIGIN"
 )
+if(TARGET trtmc_byok_tvm_ffi)
+  target_sources(trtmc_model_qwen4_moe PRIVATE
+    gdn_kernels.cu
+    gdn_kernels_ffi.cpp
+  )
+  target_include_directories(trtmc_model_qwen4_moe SYSTEM PRIVATE
+    ${TRTMC_TVM_FFI_INCLUDE_DIR}
+  )
+  target_link_libraries(trtmc_model_qwen4_moe PRIVATE
+    trtmc_byok_tvm_ffi
+    ${TRTMC_TVM_FFI_LIBRARY}
+  )
+  target_compile_definitions(trtmc_model_qwen4_moe PRIVATE TRTMC_QWEN4_MOE_HAS_GDN_KERNELS=1)
+  target_compile_options(trtmc_model_qwen4_moe PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=true;--prec-div=true;--prec-sqrt=true;--ftz=false>"
+  )
+  set_property(TARGET trtmc_model_qwen4_moe APPEND PROPERTY
+    BUILD_RPATH "${TRTMC_TVM_FFI_LIBRARY_DIR}"
+  )
+  set_property(TARGET trtmc_model_qwen4_moe APPEND PROPERTY
+    INSTALL_RPATH "\$ORIGIN/../../tvm_ffi/lib;${TRTMC_TVM_FFI_LIBRARY_DIR}"
+  )
+else()
+  target_compile_definitions(trtmc_model_qwen4_moe PRIVATE TRTMC_QWEN4_MOE_HAS_GDN_KERNELS=0)
+endif()
 install(TARGETS trtmc_model_qwen4_moe LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES ${PROJECT_SOURCE_DIR}/families/qwen4_moe/NOTICE
   DESTINATION ${CMAKE_INSTALL_DATADIR}/trtmc/families/qwen4_moe)
