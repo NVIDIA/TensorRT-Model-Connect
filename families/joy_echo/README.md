@@ -36,9 +36,18 @@ unchanged published source pipeline at revision
 `TRTMC_REFERENCE_SOURCE_DIR` to that checkout and `TRTMC_JOY_ECHO_MODEL_DIR`
 to the checkpoint directory. Set `TRTMC_RUNTIME_ROOT` to the runtime library
 directory. Set `TRTMC_NATIVE_BUILD_DIR` if the SDK test executable is in a
-different directory. For a source build, include the directory containing
-`libtrtmc_model_joy_echo.so` in `CMAKE_PREFIX_PATH` so the exporter can register
-the RMSNorm kernel.
+different directory.
+
+The bundle exporter searches the directories in `CMAKE_PREFIX_PATH`, the
+active Python prefix, and the installed wheel's `bin` directory for
+`libtrtmc_model_joy_echo.so` to register the RMSNorm kernel.
+For a source build, add the directory containing that library to
+`CMAKE_PREFIX_PATH` before exporting a bundle or running the E2E tests. When
+the library is in `TRTMC_RUNTIME_ROOT`, prepend that directory as shown below.
+
+```bash
+export CMAKE_PREFIX_PATH="$TRTMC_RUNTIME_ROOT${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+```
 
 Prepare the isolated publisher environment with
 `MODEL=joy_echo python -m tools.ci pipeline setup`. You can also set
