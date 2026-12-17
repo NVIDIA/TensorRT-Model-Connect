@@ -55,14 +55,14 @@ class FusedRootMeanSquareNorm(RootMeanSquareNorm):
         return _ExportFusedRmsNorm.apply(hidden, weight, self.eps)
 
 
-def lower_denoiser_norms(module):
+def lower_fused_norms(module):
     from diffusers.models.normalization import RMSNorm
 
     for name, child in list(module.named_children()):
         if isinstance(child, (torch.nn.RMSNorm, RMSNorm)):
             setattr(module, name, FusedRootMeanSquareNorm(child))
         else:
-            lower_denoiser_norms(child)
+            lower_fused_norms(child)
 
 
 def lower_norms(module):
@@ -80,7 +80,7 @@ class TextGraph(torch.nn.Module):
         self.connectors = connectors
         self.register_buffer("positions", torch.arange(1024)[None])
         self.register_buffer("causal", torch.arange(1024)[None] <= torch.arange(1024)[:, None])
-        lower_norms(connectors)
+        lower_fused_norms(connectors)
         lower_attention(connectors)
         connectors.video_connector = ConnectorGraph(connectors.video_connector)
         connectors.audio_connector = ConnectorGraph(connectors.audio_connector)
@@ -239,7 +239,7 @@ class DenoisingGraph(torch.nn.Module):
         for child in model.modules():
             if hasattr(child, "time_proj") and child.time_proj.__class__.__name__ == "Timesteps":
                 child.time_proj = FixedTimesteps(child.time_proj)
-        lower_denoiser_norms(model)
+        lower_fused_norms(model)
         lower_attention(model)
 
     def forward(self, video, audio, video_context, audio_context, attention_mask, sigma):

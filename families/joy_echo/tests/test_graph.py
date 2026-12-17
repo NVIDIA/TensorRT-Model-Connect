@@ -150,12 +150,13 @@ def test_frozen_rotary_and_time_graph_preserves_complete_joint_block():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("tokens", [128, 1024])
 @pytest.mark.parametrize("width,affine", [(2048, False), (4096, True)])
-def test_fused_rms_norm_preserves_published_fp32_rounding(tmp_path, width, affine):
+def test_fused_rms_norm_preserves_published_fp32_rounding(tmp_path, tokens, width, affine):
     import tensorrt as trt
 
     generator = torch.Generator(device="cuda").manual_seed(626)
-    hidden = torch.randn((1, 128, width), generator=generator, device="cuda")
+    hidden = torch.randn((1, tokens, width), generator=generator, device="cuda")
     hidden *= torch.logspace(-2, 2, width, device="cuda")
     original = torch.nn.RMSNorm(width, eps=1e-6, elementwise_affine=affine).cuda()
     with torch.inference_mode():
