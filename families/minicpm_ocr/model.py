@@ -115,10 +115,13 @@ def build(request, writer) -> None:
 
     writer.set_header(family="minicpm_ocr", task=request.task, backend=request.backend)
     writer.add_bytes("vision.plan", build_vision_engine(checkpoint, config, precision, MAX_PIECE_PATCHES, verbose))
-    writer.add_bytes("decoder.plan", build_decoder_engine(checkpoint, config, precision, capacity, verbose))
+    max_chunk = dynamic_decoder_max_chunk(config, capacity)
+    writer.add_bytes(
+        "decoder.plan",
+        build_decoder_engine(checkpoint, config, precision, capacity, verbose, max_chunk=max_chunk),
+    )
     text = config.text
     key_dim = text.linear_key_heads * text.linear_key_dim
-    max_chunk = dynamic_decoder_max_chunk(config, capacity)
     runtime_metadata = {
         "schema_version": 1,
         "precision": precision,

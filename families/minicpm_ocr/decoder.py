@@ -416,11 +416,25 @@ def _build_dynamic_decoder_engine(
     return bytes(plan)
 
 
-def build_decoder_engine(checkpoint: Checkpoint, config: ModelConfig, precision: str, capacity: int,
-                         verbose: bool) -> bytes:
-    max_chunk = dynamic_decoder_max_chunk(config, capacity)
-    if max_chunk is not None:
-        return _build_dynamic_decoder_engine(checkpoint, config, precision, capacity, max_chunk, verbose)
+_UNSET = object()
+
+
+def build_decoder_engine(
+    checkpoint: Checkpoint,
+    config: ModelConfig,
+    precision: str,
+    capacity: int,
+    verbose: bool,
+    *,
+    max_chunk: int | None | object = _UNSET,
+) -> bytes:
+    resolved_max_chunk = (
+        dynamic_decoder_max_chunk(config, capacity) if max_chunk is _UNSET else max_chunk
+    )
+    if resolved_max_chunk is not None:
+        return _build_dynamic_decoder_engine(
+            checkpoint, config, precision, capacity, int(resolved_max_chunk), verbose
+        )
     t = config.text
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)

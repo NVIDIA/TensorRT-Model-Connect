@@ -48,8 +48,8 @@ if(TARGET trtmc_byok_tvm_ffi)
   target_include_directories(trtmc_model_minicpm_ocr SYSTEM PRIVATE
     ${TRTMC_TVM_FFI_INCLUDE_DIR}
   )
+  add_dependencies(trtmc_model_minicpm_ocr trtmc_byok_tvm_ffi)
   target_link_libraries(trtmc_model_minicpm_ocr PRIVATE
-    trtmc_byok_tvm_ffi
     ${TRTMC_TVM_FFI_LIBRARY}
   )
   target_compile_definitions(trtmc_model_minicpm_ocr PRIVATE TRTMC_MINICPM_OCR_HAS_GDN_KERNELS=1)

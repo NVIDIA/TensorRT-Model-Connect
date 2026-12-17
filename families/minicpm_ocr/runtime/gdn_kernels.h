@@ -57,6 +57,7 @@ void initialize_gdn_kernels();
 } // namespace trtmc::minicpm_ocr
 
 extern "C" {
+int trtmc_minicpm_ocr_has_gdn_kernels() noexcept;
 const char* trtmc_minicpm_ocr_initialize_gdn_kernels() noexcept;
 std::int64_t trtmc_minicpm_ocr_gdn_workspace_bytes(std::int64_t max_tokens, std::int32_t conv_dim,
                                                    std::int32_t num_heads,

@@ -8,6 +8,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+pytestmark = [pytest.mark.gpu, pytest.mark.trt]
+
 
 def _reference_gdn_sequential(
     qkv: np.ndarray,
@@ -346,7 +348,7 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
         hidden_size=hidden,
         intermediate_size=inter,
         num_layers=2,
-        layer_types=("linear_attention", "full_attention"),
+        layer_types=("full_attention", "linear_attention"),
         num_heads=num_heads,
         num_kv_heads=num_kv_heads,
         head_dim=head_dim,
@@ -416,7 +418,7 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
     torch_work = torch.float16 if precision == "fp16" else torch.float32
     stream = torch.cuda.current_stream()
 
-    def run_sequence(chunks: list[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def run_sequence(chunks: list[int]) -> tuple[dict[int, np.ndarray], np.ndarray, np.ndarray]:
         ctx_p = engine.create_execution_context()
         ctx_d = engine.create_execution_context()
         ctx_p.set_optimization_profile_async(0, stream.cuda_stream)
@@ -435,6 +437,7 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
         vis_all = (rng.standard_normal((6, hidden)) * 0.1).astype(np.float32)
         use_vis_all = np.array([[0], [1], [1], [0], [1], [0]], dtype=np.int32)
         pos = 0
+        logits_by_pos: dict[int, np.ndarray] = {}
         for sz in chunks:
             ctx = ctx_d if sz == 1 else ctx_p
             tok = torch.as_tensor(tokens_all[pos : pos + sz], device="cuda", dtype=torch.int32)
@@ -468,15 +471,23 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
             ssm_s.copy_(ssm_p)
             stream.synchronize()
             pos += sz
-        return logits.cpu().numpy(), conv_s.cpu().numpy().astype(np.float32), ssm_s.cpu().numpy()
+            logits_by_pos[pos] = logits.cpu().numpy().copy()
+        return logits_by_pos, conv_s.cpu().numpy().astype(np.float32), ssm_s.cpu().numpy()
 
-    # Keep vis_all deterministic across both runs by resetting RNG seed
+    # Keep vis_all deterministic across runs by resetting RNG seed
     rng = np.random.default_rng(999)
     logits_batched, conv_batched, ssm_batched = run_sequence([5, 1])
+    rng = np.random.default_rng(999)
+    logits_chunked, conv_chunked, ssm_chunked = run_sequence([3, 2, 1])
     rng = np.random.default_rng(999)
     logits_step, conv_step, ssm_step = run_sequence([1, 1, 1, 1, 1, 1])
 
     tol = 2e-4 if precision == "fp32" else 2e-2
-    np.testing.assert_allclose(logits_batched, logits_step, atol=tol, rtol=tol)
+    for boundary, got_logits in logits_batched.items():
+        np.testing.assert_allclose(got_logits, logits_step[boundary], atol=tol, rtol=tol)
+    for boundary, got_logits in logits_chunked.items():
+        np.testing.assert_allclose(got_logits, logits_step[boundary], atol=tol, rtol=tol)
     np.testing.assert_allclose(conv_batched, conv_step, atol=tol, rtol=tol)
     np.testing.assert_allclose(ssm_batched, ssm_step, atol=tol, rtol=tol)
+    np.testing.assert_allclose(conv_chunked, conv_step, atol=tol, rtol=tol)
+    np.testing.assert_allclose(ssm_chunked, ssm_step, atol=tol, rtol=tol)

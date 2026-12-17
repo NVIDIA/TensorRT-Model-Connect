@@ -16,50 +16,88 @@ from tensorrt_model_connect.build import cmake_prefixes
 from tensorrt_model_connect.byok import add_kernel
 
 
-def _runtime_root() -> Path:
-    roots = [*cmake_prefixes(), Path(byok.__file__).resolve().parent / "bin"]
+class _ByokUnavailableError(FileNotFoundError):
+    """Raised when the selected installation does not provide TVM-FFI BYOK GDN support."""
+
+
+def _search_roots() -> list[Path]:
+    roots = list(cmake_prefixes())
+    roots.append(Path(byok.__file__).resolve().parent / "bin")
     platlib = sysconfig.get_path("platlib")
     if platlib:
         roots.append(Path(platlib) / "tensorrt_model_connect/bin")
-    for root in roots:
+    return roots
+
+
+def _resolve_libraries() -> tuple[Path, Path]:
+    for root in _search_roots():
         for directory in (root, root / "lib", root / "lib64"):
-            if (directory / "libtrtmc_model_minicpm_ocr.so").is_file() and (
-                directory / "libtrtmc_byok_tvm_ffi.so"
-            ).is_file():
-                return directory.resolve()
-    raise FileNotFoundError(
+            family = directory / "libtrtmc_model_minicpm_ocr.so"
+            if not family.is_file():
+                continue
+            resolved_family = family.resolve()
+            for candidate_dir in (directory, resolved_family.parent):
+                bridge = candidate_dir / "libtrtmc_byok_tvm_ffi.so"
+                if bridge.is_file():
+                    return resolved_family, bridge.resolve()
+            raise _ByokUnavailableError(
+                f"Selected MiniCPM-OCR runtime at {directory} was built without "
+                "libtrtmc_byok_tvm_ffi.so"
+            )
+    raise _ByokUnavailableError(
         "MiniCPM-OCR dynamic GDN kernels require libtrtmc_model_minicpm_ocr.so and "
-        "libtrtmc_byok_tvm_ffi.so; install the native wheel or include the native "
-        "build directory in CMAKE_PREFIX_PATH"
+        "libtrtmc_byok_tvm_ffi.so; install the native wheel or include the "
+        "native build directory in CMAKE_PREFIX_PATH"
     )
 
 
+def _runtime_root() -> Path:
+    _, bridge = _resolve_libraries()
+    return bridge.parent
+
+
 @cache
-def _libraries(root: Path) -> tuple[ctypes.CDLL, Path]:
-    family = root / "libtrtmc_model_minicpm_ocr.so"
-    bridge = root / "libtrtmc_byok_tvm_ffi.so"
-    library = ctypes.CDLL(str(family), mode=ctypes.RTLD_GLOBAL)
+def _libraries(family: Path, bridge: Path) -> tuple[ctypes.CDLL, Path]:
+    library = ctypes.CDLL(str(family), mode=ctypes.RTLD_LOCAL)
+    has_gdn = getattr(library, "trtmc_minicpm_ocr_has_gdn_kernels", None)
+    if has_gdn is not None:
+        has_gdn.argtypes = []
+        has_gdn.restype = ctypes.c_int
+        if int(has_gdn()) == 0:
+            raise _ByokUnavailableError(
+                f"MiniCPM-OCR native library at {family} was built without TVM-FFI BYOK GDN kernels"
+            )
     initialize = library.trtmc_minicpm_ocr_initialize_gdn_kernels
     initialize.argtypes = []
     initialize.restype = ctypes.c_char_p
     error = initialize()
     if error is not None:
         raise RuntimeError(error.decode("utf-8", errors="replace"))
+    try:
+        import tensorrt as trt
+    except ImportError as import_error:
+        raise _ByokUnavailableError("TensorRT Python package is not installed") from import_error
+    if trt.get_plugin_registry().get_creator("TvmFfiKernel", "2", "") is None:
+        raise _ByokUnavailableError(
+            "Active TensorRT plugin registry does not expose TvmFfiKernel v2"
+        )
     return library, bridge
 
 
 def gdn_kernels_available() -> bool:
     """Return True when the native TVM-FFI BYOK GDN kernel library is loadable."""
     try:
-        _libraries(_runtime_root())
-    except (FileNotFoundError, OSError, AttributeError, RuntimeError):
+        family, bridge = _resolve_libraries()
+        _libraries(family, bridge)
+    except _ByokUnavailableError:
         return False
     return True
 
 
 def gdn_workspace_bytes(max_tokens: int, conv_dim: int, num_heads: int, head_dim: int) -> int:
     """Query exact scratch workspace bytes required for dynamic sequences 1..max_tokens."""
-    library, _ = _libraries(_runtime_root())
+    family, bridge = _resolve_libraries()
+    library, _ = _libraries(family, bridge)
     query = library.trtmc_minicpm_ocr_gdn_workspace_bytes
     query.argtypes = [ctypes.c_int64, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
     query.restype = ctypes.c_int64
@@ -109,7 +147,8 @@ def add_gdn_forward(
         raise ValueError(f"Unsupported MiniCPM-OCR GDN activation dtype: {qkv.dtype}")
     act_name = dtype_names[qkv.dtype]
 
-    _, bridge = _libraries(_runtime_root())
+    family, bridge_path = _resolve_libraries()
+    _, bridge = _libraries(family, bridge_path)
     conv_dim = (2 * num_kv_heads + num_heads) * head_dim
     ws_bytes = gdn_workspace_bytes(max_tokens, conv_dim, num_heads, head_dim)
 
