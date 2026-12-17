@@ -112,6 +112,7 @@ def build(request, writer):
                 "conditioning",
                 root / "text",
                 verbose=bool(request.verbose),
+                text_inputs=("input_ids", "attention_mask"),
             ),
         )
         writer.add_bytes(
@@ -128,6 +129,7 @@ def build(request, writer):
                 "prediction",
                 root / "denoiser",
                 verbose=bool(request.verbose),
+                text_inputs=("conditioning", "attention_mask"),
             ),
         )
         writer.add_bytes(
