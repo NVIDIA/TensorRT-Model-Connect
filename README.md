@@ -55,7 +55,7 @@ if (text == nullptr) throw std::runtime_error("unexpected task");
 std::cout << text->generate("What is the capital of France? Answer in one word.").text << '\n';
 ```
 
-Have a private PyTorch model? [Run the local tutorial](examples/private_model/README.md)
+Have a private PyTorch model? [Run the ResNet-18 tutorial](examples/private_model/README.md)
 to create a family with a coding agent, compare its output with PyTorch and
 deploy it on a GPU.
 

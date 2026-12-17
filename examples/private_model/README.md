@@ -1,221 +1,225 @@
-# Deploy a private PyTorch model
+# Deploy a private PyTorch model with ResNet-18
 
-Turn a working PyTorch model into a directory you can run on a GPU without
-the original Python project. This example uses a linear layer that maps the
-counts of lowercase `a`, `b` and `c` to two numbers. The model and weights
-are synthetic. No checkpoint download or website build is needed.
+Your engineer has a working classifier. You need a directory you can copy
+to a GPU machine and a way to check the answers before shipping it.
 
-Use a **fresh, private checkout**. Run all commands in one Bash shell at
-the **repository root**. Start with the [source build environment](../../website/docs/getting-started/source-build.md)
-on Linux with one visible GPU, CUDA, TensorRT 11, CMake, Ninja, PyTorch,
-NumPy, Safetensors and pytest. The example was tested on GB300 with
-CUDA 13.5, TensorRT 11.5.0.63 and Python 3.12.
+This tutorial uses the **pretrained timm ResNet-18** as the handoff. You
+will keep its weights local, add one family, compare five images against
+PyTorch and run the native CLI. Everything here runs without the website.
 
-## 1. Start with a known PyTorch result
+## 1. Get the model and known answers
 
-```bash
-mkdir -p build-private/model
-cp examples/private_model/{tiny,verify}.py build-private/model/
-python3 build-private/model/tiny.py build-private/checkpoint
-```
+Use a **fresh private checkout**, Bash at its root, and one visible NVIDIA
+GPU. The Linux build environment needs CMake, Ninja, a C++17 compiler,
+nlohmann-json, CUDA, TensorRT 11 with its Python bindings and ONNX parser,
+PyTorch, matching torchvision, ONNX, Pillow, NumPy, Safetensors and pytest.
+The [root Dockerfile](../../Dockerfile) provides the tested dependencies.
+Use paths visible **inside** the build environment. The prepare command
+checks the Python dependencies and sets a fallback `USER` in containers
+with an unmapped numeric user ID.
 
-[tiny.py](tiny.py) prints `abca [3.5, 0.5]` and saves `config.json` and
-`model.safetensors` under `build-private/checkpoint/`. For your own model,
-ask your engineer for the inference code, its matching checkpoint and
-representative inputs with expected outputs. Keep real data and build
-artifacts out of public repositories.
-
-## 2. Create one family
-
-A family owns the Python builder and the C++ code that handles requests.
-Choose **one** of the following paths.
-
-### Use the supplied example
-
-Install the [reference family](private_abc/) into the checkout.
-The template sets the model type to match the checkpoint from step 1.
-If the family already exists, inspect it before proceeding.
-
-```bash
-template=examples/private_model/private_abc
-family=families/private_abc
-mkdir "$family" &&
-  cp -R "$template/model.py" "$template/runtime" "$family/" &&
-  sed 's/@MODEL_TYPE@/private_abc/g' "$template/support.py.in" > "$family/support.py"
-```
-
-### Or have an agent implement the family
-
-Open the repository root in an agent approved for your source code.
-Give it the model definition and the input and output examples. Keep
-private weights outside its accessible files. Ask for a plan first.
-
-```text
-My team has a working PyTorch model. I want to run it locally with
-Model Connect and keep the weights private.
-
-Read AGENTS.md, the transform-model skill and build-private/model/tiny.py.
-Use the model source and Model Connect's interfaces only. Do not read
-checkpoints, download files, use the sample solution or edit anything.
-
-Explain in plain English what goes in and comes out. Which existing
-Model Connect command can run it? Can we add one private family without
-changing core? List the files you would create and how I can check the
-result against PyTorch. Stop if the model does not fit an existing Task.
-```
-
-For this model, text in and a vector out match the existing `embedding`
-Task. If an existing family already fits your model, use its build recipe.
-If no Task fits, identify the missing operation before writing code.
-For this example, continue in the same conversation.
-
-```text
-Implement that plan as private_abc under families/private_abc/ only.
-Use the checkpoint format in tiny.py. Read the saved weights at build
-time. Build for one request at a time, FP32, TensorRT 11. Save the
-engine as projection.plan in the bundle.
-
-Use the existing embed command. Keep the text processing in C++ and run
-the linear layer through the TensorRT backend. Reject unsupported options.
-Do not hard-code the weights or invoke Python during inference.
-
-Use the same privacy rules as before. Write the family files and stop.
-Show me what changed and what to run next. I will build and test locally.
-```
-
-Review the generated files. [support.py.in](private_abc/support.py.in)
-shows how the family recognizes a checkpoint. [model.py](private_abc/model.py)
-reads the weights and builds the TensorRT plan. [CMakeLists.txt](private_abc/runtime/CMakeLists.txt)
-builds the [native implementation](private_abc/runtime/plugin.cpp).
-The shared core stays unchanged.
-
-## 3. Build and assemble the deployment directory
-
-```bash
-export PYTHONPATH="$PWD/core/builder:$PWD"
-export HF_HUB_OFFLINE=1
-lab="$PWD/build-private"
-sm=$(nvidia-smi -i 0 --query-gpu=compute_cap --format=csv,noheader | tr -d '.[:space:]')
-```
-
-Compile the CLI, backend and family library.
-
-```bash
-cmake -S . -B "$lab/native" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="${sm}-real" \
-  -DTRTMC_BUILD_FAMILIES=private_abc -DTRTMC_ENABLE_BYOK=OFF \
-  -DTRTMC_BUILD_TESTS=OFF -DTRTMC_BUILD_EXAMPLES=OFF
-cmake --build "$lab/native" --parallel 8 --target \
-  trtmc trtmc_backend_trt trtmc_model_private_abc
-```
-
-Convert the checkpoint and inspect the bundle.
-
-```bash
-python3 -m tensorrt_model_connect build "$lab/checkpoint" \
-  --precision fp32 --output "$lab/abc.bundle"
-"$lab/native/trtmc" inspect "$lab/abc.bundle"
-```
-
-Check for `private_abc`, `embedding`, `trt` and a nonempty `projection.plan`.
-Copy the matching runtime libraries and both model-specific files.
-
-```bash
-mkdir -p "$lab/deploy"
-cp "$lab/native"/{trtmc,libtrtmc_core.so,libtrtmc_runtime.so,libtrtmc_c.so.1} "$lab/deploy/"
-cp "$lab/native"/{libtrtmc_backend_trt.so,libtrtmc_model_private_abc.so} "$lab/deploy/"
-cp "$lab/abc.bundle" "$lab/deploy/"
-```
-
-## 4. Compare the deployment with PyTorch
-
-Run [compare.py](compare.py) as a family test. It compares the deployed
-command against the saved PyTorch checkpoint on six inputs. This small
-FP32 model must match exactly. Choose criteria appropriate to your own
-model before conversion.
-
-```bash
-mkdir -p families/private_abc/tests
-testfile=families/private_abc/tests/test_private_bundle_e2e.py
-cp -i examples/private_model/compare.py "$testfile"
-export PYTHONPATH="$lab/model:$PYTHONPATH"
-export TRTMC_E2E_ARTIFACT_DIR="$lab/results"
-python3 -m pytest -q "$testfile"
-```
-
-Expect `6 passed`. Generate the report from the recorded comparisons.
-
-```bash
-python3 -m tools.e2e_report "$lab/results" -o "$lab/results/report.html"
-```
-
-Open `build-private/results/report.html`. Look for **6 reference checks
-passed**. Search for `repeated` to compare the deployed result (Native)
-with PyTorch (Reference) for `abca`.
-
-![The two outputs match for abca](reports/results.jpg)
-
-The [quick check](verify.py) also works without a report.
-
-```bash
-python3 "$lab/model/verify.py" "$lab"
-```
+If the model is already on disk, set `RESNET18_DIR` to the directory
+containing `config.json` and `model.safetensors`. For example, if you
+mounted that directory at `/model`, run `export RESNET18_DIR=/model`.
 
 <details>
-<summary>Check that the test catches a wrong bundle</summary>
+<summary>Need the public example weights?</summary>
 
-Change the first bias by 10 in a separate copy of the weights.
-
-```bash
-mkdir -p "$lab/alternate"
-cp "$lab/checkpoint"/{config.json,model.safetensors} "$lab/alternate/"
-python3 - <<'PY'
-from safetensors.numpy import load_file, save_file
-file = 'build-private/alternate/model.safetensors'
-weights = load_file(file)
-weights['bias'][0] += 10
-save_file(weights, file)
-PY
-python3 -m tensorrt_model_connect build "$lab/alternate" --precision fp32 --output "$lab/v2.bundle"
-"$lab/deploy/trtmc" embed "$lab/v2.bundle" --runtime-root "$lab/deploy" --text abca
-```
-
-The following test should fail. For `abca`, the first value is `13.5`
-instead of `3.5`. The deployed bundle stays unchanged.
+Get the two files from the [pinned checkpoint](https://huggingface.co/timm/resnet18.a1_in1k/tree/491b427b45c94c7fb0e78b5474cc919aff584bbf).
+With the Hugging Face CLI you can populate the cache on a connected machine.
 
 ```bash
-ABC_BUNDLE="$lab/v2.bundle" TRTMC_E2E_ARTIFACT_DIR="$lab/mismatch" \
-  python3 -m pytest -q "$testfile" -k repeated
+hf download timm/resnet18.a1_in1k config.json model.safetensors \
+  --revision 491b427b45c94c7fb0e78b5474cc919aff584bbf
 ```
 
-After the expected failure, create a separate report.
-
-```bash
-python3 -m tools.e2e_report "$lab/mismatch" -o "$lab/mismatch/report.html"
-```
-
-![The first component differs by 10 after changing the bias](reports/mismatch.jpg)
+Use the printed snapshot directory as `RESNET18_DIR`. If transferring it
+to another machine, copy the contents of the two files, following any
+cache symlinks. The rest of the tutorial runs offline.
 
 </details>
 
-## 5. Run on a deployment machine
-
-Copy only `build-private/deploy/` to a compatible GPU environment with
-matching CUDA and TensorRT libraries. Protect the bundle and the shared
-library. For a local trial, run `cd build-private/deploy` in the build shell.
-From inside the deployment directory, run the original request.
+Run the engineer's [reference script](reference.py) via the helper.
 
 ```bash
-./trtmc embed abc.bundle --runtime-root . --text abca
+bash examples/private_model/run.sh prepare "$RESNET18_DIR"
 ```
 
-```json
-{"dim":2,"values":[3.5,0.5]}
+The script checks the weight digest, loads the trained tensors strictly,
+and writes a local copy under `build-private-resnet18/checkpoint/`. The
+original timm config has no `model_type`. The copy adds `private_resnet18`
+so Model Connect can route it to your family. Five source images from
+the checkout become 224 × 224 RGB PNGs in `build-private-resnet18/inputs/`.
+Each PNG has a JSON file containing PyTorch's 1,000 logits, winning class
+and probability. Expect `car 817 sports car`. These are model predictions.
+
+## 2. Create the family
+
+Choose **one** path. Use the supplied [family template](private_resnet18/)
+to reproduce the example, or ask an agent to implement the same contract.
+
+### Install the supplied implementation
+
+```bash
+bash examples/private_model/run.sh install
 ```
 
-The deployed result matches step 1. Rebuild the bundle and repeat the
-comparison when you update weights. Rebuild the family together with the
-runtime when changing interface revisions.
+Expect `Installed families/private_resnet18`. The command refuses to
+overwrite an existing implementation. The helper renders the
+[support declaration](private_resnet18/support.py.in) into `support.py`.
 
-See the [interactive tutorial](https://nvidia.github.io/TensorRT-Model-Connect/tutorials/advanced/private-model)
-for writing tests with an agent and adapting the example to your model.
+### Or generate the implementation with an agent
+
+Skip `install`. Open the checkout in an agent approved for your code.
+Do not give it access to private weights. Give it the inference script,
+configuration schema and the following instructions.
+
+```text
+Read examples/private_model/reference.py and the interface notes in the
+tutorial. Implement only families/private_resnet18/.
+Use support.py to match model_type private_resnet18 and default to classification,
+FP32. Implement build(request, writer) in model.py. Load the local safetensors
+strictly into torchvision ResNet-18. Export ONNX in memory (opset 17,
+dynamo=False) and use the TensorRT 11 ONNX parser with TF32 off.
+Write a trt bundle with resnet18.plan. The engine maps float32 pixels
+[1,3,224,224] to float32 logits [1,1000]. Use batch 1.
+
+Add runtime/CMakeLists.txt and runtime/plugin.cpp. Build trtmc_model_private_resnet18
+as a shared library in the build root, linked to trtmc_core with $ORIGIN RPATH.
+Export trtmc_create_family(const trtmc::FamilyContext&). Use context.reader
+to read the plan and context.backend to create the module.
+Implement trtmc::IImageClassification. Its classify(const float* pixels,
+int32_t height, int32_t width) method receives interleaved RGB in [0,1].
+Require 224x224, normalize by the checkpoint mean and std, transpose HWC to CHW
+and call the engine. Return trtmc::ClassificationResult with all logits,
+top_class (argmax) and top_score (winning softmax probability).
+
+Leave the original checkpoint, core, reference and tests unchanged.
+Do not download, publish or run anything. I will build and test locally.
+```
+
+<details>
+<summary>Interface notes for the agent</summary>
+
+Supply these notes along with the prompt. The agent can implement the
+family without looking at the reference solution.
+
+- `support.py` imports `family_support` from
+  `tensorrt_model_connect.model_support` and defines
+  `describe = family_support(model_types=("private_resnet18",), tasks=("classification",), default_task="classification", default_precision="fp32")`.
+- In `model.py`, read `request.model_dir / "model.safetensors"` and reject
+  incompatible settings. This run uses `request.family="private_resnet18"`,
+  `request.task="classification"`, `request.precision="fp32"`,
+  `request.backend="trt"` and `request.max_batch_size=1`. Call `writer.set_header(family=request.family, task=request.task, backend=request.backend)`
+  and `writer.add_bytes("resnet18.plan", bytes(plan))`. Core finishes the bundle.
+- In `runtime/CMakeLists.txt`, use `add_library(trtmc_model_private_resnet18 SHARED plugin.cpp)`,
+  link `trtmc_core`, set `LIBRARY_OUTPUT_DIRECTORY` to `"${CMAKE_BINARY_DIR}"`
+  and set `BUILD_RPATH` and `INSTALL_RPATH` to `"$ORIGIN"`.
+- Include `trtmc/runtime/family_factory.h` and `trtmc/runtime/trt_backend.h`.
+  Export `extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context)`.
+  Read `auto plan = context.reader.read_section("resnet18.plan");` and
+  `auto module = context.backend.create_module(plan.data(), plan.size(), {});`.
+  Move the `std::unique_ptr<trtmc::ITrtModule>` into the returned classifier.
+- Override `trtmc::ClassificationResult classify(const float*, std::int32_t, std::int32_t)`.
+  Keep the normalized CHW vector alive during the call. Wrap it as
+  `trtmc::Tensor input{data.data(), {1, 3, 224, 224}, trtmc::DType::kFloat32};`.
+  Use `auto outputs = module->forward({{"pixels", input}});` and
+  `outputs.at("logits")`. Check the returned tensor's `shape`, `dtype` and
+  `data` fields. Copy all 1,000 floats into the `result.logits` vector before
+  the next call.
+
+</details>
+
+Review the generated builder and C++ implementation. The engine starts
+after normalization. The application supplies the resized and cropped
+image. Normalizing twice will change the answer.
+
+## 3. Build the deployment directory
+
+```bash
+bash examples/private_model/run.sh build
+```
+
+[run.sh](run.sh) configures CMake for just this family and builds the CLI,
+backend and shared library. The Python builder converts the checkpoint
+and the CLI inspects the bundle. Check for `private_resnet18`,
+`classification`, `trt` and `resnet18.plan`. The script collects seven
+files in `build-private-resnet18/deploy/`.
+
+## 4. Check the deployment against PyTorch
+
+```bash
+bash examples/private_model/run.sh compare
+```
+
+Require **5 passed** and open the printed HTML report. The plot previews
+only a subset of the scores. The helper places
+[the test](compare.py) in `families/private_resnet18/tests/` so pytest
+records evidence. Each case checks top-1, the winning probability and all
+1,000 logits with `atol=1e-4` and `rtol=1e-5`. The report calls the PyTorch
+side **Reference** and the deployed side **Native**. Each run has its own
+results directory. Keep results private.
+
+![ResNet-18 logits from PyTorch and TensorRT](reports/results.jpg)
+
+<details>
+<summary>Prove the comparison can catch a wrong input</summary>
+
+Run the following command separately. It deliberately sends the lighthouse
+image while keeping the car's expected answer. Expect a nonzero exit,
+one failed test and a separate report. The original images, weights and
+successful report remain unchanged.
+
+```bash
+bash examples/private_model/run.sh mismatch
+```
+
+![The classifier got a different image from the reference](reports/mismatch.jpg)
+
+</details>
+
+## 5. Deploy and classify an image
+
+Copy only `build-private-resnet18/deploy/` to a compatible GPU machine.
+Match the CPU architecture, GPU, driver, CUDA and TensorRT versions used to
+build the engine. This example was tested on Linux aarch64 with a GB300,
+CUDA 13.5, TensorRT 11.5.0.63, PyTorch 2.12.0 and torchvision 0.27.0.
+Supply an RGB PNG of exactly 224 × 224 pixels separately. To test locally
+from the checkout root, run the following.
+
+```bash
+cd build-private-resnet18/deploy
+./trtmc classify resnet18.bundle --runtime-root . --image ../inputs/car.png
+```
+
+To check that nothing in the build tree is required, try the same request
+from a new directory in the same shell inside `deploy/`.
+
+```bash
+trial=$(mktemp -d)
+cp -R . "$trial/app"
+cp ../inputs/car.png "$trial/"
+(cd "$trial/app" && env -u PYTHONPATH ./trtmc classify resnet18.bundle --runtime-root . --image ../car.png)
+```
+
+Look for `"top_class":817`, `"top_score"` near 0.696 and 1,000 logits.
+For a separate target, replace the image path with its local filename.
+Keep the bundle and executable code protected. The target needs compatible
+CUDA and TensorRT libraries. It can run without the Python project or raw
+checkpoint.
+
+## Adapting the example
+
+Keep the real inference code, checkpoint format, input processing and
+acceptance criteria together. Change the model-specific code in
+[model.py](private_resnet18/model.py) and [plugin.cpp](private_resnet18/runtime/plugin.cpp).
+Keep `model_type`, family name, Task and engine tensor names consistent.
+If an existing family supports your model, reuse it. Have the builder
+select it from your checkpoint, then read the family and Task in
+`trtmc inspect`. The model type alone can be misleading. For example,
+Qwen3 text generation uses family `qwen`, Task `text_continuation` and
+command `run`. For all-MiniLM-L6-v2, family `bert` needs an explicit
+`--task embedding` to produce normalized sentence vectors with `embed`.
+
+The [interactive tutorial](https://nvidia.github.io/TensorRT-Model-Connect/tutorials/advanced/private-model)
+covers family discovery and other Tasks.

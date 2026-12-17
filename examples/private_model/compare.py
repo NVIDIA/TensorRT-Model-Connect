@@ -1,58 +1,57 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compare the saved PyTorch checkpoint with the actual deployment directory."""
+"""Compare the deployed model with the independently saved PyTorch results."""
 
 import json
 import os
-import subprocess
 from pathlib import Path
+import subprocess
 
 import numpy as np
 import pytest
-from safetensors.torch import load_file
 
-from tiny import embed, make_model
 from tools.e2e_evidence import evidence_stage, record_allclose_comparison, record_evidence
 
 
 @pytest.mark.e2e
 @pytest.mark.gpu
 @pytest.mark.trt
-@pytest.mark.parametrize(
-    "case_name,text",
-    [
-        ("letter_a", "a"),
-        ("letter_b", "b"),
-        ("letter_c", "c"),
-        ("repeated", "abca"),
-        ("bias_only", "xyz"),
-        ("mixed", "A-b!cc"),
-    ],
-)
-def test_bundle_e2e(case_name, text, request):
+@pytest.mark.parametrize("case_name", ["car", "lighthouse", "plant", "person", "minivan"])
+def test_resnet18_e2e(case_name, request):
     selected = request.config.getoption("--e2e-testcase")
     if selected and case_name not in selected:
         pytest.skip("Another input was selected")
-    lab = Path("build-private").resolve()
-    deploy = lab / "deploy"
-    bundle = Path(os.environ.get("ABC_BUNDLE", deploy / "abc.bundle"))
-    record_evidence("inputs", {"text": text})
-    record_evidence("checkpoint", {"bundle_file": bundle.name, "model_type": "private_abc"})
+    lab = Path("build-private-resnet18").resolve()
+    image = Path(os.environ.get("RESNET18_INPUTS", lab / "inputs")) / f"{case_name}.png"
+    record_evidence("inputs", {"image": image.name})
     with evidence_stage("reference"):
-        model = make_model()
-        model.load_state_dict(load_file(lab / "checkpoint/model.safetensors"))
-        expected = embed(model, text)
-        record_evidence("reference", {"values": expected, "dim": len(expected)})
+        ref = json.loads((lab / "inputs" / f"{case_name}.json").read_text())
+        record_evidence("reference", ref)
     with evidence_stage("native"):
-        command = [deploy / "trtmc", "embed", bundle, "--runtime-root", deploy, "--text", text]
-        result = json.loads(subprocess.check_output(command, text=True))
+        cmd = ["./trtmc", "classify", "resnet18.bundle", "--runtime-root", ".", "--image", image]
+        result = json.loads(subprocess.check_output(cmd, cwd=lab / "deploy", text=True))
         record_evidence("native", result)
     with evidence_stage("compare"):
-        assert result["dim"] == len(expected)
-        actual = result["values"]
-        assert np.isfinite(expected).all() and np.isfinite(actual).all()
-        np.testing.assert_allclose(actual, expected, atol=0, rtol=0, equal_nan=False)
+        actual, expected = np.array(result["logits"]), np.array(ref["logits"])
+        assert expected.shape == actual.shape == (1000,)
+        assert np.isfinite(actual).all() and np.isfinite(expected).all()
+        assert result["top_class"] == ref["top_class"] == int(actual.argmax()), (
+            f"Expected class {ref['top_class']}, got {result['top_class']}"
+        )
+        atol, rtol = 1e-4, 1e-5
+        np.testing.assert_allclose(
+            result["top_score"], ref["top_score"], atol=atol, rtol=rtol, equal_nan=False
+        )
         record_allclose_comparison(
-            "Model Connect vs PyTorch", actual, expected, atol=0, rtol=0, equal_nan=False
+            "Winning probability",
+            [result["top_score"]],
+            [ref["top_score"]],
+            atol=atol,
+            rtol=rtol,
+            equal_nan=False,
+        )
+        np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, equal_nan=False)
+        record_allclose_comparison(
+            "ResNet-18 logits", actual, expected, atol=atol, rtol=rtol, equal_nan=False
         )
