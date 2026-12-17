@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import ctypes
 from functools import cache
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -32,10 +31,11 @@ def _search_roots() -> list[Path]:
 
     all_cmake = list(cmake_prefixes())
     sys_prefix = Path(sys.prefix)
-    explicit_env = bool(os.environ.get("CMAKE_PREFIX_PATH"))
-    for prefix in all_cmake:
-        if explicit_env or prefix != sys_prefix:
-            _add(prefix)
+    explicit_prefixes = (
+        all_cmake[:-1] if all_cmake and all_cmake[-1] == sys_prefix else all_cmake
+    )
+    for prefix in explicit_prefixes:
+        _add(prefix)
     _add(Path(byok.__file__).resolve().parent / "bin")
     trtmc_bin = shutil.which("trtmc")
     if trtmc_bin:
