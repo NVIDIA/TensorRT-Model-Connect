@@ -65,6 +65,29 @@ class FixedRoPE(nn.Module):
         return self.cos, self.sin
 
 
+class FixedTimestepEmbedding(nn.Module):
+    """Preserve upstream BF16 conditioning for the bundle's fixed schedule."""
+
+    def __init__(self, module, timesteps, batch_size):
+        super().__init__()
+        times = timesteps.detach().float().cpu().flatten().clone()
+        modulation, embedding = [], []
+        with torch.inference_mode():
+            for time in times:
+                values, hidden = module(
+                    time.repeat(batch_size), batch_size=batch_size, hidden_dtype=torch.bfloat16
+                )
+                modulation.append(values[0])
+                embedding.append(hidden[0])
+        self.register_buffer("timesteps", times)
+        self.register_buffer("modulation", torch.stack(modulation))
+        self.register_buffer("embedding", torch.stack(embedding))
+
+    def forward(self, timestep, batch_size=None, hidden_dtype=None):
+        index = (timestep.flatten()[:, None] - self.timesteps[None, :]).abs().argmin(-1)
+        return self.modulation[index], self.embedding[index]
+
+
 def _rotary(x, values):
     cos, sin = values
     batch, heads, length, half = cos.shape
@@ -209,8 +232,22 @@ class ConnectorsGraph(nn.Module):
 
 
 class JointGraph(nn.Module):
-    def __init__(self, model, frames, height, width, audio_tokens, batch_size=1):
+    def __init__(self, model, frames, height, width, audio_tokens, batch_size=1, timesteps=None):
         super().__init__()
+        if timesteps is not None:
+            gate_scale = (
+                model.config.cross_attn_timestep_scale_multiplier
+                / model.config.timestep_scale_multiplier
+            )
+            for name, times in (
+                ("time_embed", timesteps),
+                ("audio_time_embed", timesteps),
+                ("av_cross_attn_video_scale_shift", timesteps),
+                ("av_cross_attn_audio_scale_shift", timesteps),
+                ("av_cross_attn_video_a2v_gate", timesteps * gate_scale),
+                ("av_cross_attn_audio_v2a_gate", timesteps * gate_scale),
+            ):
+                setattr(model, name, FixedTimestepEmbedding(getattr(model, name), times, batch_size))
         self.model = prepare_export(model)
         self.frames, self.height, self.width = frames, height, width
         self.audio_tokens = audio_tokens

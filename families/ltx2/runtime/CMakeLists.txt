@@ -8,6 +8,8 @@ target_include_directories(trtmc_model_ltx2 SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_
 target_link_libraries(trtmc_model_ltx2 PRIVATE
   trtmc_core nlohmann_json::nlohmann_json ${TRTMC_CUDART_LIBRARY})
 target_compile_options(trtmc_model_ltx2 PRIVATE -Wall -Wextra -Wpedantic)
+# The reference rounds the FP32 multiply and add separately during denoising.
+set_property(SOURCE pipeline.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 set_target_properties(trtmc_model_ltx2 PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")

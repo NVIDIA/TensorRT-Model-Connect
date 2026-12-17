@@ -235,6 +235,7 @@ def build(request, writer):
         latent_width,
         audio_tokens,
         batch_size=2,
+        timesteps=scheduler.timesteps,
     )
     _write_engine(
         writer,
