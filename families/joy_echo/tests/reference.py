@@ -38,7 +38,7 @@ def noises(seed, video_shape, audio_shape):
     return result
 
 
-def generate(directory, source, prompt, seed):
+def generate(directory, source, prompt, seed, native_trace=None):
     for package in ("ltx-core", "ltx-pipelines", "ltx-distillation"):
         sys.path.insert(0, str(source / "echo_longvideo" / package / "src"))
     from ltx_pipelines.utils.model_ledger import ModelLedger
@@ -107,6 +107,15 @@ def generate(directory, source, prompt, seed):
     )
     if video_shape != [1, 2, 128, 8, 8] or audio_shape != [1, 9, 128]:
         raise RuntimeError("joy_echo source changed latent geometry")
+    stage_outputs = {}
+    video_latents = []
+    if native_trace is not None:
+        stage_outputs.update({name: value.numpy() for name, value in condition.items()})
+
+        def capture_video_input(_module, _args, kwargs):
+            video_latents.append(kwargs["noisy_image_or_video"].detach().cpu().numpy())
+
+        trace_hook = generator.register_forward_pre_hook(capture_video_input, with_kwargs=True)
     arrays = noises(seed, video_shape, audio_shape)
     count = 0
 
@@ -142,6 +151,9 @@ def generate(directory, source, prompt, seed):
     if count != 16:
         raise RuntimeError("joy_echo source changed its DMD noise lifecycle")
     video, audio = video.cpu(), audio.cpu()
+    if native_trace is not None:
+        trace_hook.remove()
+        stage_outputs["video_latents"] = np.stack([*video_latents, video.numpy()])
     del generator, pipeline, condition
     release()
     video_vae, audio_vae = create_vae_wrappers(
@@ -156,11 +168,24 @@ def generate(directory, source, prompt, seed):
     audio_vae.eval()
     with torch.inference_mode():
         frames = video_vae.decode_to_pixel(video.cuda()).cpu().permute(0, 2, 3, 4, 1)[0]
+        if native_trace is not None:
+            # The native trace ends with the exact input passed to the TensorRT video decoder.
+            elements = video.numel()
+            native_latent = np.fromfile(
+                native_trace,
+                dtype=np.float32,
+                count=elements,
+                offset=native_trace.stat().st_size - elements * np.dtype(np.float32).itemsize,
+            ).reshape(video_shape)
+            decoded = video_vae.decode_to_pixel(torch.from_numpy(native_latent).cuda())
+            stage_outputs["video_from_native_latent"] = (
+                decoded.cpu().permute(0, 2, 3, 4, 1)[0].numpy()
+            )
         waveform = normalize_audio_waveform_for_media(audio_vae.decode_to_waveform(audio.cuda()))
         waveform = fit_audio_to_video_frames(
             waveform, sample_rate=48000, video_frames=9, video_fps=25.0
         ).cpu()
-    return frames.numpy(), waveform.transpose(0, 1).contiguous().numpy()
+    return frames.numpy(), waveform.transpose(0, 1).contiguous().numpy(), stage_outputs
 
 
 def main():
@@ -169,10 +194,15 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--native-trace", type=Path)
     args = parser.parse_args()
     data = json.loads(args.input.read_text())
-    frames, audio = generate(args.checkpoint, args.source, data["prompt"], data["seed"])
+    frames, audio, stages = generate(
+        args.checkpoint, args.source, data["prompt"], data["seed"], args.native_trace
+    )
     np.savez(args.output, video=frames, audio=audio)
+    if args.native_trace is not None:
+        np.savez(args.output.with_suffix(".stages.npz"), **stages)
 
 
 if __name__ == "__main__":

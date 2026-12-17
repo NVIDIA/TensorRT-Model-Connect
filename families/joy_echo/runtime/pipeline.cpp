@@ -12,6 +12,10 @@
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
+#ifdef TRTMC_JOY_ECHO_TEST_TRACE
+#include <cstdlib>
+#include <fstream>
+#endif
 namespace trtmc::joy_echo {
 namespace {
 const std::array<internal::ConfigField, 1> fields{{
@@ -97,8 +101,27 @@ internal::AudioVideoResult Pipeline::run(const internal::TextToAudioVideoRequest
                     [](int32_t value) { return value != 0 && value != 1; }))
         throw std::runtime_error("joy_echo nonbinary connector mask");
     engine.reset();
+#ifdef TRTMC_JOY_ECHO_TEST_TRACE
+    std::ofstream trace;
+    if (const auto* path = std::getenv("TRTMC_JOY_ECHO_TEST_TRACE"); path && *path) {
+        trace.exceptions(std::ios::failbit | std::ios::badbit);
+        trace.open(path, std::ios::binary);
+    }
+    const auto capture = [&](const auto& values) {
+        if (trace.is_open())
+            trace.write(reinterpret_cast<const char*>(values.data()),
+                        values.size() * sizeof(values.front()));
+    };
+#else
+    const auto capture = [](const auto&) {};
+#endif
+    // Test evidence contains the conditioning, initial noise and each updated video latent.
+    capture(video_context);
+    capture(audio_context);
+    capture(mask);
     NoiseStream stream(static_cast<uint64_t>(seed));
     auto video = stream.normal(2 * 128 * 8 * 8), audio = stream.normal(9 * 128);
+    capture(video);
     engine = load("denoiser.plan");
     for (size_t index = 0; index < 8; ++index) {
         float sigma = kSigmas[index];
@@ -126,7 +149,12 @@ internal::AudioVideoResult Pipeline::run(const internal::TextToAudioVideoRequest
         }
         step(video, video_velocity, sigma, kSigmas[index + 1], video_noise);
         step(audio, audio_velocity, sigma, kSigmas[index + 1], audio_noise);
+        capture(video);
     }
+#ifdef TRTMC_JOY_ECHO_TEST_TRACE
+    if (trace.is_open())
+        trace.close();
+#endif
     engine.reset();
     internal::AudioVideoResult result;
     engine = load("video_decoder.plan");

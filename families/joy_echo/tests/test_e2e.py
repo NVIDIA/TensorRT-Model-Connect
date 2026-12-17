@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tools.ci.environment import prepared_python
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
 MANIFEST = json.loads((ROOT / "manifests/joy-echo15-dmd-fp32.json").read_text())
@@ -139,6 +139,9 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     native, reference = tmp_path / "native.json", tmp_path / "reference.npz"
     native_video = native.with_name(f"{native.name}.video.f32")
     native_audio = native.with_name(f"{native.name}.audio.f32")
+    native_trace = tmp_path / "native.stages.raw"
+    reference_trace = reference.with_suffix(".stages.npz")
+    trace_env = {"TRTMC_JOY_ECHO_TEST_TRACE": str(native_trace)} if evidence_enabled() else {}
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
@@ -168,8 +171,11 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             text=True,
             check=True,
             timeout=3600,
+            env={**os.environ, **trace_env},
         )
         record_evidence("native", {"output": native, "video": native_video, "audio": native_audio})
+        if native_trace.is_file():
+            record_evidence("native_stages", native_trace)
     with evidence_stage("reference"):
         subprocess.run(
             [
@@ -183,13 +189,18 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
                 str(inputs),
                 "--output",
                 str(reference),
+                *(["--native-trace", str(native_trace)] if native_trace.is_file() else []),
             ],
             capture_output=True,
             text=True,
             check=True,
             timeout=1800,
         )
-        record_evidence("reference", {"output": reference, "source_revision": REFERENCE["revision"]})
+        record_evidence(
+            "reference", {"output": reference, "source_revision": REFERENCE["revision"]}
+        )
+        if reference_trace.is_file():
+            record_evidence("reference_stages", reference_trace)
     info = json.loads(native.read_text())
     assert info == {
         "height": 256,
@@ -224,6 +235,18 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         "audio_max_absolute_error": float(np.abs(audio_delta).max()),
         "audio_snr_db": float(snr),
     }
+    if reference_trace.is_file():
+        with np.load(reference_trace) as stages:
+            same_latent_frames = stages["video_from_native_latent"]
+        record_evidence(
+            "video_decoder_same_latent",
+            {
+                "max_absolute_error": float(np.abs(actual_video - same_latent_frames).max()),
+                "upstream_max_absolute_error": float(
+                    np.abs(expected_video - same_latent_frames).max()
+                ),
+            },
+        )
     record_evidence("metrics", metrics)
     record_evidence(
         "thresholds", {"video": MANIFEST["video_thresholds"], "audio": MANIFEST["audio_thresholds"]}
