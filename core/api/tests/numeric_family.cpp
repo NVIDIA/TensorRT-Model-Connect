@@ -15,6 +15,7 @@
 namespace {
 using namespace trtmc::internal;
 class NumericModel final : public IModel,
+                           public ISeriesAndCovariatesToPointForecast,
                            public ISeriesToPointForecast,
                            public ISeriesToQuantileForecast,
                            public ISeriesToPointAndQuantileForecast,
@@ -31,6 +32,8 @@ class NumericModel final : public IModel,
     explicit NumericModel(std::string mode) : mode_(std::move(mode)) {}
     const char* task() const noexcept override { return mode_.c_str(); }
     std::vector<TaskInstance> task_bindings() override {
+        if (mode_ == ISeriesAndCovariatesToPointForecast::kTask)
+            return {bind<ISeriesAndCovariatesToPointForecast>(*this)};
         if (mode_.find("regression_values") == 0 || mode_ == ISeriesToRegressionValues::kTask)
             return {bind<ISeriesToRegressionValues>(*this,
                                                     fields_for(ISeriesToRegressionValues::kTask))};
@@ -131,6 +134,24 @@ class NumericModel final : public IModel,
             result.values[0] = std::numeric_limits<float>::infinity();
         }
         return result;
+    }
+    PointForecastResult run(const SeriesAndCovariatesToPointForecastRequest& request,
+                            ConfigView) override {
+        if (request.history.past_values.values.size() != 2 ||
+            request.past_time_features.rows != 2 || request.past_time_features.columns != 1 ||
+            request.future_time_features.rows != 2 || request.future_time_features.columns != 1 ||
+            request.static_categorical_features.size() != 1 ||
+            request.static_real_features.size() != 1 || request.history.observed.size() != 2 ||
+            request.history.observed[0] != 0 || request.history.observed[1] != 1)
+            throw std::invalid_argument("unexpected conditioned forecast fixture input");
+        const auto base = request.history.past_values.values[1] +
+                          request.past_time_features.values[1] +
+                          request.static_categorical_features[0] + request.static_real_features[0];
+        return {{{base + request.future_time_features.values[0],
+                  base + request.future_time_features.values[1]},
+                 2,
+                 1},
+                {{1, 2}, {}, {}}};
     }
     PointForecastResult run(const SeriesToPointForecastRequest& request,
                             ConfigView config) override {

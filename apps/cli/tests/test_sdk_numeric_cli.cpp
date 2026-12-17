@@ -59,6 +59,40 @@ void exercise(const std::filesystem::path& root) {
     const auto model = root / "numeric-cli-point.bundle", input = root / "numeric-cli-input.f32",
                mask = root / "numeric-cli-mask.f32";
     bundle(model, std::string(trtmc::SeriesToPointForecast::kTask));
+    const auto conditioned = root / "numeric-cli-covariates.bundle",
+               document = root / "numeric-cli-covariates.json";
+    bundle(conditioned, "series_and_covariates_to_point_forecast");
+    json req = {{"past_values", {0, 2}},
+                {"observed_mask", {0, 1}},
+                {"past_time_features", {{1}, {2}}},
+                {"future_time_features", {{3}, {4}}},
+                {"static_categorical_features", {1}},
+                {"static_real_features", {0.5}}};
+    const std::vector<std::string> cmd = {
+        "trtmc",   "forecast-conditioned", conditioned.string(), "--runtime-root", root.string(),
+        "--input", document.string()};
+    {
+        std::ofstream output(document);
+        output << req;
+    }
+    const auto point = run(cmd);
+    check(point.status == 0, "conditioned CLI invokes declared SDK Task");
+    if (point.status == 0) {
+        const auto out = json::parse(point.output);
+        check(out.at("shape") == json::array({2}) && out.at("values") == json::array({8.5, 9.5}) &&
+                  out.at("horizon_steps") == json::array({1, 2}),
+              "univariate CLI values keep their existing shape and axes");
+    }
+    req["observed_mask"][0] = 0.5;
+    {
+        std::ofstream output(document);
+        output << req;
+    }
+    const auto invalid_mask = run(cmd);
+    check(invalid_mask.status != 0 && invalid_mask.output.empty(),
+          "fractional observed flag rejected before narrowing");
+    std::filesystem::remove(conditioned);
+    std::filesystem::remove(document);
     floats(input, {1, 2, 3, 4});
     floats(mask, {0, 1, 1, 1});
     const std::vector<std::string> base = {"trtmc",          "forecast",    model.string(),

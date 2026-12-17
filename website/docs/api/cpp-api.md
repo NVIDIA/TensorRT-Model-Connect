@@ -362,3 +362,13 @@ execution belong to the family.
 The media method takes a mono PCM span and ordered `VideoFrameView` values.
 Callers synchronize the inputs and select the frames. The family defines its
 supported profiles and handles preprocessing, hidden-state alignment, and model execution.
+
+### Point forecasts with covariates
+
+`SeriesAndCovariatesToPointForecast` takes the historical values and observation
+mask, past and future feature matrices, and static categorical and real-valued
+features. Matrices use one row per time step. The loaded model declares its
+input profile. The result owns its point values in `[horizon, channel]` order
+and the corresponding horizon offsets. Keep the result alive while reading
+its view. Use `trtmc forecast-conditioned BUNDLE --input request.json` with
+the existing flat univariate history and arrays of feature rows.

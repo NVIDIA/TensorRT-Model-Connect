@@ -15,7 +15,7 @@ def test_invalid_profiles(tmp_path):
             model_dir=tmp_path,
             output_path=tmp_path / "test.bundle",
             family="informer",
-            task="conditional_time_series_forecast",
+            task="series_and_covariates_to_point_forecast",
             precision="fp32",
         )
         args.update(extra)

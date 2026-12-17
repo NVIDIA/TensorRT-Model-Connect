@@ -103,6 +103,7 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "video_classification": ("classify_video", 10, 100),
     "image_video_text_to_text": ("generate", 1, 10),
     "series_to_point_forecast": ("solve", 50, 500),
+    "series_and_covariates_to_point_forecast": ("solve", 50, 500),
     "series_to_quantile_forecast": ("solve", 50, 500),
     "series_to_point_and_quantile_forecast": ("solve", 50, 500),
     "series_to_regression_distribution": ("regress", 50, 500),
@@ -236,7 +237,7 @@ def resolve_task_case(
         if task not in _SEMANTIC_REMAINING | _LATENT_TEXT | _LATENT_STEPS | _SPEECH_DIALOGUE | _TRACKING | _POSE and task not in {
             "text_continuation", "conditional_text_generation", "corrupted_text_reconstruction",
             "unconditional_text_generation",
-            "text_summarization", "text_translation", "images_text_to_text", "series_to_point_forecast",
+            "text_summarization", "text_translation", "images_text_to_text", "series_to_point_forecast", "series_and_covariates_to_point_forecast",
             "series_to_quantile_forecast", "series_to_point_and_quantile_forecast",
             "series_to_regression_distribution", "series_to_regression_values", "image_to_metric_geometry",
             "image_to_boxes", "molecular_document_to_structure",
@@ -269,6 +270,21 @@ def resolve_task_case(
 
 
 def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    if task == "series_and_covariates_to_point_forecast":
+        supplied = _inputs(case)
+        if "request_path" in supplied:
+            if len(supplied) != 1 or not isinstance(supplied["request_path"], str):
+                raise BenchmarkError("provide either request_path or conditioned forecast inputs")
+            try:
+                supplied = json.loads(_asset(supplied["request_path"], root).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                raise BenchmarkError(f"cannot read conditioned forecast request: {error}") from error
+        fields = {"past_values", "observed_mask", "past_time_features", "future_time_features",
+                  "static_categorical_features", "static_real_features"}
+        required = {"past_values", "past_time_features", "future_time_features"}
+        if not isinstance(supplied, Mapping) or set(supplied) - fields or not required <= set(supplied):
+            raise BenchmarkError("conditioned forecast requires history and past and future time features")
+        return dict(supplied)
     if task == "structured_decision":
         inputs = _inputs(case)
         document = inputs.get("document")

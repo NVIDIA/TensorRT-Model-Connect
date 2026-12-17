@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pinned conditioned point forecasts through native Task and CLI."""
 
+from copy import deepcopy
 import gc
 import json
 import os
@@ -54,33 +55,26 @@ def checkpoint():
 
 
 def fixtures():
-    def features(start, length):
-        index = np.arange(start, start + length, dtype=np.float32)
-        return np.stack(
-            [(index % 12) / np.float32(11) - np.float32(0.5), np.log10(index + np.float32(2))], -1
-        ).tolist()
-
-    t = np.arange(61, dtype=np.float32)
-    values = (
-        np.float32(100)
-        + np.float32(10) * np.sin(t * np.float32(2 * np.pi / 12))
-        + np.float32(1.3) * t
-    ).astype(np.float32)
+    # Pin the original FP32 seasonal series and calendar features. Recomputing the
+    # sine and logarithm on each CPU can change the last bits of the inputs.
+    series = json.loads((Path(__file__).parent / "data/forecast-series.json").read_text())
+    features = series["time_features"]
+    assert len(series["past_values"]) == 61 and len(features) == 88
     first = dict(
-        past_values=values.tolist(),
-        past_time_features=features(0, 61),
-        future_time_features=features(61, 24),
+        past_values=series["past_values"],
+        past_time_features=features[:61],
+        future_time_features=features[61:85],
         static_categorical_features=[0],
     )
-    missing = json.loads(json.dumps(first))
+    missing = deepcopy(first)
     missing["observed_mask"] = [0 if i % 7 == 0 else 1 for i in range(61)]
     missing["past_values"] = [
-        v * m for v, m in zip(missing["past_values"], missing["observed_mask"])
+        v * m for v, m in zip(missing["past_values"], missing["observed_mask"], strict=True)
     ]
-    other = json.loads(json.dumps(first))
+    other = deepcopy(first)
     other["static_categorical_features"] = [365]
-    other["future_time_features"] = features(64, 24)
-    return [first, missing, other, json.loads(json.dumps(first))]
+    other["future_time_features"] = features[64:88]
+    return [first, missing, other, deepcopy(first)]
 
 
 def reference(root, requests, case):
@@ -173,21 +167,32 @@ def reference(root, requests, case):
     return results
 
 
+def _native_paths():
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    binary = Path(os.environ.get("TRTMC_BINARY") or runtime / "trtmc").resolve()
+    assert binary.is_file() and os.access(binary, os.X_OK), f"missing native executable: {binary}"
+    consumer = native_build / "informer_e2e"
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        helper_build = ["cmake", "--build", str(native_build), "--target", "informer_e2e"]
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": helper_build})
+            subprocess.run(helper_build, check=True, timeout=1800)
+    assert consumer.is_file() and os.access(consumer, os.X_OK), f"missing native executable: {consumer}"
+    return runtime, binary, consumer
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     from families.informer.tests.math_check import check_stages
 
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32" and case["attention_seed"] == 0
+    runtime, binary, consumer = _native_paths()
     check_stages()
     root = checkpoint()
-    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
-    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime))
-    helper_build = ["cmake", "--build", str(native_build), "--target", "informer_e2e"]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
     assert resolve_family(load_model_metadata(root))[0] == "informer"
     requests = fixtures()
+    assert case["inputs"] == requests[0]
     record_evidence("inputs", dict(manifest=MANIFEST, case=case, requests=requests))
     record_evidence(
         "checkpoint",
@@ -213,7 +218,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     inputs = tmp_path / "requests.json"
     inputs.write_text(json.dumps(requests))
     with evidence_stage("native"):
-        command = [str(native_build / "informer_e2e"), str(bundle), str(runtime), str(inputs)]
+        command = [str(consumer), str(bundle), str(runtime), str(inputs)]
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
         actual = json.loads(result.stdout.strip().splitlines()[-1])
         record_evidence("commands", dict(argv=command))
@@ -226,7 +231,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         path = tmp_path / "request.json"
         path.write_text(json.dumps(requests[0]))
         command = [
-            str(Path(os.environ.get("TRTMC_BINARY", runtime / "trtmc"))),
+            str(binary),
             "forecast-conditioned",
             str(bundle),
             "--runtime-root",
@@ -242,4 +247,10 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         )
         assert cli["values"] == actual[0]
         record_evidence("commands", dict(argv=command))
+        # The legacy JSON input can express a fractional mask that the typed byte mask cannot.
+        invalid = dict(requests[0], observed_mask=[0.5] + [1] * 60)
+        path.write_text(json.dumps(invalid))
+        rejection = subprocess.run(command, capture_output=True, text=True, timeout=300)
+        assert rejection.returncode != 0 and not rejection.stdout.strip()
+        assert "mask" in rejection.stderr.lower(), rejection.stderr
     record_evidence("native", actual)
