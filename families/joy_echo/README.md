@@ -36,8 +36,16 @@ unchanged published source pipeline at revision
 `TRTMC_REFERENCE_SOURCE_DIR` to that checkout and `TRTMC_JOY_ECHO_MODEL_DIR`
 to the checkpoint directory. Set `TRTMC_RUNTIME_ROOT` to the runtime library
 directory. Set `TRTMC_NATIVE_BUILD_DIR` if the SDK test executable is in a
-different directory. Run
-`python -m pytest families/joy_echo/tests/test_e2e.py --e2e-model joy_echo`.
+different directory. For a source build, include the directory containing
+`libtrtmc_model_joy_echo.so` in `CMAKE_PREFIX_PATH` so the exporter can register
+the RMSNorm kernel.
+
+Prepare the isolated publisher environment with
+`MODEL=joy_echo python -m tools.ci pipeline setup`. You can also set
+`TRTMC_JOY_ECHO_REFERENCE_PYTHON` to a Python executable in an environment with
+`families/joy_echo/tests/requirements.txt` installed. The isolated environment
+uses the publisher's Transformers 4.57.6 pin. The SDK uses Transformers 5.2.0.
+Run `python -m pytest families/joy_echo/tests/test_e2e.py --e2e-model joy_echo`.
 The reference changes only the random-number
 provider to replay the documented stream, checking every draw's shape and
 dtype. Video gates require maximum error 0.002, mean absolute error 0.001 and

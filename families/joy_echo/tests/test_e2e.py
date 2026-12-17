@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import numpy as np
 import pytest
@@ -95,6 +96,19 @@ def reference_source():
 
 
 @pytest.fixture(scope="module")
+def reference_python():
+    explicit = os.environ.get("TRTMC_JOY_ECHO_REFERENCE_PYTHON")
+    if explicit:
+        interpreter = shutil.which(explicit)
+        if interpreter is None:
+            raise ValueError("TRTMC_JOY_ECHO_REFERENCE_PYTHON must name a Python executable")
+        return interpreter
+    if MANIFEST["reference_environment"] != "isolated":
+        raise ValueError("Joy Echo requires an isolated publisher reference environment")
+    return str(prepared_python(ROOT.parents[2], MANIFEST["family"], dict(os.environ)))
+
+
+@pytest.fixture(scope="module")
 def bundle(checkpoint, tmp_path_factory):
     target = tmp_path_factory.mktemp("joy_echo") / MANIFEST["bundle"]
     with evidence_stage("build"):
@@ -118,6 +132,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         pytest.skip("real E2E requires explicit selection")
     directory = request.getfixturevalue("checkpoint")
     source = request.getfixturevalue("reference_source")
+    interpreter = request.getfixturevalue("reference_python")
     target = request.getfixturevalue("bundle")
     inputs = tmp_path / "input.json"
     inputs.write_text(json.dumps({key: case[key] for key in ("prompt", "seed")}))
@@ -156,11 +171,6 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         )
         record_evidence("native", {"output": native, "video": native_video, "audio": native_audio})
     with evidence_stage("reference"):
-        interpreter = os.environ.get("TRTMC_JOY_ECHO_REFERENCE_PYTHON")
-        if not interpreter:
-            if MANIFEST["reference_environment"] != "isolated":
-                raise ValueError("Joy Echo requires an isolated publisher reference environment")
-            interpreter = str(prepared_python(ROOT.parents[2], MANIFEST["family"], dict(os.environ)))
         subprocess.run(
             [
                 interpreter,

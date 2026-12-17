@@ -23,6 +23,7 @@ from typing import Any
 
 from tools.ci.context import CiContext
 from tools.ci.e2e import E2ERunner
+from tools.ci.environment import ReferenceEnvironment
 from tools.ci.package import native_cli_library
 from tools.ci.process import CiError
 from tools.checkpoint_overrides import checkpoint_override_names
@@ -43,6 +44,7 @@ class FamilyPlan:
     external_files: tuple[tuple[str, str], ...] = ()
     checkpoint_config_files: tuple[tuple[str, str | None, str], ...] = ()
     dependencies: tuple[tuple[str, str | None], ...] = ()
+    stage_reference_source: bool = False
 
 
 def _family_list(raw: str, label: str) -> tuple[str, ...]:
@@ -98,6 +100,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
     checkpoint_config_files: set[tuple[str, str | None, str]] = set()
     dependency_snapshots: set[tuple[str, str | None]] = set()
     external_files: dict[str, str] = {}
+    stage_reference_source = False
     manifests = sorted((root / "tests/manifests").glob("*.json"))
     for path in manifests:
         try:
@@ -138,6 +141,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
                         raise ValueError("checkpoint_config requires a safe safetensors_file")
                     checkpoint_config_files.add((repo_id, revision, config_file))
             if selected_cases:
+                stage_reference_source |= manifest.get("stage_reference_source") is True
                 dependencies = manifest.get("hf_dependencies", [])
                 if not isinstance(dependencies, list):
                     raise ValueError("hf_dependencies must be a list")
@@ -199,6 +203,7 @@ def family_plan(repository: Path, family: str) -> FamilyPlan:
             sorted(checkpoint_config_files, key=lambda item: (item[0], item[1] or "", item[2]))
         ),
         dependencies=tuple(sorted(dependency_snapshots, key=lambda item: (item[0], item[1] or ""))),
+        stage_reference_source=stage_reference_source,
     )
 
 
@@ -398,10 +403,14 @@ def _stage_external_files(plan: FamilyPlan, parent: Path) -> dict[str, str]:
     return {f"TRTMC_{plan.family.upper()}_EXTERNAL_FILES_DIR": str(root)}
 
 
-def _stage_reference_source(repository: Path, plan: FamilyPlan, parent: Path) -> dict[str, str]:
+def _stage_reference_source(
+    repository: Path, plan: FamilyPlan, parent: Path, env: dict[str, str]
+) -> dict[str, str]:
+    if not plan.stage_reference_source or env.get("TRTMC_REFERENCE_SOURCE_DIR"):
+        return {}
     declaration = repository / "families" / plan.family / "tests/reference-source.json"
     if not declaration.is_file():
-        return {}
+        raise CiError(f"reference source declaration is missing for {plan.family}")
     source = json.loads(declaration.read_text(encoding="utf-8"))
     if (
         not isinstance(source, dict)
@@ -698,12 +707,16 @@ def run(repository: Path, env: dict[str, str]) -> None:
             runtime_root = _runtime_root(build, plan, repository)
             external_env = _stage_external_files(plan, build.parent / "trtmc-community-external")
             reference_env = _stage_reference_source(
-                repository, plan, build.parent / "trtmc-community-reference"
+                repository, plan, build.parent / "trtmc-community-reference", checkpoint_env
             )
             runtime_env = {
                 **_checkpoint_environment(plan.family, checkpoint_env, external_env),
                 **reference_env,
+                "MODEL": plan.family,
                 "CMAKE_CUDA_ARCHITECTURES": build_env["CMAKE_CUDA_ARCHITECTURES"],
+                "CMAKE_PREFIX_PATH": os.pathsep.join(
+                    filter(None, (str(build), checkpoint_env.get("CMAKE_PREFIX_PATH")))
+                ),
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",
                 "TRTMC_GPU_STAGED_CHECKPOINTS": json.dumps(
@@ -724,7 +737,9 @@ def run(repository: Path, env: dict[str, str]) -> None:
                 "TRTMC_NATIVE_BUILD_DIR": str(build),
                 "TRTMC_E2E_TIMEOUT": env.get("TRTMC_E2E_TIMEOUT", "40m"),
             }
-            E2ERunner(CiContext(repository, runtime_env))._run(
+            family_context = CiContext(repository, runtime_env)
+            ReferenceEnvironment(family_context).prepare_selected()
+            E2ERunner(family_context)._run(
                 (plan.family,),
                 plan.testcases,
             )
