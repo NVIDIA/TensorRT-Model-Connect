@@ -7,12 +7,16 @@
 
 #include "families/kandinsky5/runtime/sampling.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 namespace trtmc::kandinsky5 {
 namespace {
+constexpr std::size_t kMaxPromptBytes = 64 * 1024;
+constexpr std::size_t kLatentValues = 16 * 128 * 128;
+
 const std::array<internal::ConfigField, 3> fields{
     {{"num_steps", internal::ConfigKind::I64, int64_t{50}, "Flow Euler steps, 1 through 1000"},
      {"guidance_scale", internal::ConfigKind::F64, 3.5,
@@ -74,6 +78,15 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     if (steps < 1 || steps > 1000 || seed < 0 || seed > std::numeric_limits<uint32_t>::max() ||
         !std::isfinite(guidance) || guidance < 0 || guidance > std::numeric_limits<float>::max())
         throw internal::ConfigError("kandinsky5 steps, seed or guidance is invalid");
+    if (request.prompt.size() > kMaxPromptBytes)
+        throw std::invalid_argument("kandinsky5 prompt exceeds 64 KiB before cleanup");
+    if (!request.initial_latents.empty()) {
+        if (request.initial_latents.size() != kLatentValues)
+            throw std::invalid_argument("kandinsky5 replay requires NCHW [1,16,128,128]");
+        if (!std::all_of(request.initial_latents.begin(), request.initial_latents.end(),
+                         [](float value) { return std::isfinite(value); }))
+            throw std::invalid_argument("kandinsky5 replay values must be finite");
+    }
     for (unsigned char c : request.prompt)
         if (c > 127)
             throw std::invalid_argument("kandinsky5 currently accepts ASCII prompts");
@@ -106,17 +119,10 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
     auto condition = encode(prompt), pooled = encode_clip(prompt);
     auto negative = guidance > 1 ? encode("") : std::vector<float>();
     auto negative_pooled = guidance > 1 ? encode_clip("") : std::vector<float>();
-    std::vector<float> latents;
-    if (request.initial_latents.empty())
-        latents = initial_noise(static_cast<uint64_t>(seed), 16 * 128 * 128);
-    else {
-        if (request.initial_latents.size() != 16 * 128 * 128)
-            throw std::invalid_argument("kandinsky5 replay requires NCHW [1,16,128,128]");
-        latents.assign(request.initial_latents.begin(), request.initial_latents.end());
-        for (float value : latents)
-            if (!std::isfinite(value))
-                throw std::invalid_argument("kandinsky5 replay values must be finite");
-    }
+    auto latents =
+        request.initial_latents.empty()
+            ? initial_noise(static_cast<uint64_t>(seed), kLatentValues)
+            : std::vector<float>(request.initial_latents.begin(), request.initial_latents.end());
     for (const auto& step : config_.schedules[steps]) {
         float time = step.time;
         auto predict = [&](std::vector<float>& embedding, std::vector<float>& clip_embedding) {

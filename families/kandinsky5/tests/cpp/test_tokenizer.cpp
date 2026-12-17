@@ -5,6 +5,7 @@
 #include "families/kandinsky5/runtime/pipeline.h"
 
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -99,26 +100,47 @@ void test_pipeline_prompt_admission(const std::string& clip_json, const std::str
         CreateBpeTokenizer(qwen_json.data(), qwen_json.size(), false),
         CreateBpeTokenizer(clip_json.data(), clip_json.size(), true), std::move(config));
 
-    for (const auto& [prompt, expected_error] :
-         {std::pair{"a\xc2\xa0"
-                    "b",
-                    "kandinsky5 currently accepts ASCII prompts"},
-          std::pair{"&#193;", "kandinsky5 requires ASCII after HTML entity decoding"}}) {
+    auto expect_rejected = [&](const internal::TextToImageRequest& request,
+                               std::string_view expected_error) {
         try {
-            pipeline.run({prompt}, {});
-            throw std::runtime_error("Unsupported prompt reached the runtime");
+            pipeline.run(request, {});
+            throw std::runtime_error("Unsupported request reached the runtime");
         } catch (const std::invalid_argument& error) {
             if (std::string_view(error.what()) != expected_error)
                 throw;
         }
-    }
+    };
 
-    try {
-        pipeline.run({"&#65;"}, {});
-    } catch (const EncodersReached&) {
-        return;
+    expect_rejected({"a\xc2\xa0"
+                     "b"},
+                    "kandinsky5 currently accepts ASCII prompts");
+    expect_rejected({"&#193;"}, "kandinsky5 requires ASCII after HTML entity decoding");
+
+    constexpr std::size_t max_prompt_bytes = 64 * 1024;
+    std::string largest_prompt(max_prompt_bytes - 5, ' ');
+    largest_prompt += "&#65;";
+    expect_rejected({largest_prompt + " "}, "kandinsky5 prompt exceeds 64 KiB before cleanup");
+
+    std::vector<float> replay(16 * 128 * 128, 0.0F);
+    expect_rejected({"&#65;", {replay.data(), replay.size() - 1}},
+                    "kandinsky5 replay requires NCHW [1,16,128,128]");
+    for (float invalid :
+         {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        replay.back() = invalid;
+        expect_rejected({"&#65;", {replay.data(), replay.size()}},
+                        "kandinsky5 replay values must be finite");
     }
-    throw std::runtime_error("Decoded ASCII prompt did not reach both encoders");
+    replay.back() = 0.0F;
+    for (const auto& request :
+         {internal::TextToImageRequest{"&#65;"},
+          internal::TextToImageRequest{largest_prompt, {replay.data(), replay.size()}}}) {
+        try {
+            pipeline.run(request, {});
+        } catch (const EncodersReached&) {
+            continue;
+        }
+        throw std::runtime_error("Valid request did not reach both encoders");
+    }
 }
 
 } // namespace
