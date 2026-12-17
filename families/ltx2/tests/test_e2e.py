@@ -241,9 +241,10 @@ def test_direct_e2e(case_name, tmp_path):
         ]
         record_evidence("native_command", command)
         native_trace = tmp_path / "native-trace"
-        native_env = (
-            {**os.environ, "TRTMC_LTX2_TRACE_DIR": str(native_trace)} if collect_trace else None
-        )
+        native_env = None
+        if collect_trace:
+            native_env = os.environ.copy()
+            native_env.setdefault("TRTMC_LTX2_TRACE_DIR", str(native_trace))
         subprocess.run(command, env=native_env, check=True)
         if collect_trace:
             for run_dir in sorted(native_trace.glob("run-*")):
