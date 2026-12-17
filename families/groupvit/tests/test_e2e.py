@@ -12,8 +12,6 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
-from tools.e2e_evidence import record_evidence
-
 FAMILY = "groupvit"
 TASKS = frozenset({"text_to_token_features"})
 MANIFEST = json.loads((Path(__file__).parent / "manifests/groupvit.json").read_text())
@@ -44,10 +42,12 @@ def _selected(config, case_name):
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     if not _selected(pytestconfig, case_name):
         pytest.skip("select groupvit with an explicit E2E selector")
+    from tools.e2e_evidence import evidence_stage, record_evidence
+
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     import torch
     from transformers import GroupViTModel
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_GROUPVIT_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -59,17 +59,18 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_groupvit.so").is_file()
     bundle = tmp_path / MANIFEST["bundle"]
-    build(
-        BuildRequest(
-            Path(model_dir),
-            bundle,
-            FAMILY,
-            MANIFEST["task"],
-            MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+    with evidence_stage("build"):
+        build(
+            BuildRequest(
+                Path(model_dir),
+                bundle,
+                FAMILY,
+                MANIFEST["task"],
+                MANIFEST["precision"],
+                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                max_sequence_length=MANIFEST["max_sequence_length"],
+            )
         )
-    )
     torch.set_num_threads(4)
     reference = GroupViTModel.from_pretrained(model_dir, dtype=torch.float32).eval().text_model
 
@@ -92,31 +93,34 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         if length > 2:
             ids[2] = 1  # All supplied IDs are valid; zero is not implicitly masked.
         record_evidence("inputs", {"token_ids": ids})
-        completed = subprocess.run(
-            invocation(["--token-ids", json.dumps(ids)]),
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        actual = json.loads(completed.stdout)
+        with evidence_stage("native"):
+            completed = subprocess.run(
+                invocation(["--token-ids", json.dumps(ids)]),
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            actual = json.loads(completed.stdout)
+            record_evidence("native", actual)
         inputs = torch.tensor([ids])
-        with torch.inference_mode():
-            expected = reference(
-                input_ids=inputs, attention_mask=torch.ones_like(inputs)
-            ).last_hidden_state.numpy()[0]
-        record_evidence("reference", expected)
-        assert actual["shape"] == list(expected.shape)
-        native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
-        record_evidence("native", native)
-        assert np.isfinite(native).all()
-        np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
-        assert [token["token_id"] for token in actual["tokens"]] == ids
-        assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
-        assert all(
-            token["input_index"] == 0 and token["byte_offsets"] is None
-            for token in actual["tokens"]
-        )
+        with evidence_stage("reference"):
+            with torch.inference_mode():
+                expected = reference(
+                    input_ids=inputs, attention_mask=torch.ones_like(inputs)
+                ).last_hidden_state.numpy()[0]
+            record_evidence("reference", expected)
+        with evidence_stage("compare"):
+            assert actual["shape"] == list(expected.shape)
+            native = np.asarray(actual["values"], dtype=np.float32).reshape(expected.shape)
+            assert np.isfinite(native).all()
+            np.testing.assert_allclose(native, expected, atol=0.001, rtol=0.0001)
+            assert [token["token_id"] for token in actual["tokens"]] == ids
+            assert [token["token_index"] for token in actual["tokens"]] == list(range(length))
+            assert all(
+                token["input_index"] == 0 and token["byte_offsets"] is None
+                for token in actual["tokens"]
+            )
     for arguments in (
         ["--token-ids", "[]"],
         ["--token-ids", "[-1]"],

@@ -1,0 +1,10 @@
+{
+  "operations": [
+    {
+      "command": "track",
+      "title": "Track a point through frames",
+      "args": "--frame frame-01.png --frame frame-02.png --point 128,96",
+      "note": "Repeat --frame in time order. Choose point coordinates inside the first image."
+    }
+  ]
+}

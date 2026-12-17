@@ -2,6 +2,10 @@
 title: Pi0.5 action chunks with Edge-LLM
 ---
 
+import Link from '@docusaurus/Link';
+
+<Link to="/models-recipes/model-recipes/families/lerobot-pi05">Pi0.5 model reference</Link>
+
 The generic LeRobot builder and the openpi family command accept some of the
 same weights, but produce different action contracts. Select the openpi policy
 explicitly. For example, LIBERO generates ten 7-dimensional robot actions:

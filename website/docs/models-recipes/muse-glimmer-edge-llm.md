@@ -2,7 +2,11 @@
 title: Muse-Glimmer with Edge-LLM
 ---
 
+import Link from '@docusaurus/Link';
+
 # Muse-Glimmer with Edge-LLM
+
+<Link to="/models-recipes/model-recipes/families/muse-glimmer">Muse-Glimmer model reference</Link>
 
 The `muse_glimmer` family owns Edge selection, ONNX commands, paired execution
 and native TensorRT fallback. Build on the target device. Both paths preserve

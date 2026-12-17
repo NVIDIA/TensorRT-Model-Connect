@@ -186,6 +186,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise ValueError("MetaCLIP 2 supports unquantized, batch-one FP32 TensorRT relevance")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("metaclip_2 does not support max_prefill_tokens")
     root = Path(request.model_dir)
     model = load_json(root / "config.json")
     projection = integer(model, "projection_dim", 1, 4096)

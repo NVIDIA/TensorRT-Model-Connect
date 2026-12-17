@@ -1,0 +1,12 @@
+{
+  "illustration": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "studies": [
+    {
+      "title": "Gemma4 with Edge-LLM",
+      "url": "/models-recipes/gemma-edge-llm"
+    }
+  ]
+}

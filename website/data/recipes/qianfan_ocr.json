@@ -1,0 +1,8 @@
+{
+  "illustration": "ocr",
+  "run": [
+    "Read the document",
+    "--image document.png --prompt \"Read all visible text.\" --max-new-tokens 256",
+    "Use a clear document image with the text to transcribe."
+  ]
+}

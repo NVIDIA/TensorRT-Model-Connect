@@ -2,6 +2,10 @@
 title: Qwen3.8 Flash-Next NVFP4 with Edge-LLM
 ---
 
+import Link from '@docusaurus/Link';
+
+<Link to="/models-recipes/model-recipes/families/qwen3-8-flash-next">Qwen3.8 Flash-Next model reference</Link>
+
 This example uses the prepared `nvidia/Qwen3.8-Flash-Next-NVFP4` checkpoint
 in its default mode, without a draft. The `fp16` option selects activation precision; it does not
 convert the prepared NVFP4 expert weights or the FP8 lexical table.

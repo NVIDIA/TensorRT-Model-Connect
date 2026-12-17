@@ -51,6 +51,7 @@
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1127,6 +1128,67 @@ void test_dflash2_selector_distribution() {
     check(q[7] == 1 && q[3] == 0, "DFlash2 near-zero temperature preserves source greedy boundary");
 }
 
+// Native KV cache: the engine writes the cache in place, so the runtime only supplies the write
+// index and the number of rows to read, and shifts the rows of every head when the cache is full.
+static void test_native_kv_cache() {
+    cudaStream_t stream;
+    cudaStreamCreate(&stream);
+    constexpr int kHeads = 2, kHeadDim = 2, kMaxLength = 4, kPadRows = 2;
+    constexpr int kRows = kMaxLength + kPadRows;
+    trtmc::Qwen38KvCacheLayout layout;
+    layout.native = true;
+    layout.num_kv_heads = kHeads;
+    layout.pad_rows = kPadRows;
+    trtmc::Qwen38KvCache kv(1, kMaxLength, kHeads * kHeadDim, stream, trtmc::DType::kFloat32,
+                            trtmc::Qwen38KvCacheNames{}, layout);
+    check(kv.ok() && kv.native(), "native kv cache allocates without present buffers");
+
+    // [1, heads, rows, head_dim]: value = 100 * head + 10 * row + column
+    std::vector<float> host(static_cast<std::size_t>(kHeads) * kRows * kHeadDim);
+    for (int h = 0; h < kHeads; ++h)
+        for (int r = 0; r < kRows; ++r)
+            for (int c = 0; c < kHeadDim; ++c)
+                host[static_cast<std::size_t>((h * kRows + r) * kHeadDim + c)] =
+                    static_cast<float>(100 * h + 10 * r + c);
+    cudaMemcpy(kv.cache_k(0).data(), host.data(), host.size() * sizeof(float),
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(kv.cache_v(0).data(), host.data(), host.size() * sizeof(float),
+               cudaMemcpyHostToDevice);
+
+    const auto index = [](trtmc::TensorMap& inputs, const char* name) {
+        return *static_cast<const int32_t*>(inputs.at(name).data);
+    };
+    for (int step = 0; step < kMaxLength; ++step) {
+        trtmc::TensorMap inputs;
+        kv.prepare_step(inputs);
+        check(index(inputs, "cache_write_idx") == step, "native kv: write index is the position");
+        check(index(inputs, "kv_len") == step + 1, "native kv: reads position + 1 rows");
+        check(inputs.count("attention_mask") == 0, "native kv: no attention mask");
+        kv.advance();
+    }
+    check(kv.position() == kMaxLength, "native kv: position reaches max_length");
+
+    // Full: main stops at a full cache, so a native step and advance() reject it.
+    bool full_rejected = false;
+    try {
+        trtmc::TensorMap inputs;
+        kv.prepare_step(inputs);
+    } catch (const std::runtime_error&) {
+        full_rejected = true;
+    }
+    check(full_rejected, "native kv: a full cache rejects another step");
+    check(kv.position() == kMaxLength, "native kv: position stays at max_length");
+
+    bool threw = false;
+    try {
+        kv.write_prefill_kv({kv.cache_k(0).data()}, {kv.cache_v(0).data()}, 1);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw, "native kv: the engine writes the cache, no copy-in");
+    cudaStreamDestroy(stream);
+}
+
 int main(int argc, char** argv) {
     if (argc != 1) {
         if (argc != 5) {
@@ -1143,16 +1205,29 @@ int main(int argc, char** argv) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0)
         return 77;
+    std::cerr << "RUN test_native_media_positions()\n";
     test_native_media_positions();
+    std::cerr << "RUN test_native_media_bindings()\n";
     test_native_media_bindings();
+    std::cerr << "RUN test_dflash2_selector_distribution()\n";
     test_dflash2_selector_distribution();
+    std::cerr << "RUN test_dspark_rejection_sampling()\n";
     test_dspark_rejection_sampling();
+    std::cerr << "RUN test_mtp_draft_cache_isolation()\n";
     test_mtp_draft_cache_isolation();
+    std::cerr << "RUN test_mtp_sampling_lifecycle()\n";
     test_mtp_sampling_lifecycle();
+    std::cerr << "RUN test_argmax_recurrent()\n";
     test_argmax_recurrent();
+    std::cerr << "RUN test_mamba_pipeline()\n";
     test_mamba_pipeline();
+    std::cerr << "RUN test_rwkv_pipeline()\n";
     test_rwkv_pipeline();
+    std::cerr << "RUN test_hybrid_pipeline()\n";
     test_hybrid_pipeline();
+    std::cerr << "RUN test_native_kv_cache()\n";
+    test_native_kv_cache();
+    std::cerr << "RUN test_generate_applies_chat_template()\n";
     test_generate_applies_chat_template();
     if (failures > 0) {
         std::cerr << failures << " FAILED\n";

@@ -77,6 +77,8 @@ class TensorRTModelConnectConan(ConanFile):
     def generate(self) -> None:
         toolchain = CMakeToolchain(self)
         toolchain.cache_variables["TRTMC_BUILD_TESTS"] = False
+        # A wheel must not ship without the optional family plugin libraries that bundles need.
+        toolchain.cache_variables["TRTMC_REQUIRE_NATIVE_PLUGINS"] = True
         for name in (
             "TRT_ROOT",
             "CMAKE_CUDA_ARCHITECTURES",
@@ -133,6 +135,14 @@ class TensorRTModelConnectConan(ConanFile):
         copy(
             self,
             "libtrtmc_model_*.so",
+            src=str(build),
+            dst=str(module_bin),
+            keep_path=False,
+        )
+        # Optional family plugin libraries (for example a TensorRT plugin that a model engine needs).
+        copy(
+            self,
+            "libtrtmc_*_native_plugin.so",
             src=str(build),
             dst=str(module_bin),
             keep_path=False,
@@ -229,6 +239,7 @@ class TensorRTModelConnectConan(ConanFile):
             *backends,
             *module_bin.glob("libtrtmc_model_*.so"),
             *module_bin.glob("libtrtmc_cli_*.so"),
+            *module_bin.glob("libtrtmc_*_native_plugin.so"),
         ):
             runpaths = ["$ORIGIN", "$ORIGIN/../../tensorrt_libs", "/usr/local/cuda/lib64"]
             dependencies = _needed_libraries(library)

@@ -3,6 +3,8 @@
 
 # Exact official Torch oracle used by the family checkpoint E2E.
 gptqmodel==7.4.0
+# tokenicer>=0.0.24 requires transformers>=5.23.0 and >=0.0.29 removed Tokenicer.
+tokenicer==0.0.23
 transformers==5.14.1
 
 # Tokenicer needs the native SentencePiece extractor with this Transformers release.

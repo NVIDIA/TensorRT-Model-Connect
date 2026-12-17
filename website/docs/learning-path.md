@@ -14,6 +14,8 @@ you to rebuild it.
 Use [User Guides](user-guides/overview.md) when you already know the concept
 and need a command for speech, diffusion, text, or another task. Use
 [Reference](api/overview.md) for exact option and API details.
+For checkpoint-specific builds, media inputs and robot policies, browse the
+[case studies](tutorials/case-studies.md).
 
 ## Course contract
 
@@ -96,7 +98,7 @@ The diffusion tutorial includes progressively larger FLUX, PixArt, Wan, and
 Thor-qualified Wan2.2 recipes. Do not use the Thor recipe as a first-run
 environment test.
 
-Use [Model Recipes](getting-started/build-and-run.md) only as an optional task
+Use [Model Recipes](models-recipes/model-recipes.md) only as an optional task
 index. Each recipe can add model-specific dependencies and hardware demands;
 it is not another Getting Started path.
 

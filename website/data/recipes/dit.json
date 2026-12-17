@@ -1,0 +1,8 @@
+{
+  "run": [
+    "Generate an image of a macaw",
+    "--prompt \"macaw\" --output macaw.png",
+    "Pass an exact class alias or index instead of a free-form prompt."
+  ],
+  "illustration": "class-image"
+}

@@ -153,6 +153,8 @@ def build(request, writer):
         raise NotImplementedError("flaubert does not support dynamic_kv_cache")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("FlauBERT does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("flaubert does not support max_prefill_tokens")
     if any(value is not None for value in (request.image_height, request.image_width, request.video_num_frames)):
         raise ValueError("FlauBERT takes a token sequence")
     config = load_config(request.model_dir)

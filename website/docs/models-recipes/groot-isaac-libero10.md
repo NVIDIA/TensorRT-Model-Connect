@@ -2,6 +2,10 @@
 title: GR00T N1.7 on Isaac LIBERO-10
 ---
 
+import Link from '@docusaurus/Link';
+
+<Link to="/models-recipes/model-recipes/families/lerobot-groot">GR00T N1.7 on Isaac LIBERO-10 model reference</Link>
+
 Use the `lerobot_groot` family command to build the FP16 Isaac policy. It selects
 the `libero_10` subdirectory of the [release checkpoint](https://huggingface.co/nvidia/GR00T-N1.7-LIBERO/tree/658540327860f93dd2cb9c1ed3e3b10fb792a0eb/libero_10),
 not the sibling policies. Build on the machine where the bundle will run:

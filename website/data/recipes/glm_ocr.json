@@ -1,0 +1,8 @@
+{
+  "illustration": "ocr",
+  "run": [
+    "Recognize page text",
+    "--image page.png --prompt \"Text Recognition:\" --max-new-tokens 1024",
+    "Use one page image. For formulas or tables, choose the corresponding recognition prompt."
+  ]
+}

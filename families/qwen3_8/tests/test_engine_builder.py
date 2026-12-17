@@ -97,7 +97,8 @@ def test_ordinary_native_build_does_not_add_unrequested_mtp_engines(monkeypatch,
     monkeypatch.setattr(model.Qwen38Model, "build_mtp_prefill_engine", mtp_prefill)
     monkeypatch.setattr(model, "_runtime_config", lambda *_args, **kwargs: kwargs)
     writer = _section_writer()
-    request = BuildRequest(tmp_path, tmp_path / "out", "qwen3_8", "text_generation", "fp16")
+    request = BuildRequest(tmp_path, tmp_path / "out", "qwen3_8", "text_generation", "fp16",
+                           prefill_engine="static")
     model._build_native(request, writer)
     assert {call.args for call in writer.add_bytes.call_args_list} == {
         ("engine.plan", b"target"), ("prefill_engine.plan", b"prefill")}
@@ -586,12 +587,81 @@ def test_a_chunked_bundle_builds_no_decode_engine(monkeypatch, tmp_path) -> None
     monkeypatch.setattr(model, "_decoder_engine_layout", lambda *_args, **_kwargs: "chunked")
     writer = _section_writer()
     model._build_native(
-        BuildRequest(tmp_path, tmp_path / "out", "qwen3_8", "text_generation", "fp16"), writer)
+        BuildRequest(tmp_path, tmp_path / "out", "qwen3_8", "text_generation", "fp16",
+                     prefill_engine="static"), writer)
     decode.assert_not_called()
     assert [call.args for call in writer.add_bytes.call_args_list] == [("prefill_engine.plan", b"prefill")]
     runtime = writer.add_json.call_args.args[1]
     assert runtime["decoder_engine_layout"] == "chunked"
     assert runtime["prefill_chunk_len"] == prefill.call_args.args[3] >= 2
+
+
+def test_a_dynamic_native_bundle_is_one_engine_with_two_profiles(monkeypatch, tmp_path) -> None:
+    from families.qwen3_8 import model
+    from families.qwen3_8.build_request import BuildRequest
+    from families.qwen3_8.native_plugins import gdn_plugin_builder
+
+    config = _tiny_load_weights_config()
+    config.raw["text_config"]["output_gate_type"] = "swish"
+    config.raw["text_config"]["linear_conv_kernel_dim"] = 4
+    monkeypatch.setattr(model.ModelConfig, "from_dir", lambda _: config)
+    monkeypatch.setattr(model.Qwen38Model, "load_weights", lambda *_args, **_kwargs: {})
+    decode = _streamed(b"target")
+    prefill = _streamed(b"prefill")
+    monkeypatch.setattr(model.Qwen38Model, "build_engine", decode)
+    monkeypatch.setattr(model.Qwen38Model, "build_engine_prefill", prefill)
+    monkeypatch.setattr(model, "_runtime_config", lambda *_args, **kwargs: kwargs)
+    monkeypatch.setattr(gdn_plugin_builder, "prefill_plugin_unavailable_reason", lambda: None)
+    writer = _section_writer()
+    model._build_native(
+        BuildRequest(tmp_path, tmp_path / "out", "qwen3_8", "text_generation", "fp16"), writer)
+    decode.assert_not_called()
+    assert [call.args for call in writer.add_bytes.call_args_list] == [("prefill_engine.plan", b"prefill")]
+    assert prefill.call_args.kwargs["decode_profile"] is True
+    assert prefill.call_args.kwargs["native_kv"] is True and prefill.call_args.kwargs["dynamic"] is True
+    runtime = writer.add_json.call_args.args[1]
+    assert runtime["decoder_engine_layout"] == "dual_profile"
+    assert runtime["prefill_dynamic"] is True and runtime["kv_native"] is True
+
+
+def test_an_opt_len_above_the_prefill_call_size_is_rejected(monkeypatch, tmp_path) -> None:
+    import pytest
+    from families.qwen3_8 import model
+    from families.qwen3_8.build_request import BuildRequest
+    from families.qwen3_8.native_plugins import gdn_plugin_builder
+
+    config = _tiny_load_weights_config()
+    config.raw["text_config"]["output_gate_type"] = "swish"
+    config.raw["text_config"]["linear_conv_kernel_dim"] = 4
+    monkeypatch.setattr(model.ModelConfig, "from_dir", lambda _: config)
+    monkeypatch.setattr(model.Qwen38Model, "load_weights", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(gdn_plugin_builder, "prefill_plugin_unavailable_reason", lambda: None)
+    request = BuildRequest(
+        tmp_path, tmp_path / "out", "qwen3_8", "text_generation", "fp16", prefill_engine="dynamic",
+        prefill_chunk_len=64, prefill_opt_len=64)
+    object.__setattr__(request, "prefill_opt_len", 2048)  # past request validation
+    with pytest.raises(ValueError, match="prefill-opt-len"):
+        model._build_native(request, _section_writer())
+
+
+def test_the_plugin_build_error_keeps_the_compiler_line() -> None:
+    from families.qwen3_8.native_plugins.gdn_plugin_builder import _error_summary
+
+    message = "Qwen3.8 native plugin build failed\n[1/2] building\nfoo.cpp:3:1: error: bad thing\nmore"
+    assert _error_summary(RuntimeError(message)) == (
+        "Qwen3.8 native plugin build failed: foo.cpp:3:1: error: bad thing")
+
+
+def test_the_decode_profile_needs_a_dynamic_native_engine() -> None:
+    import pytest
+    from families.qwen3_8 import model
+
+    with pytest.raises(ValueError, match="decode_profile"):
+        model.Qwen38Model().build_engine_prefill(
+            None, {}, 256, 128, dynamic=False, native_kv=True, decode_profile=True)
+    with pytest.raises(ValueError, match="decode_profile"):
+        model.Qwen38Model().build_engine_prefill(
+            None, {}, 256, 128, dynamic=True, native_kv=False, decode_profile=True)
 
 
 def test_a_streamed_plan_goes_into_the_section_and_never_returns() -> None:
@@ -617,3 +687,21 @@ def test_a_streamed_plan_goes_into_the_section_and_never_returns() -> None:
     builder.result = False
     with pytest.raises(RuntimeError, match="TensorRT prefill engine build failed"):
         engine_builder._serialize(builder, "network", "config", "prefill engine", io.BytesIO())
+
+
+def test_the_dynamic_prefill_engine_needs_the_plugin_conditions() -> None:
+    import pytest
+
+    from families.qwen3_8.model import _choose_prefill_engine
+
+    def choose(engine="auto", **kwargs):
+        return _choose_prefill_engine(
+            engine, precision="bf16", mtp=False, prefill_chunk_len=None,
+            plugin_unavailable=lambda: None, **kwargs)
+
+    assert choose() == (True, None)
+    for kwargs, text in (({"fp32_layers": True}, "--fp32-layer"), ({"conv_width": 3}, "conv width")):
+        dynamic, reason = choose(**kwargs)
+        assert not dynamic and text in reason
+        with pytest.raises(ValueError, match=text):
+            choose("dynamic", **kwargs)

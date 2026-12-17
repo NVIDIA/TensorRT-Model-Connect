@@ -63,6 +63,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/gemma3n/tests/data/test_img.jpeg`
 - `families/glpn/tests/data/vehicle.jpg`
 - `families/hyperclovax_vision/tests/data/vehicle.jpeg`
+- `families/inkling2_loop/tests/data/test_img.jpeg`
 - `families/internvl/tests/data/test_img.jpeg`
 - `families/kandinsky_imagesr/tests/data/test_img.jpeg`
 - `families/lance/tests/data/test_img.jpeg`
@@ -193,6 +194,7 @@ distributed under the Apache License 2.0 with the rest of the project:
 - `families/llava_next/tests/data/red-circle.png` — synthetic RGB circle drawn with Pillow
 - `families/llava_next/tests/data/stop.png` — synthetic sign drawn with Pillow's default Aileron Regular font
   (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/longcat_video_avatar/tests/data/speaker_portrait.png` — procedural 832x480 RGB portrait scene generated for audio-image-text-to-video E2E parity testing
 - `families/mirage/tests/data/park-sign.png` — byte-identical copy of
   `families/deepseek_vl/tests/data/park-sign.png`
 - `families/timm_hrnet/tests/data/stop.png` — byte-identical copy of
@@ -262,6 +264,9 @@ distributed under the Apache License 2.0 with the rest of the project:
   `printed_tall.png` — printed text lines written by the checked-in
   `families/trocr/tests/data/generate.py` with Pillow's built-in default font,
   Aileron Regular (https://dotcolon.net/fonts/aileron, CC0 1.0 Universal)
+- `families/unlimited_ocr/tests/data/printed_total.png`, `printed_receipt.png`
+  and `printed_tall.png` — byte-identical copies of the corresponding
+  Apache-2.0 fixtures in `families/trocr/tests/data/`.
 - `families/vitpose/tests/data/person.png` — a 480 x 640 photograph-style image
   of a person in a yoga pose, generated for the ViTPose E2E with
   `black-forest-labs/FLUX.2-klein-4B` (Apache-2.0) at revision
@@ -297,6 +302,18 @@ project maintainer for inclusion and redistribution under the Apache License
 - `website/static/img/readme/model-connect-overview.png`
 - `website/static/img/readme/tensorrt-stack.png`
 - `TRTMCHERO-small.gif`
+
+## Model recipe illustrations
+
+The WebP diagrams in `website/static/img/model-hub/examples/` were drawn
+for this project with the Canvas 2D API using shapes and illustrative text.
+They use synthetic examples to explain tasks and are distributed with the
+project under the Apache License 2.0. They contain no third-party photographs
+or model outputs.
+
+The browser uses Inter from `@fontsource-variable/inter` and icons from
+`lucide-react`. The site build copies both packages' license notices to
+`model-recipe-notices.txt` in the published site.
 
 ## AI-native development blog artwork
 
@@ -342,6 +359,7 @@ stored at:
 
 - `families/granite_speech5/tests/data/maintainer-recording-16k-mono.wav`
 - `families/nemotron3_diarization/tests/data/maintainer-recording-16k-mono.wav`
+- `families/unispeech_sat/tests/data/maintainer-recording-16k-mono.wav`
 - `families/voxtral/tests/data/probe_02_clean_16k_mono_no_resample.wav`
 - `families/xcodec/tests/data/speech_16k_mono.wav`
 
@@ -397,6 +415,7 @@ International license:
 - `families/speech_to_text/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/univnet/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/unispeech/tests/data/librispeech-test-clean-6930-75918-0003.wav`
+- `families/unispeech_sat/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_acoustic_tokenizer/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/vibevoice_asr/tests/data/librispeech-test-clean-6930-75918-0003.wav`
 - `families/voxtral/tests/data/librispeech-test-clean-6930-75918-0003.wav`
@@ -672,3 +691,21 @@ Stereo*, CVPR 2007.
 ## SuperGlue image fixture
 
 The family owns the E2E fixture at `families/superglue/tests/data/astronaut.png`. It is NASA's photograph of astronaut Eileen Collins, distributed in the public domain with [scikit-image v0.25.2](https://github.com/scikit-image/scikit-image/blob/v0.25.2/skimage/data/astronaut.png). See the [scikit-image provenance](https://scikit-image.org/docs/0.25.x/api/skimage.data.html#skimage.data.astronaut).
+
+## LongCat-Video-Avatar 1.6 synthetic audio fixture
+
+The `longcat_video_avatar` family owns a deterministic, project-created synthetic audio fixture generated for TensorRT Model Connect E2E parity testing and distributed under the Apache License 2.0 with the rest of the project:
+
+- `families/longcat_video_avatar/tests/data/speech_sample.wav` — procedural 4.0 s, 16 kHz mono harmonic formant waveform
+
+## Irodori-TTS v5 Small checkpoint and DACVAE codec
+
+`families/irodori_tts` targets the [`Aratako/Irodori-TTS-v5-Small`](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)
+checkpoint at revision `4d96f8a7c51ae62c70b89ee34b735e521eb074c6` (MIT license,
+including its `tokenizer/tokenizer.json` derived from `sbintuitions/modernbert-ja-310m`, MIT)
+and the external [`Aratako/Semantic-DACVAE-Japanese-32dim`](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)
+audio codec at revision `47376ee24834d7a05a48ebabfe3cde29b3c5e214` (MIT license;
+derived from Meta's `dacvae`, Apache-2.0). The official upstream reference
+implementation is [`Aratako/Irodori-TTS`](https://github.com/Aratako/Irodori-TTS)
+(MIT license). Neither checkpoint weights nor tokenizer binaries are committed to
+this repository; the E2E manifest pins both revisions via `external_files`.

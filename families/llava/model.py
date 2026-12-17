@@ -22,6 +22,8 @@ def build(request, writer):
         raise NotImplementedError("llava does not support dynamic_kv_cache")
     if request.fp32_layers or request.mtp_seq_len is not None:
         raise ValueError("LLaVA does not support cache, layer-precision, or speculative overrides")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("llava does not support max_prefill_tokens")
     if any(value is not None for value in (request.image_height, request.image_width, request.video_num_frames)):
         raise ValueError("LLaVA uses the checkpoint's fixed image shape")
     directory = Path(request.model_dir)
