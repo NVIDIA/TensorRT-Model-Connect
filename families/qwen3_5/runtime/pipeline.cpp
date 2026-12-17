@@ -490,17 +490,19 @@ void RecurrentPipeline::report_timing(SteadyClock::time_point t_prefill_start,
         std::cerr << "[trtmc-perf]   state advance: " << (prof_advance_ms_ / prof_steps_)
                   << " ms\n";
 
-        std::size_t output_bytes = 0;
-        for (const auto& info : decoder_->output_info()) {
-            std::size_t n = 1;
-            for (auto d : info.shape)
-                n *= static_cast<std::size_t>(d > 0 ? d : 1);
-            n *= dtype_size(info.dtype);
-            output_bytes += n;
+        std::size_t output_bytes = logits_numel_ * sizeof(float);
+        if (output_bytes == 0) {
+            for (const auto& info : decoder_->output_info()) {
+                if (info.name != "logits")
+                    continue;
+                std::size_t n = 1;
+                for (auto d : info.shape)
+                    n *= static_cast<std::size_t>(d > 0 ? d : 1);
+                output_bytes += n * dtype_size(info.dtype);
+            }
         }
         std::cerr << "[trtmc-perf]   D2H output size: " << std::setprecision(1)
-                  << (output_bytes / (1024.0 * 1024.0)) << " MB (" << decoder_->output_info().size()
-                  << " tensors)\n";
+                  << (output_bytes / (1024.0 * 1024.0)) << " MB (logits)\n";
     }
 }
 

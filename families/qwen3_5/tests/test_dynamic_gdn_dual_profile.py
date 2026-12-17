@@ -77,19 +77,27 @@ def _reference_gdn_fp64(
 
         q = q / np.sqrt((q * q).sum(axis=-1, keepdims=True) + eps)
         k = k / np.sqrt((k * k).sum(axis=-1, keepdims=True) + eps)
+        if act_torch_dtype is not None:
+            q = torch.from_numpy(q.astype(np.float32)).to(act_torch_dtype).double().numpy()
+            k = torch.from_numpy(k.astype(np.float32)).to(act_torch_dtype).double().numpy()
         q = np.repeat(q, groups, axis=0) / np.sqrt(float(head_dim))
         k = np.repeat(k, groups, axis=0)
 
         a_t = a_raw[t].astype(np.float64) + dt64
         softplus = np.where(a_t > 20.0, a_t, np.log1p(np.exp(a_t)))
         decay = np.exp(A64 * softplus)[:, None, None]
-        beta = sigmoid(b_raw[t].astype(np.float64))[:, None]
+        beta = sigmoid(b_raw[t].astype(np.float64))
+        if act_torch_dtype is not None:
+            beta = torch.from_numpy(beta.astype(np.float32)).to(act_torch_dtype).double().numpy()
+        beta = beta[:, None]
 
         ssm_state = ssm_state * decay
         kv_mem = np.einsum("hkv,hk->hv", ssm_state, k)
         delta = (v - kv_mem) * beta
         ssm_state = ssm_state + np.einsum("hk,hv->hkv", k, delta)
         raw_out = np.einsum("hkv,hk->hv", ssm_state, q)
+        if act_torch_dtype is not None:
+            raw_out = torch.from_numpy(raw_out.astype(np.float32)).to(act_torch_dtype).double().numpy()
 
         rms = np.sqrt((raw_out * raw_out).mean(axis=-1, keepdims=True) + eps)
         normed = (raw_out / rms) * norm64
@@ -349,6 +357,22 @@ def test_dual_profile_dynamic_gdn_native_kv_matches_single_engine(
 
     max_cache = 128
     _write_checkpoint(tmp_path, quantized=False)
+    # Place full_attention before linear_attention so every prefill token's causal
+    # attention output feeds directly into the downstream DeltaNet state and logits.
+    from safetensors.torch import load_file, save_file
+
+    swapped = {}
+    for key, tensor in load_file(str(tmp_path / "model.safetensors")).items():
+        if ".layers.0." in key:
+            key = key.replace(".layers.0.", ".layers.1.", 1)
+        elif ".layers.1." in key:
+            key = key.replace(".layers.1.", ".layers.0.", 1)
+        swapped[key] = tensor
+    save_file(swapped, str(tmp_path / "model.safetensors"))
+    cfg_raw = json.loads((tmp_path / "config.json").read_text())
+    cfg_raw["text_config"]["layer_types"] = ["full_attention", "linear_attention"]
+    (tmp_path / "config.json").write_text(json.dumps(cfg_raw))
+
     config = ModelConfig.from_dir(tmp_path)
     instance = model._Qwen35Model()
     weights = instance.load_weights(str(tmp_path), config)
@@ -698,3 +722,58 @@ def test_byok_gdn_low_norm_and_fp16_silu_rounding() -> None:
         torch.cuda.synchronize()
         assert float(out_h.float().abs().max().item()) == 0.0, f"seq_len={seq_len}"
         assert float(ssm_out_h.abs().max().item()) == 0.0, f"seq_len={seq_len}"
+
+    # Case 3 (FP16): saturated beta (sigmoid(9) rounds to 1.0 in FP16), normalized Q/K
+    # rounded in FP16, and tiny recurrent output rounded before RMSNorm match the reference.
+    ssm_unit = torch.full((num_heads, head_dim, head_dim), 0.1, dtype=torch.float32)
+    for seq_len in (1, 4):
+        qkv_h = torch.zeros((seq_len, conv_dim), dtype=torch.float16)
+        qkv_h[:, :qk_dim] = 1.0
+        qkv_h[:, qk_dim : 2 * qk_dim] = 1.0
+        z_h = torch.ones((seq_len, d_inner), dtype=torch.float16)
+        a_h = torch.zeros((seq_len, num_heads), dtype=torch.float16)
+        b_h = torch.full((seq_len, num_heads), 9.0, dtype=torch.float16)
+        want_out, _, want_ssm = _reference_gdn_fp64(
+            qkv_h.float().numpy(),
+            z_h.float().numpy(),
+            a_h.float().numpy(),
+            b_h.float().numpy(),
+            conv_s_zero.numpy(),
+            conv_w_id.numpy(),
+            conv_b_zero.numpy(),
+            A_t.numpy(),
+            dt_t.numpy(),
+            norm_w_t.numpy(),
+            ssm_unit.numpy(),
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            act_torch_dtype=torch.float16,
+        )
+        inputs = {
+            "qkv": qkv_h.cuda(),
+            "z": z_h.cuda(),
+            "a_raw": a_h.cuda(),
+            "b_raw": b_h.cuda(),
+            "conv_state_in": conv_s_zero.half().cuda(),
+            "conv_w": conv_w_id.half().cuda(),
+            "conv_bias": conv_b_zero.half().cuda(),
+            "A": A_t.cuda(),
+            "dt_bias": dt_t.cuda(),
+            "norm_w": norm_w_t.cuda(),
+            "ssm_state_in": ssm_unit.cuda(),
+        }
+        for name, tensor in inputs.items():
+            if -1 in tuple(engine_fp16.get_tensor_shape(name)):
+                assert ctx_fp16.set_input_shape(name, tuple(tensor.shape))
+            ctx_fp16.set_tensor_address(name, tensor.data_ptr())
+        out_h = torch.empty((seq_len, d_inner), dtype=torch.float16, device="cuda")
+        conv_out_h = torch.empty((conv_dim, d_conv), dtype=torch.float16, device="cuda")
+        ssm_out_h = torch.empty((num_heads, head_dim, head_dim), dtype=torch.float32, device="cuda")
+        ctx_fp16.set_tensor_address("out", out_h.data_ptr())
+        ctx_fp16.set_tensor_address("present_conv", conv_out_h.data_ptr())
+        ctx_fp16.set_tensor_address("present_ssm", ssm_out_h.data_ptr())
+        assert ctx_fp16.execute_async_v3(stream)
+        torch.cuda.synchronize()
+        np.testing.assert_allclose(out_h.float().cpu().numpy(), want_out, rtol=2e-3, atol=2e-3)
+        np.testing.assert_allclose(ssm_out_h.cpu().numpy(), want_ssm, rtol=2e-3, atol=2e-3)
