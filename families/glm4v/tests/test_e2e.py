@@ -171,13 +171,27 @@ def check_inputs(root, native_build, tmp_path, processor, images):
         np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=2e-6)
 
 
-def prompt_text(processor, prompt, chat):
+def checkpoint_requests(images, case):
+    # Keep the original last repeat and add the raw and system-message routes.
+    result = [
+        (image, prompt, case["use_chat_template"], "", case["max_new_tokens"])
+        for image, prompt in zip(images, case["prompts"], strict=True)
+    ]
+    result[-1:-1] = [
+        (images[0], case["prompts"][0], False, "", 8),
+        (images[0], case["prompts"][0], True, "Be concise.", 8),
+    ]
+    return result
+
+
+def prompt_text(processor, prompt, chat, system=""):
     if not chat:
         return "<|begin_of_image|><|image|><|end_of_image|>" + prompt
+    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}]
+    if system:
+        messages.insert(0, {"role": "system", "content": system})
     return processor.tokenizer.apply_chat_template(
-        [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}],
-        tokenize=False,
-        add_generation_prompt=True,
+        messages, tokenize=False, add_generation_prompt=True
     )
 
 
@@ -200,8 +214,8 @@ def reference(root, images, case, processor, tmp_path):
     model = model.cuda().eval()
     expected, features = [], []
     with torch.inference_mode():
-        for i, (image, prompt) in enumerate(zip(images, case["prompts"])):
-            text = prompt_text(processor, prompt, case["use_chat_template"])
+        for i, (image, prompt, chat, system, limit) in enumerate(checkpoint_requests(images, case)):
+            text = prompt_text(processor, prompt, chat, system)
             inputs = processor(images=Image.fromarray(image), text=text, return_tensors="pt").to(
                 "cuda"
             )
@@ -217,7 +231,7 @@ def reference(root, images, case, processor, tmp_path):
                 pixels=inputs.pixel_values.cpu().numpy(),
             )
             output = model.generate(
-                **inputs, max_new_tokens=case["max_new_tokens"], do_sample=False, use_cache=False,
+                **inputs, max_new_tokens=limit, do_sample=False, use_cache=False,
                 suppress_tokens=[151343],
             )
             ids = output[0, inputs.input_ids.shape[1] :].tolist()
@@ -231,6 +245,22 @@ def reference(root, images, case, processor, tmp_path):
     return expected
 
 
+def _native_paths():
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    binary = Path(os.environ.get("TRTMC_BINARY") or runtime / "trtmc").resolve()
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    assert binary.is_file() and os.access(binary, os.X_OK), f"missing native CLI: {binary}"
+    if (build_dir / "CMakeCache.txt").is_file() and os.access(build_dir, os.W_OK):
+        command = ["cmake", "--build", str(build_dir), "--target", "glm4v_e2e"]
+        with evidence_stage("native_helpers"):
+            record_evidence("commands", {"argv": command})
+            subprocess.run(command, check=True, timeout=1800)
+    for name in ("glm4v_e2e", "glm4v_preprocess", "glm4v_tokenizer"):
+        target = build_dir / name
+        assert target.is_file() and os.access(target, os.X_OK), f"missing native helper: {target}"
+    return runtime, binary, build_dir
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path):
     import torch
     from PIL import Image
@@ -239,20 +269,16 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
 
     case = next(c for c in MANIFEST["testcases"] if c["name"] == case_name)
     assert case["reference_precision"] == "fp32"
+    runtime, binary, native_build = _native_paths()
     check_stages()
-    root, runtime = checkpoint(), Path(os.environ["TRTMC_RUNTIME_ROOT"])
+    root = checkpoint()
     assert resolve_family(load_model_metadata(root))[0] == MANIFEST["family"]
     assert (runtime / "libtrtmc_model_glm4v.so").is_file()
     processor = processor_for(root)
     images = fixtures()
-    native_build = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])
-    helper_build = [
-        "cmake", "--build", str(native_build), "--target",
-        "glm4v_preprocess", "glm4v_tokenizer", "glm4v_e2e",
-    ]
-    with evidence_stage("native_helpers"):
-        record_evidence("commands", {"argv": helper_build})
-        subprocess.run(helper_build, check=True, timeout=1800)
+    assert case["prompt"] == case["prompts"][1]
+    with Image.open(Path(__file__).parent / case["image_path"]) as sample:
+        np.testing.assert_array_equal(np.asarray(sample.convert("RGB")), images[1])
     check_inputs(root, native_build, tmp_path, processor, images)
     record_evidence("inputs", {"manifest": MANIFEST, "case": case})
     record_evidence(
@@ -286,7 +312,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         )
     with evidence_stage("engine_compare"):
         plan = bundle_plan(bundle)
-        for i in range(len(images)):
+        for i in range(len(expected)):
             wanted = dict(np.load(tmp_path / f"reference-vision-{i}.npz"))
             actual = execute(plan, {"pixel_values": torch.from_numpy(wanted["pixels"])})[
                 "image_features"
@@ -296,7 +322,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             )
         del plan
     requests = []
-    for i, (image, prompt) in enumerate(zip(images, case["prompts"])):
+    for i, (image, prompt, chat, system, limit) in enumerate(checkpoint_requests(images, case)):
         path = tmp_path / f"input-{i}.f32"
         (image.astype(np.float32) / np.float32(255)).tofile(path)
         requests.append(
@@ -305,8 +331,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
                 height=image.shape[0],
                 width=image.shape[1],
                 prompt=prompt,
-                max_new_tokens=case["max_new_tokens"],
-                use_chat_template=case["use_chat_template"],
+                max_new_tokens=limit,
+                use_chat_template=chat,
+                system=system,
             )
         )
     inputs = tmp_path / "requests.json"
@@ -321,7 +348,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     Image.fromarray(images[0]).save(path)
     with evidence_stage("cli"):
         command = [
-            os.environ["TRTMC_BINARY"],
+            str(binary),
             "run",
             str(bundle),
             "--runtime-root",
