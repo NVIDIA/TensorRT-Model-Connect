@@ -11,6 +11,7 @@
 #include "trtmc/runtime/trt_module.h"
 
 #include <memory>
+#include <vector>
 
 namespace trtmc::led {
 
@@ -41,6 +42,7 @@ class Pipeline final : public internal::IModel, public internal::IConditionalTex
     std::unique_ptr<ITrtModule> decoder_;
     std::unique_ptr<ITokenizer> tokenizer_;
     Config config_;
+    const std::vector<internal::ConfigField> fields_;
 };
 
 } // namespace trtmc::led

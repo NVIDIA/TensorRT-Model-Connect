@@ -16,26 +16,29 @@ namespace {
 
 using internal::ConfigField;
 using internal::ConfigKind;
-const ConfigField fields[] = {
-    {"max_new_tokens", ConfigKind::I64, std::nullopt,
-     "Target token budget; omitted or nonpositive uses min(16, decoder capacity)."},
-    {"eos_token_id", ConfigKind::I64, std::nullopt,
-     "Optional EOS override; negative selects the checkpoint EOS."},
-    {"forced_bos_token_id", ConfigKind::I64, std::int64_t{-1},
-     "Optional forced first target token; negative disables forcing."},
-    {"generation_mode", ConfigKind::String, std::string_view{"auto"},
-     "Raw generation, auto or raw."},
-    {"top_k", ConfigKind::I64, std::int64_t{1}, "Greedy generation requires top-k 1."},
-    {"top_p", ConfigKind::F64, 1.0, "Greedy generation requires top-p 1."},
-    {"temperature", ConfigKind::F64, 1.0,
-     "Nonnegative temperature. Greedy decoding selects argmax."},
-    {"min_p", ConfigKind::F64, 0.0, "Probability cutoff in [0,1]. Greedy decoding selects argmax."},
-    {"seed", ConfigKind::I64, std::int64_t{-1},
-     "Signed 32-bit seed. Greedy decoding is deterministic."},
-    {"repetition_penalty", ConfigKind::F64, 1.0,
-     "The checkpoint profile uses a neutral repetition penalty."},
-    {"use_chat_template", ConfigKind::Bool, false, "The encoder consumes raw source text."},
-};
+std::vector<ConfigField> generation_fields(const Config& config) {
+    return {
+        {"max_new_tokens", ConfigKind::I64, std::int64_t{std::min(16, config.max_decode_length)},
+         "Target token budget; omitted or nonpositive uses min(16, decoder capacity)."},
+        {"eos_token_id", ConfigKind::I64, std::nullopt,
+         "Optional EOS override; negative selects the checkpoint EOS."},
+        {"forced_bos_token_id", ConfigKind::I64, std::int64_t{-1},
+         "Optional forced first target token; negative disables forcing."},
+        {"generation_mode", ConfigKind::String, std::string_view{"auto"},
+         "Raw generation, auto or raw."},
+        {"top_k", ConfigKind::I64, std::int64_t{1}, "Greedy generation requires top-k 1."},
+        {"top_p", ConfigKind::F64, 1.0, "Greedy generation requires top-p 1."},
+        {"temperature", ConfigKind::F64, 1.0,
+         "Nonnegative temperature. Greedy decoding selects argmax."},
+        {"min_p", ConfigKind::F64, 0.0,
+         "Probability cutoff in [0,1]. Greedy decoding selects argmax."},
+        {"seed", ConfigKind::I64, std::int64_t{-1},
+         "Signed 32-bit seed. Greedy decoding is deterministic."},
+        {"repetition_penalty", ConfigKind::F64, 1.0,
+         "The checkpoint profile uses a neutral repetition penalty."},
+        {"use_chat_template", ConfigKind::Bool, false, "The encoder consumes raw source text."},
+    };
+}
 
 Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
     Tensor value;
@@ -63,7 +66,7 @@ std::vector<float> copy_output(const TensorMap& outputs, const std::string& name
 Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModule> decoder,
                    std::unique_ptr<ITokenizer> tokenizer, Config config)
     : encoder_(std::move(encoder)), decoder_(std::move(decoder)), tokenizer_(std::move(tokenizer)),
-      config_(config) {
+      config_(config), fields_(generation_fields(config)) {
     if (!encoder_ || !encoder_->ok() || !decoder_ || !decoder_->ok() || !tokenizer_)
         throw std::invalid_argument("led requires an encoder, decoder, and tokenizer");
     if (config_.hidden_size <= 0 || config_.vocab_size <= 0 || config_.decoder_layers <= 0 ||
@@ -76,12 +79,14 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModu
 }
 
 std::vector<internal::TaskInstance> Pipeline::task_bindings() {
-    return {internal::bind<internal::IConditionalTextGeneration>(*this, fields)};
+    return {internal::bind<internal::IConditionalTextGeneration>(*this,
+                                                                 {fields_.data(), fields_.size()})};
 }
 
 TextResult Pipeline::run(const internal::ConditionalTextGenerationRequest& request,
                          internal::ConfigView options) {
     using internal::config_get;
+    const Span<const ConfigField> fields{fields_.data(), fields_.size()};
     internal::validate_config(fields, options);
     const auto mode = *config_get<std::string_view>(options, fields, "generation_mode");
     const auto temperature = *config_get<double>(options, fields, "temperature");
@@ -94,12 +99,11 @@ TextResult Pipeline::run(const internal::ConditionalTextGenerationRequest& reque
         *config_get<bool>(options, fields, "use_chat_template") ||
         (mode != "auto" && mode != "raw"))
         throw internal::ConfigError("led supports raw greedy generation");
-    const auto default_limit = std::min(16, config_.max_decode_length);
-    const auto requested =
-        config_get<std::int64_t>(options, fields, "max_new_tokens").value_or(default_limit);
+    const auto requested = *config_get<std::int64_t>(options, fields, "max_new_tokens");
     if (requested < INT32_MIN || requested > config_.max_decode_length)
         throw internal::ConfigError("led requested tokens exceed decoder capacity");
-    const auto limit = requested > 0 ? static_cast<std::int32_t>(requested) : default_limit;
+    const auto limit =
+        requested > 0 ? requested : *config_get<std::int64_t>({}, fields, "max_new_tokens");
     const auto requested_eos =
         config_get<std::int64_t>(options, fields, "eos_token_id").value_or(config_.eos_token_id);
     const auto forced_bos = *config_get<std::int64_t>(options, fields, "forced_bos_token_id");
@@ -113,6 +117,10 @@ TextResult Pipeline::run(const internal::ConditionalTextGenerationRequest& reque
     const auto hidden = config_.hidden_size;
     std::vector<std::int32_t> ids;
     if (const auto* text = std::get_if<std::string_view>(&request.source)) {
+        // The longest byte-level token in the LED checkpoint represents 128 input bytes.
+        constexpr std::uint64_t max_bytes_per_position = 128;
+        if (text->size() > max_bytes_per_position * static_cast<std::uint64_t>(length))
+            throw std::invalid_argument("led raw source exceeds the bundle byte limit");
         ids = tokenizer_->encode(std::string(*text));
     } else {
         const auto tokens = std::get<Span<const std::int32_t>>(request.source);

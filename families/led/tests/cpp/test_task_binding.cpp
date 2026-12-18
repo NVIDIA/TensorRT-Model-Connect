@@ -17,8 +17,10 @@ void check(bool condition) {
 class Tokens final : public trtmc::led::ITokenizer {
   public:
     std::vector<int32_t> encode(const std::string& text) const override {
+        ++calls;
         return {0, text == "first" ? 3 : 4, 2};
     }
+    mutable int calls{0};
     std::string decode(const std::vector<int32_t>& ids) const override {
         std::string text;
         for (const auto id : ids)
@@ -31,7 +33,8 @@ class Tokens final : public trtmc::led::ITokenizer {
 
 class Engine final : public trtmc::ITrtModule {
   public:
-    explicit Engine(bool is_encoder) : is_encoder_(is_encoder) {}
+    explicit Engine(bool is_encoder, std::int32_t capacity = 3)
+        : is_encoder_(is_encoder), capacity_(capacity), key_(capacity), value_(capacity) {}
     trtmc::TensorMap forward(const trtmc::TensorMap& inputs) override {
         ++calls;
         const auto mask = static_cast<const float*>(inputs.at("attention_mask").data);
@@ -43,7 +46,7 @@ class Engine final : public trtmc::ITrtModule {
             return {{"encoder_output", {memory_.data(), {4, 1}, trtmc::DType::kFloat32}}};
         }
         const auto position = *static_cast<const int32_t*>(inputs.at("position").data);
-        check(position >= 0 && position < 3);
+        check(position >= 0 && position < capacity_);
         check(position != 0 || ids[0] == 2);
         const auto k = static_cast<const float*>(inputs.at("past_k_0").data);
         const auto v = static_cast<const float*>(inputs.at("past_v_0").data);
@@ -55,8 +58,8 @@ class Engine final : public trtmc::ITrtModule {
         const auto next = position == 0 ? static_cast<int>(memory[1]) : 5;
         check(next >= 0 && next < 6);
         logits_[next] = 1.0F;
-        return {{"present_k_0", {key_.data(), {3, 1}, trtmc::DType::kFloat32}},
-                {"present_v_0", {value_.data(), {3, 1}, trtmc::DType::kFloat32}},
+        return {{"present_k_0", {key_.data(), {capacity_, 1}, trtmc::DType::kFloat32}},
+                {"present_v_0", {value_.data(), {capacity_, 1}, trtmc::DType::kFloat32}},
                 {"logits", {logits_.data(), {1, 6}, trtmc::DType::kFloat32}}};
     }
     int calls{0};
@@ -93,7 +96,8 @@ class Engine final : public trtmc::ITrtModule {
   private:
     bool is_encoder_;
     std::array<float, 4> memory_{};
-    std::array<float, 3> key_{}, value_{};
+    std::int32_t capacity_;
+    std::vector<float> key_, value_;
     std::array<float, 6> logits_{};
 };
 } // namespace
@@ -103,14 +107,24 @@ int main() {
     using namespace trtmc::internal;
     auto encoder = std::make_unique<Engine>(true);
     auto* observed = encoder.get();
-    led::Pipeline model(std::move(encoder), std::make_unique<Engine>(false),
-                        std::make_unique<Tokens>(), {1, 6, 1, 4, 3, 2, 5, 1});
+    auto tokenizer = std::make_unique<Tokens>();
+    auto* observed_tokenizer = tokenizer.get();
+    led::Pipeline model(std::move(encoder), std::make_unique<Engine>(false), std::move(tokenizer),
+                        {1, 6, 1, 4, 3, 2, 5, 1});
     const auto bindings = model.task_bindings();
     check(bindings.size() == 1 && bindings[0].key.id == IConditionalTextGeneration::kTask &&
           bindings[0].key.major == 1 && bindings[0].key.minor == 0 &&
           bindings[0].implementation == static_cast<IConditionalTextGeneration*>(&model));
+    led::Pipeline longer(std::make_unique<Engine>(true), std::make_unique<Engine>(false, 32),
+                         std::make_unique<Tokens>(), {1, 6, 1, 4, 32, 2, 2, 1});
+    const auto longer_binding = longer.task_bindings().at(0);
+    check(config_get<std::int64_t>({}, longer_binding.fields, "max_new_tokens") == 16);
+    check(config_get<std::int64_t>({}, bindings[0].fields, "max_new_tokens") == 3);
     auto& task = *static_cast<IConditionalTextGeneration*>(bindings[0].implementation);
     const ConditionalTextGenerationRequest first{std::string_view("first")};
+    check(longer.run(first, {}).token_ids.size() == 16);
+    const ConfigEntry explicit_budget[] = {{"max_new_tokens", std::int64_t{17}}};
+    check(longer.run(first, explicit_budget).token_ids.size() == 17);
     const auto original = task.run(first, {});
     check(original.text == "35" && original.token_ids == std::vector<int32_t>{3, 5});
     const int32_t source[] = {0, 4, 2};
@@ -127,6 +141,9 @@ int main() {
             {"seed", seed}, {"temperature", 0.0}, {"min_p", 0.1}, {"top_k", std::int64_t{1}}};
         check(task.run(first, greedy).token_ids == original.token_ids);
     }
+    // A two-byte UTF-8 character makes the byte and character thresholds distinct.
+    const auto at_byte_limit = std::string(4 * 128 - 2, 'a') + "\xc3\xa9";
+    check(task.run({at_byte_limit}, {}).text == "45");
     const auto before = observed->calls;
     for (const ConfigEntry bad :
          {ConfigEntry{"top_k", std::int64_t{2}}, ConfigEntry{"seed", std::int64_t{INT64_MAX}},
@@ -138,6 +155,13 @@ int main() {
         } catch (const ConfigError&) {
         }
     }
+    const auto tokenizations = observed_tokenizer->calls;
+    try {
+        (void)task.run({at_byte_limit + "a"}, {});
+        return 1;
+    } catch (const std::invalid_argument&) {
+    }
+    check(observed_tokenizer->calls == tokenizations);
     const int32_t invalid[] = {0, 6, 2};
     try {
         (void)task.run({Span<const int32_t>{invalid}}, {});
