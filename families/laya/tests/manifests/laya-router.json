@@ -3,7 +3,7 @@
   "hf_id": "convaiinnovations/laya",
   "hf_revision": "7b928d828b7b0e022f929d9bd2e44165aa270148",
   "family": "laya",
-  "task": "structured_decision",
+  "task": "decision_record_to_scored_answers",
   "bundle": "laya-router.bundle",
   "precision": "bf16",
   "tensor_parallel_size": 1,

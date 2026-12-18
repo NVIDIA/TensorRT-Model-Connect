@@ -423,6 +423,16 @@ def test_migrated_text_encoders_keep_their_benchmarks():
     assert tasks["text_to_token_features"] == {**tasks["encoding"], "reference": {"options": {"all_tokens": True}}}
 
 
+def test_scored_decisions_use_record_parity():
+    import yaml
+
+    from trtmc_aiperf_qual.config import CONFIG_ROOT
+
+    tasks = yaml.safe_load((CONFIG_ROOT / "tasks.yaml").read_text())["tasks"]
+    for task in ("decision_record_to_scored_answers", "visual_decision_record_to_scored_answers"):
+        assert tasks[task] is tasks["structured_decision"]
+
+
 def test_migrated_decoder_language_models_keep_their_benchmarks():
     """text_continuation (the qwen3 profiles migrated to the Task SDK) keeps text_generation's benchmarks."""
     import yaml

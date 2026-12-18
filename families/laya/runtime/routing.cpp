@@ -270,6 +270,12 @@ std::string Routing::name(std::string value) const {
 
 Json Routing::route(const Json& document) const {
     const auto& questions = document.at("questions");
+    const auto record_string = [&](const char* key) -> const std::string& {
+        const auto& field = document.at(key);
+        if (!field.is_string())
+            throw std::invalid_argument(std::string("Laya routing field must be a string: ") + key);
+        return field.get_ref<const std::string&>();
+    };
     Json workflow;
     std::set<std::string> ids;
     for (const auto& q : questions.items())
@@ -288,10 +294,13 @@ Json Routing::route(const Json& document) const {
     };
     for (const auto& field : {"model", "task"})
         if (document.contains(field) && !document[field].is_null()) {
-            const auto value = document[field].get<std::string>();
+            const auto& value = record_string(field);
             return decision(name(value), std::string("explicit ") + field + "=" + quoted(value),
                             nullptr, nullptr);
         }
+    if (!workflow.is_null() && document.contains("auto_task_detection") &&
+        !document.at("auto_task_detection").is_boolean())
+        throw std::invalid_argument("Laya auto_task_detection must be a boolean");
     if (!workflow.is_null() && document.value("auto_task_detection", false))
         return decision("typed-decisions",
                         "question ids match the " + quoted(workflow.get<std::string>()) +
@@ -299,23 +308,23 @@ Json Routing::route(const Json& document) const {
                         nullptr, workflow);
     for (const auto& field : {"lang", "lang_guess"})
         if (document.contains(field) && !document[field].is_null()) {
-            auto code = encode(lower(decode(trimmed(document[field].get<std::string>()))));
+            const auto& value = record_string(field);
+            auto code = encode(lower(decode(trimmed(value))));
             code = code.substr(0, code.find('.'));
             std::replace(code.begin(), code.end(), '_', '-');
             code = code.substr(0, code.find('-'));
             if (!code.empty()) {
                 const bool en = code == "en" || code == "eng" || code == "english";
-                const auto reason =
-                    std::string(field) == "lang"
-                        ? "explicit lang=" + quoted(document[field].get<std::string>())
-                        : "lang_guess: the caller identified this as " +
-                              std::string(en ? "English" : "non-English") + " text";
+                const auto reason = std::string(field) == "lang"
+                                        ? "explicit lang=" + quoted(value)
+                                        : "lang_guess: the caller identified this as " +
+                                              std::string(en ? "English" : "non-English") + " text";
                 return decision(en ? "english" : "multilingual", reason, nullptr, workflow);
             }
         }
     const auto detection = analyse(document.at("state"));
     const auto dominant = detection.at("script").get<std::string>();
-    const auto fallback = name(document.value("default", "english"));
+    const auto fallback = name(document.contains("default") ? record_string("default") : "english");
     std::string variant, reason;
     if (dominant == "unknown") {
         variant = fallback;
