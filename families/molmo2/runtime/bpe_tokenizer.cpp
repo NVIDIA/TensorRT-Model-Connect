@@ -579,6 +579,7 @@ class BpeTokenizer final : public ITokenizer {
         auto tokenizer = std::unique_ptr<BpeTokenizer>(new BpeTokenizer());
         tokenizer->mAddSpecialTokens = add_special_tokens;
         tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size);
+        tokenizer->set_source_bound();
         return tokenizer;
     }
 
@@ -643,9 +644,56 @@ class BpeTokenizer final : public ITokenizer {
         }
         return "";
     }
+    void validate_prompt_size(std::size_t bytes, std::uint32_t capacity) const override {
+        if (bytes > INT32_MAX ||
+            (mMaxSourceBytesPerToken && bytes && (bytes - 1) / mMaxSourceBytesPerToken >= capacity))
+            throw std::invalid_argument(
+                "Molmo2 prompt cannot fit the tokenizer and bundle sequence capacity");
+    }
 
   private:
     BpeTokenizer() = default;
+    void set_source_bound() {
+        // A complete byte-level vocabulary accounts for every input byte. Whitespace
+        // collapsing and other tokenizer profiles can discard input and lack this bound.
+        if (mIsSentencePiece || mIsMetaspace || mNormalizeLowercase || mNormalizeWhitespace ||
+            !mUsePreTokenizer ||
+            (mPreTokenizerVariant != pretok::Variant::kQwen3 &&
+             mPreTokenizerVariant != pretok::Variant::kGpt2))
+            return;
+        if (!mEndOfWordSuffix.empty())
+            return;
+        for (const auto& merge : mMergeRank)
+            if (mTokenToId.find(merge.first.first + merge.first.second) == mTokenToId.end())
+                return;
+        for (const auto& byte : byte_tables().byte_to_utf8)
+            if (mTokenToId.find(byte) == mTokenToId.end())
+                return;
+        std::size_t longest = 1;
+        for (const auto& token : mTokenToId)
+            longest = std::max(longest, token.first.size());
+        if (mNormalizeNfc) {
+            // Canonically equivalent input has the same NFD. Each original scalar
+            // contributes at least one decomposed scalar and uses at most four bytes.
+            static const auto nfc_expansion = [] {
+                UErrorCode status = U_ZERO_ERROR;
+                const auto* nfd = icu::Normalizer2::getNFDInstance(status);
+                if (U_FAILURE(status))
+                    throw std::runtime_error("Molmo2 cannot inspect ICU canonical decomposition");
+                std::int32_t maximum = 1;
+                icu::UnicodeString decomposition;
+                for (UChar32 c = 0; c <= 0x10ffff; ++c)
+                    if (nfd->getDecomposition(c, decomposition))
+                        maximum = std::max(maximum, decomposition.countChar32());
+                return static_cast<std::size_t>(4 * maximum);
+            }();
+            if (longest > SIZE_MAX / nfc_expansion)
+                return;
+            longest *= nfc_expansion;
+        }
+        mMaxSourceBytesPerToken = longest;
+    }
+    std::size_t mMaxSourceBytesPerToken{0};
 
     enum class DecoderType { kByteLevel, kMetaspace, kSequence };
 
