@@ -14,7 +14,7 @@ def test_rejects_unsupported_profiles(tmp_path):
             model_dir=tmp_path,
             output_path=tmp_path / "model.bundle",
             family="dac",
-            task="audio_codec",
+            task="audio_to_codec_tokens",
             precision="fp32",
         )
         values.update(extra)

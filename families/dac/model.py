@@ -249,11 +249,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("dac does not support dynamic_kv_cache")
     if (
-        request.task != "audio_codec"
+        request.task not in {"audio_to_codec_tokens", "codec_tokens_to_audio", "audio_codec"}
         or request.backend not in {"trt", "trt_rtx"}
         or request.precision != "fp32"
     ):
-        raise ValueError("dac supports FP32 audio_codec on TensorRT")
+        raise ValueError("dac supports FP32 audio codec encoding and decoding on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1

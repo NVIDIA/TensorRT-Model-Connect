@@ -388,6 +388,10 @@ void speech_session(const Command& command, const Model& model, std::string_view
 std::string_view audio_task_for_command(const Command& command, const Model& model) {
     if (!command.selected_task.empty())
         return {};
+    if (command.kind == CommandKind::kEncodeAudio)
+        return AudioToCodecTokens::kTask;
+    if (command.kind == CommandKind::kDecodeAudio)
+        return CodecTokensToAudio::kTask;
     if (command.kind == CommandKind::kTranscribe) {
         if (has_option(command, "--translate"))
             return translate(command) ? SpeechTranslation::kTask : SpeechTranscription::kTask;

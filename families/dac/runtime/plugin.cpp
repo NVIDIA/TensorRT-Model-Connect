@@ -20,15 +20,24 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     };
     const auto bytes = section("runtime.json");
     const auto json = nlohmann::json::parse(bytes.begin(), bytes.end());
-    if (json.at("schema_version") != 1 || json.at("channels") != 1)
-        throw std::invalid_argument("dac unsupported runtime schema");
     trtmc::dac::Config config;
-    config.sample_rate = json.at("sample_rate");
-    config.codebooks = json.at("codebooks");
-    config.codebook_size = json.at("codebook_size");
-    config.hop = json.at("hop_length");
-    config.max_samples = json.at("max_samples");
+    config.primary_task = context.reader.info().task;
+    if (config.primary_task != "audio_codec" &&
+        config.primary_task != trtmc::internal::IAudioToCodecTokens::kTask &&
+        config.primary_task != trtmc::internal::ICodecTokensToAudio::kTask)
+        throw std::invalid_argument("dac requires an audio codec bundle");
+    const auto matches = [&](const char* name, int expected) {
+        const auto& field = json.at(name);
+        return field.is_number_integer() && field == expected;
+    };
+    if (!matches("schema_version", 1) || !matches("channels", 1) ||
+        !matches("sample_rate", config.sample_rate) || !matches("codebooks", config.codebooks) ||
+        !matches("codebook_size", config.codebook_size) || !matches("hop_length", config.hop) ||
+        !matches("max_samples", config.max_samples))
+        throw std::invalid_argument("dac unsupported runtime geometry");
     config.codec_id = json.at("codec_id");
+    if (!config.valid())
+        throw std::invalid_argument("dac invalid codec identity");
     const auto encoder = section("encode.plan");
     auto encoder_module = context.backend.create_module(encoder.data(), encoder.size(), {});
     const auto decoder = section("decode.plan");
