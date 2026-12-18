@@ -3,7 +3,7 @@
   "hf_id": "Cloudflare/clef",
   "hf_revision": "2f3de3dd85f379784083b0814d997ab627200f0c",
   "family": "clef",
-  "task": "structured_decision",
+  "task": "decision_record_to_scored_answers",
   "bundle": "clef.bundle",
   "precision": "bf16",
   "tensor_parallel_size": 1,
@@ -19,9 +19,9 @@
      "inputs": {"document_path": "fixtures/healthy-service.json"}},
     {"name": "clef-multilingual", "premerge": false,
      "inputs": {"document_path": "fixtures/multilingual.json"}},
-    {"name": "clef-receipt", "premerge": true,
+    {"name": "clef-receipt", "selected_task": "visual_decision_record_to_scored_answers", "premerge": true,
      "inputs": {"document_path": "fixtures/receipt.json", "image_paths": ["fixtures/media/receipt.png"]}},
-    {"name": "clef-video", "premerge": false,
+    {"name": "clef-video", "selected_task": "visual_decision_record_to_scored_answers", "premerge": false,
      "inputs": {"document_path": "fixtures/video.json", "video_frame_paths": [
        ["fixtures/media/frame-0.png", "fixtures/media/frame-1.png", "fixtures/media/frame-2.png", "fixtures/media/frame-3.png", "fixtures/media/frame-4.png"]
      ]}}

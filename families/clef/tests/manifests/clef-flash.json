@@ -3,7 +3,7 @@
   "hf_id": "Cloudflare/clef-flash",
   "hf_revision": "fde727a287004204b7518dcc983fe64379776712",
   "family": "clef",
-  "task": "structured_decision",
+  "task": "decision_record_to_scored_answers",
   "bundle": "clef-flash.bundle",
   "precision": "bf16",
   "tensor_parallel_size": 1,
@@ -46,6 +46,7 @@
     },
     {
       "name": "clef-flash-receipt",
+      "selected_task": "visual_decision_record_to_scored_answers",
       "premerge": true,
       "inputs": {
         "document_path": "fixtures/receipt.json",
@@ -56,6 +57,7 @@
     },
     {
       "name": "clef-flash-video",
+      "selected_task": "visual_decision_record_to_scored_answers",
       "premerge": true,
       "inputs": {
         "document_path": "fixtures/video.json",

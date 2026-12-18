@@ -11,5 +11,13 @@ def describe(metadata: ModelMetadata) -> FamilySupport | None:
         "joint_head.safetensors",
         "joint_schema_model.py",
     } <= set(metadata.files):
-        return FamilySupport(("structured_decision",), "structured_decision", "bf16")
+        return FamilySupport(
+            (
+                "decision_record_to_scored_answers",
+                "visual_decision_record_to_scored_answers",
+                "structured_decision",
+            ),
+            "decision_record_to_scored_answers",
+            "bf16",
+        )
     return None

@@ -134,6 +134,8 @@ _DEFAULTS: dict[str, tuple[str, int, int]] = {
     "encoding": ("encode", 50, 500),
     "reranking": ("rerank", 10, 100),
     "structured_decision": ("decide", 5, 30),
+    "decision_record_to_scored_answers": ("decide", 5, 30),
+    "visual_decision_record_to_scored_answers": ("decide", 5, 30),
     "segmentation": ("segment", 50, 500),
     "prompted_segmentation": ("segment_prompted", 10, 100),
     "text_prompted_segmentation": ("segment_prompted", 10, 100),
@@ -187,6 +189,7 @@ _SEMANTIC_REMAINING = frozenset({
     "text_prediction_positions_to_token_scores",
     "text_to_head_scores", "points_to_embedding",
     "spatial_features_to_class_scores", "structured_ranking",
+    "decision_record_to_scored_answers", "visual_decision_record_to_scored_answers",
 })
 
 
@@ -269,30 +272,44 @@ def resolve_task_case(
 
 
 def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
-    if task == "structured_decision":
-        inputs = _inputs(case)
+    if task in {"structured_decision", "decision_record_to_scored_answers", "visual_decision_record_to_scored_answers"}:
+        if task != "structured_decision" and "config" in _inputs(case):
+            raise BenchmarkError("family Config belongs in testcase.config, not inputs.config")
+        inputs = _inputs(case) if task == "structured_decision" else {
+            key: value for key in ("document", "document_path", "max_state_tokens", "image_paths", "video_frame_paths")
+            if (value := _explicit(case, key)) is not _MISSING
+        }
         document = inputs.get("document")
         document_path = inputs.get("document_path")
         if document is not None and document_path is not None:
             raise BenchmarkError("provide document or document_path, not both")
         if document_path is not None:
-            document = _asset(str(document_path), root).read_text(encoding="utf-8")
+            if not isinstance(document_path, str) or not document_path or "\0" in document_path:
+                raise BenchmarkError("invalid decision document path")
+            document = _asset(document_path, root).read_text(encoding="utf-8")
         if not isinstance(document, str) or not document:
-            raise BenchmarkError("structured_decision requires a JSON document string or document_path")
-        result = {"document": document, "max_state_tokens": inputs.get("max_state_tokens", -1)}
+            raise BenchmarkError(f"{task} requires a JSON document string or document_path")
+        result = {"document": document}
+        if task == "structured_decision" or "max_state_tokens" in inputs:
+            result["max_state_tokens"] = inputs.get("max_state_tokens", -1)
         for name in ("image_paths", "video_frame_paths"):
             paths = inputs.get(name, [])
             if not isinstance(paths, list):
                 raise BenchmarkError(f"{name} must be an array")
             if name == "image_paths":
-                if not all(isinstance(p, str) and p for p in paths):
-                    raise BenchmarkError("image_paths must contain nonempty paths")
+                if not all(isinstance(p, str) and p and "\0" not in p for p in paths):
+                    raise BenchmarkError("image_paths must contain valid paths")
                 result[name] = [str(_asset(p, root)) for p in paths]
             else:
                 if not all(isinstance(frames, list) and frames and
-                           all(isinstance(p, str) and p for p in frames) for frames in paths):
+                           all(isinstance(p, str) and p and "\0" not in p for p in frames) for frames in paths):
                     raise BenchmarkError("video_frame_paths must contain nonempty arrays of frame paths")
                 result[name] = [[str(_asset(p, root)) for p in frames] for frames in paths]
+        has_media = bool(result["image_paths"] or result["video_frame_paths"])
+        if task == "decision_record_to_scored_answers" and has_media:
+            raise BenchmarkError("a record-only decision cannot consume visual media")
+        if task == "visual_decision_record_to_scored_answers" and not has_media:
+            raise BenchmarkError("a visual decision requires an image or video")
         return result
     if task in _TRACKING:
         frames = _explicit(case, "frame_paths", "frames")
