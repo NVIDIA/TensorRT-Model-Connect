@@ -6,6 +6,10 @@ description: Build the CLI, TensorRT backend, and Qwen DSO for one selected GPU.
 Use this path on Linux x86_64 or aarch64 for the first Qwen inference from
 source. Start at the repository root.
 
+If you need a specific TensorRT version, including a platform-provided
+release such as DRIVE TensorRT 11.0.1, follow [Build with an installed
+TensorRT SDK](existing-tensorrt.md) to compile the backend against your SDK.
+
 ## Automated environment preparation
 
 The repository-local `apps/devtoolkit` Python API selects

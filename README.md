@@ -146,6 +146,7 @@ Want to know more? See the
 | Complete the first Qwen inference | [Quick Start](https://nvidia.github.io/TensorRT-Model-Connect/getting-started/quick-start) |
 | Select and install an environment | [Quick Start](https://nvidia.github.io/TensorRT-Model-Connect/getting-started/quick-start) |
 | Compile the CLI, backends, and model DSOs | [Build from Source](https://nvidia.github.io/TensorRT-Model-Connect/getting-started/source-build) |
+| Build against an older or platform-provided TensorRT SDK | [Build with an installed TensorRT SDK](https://nvidia.github.io/TensorRT-Model-Connect/getting-started/existing-tensorrt) |
 | Find an exact checkpoint or model recipe | [Models & Recipes](https://nvidia.github.io/TensorRT-Model-Connect/models-recipes/overview) |
 | Look up task and runtime contracts | [C++ Task API](https://nvidia.github.io/TensorRT-Model-Connect/api/cpp-api) |
 | Understand the bundle contract | [Bundle Format](https://nvidia.github.io/TensorRT-Model-Connect/architecture/bundle-format) |
