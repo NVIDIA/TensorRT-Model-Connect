@@ -431,8 +431,8 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
         conv_p = torch.empty_like(conv_s)
         ssm_s = torch.zeros((lin_heads, lin_dim, lin_dim), device="cuda", dtype=torch.float32)
         ssm_p = torch.empty_like(ssm_s)
-        ck = torch.zeros((1, num_kv_heads, capacity, head_dim), device="cuda", dtype=torch_work)
-        cv = torch.zeros((1, num_kv_heads, capacity, head_dim), device="cuda", dtype=torch_work)
+        ck = torch.full((1, num_kv_heads, capacity, head_dim), float("nan"), device="cuda", dtype=torch_work)
+        cv = torch.full((1, num_kv_heads, capacity, head_dim), float("nan"), device="cuda", dtype=torch_work)
         logits = torch.empty((1, vocab), device="cuda", dtype=torch.float32)
 
         tokens_all = np.array([5, 11, 23, 7, 19, 31], dtype=np.int32)
@@ -486,8 +486,11 @@ def test_tiny_dual_profile_decoder_prefill_matches_step_by_step(precision: str) 
 
     tol = 2e-4 if precision == "fp32" else 2e-2
     for boundary, got_logits in logits_batched.items():
+        assert np.isfinite(got_logits).all()
+        assert np.isfinite(logits_step[boundary]).all()
         np.testing.assert_allclose(got_logits, logits_step[boundary], atol=tol, rtol=tol)
     for boundary, got_logits in logits_chunked.items():
+        assert np.isfinite(got_logits).all()
         np.testing.assert_allclose(got_logits, logits_step[boundary], atol=tol, rtol=tol)
     np.testing.assert_allclose(conv_batched, conv_step, atol=tol, rtol=tol)
     np.testing.assert_allclose(ssm_batched, ssm_step, atol=tol, rtol=tol)

@@ -46,6 +46,44 @@ def rope_tables(positions: int, rotary_dim: int, theta: float) -> tuple[np.ndarr
             np.sin(angles.astype(np.float64)).astype(np.float32))
 
 
+def _native_kv_attention_masks(
+    g: Graph,
+    token: trt.ITensor,
+    cache_write_idx: trt.ITensor,
+    kv_len: trt.ITensor,
+    capacity: int,
+) -> tuple[trt.ITensor, trt.ITensor]:
+    """Build BOOL causal attention [1, 1, 1, T, C] and active-prefix [1, 1, 1, C, 1] masks."""
+    net = g.network
+    query_len = net.add_shape(token).get_output(0)
+    zero_i32 = net.add_constant((), trt.Weights(np.ascontiguousarray(np.array(0, dtype=np.int32)))).get_output(0)
+    one_i32 = g.constant(np.array([1], dtype=np.int32), np.int32)
+    query_iota = net.add_fill((1,), trt.FillOperation.LINSPACE, trt.int32)
+    query_iota.set_input(0, query_len)
+    query_iota.set_input(1, zero_i32)
+    query_iota.set_input(2, one_i32)
+    query_positions = g.add(query_iota.get_output(0), cache_write_idx)
+    query_limits = g.add(query_positions, one_i32)
+    one_i64 = g.constant(np.array([1], dtype=np.int64), np.int64)
+    qlim_shape = g.concat([query_len, one_i64], 0)
+    qlim_2d = net.add_shuffle(query_limits)
+    qlim_2d.set_input(1, qlim_shape)
+
+    key_positions = g.constant(np.arange(capacity, dtype=np.int32).reshape(1, capacity), np.int32)
+    active_len = g.reshape(kv_len, (1, 1))
+    causal = g.binary(key_positions, qlim_2d.get_output(0), trt.ElementWiseOperation.LESS)
+    active = g.binary(key_positions, active_len, trt.ElementWiseOperation.LESS)
+    valid = g.binary(causal, active, trt.ElementWiseOperation.AND)
+
+    valid_shape = net.add_shape(valid).get_output(0)
+    leading_ones = g.constant(np.array([1, 1, 1], dtype=np.int64), np.int64)
+    mask_shape = g.concat([leading_ones, valid_shape], 0)
+    attn_mask = net.add_shuffle(valid)
+    attn_mask.set_input(1, mask_shape)
+    active_prefix = g.reshape(active, (1, 1, 1, capacity, 1))
+    return attn_mask.get_output(0), active_prefix
+
+
 class _Builder:
     """Holds the graph, the checkpoint and the text geometry while one engine is built."""
 
@@ -245,7 +283,7 @@ class _Builder:
         return out, k_row, v_row
 
     def attention_dynamic(
-        self, x, cache_k, cache_v, cache_write_idx, kv_len, position, cos, sin, prefix: str
+        self, x, cache_k, cache_v, cache_write_idx, attn_mask, active_prefix, position, cos, sin, prefix: str
     ):
         g, t = self.g, self.t
         p = f"{prefix}.self_attn"
@@ -283,19 +321,36 @@ class _Builder:
             raise RuntimeError("minicpm_ocr: TensorRT failed to create KV cache update layers")
         cache_k_out = update_k.get_output(0)
         cache_v_out = update_v.get_output(0)
-        zero = g.scalar(0.0, g.work, 4)
-        key_attn = g.add(cache_k_out, zero)
-        val_attn = g.add(cache_v_out, zero)
-        q_scaled = g.mul(q_4d, g.scalar(head_dim ** -0.5, g.work, 4))
-        attn = g.network.add_attention(
-            q_scaled, key_attn, val_attn, trt.AttentionNormalizationOp.SOFTMAX, False
-        )
-        if attn is None:
-            raise RuntimeError("minicpm_ocr: TensorRT rejected the native KV attention layer")
-        attn.decomposable = True
-        attn.key_value_lengths = kv_len
-        attn.causal_kind = trt.CausalMaskKind.LOWER_RIGHT
-        ctx = g.transpose(attn.get_output(0), (0, 2, 1, 3))
+        groups = heads // kv_heads
+        q_grouped = g.reshape(q_4d, (1, kv_heads, groups, -1, head_dim))
+        k_grouped = g.reshape(cache_k_out, (1, kv_heads, 1, self.capacity, head_dim))
+        v_grouped = g.reshape(cache_v_out, (1, kv_heads, 1, self.capacity, head_dim))
+        zero = g.scalar(0.0, g.work, 5)
+        safe_k = g.network.add_select(active_prefix, k_grouped, zero).get_output(0)
+        safe_v = g.network.add_select(active_prefix, v_grouped, zero).get_output(0)
+
+        q_scaled = g.mul(g.fp32(q_grouped), g.scalar(head_dim ** -0.5, trt.float32, 5))
+        scores = g.network.add_matrix_multiply(
+            q_scaled,
+            trt.MatrixOperation.NONE,
+            g.fp32(safe_k),
+            trt.MatrixOperation.TRANSPOSE,
+        ).get_output(0)
+        blocked = g.scalar(-1.0e30, trt.float32, 5)
+        masked_scores = g.network.add_select(attn_mask, scores, blocked).get_output(0)
+        softmax = g.network.add_softmax(masked_scores)
+        if softmax is None:
+            raise RuntimeError("minicpm_ocr: TensorRT rejected the native KV attention softmax layer")
+        softmax.axes = 1 << 4
+        probs = g.fp32(g.to_work(softmax.get_output(0)))
+        ctx_grouped = g.network.add_matrix_multiply(
+            probs,
+            trt.MatrixOperation.NONE,
+            g.fp32(safe_v),
+            trt.MatrixOperation.NONE,
+        ).get_output(0)
+        ctx_4d = g.to_work(g.reshape(ctx_grouped, (1, heads, -1, head_dim)))
+        ctx = g.transpose(ctx_4d, (0, 2, 1, 3))
         ctx = g.reshape(ctx, (-1, heads * head_dim))
         gated = g.mul(ctx, g.activation(gate, trt.ActivationType.SIGMOID))
         out = g.linear(gated, self.projection(f"{p}.o_proj.weight", t.hidden_size, heads * head_dim))
@@ -363,6 +418,7 @@ def _build_dynamic_decoder_engine(
 
     cos, sin = rope_tables(capacity + 1, t.rotary_dim, t.rope_theta)
     cos_t, sin_t = g.constant(cos, g.np_work), g.constant(sin, g.np_work)
+    attn_mask, active_prefix = _native_kv_attention_masks(g, token, cache_write_idx, kv_len, capacity)
     presents = []
     linear_index = attention_index = 0
     for layer, kind in enumerate(t.layer_types):
@@ -383,7 +439,8 @@ def _build_dynamic_decoder_engine(
                 cache_k[attention_index],
                 cache_v[attention_index],
                 cache_write_idx,
-                kv_len,
+                attn_mask,
+                active_prefix,
                 position,
                 cos_t,
                 sin_t,

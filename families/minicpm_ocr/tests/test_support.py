@@ -233,3 +233,10 @@ def test_e2e_runtime_metadata_reader_round_trip_and_staged_bridge(tmp_path: Path
     (staged / "libtrtmc_model_minicpm_ocr.so").symlink_to(backing / "libtrtmc_model_minicpm_ocr.so")
     assert test_e2e._runtime_root_has_byok_bridge(staged) is True
     assert test_e2e._runtime_root_has_byok_bridge(tmp_path) is False
+
+
+def test_dynamic_decoder_uses_explicit_native_kv_masking() -> None:
+    source = (Path(__file__).resolve().parents[1] / "decoder.py").read_text(encoding="utf-8")
+    assert "add_kv_cache_update" in source
+    assert "key_value_lengths" not in source
+    assert "CausalMaskKind" not in source
