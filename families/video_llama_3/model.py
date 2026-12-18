@@ -114,7 +114,7 @@ def build_engine(weights, cfg, *, verbose=False):
     )
     hidden = shuffle(embedded, (1, width, length), (0, 2, 1))
     # Two-dimensional rotary positions, with merge_size=1 and one image.
-    # Each axis occupies half of the inverse-frequency vector before doubling.
+    # The row and column angles fill consecutive halves of the rotary cache.
     import torch
 
     inverse = 1.0 / (
@@ -124,30 +124,18 @@ def build_engine(weights, cfg, *, verbose=False):
     w = torch.arange(grid).view(1, grid).expand(grid, grid).flatten()
     positions = torch.stack((h, w), dim=-1)
     angles = torch.outer(torch.arange(grid, dtype=torch.float32), inverse)[positions].flatten(1)
-    angles = torch.cat((angles, angles), dim=-1)
-    cosine = g.add_constant(network, (1, length, 1, head_dim), angles.cos().numpy())
-    sine = g.add_constant(network, (1, length, 1, head_dim), angles.sin().numpy())
+    # TensorRT's split-half rotation shares the cache across both halves of the head.
+    rotary_shape = (1, length, head_dim // 2)
+    cosine_values = angles.cos().numpy().copy()
+    sine_values = angles.sin().numpy().copy()
+    cosine = g.add_constant(network, rotary_shape, cosine_values)
+    sine = g.add_constant(network, rotary_shape, sine_values)
 
     def rotate(source):
-        source = shuffle(source, (1, length, heads, head_dim))
-        first = network.add_slice(
-            source, (0, 0, 0, 0), (1, length, heads, head_dim // 2), (1, 1, 1, 1)
+        source = shuffle(source, (1, length, heads, head_dim), (0, 2, 1, 3))
+        return network.add_rotary_embedding(
+            source, cosine, sine, interleaved=False, rotary_embedding_dim=head_dim
         ).get_output(0)
-        second = network.add_slice(
-            source, (0, 0, 0, head_dim // 2), (1, length, heads, head_dim // 2), (1, 1, 1, 1)
-        ).get_output(0)
-        negative = network.add_elementwise(
-            second,
-            g.add_constant(network, (1, 1, 1, 1), np.asarray(-1.0)),
-            trt.ElementWiseOperation.PROD,
-        ).get_output(0)
-        joined = network.add_concatenation([negative, first])
-        joined.axis = 3
-        a = network.add_elementwise(source, cosine, trt.ElementWiseOperation.PROD).get_output(0)
-        b = network.add_elementwise(
-            joined.get_output(0), sine, trt.ElementWiseOperation.PROD
-        ).get_output(0)
-        return shuffle(g.add_sum(network, a, b), (1, length, heads, head_dim), (0, 2, 1, 3))
 
     depth = {int(k.split(".")[3]) for k in weights if k.startswith("vision_model.encoder.layers.")}
     if depth != set(range(cfg["num_hidden_layers"])):
