@@ -15,7 +15,7 @@
 namespace {
 class Engine final : public trtmc::ITrtModule {
   public:
-    explicit Engine(bool encoder) : encoder_(encoder) {}
+    Engine(bool encoder, int32_t cache_length) : encoder_(encoder), cache_length_(cache_length) {}
     trtmc::TensorMap forward(const trtmc::TensorMap& inputs) override {
         if (encoder_) {
             const auto* ids = static_cast<const int32_t*>(inputs.at("input_ids").data);
@@ -49,7 +49,9 @@ class Engine final : public trtmc::ITrtModule {
     bool has_input(const std::string&) const override { return true; }
     bool has_output(const std::string&) const override { return true; }
     trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
-    std::vector<int64_t> tensor_shape(const std::string&) const override { return {4, 1}; }
+    std::vector<int64_t> tensor_shape(const std::string&) const override {
+        return {cache_length_, 1};
+    }
     std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
                                              trtmc::ProfileShapeSelector) const override {
         return {};
@@ -70,6 +72,7 @@ class Engine final : public trtmc::ITrtModule {
 
   private:
     bool encoder_;
+    int32_t cache_length_;
     const float* cross_{nullptr};
     std::array<float, 4> values_{};
 };
@@ -80,9 +83,13 @@ class Backend final : public trtmc::IBackend {
     std::unique_ptr<trtmc::ITrtModule> create_module(const void* data, std::size_t size,
                                                      const trtmc::ModuleCreateOptions&) override {
         std::string_view plan(static_cast<const char*>(data), size);
-        if (plan != "encoder" && plan != "decoder")
-            throw std::runtime_error("unexpected mT5 fixture plan");
-        return std::make_unique<Engine>(plan == "encoder");
+        if (plan == "encoder")
+            return std::make_unique<Engine>(true, 4);
+        constexpr std::string_view decoder = "decoder:";
+        if (plan.substr(0, decoder.size()) == decoder)
+            return std::make_unique<Engine>(false,
+                                            std::stoi(std::string(plan.substr(decoder.size()))));
+        throw std::runtime_error("unexpected mT5 fixture plan");
     }
     std::unique_ptr<trtmc::ITrtModule>
     create_module_prebound(const void*, std::size_t, const trtmc::ModuleCreateOptions&,
