@@ -191,6 +191,13 @@ Use `--image FILE` instead to embed a document image. Supply exactly one input.
 The JSON result contains a row-major `data` array, `num_vectors`, and `dim`;
 each row represents one vector. Input limits and formatting belong to the family.
 
+Migrated retrieval models use `image_to_retrieval_vectors` for the document. Its
+C11 result view and C++17 `RetrievalVectorsResult::vectors()` return a matrix
+of finite float32 values in encoder order. Every document row participates in
+retrieval, including any framing rows contributed by the processor. The result
+handle owns the matrix. Compatible query vectors can come from the model's
+`text_to_token_features` Task.
+
 ### Conditioned time-series forecasting
 
 `forecast-conditioned BUNDLE --input REQUEST.json` passes time features and static

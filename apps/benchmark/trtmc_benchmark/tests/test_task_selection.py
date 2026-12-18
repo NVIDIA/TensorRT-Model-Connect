@@ -122,3 +122,63 @@ def test_worker_receipt_must_match_explicit_task(tmp_path, monkeypatch, returned
     else:
         with pytest.raises(BenchmarkError, match="selected_task"):
             worker.run_worker(case, tmp_path, Path("unused-worker"))
+
+
+def test_retrieval_preserves_document_and_query_selection(tmp_path):
+    from trtmc_benchmark.task_adapters import resolve_task_case
+
+    image = tmp_path / "doc.ppm"
+    image.write_bytes(b"P6\n1 1\n255\n" + bytes([255, 0, 0]))
+    task = "image_to_retrieval_vectors"
+    doc = resolve_task_case(task, {"inputs": {"image": image.name}}, tmp_path)
+    assert (doc.task, doc.operation, doc.request) == (task, "retrieve_embeddings", {"image_path": str(image)})
+    query = resolve_task_case(task, {"query": "first", "config": {"scale": 2}}, tmp_path)
+    assert (query.task, query.operation, query.request) == (
+        "text_to_token_features", "retrieve_embeddings", {"query": "first", "config": {"scale": 2}})
+    for invalid in ({}, {"query": "x", "image_path": image.name}, {"query": 3}):
+        with pytest.raises(BenchmarkError):
+            resolve_task_case(task, invalid, tmp_path)
+
+
+@pytest.mark.parametrize(("source", "operation", "expected"), [
+    ({"query": "example"}, "retrieve_embeddings", {"query": "example"}),
+    ({"inputs": {"query": "example"}}, "retrieve_embeddings", {"query": "example"}),
+    ({"prompt": "example"}, "encode", {"prompt": "example"}),
+    ({"inputs": {"token_ids": [7, 9]}}, "encode", {"token_ids": [7, 9]}),
+])
+def test_retrieval_text_source_defaults_match_catalog(tmp_path, source, operation, expected):
+    descriptor = model(tmp_path)
+    testcase = {"name": "query", "selected_task": "text_to_token_features", **source}
+    descriptor = replace(descriptor, task="image_to_retrieval_vectors", testcases=(testcase,))
+    for override in (None, operation):
+        case = resolve_case(descriptor, tmp_path / "bundle", operation=override)
+        assert (case.operation, case.effective_task, case.request) == (
+            operation, "text_to_token_features", expected)
+    manifest = json.loads(descriptor.manifest_path.read_text())
+    manifest.update(task=descriptor.task, testcases=list(descriptor.testcases))
+    descriptor.manifest_path.write_text(json.dumps(manifest))
+    entry, = ManifestCatalog(tmp_path / "families").entries()
+    assert entry.operation == operation
+
+
+@pytest.mark.parametrize(("source", "task"), [
+    ({"query": "example"}, None),
+    ({"query": "example"}, "text_to_token_features"),
+    ({"image": "doc.ppm"}, "image_to_retrieval_vectors"),
+])
+@pytest.mark.parametrize("nested", [False, True])
+def test_retrieval_accepts_only_scalar_requests(tmp_path, source, task, nested):
+    descriptor = model(tmp_path)
+    image = descriptor.manifest_path.parent.parent / "doc.ppm"
+    image.write_bytes(b"P6\n1 1\n255\n" + bytes([255, 0, 0]))
+    for count in (2, 1):
+        cardinality = {"inputs": {"batch_size": count}} if nested else {"batch_size": count}
+        testcase = {"name": "example", **source, **cardinality}
+        descriptor = replace(descriptor, task="image_to_retrieval_vectors", testcases=(testcase,))
+        if count == 2:
+            with pytest.raises(BenchmarkError, match="batch_size must equal actual request count 1"):
+                resolve_case(descriptor, tmp_path / "bundle", selected_task=task)
+        else:
+            case = resolve_case(descriptor, tmp_path / "bundle", selected_task=task)
+            assert case.request["batch_size"] == 1
+            assert case.operation == "retrieve_embeddings"
