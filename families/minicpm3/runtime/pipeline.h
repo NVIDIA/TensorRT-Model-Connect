@@ -6,8 +6,9 @@
 #pragma once
 
 #include "families/minicpm3/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 namespace trtmc::minicpm3 {
 
@@ -21,12 +22,14 @@ struct Config {
     std::vector<std::int32_t> eos_token_ids;
 };
 
-class Pipeline final : public ITextGeneration, public ITextGenerationDefaults {
+class Pipeline final : public internal::IModel, public internal::ITextContinuation {
   public:
     Pipeline(std::unique_ptr<ITrtModule> decoder, std::unique_ptr<ITokenizer> tokenizer,
              Config config);
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override;
-    std::int32_t default_max_new_tokens() const override { return 16; }
+    const char* task() const noexcept override { return ITextContinuation::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest& request,
+                   internal::ConfigView config) override;
 
   private:
     std::unique_ptr<ITrtModule> decoder_;
