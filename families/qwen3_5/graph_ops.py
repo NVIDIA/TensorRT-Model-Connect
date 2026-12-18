@@ -193,7 +193,7 @@ def add_l2_norm(
     eps: float = 1e-12,
     dtype: np.dtype = np.float32,
 ) -> trt.ITensor:
-    """L2 normalize: x / max(||x||_2, eps) along reduce_axis.
+    """L2 normalize: x / sqrt(||x||_2^2 + eps) along reduce_axis.
 
     Used for DeltaNet Q/K normalization (Gated DeltaNet architecture).
 
@@ -208,13 +208,14 @@ def add_l2_norm(
     sum_sq = network.add_reduce(
         sq.get_output(0), trt.ReduceOperation.SUM, 1 << reduce_axis, keep_dims=True
     )
-    norm = network.add_unary(sum_sq.get_output(0), trt.UnaryOperation.SQRT)
-    # max(norm, eps) to avoid division by zero
     eps_const = add_constant(
         network, (1,) * (reduce_axis + 1), np.array([eps], dtype=np.float32), dtype=np.float32
     )
-    safe_norm = network.add_elementwise(norm.get_output(0), eps_const, trt.ElementWiseOperation.MAX)
-    recip = network.add_unary(safe_norm.get_output(0), trt.UnaryOperation.RECIP)
+    sum_sq_eps = network.add_elementwise(
+        sum_sq.get_output(0), eps_const, trt.ElementWiseOperation.SUM
+    )
+    norm = network.add_unary(sum_sq_eps.get_output(0), trt.UnaryOperation.SQRT)
+    recip = network.add_unary(norm.get_output(0), trt.UnaryOperation.RECIP)
     normalized = network.add_elementwise(inp, recip.get_output(0), trt.ElementWiseOperation.PROD)
     result = normalized.get_output(0)
     if need_cast:
@@ -865,3 +866,66 @@ def add_attention_from_rows(
         sequence_length=q_seq,
         tag=None if tag is None else tag + ".ctx",
     )
+
+
+def add_native_kv_attention(
+    network: trt.INetworkDefinition,
+    q: trt.ITensor,
+    k: trt.ITensor,
+    v: trt.ITensor,
+    cache_k: trt.ITensor,
+    cache_v: trt.ITensor,
+    cache_write_idx: trt.ITensor,
+    kv_len: trt.ITensor,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_seq: int | None,
+    causal: bool = True,
+    tag: str | None = None,
+) -> tuple[trt.ITensor, trt.ITensor, trt.ITensor]:
+    """Update head-major KV caches in place via IKVCacheUpdateLayer and attend over kv_len rows."""
+    k_4d = reshape_rows_to_heads_4d(
+        network, k, num_kv_heads, head_dim, q_seq, None if tag is None else tag + ".k"
+    )
+    v_4d = reshape_rows_to_heads_4d(
+        network, v, num_kv_heads, head_dim, q_seq, None if tag is None else tag + ".v"
+    )
+    if k_4d.dtype != cache_k.dtype:
+        k_4d = network.add_cast(k_4d, cache_k.dtype).get_output(0)
+    if v_4d.dtype != cache_v.dtype:
+        v_4d = network.add_cast(v_4d, cache_v.dtype).get_output(0)
+    update_k = network.add_kv_cache_update(cache_k, k_4d, cache_write_idx, trt.KVCacheMode.LINEAR)
+    update_v = network.add_kv_cache_update(cache_v, v_4d, cache_write_idx, trt.KVCacheMode.LINEAR)
+    if update_k is None or update_v is None:
+        raise RuntimeError("TensorRT failed to create the KV cache update layers")
+    q_4d = reshape_rows_to_heads_4d(
+        network, q, num_heads, head_dim, q_seq, None if tag is None else tag + ".q"
+    )
+    key = update_k.get_output(0)
+    value = update_v.get_output(0)
+    if q_seq != 1:
+        zero = _scalar_constant_for_trt_dtype(network, (1, 1, 1, 1), 0.0, cache_k.dtype)
+        key = network.add_elementwise(key, zero, trt.ElementWiseOperation.SUM).get_output(0)
+        value = network.add_elementwise(value, zero, trt.ElementWiseOperation.SUM).get_output(0)
+    scale = float(1.0 / np.sqrt(head_dim)) if head_dim > 0 else 1.0
+    scale_t = _scalar_constant_for_trt_dtype(network, (1, 1, 1, 1), scale, q_4d.dtype)
+    q_scaled = network.add_elementwise(q_4d, scale_t, trt.ElementWiseOperation.PROD).get_output(0)
+    attn = network.add_attention(
+        q_scaled, key, value, trt.AttentionNormalizationOp.SOFTMAX, False
+    )
+    if attn is None:
+        raise RuntimeError("TensorRT failed to create the attention layer")
+    attn.decomposable = True
+    attn.key_value_lengths = kv_len
+    if causal:
+        attn.causal_kind = trt.CausalMaskKind.LOWER_RIGHT
+    context = reshape_heads_4d_to_rows(
+        network,
+        attn.get_output(0),
+        num_heads * head_dim,
+        sequence_length=q_seq,
+        tag=None if tag is None else tag + ".ctx",
+    )
+    return context, update_k.get_output(0), update_v.get_output(0)
