@@ -153,13 +153,17 @@ def test_minimax_music3_native_audio_e2e(case_name, request, tmp_path: Path) -> 
             model_dir=_model_dir(manifest),
             output_path=bundle,
             family=FAMILY,
-            task="audio_generation",
+            task=manifest["task"],
             precision=manifest["precision"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
             max_sequence_length=manifest["max_sequence_length"],
             quantization=manifest.get("quantization"),
         )
     )
+    inspected = subprocess.run([str(binary), "inspect", str(bundle)], check=True, capture_output=True,
+                               text=True, timeout=60)
+    metadata = json.loads(inspected.stdout)
+    assert (metadata["family"], metadata["task"]) == (FAMILY, "text_to_audio")
     output = tmp_path / "native.wav"
     command = [
         str(binary),
@@ -170,7 +174,7 @@ def test_minimax_music3_native_audio_e2e(case_name, request, tmp_path: Path) -> 
         "--prompt",
         case["prompt"],
         "--description",
-        case["description"],
+        case["config"]["description"],
         "--max-new-tokens",
         str(case["max_new_tokens"]),
         "--seed",
@@ -211,6 +215,30 @@ def test_minimax_music3_native_audio_e2e(case_name, request, tmp_path: Path) -> 
     assert float(thresholds["contract_min_duration_s"]) <= duration
     assert duration <= float(thresholds["contract_max_duration_s"])
     assert rms >= float(thresholds["contract_min_rms"])
+    _check_sdk_waveform(bundle, runtime_root, case, samples, sample_rate, channels, tmp_path)
+
+
+def _check_sdk_waveform(bundle, runtime_root, case, samples, sample_rate, channels, tmp_path):
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    clients = [native_build / f"test_minimax_music3_sdk_{language}" for language in ("c", "cpp")]
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *(c.name for c in clients)],
+                       check=True, timeout=1200)
+    for client in clients:
+        assert client.is_file() and os.access(client, os.X_OK), client
+    pcm = tmp_path / "sdk-expected.f32"
+    samples.astype("float32", copy=False).tofile(pcm)
+    lyrics = tmp_path / "sdk-lyrics.utf8"
+    lyrics.write_bytes(case["prompt"].encode("utf-8"))
+    args = [str(bundle), str(runtime_root), str(lyrics), str(pcm), str(case["max_new_tokens"]),
+            str(case["seed"]), str(sample_rate), str(channels)]
+    options = case.get("config", {})
+    if "description" in options:
+        caption = tmp_path / "sdk-description.utf8"
+        caption.write_bytes(options["description"].encode("utf-8"))
+        args.append(str(caption))
+    for client in clients:
+        subprocess.run([str(client), *args], check=True, timeout=3600)
 
 
 def pytest_generate_tests(metafunc) -> None:

@@ -4,13 +4,13 @@
  */
 
 #include "families/minimax_music3/runtime/tokenizer.h"
+#include "trtmc/internal/config.h"
 
 #include <algorithm>
 #include <cassert>
-#include <climits>
 #include <cstdio>
 #include <cstring>
-#include <list>
+#include <functional>
 #include <nlohmann/json.hpp>
 #include <queue>
 #include <stdexcept>
@@ -603,41 +603,53 @@ class BpeTokenizer final : public ITokenizer {
         auto tokenizer = std::unique_ptr<BpeTokenizer>(new BpeTokenizer());
         tokenizer->mAddSpecialTokens = add_special_tokens;
         tokenizer->parse_tokenizer_json(tokenizer_json_data, tokenizer_json_size);
+        tokenizer->mMaxInputBytesPerToken = tokenizer->source_width_bound();
         return tokenizer;
     }
 
-    void encode_segment(const std::string& text, std::vector<int32_t>& result) const {
+    std::size_t max_input_bytes_per_token() const noexcept override {
+        return mMaxInputBytesPerToken;
+    }
+
+    static void append_id(std::vector<int32_t>& result, int32_t id, std::size_t max_tokens) {
+        if (result.size() >= max_tokens)
+            throw internal::ConfigError("MiniMax-Music3 prompt exceeds the decoder token budget");
+        result.push_back(id);
+    }
+
+    void encode_segment(const std::string& text, std::vector<int32_t>& result,
+                        std::size_t max_tokens) const {
         const auto normalized = normalize_text(text);
         if (mIsSentencePiece) {
-            encode_sentencepiece(normalized, result);
+            encode_sentencepiece(normalized, result, max_tokens);
         } else if (mIsMetaspace) {
-            encode_metaspace(normalized, result);
+            encode_metaspace(normalized, result, max_tokens);
         } else {
-            encode_bytelevel(normalized, result);
+            encode_bytelevel(normalized, result, max_tokens);
         }
     }
 
-    std::vector<int32_t> encode(const std::string& text) const override {
+    std::vector<int32_t> encode(const std::string& text, std::size_t max_tokens) const override {
         std::vector<int32_t> result;
         if (text.empty())
             return result;
 
         if (mAddSpecialTokens) {
             for (int32_t bos_id : mPostBosIds)
-                result.push_back(bos_id);
+                append_id(result, bos_id, max_tokens);
         }
 
         auto segments = split_added_tokens(text);
         for (const auto& seg : segments) {
             if (seg.added_id >= 0)
-                result.push_back(seg.added_id);
+                append_id(result, seg.added_id, max_tokens);
             else
-                encode_segment(seg.text, result);
+                encode_segment(seg.text, result, max_tokens);
         }
 
         if (mAddSpecialTokens) {
             for (int32_t eos_id : mPostEosIds)
-                result.push_back(eos_id);
+                append_id(result, eos_id, max_tokens);
         }
 
         return result;
@@ -672,6 +684,24 @@ class BpeTokenizer final : public ITokenizer {
     BpeTokenizer() = default;
 
     enum class DecoderType { kByteLevel, kMetaspace, kSequence };
+
+    // A complete byte-level vocabulary emits every source byte, even after merging.
+    // Other tokenizer formats can drop bytes, so count their emitted tokens directly.
+    std::size_t source_width_bound() const {
+        if (!mUsePreTokenizer || mPreTokenizerVariant != pretok::Variant::kQwen3 ||
+            mIsSentencePiece || mIsMetaspace || mNormalizeWhitespace || !mEndOfWordSuffix.empty())
+            return 0;
+        for (const auto& symbol : byte_tables().byte_to_utf8)
+            if (!mTokenToId.count(symbol))
+                return 0;
+        for (const auto& symbol : mSymbols)
+            if (!mTokenToId.count(symbol.first))
+                return 0;
+        std::size_t width = 0;
+        for (const auto& entry : mTokenToId)
+            width = std::max(width, entry.first.size());
+        return width;
+    }
 
     std::string normalize_text(const std::string& text) const {
         if (!mNormalizeLowercase && !mNormalizeWhitespace) {
@@ -750,7 +780,8 @@ class BpeTokenizer final : public ITokenizer {
 
     // Metaspace encode (DeepSeek style): raw UTF-8 char split, BPE merge.
     // Spaces are dropped (not in vocab), Ġ (U+0120) used as separator.
-    void encode_metaspace(const std::string& text, std::vector<int32_t>& result) const {
+    void encode_metaspace(const std::string& text, std::vector<int32_t>& result,
+                          std::size_t max_tokens) const {
         std::vector<std::string> chars;
         const char* cp = text.data();
         const char* ce = cp + text.size();
@@ -766,7 +797,7 @@ class BpeTokenizer final : public ITokenizer {
         for (const auto& token : tokens) {
             auto it = mTokenToId.find(token);
             if (it != mTokenToId.end()) {
-                result.push_back(it->second);
+                append_id(result, it->second, max_tokens);
             }
         }
     }
@@ -791,7 +822,8 @@ class BpeTokenizer final : public ITokenizer {
         return out;
     }
 
-    void encode_sentencepiece(const std::string& text, std::vector<int32_t>& result) const {
+    void encode_sentencepiece(const std::string& text, std::vector<int32_t>& result,
+                              std::size_t max_tokens) const {
         std::string normalized = normalize_sentencepiece(text);
 
         // Split into UTF-8 characters
@@ -814,7 +846,7 @@ class BpeTokenizer final : public ITokenizer {
         for (const auto& token : tokens) {
             auto it = mTokenToId.find(token);
             if (it != mTokenToId.end()) {
-                result.push_back(it->second);
+                append_id(result, it->second, max_tokens);
             }
         }
     }
@@ -837,7 +869,8 @@ class BpeTokenizer final : public ITokenizer {
         return result;
     }
 
-    void encode_bytelevel(const std::string& text, std::vector<int32_t>& result) const {
+    void encode_bytelevel(const std::string& text, std::vector<int32_t>& result,
+                          std::size_t max_tokens) const {
         std::vector<std::string> words;
         if (!mUsePreTokenizer) {
             words = fallback_pre_tokenize(text);
@@ -856,7 +889,7 @@ class BpeTokenizer final : public ITokenizer {
             for (const auto& token : tokens) {
                 auto it = mTokenToId.find(token);
                 if (it != mTokenToId.end()) {
-                    result.push_back(it->second);
+                    append_id(result, it->second, max_tokens);
                 }
             }
         }
@@ -1024,56 +1057,81 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── BPE merge algorithm ───
 
-    struct MergeCandidate {
-        int rank;
-        std::string first;
-        std::string second;
+    using Symbol = std::size_t;
+    static constexpr Symbol missing = std::string::npos;
+
+    struct Rule {
+        std::size_t rank;
+        Symbol result;
     };
 
-    MergeCandidate find_best_merge(const std::vector<std::string>& tokens) const {
-        MergeCandidate best{INT_MAX, "", ""};
-        for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-            auto it =
-                mMergeRank.find(std::make_pair(std::cref(tokens[i]), std::cref(tokens[i + 1])));
-            if (it != mMergeRank.end() && it->second < best.rank) {
-                best = {it->second, tokens[i], tokens[i + 1]};
-            }
-        }
-        return best;
-    }
+    struct Neighbor {
+        Symbol symbol;
+        std::size_t prev, next;
+    };
 
-    static std::vector<std::string> merge_all_pairs(std::vector<std::string> tokens,
-                                                    const std::string& first,
-                                                    const std::string& second) {
-        std::string merged = first + second;
+    // Follow the checkpoint's merge ranks. Apply all occurrences of a pair from
+    // left to right before considering pairs created in that round.
+    std::vector<std::string> apply_merges(std::vector<std::string> tokens) const {
+        if (tokens.size() < 2)
+            return tokens;
+        const auto end = tokens.size();
+        std::vector<Neighbor> nodes;
+        nodes.reserve(end);
+        for (std::size_t i = 0; i < end; ++i) {
+            const auto it = mSymbols.find(tokens[i]);
+            nodes.push_back({it == mSymbols.end() ? missing : it->second, i ? i - 1 : end, i + 1});
+        }
+
+        using Candidate = std::pair<std::size_t, std::size_t>; // rank, left input position
+        std::priority_queue<Candidate, std::vector<Candidate>, std::greater<Candidate>> candidates;
+        const auto rule_at = [&](std::size_t left) -> const Rule* {
+            if (left == end || nodes[left].next == end || nodes[left].symbol == missing)
+                return nullptr;
+            const auto it = mPairRules.find({nodes[left].symbol, nodes[nodes[left].next].symbol});
+            return it == mPairRules.end() ? nullptr : &it->second;
+        };
+        const auto enqueue = [&](std::size_t left) {
+            if (const auto* rule = rule_at(left))
+                candidates.emplace(rule->rank, left);
+        };
+        for (std::size_t i = 0; i + 1 < end; ++i)
+            enqueue(i);
+
+        std::vector<std::size_t> changed;
+        while (!candidates.empty()) {
+            const auto rank = candidates.top().first;
+            changed.clear();
+            do {
+                const auto left = candidates.top().second;
+                candidates.pop();
+                const auto* rule = rule_at(left);
+                if (!rule || rule->rank != rank)
+                    continue; // A neighboring merge invalidated this entry.
+                const auto right = nodes[left].next;
+                const auto after = nodes[right].next;
+                nodes[right].symbol = missing;
+                nodes[left].symbol = rule->result;
+                nodes[left].next = after;
+                if (after != end)
+                    nodes[after].prev = left;
+                changed.push_back(nodes[left].prev);
+                changed.push_back(left);
+            } while (!candidates.empty() && candidates.top().first == rank);
+            for (auto left : changed)
+                enqueue(left);
+        }
+
+        // Each surviving symbol spans consecutive original pieces. Materialize
+        // their strings once, after the integer-pair comparisons have finished.
         std::vector<std::string> result;
-        result.reserve(tokens.size());
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            if (i + 1 < tokens.size() && tokens[i] == first && tokens[i + 1] == second) {
-                result.push_back(merged);
-                ++i; // skip next
-            } else {
-                result.push_back(std::move(tokens[i]));
-            }
+        for (std::size_t i = 0; i < end; i = nodes[i].next) {
+            auto word = std::move(tokens[i]);
+            for (auto j = i + 1; j < nodes[i].next; ++j)
+                word += tokens[j];
+            result.push_back(std::move(word));
         }
         return result;
-    }
-
-    // Optimized: merge ALL occurrences of the best pair per pass.
-    std::vector<std::string> apply_merges(std::vector<std::string> tokens) const {
-        if (tokens.size() <= 1)
-            return tokens;
-
-        while (true) {
-            auto best = find_best_merge(tokens);
-            if (best.rank == INT_MAX)
-                break;
-            tokens = merge_all_pairs(std::move(tokens), best.first, best.second);
-            if (tokens.size() <= 1)
-                break;
-        }
-
-        return tokens;
     }
 
     // ─── JSON parsing helpers ───
@@ -1101,7 +1159,10 @@ class BpeTokenizer final : public ITokenizer {
             throw std::runtime_error("Invalid tokenizer.json: missing model.merges");
 
         auto& merges_arr = j["model"]["merges"];
-        mMergeRank.reserve(merges_arr.size());
+        mPairRules.reserve(merges_arr.size());
+        const auto intern = [this](const std::string& text) {
+            return mSymbols.try_emplace(text, mSymbols.size()).first->second;
+        };
 
         for (size_t i = 0; i < merges_arr.size(); ++i) {
             std::string first, second;
@@ -1123,8 +1184,9 @@ class BpeTokenizer final : public ITokenizer {
                 continue;
             }
 
-            auto pair = std::make_pair(std::move(first), std::move(second));
-            mMergeRank[pair] = static_cast<int>(i);
+            const auto left = intern(first);
+            const auto right = intern(second);
+            mPairRules[{left, right}] = {i, intern(first + second)};
         }
     }
 
@@ -1503,18 +1565,20 @@ class BpeTokenizer final : public ITokenizer {
 
     // ─── Data members ───
 
+    std::size_t mMaxInputBytesPerToken{};
     std::vector<std::string> mVocab;
     std::unordered_map<std::string, int32_t> mTokenToId;
 
     struct PairHash {
-        size_t operator()(const std::pair<std::string, std::string>& p) const {
-            size_t h1 = std::hash<std::string>{}(p.first);
-            size_t h2 = std::hash<std::string>{}(p.second);
+        size_t operator()(const std::pair<Symbol, Symbol>& p) const {
+            size_t h1 = p.first;
+            size_t h2 = p.second;
             return h1 ^ (h2 * 0x9e3779b97f4a7c15ULL + 0x9e3779b9 + (h1 << 6) + (h1 >> 2));
         }
     };
 
-    std::unordered_map<std::pair<std::string, std::string>, int, PairHash> mMergeRank;
+    std::unordered_map<std::string, Symbol> mSymbols;
+    std::unordered_map<std::pair<Symbol, Symbol>, Rule, PairHash> mPairRules;
 
     std::unordered_map<std::string, int32_t> mSpecialTokens;
     std::unordered_set<int32_t> mSpecialIds; // O(1) lookup in decode()
