@@ -169,6 +169,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("vit does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("vit does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("vit does not support max_prefill_tokens")
     if request.max_sequence_length is not None and int(request.max_sequence_length) != 1:
         # The sequence is the patch grid plus the class token; it follows from
         # the image size and is not a free parameter.

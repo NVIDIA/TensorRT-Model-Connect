@@ -75,6 +75,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             "qwen2_audio builds the checkpoint's own weights; quantization is not supported")
     if request.dynamic_kv_cache:
         raise NotImplementedError("qwen2_audio does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("qwen2_audio does not support max_prefill_tokens")
     unsupported = {
         "image_height": request.image_height is not None,
         "image_width": request.image_width is not None,
