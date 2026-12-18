@@ -29,4 +29,23 @@ if(TRTMC_BUILD_TESTS)
   target_link_libraries(test_jamba_task_binding PRIVATE trtmc_model_jamba trtmc_core)
   add_test(NAME jamba_task_binding COMMAND test_jamba_task_binding)
   set_tests_properties(jamba_task_binding PROPERTIES LABELS cpu)
+
+  add_library(jamba_test_backend SHARED ../tests/cpp/test_backend.cpp)
+  target_link_libraries(jamba_test_backend PRIVATE trtmc_core)
+  add_custom_target(test_jamba_sdk_admission DEPENDS
+    trtmc_model_jamba test_jamba_sdk_cpp jamba_test_backend)
+  set(_jamba_admission_driver ${PROJECT_SOURCE_DIR}/families/jamba/tests/cpp/test_jamba_sdk_admission)
+  add_test(NAME jamba_sdk_admission
+    COMMAND ${_jamba_admission_driver} sdk
+      $<TARGET_FILE:trtmc_model_jamba> $<TARGET_FILE:jamba_test_backend> $<TARGET_FILE:test_jamba_sdk_cpp>)
+  set_tests_properties(jamba_sdk_admission PROPERTIES
+    LABELS cpu ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/core/builder")
+  if(TRTMC_BUILD_SERVER)
+    add_dependencies(test_jamba_sdk_admission trtmc-server)
+    add_test(NAME jamba_worker_defaults
+      COMMAND ${_jamba_admission_driver} worker
+        $<TARGET_FILE:trtmc_model_jamba> $<TARGET_FILE:jamba_test_backend> $<TARGET_FILE:trtmc-server>)
+    set_tests_properties(jamba_worker_defaults PROPERTIES
+      LABELS cpu ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/core/builder")
+  endif()
 endif()

@@ -64,3 +64,10 @@ def test_unsupported_profiles_fail_before_weights(tmp_path):
                    {"max_batch_size": 2}, {"dynamic_kv_cache": True}, {"quantization": "fp8"}):
         with pytest.raises((ValueError, NotImplementedError)):
             build(replace(request, **update), None)
+
+
+def test_single_slot_cannot_hold_a_prefix_and_continuation(tmp_path):
+    request = BuildRequest(tmp_path, tmp_path / "out.bundle", "jamba", "text_continuation", "fp32",
+                           max_sequence_length=1)
+    with pytest.raises(ValueError, match="at least two sequence slots"):
+        build(request, None)
