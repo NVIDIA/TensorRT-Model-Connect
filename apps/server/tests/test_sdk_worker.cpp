@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <sstream>
@@ -403,6 +404,34 @@ void test_vision_task(const std::filesystem::path& root, const trtmc::LoadOption
                      {"config", {{"suffix", "tail"}}}};
     auto invalid = valid;
     invalid["config"]["unknown"] = 1;
+    const auto small = root / "server-sdk-wrong-size.png";
+    trtmc::cli::io::save_png(small.string(), std::vector<float>(4 * 3, 0.0F), 1, 4);
+    auto wrong = valid;
+    wrong["image_path"] = small.string();
+    if (primary == "vision_language_generation") {
+        wrong["config"]["fixed_image_width"] = 1;
+        // Keep the IDAT chunk header for the size probe, but no compressed pixels.
+        std::ifstream png(small, std::ios::binary);
+        const std::string contents(std::istreambuf_iterator<char>(png), {});
+        const auto data = contents.find("IDAT");
+        require(data != std::string::npos, "generated PNG contains a data chunk");
+        png.close();
+        std::filesystem::resize_file(small, data + 4);
+    }
+    const auto shape = invoke(bundle, options, {wrong, valid});
+    std::filesystem::remove(small);
+    require(shape.status == 0 && shape.messages.size() == 3 &&
+                shape.messages[2].at("result").at("image_width") == 8,
+            "a valid image still succeeds after a different size");
+    if (primary == "vision_language_generation") {
+        require(shape.messages[1].at("error").at("type") == "invalid_request_error" &&
+                    shape.messages[1].at("error").at("message") ==
+                        "image dimensions do not match the model profile",
+                "fixed geometry is checked before the SDK call and cannot be overridden");
+    } else {
+        require(shape.messages[1].at("result").at("image_width") == 1,
+                "a Task without fixed dimensions still accepts variable-size inputs");
+    }
     const auto run = invoke(bundle, options, {invalid, valid});
     std::filesystem::remove(path);
     require(run.status == 0 && run.messages.size() == 3 &&
