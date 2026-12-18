@@ -42,7 +42,12 @@ def test_native_kernels_discovers_cli_prefix(tmp_path, monkeypatch):
     monkeypatch.setattr(native_kernels, "cmake_prefixes", lambda: [])
     monkeypatch.setattr(native_kernels.byok, "__file__", str(tmp_path / "pkg" / "byok.py"))
     monkeypatch.setattr(native_kernels.shutil, "which", lambda _name: str(cli))
-    monkeypatch.setattr(native_kernels.sysconfig, "get_path", lambda _name: None)
+    orig_get_path = native_kernels.sysconfig.get_path
+    monkeypatch.setattr(
+        native_kernels.sysconfig,
+        "get_path",
+        lambda name, *args, **kwargs: None if name == "platlib" else orig_get_path(name, *args, **kwargs),
+    )
 
     got_family, got_bridge = native_kernels._resolve_libraries()
     assert got_family == family_lib
