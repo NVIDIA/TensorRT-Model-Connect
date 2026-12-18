@@ -89,11 +89,11 @@ class FixedTimestepEmbedding(nn.Module):
 
 
 def preserve_bf16_elementwise_rounding(path):
-    """Retain the joint graph's separate PyTorch BF16 arithmetic boundaries."""
+    """Retain separate PyTorch BF16 arithmetic boundaries in exported graphs."""
     import onnx
     from onnx import TensorProto, helper
 
-    # The joint weights stay in their external files. Shape inference only
+    # The weights stay in their external files. Shape inference only
     # supplies the tensor types needed to select the BF16 arithmetic.
     model = onnx.load(path, load_external_data=False)
     typed = onnx.shape_inference.infer_shapes(model)

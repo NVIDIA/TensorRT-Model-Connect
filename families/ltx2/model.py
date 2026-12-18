@@ -225,6 +225,7 @@ def build(request, writer):
     )
     module = TextGraph(model.model.language_model)
     del model
+    # Gemma rounds each BF16 rotary product before adding them.
     _write_engine(
         writer,
         "text.plan",
@@ -233,6 +234,7 @@ def build(request, writer):
         ["input_ids", "attention_mask"],
         ["prompt_embeds"],
         request.verbose,
+        round_bf16_elementwise=True,
     )
     del module
     gc.collect()
