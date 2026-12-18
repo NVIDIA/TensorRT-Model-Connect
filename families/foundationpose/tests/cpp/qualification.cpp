@@ -161,6 +161,7 @@ int run_qualification(int argc, char** argv) {
         const std::string suffix =
             (stage == trtmc::PoseCropStage::kRefinement ? "refinement-" : "scoring-") +
             std::to_string(iteration) + ".f32";
+        write_floats(std::filesystem::path(output_dir) / ("query_poses." + suffix), poses);
         write_floats(std::filesystem::path(output_dir) / ("rendered_features." + suffix),
                      batch.rendered_features);
         write_floats(std::filesystem::path(output_dir) / ("observed_features." + suffix),
@@ -197,6 +198,16 @@ int run_qualification(int argc, char** argv) {
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
                 .count());
     }
+    // Capture one stateful update independently through the original family interface.
+    auto update = tracking;
+    update.candidate_poses.clear();
+    update.use_tracked_pose = true;
+    const auto tracked = pipeline->estimate_pose_hypotheses(update);
+    write_floats(std::filesystem::path(output_dir) / "tracking_rendered.f32",
+                 tracking_crops.rendered_features);
+    write_floats(std::filesystem::path(output_dir) / "tracking_observed.f32",
+                 tracking_crops.observed_features);
+    write_floats(std::filesystem::path(output_dir) / "tracking_result.f32", tracked.refined_poses);
     const double p50 = percentile(timings, 0.50);
     const double p95 = percentile(timings, 0.95);
     const double minimum = *std::min_element(timings.begin(), timings.end());

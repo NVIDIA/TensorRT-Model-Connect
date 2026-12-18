@@ -20,7 +20,7 @@ from .official_reference import run as run_reference
 
 
 FAMILY = "foundationpose"
-TASK = "pose_hypothesis_refinement"
+TASK = "pose_hypotheses_crops_to_refined_poses"
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -91,7 +91,7 @@ def pytest_generate_tests(metafunc) -> None:
 
 def _required_path(value: str | None, label: str) -> Path:
     assert value, f"selected {FAMILY} E2E requires {label}"
-    path = Path(value)
+    path = Path(value).resolve()
     assert path.exists(), f"selected {FAMILY} E2E {label} does not exist: {path}"
     return path
 
@@ -110,22 +110,31 @@ def _model_dir(manifest: dict) -> Path:
     return model_dir
 
 
-def _runtime() -> tuple[Path, Path]:
+def _runtime() -> tuple[Path, Path, Path, Path]:
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
     native_build = _required_path(
         os.environ.get("TRTMC_NATIVE_BUILD_DIR"), "TRTMC_NATIVE_BUILD_DIR"
     )
     qualification = native_build / "families/foundationpose/foundationpose_qualification"
-    assert qualification.is_file(), (
-        f"missing FoundationPose qualification executable: {qualification}"
-    )
+    sdk = qualification.with_name("foundationpose_sdk_checkpoint")
+    explicit = os.environ.get("TRTMC_BINARY")
+    cli = Path(explicit).resolve() if explicit else runtime_root / "trtmc"
+    if not explicit and not cli.is_file():
+        cli = native_build / "trtmc"
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        targets = ["foundationpose_qualification"]
+        if cli == native_build / "trtmc":
+            targets.append("trtmc")
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True)
+    for path in (qualification, sdk, cli):
+        assert path.is_file() and os.access(path, os.X_OK), f"missing FoundationPose executable: {path}"
     assert (runtime_root / "libtrtmc_core.so").is_file()
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / "libtrtmc_model_foundationpose.so").is_file()
     import torch
 
     assert torch.cuda.is_available(), "selected FoundationPose E2E requires CUDA"
-    return qualification, runtime_root
+    return qualification, sdk, cli, runtime_root
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -260,13 +269,23 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
-    qualification, runtime_root = _runtime()
+    qualification, sdk, cli, runtime_root = _runtime()
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
     native_dir = tmp_path / "native"
     with evidence_stage("native"):
         actual = _native(qualification, runtime_root, bundle, case, native_dir)
+    inspected = json.loads(subprocess.check_output([str(cli), "inspect", str(bundle)], text=True))
+    assert inspected["family"] == FAMILY and inspected["task"] == TASK
+    shared = subprocess.run(
+        [str(sdk), str(bundle), str(runtime_root), str(native_dir), str(case["num_hypotheses"]),
+         str(case["refinement_iterations"]), str(case["mesh_diameter"])],
+        check=True, capture_output=True, text=True, timeout=int(case.get("runtime_timeout_s", 600)),
+    )
+    tested = shared.stdout.splitlines()
+    assert tested == [TASK, *case["tested_tasks"]]
+    record_evidence("public_sdk", {"tested_tasks": tested, "inspected_task": inspected["task"]})
     record_evidence("native", actual)
     with evidence_stage("reference"):
         expected = run_reference(
