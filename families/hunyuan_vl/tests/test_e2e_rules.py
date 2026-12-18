@@ -156,3 +156,12 @@ def test_a_printed_answer_must_be_stated_by_both_outputs():
 def test_native_text_that_does_not_decode_its_tokens_is_reported():
     actual = [{"text": "ab", "token_ids": [1, 2]}, {"text": "a?", "token_ids": [1, 2]}]
     assert e2e._native_text_mismatches(actual, lambda ids: "ab") == [1]
+
+
+def test_fp8_bundle_may_depart_only_at_a_near_tie():
+    limits = {"fp8_departure_max_logit_gap": 2.0}
+    assert e2e._fp8_verdict([1, 2], [1, 2], None, limits)["passed"]
+    assert e2e._fp8_verdict([1, 3], [1, 2], _gap(1.5), limits)["passed"]
+    assert not e2e._fp8_verdict([1, 3], [1, 2], _gap(2.5), limits)["passed"]
+    # A shorter output with no differing token has no logit to compare.
+    assert not e2e._fp8_verdict([1], [1, 2], {"index": 1, "logit_gap": None}, limits)["passed"]
