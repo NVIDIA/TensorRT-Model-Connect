@@ -45,6 +45,8 @@ class AudioFixture final : public IModel,
                            public IBatchTextAudioTokenHistoryToAudio,
                            public ITextToSpeech,
                            public IAudioCodebookTokensToAudio,
+                           public IAudioToCodecTokens,
+                           public ICodecTokensToAudio,
                            public ISpeechTranscription,
                            public ISpeechTranslation,
                            public IAudioLanguageIdentification,
@@ -77,6 +79,12 @@ class AudioFixture final : public IModel,
             return {bind<IBatchTextToAudio>(*this, fields_for(IBatchTextToAudio::kTask))};
         if (mode_ == "batch_speech_only")
             return {bind<IBatchTextToSpeech>(*this, fields_for(IBatchTextToSpeech::kTask))};
+        if (mode_ == IAudioToCodecTokens::kTask || mode_ == "bad_codec_packet" ||
+            mode_ == "bad_codec_pcm") {
+            static const ConfigField fields[] = {
+                {"num_codebooks", ConfigKind::I64, int64_t{0}, "Codebook count"}};
+            return {bind<IAudioToCodecTokens>(*this, fields), bind<ICodecTokensToAudio>(*this)};
+        }
         if (mode_ == "codec_only")
             return {bind<IAudioCodebookTokensToAudio>(*this)};
         return {
@@ -205,6 +213,47 @@ class AudioFixture final : public IModel,
                           static_cast<float>(options.speaker) / 10, lang == "en" ? 0.1F : 0.2F,
                           options.normalize ? 0.25F : 0.0F},
                          options);
+    }
+    CodecTokenPacket run(const AudioToCodecTokensRequest& r, ConfigView config) override {
+        const auto& a = r.audio;
+        for (const auto& field : config) {
+            auto count = std::get<int64_t>(field.value);
+            if (count != 0 && count != a.channels)
+                throw ConfigError("fixture uses one codebook per channel");
+        }
+        CodecTokenPacket packet;
+        packet.codec_id = "fixture-codec-v1";
+        packet.audio_frames = a.samples.size() / a.channels;
+        packet.frames = packet.audio_frames / 2 + packet.audio_frames % 2;
+        packet.codebooks = packet.channels = a.channels;
+        packet.sample_rate = a.sample_rate.value_or(24000);
+        for (std::uint32_t channel = 0; channel < a.channels; ++channel) {
+            for (std::uint64_t frame = 0; frame < packet.frames; ++frame) {
+                const float x = a.samples[2 * frame * a.channels + channel];
+                if (!std::isfinite(x) || x < -1 || x > 1)
+                    throw std::invalid_argument("fixture PCM is outside [-1,1]");
+                packet.tokens.push_back(static_cast<std::int32_t>(std::lround(x * 1024)));
+            }
+        }
+        if (mode_ == "bad_codec_packet")
+            ++packet.audio_frames;
+        return packet;
+    }
+    AudioResult run(const CodecTokensToAudioRequest& r, ConfigView) override {
+        const auto& p = r.packet;
+        if (p.codec_id != "fixture-codec-v1" || p.codes.codebooks != p.channels ||
+            p.codes.frames != p.audio_frames / 2 + p.audio_frames % 2)
+            throw std::invalid_argument("incompatible fixture codec packet");
+        AudioResult audio;
+        audio.sample_rate = p.sample_rate;
+        audio.channels = p.channels;
+        for (uint64_t i = 0; i < p.audio_frames; ++i)
+            for (uint32_t channel = 0; channel < p.channels; ++channel)
+                audio.samples.push_back(
+                    static_cast<float>(p.codes.tokens[channel * p.codes.frames + i / 2]) / 1024);
+        if (mode_ == "bad_codec_pcm")
+            audio.samples.pop_back();
+        return audio;
     }
     AudioResult run(const AudioCodebookTokensToAudioRequest& input, ConfigView config) override {
         validate_config({}, config);
