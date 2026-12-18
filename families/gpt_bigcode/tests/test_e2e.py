@@ -159,6 +159,7 @@ def _bundle(bundles: dict, manifest: dict, model_dir: Path) -> Path:
             precision=manifest["precision"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
             max_sequence_length=manifest["max_sequence_length"],
+            quantization=manifest.get("quantization"),
         )
     )
     assert bundle.is_file() and bundle.stat().st_size > 0, bundle

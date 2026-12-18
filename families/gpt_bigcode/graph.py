@@ -30,6 +30,7 @@ import numpy as np
 import tensorrt as trt
 
 from .config import GPTBigCodeConfig
+from .quantization import quantize_fp8_weight
 from .weights import LayerWeights, GPTBigCodeWeights
 
 # Tactic-selection points; any length up to the capacity is valid.
@@ -48,13 +49,21 @@ _WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float
 class _Network:
     """Network-building helpers; keeps every host constant alive until serialization.
 
-    Floating-point constants are stored in the graph precision (``work``).
+    Floating-point constants are stored in the graph precision (``work``); ``fp8_scales``
+    maps ``h.N.<projection>`` to the static FP8 input scale of that projection.
     """
 
-    def __init__(self, network: trt.INetworkDefinition, precision: str = "fp32") -> None:
+    def __init__(
+        self,
+        network: trt.INetworkDefinition,
+        precision: str = "fp32",
+        fp8_scales: dict[str, float] | None = None,
+    ) -> None:
         self.network = network
         self._arrays: list[np.ndarray] = []
         self.dtype, self.work = _WORK_TYPES[precision]
+        self.fp8_scales = fp8_scales or {}
+        self._quantized: dict[tuple[str, float], trt.ITensor] = {}
 
     def constant(self, values: np.ndarray, shape: tuple[int, ...] | None = None) -> trt.ITensor:
         array = np.asarray(values)
@@ -94,10 +103,39 @@ class _Network:
         layer.reshape_dims = dims
         return layer.get_output(0)
 
-    def linear(self, tensor: trt.ITensor, weight: np.ndarray, bias: np.ndarray) -> trt.ITensor:
-        """Hugging Face Linear with an [out, in] weight."""
+    def linear(
+        self, tensor: trt.ITensor, weight: np.ndarray, bias: np.ndarray, name: str = ""
+    ) -> trt.ITensor:
+        """Hugging Face Linear with an [out, in] weight.
+
+        A projection with an FP8 input scale runs as W8A8: its input goes through
+        Quantize -> Dequantize and its weight is stored as FP8 with one scale per output
+        row (see ``quantization.py``).
+        """
+        scale = self.fp8_scales.get(name)
+        if scale is None:
+            weight_tensor = self.constant(weight)
+        else:
+            key = (tensor.name, scale)
+            if key not in self._quantized:
+                value = self.constant_fp32(np.array([scale], dtype=np.float32))
+                quantized = self.network.add_quantize(tensor, value, trt.DataType.FP8)
+                self._quantized[key] = self.network.add_dequantize(
+                    quantized.get_output(0), value, self.work
+                ).get_output(0)
+            tensor = self._quantized[key]
+            packed, row_scale = quantize_fp8_weight(weight)
+            self._arrays.append(packed)
+            stored = self.network.add_constant(
+                packed.shape, trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
+            ).get_output(0)
+            dequantize = self.network.add_dequantize(
+                stored, self.constant_fp32(row_scale), self.work
+            )
+            dequantize.axis = 0
+            weight_tensor = dequantize.get_output(0)
         product = self.network.add_matrix_multiply(
-            tensor, trt.MatrixOperation.NONE, self.constant(weight), trt.MatrixOperation.TRANSPOSE
+            tensor, trt.MatrixOperation.NONE, weight_tensor, trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
         return self.add(product, self.constant(bias, (1, -1)))
 
@@ -241,13 +279,16 @@ def _block(
     hidden: trt.ITensor,
     caches: tuple[trt.ITensor, trt.ITensor],
     io: dict,
+    index: int,
 ) -> tuple[trt.ITensor, trt.ITensor, trt.ITensor]:
     embd, heads, head_dim = config.n_embd, config.n_head, config.head_dim
     eps = config.layer_norm_epsilon
     attn_input = net.layer_norm(hidden, layer.ln_1_weight, layer.ln_1_bias, eps)
+    prefix = f"h.{index}"
     # Attention runs in float32, the type of the cache, in every precision; the
     # projection is cast once, before the query, key and value are split off.
-    qkv = net.cast(net.linear(attn_input, layer.attn_weight, layer.attn_bias), trt.float32)
+    qkv = net.linear(attn_input, layer.attn_weight, layer.attn_bias, prefix + ".attn.c_attn")
+    qkv = net.cast(qkv, trt.float32)
     query = _rows_to_heads(net, _columns(net, qkv, 0, embd), heads, head_dim)
     key = _rows_to_heads(net, _columns(net, qkv, embd, head_dim), 1, head_dim)
     value = _rows_to_heads(net, _columns(net, qkv, embd + head_dim, head_dim), 1, head_dim)
@@ -263,12 +304,15 @@ def _block(
     # fp16 products and softmax gave wrong logits in the same graph of openai_gpt.
     context = net.cast(_attention(net, config, query, active[0], active[1], io["masks"]), net.work)
     attended = net.linear(
-        _heads_to_rows(net, context, embd), layer.attn_proj_weight, layer.attn_proj_bias
+        _heads_to_rows(net, context, embd),
+        layer.attn_proj_weight,
+        layer.attn_proj_bias,
+        prefix + ".attn.c_proj",
     )
     residual = net.add(hidden, attended)
     normed = net.layer_norm(residual, layer.ln_2_weight, layer.ln_2_bias, eps)
-    inner = _gelu_new(net, net.linear(normed, layer.fc_weight, layer.fc_bias))
-    mlp = net.linear(inner, layer.mlp_proj_weight, layer.mlp_proj_bias)
+    inner = _gelu_new(net, net.linear(normed, layer.fc_weight, layer.fc_bias, prefix + ".mlp.c_fc"))
+    mlp = net.linear(inner, layer.mlp_proj_weight, layer.mlp_proj_bias, prefix + ".mlp.c_proj")
     hidden = net.add(residual, mlp)
     return hidden, updates[0], updates[1]
 
@@ -290,15 +334,19 @@ def build_engine(
     max_cache_length: int,
     verbose: bool,
     precision: str = "fp32",
+    fp8_scales: dict[str, float] | None = None,
 ) -> bytes:
     """Serialize the prefill / decode engine for a cache of ``max_cache_length`` rows.
 
     ``precision`` is the graph precision; the cache, attention and logits stay float32.
+    ``fp8_scales`` (fp16 only) selects the FP8 W8A8 projections.
     """
     if not 1 <= max_cache_length <= config.n_positions:
         raise ValueError("GPTBigCode cache capacity must be within n_positions")
     if precision not in _WORK_TYPES:
         raise ValueError(f"GPTBigCode graph precision must be fp32 or fp16, got {precision}")
+    if fp8_scales and precision != "fp16":
+        raise ValueError("GPTBigCode FP8 quantization requires precision fp16")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -306,7 +354,10 @@ def build_engine(
     builder_config.builder_optimization_level = 3
     # The checkpoint and the reference are float32; TF32 would round every matrix product.
     builder_config.clear_flag(trt.BuilderFlag.TF32)
-    net = _Network(network, precision)
+    if fp8_scales:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        builder_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    net = _Network(network, precision, fp8_scales)
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
@@ -344,8 +395,8 @@ def build_engine(
         network.add_gather(net.constant(weights.positions_embed), position_id, 0).get_output(0),
     )
     presents = []
-    for layer, layer_caches in zip(weights.layers, caches):
-        hidden, present_k, present_v = _block(net, config, layer, hidden, layer_caches, io)
+    for index, (layer, layer_caches) in enumerate(zip(weights.layers, caches)):
+        hidden, present_k, present_v = _block(net, config, layer, hidden, layer_caches, io, index)
         presents.append((present_k, present_v))
     last = net.layer_norm(
         _last_row(net, hidden, config.n_embd),
