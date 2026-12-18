@@ -8,6 +8,7 @@
 #include "families/mistral/runtime/edge_llm/adapter.h"
 #endif
 #include "families/mistral/runtime/kv_cache.h"
+#include "families/mistral/runtime/metadata.h"
 #include "families/mistral/runtime/pipeline.h"
 #include "families/mistral/runtime/plugin_helpers.h"
 #include "families/mistral/runtime/tensor_names.h"
@@ -68,23 +69,24 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         throw std::runtime_error("mistral runtime.json has an unexpected field set");
 
     RuntimeConfig config{
-        require_value<std::int32_t>(json, "hidden_size"),
-        require_value<std::int32_t>(json, "num_hidden_layers"),
-        require_value<std::int32_t>(json, "num_attention_heads"),
-        require_value<std::int32_t>(json, "num_key_value_heads"),
-        require_value<std::int32_t>(json, "head_dim"),
-        require_value<std::int32_t>(json, "vocab_size"),
-        require_value<std::int32_t>(json, "bos_token_id"),
-        require_value<std::int32_t>(json, "eos_token_id"),
-        require_value<std::int32_t>(json, "pad_token_id"),
-        require_value<std::int32_t>(json, "max_cache_length"),
+        metadata_int32(json, "hidden_size"),
+        metadata_int32(json, "num_hidden_layers"),
+        metadata_int32(json, "num_attention_heads"),
+        metadata_int32(json, "num_key_value_heads"),
+        metadata_int32(json, "head_dim"),
+        metadata_int32(json, "vocab_size"),
+        metadata_int32(json, "bos_token_id"),
+        metadata_int32(json, "eos_token_id"),
+        metadata_int32(json, "pad_token_id"),
+        metadata_int32(json, "max_cache_length"),
         require_value<std::string>(json, "precision"),
         require_value<std::string>(json, "decoder_engine_layout"),
     };
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 || config.vocab_size <= 0 ||
-        config.max_cache_length <= 0 ||
-        config.num_key_value_heads * config.head_dim > config.hidden_size) {
+        config.max_cache_length <= 0 || config.max_cache_length > INT32_MAX / 2 ||
+        static_cast<std::int64_t>(config.num_key_value_heads) * config.head_dim >
+            config.hidden_size) {
         throw std::runtime_error("mistral runtime.json contains invalid dimensions");
     }
     if (config.precision != "fp16" && config.precision != "bf16" && config.precision != "fp32") {
@@ -178,6 +180,7 @@ ITask* create(const FamilyContext& context) {
         throw std::runtime_error("mistral failed to create KV cache");
 
     MistralTextGenConfig text_config;
+    text_config.primary_task = context.reader.info().task;
     text_config.vocab_size = config.vocab_size;
     text_config.id_bos = config.bos_token_id;
     text_config.id_eos = config.eos_token_id;
@@ -194,6 +197,10 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::mistral
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != "text_generation" &&
+        context.reader.info().task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument(
+            "Mistral requires text_continuation or its legacy generation alias");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("mistral does not support --kv-cache-size");
     return trtmc::mistral::create(context);

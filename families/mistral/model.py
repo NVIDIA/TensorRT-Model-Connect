@@ -109,8 +109,8 @@ def build(request: "MistralBuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "text_generation":
-        raise ValueError("mistral supports only task=text_generation")
+    if request.task not in {"text_generation", "text_continuation"}:
+        raise ValueError("Mistral requires text_continuation or the legacy text_generation alias")
 
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
