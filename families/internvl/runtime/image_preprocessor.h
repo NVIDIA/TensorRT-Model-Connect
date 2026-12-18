@@ -6,6 +6,7 @@
 #pragma once
 
 #include "families/internvl/runtime/decoded_image.h"
+#include "trtmc/runtime/span.h"
 
 #include <cstdint>
 #include <string>
@@ -64,6 +65,11 @@ struct InternVlPreprocessedImage {
 InternVlPreprocessedImage
 internvl_preprocess_decoded_image(const runtime::adapters::io::DecodedImage& image,
                                   const InternVlPreprocessConfig& config);
+
+// Borrowed tightly packed RGB8. The caller retains the buffer until preprocessing completes.
+InternVlPreprocessedImage internvl_preprocess_rgb(Span<const uint8_t> pixels, int32_t height,
+                                                  int32_t width,
+                                                  const InternVlPreprocessConfig& config);
 
 // Format a VL prompt with image pad tokens from the template.
 // Replaces {image_pads} and {prompt} in vl_prompt_template.

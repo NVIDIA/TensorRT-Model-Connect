@@ -268,6 +268,32 @@ def int4_plugin_version(request, config: dict, target: dict, weight_format: str,
     return version
 
 
+def sequence_limit(request, maximum: int, modern: bool) -> int:
+    limit = request.max_sequence_length
+    if limit is None:
+        default = 256 if request.task == "text_continuation" else (4096 if modern else 384)
+        limit = min(maximum, default)
+    if type(limit) is not int or not 2 < limit <= maximum:
+        raise ValueError("Invalid InternVL Edge sequence capacity")
+    return limit
+
+
+def _minimum_visual_input(source: Path, visual_tokens: int) -> int:
+    """Count the Edge system and user turns before replacing the single image marker."""
+    from tokenizers import Tokenizer
+
+    tokenizer = Tokenizer.from_file(str(source / "tokenizer.json"))
+    prompt = (
+        "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+        "<|im_start|>user\n<IMG_CONTEXT>\n<|im_end|>\n<|im_start|>assistant\n"
+    )
+    ids = tokenizer.encode(prompt, add_special_tokens=False).ids
+    if ids.count(tokenizer.token_to_id("<IMG_CONTEXT>")) != 1:
+        raise ValueError("InternVL Edge requires a single image placeholder")
+    # One placeholder becomes <img>, the tile tokens, and </img>.
+    return len(ids) + visual_tokens + 1
+
+
 def _visual_profile(source: Path, limit: int, modern: bool) -> tuple[int, int, int]:
     """Return min, aggregate max, and per-image max in *visual tokens*.
 
@@ -281,7 +307,7 @@ def _visual_profile(source: Path, limit: int, modern: bool) -> tuple[int, int, i
     path = source / "preprocessor_config.json"
     processor = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     low, high = processor.get("min_patches", 1), processor.get("max_patches", 12)
-    if type(low) is not int or type(high) is not int or not 1 <= low <= high:
+    if type(low) is not int or type(high) is not int or not 1 <= low <= high <= 12:
         raise ValueError("Invalid InternVL processor tile bounds")
     minimum = (low + int(low > 1)) * 256
     per_image = (high + int(high > 1)) * 256
@@ -339,9 +365,7 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path) -> 
         (onnx_flow or modern) and list(checkpoint_input.glob("pytorch_model*.bin"))
     ):
         raise ValueError("Edge builder requires supported checkpoint weights")
-    limit = request.max_sequence_length or min(config["max_position_embeddings"], 256)
-    if type(limit) is not int or limit <= 1 or limit > config["max_position_embeddings"]:
-        raise ValueError("Invalid InternVL Edge sequence capacity")
+    limit = sequence_limit(request, config["max_position_embeddings"], modern)
     tokenizer = json.loads((checkpoint_input / "tokenizer.json").read_text(encoding="utf-8"))
     tokenizer_config = json.loads(
         (checkpoint_input / "tokenizer_config.json").read_text(encoding="utf-8")
@@ -354,6 +378,11 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path) -> 
     min_image_tokens, max_image_tokens, per_image_tokens = _visual_profile(
         checkpoint_input, limit, modern
     )
+    # The plain Edge decoder reserves one additional KV row for its next step.
+    if request.task == "images_text_to_text":
+        minimum = _minimum_visual_input(checkpoint_input, min_image_tokens)
+        if minimum + 2 > limit:
+            raise ValueError("InternVL Edge needs a framed image, an output token and a spare KV row")
     engine = staging / "edge_llm/engine"
     if onnx_flow:
         onnx = staging / "onnx"
