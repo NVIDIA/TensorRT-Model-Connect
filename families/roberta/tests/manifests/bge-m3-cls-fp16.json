@@ -1,0 +1,23 @@
+{
+  "name": "bge-m3-cls-fp16",
+  "hf_id": "BAAI/bge-m3",
+  "hf_revision": "5617a9f61b028005a4858fdac845db406aefb181",
+  "bundle": "bge-m3-cls-fp16.bundle",
+  "family": "roberta",
+  "task": "encoding",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "testcases": [
+    {
+      "name": "bge-m3-cls-fp16-en",
+      "prompt": "What is the capital of France?",
+      "reference_precision": "fp32"
+    },
+    {
+      "name": "bge-m3-cls-fp16-zh",
+      "prompt": "法国的首都是巴黎。",
+      "reference_precision": "fp32"
+    }
+  ]
+}

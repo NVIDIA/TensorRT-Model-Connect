@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,3 +43,23 @@ def test_tokenizer_model_type_must_match_its_vocab_schema(tmp_path) -> None:
     )
     with pytest.raises(ValueError, match="does not match"):
         _native_tokenizer_json(tmp_path)
+
+
+def test_legacy_metaspace_uses_configured_tokenizer_backend(tmp_path, monkeypatch) -> None:
+    original = {
+        "model": {"unk_id": 0, "vocab": [["<unk>", 0.0]]},
+        "pre_tokenizer": {"type": "Metaspace", "add_prefix_space": True},
+    }
+    configured = {
+        "model": {"type": "Unigram", "unk_id": 0, "vocab": [["<unk>", 0.0]]},
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [{"type": "WhitespaceSplit"}, {"type": "Metaspace"}],
+        },
+    }
+    (tmp_path / "tokenizer.json").write_text(json.dumps(original), encoding="utf-8")
+    tokenizer = SimpleNamespace(backend_tokenizer=SimpleNamespace(to_str=lambda: json.dumps(configured)))
+    auto = SimpleNamespace(from_pretrained=lambda *args, **kwargs: tokenizer)
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=auto))
+
+    assert json.loads(_native_tokenizer_json(tmp_path)) == configured
