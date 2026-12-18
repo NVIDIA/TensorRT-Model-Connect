@@ -57,8 +57,8 @@ def build_segmenter_engine(weights, cfg, *, precision, verbose=False) -> bytes:
 
 def build(request, writer) -> None:
     """Build one BiRefNet bundle."""
-    if request.task != "segmentation":
-        raise ValueError("birefnet supports only task=segmentation")
+    if request.task != "image_to_semantic_segmentation":
+        raise ValueError("birefnet supports only task=image_to_semantic_segmentation")
     if request.backend not in {"trt", "trt_rtx"}:
         raise ValueError("birefnet supports only backend=trt")
     if request.dynamic_kv_cache:
