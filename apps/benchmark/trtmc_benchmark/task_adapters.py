@@ -224,7 +224,8 @@ def resolve_task_case(
         task == "text_to_embedding" and selected_operation == "encode"
     ) else task
     request = _request(request_task, testcase, model_root)
-    if _explicit(testcase, "token_ids") is not _MISSING and "token_ids" not in request:
+    text_source = _operand_source(testcase, None, *_PROMPT_SOURCES, "token_ids")
+    if _explicit(text_source, "token_ids") is not _MISSING and "token_ids" not in request:
         raise BenchmarkError(f"token_ids is not accepted by {request_task}")
     if task == "image_points_to_masks" and selected_operation == "segment" and any(
         name in request for name in ("point_x", "point_y", "is_foreground")
@@ -270,11 +271,58 @@ def resolve_task_case(
     )
 
 
+def _frame_count(value: Any) -> int:
+    if type(value) is not int or not 0 < value < 2**31:
+        raise BenchmarkError("num_frames must be a positive 32-bit integer")
+    return value
+
+
+def _video_inputs(
+    task: str, case: Mapping[str, Any], root: Path, default_frames: int | None,
+) -> dict[str, Any]:
+    image_keys = ("image_path", "test_image", "image")
+    if task == "masked_video_text_to_video":
+        image_keys += ("clip_image",)
+    editing = task in {"masked_video_text_to_video", "video_text_to_video_edit"}
+    frame_keys = ("frame_paths", "image_paths") if editing else ("frame_paths",)
+    source = _operand_source(case, ("image_path", "frame_paths"), *image_keys, *frame_keys)
+    frames = _explicit(source, *frame_keys)
+    result: dict[str, Any] = {}
+    if frames is not _MISSING:
+        if source is not case and _explicit(source, *image_keys) is not _MISSING:
+            raise BenchmarkError("provide frame_paths or a single image")
+        if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
+            raise BenchmarkError("frame_paths must be a nonempty list of paths")
+        result["frame_paths"] = [str(_asset(p, root)) for p in frames]
+    elif (_explicit(source, *image_keys) is not _MISSING
+          or task in {"masked_video_text_to_video", "video_to_token_features", "text_video_to_relevance"}):
+        result["image_path"] = _semantic_asset(source, root, *image_keys)
+    # An ordered record clip replaces the template's repeated still image and its length.
+    aliases = ("frames",) if task == "video_classification" else ()
+    count_source = _operand_source(case, "num_frames", "num_frames", *aliases)
+    if count_source is case and frames is not _MISSING:
+        count_source = source
+    count = _explicit(count_source, "num_frames", *aliases)
+    if count is not _MISSING:
+        result["num_frames"] = _frame_count(count)
+        if frames is not _MISSING and count_source is not case and count != len(frames):
+            raise BenchmarkError("num_frames must match the ordered frame list")
+    elif editing and frames is not _MISSING and source is not case and len(frames) == 1:
+        # Editing workers otherwise repeat a lone image to their default clip length.
+        result["num_frames"] = 1
+    elif frames is _MISSING and default_frames is not None:
+        result["num_frames"] = default_frames
+    return result
+
+
 def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     if task == "structured_decision":
         inputs = _inputs(case)
-        document = inputs.get("document")
-        document_path = inputs.get("document_path")
+        document_inputs = _operand_source(case, "document", "document", "document_path")
+        if document_inputs is case:
+            document_inputs = inputs
+        document = document_inputs.get("document")
+        document_path = document_inputs.get("document_path")
         if document is not None and document_path is not None:
             raise BenchmarkError("provide document or document_path, not both")
         if document_path is not None:
@@ -283,7 +331,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             raise BenchmarkError("structured_decision requires a JSON document string or document_path")
         result = {"document": document, "max_state_tokens": inputs.get("max_state_tokens", -1)}
         for name in ("image_paths", "video_frame_paths"):
-            paths = inputs.get(name, [])
+            paths = _record_value(case, name, default=inputs.get(name, []))
             if not isinstance(paths, list):
                 raise BenchmarkError(f"{name} must be an array")
             if name == "image_paths":
@@ -297,10 +345,12 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
                 result[name] = [[str(_asset(p, root)) for p in frames] for frames in paths]
         return result
     if task in _TRACKING:
-        frames = _explicit(case, "frame_paths", "frames")
+        source = _operand_source(case, "frame_paths", "frame_paths", "frames")
+        frames = _explicit(source, "frame_paths", "frames")
         if not isinstance(frames, list) or not frames or not all(isinstance(path, str) and path for path in frames):
             raise BenchmarkError("tracking requires nonempty frame_paths in complete clip order")
-        request = {"frame_paths": [str(_asset(path, root)) for path in frames]}
+        directory = source.directory if isinstance(source, DataFileInputs) else root
+        request = {"frame_paths": [str(_asset(path, directory)) for path in frames]}
         _copy_explicit(request, case, "timestamps_seconds", "device_masks", "segment_config")
         if task == "frames_to_detected_mask_tracks":
             if any(_explicit(case, name) is not _MISSING for name in ("prompt", "source_text", "prompt_file", "prompt_repeat")):
@@ -326,7 +376,11 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             value = deepcopy(dict(update))
             value["crop_batches"] = _crop_batches(_explicit(update, "crop_batches"), root)
             prepared.append(value)
-        return {"initialization": _pose_input(initial, root), "updates": prepared}
+        initialization = _pose_input(initial, root)
+        if isinstance(case, ExternalRecordCase) and "initialization" in case.record:
+            # Keep flat family controls alongside the normalized crop paths, as for each update.
+            initialization = {**initial, **initialization}
+        return {"initialization": initialization, "updates": prepared}
     if task == "image_state_action_queue":
         items = _explicit(case, "observations")
         if not isinstance(items, list) or not items or not all(isinstance(item, Mapping) for item in items):
@@ -378,10 +432,13 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         }
     if task == "text_image_to_relevance":
         # Every query of the case against the one image: a zero-shot choice scores one image against each class.
-        queries = _explicit(case, "queries")
+        source = _operand_source(case, "queries", "queries", "query", "negative_query")
+        queries = _explicit(source, "queries")
         if queries is _MISSING:
-            queries = [value for value in (_explicit(case, "query"), _explicit(case, "negative_query"))
+            queries = [value for value in (_explicit(source, "query"), _explicit(source, "negative_query"))
                        if value is not _MISSING]
+        elif any(_explicit(source, name) is not _MISSING for name in ("query", "negative_query")):
+            raise BenchmarkError("supply either queries or individual relevance queries")
         if not isinstance(queries, list) or not queries or not all(isinstance(q, str) and q for q in queries):
             raise BenchmarkError("relevance requires a query (and optional negative_query) or a queries array")
         return {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image"),
@@ -394,15 +451,19 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     if task in {"monocular_depth", "image_to_relative_depth"}:
         return {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image")}
     if task == "images_state_text_to_action_chunk":
-        return _recorded_frame_request(case, root)
+        return _action_chunk_request(case, root)
     if task == "initial_image_text_to_video":
         return _initial_image_video_request(case, root)
     if task == "text_to_audio_video":
-        prompt = _explicit(case, "prompt", "test_prompt", "source_text")
-        if prompt is _MISSING:
-            prompts = _explicit(case, "prompts")
-            if isinstance(prompts, list) and prompts:
-                prompt = str(prompts[0])
+        source = _operand_source(case, "prompt", "prompt", "test_prompt", "source_text", "prompts")
+        prompt = _explicit(source, "prompt", "test_prompt", "source_text")
+        prompts = _explicit(source, "prompts")
+        if prompts is not _MISSING:
+            # The catalog can supply alternatives. An external record represents one request.
+            if (prompt is not _MISSING or not isinstance(prompts, list) or not prompts
+                    or (source is not case and len(prompts) != 1)):
+                raise BenchmarkError("text_to_audio_video requires a single prompt source")
+            prompt = prompts[0]
         if not isinstance(prompt, str) or not prompt:
             raise BenchmarkError("text_to_audio_video requires a prompt")
         request: dict[str, Any] = {"prompt": prompt, "media_type": "video", "batch_size": 1}
@@ -410,32 +471,26 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         return request
     if task == "video_text_to_video_edit":
         request = {"prompt": _semantic_prompt(case, root), "media_type": "video", "batch_size": 1}
-        if _explicit(case, "image_path", "image", "test_image") is not _MISSING:
-            request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
-        _copy_explicit(request, case, "seed", "height", "width", "num_frames", "num_steps", "guidance_scale")
+        request.update(_video_inputs(task, case, root, None))
+        _copy_explicit(request, case, "seed", "height", "width", "num_steps", "guidance_scale")
         return request
     if task == "masked_video_text_to_video":
-        prompt = _explicit(case, "prompt", "test_prompt", "source_text")
+        prompt = _optional_prompt(case, "")
         request = {
-            "prompt": "" if prompt is _MISSING else str(prompt),
+            "prompt": prompt,
             "media_type": "video",
             "batch_size": 1,
         }
-        frames = _explicit(case, "frame_paths")
-        if frames is not _MISSING:
-            if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
-                raise BenchmarkError("frame_paths must be a nonempty list of paths")
-            request["frame_paths"] = [str(_asset(p, root)) for p in frames]
-        else:
-            request["image_path"] = _semantic_asset(case, root, "image_path", "clip_image", "image", "test_image")
-            num_frames = _explicit(case, "num_frames")
-            request["num_frames"] = 16 if num_frames is _MISSING else int(num_frames)
-        mask = _explicit(case, "mask")
-        if isinstance(mask, Mapping):
+        request.update(_video_inputs(task, case, root, 16))
+        source = _operand_source(case, ("mask", "mask_path"), "mask", "mask_path")
+        mask = _explicit(source, "mask")
+        mask_path = _explicit(source, "mask_path")
+        if mask is not _MISSING:
+            if not isinstance(mask, Mapping) or mask_path is not _MISSING:
+                raise BenchmarkError("mask must be an object supplied without mask_path")
             request["mask"] = dict(mask)
-        mask_path = _explicit(case, "mask_path")
-        if isinstance(mask_path, str) and mask_path:
-            request["mask_path"] = str(_asset(mask_path, root))
+        elif mask_path is not _MISSING:
+            request["mask_path"] = _semantic_asset(source, root, "mask_path")
         return request
     if task == "points_to_semantic_segmentation":
         # Row-major float32 [num_points, input_dim] points (a raw .f32 file).
@@ -541,7 +596,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             if name in case:
                 raise BenchmarkError(f"batch speech {name} belongs to each inputs.items entry")
         inputs = _inputs(case)
-        items = inputs.get("items")
+        items = _explicit(case, "items")
         if set(inputs) != {"items"} or not isinstance(items, list) or not items:
             raise BenchmarkError("batch speech requires only a nonempty inputs.items array")
         prepared = []
@@ -556,14 +611,14 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         return {"items": prepared}
     if task == "text_translation":
         request = {
-            "source_text": _semantic_prompt(case, root),
+            "source_text": _semantic_prompt(case, root, "source_text"),
             **_text_controls(case, include_defaults=False),
         }
         _copy_explicit(request, case, "source_language", "target_language")
         return request
     if task in _BATCH_FORECAST:
         inputs = _inputs(case)
-        items = inputs.get("items")
+        items = _explicit(case, "items")
         if set(inputs) != {"items"} or not isinstance(items, list) or not items:
             raise BenchmarkError("batch forecast requires only a nonempty inputs.items array")
         if any(not isinstance(item, Mapping) for item in items):
@@ -585,27 +640,16 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         if _explicit(case, "token_ids") is not _MISSING:
             raise BenchmarkError(f"token_ids is not accepted by {task}")
         if task == "audio_video_text_to_text":
-            prompt = _explicit(case, "prompt", "test_prompt", "source_text")
+            prompt = _optional_prompt(case, "Describe the audio and video.")
             request = {
-                "prompt": "Describe the audio and video." if prompt is _MISSING else str(prompt),
+                "prompt": prompt,
                 **_text_controls(case, include_defaults=False),
             }
             request.setdefault("max_new_tokens", 64)
-            frames = _explicit(case, "frame_paths")
-            if frames is not _MISSING:
-                if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
-                    raise BenchmarkError("frame_paths must be a nonempty list of paths")
-                request["frame_paths"] = [str(_asset(p, root)) for p in frames]
-            elif _explicit(case, "image_path", "test_image", "image") is not _MISSING:
-                request["image_path"] = _semantic_asset(case, root, "image_path", "test_image", "image")
+            request.update(_video_inputs(task, case, root, 4))
             if _explicit(case, "audio_path", "test_input_audio", "audio",
                          "speech_source_relative_path") is not _MISSING:
                 request["audio_path"] = _audio_path(case, root)
-            num_frames = _explicit(case, "num_frames")
-            if num_frames is not _MISSING:
-                request["num_frames"] = int(num_frames)
-            elif "frame_paths" not in request:
-                request["num_frames"] = 4
             return request
         request = _text_request(case, root, include_defaults=False)
         if task == "images_text_to_text":
@@ -613,18 +657,7 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
         elif task == "audio_text_to_text":
             request["audio_path"] = _audio_path(case, root)
         elif task == "video_text_to_text":
-            frames = _explicit(case, "frame_paths")
-            if frames is not _MISSING:
-                if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
-                    raise BenchmarkError("frame_paths must be a nonempty list of paths")
-                request["frame_paths"] = [str(_asset(p, root)) for p in frames]
-            elif _explicit(case, "image_path", "test_image", "image") is not _MISSING:
-                request["image_path"] = _semantic_asset(case, root, "image_path", "test_image", "image")
-            num_frames = _explicit(case, "num_frames")
-            if num_frames is not _MISSING:
-                request["num_frames"] = int(num_frames)
-            elif "frame_paths" not in request:
-                request["num_frames"] = 4
+            request.update(_video_inputs(task, case, root, 4))
         return request
     # No video: the worker runs the same bundle's image-text Task (or text continuation without an image).
     if task == "image_video_text_to_text":
@@ -651,9 +684,10 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     if task == "speech_to_speech":
         return {
             "audio_path": _audio_path(case, root),
-            "max_new_tokens": int(
-                case.get("speech_test_max_frames", case.get("max_new_tokens", 50))
-            ),
+            "max_new_tokens": int(_record_value(
+                case, "max_new_tokens", "speech_test_max_frames",
+                default=case.get("speech_test_max_frames", case.get("max_new_tokens", 50)),
+            )),
             "seed": int(case.get("seed", -1)),
             "tail_frames": int(_inputs(case).get("tail_frames", 0)),
         }
@@ -701,47 +735,21 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
                 req[key] = [int(v) for v in val]
         return req
     if task == "video_classification":
-        req = {}
-        frames = _explicit(case, "frame_paths")
-        if frames is not _MISSING:
-            if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
-                raise BenchmarkError("frame_paths must be a nonempty list of paths")
-            req["frame_paths"] = [str(_asset(p, root)) for p in frames]
-        elif _explicit(case, "image_path", "test_image", "image") is not _MISSING:
-            req["image_path"] = _semantic_asset(case, root, "image_path", "test_image", "image")
-        num_frames = _explicit(case, "num_frames", "frames")
-        if num_frames is not _MISSING:
-            req["num_frames"] = int(num_frames)
-        elif "frame_paths" not in req:
-            req["num_frames"] = 32
-        return req
+        return _video_inputs(task, case, root, 32)
     if task == "video_segmentation":
-        prompt = _explicit(case, "prompt", "test_prompt", "source_text")
-        request = {"prompt": "" if prompt is _MISSING else str(prompt)}
-        frames = _explicit(case, "frame_paths")
-        if frames is not _MISSING:
-            if not isinstance(frames, list) or not frames or not all(isinstance(p, str) and p for p in frames):
-                raise BenchmarkError("frame_paths must be a nonempty list of paths")
-            request["frame_paths"] = [str(_asset(p, root)) for p in frames]
-        elif _explicit(case, "image_path", "test_image", "image") is not _MISSING:
-            request["image_path"] = _semantic_asset(case, root, "image_path", "test_image", "image")
-        num_frames = _explicit(case, "num_frames")
-        if num_frames is not _MISSING:
-            request["num_frames"] = int(num_frames)
-        elif "frame_paths" not in request:
-            request["num_frames"] = 2
-        return request
+        return {"prompt": _optional_prompt(case, ""), **_video_inputs(task, case, root, 2)}
     if task in {"transcription", "transcription_streaming"}:
         return _transcription_request(case, root, streaming=task.endswith("_streaming"))
     if task in {"embedding", "encoding"}:
         return {"prompt": _prompt(case, root), "batch_size": 1}
     if task == "reranking":
-        inputs = _inputs(case)
-        query = inputs.get(
-            "query",
-            inputs.get("prompt", case.get("query", case.get("prompt"))),
-        )
-        documents = inputs.get("documents", case.get("documents"))
+        record = _operand_source(case, "query", "query", "prompt")
+        if record is case:
+            inputs = _inputs(case)
+            query = inputs.get("query", inputs.get("prompt", case.get("query", case.get("prompt"))))
+        else:
+            query = _explicit(record, "query", "prompt")
+        documents = _input_value(case, "documents", case.get("documents"))
         if not isinstance(query, str) or not query:
             raise BenchmarkError("reranking testcase requires inputs.prompt or inputs.query")
         if not isinstance(documents, list) or not documents:
@@ -772,38 +780,28 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
             request["prompt"] = _prompt(case, root)
         return request
     if task == "stereo_disparity":
-        inputs = _inputs(case)
         return {
-            "left_image_path": _required_asset(inputs, ("left_image",), root, "left image"),
-            "right_image_path": _required_asset(inputs, ("right_image",), root, "right image"),
+            "left_image_path": _input_asset(case, root, "left_image_path", "left_image", "left image"),
+            "right_image_path": _input_asset(case, root, "right_image_path", "right_image", "right image"),
         }
     if task in {
         "time_series_forecast", "series_to_point_forecast", "series_to_quantile_forecast",
         "series_to_point_and_quantile_forecast",
     }:
-        inputs = _inputs(case)
-        values = inputs.get("past_values")
+        values = _input_value(case, "past_values")
         if not isinstance(values, list) or not values:
             raise BenchmarkError("forecast testcase requires inputs.past_values")
-        frequency = inputs.get("frequency", 0)
-        if isinstance(frequency, bool) or not isinstance(frequency, int):
-            raise BenchmarkError("forecast frequency must be an integer")
-        request = {
-            "past_values": [float(value) for value in values],
-        }
-        if "frequency" in inputs or task == "time_series_forecast":
+        frequency = _input_value(case, "frequency", 0 if task == "time_series_forecast" else _MISSING)
+        request = _forecast_inputs(case, values, semantic=task != "time_series_forecast")
+        if frequency is not _MISSING:
+            if isinstance(frequency, bool) or not isinstance(frequency, int):
+                raise BenchmarkError("forecast frequency must be an integer")
             request["frequency"] = frequency
-        mask = inputs.get("observed_mask")
-        if mask is not None:
-            if not isinstance(mask, list):
-                raise BenchmarkError("inputs.observed_mask must be a list")
-            request["observed_mask"] = [float(value) for value in mask]
         return request
     if task == "robot_control":
-        inputs = _inputs(case)
         return {
-            "image_path": _required_asset(inputs, ("image",), root, "observation image"),
-            "state_path": _required_asset(inputs, ("state",), root, "observation state"),
+            "image_path": _input_asset(case, root, "image_path", "image", "observation image"),
+            "state_path": _input_asset(case, root, "state_path", "state", "observation state"),
         }
     raise BenchmarkError(f"task {task!r} has no request resolver")
 
@@ -811,7 +809,74 @@ def _request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
 _MISSING = object()
 
 
+class DataFileInputs(dict):
+    """Remember the origin of fields that the Task later interprets as file paths."""
+
+    def __init__(self, directory: Path):
+        super().__init__()
+        self.directory = directory
+
+
+class ExternalRecordCase(dict):
+    """Resolve each logical operand from the data record before its template."""
+
+    def __init__(self, template: Mapping[str, Any], record: Mapping[str, Any]):
+        if "inputs" in record:
+            raise BenchmarkError("place public request fields directly in the record, outside inputs")
+        super().__init__(template)
+        nested = _inputs(template)
+        self["inputs"] = dict(nested)
+        self.record = record
+        self.consumed: set[str] = set()
+        self.targets: set[str] = set()
+        for key, value in record.items():
+            if key == "config" or (key in template and key not in nested):
+                self[key] = value
+            else:
+                self["inputs"][key] = value
+
+    def worker_overrides(self, resolved: Mapping[str, Any]) -> dict[str, Any]:
+        # A manifest alias such as prompt_file becomes its resolved worker field.
+        # Other explicit keys retain their precedence over family and CLI defaults.
+        values = {key: resolved[key] for key in self.targets if key in resolved}
+        for key, value in self.record.items():
+            if key not in self.consumed:
+                values[key] = value
+            elif key in resolved:
+                values[key] = resolved[key]
+        return values
+
+
+def _operand_source(case: Mapping[str, Any], target: str | tuple[str, ...] | None, *names: str) -> Mapping[str, Any]:
+    if isinstance(case, ExternalRecordCase):
+        present = case.record.keys() & set(names)
+        if present:
+            if target is not None:
+                case.consumed.update(present)
+                case.targets.update((target,) if isinstance(target, str) else target)
+            return case.record
+    return case
+
+
+def _input_value(case: Mapping[str, Any], name: str, default: Any = None, *,
+                 target: str | tuple[str, ...] | None = None) -> Any:
+    source = _operand_source(case, target or name, name)
+    return (_inputs(case) if source is case else source).get(name, default)
+
+
+def _record_value(case: Mapping[str, Any], target: str, *aliases: str, default: Any) -> Any:
+    """Use one explicit record spelling ahead of the existing manifest default."""
+    names = (target, *aliases)
+    source = _operand_source(case, target, *names)
+    return default if source is case else _explicit(source, *names)
+
+
+_PROMPT_SOURCES = ("prompt", "test_prompt", "source_text", "prompt_file", "prompt_repeat")
+_MEDIA_STEP_SOURCES = ("num_steps", "num_inference_steps", "num_sampling_steps")
+
+
 def _explicit(case: Mapping[str, Any], *names: str) -> Any:
+    case = _operand_source(case, names[0], *names)
     values = [
         (name, source[name]) for source in (case, _inputs(case)) for name in names
         if name in source
@@ -821,17 +886,59 @@ def _explicit(case: Mapping[str, Any], *names: str) -> Any:
     return values[0][1] if values else _MISSING
 
 
-def _semantic_asset(case: Mapping[str, Any], root: Path, *names: str) -> str:
-    value = _explicit(case, *names)
-    if not isinstance(value, str) or not value:
-        raise BenchmarkError(f"testcase requires {names[0]} path")
-    return str(_asset(value, root))
-
-
-def _semantic_prompt(case: Mapping[str, Any], root: Path) -> str:
+def _optional_prompt(case: Mapping[str, Any], default: str) -> str:
     prompt = _explicit(case, "prompt", "test_prompt", "source_text")
-    repeated = _explicit(case, "prompt_repeat")
-    file = _explicit(case, "prompt_file")
+    if prompt is _MISSING:
+        return default
+    if not isinstance(prompt, str):
+        raise BenchmarkError("prompt must be a string")
+    return prompt
+
+
+def _forecast_number(value: Any) -> float:
+    if isinstance(value, bool):
+        raise BenchmarkError("forecast inputs must be numeric")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise BenchmarkError("forecast inputs must be numeric") from error
+    if not math.isfinite(number):
+        raise BenchmarkError("forecast inputs must be finite")
+    return number
+
+
+def _forecast_inputs(case: Mapping[str, Any], values: list[Any], *, semantic: bool) -> dict[str, Any]:
+    mask = _input_value(case, "observed_mask", _MISSING)
+    request: dict[str, Any] = {}
+    if mask is not _MISSING:
+        if not isinstance(mask, list) or (len(mask) != len(values) and (semantic or mask)):
+            raise BenchmarkError("observed_mask must be an array matching past_values")
+        mask = [_forecast_number(value) for value in mask]
+        if semantic and any(value not in (0, 1) for value in mask):
+            raise BenchmarkError("observed_mask must contain zero or one")
+        request["observed_mask"] = mask
+    # The semantic worker represents an unobserved value with a JSON null.
+    request["past_values"] = [
+        None if value is None and semantic and mask is not _MISSING and mask[i] == 0 else _forecast_number(value)
+        for i, value in enumerate(values)
+    ]
+    return request
+
+
+def _semantic_asset(case: Mapping[str, Any], root: Path, *names: str) -> str:
+    source = _operand_source(case, names[0], *names)
+    value = _explicit(source, *names)
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise BenchmarkError(f"testcase requires {names[0]} path")
+    return str(_asset(value, source.directory if isinstance(source, DataFileInputs) else root))
+
+
+def _semantic_prompt(case: Mapping[str, Any], root: Path, target: str = "prompt") -> str:
+    source = _operand_source(case, target, *_PROMPT_SOURCES)
+    from_record = source is not case
+    prompt = _explicit(source, "prompt", "test_prompt", "source_text")
+    repeated = _explicit(source, "prompt_repeat")
+    file = _explicit(source, "prompt_file")
     if sum(value is not _MISSING for value in (prompt, repeated, file)) > 1:
         raise BenchmarkError("duplicate prompt sources")
     if prompt is not _MISSING:
@@ -847,7 +954,14 @@ def _semantic_prompt(case: Mapping[str, Any], root: Path) -> str:
         parts = [repeated.get(key, "") for key in ("text", "separator", "suffix")]
         if not all(isinstance(value, str) for value in parts):
             raise BenchmarkError("prompt_repeat text/separator/suffix must be strings")
-        return parts[1].join([parts[0]] * count) + parts[2]
+        text, separator, suffix = parts
+        if from_record:
+            size = count * len(text.encode("utf-8")) + (count - 1) * len(separator.encode("utf-8"))
+            if size + len(suffix.encode("utf-8")) > 16 * 1024 * 1024:
+                raise BenchmarkError("expanded record prompt exceeds 16 MiB")
+        if not text and not separator:
+            return suffix
+        return (text + separator) * (count - 1) + text + suffix
     if file is not _MISSING:
         if not isinstance(file, str) or not file:
             raise BenchmarkError("prompt_file must be a path string")
@@ -863,10 +977,11 @@ def _semantic_prompt(case: Mapping[str, Any], root: Path) -> str:
 
 
 def _text_source_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
-    token_ids = _explicit(case, "token_ids")
+    source = _operand_source(case, "prompt", "token_ids", *_PROMPT_SOURCES)
+    token_ids = _explicit(source, "token_ids")
     if token_ids is _MISSING:
         return {"prompt": _semantic_prompt(case, root)}
-    if any(_explicit(case, name) is not _MISSING for name in (
+    if any(_explicit(source, name) is not _MISSING for name in (
         "prompt", "test_prompt", "source_text", "prompt_repeat", "prompt_file",
     )):
         raise BenchmarkError("text source requires exactly one text or token_ids input")
@@ -949,7 +1064,16 @@ def _crop_batches(items: Any, root: Path) -> list[dict[str, Any]]:
             if value is _MISSING:
                 raise BenchmarkError(f"preprocessed crop batch requires {name}")
             result[name] = deepcopy(value)
-        for name in ("query_poses_path", "rendered_path", "observed_path"):
+        independent = _explicit(item, "pose_independent")
+        if independent is not _MISSING and type(independent) is not bool:
+            raise BenchmarkError("pose_independent must be a boolean")
+        if independent is True:
+            if _explicit(item, "query_poses_path") is not _MISSING:
+                raise BenchmarkError("a pose-independent crop cannot also specify query_poses_path")
+            result["pose_independent"] = True
+        else:
+            result["query_poses_path"] = _semantic_asset(item, root, "query_poses_path")
+        for name in ("rendered_path", "observed_path"):
             result[name] = _semantic_asset(item, root, name)
         prepared.append(result)
     return prepared
@@ -1008,18 +1132,35 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
             raise BenchmarkError("head scores do not accept an embedding role")
         return _text_source_request(case, root)
     if task == "text_entity_pair_to_relation_scores":
-        examples = case.get("examples")
-        item = examples[0] if isinstance(examples, list) and examples and isinstance(examples[0], Mapping) else case
+        fields = ("text", "prompt", "subject", "object", "subject_span", "object_span")
+        source = _operand_source(case, ("prompt", "subject_span", "object_span"), "examples", *fields)
+        if source is not case and "examples" in source and any(key in source for key in fields):
+            raise BenchmarkError("provide relation examples or flat operands, not both")
+        examples = source.get("examples")
+        if isinstance(examples, list) and examples and isinstance(examples[0], Mapping):
+            item = examples[0]
+        elif source is not case and "examples" in source:
+            raise BenchmarkError("record examples must be a nonempty array starting with an example object")
+        else:
+            item = source
+        if source is not case and "text" in item and "prompt" in item:
+            raise BenchmarkError("provide one relation text or prompt")
         text = item.get("text") or item.get("prompt")
         if not isinstance(text, str) or not text:
             raise BenchmarkError("text_entity_pair_to_relation_scores requires text")
-        if "subject_span" in item and "object_span" in item:
-            subj_span, obj_span = list(item["subject_span"]), list(item["object_span"])
+        raw = text.encode("utf-8")
+        if "subject_span" in item or "object_span" in item:
+            if source is not case and ("subject" in item or "object" in item):
+                raise BenchmarkError("provide relation spans or entity strings, not both")
+            subj_span, obj_span = item.get("subject_span"), item.get("object_span")
+            for span in (subj_span, obj_span):
+                if (not isinstance(span, list) or len(span) != 2 or not all(type(x) is int for x in span)
+                        or not 0 <= span[0] < span[1] <= len(raw)):
+                    raise BenchmarkError("relation spans must be nonempty byte ranges within the text")
         else:
             subject, obj = item.get("subject"), item.get("object")
-            if not isinstance(subject, str) or not isinstance(obj, str):
+            if not isinstance(subject, str) or not subject or not isinstance(obj, str) or not obj:
                 raise BenchmarkError("text_entity_pair_to_relation_scores requires subject/object spans or strings")
-            raw = text.encode("utf-8")
             s_idx = raw.find(subject.encode("utf-8"))
             o_idx = raw.find(obj.encode("utf-8"))
             if s_idx < 0 or o_idx < 0:
@@ -1028,28 +1169,25 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
             obj_span = [o_idx, o_idx + len(obj.encode("utf-8"))]
         return {"prompt": text, "subject_span": subj_span, "object_span": obj_span}
     if task == "text_prediction_positions_to_token_scores":
-        for key in ("token_ids", "attention_mask", "segment_ids", "prediction_positions"):
-            if key not in case:
+        req: dict[str, Any] = {}
+        for key in ("token_ids", "attention_mask", "segment_ids", "prediction_positions", "blocked_attention"):
+            value = _explicit(case, key)
+            if key == "blocked_attention" and value is _MISSING:
+                continue
+            if value is _MISSING:
                 raise BenchmarkError(f"text_prediction_positions_to_token_scores requires {key}")
-        req: dict[str, Any] = {
-            "token_ids": list(case["token_ids"]),
-            "attention_mask": list(case["attention_mask"]),
-            "segment_ids": list(case["segment_ids"]),
-            "prediction_positions": list(case["prediction_positions"]),
-        }
-        if "blocked_attention" in case:
-            req["blocked_attention"] = list(case["blocked_attention"])
+            if not isinstance(value, list) or any(type(item) is not int for item in value):
+                raise BenchmarkError(f"{key} must be an array of integers")
+            req[key] = value
         return req
     if task in {"video_to_token_features", "text_video_to_relevance"}:
-        req = {"image_path": _semantic_asset(case, root, "image_path", "image", "test_image")}
+        default = 32 if task == "text_video_to_relevance" else 64
+        req = _video_inputs(task, case, root, default)
         if task == "text_video_to_relevance":
             candidates = _explicit(case, "queries", "candidates")
-            if not isinstance(candidates, list) or not candidates:
-                raise BenchmarkError("text_video_to_relevance requires queries or candidates")
-            req["queries"] = [str(item) for item in candidates]
-            req["num_frames"] = int(case.get("num_frames", 32))
-        else:
-            req["num_frames"] = int(case.get("num_frames", 64))
+            if not isinstance(candidates, list) or not candidates or not all(isinstance(q, str) for q in candidates):
+                raise BenchmarkError("text_video_to_relevance requires queries or candidates as strings")
+            req["queries"] = list(candidates)
         return req
     if task in {"text_to_pooled_features", "text_to_token_features", "text_to_embedding"}:
         if task == "text_to_embedding":
@@ -1074,7 +1212,9 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
     elif task == "document_words_to_token_features":
         request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
         words = _explicit(case, "words")
-        if isinstance(words, list) and words:
+        if words is not _MISSING:
+            if not isinstance(words, list) or not words:
+                raise BenchmarkError("document words must be a nonempty list")
             request["words"] = words
             _copy_explicit(request, case, "normalized_boxes")
         else:
@@ -1090,17 +1230,15 @@ def _semantic_remaining_request(task: str, case: Mapping[str, Any], root: Path) 
     else:
         request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
         if task == "image_trimap_to_alpha":
-            trimap = _explicit(case, "trimap_path", "trimap")
-            if isinstance(trimap, str) and trimap:
-                request["trimap_path"] = str(_asset(trimap, root))
+            if _explicit(case, "trimap_path", "trimap") is not _MISSING:
+                request["trimap_path"] = _semantic_asset(case, root, "trimap_path", "trimap")
         elif task == "image_state_to_action_chunk":
             request["state_path"] = _semantic_asset(case, root, "state_path", "state")
         elif task == "image_text_to_points":
             prompt = _explicit(case, "prompt", "test_prompt", "query")
-            if isinstance(prompt, str):
-                request["prompt"] = prompt
-            else:
-                request["prompt"] = ""
+            if prompt is not _MISSING and not isinstance(prompt, str):
+                raise BenchmarkError("point detection requires a string prompt")
+            request["prompt"] = "" if prompt is _MISSING else prompt
         elif task in {"image_points_to_masks", "image_text_to_instance_masks",
                       "image_text_to_boxes"}:
             prompt = _explicit(case, "prompt", "test_prompt", "source_text", "prompt_file", "prompt_repeat")
@@ -1135,7 +1273,7 @@ def _semantic_media_request(task: str, case: Mapping[str, Any], root: Path) -> d
             "test_prompt", "source_text", "prompt_file", "prompt_repeat"
         )):
             raise BenchmarkError("batch prompts cannot also supply scalar prompt sources")
-        prompts = _explicit(case, "batch_prompts", "prompt")
+        prompts = _explicit(case, "prompt", "batch_prompts")
         if not isinstance(prompts, list) or not prompts or not all(isinstance(value, str) for value in prompts):
             raise BenchmarkError("batch prompts must be a non-empty list of strings")
         request: dict[str, Any] = {"prompt": list(prompts)}
@@ -1152,11 +1290,13 @@ def _semantic_media_request(task: str, case: Mapping[str, Any], root: Path) -> d
         raise BenchmarkError(f"{task} requires media_type={media}")
     request["media_type"] = media
     _copy_explicit(request, case, "seed", "negative_prompt", "height", "width", "guidance_scale", "cfg_scale", "num_frames")
-    steps = _explicit(case, "num_steps", "num_inference_steps", "num_sampling_steps")
+    steps = _explicit(case, *_MEDIA_STEP_SOURCES)
     if steps is not _MISSING:
         request["num_steps"] = steps
-    single_image = _explicit(case, "image_path", "image", "test_image")
-    images = _explicit(case, "image_paths", "images")
+    source = _operand_source(case, ("image_path", "image_paths"),
+                             "image_path", "image", "test_image", "image_paths", "images")
+    single_image = _explicit(source, "image_path", "image", "test_image")
+    images = _explicit(source, "image_paths", "images")
     if single_image is not _MISSING and images is not _MISSING:
         raise BenchmarkError("duplicate image_path and image_paths inputs")
     if task == "images_text_to_image_edit":
@@ -1165,7 +1305,7 @@ def _semantic_media_request(task: str, case: Mapping[str, Any], root: Path) -> d
                 raise BenchmarkError("image_paths must be a non-empty ordered list of paths")
             request["image_paths"] = [str(_asset(value, root)) for value in images]
         else:
-            request["image_path"] = _semantic_asset(case, root, "image_path", "image", "test_image")
+            request["image_path"] = _semantic_asset(source, root, "image_path", "image", "test_image")
     elif task == "image_text_action_to_video":
         if images is not _MISSING:
             raise BenchmarkError("SANA input requires one image_path, not image_paths")
@@ -1237,52 +1377,99 @@ def _text_controls(case: Mapping[str, Any], *, include_defaults: bool) -> dict[s
             value = _explicit(case, name)
             if value is not _MISSING:
                 request[name] = value
-    if "generation_mode" in inputs:
-        value = inputs["generation_mode"]
-        request["text_generation_mode" if include_defaults else "generation_mode"] = str(value) if include_defaults else value
-    if "block_length" in inputs:
-        value = inputs["block_length"]
-        request["block_length"] = int(value) if include_defaults else value
-    if "threshold" in inputs:
-        value = inputs["threshold"]
-        request["confidence_threshold" if include_defaults else "threshold"] = float(value) if include_defaults else value
+    for name, legacy_name, convert in (
+        ("generation_mode", "text_generation_mode", str),
+        ("block_length", "block_length", int),
+        ("threshold", "confidence_threshold", float),
+    ):
+        target = legacy_name if include_defaults else name
+        aliases = (name,) if target != name else ()
+        value = _record_value(case, target, *aliases, default=inputs.get(name, _MISSING))
+        if value is not _MISSING:
+            request[target] = convert(value) if include_defaults else value
     for source, target in (
         ("guidance_scale", "guidance_scale"),
         ("cfg_scale", "cfg_scale"),
         ("num_inference_steps", "num_steps"),
     ):
-        if source in case:
-            request[target] = case[source]
-        elif source in inputs:
-            request[target] = inputs[source]
+        aliases = (source,) if source != target else ()
+        value = _record_value(case, target, *aliases, default=case.get(source, inputs.get(source, _MISSING)))
+        if value is not _MISSING:
+            request[target] = value
     return request
 
 
-def _image_generation_request(task: str, case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+def _image_control(case: Mapping[str, Any], name: str, default: int | float, *aliases: str) -> int | float:
+    fallback = _inputs(case).get(name, default) if name in {"guidance_scale", "cfg_scale"} else default
+    value = _record_value(case, name, *aliases, default=case.get(name, fallback))
+    if isinstance(default, int):
+        if type(value) in (str, int):
+            try:
+                return int(value)
+            except ValueError:
+                pass
+        raise BenchmarkError(f"{name} must be an integer")
+    if type(value) in (str, int, float):
+        try:
+            number = float(value)
+            if math.isfinite(number):
+                return number
+        except (ValueError, OverflowError):
+            pass
+    raise BenchmarkError(f"{name} must be a finite number")
+
+
+def _image_generation_request(task: str, case: Mapping[str, Any], root: Path, *, image_only: bool = False) -> dict[str, Any]:
     inputs = _inputs(case)
     prompts = inputs.get("batch_prompts")
     if task == "image_generation_batch":
+        source = _operand_source(case, "prompt", "prompt", "batch_prompts")
+        if source is not case:
+            prompts = _explicit(source, "prompt", "batch_prompts")
+            if not isinstance(prompts, list) or any(not isinstance(p, str) for p in prompts):
+                raise BenchmarkError("batch image record prompt must be an array of strings")
         if not isinstance(prompts, list) or not prompts:
             raise BenchmarkError("batch image testcase requires inputs.batch_prompts")
         prompt_value: str | list[str] = [str(value) for value in prompts]
     else:
-        prompt_value = _prompt(case, root)
+        prompt_value = "" if image_only else _prompt(case, root)
+    step_source = _operand_source(case, "num_steps", *_MEDIA_STEP_SOURCES)
+    if step_source is case:
+        steps = int(case.get("num_inference_steps", inputs.get("num_sampling_steps", -1)))
+    else:
+        steps = _image_control(case, "num_steps", -1, "num_sampling_steps", "num_inference_steps")
     request: dict[str, Any] = {
         "prompt": prompt_value,
         "negative_prompt": str(case.get("negative_prompt", "")),
-        "seed": int(case.get("seed", -1)),
-        "num_steps": int(case.get("num_inference_steps", inputs.get("num_sampling_steps", -1))),
-        "guidance_scale": float(case.get("guidance_scale", inputs.get("guidance_scale", -1.0))),
-        "cfg_scale": float(case.get("cfg_scale", inputs.get("cfg_scale", -1.0))),
-        "height": int(case.get("height", 0)),
-        "width": int(case.get("width", 0)),
+        "seed": _image_control(case, "seed", -1),
+        "num_steps": steps,
+        "guidance_scale": _image_control(case, "guidance_scale", -1.0),
+        "cfg_scale": _image_control(case, "cfg_scale", -1.0),
+        "height": _image_control(case, "height", 0),
+        "width": _image_control(case, "width", 0),
         "batch_size": len(prompt_value) if isinstance(prompt_value, list) else 1,
     }
+    if task != "initial_image_text_to_video":
+        # The legacy image worker reads int32 and float controls. Semantic
+        # video uses the selected Task's own configuration types instead.
+        for name in ("seed", "height", "width", "num_steps"):
+            if not -(1 << 31) <= request[name] < (1 << 31):
+                raise BenchmarkError(f"{name} must fit a signed 32-bit integer")
+        for name in ("guidance_scale", "cfg_scale"):
+            if abs(request[name]) > float.fromhex("0x1.fffffep+127"):
+                raise BenchmarkError(f"{name} exceeds the float32 range")
     if task == "image_edit":
         request["image_path"] = _image_path(case, root)
-    seeds = inputs.get("batch_seeds")
-    if seeds is not None:
-        request["seeds"] = [int(value) for value in seeds]
+    seeds = _record_value(case, "seeds", "batch_seeds", default=inputs.get("batch_seeds", _MISSING))
+    if seeds is not _MISSING:
+        if not isinstance(seeds, list) or any(type(value) not in (int, str) for value in seeds):
+            raise BenchmarkError("seeds must be an array of integers")
+        try:
+            request["seeds"] = [int(value) for value in seeds]
+        except ValueError as error:
+            raise BenchmarkError("seeds must be an array of integers") from error
+        if any(not 0 <= value < 2**32 for value in request["seeds"]):
+            raise BenchmarkError("seeds must be unsigned 32-bit integers")
     return request
 
 
@@ -1291,22 +1478,36 @@ def _initial_image_video_request(case: Mapping[str, Any], root: Path) -> dict[st
     image is optional here because a testcase may only flag ``initial_image`` and leave the picture to the
     benchmark (an AIPerf suite supplies one of the bundle's size). An image-only model (Stable Video Diffusion)
     states no prompt: its request carries the empty prompt its Task requires."""
-    stated = any(case.get(key) for key in ("prompt", "test_prompt", "prompt_file", "prompt_repeat")) or any(
-        _inputs(case).get(key) for key in ("prompt", "source_text"))
-    base = _image_generation_request("image_generation", case if stated else {**case, "prompt": "unused"}, root)
-    request: dict[str, Any] = {"prompt": base["prompt"] if stated else ""}
+    stated = (
+        _operand_source(case, None, *_PROMPT_SOURCES) is not case
+        or any(case.get(key) for key in ("prompt", "test_prompt", "prompt_file", "prompt_repeat"))
+        or any(_inputs(case).get(key) for key in ("prompt", "source_text"))
+    )
+    if _explicit(case, "seeds", "batch_seeds") is not _MISSING:
+        raise BenchmarkError("initial_image_text_to_video accepts a single seed, not a batch of seeds")
+    base = _image_generation_request("initial_image_text_to_video", case, root, image_only=not stated)
+    request: dict[str, Any] = {"prompt": base["prompt"]}
     if base["negative_prompt"]:
         request["negative_prompt"] = base["negative_prompt"]
-    steps = _explicit(case, "num_inference_steps", "num_steps")
-    if steps is not _MISSING and int(steps) > 0:
-        request["num_steps"] = int(steps)
-    elif base["num_steps"] > 0:  # inputs.num_sampling_steps
+    source = _operand_source(case, "num_steps", *_MEDIA_STEP_SOURCES)
+    if source is not case:
+        # The family decides whether explicit step counts, including sentinels, are valid.
         request["num_steps"] = base["num_steps"]
+    else:
+        steps = _explicit(case, "num_steps", "num_inference_steps")
+        if steps is not _MISSING and int(steps) > 0:
+            request["num_steps"] = int(steps)
+        elif base["num_steps"] > 0:  # inputs.num_sampling_steps
+            request["num_steps"] = base["num_steps"]
     for name in ("seed", "height", "width"):
         if base[name] > 0 or (name == "seed" and base[name] == 0):
             request[name] = base[name]
     if base["guidance_scale"] >= 0:
         request["guidance_scale"] = base["guidance_scale"]
+    if isinstance(case, ExternalRecordCase):
+        # Keep explicit sentinels and unsupported controls for native Task validation.
+        for name in case.record.keys() & {"seed", "height", "width", "guidance_scale", "cfg_scale"}:
+            request[name] = base[name]
     if _explicit(case, "image_path", "test_image", "image") is not _MISSING:
         request["image_path"] = _image_path(case, root)
     return request
@@ -1348,10 +1549,14 @@ def _semantic_audio_request(task: str, case: Mapping[str, Any], root: Path) -> d
         source = case if name in case else inputs
         if name in source:
             request[name] = source[name]
-    if task == "speech_to_speech_response" and "speech_test_max_frames" in case:
-        if "max_new_tokens" in request:
-            raise BenchmarkError("speech_test_max_frames and max_new_tokens are duplicate limits")
-        request["max_new_tokens"] = case["speech_test_max_frames"]
+    if task == "speech_to_speech_response":
+        limit = _record_value(case, "max_new_tokens", "speech_test_max_frames", default=_MISSING)
+        if limit is not _MISSING:
+            request["max_new_tokens"] = limit
+        elif "speech_test_max_frames" in case:
+            if "max_new_tokens" in request:
+                raise BenchmarkError("speech_test_max_frames and max_new_tokens are duplicate limits")
+            request["max_new_tokens"] = case["speech_test_max_frames"]
     return request
 
 
@@ -1390,6 +1595,9 @@ def _inputs(case: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _prompt(case: Mapping[str, Any], root: Path) -> str:
+    record = _operand_source(case, "prompt", *_PROMPT_SOURCES)
+    if record is not case:
+        return _semantic_prompt(case, root)
     for key in ("prompt", "test_prompt"):
         value = case.get(key)
         if isinstance(value, str) and value:
@@ -1420,20 +1628,37 @@ def _prompt(case: Mapping[str, Any], root: Path) -> str:
 
 
 def _image_path(case: Mapping[str, Any], root: Path) -> str:
-    return _required_asset(case, ("image_path", "test_image", "image"), root, "image")
+    keys = ("image_path", "test_image", "image")
+    record = _operand_source(case, "image_path", *keys)
+    if record is not case:
+        return _semantic_asset(record, root, *keys)
+    # Keep the existing outer spelling and precedence for older manifests.
+    source = case if any(isinstance(case.get(k), str) and case[k] for k in keys) else _inputs(case)
+    return _required_asset(source, keys, root, "image")
 
 
 def _audio_path(case: Mapping[str, Any], root: Path) -> str:
+    keys = ("audio_path", "test_input_audio", "audio", "speech_source_relative_path")
+    record = _operand_source(case, "audio_path", *keys)
+    if record is not case:
+        return _semantic_asset(record, root, *keys)
     inputs = _inputs(case)
     for mapping, keys in (
         (case, ("test_input_audio", "audio_path")),
-        (inputs, ("audio", "speech_source_relative_path")),
+        (inputs, ("audio", "speech_source_relative_path", "audio_path", "test_input_audio")),
     ):
         try:
             return _required_asset(mapping, keys, root, "audio")
         except BenchmarkError:
             pass
     raise BenchmarkError("testcase requires an audio input")
+
+
+def _input_asset(case: Mapping[str, Any], root: Path, target: str, alias: str, label: str) -> str:
+    source = _operand_source(case, target, target, alias)
+    if source is not case:
+        return _semantic_asset(source, root, target, alias)
+    return _required_asset(_inputs(case), (alias,), root, label)
 
 
 def _required_asset(
@@ -1457,19 +1682,16 @@ def _asset(value: str, root: Path) -> Path:
 def _recorded_frame_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
     """A LeRobot recorded observation (``inputs.frame``: one ``<camera>.png`` per camera, sent as
     ``observation.images.<camera>`` unless ``inputs.cameras`` names them, and observation.json's ``state`` and
-    ``task``) with the family's fixed flow
-    noise (``inputs.noise``: float32, the Task's ``noise`` Config) so both sides draw the same chunk."""
-    from array import array
-
-    inputs = _inputs(case)
-    if not isinstance(inputs.get("frame"), str) or not inputs["frame"]:
+    ``task``)."""
+    directory = _input_value(case, "frame", target=("images", "state", "prompt"))
+    if not isinstance(directory, str) or not directory:
         raise BenchmarkError("testcase requires inputs.frame (a recorded observation directory)")
-    frame = Path(inputs["frame"]).expanduser()
+    frame = Path(directory).expanduser()
     frame = frame if frame.is_absolute() else (root / frame).resolve()
     if not (frame / "observation.json").is_file():
         raise BenchmarkError(f"recorded frame {frame} has no observation.json")
     observation = json.loads((frame / "observation.json").read_text(encoding="utf-8"))
-    named = inputs.get("cameras")  # {camera name: file in the frame} when the names are not the file stems
+    named = _input_value(case, "cameras", target="images")
     if named is None:
         named = {f"observation.images.{path.stem}": path.name for path in sorted(frame.glob("*.png"))
                  if not path.name.endswith(".processed.png")}
@@ -1478,14 +1700,47 @@ def _recorded_frame_request(case: Mapping[str, Any], root: Path) -> dict[str, An
     for name in named.values():
         if not (frame / str(name)).is_file():
             raise BenchmarkError(f"recorded frame {frame} has no camera image {name}")
-    request: dict[str, Any] = {
+    return {
         "images": [{"name": str(name), "image_path": str(frame / str(file))} for name, file in named.items()],
         "state": [float(value) for value in observation["state"]],
         "prompt": str(observation.get("task", "")),
     }
-    if "noise" in inputs:
+
+
+def _action_chunk_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    from array import array
+
+    if isinstance(case, ExternalRecordCase) and {"images", "state"} <= case.record.keys():
+        if "frame" in case.record or "cameras" in case.record:
+            raise BenchmarkError("provide named images and state or a recorded frame")
+        images = _explicit(case, "images")
+        state = _explicit(case, "state")
+        if not isinstance(images, list) or not images or not all(
+            isinstance(item, Mapping) and isinstance(item.get("name"), str) and item["name"] for item in images
+        ):
+            raise BenchmarkError("control input requires named images")
+        if not isinstance(state, list) or any(
+            type(value) not in (int, float) or not abs(value) <= float.fromhex("0x1.fffffep+127") for value in state
+        ):
+            raise BenchmarkError("control state must be an array of numbers")
+        request = {
+            "images": [{"name": item["name"], "image_path": _semantic_asset(item, root, "image_path")}
+                       for item in images],
+            "state": state,
+            "prompt": _optional_prompt(case, ""),
+        }
+    else:
+        request = _recorded_frame_request(case, root)
+    source = _operand_source(case, "noise", "noise")
+    noise_inputs = _inputs(case) if source is case else source
+    if source is not case and isinstance(source["noise"], list):
+        values = source["noise"]
+        if any(type(value) not in (int, float) for value in values):
+            raise BenchmarkError("record noise must contain numbers")
+        request["noise"] = list(values)
+    elif "noise" in noise_inputs:
         noise = array("f")
-        noise.frombytes(Path(_required_asset(inputs, ("noise",), root, "noise")).read_bytes())
+        noise.frombytes(Path(_required_asset(noise_inputs, ("noise",), root, "noise")).read_bytes())
         request["noise"] = [float(value) for value in noise]
     return request
 
