@@ -29,14 +29,16 @@ int main(int argc, char** argv) {
             c.system_prompt = request.at("system_prompt");
             c.enable_thinking = request.at("enable_thinking");
             const auto result = task->generate(request.at("prompt"), c);
-            if (request.contains("expected_token_ids") &&
-                (result.token_ids !=
-                     request.at("expected_token_ids").get<std::vector<std::int32_t>>() ||
-                 result.text != request.at("expected_text").get<std::string>()))
-                throw std::runtime_error("mimo_v2_flash generation differs on request " +
-                                         std::to_string(results.size()) + ": " +
-                                         nlohmann::json(result.token_ids).dump());
-            results.push_back({{"token_ids", result.token_ids}, {"text", result.text}});
+            const nlohmann::json actual{{"token_ids", result.token_ids}, {"text", result.text}};
+            if (request.contains("expected_token_ids")) {
+                const nlohmann::json expected{{"token_ids", request.at("expected_token_ids")},
+                                              {"text", request.at("expected_text")}};
+                if (actual != expected)
+                    throw std::runtime_error("mimo_v2_flash generation differs on request " +
+                                             std::to_string(results.size()) + ", expected " +
+                                             expected.dump() + ", got " + actual.dump());
+            }
+            results.push_back(actual);
             if (request.value("reject_without_thinking", false)) {
                 c.enable_thinking = false;
                 bool rejected = false;

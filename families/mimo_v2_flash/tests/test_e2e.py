@@ -208,6 +208,7 @@ def reference(root, case):
     model.eval()
     tokenizer = AutoTokenizer.from_pretrained(root, trust_remote_code=False, local_files_only=True)
     results = []
+    score_evidence = []
     with torch.inference_mode():
         for i, prompt in enumerate(case["prompts"]):
             if case["use_chat_template"][i]:
@@ -234,11 +235,26 @@ def reference(root, case):
                 use_cache=False,
                 eos_token_id=[151645],
                 pad_token_id=151643,
+                return_dict_in_generate=True,
+                output_scores=True,
             )
-            tokens = output[0, ids.shape[1] :].cpu().tolist()
+            tokens = output.sequences[0, ids.shape[1] :].cpu().tolist()
+            steps = []
+            for token, scores in zip(tokens, output.scores, strict=True):
+                values, indices = scores[0].topk(2)
+                steps.append(
+                    dict(
+                        token_id=token,
+                        score=scores[0, token].item(),
+                        top_ids=indices.tolist(),
+                        top_scores=values.tolist(),
+                    )
+                )
+            score_evidence.append(dict(prompt_ids=ids[0].tolist(), steps=steps))
             results.append(
                 dict(token_ids=tokens, text=tokenizer.decode(tokens, skip_special_tokens=True))
             )
+    record_evidence("reference_scores", score_evidence)
     del model
     gc.collect()
     torch.cuda.empty_cache()

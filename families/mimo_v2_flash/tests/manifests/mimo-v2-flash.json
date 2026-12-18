@@ -24,14 +24,14 @@
       "prompts": [
         "Hello",
         "Hi.",
-        "中文",
+        "What is the capital of France? Reply with only the city name.",
         "apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple apple",
         "Hello"
       ],
       "use_chat_template": [
         false,
         true,
-        false,
+        true,
         true,
         false
       ],
@@ -52,7 +52,7 @@
       "enable_thinking": [
         true,
         false,
-        true,
+        false,
         true,
         true
       ],
