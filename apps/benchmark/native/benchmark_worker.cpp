@@ -6,6 +6,7 @@
 #include "audio_observation.h"
 #include "cli/io.h"
 #include "config.h"
+#include "image_input_limits.h"
 #include "task_runtime.h"
 #include "text_generation_config.h"
 #include "trtmc/action.hpp"
@@ -153,8 +154,8 @@ Interface& require_interface(trtmc::ITask& task, const char* name) {
     return *value;
 }
 
-Image read_image(const std::string& path) {
-    auto image = trtmc::cli::io::read_image(path);
+Image read_image(const std::string& path, trtmc::app::ImageInputLimits limits = {}) {
+    auto image = trtmc::cli::io::read_image(path, 0, 0, limits.max_pixels, limits.max_decode_bytes);
     if (image.empty())
         throw std::runtime_error("cannot read image " + path);
     return image;
@@ -2981,6 +2982,50 @@ Json image_feature_observation(const trtmc::SpatialFeaturesResult& result) {
               {"coordinates", "image_edges"}}}};
 }
 
+std::string_view retrieval_task(const Json& request) {
+    const bool query = request.contains("query");
+    if (query == request.contains("image_path"))
+        throw std::invalid_argument("retrieve_embeddings requires exactly one query or image_path");
+    return query ? trtmc::TextToTokenFeatures::kTask : trtmc::ImageToRetrievalVectors::kTask;
+}
+
+Json run_retrieve_embeddings(const trtmc::Model& model, const Json& request, const Timing& timing,
+                             const std::string& selected, trtmc::app::ImageInputLimits limits) {
+    const auto inferred = retrieval_task(request);
+    if (inferred != selected)
+        throw std::invalid_argument("retrieval input does not match the selected Task");
+    check_batch_size(request, 1);
+    const auto matrix = [](trtmc::FloatMatrixView view) {
+        if (!view.rows || !view.columns)
+            throw std::runtime_error("retrieval returned an empty vector matrix");
+        return Json{
+            {"data", json_values(view.values)}, {"num_vectors", view.rows}, {"dim", view.columns}};
+    };
+    if (inferred == trtmc::TextToTokenFeatures::kTask) {
+        const auto task = task_for_operation<trtmc::TextToTokenFeatures>(model, selected);
+        const auto config = sdk_config(request, task.config_fields(), {"query", "batch_size"});
+        const trtmc::TextSource query{request.at("query").get<std::string>()};
+        return measure(
+            timing, [&]() { return task.run({query}, config); },
+            [&](const auto& result) { return matrix(result.features()); });
+    }
+    const auto task = task_for_operation<trtmc::ImageToRetrievalVectors>(model, selected);
+    const auto config = sdk_config(request, task.config_fields(), {"image_path", "batch_size"});
+    const auto path = request.at("image_path").get<std::string>();
+    std::optional<Image> cached;
+    if (!timing.asset_loading_included)
+        cached = read_image(path, limits);
+    return measure(
+        timing,
+        [&]() {
+            std::optional<Image> loaded;
+            if (!cached)
+                loaded = read_image(path, limits);
+            return task.run({sdk_image_view(cached ? *cached : *loaded)}, config);
+        },
+        [&](const auto& result) { return matrix(result.vectors()); });
+}
+
 Json run_extract_features(const trtmc::Model& model, const Json& request, const Timing& timing,
                           const std::string& task_id) {
     check_batch_size(request, 1);
@@ -5541,6 +5586,8 @@ struct Session {
     std::string runtime_root;
     double load_ms{0};
     bool generate_with_optional_image{false};
+    bool retrieve_from_inputs{false};
+    trtmc::app::ImageInputLimits retrieval_limits{};
     std::optional<trtmc::Model> model;
     std::unique_ptr<trtmc::ITask> task;
 };
@@ -5577,6 +5624,8 @@ Session open_session(const Json& request) {
     }
     Session session;
     session.operation = operation;
+    if (operation == "retrieve_embeddings")
+        session.retrieval_limits = trtmc::app::image_input_limits(bundle);
     session.primary = primary;
     session.runtime_root = runtime_root;
     if (!trtmc::app::uses_existing_task_runtime(primary)) {
@@ -5591,8 +5640,17 @@ Session open_session(const Json& request) {
             session.generate_with_optional_image = operation == "generate" &&
                                                    primary == trtmc::ImagesTextToText::kTask &&
                                                    model.supports<trtmc::TextContinuation>();
-            if (operation == "encode" && primary == trtmc::TextToEmbedding::kTask &&
-                model.supports<trtmc::TextToPooledFeatures>())
+            session.retrieve_from_inputs = operation == "retrieve_embeddings";
+            if (session.retrieve_from_inputs) {
+                // Empty service startup can advertise a bound mode before the first request.
+                if (operation_request.empty())
+                    selected = model.supports<trtmc::ImageToRetrievalVectors>()
+                                   ? trtmc::ImageToRetrievalVectors::kTask
+                                   : trtmc::TextToTokenFeatures::kTask;
+                else
+                    selected = retrieval_task(operation_request);
+            } else if (operation == "encode" && primary == trtmc::TextToEmbedding::kTask &&
+                       model.supports<trtmc::TextToPooledFeatures>())
                 selected = trtmc::TextToPooledFeatures::kTask;
             else if (session.generate_with_optional_image &&
                      !operation_request.contains("image_path"))
@@ -5747,6 +5805,12 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             measured = run_relation_scores(model, operation_request, timing, selected);
         else if (operation == "predict_structure")
             measured = run_structure(model, operation_request, timing, selected);
+        else if (operation == "retrieve_embeddings")
+            measured = run_retrieve_embeddings(model, operation_request, timing,
+                                               session.retrieve_from_inputs
+                                                   ? std::string(retrieval_task(operation_request))
+                                                   : selected,
+                                               session.retrieval_limits);
         else if (operation == "extract_features")
             measured = run_extract_features(model, operation_request, timing, selected);
         else if (operation == "encode")

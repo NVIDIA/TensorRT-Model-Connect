@@ -2,7 +2,8 @@
 
 This family owns `vidore/colqwen2-v1.0-hf`, revision
 `ddc07d2317c80f75fc742b7362ee9ad1912908f9`, through the
-`IMultiVectorRetrieval` Task and `trtmc retrieve-embeddings`.
+public `image_to_retrieval_vectors` and `text_to_token_features` v1.0 Tasks and
+`trtmc retrieve-embeddings`.
 
 The FP32 profile supports one 224×224 RGB document image or a text query,
 with at most 128 tokens including the published prompt and augmentation tokens.
@@ -11,6 +12,18 @@ It returns every normalized 128-dimensional token vector. The family implements
 Qwen2-VL temporal patch projection, spatial rotary vision attention, patch
 merging, causal text decoding and projection through TensorRT. CPU preprocessing
 and NFC byte BPE belong to this family. Native execution requires no Python.
+
+C11 and C++17 document results retain all 75 vectors in checkpoint order. Four
+framing or language rows precede 64 merged image slots and seven follow them.
+A query uses its entire returned matrix, including the ten augmentation rows,
+when taking the maximum similarity over document rows and summing over query
+rows. The projected vectors use the checkpoint's L2 normalization.
+
+A UTF-8 query receives the published query framing. Its token map identifies
+source and processor-inserted rows. Token-ID input supplies the complete
+prepared query and maps each row to its caller-supplied ID. Existing
+`multi_vector_retrieval` bundles retain their original interface. Both SDK
+Tasks can also load those bundles.
 
 Queries receive the processor's `Query: ` prefix, ten padding-token augmentation
 buffers, and a final newline. Images receive the published visual prompt.

@@ -4,7 +4,7 @@
  */
 
 #include "cli/sdk_dispatch.h"
-#include "trtmc/bundle.h"
+#include "image_input_limits.h"
 #include "trtmc/features.hpp"
 
 #include <algorithm>
@@ -19,36 +19,6 @@ using detail::has_option;
 using detail::require_option;
 using detail::text_source;
 using nlohmann::json;
-
-struct ImageInputLimits {
-    std::size_t max_pixels = 0;
-    std::size_t max_decode_bytes = 0;
-};
-
-std::size_t positive_size(const json& value, const char* name) {
-    if (!value.is_number_unsigned() || value == 0 ||
-        value.get<std::uint64_t>() > std::numeric_limits<std::size_t>::max())
-        throw std::invalid_argument(std::string(name) + " must be a positive integer");
-    return value.get<std::size_t>();
-}
-
-ImageInputLimits image_input_limits(const std::string& bundle_path) {
-    constexpr std::string_view name = "image_input_limits.json";
-    const BundleReader bundle(bundle_path);
-    const auto* section = bundle.find_section(name);
-    if (section == nullptr)
-        return {};
-    if (section->length > 256)
-        throw std::invalid_argument("image input limits section exceeds 256 bytes");
-    const auto bytes = bundle.read_section(name);
-    const auto limits = json::parse(bytes.begin(), bytes.end());
-    return {
-        positive_size(limits.at("max_decoded_pixels"), "max_decoded_pixels"),
-        limits.contains("max_decode_bytes")
-            ? positive_size(limits.at("max_decode_bytes"), "max_decode_bytes")
-            : 0,
-    };
-}
 
 json floats(Span<const float> values) {
     auto output = json::array();
@@ -307,6 +277,34 @@ bool dispatch_sdk_features(const Command& command, const Model& model, std::stri
         detail::write_json(output, value);
         return true;
     };
+    if (command.kind == CommandKind::kRetrieveEmbeddings) {
+        const bool query = has_option(command, "--query");
+        if (query == has_option(command, "--image"))
+            throw std::invalid_argument(
+                "retrieve-embeddings requires exactly one of --query or --image");
+        const auto selected = query ? TextToTokenFeatures::kTask : ImageToRetrievalVectors::kTask;
+        if (!command.selected_task.empty() && task_id != selected)
+            throw std::invalid_argument("retrieval input does not match the selected Task");
+        const auto matrix = [&](FloatMatrixView view) {
+            if (!view.rows || !view.columns)
+                throw std::runtime_error("retrieval returned an empty vector matrix");
+            return emit(
+                {{"data", floats(view.values)}, {"num_vectors", view.rows}, {"dim", view.columns}});
+        };
+        if (query) {
+            const auto task = model.task<TextToTokenFeatures>();
+            const auto config = detail::task_config(command, task.config_fields(), {"--query"});
+            const auto result = task.run({TextSource{require_option(command, "--query")}}, config);
+            return matrix(result.features());
+        }
+        const auto task = model.task<ImageToRetrievalVectors>();
+        const auto config = detail::task_config(command, task.config_fields(), {"--image"});
+        const auto limits = app::image_input_limits(command.bundle);
+        const auto image = detail::read_image(require_option(command, "--image"), limits.max_pixels,
+                                              limits.max_decode_bytes);
+        const auto result = task.run({image_view(image)}, config);
+        return matrix(result.vectors());
+    }
     if (task_id == TextToTokenFeatures::kTask) {
         command_kind(command, CommandKind::kEncode, task_id);
         return emit(invoke<TextToTokenFeatures>(command, model, {text_source(command)},
@@ -432,7 +430,7 @@ bool dispatch_sdk_features(const Command& command, const Model& model, std::stri
             : task_id == ImageToClassScores::kTask ? CommandKind::kClassify
                                                    : CommandKind::kExtractFeatures;
         command_kind(command, expected, task_id);
-        const auto limits = image_input_limits(command.bundle);
+        const auto limits = app::image_input_limits(command.bundle);
         const auto image = detail::read_image(require_option(command, "--image"), limits.max_pixels,
                                               limits.max_decode_bytes);
         const auto view = image_view(image);

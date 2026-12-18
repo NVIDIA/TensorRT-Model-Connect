@@ -130,6 +130,7 @@ own explicit benchmark inputs; a shared operation name does not imply support.
 | `speak` | `SpeechToSpeechResponse` |
 | `generate_image` | `TextToImage`, `ImagesTextToImageEdit`, `BatchTextToImage`, `TextToVideo`, `ImageTextActionToVideo` |
 | `classify` | `ImageToClassScores` |
+| `retrieve_embeddings` | `ImageToRetrievalVectors` for one document image or `TextToTokenFeatures` for one query. The result includes every row in `data`, with `num_vectors` and `dim`. |
 | `extract_features` | `ImageToTokenFeatures`, `ImageToPooledFeatures`, `ImageToTokenAndPooledFeatures`, `ImageToSpatialFeatures` |
 | `segment` | `ImageToSemanticSegmentation`, `ImagePointsToMasks` center helper |
 | `segment_prompted` | `ImagePointsToMasks`, `ImageTextToInstanceMasks` |

@@ -134,6 +134,7 @@ class ManifestCatalog:
                 task = selected_task_for_case(model)
                 if task in supported:
                     tp, cp = _parallel_sizes(model)
+                    operation = default_operation(task, primary_task=model.task, testcase=model.testcases[0])
             except BenchmarkError as error:
                 entries.append(
                     CatalogEntry(
@@ -155,7 +156,6 @@ class ManifestCatalog:
                     )
                 )
                 continue
-            operation = default_operation(task)
             if tp > 1 or cp > 1:
                 entries.append(
                     CatalogEntry(
@@ -325,6 +325,8 @@ def resolve_case(
     testcase = _select_testcase(model, case_name)
     task = selected_task_for_case(model, case_name, selected_task=selected_task)
     try:
+        if operation is None and task != model.task:
+            operation = default_operation(task, primary_task=model.task, testcase=testcase)
         resolution = resolve_task_case(
             task,
             testcase,

@@ -90,6 +90,27 @@ struct Fixture {
         check(result.status != 0 && result.output.empty(), message);
     }
 };
+void retrieval(const Fixture& fixture) {
+    using namespace trtmc;
+    const auto task = ImageToRetrievalVectors::kTask;
+    const auto document =
+        fixture.invoke("retrieve-embeddings", task, {"--image", fixture.image.string()});
+    check(document.status == 0 &&
+              json::parse(document.output) ==
+                  json{{"data", {1, 2, 3, 4, 5, 6}}, {"num_vectors", 3}, {"dim", 2}},
+          "all ordered document vectors use the retrieval matrix format");
+    const auto query =
+        fixture.invoke("retrieve-embeddings", task, {"--query", "abc", "--set", "scale=2"});
+    check(query.status == 0 &&
+              json::parse(query.output) == json{{"data", {2, 3}}, {"num_vectors", 1}, {"dim", 2}},
+          "sibling query Task preserves its configuration and matrix");
+    fixture.rejects("retrieve-embeddings", task, {}, "retrieval requires an input");
+    fixture.rejects("retrieve-embeddings", task,
+                    {"--image", fixture.image.string(), "--query", "abc"},
+                    "retrieval rejects mixed modalities");
+    fixture.rejects("retrieve-embeddings", task, {"--task", std::string(task), "--query", "abc"},
+                    "explicit image Task cannot receive a query");
+}
 void global_pooled_contracts(const Fixture& fixture) {
     for (const char* mode : {"global_pooled", "unknown_image_role"}) {
         const auto path = fixture.root / (std::string("features-cli-") + mode + ".bundle");
@@ -168,6 +189,7 @@ void image_pixel_limits(const Fixture& fixture) {
     for (const auto& [command, task] : {
              std::pair{"classify", trtmc::ImageToClassScores::kTask},
              std::pair{"embed", trtmc::ImageToEmbedding::kTask},
+             std::pair{"retrieve-embeddings", trtmc::ImageToRetrievalVectors::kTask},
          }) {
         const auto invoke_image = [&](const auto& image) {
             return run({"trtmc", command, path.string(), "--runtime-root", fixture.root.string(),
@@ -197,6 +219,7 @@ void image_pixel_limits(const Fixture& fixture) {
 
 void exercise(const Fixture& f) {
     using namespace trtmc;
+    retrieval(f);
     global_pooled_contracts(f);
     anonymous_classification(f);
     image_pixel_limits(f);
