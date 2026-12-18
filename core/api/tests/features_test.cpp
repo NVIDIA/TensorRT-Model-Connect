@@ -194,6 +194,57 @@ void spectral_features(const std::filesystem::path& root, const trtmc::LoadOptio
     std::filesystem::remove(path);
 }
 
+void document_layout_tokens(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
+    using namespace trtmc;
+    const auto path = root / "layout_tokens.bundle";
+    bundle(path, "layout_tokens");
+    const auto model = Model::load(path.string(), options);
+    const auto task = model.task<DocumentTokensToTokenAndPooledFeatures>();
+    const int32_t ids[] = {9, 7}, mask[] = {1, 0}, segments[] = {0, 1};
+    float boxes[] = {0, 0, 1, 1, 0.25F, 0, 0.5F, 0.5F};
+    const DocumentTokensToTokenAndPooledFeaturesRequest input{
+        {ids, 2}, {{boxes, 8}, 2, 4}, {mask, 2}, {segments, 2}};
+    const auto result = task.run(input);
+    const auto rows = result.token_features();
+    const std::vector<float> expected{9, 0, 1, 0, 7, 0.25F, 0, 1};
+    check(rows.rows == 2 && rows.columns == 4 &&
+              std::vector<float>(rows.values.begin(), rows.values.end()) == expected,
+          "input order, normalized coordinates, mask and segment IDs reach the family");
+    check(result.pooled_features().size() == 2 && result.pooled_features()[1] == -2,
+          "pooled and token vectors are independently sized");
+    check(!model.supports<DocumentWordsToTokenFeatures>(),
+          "pretokenized layout has a distinct Task ID");
+    auto bad = input;
+    bad.boxes.rows = 1;
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "one box row per token");
+    bad = input;
+    bad.attention_mask = {mask, 1};
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "mask length matches token IDs");
+    bad = input;
+    bad.token_type_ids = {segments, 1};
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "segment length matches token IDs");
+    const int32_t nonbinary[] = {1, 2};
+    bad = input;
+    bad.attention_mask = {nonbinary, 2};
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "attention mask is binary");
+    boxes[2] = -1;
+    rejects([&] { task.run(input); }, TRTMC_INVALID_ARGUMENT, "normalized boxes are ordered");
+    boxes[2] = 1;
+    rejects([&] { task.run(input, {{"unknown", true}}); }, TRTMC_INVALID_CONFIG,
+            "unknown document config rejected");
+    check(task.run({{ids, 2}, {{boxes, 8}, 2, 4}}).token_features().values[6] == 1,
+          "omitted mask and segments");
+    for (const auto* mode : {"layout_tokens_wrong_rows", "layout_tokens_wrong_shape",
+                             "layout_tokens_empty_pool", "layout_tokens_nonfinite"}) {
+        const auto invalid = root / (std::string(mode) + ".bundle");
+        bundle(invalid, mode);
+        auto provider =
+            Model::load(invalid.string(), options).task<DocumentTokensToTokenAndPooledFeatures>();
+        rejects([&] { provider.run(input); }, TRTMC_INTERNAL_ERROR,
+                "invalid document provider output rejected");
+    }
+}
+
 void document_features(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
     using namespace trtmc;
     const auto path = root / "document_features.bundle";
@@ -848,6 +899,7 @@ int main(int argc, char** argv) {
         video_relevance(root, options);
         spectral_features(root, options);
 
+        document_layout_tokens(root, options);
         document_features(root, options);
 
         entity_relations(root, options);

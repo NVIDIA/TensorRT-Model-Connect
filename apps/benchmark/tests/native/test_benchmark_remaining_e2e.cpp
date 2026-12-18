@@ -324,6 +324,22 @@ int main(int argc, char** argv) {
             request["operation"] = operation;
             request["request"] = std::move(args);
         };
+        select("document_tokens_to_token_and_pooled_features", "features_fixture",
+               "encode_document_tokens",
+               {{"token_ids", {8, 9}},
+                {"boxes", {{0, 0, 0, 0}, {0.25, 0, 0.5, 1}}},
+                {"attention_mask", {1, 0}},
+                {"token_type_ids", {0, 1}}});
+        const auto layout = run();
+        check(layout.at("observations").size() == 2 &&
+                  layout.at("observations")[0].at("encoded_documents") == 1 &&
+                  !layout.at("observations")[0].contains("values") &&
+                  !layout.at("observations")[1].contains("pooled_features") &&
+                  layout.at("output_summary").at("shape") == Json::array({2, 4}) &&
+                  layout.at("output_summary").at("values") ==
+                      Json::array({8, 0, 1, 0, 9, 0.25, 0, 1}) &&
+                  layout.at("output_summary").at("pooled_features") == Json::array({1.5, -2}),
+              "document-token benchmark preserves both vectors in its final summary");
         select("text_to_head_scores", "features_fixture", "head_scores",
                {{"token_ids", {7, 8}}, {"config", {{"scale", 2.0}}}});
         auto head = run();
