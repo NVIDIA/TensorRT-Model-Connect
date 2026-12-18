@@ -39,7 +39,7 @@ and tied language-head plan. Native inference loads one plan at a time and
 recomputes the full prefix per token. Device memory is bounded independently of
 total checkpoint size; plan loading and storage bandwidth can dominate latency.
 All tensor arithmetic executes through TensorRT. The BF16 build and native
-inference were exercised on one 48 GiB NVIDIA DRIVE P2021. The bundle for a
+inference were exercised on one GPU with 48 GiB of memory. The bundle for a
 72-token profile occupies about 152 GiB. Local storage also needs room for the
 checkpoint and staged plans.
 
