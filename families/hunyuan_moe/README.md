@@ -21,7 +21,8 @@ python -m pip install -r families/hunyuan_moe/requirements.txt
 python -m tensorrt_model_connect build tencent/Hunyuan-A13B-Instruct \
   --revision 290ddb9a56ed23c2c83a1c8081533e58925df952 \
   --precision bf16 --max-sequence-length 72 --output hunyuan.bundle
-trtmc run hunyuan.bundle --runtime-root build --prompt Hello \
+trtmc run hunyuan.bundle --runtime-root build \
+  --prompt "What is the capital of France? Answer:" \
   --max-new-tokens 2 --temperature 0 --use-chat-template false
 ```
 
@@ -37,8 +38,10 @@ The family emits an embedding plan, 32 decoder plans and a final normalization
 and tied language-head plan. Native inference loads one plan at a time and
 recomputes the full prefix per token. Device memory is bounded independently of
 total checkpoint size; plan loading and storage bandwidth can dominate latency.
-All tensor arithmetic executes through TensorRT. Keep enough local storage for
-the checkpoint, staged plans and final bundle.
+All tensor arithmetic executes through TensorRT. The BF16 build and native
+inference were exercised on one 48 GiB NVIDIA DRIVE P2021. The bundle for a
+72-token profile occupies about 152 GiB. Local storage also needs room for the
+checkpoint and staged plans.
 
 The BF16 generation reference is the built-in `HunYuanMoEV1ForCausalLM` in
 Transformers 5.19.0 with eager attention, `batched_mm` experts for both prefill

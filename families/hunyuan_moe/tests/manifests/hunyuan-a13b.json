@@ -16,10 +16,10 @@
       "premerge": true,
       "reference_precision": "bf16",
       "prompts": [
-        "Hello",
+        "What is the capital of France? Answer:",
         "Hi.",
         "你好",
-        "Hello"
+        "What is the capital of France? Answer:"
       ],
       "use_chat_template": [
         false,
