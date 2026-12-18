@@ -54,6 +54,8 @@ else()
   target_compile_definitions(trtmc_model_joy_echo PRIVATE TRTMC_JOY_ECHO_HAS_BYOK=0)
 endif()
 install(TARGETS trtmc_model_joy_echo LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE"
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/trtmc/families/joy_echo")
 if(TRTMC_BUILD_TESTS)
   target_compile_definitions(trtmc_model_joy_echo PRIVATE TRTMC_JOY_ECHO_TEST_TRACE)
   add_executable(test_joy_echo_sdk_cpp ${PROJECT_SOURCE_DIR}/families/joy_echo/tests/sdk_consumer.cpp)
