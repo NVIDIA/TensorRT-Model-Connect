@@ -10,10 +10,12 @@ import shutil
 
 from .checkpoint import SafetensorsCheckpoint
 from .config import Qwen4MoeConfig, _load_json_strict, load_config
+from .native_kernels import ensure_gdn_kernels
 from .support import TASKS
 
 _DEFAULT_CAPACITY = 4096
 _DEFAULT_CHUNK = 16
+_DEFAULT_DYNAMIC_CHUNK = 128
 _QWEN4_SPLIT_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
     r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
@@ -256,7 +258,12 @@ def build(request, writer) -> None:
     input_limit = min(4096, capacity - 1)
     if input_limit < 1:
         raise ValueError("qwen4_moe max_sequence_length must leave room for generation")
-    chunk = min(_DEFAULT_CHUNK, input_limit)
+    has_linear_attention = any(lt == "linear_attention" for lt in cfg.text.layer_types)
+    if has_linear_attention:
+        ensure_gdn_kernels()
+    use_byok_gdn = has_linear_attention
+    default_chunk = _DEFAULT_DYNAMIC_CHUNK if use_byok_gdn else _DEFAULT_CHUNK
+    chunk = min(default_chunk, input_limit)
     verbose = bool(request.verbose)
 
     writer.set_header(family="qwen4_moe", task=request.task, backend=request.backend)
@@ -315,7 +322,13 @@ def build(request, writer) -> None:
             del plan
 
         write_language_decoder(
-            checkpoint, writer, cfg.text, chunk=chunk, capacity=capacity, verbose=verbose
+            checkpoint,
+            writer,
+            cfg.text,
+            chunk=chunk,
+            capacity=capacity,
+            use_byok_gdn=use_byok_gdn,
+            verbose=verbose,
         )
 
     with writer.open_section("tokenizer.json") as out, tokenizer_path.open("rb") as src:
