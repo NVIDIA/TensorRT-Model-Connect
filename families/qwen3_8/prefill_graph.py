@@ -311,41 +311,42 @@ def add_deltanet_layer_prefill(
 
     if dynamic and qkv.dtype not in (trt.float16, trt.bfloat16):
         raise ValueError("a dynamic-length prefill engine needs fp16 or bf16 activations "
-                         "(the cuTile GDN prefill plugin)")
-    # The dynamic engine always uses the plugin: the block loop of the separate-ops delta rule
-    # has a fixed length per graph, so it cannot follow a runtime token count.
+                         "(the dynamic GDN BYOK kernel)")
+    # The dynamic engine uses the family-owned TVM-FFI BYOK CUDA GDN kernel: the block loop of
+    # the separate-ops delta rule has a fixed length per graph, so it cannot follow a runtime
+    # token count.
     if valid_len is not None and dynamic:
-        # Conv1d, gates, delta rule and gated RMSNorm as cuTile kernels (see
-        # native_plugins/gdn_prefill_plugin.cpp). Rows >= valid_len are inert.
-        from .native_plugins.gdn_plugin_builder import add_gdn_prefill_plugin
+        from .native_kernels import add_gdn_forward
 
         def f32_const(shape, array):
             return graph_ops.add_constant(network, shape, array, dtype=np.float32)
 
-        def bf16_rounded(array):
-            a = np.ascontiguousarray(array, dtype=np.float32)
-            if qkv.dtype != trt.bfloat16:
-                return a
-            u = a.view(np.uint32)
-            u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000
-            return u.astype(np.uint32).view(np.float32)
+        def act_const(shape, array):
+            tensor = f32_const(shape, array)
+            if tensor.dtype != qkv.dtype:
+                tensor = network.add_cast(tensor, qkv.dtype).get_output(0)
+            return tensor
 
-        gdn_layer = add_gdn_prefill_plugin(
-            network, trt,
-            inputs=[
-                qkv, z, a_raw, b_raw, conv_state_in,
-                f32_const((conv_dim, d_conv), bf16_rounded(weights[f"{prefix}.conv1d_weight"])),
-                f32_const((conv_dim,), bf16_rounded(weights[f"{prefix}.conv1d_bias"])),
-                f32_const((num_heads,), weights[f"{prefix}.A"]),
-                f32_const((num_heads,), weights[f"{prefix}.dt_bias"]),
-                f32_const((d_inner,), weights[f"{prefix}.deltanet_norm"]),
-                ssm_state_in, valid_len,
-            ],
-            num_heads=num_heads, num_kv_heads=num_kv_heads, head_dim=head_dim,
-            seq_len=T, bf16=qkv.dtype == trt.bfloat16, dynamic=dynamic)
-        gated = gdn_layer.get_output(0)
-        present_conv = gdn_layer.get_output(1)
-        present_ssm = gdn_layer.get_output(2)
+        gated, present_conv, present_ssm = add_gdn_forward(
+            network,
+            qkv=qkv,
+            z=z,
+            a_raw=a_raw,
+            b_raw=b_raw,
+            conv_state_in=conv_state_in,
+            conv_w=act_const((conv_dim, d_conv), weights[f"{prefix}.conv1d_weight"]),
+            conv_bias=act_const((conv_dim,), weights[f"{prefix}.conv1d_bias"]),
+            A=f32_const((num_heads,), weights[f"{prefix}.A"]),
+            dt_bias=f32_const((num_heads,), weights[f"{prefix}.dt_bias"]),
+            norm_w=f32_const((d_inner,), weights[f"{prefix}.deltanet_norm"]),
+            ssm_state_in=ssm_state_in,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            max_tokens=T,
+            gate_type="silu",
+            eps=1e-6,
+        )
     else:
         # ===== causal depthwise conv1d over [old state | new tokens] =====
         qkv_cols = _shuffle(network, qkv, first=(1, 0))  # [conv_dim, T]

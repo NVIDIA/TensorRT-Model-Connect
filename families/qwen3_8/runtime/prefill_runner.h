@@ -45,11 +45,23 @@
 #include "families/qwen3_8/runtime/hybrid_state.h"
 #include "trtmc/runtime/trt_module.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
 
 namespace trtmc {
+
+// Request-owned visual rows and provider MRoPE coordinates. Byte storage preserves
+// the decoder precision; a row is substituted only at its matching prompt token.
+struct Qwen38MediaPrompt {
+    std::vector<std::array<int32_t, 3>> positions;
+    std::vector<int32_t> feature_rows; // -1 for text, otherwise a row in features
+    std::vector<uint8_t> features;
+    DType dtype{DType::kFloat16};
+    int32_t hidden_size{0};
+    int32_t decode_position{0}; // next logical position, independent of KV length
+};
 
 class Qwen38PrefillRunner {
   public:
@@ -65,6 +77,10 @@ class Qwen38PrefillRunner {
 
     int32_t chunk_len() const { return chunk_len_; }
     bool dynamic() const { return dynamic_; }
+    bool has_media_inputs() const { return media_inputs_; }
+    int32_t media_hidden_size() const { return media_hidden_size_; }
+    DType media_dtype() const { return media_dtype_; }
+    void sync();
 
     // True if a chunk of n tokens still fits in the KV cache.
     bool fits(int32_t n) const;
@@ -74,7 +90,8 @@ class Qwen38PrefillRunner {
     // vocab-sized logits of the LAST token. If hidden_rows is non-null it
     // receives n * hidden_size final-normed hidden states, one row per token.
     void run_chunk(const int32_t* tokens, int32_t n, std::vector<float>& logits,
-                   std::vector<float>* hidden_rows = nullptr);
+                   std::vector<float>* hidden_rows = nullptr,
+                   const Qwen38MediaPrompt* media_prompt = nullptr);
 
   private:
     std::unique_ptr<ITrtModule> module_;
@@ -87,6 +104,10 @@ class Qwen38PrefillRunner {
     bool dynamic_;
     bool dynamic_cache_{false}; // cache_k/cache_v are bound with the filled length each call
     bool native_{false};        // the KV cache is updated in place by the engine
+    bool media_inputs_{false};
+    int32_t media_hidden_size_{0};
+    DType media_dtype_{DType::kFloat16};
+    std::size_t visual_row_bytes_{0};
 
     std::vector<DeviceTensor> present_k_;
     std::vector<DeviceTensor> present_v_;
@@ -94,6 +115,9 @@ class Qwen38PrefillRunner {
     std::vector<int32_t> tokens_buf_;
     std::vector<int32_t> positions_buf_;
     std::vector<float> mask_buf_;
+    std::vector<uint8_t> visual_buf_;
+    std::vector<int32_t> use_visual_buf_;
+    std::vector<int32_t> offsets_buf_;
     void* logits_ptr_{nullptr};
     void* decode_logits_ptr_{nullptr};
     void* hidden_ptr_{nullptr};

@@ -1189,6 +1189,114 @@ static void test_native_kv_cache() {
     cudaStreamDestroy(stream);
 }
 
+class MediaContractStubModule final : public trtmc::ITrtModule {
+  public:
+    MediaContractStubModule(cudaStream_t stream, int64_t row_dim, int64_t min_rows,
+                            int64_t max_rows, int32_t profile_index = 0)
+        : stream_(stream), row_dim_(row_dim), min_rows_(min_rows), max_rows_(max_rows),
+          profile_index_(profile_index) {}
+    trtmc::TensorMap forward(const trtmc::TensorMap&) override { return {}; }
+    trtmc::DeviceTensorMap forward_device(const trtmc::DeviceTensorMap&) override { return {}; }
+    void forward_async(const trtmc::TensorMap&) override {}
+    void forward_device_async(const trtmc::DeviceTensorMap&) override {}
+    void sync() override {}
+    cudaStream_t stream() const override { return stream_; }
+    void enable_cuda_graph() override {}
+    bool cuda_graph_active() const override { return false; }
+    bool cuda_graph_captured() const override { return false; }
+    int32_t profile_idx() const override { return profile_index_; }
+    std::vector<trtmc::TensorInfo> input_info() const override {
+        return {
+            {"visual_embedding", {row_dim_, 4}, trtmc::DType::kFloat16},
+            {"use_visual_embedding", {row_dim_, 1}, trtmc::DType::kInt32},
+            {"rotary_position_offsets", {row_dim_, 3}, trtmc::DType::kInt32},
+        };
+    }
+    std::vector<trtmc::TensorInfo> output_info() const override {
+        return {{"logits", {1, 4}, trtmc::DType::kFloat32}};
+    }
+    bool has_input(const std::string&) const override { return false; }
+    bool has_output(const std::string&) const override { return true; }
+    trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
+    std::vector<int64_t> tensor_shape(const std::string&) const override { return {1, 4}; }
+    std::vector<int64_t> input_profile_shape(const std::string& name, int32_t,
+                                             trtmc::ProfileShapeSelector sel) const override {
+        const int64_t cols =
+            name == "visual_embedding" ? 4 : (name == "use_visual_embedding" ? 1 : 3);
+        const int64_t rows = sel == trtmc::ProfileShapeSelector::kMin ? min_rows_ : max_rows_;
+        return {rows, cols};
+    }
+    int32_t optimization_profile_count() const override { return 2; }
+    void* device_ptr(const std::string&) const override { return nullptr; }
+    void bind_external(const std::string&, void*) override {}
+    void bind_external(const std::string&, void*, const std::vector<int64_t>&) override {}
+    int32_t input_rank(const std::string&) const override { return 2; }
+    bool input_is_dynamic(const std::string&) const override { return row_dim_ < 0; }
+    void reset_execution_context() override {}
+    void set_timing_label(std::string) override {}
+    bool ok() const override { return true; }
+    void keep_alive(std::shared_ptr<void>) override {}
+
+  private:
+    cudaStream_t stream_;
+    int64_t row_dim_;
+    int64_t min_rows_;
+    int64_t max_rows_;
+    int32_t profile_index_;
+};
+
+static void test_prefill_runner_media_contract_validation() {
+    cudaStream_t stream{};
+    cudaStreamCreate(&stream);
+    auto make_state = [&]() {
+        trtmc::Qwen38KvCacheLayout layout;
+        layout.native = true;
+        layout.num_kv_heads = 1;
+        layout.pad_rows = 8;
+        return std::make_unique<trtmc::Qwen38HybridState>(
+            std::make_unique<trtmc::Qwen38KvCache>(1, 16, 4, stream, trtmc::DType::kFloat16,
+                                                   trtmc::Qwen38KvCacheNames{}, layout),
+            std::make_unique<trtmc::Qwen38RecurrentState>(
+                1,
+                std::vector<trtmc::Qwen38RecurrentState::TensorSpec>{
+                    {"conv_state", {2}, "present_conv"}, {"ssm_state", {4}, "present_ssm"}},
+                stream));
+    };
+    auto state = make_state();
+    // Valid dynamic prefill [1, 8] + dynamic decode [1, 1] constructs cleanly.
+    {
+        trtmc::Qwen38PrefillRunner runner(
+            std::make_unique<MediaContractStubModule>(stream, -1, 1, 8, 0), *state, 8, 4, 4, stream,
+            true, std::make_unique<MediaContractStubModule>(stream, -1, 1, 1, 1));
+        check(runner.has_media_inputs(),
+              "prefill runner accepts dynamic media inputs covering [1, chunk_len] and decode [1]");
+    }
+    auto expect_reject = [&](std::unique_ptr<trtmc::ITrtModule> prefill,
+                             std::unique_ptr<trtmc::ITrtModule> decode, const char* msg) {
+        bool threw = false;
+        try {
+            trtmc::Qwen38PrefillRunner runner(std::move(prefill), *state, 8, 4, 4, stream, true,
+                                              std::move(decode));
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, msg);
+    };
+    expect_reject(std::make_unique<MediaContractStubModule>(stream, 1, 1, 1, 0), nullptr,
+                  "prefill runner rejects static media row dimension on dynamic prefill engine");
+    expect_reject(std::make_unique<MediaContractStubModule>(stream, -1, 1, 4, 0), nullptr,
+                  "prefill runner rejects media profile max below chunk_len");
+    expect_reject(std::make_unique<MediaContractStubModule>(stream, -1, 2, 8, 0), nullptr,
+                  "prefill runner rejects media profile min above 1");
+    expect_reject(std::make_unique<MediaContractStubModule>(stream, -1, 1, 8, 0),
+                  std::make_unique<MediaContractStubModule>(stream, 2, 2, 2, 1),
+                  "prefill runner rejects decode module with static media rows != 1");
+    expect_reject(std::make_unique<MediaContractStubModule>(stream, -1, 1, 8, 0),
+                  std::make_unique<MediaContractStubModule>(stream, -1, 2, 4, 1),
+                  "prefill runner rejects decode profile that excludes 1 row");
+    cudaStreamDestroy(stream);
+}
+
 int main(int argc, char** argv) {
     if (argc != 1) {
         if (argc != 5) {
@@ -1227,6 +1335,8 @@ int main(int argc, char** argv) {
     test_hybrid_pipeline();
     std::cerr << "RUN test_native_kv_cache()\n";
     test_native_kv_cache();
+    std::cerr << "RUN test_prefill_runner_media_contract_validation()\n";
+    test_prefill_runner_media_contract_validation();
     std::cerr << "RUN test_generate_applies_chat_template()\n";
     test_generate_applies_chat_template();
     if (failures > 0) {

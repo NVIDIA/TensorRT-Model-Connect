@@ -67,19 +67,10 @@ def _cuda_include_dir() -> Path:
 
 
 def prefill_plugin_unavailable_reason() -> str | None:
-    """None if the cuTile GDN prefill plugin can be built and loaded here, else why not."""
-    import importlib.util
+    """None if the dynamic GDN TVM-FFI BYOK kernel can be loaded here, else why not."""
+    from ..native_kernels import gdn_kernels_unavailable_reason
 
-    try:
-        if importlib.util.find_spec("cuda.tile") is None:
-            return "the cuda-tile package is not installed"
-    except ModuleNotFoundError:
-        return "the cuda-tile package is not installed"
-    try:
-        ensure_plugin_loaded()
-    except Exception as error:  # build tools, TensorRT or CUDA headers missing, ...
-        return f"the plugin library could not be built or loaded ({_error_summary(error)})"
-    return None
+    return gdn_kernels_unavailable_reason()
 
 
 def _error_summary(error: Exception) -> str:
