@@ -202,12 +202,12 @@ def build(request, writer):
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("llava_next_video does not support max_prefill_tokens")
     if (
-        request.task != "video_language_generation"
+        request.task != "video_text_to_text"
         or request.precision != "fp32"
         or request.backend != "trt"
     ):
         raise ValueError(
-            "llava_next_video requires video_language_generation, FP32 and backend=trt"
+            "llava_next_video requires video_text_to_text, FP32 and backend=trt"
         )
     for name, value, default in (
         ("max_batch_size", request.max_batch_size, 1),
