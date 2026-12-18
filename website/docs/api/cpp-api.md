@@ -118,8 +118,11 @@ exact values such as indices and layout decisions.
 C callers use `trtmc_structured_ranking_api_v1::result_view` to obtain a
 `trtmc_structured_ranking_result_view_v1`. Iterate over `outputs[0..output_count)`
 even for models with a single score tensor. The result layout changed in place.
-Rebuild the runtime, ranking family plugins and callers together. The Task
-version alone cannot distinguish the old and new layouts.
+Rebuild and deploy the runtime, ranking family plugins and callers together.
+The Task version alone cannot distinguish the old and new layouts. If you
+serve rankings through Triton, update its Model Connect backend before
+deployment. The backend must validate each configured output and build the
+response from the matching named tensor in `result_view`.
 
 `configure_cache(bytes, memory_ratio)` and `cache_stats()` expose optional cache
 controls/statistics through the same Task table; unsupported families report
