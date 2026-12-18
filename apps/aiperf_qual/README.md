@@ -18,7 +18,7 @@ Accuracy and performance qualification of every ready catalog model against its 
 |---|---|---|
 | Execution | One workload recorder, with native and TRTMC servers running separately and speaking the same `/v1/tasks/{operation}` protocol: TRTMC (`trtmc-perf-serve --backend trtmc`, later `trtmc-server`) and the native reference (`--backend reference`: the generic adapter of the operation, or a family's own pipeline, `families/<family>/reference/adapter.py`). AIPerf sends every request. | No (adapters: per family) |
 | Task | `config/tasks.yaml`: per catalog Task, its benchmarks (`absolute`) and checks (`supplementary`), and Perf settings. | No |
-| Model | Derived from the catalog entry and its Task; `config/models/<profile>.yaml` holds the profile's own settings (reference, benchmarks, requests, candidate build). The families hold no AIPerf settings. | Per profile |
+| Model | Derived from the catalog entry and its Task; `config/models/<profile>.yaml` holds the profile's own settings (reference, benchmarks, requests, candidate build). A supplementary check may reference a family-owned accuracy contract. | Per profile |
 
 `trtmc-aiperf-qual plan` prints the derived configuration of every model; `trtmc-aiperf-qual matrix`
 writes the execution matrix (native path, environment, workloads, checks, and whether each profile is
@@ -33,6 +33,20 @@ its official native model, using the unchanged family E2E IoU threshold of 0.90 
 This is conversion parity, not ADE20K semantic-segmentation accuracy. Acc and task-call P50 use the
 same requests. Remote-code module caches default to `hf-modules` beside the configured Hub cache;
 an explicit `HF_MODULES_CACHE` takes precedence.
+
+A `supplementary` entry can name one model-owned check with
+`{family_contract: reference/accuracy.json}`. The JSON file lives inside the
+owning family. The resolved manifest must be in that family's
+`tests/manifests` directory. The file contains a single supplementary check mapping,
+including its `check` name. The qualifier reads it as data when resolving the
+profile.
+
+Set `performance.family_contract` to a family-relative JSON path such as
+`reference/output.json` to select a family-owned output check. The file contains
+exactly `output_grader` and `output_grader_params`. Use an empty object for a
+grader without parameters. The two fields replace the Task defaults together.
+A profile cannot combine this reference with inline grading settings. The
+application profile still selects the workload and measurement settings.
 
 ### Accuracy
 
