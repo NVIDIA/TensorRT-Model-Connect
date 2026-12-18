@@ -99,8 +99,8 @@ def build_detector_engine(weights, cfg, *, precision, verbose=False, quant_ctx=N
 
 def build(request, writer) -> None:
     """Build one Deformable DETR bundle."""
-    if request.task != "object_detection":
-        raise ValueError("deformable_detr supports only task=object_detection")
+    if request.task != "image_to_boxes":
+        raise ValueError("deformable_detr supports only task=image_to_boxes")
     if request.backend not in {"trt", "trt_rtx"}:
         raise ValueError("deformable_detr supports only backend=trt")
     if request.dynamic_kv_cache:
