@@ -52,3 +52,12 @@ def test_native_kernels_discovers_cli_prefix(tmp_path, monkeypatch):
     got_family, got_bridge = native_kernels._resolve_libraries()
     assert got_family == family_lib
     assert got_bridge == bridge_lib
+
+
+def test_dynamic_graph_uses_explicit_native_kv_masking():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "graph.py").read_text(encoding="utf-8")
+    assert "add_kv_cache_update" in source
+    assert "key_value_lengths" not in source
+    assert "CausalMaskKind" not in source

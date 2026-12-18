@@ -250,7 +250,45 @@ def define_network(network, cfg: ModelConfig, weights: dict[str, np.ndarray], ma
     return g
 
 
-def _attention_dynamic(g, cfg, weights, prefix, hidden, cache_k, cache_v, cache_write_idx, kv_len):
+def _native_kv_attention_masks(
+    g: Graph,
+    token: trt.ITensor,
+    cache_write_idx: trt.ITensor,
+    kv_len: trt.ITensor,
+    max_cache: int,
+) -> tuple[trt.ITensor, trt.ITensor]:
+    """Build BOOL causal attention [1, 1, T, C] and active-prefix [1, 1, C, 1] masks."""
+    net = g.net
+    query_len = net.add_shape(token).get_output(0)
+    zero_i32 = g.const(np.array(0, dtype=np.int32), ())
+    one_i32 = g.const(np.array([1], dtype=np.int32), (1,))
+    query_iota = net.add_fill((1,), trt.FillOperation.LINSPACE, trt.int32)
+    query_iota.set_input(0, query_len)
+    query_iota.set_input(1, zero_i32)
+    query_iota.set_input(2, one_i32)
+    query_positions = g.ew(query_iota.get_output(0), cache_write_idx, _EW.SUM)
+    query_limits = g.ew(query_positions, one_i32, _EW.SUM)
+    one_i64 = g.const(np.array([1], dtype=np.int64), (1,))
+    qlim_shape = g.concat([query_len, one_i64], 0)
+    qlim_2d = net.add_shuffle(query_limits)
+    qlim_2d.set_input(1, qlim_shape)
+
+    key_positions = g.const(np.arange(max_cache, dtype=np.int32).reshape(1, max_cache))
+    active_len = g.reshape(kv_len, (1, 1))
+    causal = g.ew(key_positions, qlim_2d.get_output(0), _EW.LESS)
+    active = g.ew(key_positions, active_len, _EW.LESS)
+    valid = g.ew(causal, active, _EW.AND)
+
+    valid_shape = net.add_shape(valid).get_output(0)
+    leading_ones = g.const(np.array([1, 1], dtype=np.int64), (2,))
+    mask_shape = g.concat([leading_ones, valid_shape], 0)
+    attn_mask = net.add_shuffle(valid)
+    attn_mask.set_input(1, mask_shape)
+    active_prefix = g.reshape(active, (1, 1, max_cache, 1))
+    return attn_mask.get_output(0), active_prefix
+
+
+def _attention_dynamic(g, cfg, weights, prefix, hidden, cache_k, cache_v, cache_write_idx, attn_mask, active_prefix):
     def weight(name):
         return weights[f"{prefix}.{name}.weight"]
 
@@ -273,25 +311,21 @@ def _attention_dynamic(g, cfg, weights, prefix, hidden, cache_k, cache_v, cache_
         raise RuntimeError("Olmo Hybrid: TensorRT failed to create KV cache update layers")
     cache_k_out = update_k.get_output(0)
     cache_v_out = update_v.get_output(0)
-    max_cache = int(cache_k.shape[2])
     zero_bf16 = g.cast(g.scalar(0.0, 4), _BF16)
-    positions = g.const(np.arange(max_cache, dtype=np.int32).reshape(1, 1, max_cache, 1))
-    kv_len_4d = g.reshape(kv_len, (1, 1, 1, 1))
-    valid = g.ew(positions, kv_len_4d, _EW.LESS)
-    key_attn = g.net.add_select(valid, cache_k_out, zero_bf16).get_output(0)
-    val_attn = g.net.add_select(valid, cache_v_out, zero_bf16).get_output(0)
+    safe_k = g.net.add_select(active_prefix, cache_k_out, zero_bf16).get_output(0)
+    safe_v = g.net.add_select(active_prefix, cache_v_out, zero_bf16).get_output(0)
 
     scale = g.scalar(1.0 / math.sqrt(cfg.head_dim), 4)
     q_scaled = g.cast(g.ew(g.cast(q_4d, _F32), scale, _EW.PROD), _BF16)
-    attention = g.net.add_attention(
-        q_scaled, key_attn, val_attn, trt.AttentionNormalizationOp.SOFTMAX, False
-    )
-    if attention is None:
-        raise RuntimeError("Olmo Hybrid: TensorRT rejected native KV attention layer")
-    attention.decomposable = True
-    attention.key_value_lengths = kv_len
-    attention.causal_kind = trt.CausalMaskKind.LOWER_RIGHT
-    mixed = g.reshape(attention.get_output(0), (-1, cfg.hidden_size), (0, 2, 1, 3))
+    scores = g.mm(q_scaled, safe_k, _TRANSPOSE)
+    blocked = g.cast(g.scalar(-1.0e30, 4), _BF16)
+    masked_scores = g.net.add_select(attn_mask, scores, blocked).get_output(0)
+    softmax = g.net.add_softmax(masked_scores)
+    if softmax is None:
+        raise RuntimeError("Olmo Hybrid: TensorRT rejected native KV attention softmax layer")
+    softmax.axes = 1 << 3
+    context = g.mm(softmax.get_output(0), safe_v)
+    mixed = g.reshape(context, (-1, cfg.hidden_size), (0, 2, 1, 3))
     return g.linear(mixed, weight("o_proj")), cache_k_out, cache_v_out
 
 
@@ -345,13 +379,14 @@ def define_dynamic_network(
     kv_len = network.add_input("kv_len", trt.int32, (1,))
     hidden = network.add_gather(g.const(weights["model.embed_tokens.weight"]), token, 0).get_output(0)
     kv_shape = (1, cfg.num_attention_heads, max_cache, cfg.head_dim)
+    attn_mask, active_prefix = _native_kv_attention_masks(g, token, cache_write_idx, kv_len, max_cache)
     for layer, kind in enumerate(cfg.layer_types):
         prefix = f"model.layers.{layer}"
         if kind == FULL_ATTENTION:
             k = network.add_input(f"cache_k_{layer}", _BF16, kv_shape)
             v = network.add_input(f"cache_v_{layer}", _BF16, kv_shape)
             mixed, k_out, v_out = _attention_dynamic(
-                g, cfg, weights, f"{prefix}.self_attn", hidden, k, v, cache_write_idx, kv_len
+                g, cfg, weights, f"{prefix}.self_attn", hidden, k, v, cache_write_idx, attn_mask, active_prefix
             )
             mixed = g.rms_norm(mixed, weights[f"{prefix}.post_attention_layernorm.weight"], cfg.rms_norm_eps)
             g.output(f"cache_k_out_{layer}", k_out)
