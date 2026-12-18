@@ -137,14 +137,17 @@ own explicit benchmark inputs; a shared operation name does not imply support.
 | `encode` | `TextToPooledFeatures`, `TextToTokenFeatures` |
 | `embed` | `TextToEmbedding` |
 | `rerank` | `TextQueryDocumentsToRelevance` |
-| `decide` | `IStructuredDecision` |
+| `decide` | `DecisionRecordToScoredAnswers`, `VisualDecisionRecordToScoredAnswers` |
 | `control` | `ImageStateToActionChunk` |
 
-Structured decisions accept an opaque JSON `document` or `document_path`, with
-optional `image_paths` and `video_frame_paths`. The family interprets the schema.
-Timing covers record encoding, inference, and response construction; media-file
-decoding follows the benchmark's asset-loading policy. The output retains each
-question's option logits and probabilities.
+Supply either an opaque JSON `document` string or a `document_path`. The
+record-only Task rejects media. The visual Task requires at least one image
+or video in `image_paths` or `video_frame_paths`. Keep the order expected by
+the record. Use `testcase.config` for family settings such as
+`max_state_tokens` when the Task declares them. The family interprets the
+schema. Timing covers record encoding, inference and response construction.
+Media decoding follows the benchmark's asset-loading policy. The output
+retains each question's option logits and probabilities.
 
 For semantic Task manifests, explicitly specified generation controls retain
 their types; omitted controls use the family defaults. A testcase can supply
