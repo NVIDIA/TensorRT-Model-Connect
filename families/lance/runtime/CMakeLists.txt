@@ -6,6 +6,7 @@ add_library(trtmc_model_lance SHARED
   image_preprocessor.cpp
   kv_cache.cpp
   pipeline.cpp
+  task_bindings.cpp
   plugin.cpp
   plugin_helpers.cpp
   sampler.cpp
@@ -80,6 +81,7 @@ if(TRTMC_BUILD_TESTS)
   )
   target_include_directories(test_lance_runtime_config_contract PRIVATE
     ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/core/runtime/include
   )
   target_include_directories(test_lance_runtime_config_contract SYSTEM PRIVATE
     ${PROJECT_SOURCE_DIR}/third_party/stb
@@ -113,4 +115,20 @@ if(TRTMC_BUILD_TESTS)
   target_include_directories(test_lance_kv_cache SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
   target_compile_options(test_lance_kv_cache PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME lance_kv_cache COMMAND test_lance_kv_cache)
+  set(test_directory "${PROJECT_SOURCE_DIR}/families/lance/tests/cpp")
+  add_executable(test_lance_task_contract ${test_directory}/test_task_contract.cpp)
+  target_include_directories(test_lance_task_contract PRIVATE
+    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_include_directories(test_lance_task_contract SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
+  target_link_libraries(test_lance_task_contract PRIVATE trtmc_model_lance trtmc_core nlohmann_json::nlohmann_json)
+  add_test(NAME test_lance_task_contract COMMAND test_lance_task_contract)
+  set_tests_properties(test_lance_task_contract PROPERTIES LABELS cpu)
+
+  add_executable(test_lance_sdk ${test_directory}/sdk_consumer.c ${test_directory}/sdk_consumer.cpp)
+  target_include_directories(test_lance_sdk SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
+  target_link_libraries(test_lance_sdk PRIVATE trtmc_c nlohmann_json::nlohmann_json)
+  set_target_properties(test_lance_sdk PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" C_STANDARD 11 C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  add_dependencies(test_lance_task_contract test_lance_sdk)
 endif()

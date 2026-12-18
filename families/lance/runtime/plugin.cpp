@@ -34,7 +34,14 @@ std::string section_text(const BundleReader& bundle, const char* name) {
 std::int32_t require_int(const nlohmann::json& json, const char* key) {
     if (!json.contains(key) || !json.at(key).is_number_integer())
         throw std::runtime_error(std::string("Lance runtime.json requires integer ") + key);
-    return json.at(key).get<std::int32_t>();
+    const auto& value = json.at(key);
+    if (value.is_number_unsigned()) {
+        if (value.get<std::uint64_t>() > INT32_MAX)
+            throw std::runtime_error(std::string("Lance runtime integer exceeds int32: ") + key);
+    } else if (value.get<std::int64_t>() < INT32_MIN || value.get<std::int64_t>() > INT32_MAX) {
+        throw std::runtime_error(std::string("Lance runtime integer exceeds int32: ") + key);
+    }
+    return value.get<std::int32_t>();
 }
 
 std::int32_t require_positive_int(const nlohmann::json& json, const char* key) {
@@ -77,6 +84,11 @@ LanceKvCacheNames build_kv_names(const nlohmann::json& config, std::int32_t num_
 } // namespace trtmc::lance_factory
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    const auto primary = context.reader.info().task;
+    if (primary != trtmc::IVisionLanguageGeneration::kTask &&
+        primary != trtmc::internal::IImagesTextToText::kTask &&
+        primary != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("Lance requires an image or text continuation bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("lance does not support --kv-cache-size");
     using namespace trtmc;
@@ -110,22 +122,35 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
 
     const auto num_layers = lance_factory::require_positive_int(config, "num_layers");
     const auto max_cache_length = lance_factory::require_positive_int(config, "max_cache_length");
+    if (max_cache_length > INT32_MAX / 2 ||
+        static_cast<std::size_t>(num_layers) > decode.module->input_info().size() / 2 ||
+        static_cast<std::size_t>(num_layers) > prefill.module->input_info().size() / 2)
+        throw std::runtime_error(
+            "Lance layer count or cache capacity disagrees with the text plans");
     auto kv_names = lance_factory::build_kv_names(config, num_layers);
-    const auto cache_k_name = kv_names.cache_k.front();
-    const auto cache_shape = decode.module->tensor_shape(cache_k_name);
-    if (cache_shape.size() < 2 || cache_shape[1] <= 0)
-        throw std::runtime_error("Lance decode engine has invalid KV-cache shape");
-    const auto kv_dim = static_cast<std::int32_t>(cache_shape[1]);
-    const auto cache_dtype = decode.module->tensor_dtype(cache_k_name);
-    std::unique_ptr<LanceInferenceState> state =
-        std::make_unique<LanceKvCache>(num_layers, max_cache_length, kv_dim,
-                                       decode.module->stream(), cache_dtype, std::move(kv_names));
+    const auto& first = kv_names.cache_k.front();
+    const auto shape = decode.module->tensor_shape(first);
+    const auto dtype = decode.module->tensor_dtype(first);
+    if (shape.size() != 2 || shape[0] != max_cache_length || shape[1] <= 0 ||
+        shape[1] > INT32_MAX ||
+        (dtype != DType::kFloat32 && dtype != DType::kFloat16 && dtype != DType::kBFloat16) ||
+        static_cast<uint64_t>(shape[1]) > PTRDIFF_MAX / dtype_size(dtype) / max_cache_length)
+        throw std::runtime_error("Lance decode engine has invalid KV-cache dimensions or type");
+    for (const auto* module : {decode.module.get(), prefill.module.get()})
+        for (const auto* keys : {&kv_names.cache_k, &kv_names.cache_v})
+            for (const auto& key : *keys)
+                if (!module->has_input(key) || module->tensor_shape(key) != shape ||
+                    module->tensor_dtype(key) != dtype)
+                    throw std::runtime_error("Lance text plan disagrees with its KV cache: " + key);
+    const auto kv_dim = static_cast<int32_t>(shape[1]);
 
+    LanceKvCache::validate_present(*decode.module, kv_names, kv_dim, dtype, 1, 1);
     auto tokenizer = create_tokenizer_from_bundle(context.reader);
     if (!tokenizer)
         throw std::runtime_error("Lance bundle does not contain its required tokenizer");
 
     LanceConfig model;
+    model.primary_task = primary;
     model.vocab_size = lance_factory::require_positive_int(config, "vocab_size");
     model.id_bos = lance_factory::require_int(config, "id_bos");
     model.id_eos = lance_factory::require_int(config, "id_eos");
@@ -138,6 +163,38 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     model.present_k_pattern = io.at("present_k_pattern").get<std::string>();
     model.present_v_pattern = io.at("present_v_pattern").get<std::string>();
     auto preprocess = lance_parse_preprocess_config(runtime_text);
+    if (model.prefill_max_length > max_cache_length || model.id_bos < 0 ||
+        model.id_bos >= model.vocab_size || model.id_eos < 0 || model.id_eos >= model.vocab_size ||
+        model.image_token_id < 0 || model.image_token_id >= model.vocab_size ||
+        tokenizer->id_for_token(preprocess.image_token_str) != model.image_token_id)
+        throw std::runtime_error("Lance text profile or special token metadata is inconsistent");
+    const auto side = preprocess.fixed_image_size, patch = preprocess.patch_size,
+               merge = preprocess.merge_size;
+    if (preprocess.preprocessor_type != "merge_group_chw" ||
+        preprocess.interpolation != "bicubic" || side != 448 || patch <= 0 || side % patch != 0 ||
+        merge <= 0 || (side / patch) % merge != 0 || preprocess.temporal_patch_size != 2)
+        throw std::runtime_error("Lance requires its native merged RGB patch geometry");
+    const auto grid = side / patch / merge;
+    if (preprocess.num_image_pad_tokens != grid * grid ||
+        !vision.module->has_input("pixel_values") ||
+        vision.module->tensor_dtype("pixel_values") != DType::kFloat32 ||
+        vision.module->tensor_shape("pixel_values") != std::vector<int64_t>{6, side, side} ||
+        !vision.module->has_output("image_features") ||
+        vision.module->tensor_dtype("image_features") != DType::kFloat32 ||
+        vision.module->tensor_shape("image_features") !=
+            std::vector<int64_t>{grid * grid, model.vision_output_dim})
+        throw std::runtime_error(
+            "Lance vision plan disagrees with the preprocessing and embedding geometry");
+    for (const auto* module : {decode.module.get(), prefill.module.get()}) {
+        const auto dims = module->tensor_shape("input_embed");
+        if (!module->has_input("input_embed") ||
+            module->tensor_dtype("input_embed") != DType::kFloat32 || dims.size() != 2 ||
+            dims.back() != model.vision_output_dim)
+            throw std::runtime_error(
+                "Lance vision features disagree with the decoder embedding width");
+    }
+    std::unique_ptr<LanceInferenceState> state = std::make_unique<LanceKvCache>(
+        num_layers, max_cache_length, kv_dim, decode.module->stream(), dtype, std::move(kv_names));
     return new LancePipeline(std::move(decode.module), std::move(vision.module), std::move(state),
                              std::move(model), std::move(preprocess), options.stream,
                              std::move(tokenizer), "", std::move(prefill.module));

@@ -4,7 +4,7 @@
   "hf_revision": "7395315758865e6f56ab87ad06a88c7ac172f056",
   "bundle": "lance-3b-x2t-image.bundle",
   "family": "lance",
-  "task": "vision_language_generation",
+  "task": "images_text_to_text",
   "precision": "bf16",
   "testcases": [
     {
