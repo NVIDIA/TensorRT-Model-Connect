@@ -23,7 +23,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "marian"
-TASKS = frozenset({"text_generation"})
+TASKS = frozenset({"conditional_text_generation"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -221,7 +221,7 @@ def test_build_generates_tokenizer_without_mutating_read_only_snapshot(
                 model_dir=snapshot,
                 output_path=tmp_path / "marian.bundle",
                 family=FAMILY,
-                task="text_generation",
+                task="conditional_text_generation",
                 precision="fp16",
             ),
             writer,
@@ -516,6 +516,34 @@ def _native(
     )
 
 
+def _verify_sdk_clients(bundle, runtime_root, model_dir, manifest, case, actual, tmp_path):
+    import numpy as np
+    from transformers import AutoTokenizer
+
+    prompt = _case_text(case)
+    ids = tmp_path / "sdk-expected-tokens.i32"
+    np.asarray(actual["token_ids"], dtype=np.int32).tofile(ids)
+    limit = int(case["max_new_tokens"])
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    fixture = tmp_path / "cpp-translation.json"
+    fixture.write_text(json.dumps({"source_ids": tokenizer(prompt).input_ids, "limit": limit,
+                                  "target_ids": actual["token_ids"], "text": actual["text"]}))
+
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root)
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(x for x in (str(runtime_root), env.get("LD_LIBRARY_PATH")) if x)
+    size = int(manifest["tensor_parallel_size"])
+    for language, arguments in (("c", [prompt, str(limit), str(ids), actual["text"]]),
+                                ("cpp", [str(fixture)])):
+        invocation = [str(build_dir / f"test_marian_sdk_{language}"), str(bundle), str(runtime_root), *arguments]
+        if size > 1:
+            env["TRTMC_NCCL_RENDEZVOUS"] = str(tmp_path / f"sdk-{language}.nccl-rendezvous")
+            invocation = ["mpirun", "--tag-output", "-x", "LD_LIBRARY_PATH", "-x",
+                          "TRTMC_NCCL_RENDEZVOUS", "-np", str(size), *invocation]
+        subprocess.run(invocation, check=True, env=env, timeout=600)
+        record_evidence("commands", {"argv": invocation})
+
+
 def _official_reference(model_dir: Path, manifest: dict, case: dict, tmp_path: Path):
     manifest["task"]
     import torch
@@ -561,6 +589,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         _build(model_dir, bundle, manifest)
     with evidence_stage("native"):
         actual = _native(binary, runtime_root, bundle, model_dir, manifest, case, tmp_path)
+        _verify_sdk_clients(bundle, runtime_root, model_dir, manifest, case, actual, tmp_path)
     record_evidence("native", actual)
     with evidence_stage("reference"):
         expected = _official_reference(model_dir, manifest, case, tmp_path)
