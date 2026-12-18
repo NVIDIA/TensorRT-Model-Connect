@@ -355,7 +355,7 @@ def _build_request(model_dir: Path, **updates):
         video_num_frames=None,
         max_batch_size=1,
         context_parallel_size=1,
-        task="text_generation",
+        task="text_translation",
         model_dir=model_dir,
         precision="fp16",
         max_sequence_length=16,
