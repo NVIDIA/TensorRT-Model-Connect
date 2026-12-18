@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "video_llama_3"
 TASKS = frozenset({"image_to_spatial_features"})
@@ -55,11 +56,14 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     assert not loading["mismatched_keys"]
     reference = reference.eval()
     pixels = np.random.default_rng(461).integers(0, 256, (224, 224, 3), dtype=np.uint8)
+    atol, rtol = 0.001, 0.0001
+    record_evidence("thresholds", {"atol": atol, "rtol": rtol})
     # Native-resolution single-canvas inputs preserve the published processor defaults.
     for index, source in enumerate((pixels, pixels[::-1].copy())):
         image = Image.fromarray(source)
         path = tmp_path / f"input-{index}.png"
         image.save(path)
+        record_evidence("inputs", {"image": path, "fixture": index})
         result = subprocess.run(
             [
                 str(binary),
@@ -101,8 +105,12 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             assert native["axes"] == ["channel", "y", "x"]
             assert native["stride_y"] == native["stride_x"] == 14
             values = np.asarray(native["values"], dtype=np.float32).reshape(features.shape)
+            record_evidence("native", {"fixture": index, "values": values})
+            record_evidence("reference", {"fixture": index, "values": features})
             assert np.isfinite(values).all()
-            np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
+            np.testing.assert_allclose(
+                values, features, atol=atol, rtol=rtol, err_msg=f"fixture: {index}"
+            )
         transform = actual["source_to_processed"]
         assert transform["scale_y"] == transform["scale_x"] == 1.0
         assert transform["offset_y"] == transform["offset_x"] == 0.0
