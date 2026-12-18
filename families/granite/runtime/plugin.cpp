@@ -12,10 +12,12 @@
 #include "trtmc/runtime/family_factory.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace trtmc::granite {
@@ -39,10 +41,26 @@ struct RuntimeConfig {
     std::string decoder_engine_layout;
 };
 
+std::int32_t signed_integer(const nlohmann::json& value, const char* name) {
+    if (value.is_number_unsigned()) {
+        const auto n = value.get<std::uint64_t>();
+        if (n <= std::numeric_limits<std::int32_t>::max())
+            return static_cast<std::int32_t>(n);
+    } else if (value.is_number_integer()) {
+        const auto n = value.get<std::int64_t>();
+        if (n >= std::numeric_limits<std::int32_t>::min() &&
+            n <= std::numeric_limits<std::int32_t>::max())
+            return static_cast<std::int32_t>(n);
+    }
+    throw std::runtime_error(std::string("granite runtime.json has invalid '") + name + "'");
+}
+
 template <typename T>
 T require_value(const nlohmann::json& json, const char* name) {
     if (!json.contains(name))
         throw std::runtime_error(std::string("granite runtime.json missing '") + name + "'");
+    if constexpr (std::is_same_v<T, std::int32_t>)
+        return signed_integer(json.at(name), name);
     try {
         return json.at(name).get<T>();
     } catch (const nlohmann::json::exception&) {
@@ -55,9 +73,9 @@ std::int32_t require_eos_token(const nlohmann::json& json) {
         throw std::runtime_error("granite runtime.json missing 'eos_token_id'");
     const auto& value = json.at("eos_token_id");
     if (value.is_number_integer())
-        return value.get<std::int32_t>();
+        return signed_integer(value, "eos_token_id");
     if (value.is_array() && !value.empty() && value.front().is_number_integer())
-        return value.front().get<std::int32_t>();
+        return signed_integer(value.front(), "eos_token_id");
     throw std::runtime_error("granite runtime.json has invalid 'eos_token_id'");
 }
 
@@ -90,10 +108,14 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         require_value<std::string>(json, "precision"),
         require_value<std::string>(json, "decoder_engine_layout"),
     };
+    // A full prefill mask spans the cache and up to one cache-length of new tokens.
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 || config.vocab_size <= 0 ||
-        config.max_cache_length <= 0 || config.tensor_parallel_size <= 0 ||
-        config.num_key_value_heads * config.head_dim > config.hidden_size) {
+        config.max_cache_length <= 0 ||
+        config.max_cache_length > std::numeric_limits<std::int32_t>::max() / 2 ||
+        config.tensor_parallel_size <= 0 ||
+        static_cast<std::int64_t>(config.num_key_value_heads) * config.head_dim >
+            config.hidden_size) {
         throw std::runtime_error("granite runtime.json contains invalid dimensions");
     }
     if (config.num_key_value_heads % config.tensor_parallel_size != 0)
@@ -192,6 +214,7 @@ ITask* create(const FamilyContext& context) {
         throw std::runtime_error("granite failed to create KV cache");
 
     GraniteTextGenConfig text_config;
+    text_config.primary_task = context.reader.info().task;
     text_config.vocab_size = config.vocab_size;
     text_config.id_bos = config.bos_token_id;
     text_config.id_eos = config.eos_token_id;
@@ -209,6 +232,9 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::granite
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    const auto task = context.reader.info().task;
+    if (task != "text_generation" && task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("granite requires a text continuation bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("granite does not support --kv-cache-size");
     return trtmc::granite::create(context);
