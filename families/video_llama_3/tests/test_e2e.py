@@ -55,6 +55,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     assert not loading["missing_keys"]
     assert not loading["mismatched_keys"]
     reference = reference.eval()
+    # CPU kernels can amplify FP32 rounding differences through the vision encoder.
+    reference.vision_model.double()
+    reference.projector.double()
     pixels = np.random.default_rng(461).integers(0, 256, (224, 224, 3), dtype=np.uint8)
     atol, rtol = 0.001, 0.0001
     record_evidence("thresholds", {"atol": atol, "rtol": rtol})
