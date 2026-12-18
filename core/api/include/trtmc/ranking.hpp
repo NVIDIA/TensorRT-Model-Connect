@@ -22,34 +22,14 @@ struct StructuredRankingRequest {
     Span<const RankingFeatureView> features;
 };
 using RankingOutputView = trtmc_ranking_output_v1;
-class StructuredRankingResult {
+class StructuredRankingResult : public detail::ViewResult<trtmc_structured_ranking_result_view_v1> {
   public:
-    StructuredRankingResult(detail::ResultOwner owner,
-                            const trtmc_structured_ranking_api_v1* api) noexcept
-        : owner_(std::move(owner)), api_(api) {}
+    using ViewResult::ViewResult;
     Span<const RankingOutputView> outputs() const {
-        const auto result = read(api_->outputs_view);
+        const auto result = view();
         return {result.outputs, static_cast<std::size_t>(result.output_count)};
     }
-    trtmc_candidate_scores_view_v1 view() const { return read(api_->result_view); }
-    trtmc_f32_matrix_view_v1 scores() const { return view().scores; }
-    std::uint32_t kind() const { return view().kind; }
-
-  private:
-    template <class View>
-    View read(trtmc_status(TRTMC_CALL* get)(const trtmc_result*, View*, trtmc_error**)) const {
-        View view{};
-        if (owner_.get()) {
-            trtmc_error* error = nullptr;
-            const auto status = get(owner_.get(), &view, &error);
-            detail::check(owner_.api(), status, error);
-        }
-        return view;
-    }
-    detail::ResultOwner owner_;
-    const trtmc_structured_ranking_api_v1* api_;
 };
-using CandidateScoresResult = StructuredRankingResult;
 using RankingCacheStats = trtmc_ranking_cache_stats_v1;
 class StructuredRanking {
   public:
@@ -78,7 +58,7 @@ class StructuredRanking {
         const auto status = api_->run(model_->handle, &request, &options, &raw, &error);
         detail::ResultOwner owner(model_, raw);
         detail::check(model_->api, status, error);
-        return StructuredRankingResult(std::move(owner), api_);
+        return StructuredRankingResult(std::move(owner), api_->result_view);
     }
     RankingCacheStats cache_stats() const {
         RankingCacheStats out{};

@@ -115,16 +115,11 @@ shapes. Each FP32 score tensor has its own score kind. Core checks for finite
 scores and validates probabilities in [0,1]. INT32 and INT64 outputs preserve
 exact values such as indices and layout decisions.
 
-C callers use `trtmc_structured_ranking_api_v1::outputs_view` to read the
-complete output array. This operation is appended to the 1.0 table. Before
-calling it, check that `header.byte_size >= sizeof(trtmc_structured_ranking_api_v1)`.
-The C++ wrapper checks the table size when binding the Task. Rebuild ranking
-family plugins with the matching runtime.
-
-For one FP32 matrix in row and candidate order, C callers can still use
-`result_view` and C++ callers can use `scores()` and `kind()`. These accessors
-return `TRTMC_UNSUPPORTED` for other results. Both views borrow the same
-storage and preserve padding and order.
+C callers use `trtmc_structured_ranking_api_v1::result_view` to obtain a
+`trtmc_structured_ranking_result_view_v1`. Iterate over `outputs[0..output_count)`
+even for models with a single score tensor. The result layout changed in place.
+Rebuild the runtime, ranking family plugins and callers together. The Task
+version alone cannot distinguish the old and new layouts.
 
 `configure_cache(bytes, memory_ratio)` and `cache_stats()` expose optional cache
 controls/statistics through the same Task table; unsupported families report

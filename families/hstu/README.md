@@ -80,8 +80,8 @@ Include `<trtmc/trtmc.hpp>`, load a bundle with `trtmc::Model::load`, and bind
 FP32 candidate scores. Input storage borrows through the synchronous call;
 result views remain valid for the result's lifetime. C callers use
 `TRTMC_TASK_STRUCTURED_RANKING` and `trtmc_structured_ranking_api_v1`.
-DLRMv3 returns one FP32 probability matrix named `scores`. The C API exposes
-it through both `result_view` and the named tensor array in `outputs_view`.
+DLRMv3 returns one FP32 probability matrix named `scores`. Read it from
+`result.outputs()` in C++ or the output array returned by `result_view` in C.
 See the executable [C consumer](tests/sdk_consumer.c) and
 [C++ consumer](tests/sdk_consumer.cpp), both executed by every named CI case.
 Tensor schemas and scores follow DLRMv3:

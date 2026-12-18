@@ -4,7 +4,6 @@
  */
 #ifndef TRTMC_RANKING_H
 #define TRTMC_RANKING_H
-#include "trtmc/matrix.h"
 #include "trtmc/scores.h"
 #ifdef __cplusplus
 extern "C" {
@@ -45,12 +44,6 @@ typedef struct {
     const trtmc_ranking_output_v1* outputs;
     uint64_t output_count;
 } trtmc_structured_ranking_result_view_v1;
-/* Single FP32 matrix in family-defined row and candidate order, including
- * padding. Nested storage borrows the owned result lifetime. */
-typedef struct {
-    trtmc_f32_matrix_view_v1 scores;
-    uint32_t kind;
-} trtmc_candidate_scores_view_v1;
 typedef struct {
     uint32_t supported;
     uint64_t budget_bytes, reserved_bytes, used_bytes, peak_bytes;
@@ -62,9 +55,8 @@ typedef struct {
     trtmc_api_header header;
     trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_structured_ranking_request_v1*,
                                   const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
-    /* Single-matrix convenience view. Returns TRTMC_UNSUPPORTED for other results. */
-    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_candidate_scores_view_v1*,
-                                          trtmc_error**);
+    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*,
+                                          trtmc_structured_ranking_result_view_v1*, trtmc_error**);
     /* Idle statistics are copied into out. Families without a cache report
      * supported=0; configuring such a model returns UNSUPPORTED. Configure
      * serializes with run. Both zero selects the family default; otherwise
@@ -73,10 +65,6 @@ typedef struct {
                                           trtmc_error**);
     trtmc_status(TRTMC_CALL* configure_cache)(trtmc_model*, uint64_t bytes, double memory_ratio,
                                               trtmc_error**);
-    /* All named outputs. Check header.byte_size >= sizeof(trtmc_structured_ranking_api_v1)
-     * before calling this operation with an older runtime. */
-    trtmc_status(TRTMC_CALL* outputs_view)(const trtmc_result*,
-                                           trtmc_structured_ranking_result_view_v1*, trtmc_error**);
 } trtmc_structured_ranking_api_v1;
 #ifdef __cplusplus
 }

@@ -43,20 +43,21 @@ int main(int argc, char** argv) {
                                 {t.shape, t.rank},
                                 {static_cast<const std::uint8_t*>(t.data), t.byte_size}});
         auto result = task.run({{features.data(), features.size()}});
-        const auto scores = result.scores();
         const auto outputs = result.outputs();
-        if (outputs.size() != 1 ||
-            std::string_view(outputs[0].name.data, outputs[0].name.size) != "scores" ||
-            outputs[0].type != TRTMC_RANKING_FLOAT32 || outputs[0].data != scores.data ||
-            outputs[0].score_kind != TRTMC_SCORE_PROBABILITY)
-            throw std::runtime_error("unexpected DLRMv3 ranking output");
-        if (result.kind() != TRTMC_SCORE_PROBABILITY || scores.rows != fixture.batch ||
-            scores.columns != fixture.candidates)
+        if (outputs.size() != 1)
+            throw std::runtime_error("unexpected DLRMv3 output count");
+        const auto& output = outputs[0];
+        if (std::string_view(output.name.data, output.name.size) != "scores" ||
+            output.type != TRTMC_RANKING_FLOAT32 || output.score_kind != TRTMC_SCORE_PROBABILITY ||
+            output.rank != 2 || output.shape[0] != static_cast<std::int64_t>(fixture.batch) ||
+            output.shape[1] != static_cast<std::int64_t>(fixture.candidates) ||
+            output.byte_size != fixture.batch * fixture.candidates * sizeof(float))
             throw std::runtime_error("SDK ranking output schema changed");
+        const auto* scores = static_cast<const float*>(output.data);
         const auto atol = std::stof(argv[4]), rtol = std::stof(argv[5]);
-        for (std::uint64_t i = 0; i < scores.count; ++i)
-            if (!std::isfinite(scores.data[i]) || std::abs(scores.data[i] - fixture.expected[i]) >
-                                                      atol + rtol * std::abs(fixture.expected[i]))
+        for (std::uint64_t i = 0; i < fixture.batch * fixture.candidates; ++i)
+            if (!std::isfinite(scores[i]) || std::abs(scores[i] - fixture.expected[i]) >
+                                                 atol + rtol * std::abs(fixture.expected[i]))
                 throw std::runtime_error("SDK score differs from oracle");
         const auto stats = task.cache_stats();
         if (stats.budget_bytes != 134217728 || stats.used_bytes || stats.active_sequences ||

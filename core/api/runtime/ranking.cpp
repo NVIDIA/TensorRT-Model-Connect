@@ -123,27 +123,8 @@ trtmc_status TRTMC_CALL run_ranking(trtmc_model* model,
     });
 }
 trtmc_status TRTMC_CALL ranking_view(const trtmc_result* result,
-                                     trtmc_candidate_scores_view_v1* out,
+                                     trtmc_structured_ranking_result_view_v1* out,
                                      trtmc_error** error) noexcept {
-    if (out)
-        *out = {};
-    return guarded(error, [&] {
-        require(out, "ranking result view output is null");
-        const auto& outputs = require_result<RankingStorage>(result).views;
-        if (outputs.size() != 1 || outputs.front().type != TRTMC_RANKING_FLOAT32 ||
-            outputs.front().rank != 2)
-            throw ApiFailure{TRTMC_UNSUPPORTED,
-                             "use outputs_view for this structured ranking result"};
-        const auto& scores = outputs.front();
-        out->scores = {static_cast<const float*>(scores.data), scores.byte_size / sizeof(float),
-                       static_cast<std::uint64_t>(scores.shape[0]),
-                       static_cast<std::uint64_t>(scores.shape[1])};
-        out->kind = scores.score_kind;
-    });
-}
-trtmc_status TRTMC_CALL ranking_outputs(const trtmc_result* result,
-                                        trtmc_structured_ranking_result_view_v1* out,
-                                        trtmc_error** error) noexcept {
     if (out)
         *out = {};
     return guarded(error, [&] {
@@ -181,8 +162,7 @@ const trtmc_structured_ranking_api_v1 ranking_api = {
     run_ranking,
     ranking_view,
     cache_stats,
-    configure_cache,
-    ranking_outputs};
+    configure_cache};
 } // namespace
 Span<const TaskBinding> ranking_task_bindings() noexcept {
     static const TaskBinding bindings[] = {

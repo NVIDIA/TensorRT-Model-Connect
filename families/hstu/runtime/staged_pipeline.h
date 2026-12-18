@@ -52,7 +52,8 @@ class StagedPipeline final : public trtmc::IStructuredRanking,
     std::uint64_t bytes_per_sequence_{};
     void set_active(std::int64_t batch);
     std::mutex execute_mutex_;
-    std::vector<FeatureTensor> run_step(std::int64_t batch);
+    internal::RankingOutput score_candidates(const std::vector<FeatureTensor>& inputs);
+    internal::RankingOutput run_step(std::int64_t batch);
     void bind_context(ITrtModule&, const nlohmann::json& specs, std::int64_t batch);
     TensorMap validate_stage(const std::vector<FeatureTensor>&, std::size_t stage) const;
     void increment(const char* key, std::uint64_t amount = 1);

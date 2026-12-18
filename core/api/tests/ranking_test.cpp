@@ -47,10 +47,6 @@ int main(int argc, char** argv) {
             return trtmc::Model::load(path.string(), options);
         };
         auto model = load("structured_ranking");
-        const trtmc_api_header old_table{1, 0,
-                                         offsetof(trtmc_structured_ranking_api_v1, outputs_view)};
-        rejects([&] { trtmc::StructuredRanking::validate_table(&old_table); },
-                TRTMC_VERSION_MISMATCH);
         auto task = model.task<trtmc::StructuredRanking>();
         const float x[] = {.25F, .5F, .75F, 1.F};
         const std::int32_t n[] = {3, 4};
@@ -70,13 +66,14 @@ int main(int argc, char** argv) {
              {vector, 1},
              {reinterpret_cast<const std::uint8_t*>(t), sizeof(t)}}};
         auto result = task.run({{features, 3}}, {{"scale", 2.0}});
-        check(result.kind() == TRTMC_SCORE_LOGIT && result.scores().rows == 2 &&
-                  result.scores().columns == 2,
+        const auto single = result.outputs();
+        check(single.size() == 1 && single[0].type == TRTMC_RANKING_FLOAT32 &&
+                  single[0].score_kind == TRTMC_SCORE_LOGIT && single[0].rank == 2 &&
+                  single[0].shape[0] == 2 && single[0].shape[1] == 2 &&
+                  single[0].byte_size == 4 * sizeof(float),
               "ranking output shape/kind");
-        const auto scores = result.scores();
-        check(scores.data[0] == 8.5F && scores.data[3] == 14.F, "mixed feature values truncated");
-        check(result.outputs().size() == 1 && result.outputs()[0].data == scores.data,
-              "single score view lost its storage");
+        const auto* scores = static_cast<const float*>(single[0].data);
+        check(scores[0] == 8.5F && scores[3] == 14.F, "mixed feature values truncated");
         auto mixed = load("mixed").task<trtmc::StructuredRanking>().run({{features, 3}});
         const auto outputs = mixed.outputs();
         check(outputs.size() == 2 && outputs[0].score_kind == TRTMC_SCORE_LOGIT &&
@@ -90,14 +87,11 @@ int main(int argc, char** argv) {
                   static_cast<const std::int64_t*>(ids.data)[0] == t[0] &&
                   static_cast<const std::int64_t*>(ids.data)[1] == -1,
               "integer output lost its name, shape or values");
-        rejects([&] { mixed.scores(); }, TRTMC_UNSUPPORTED);
-        rejects([&] { mixed.kind(); }, TRTMC_UNSUPPORTED);
         auto indices = load("indices").task<trtmc::StructuredRanking>().run({{features, 3}});
         check(indices.outputs().size() == 1 && indices.outputs()[0].rank == 1 &&
                   indices.outputs()[0].type == TRTMC_RANKING_INT64 &&
                   static_cast<const std::int64_t*>(indices.outputs()[0].data)[1] == t[1],
               "integer vector requires no score matrix");
-        rejects([&] { indices.scores(); }, TRTMC_UNSUPPORTED);
         auto heads = load("heads").task<trtmc::StructuredRanking>().run({{features, 3}});
         const auto tensors = heads.outputs();
         check(tensors.size() == 15 && tensors[0].score_kind == TRTMC_SCORE_LOGIT,
@@ -145,7 +139,7 @@ int main(int argc, char** argv) {
         check(!no_cache.cache_stats().supported, "unsupported cache claimed");
         rejects([&] { no_cache.configure_cache(1024); }, TRTMC_UNSUPPORTED);
         model = load("disabled");
-        check(result.scores().data[0] == 8.5F, "result storage lost");
+        check(result.outputs()[0].data == scores && scores[0] == 8.5F, "result storage lost");
         std::cout << "ranking C++ ABI, input validation, config, cache and lifetime: PASS\n";
         return 0;
     } catch (const std::exception& e) {

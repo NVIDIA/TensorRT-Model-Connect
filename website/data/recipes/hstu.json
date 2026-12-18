@@ -14,17 +14,17 @@
       "label": "Score candidates · C++",
       "signature": "model.task<trtmc::StructuredRanking>().run(request)",
       "inputs": "Ten named contiguous host tensors. History item and category embeddings are FP32 [B,T,512], candidate item and category embeddings FP32 [B,C,512], and user embeddings FP32 [B,1,512]. Also supply history_lengths, history_timestamps, history_actions, query_timestamp and num_candidates.",
-      "outputs": "Owned FP32 candidate probabilities [B,C]. Input order is preserved and padded candidates score zero.",
+      "outputs": "The FP32 tensor named scores contains candidate probabilities with shape [B,C]. Input order is preserved and padded candidates score zero.",
       "source": "families/hstu/README.md#L75-L105",
-      "example": "auto model = trtmc::Model::load(\"dlrmv3.bundle\");\nauto ranking = model.task<trtmc::StructuredRanking>();\n// features holds ten trtmc::RankingFeatureView entries.\nauto result = ranking.run({{features.data(), features.size()}});\nauto scores = result.scores();"
+      "example": "auto model = trtmc::Model::load(\"dlrmv3.bundle\");\nauto ranking = model.task<trtmc::StructuredRanking>();\n// features holds ten trtmc::RankingFeatureView entries.\nauto result = ranking.run({{features.data(), features.size()}});\nconst auto& scores = result.outputs()[0];"
     },
     {
       "task": "structured_ranking",
       "label": "Score candidates · C",
       "signature": "task->run(model, &request, NULL, &result, &error)",
       "inputs": "Load the model with the core C API, bind TRTMC_TASK_STRUCTURED_RANKING version 1.0, and pass a trtmc_structured_ranking_request_v1 containing the same named feature views.",
-      "outputs": "An owned trtmc_result. Read the score matrix and score kind through result_view, then release the result.",
-      "source": "families/hstu/tests/sdk_consumer.c#L45-L66"
+      "outputs": "An owned trtmc_result. Call result_view to read the named output array. Its scores tensor contains FP32 probabilities [B,C]. Release the result after reading the tensor.",
+      "source": "families/hstu/tests/sdk_consumer.c#L46-L79"
     },
     {
       "task": "structured_ranking",
@@ -32,7 +32,7 @@
       "signature": "ranking.configure_cache(bytes, memory_ratio)",
       "inputs": "An explicit byte cap or a fraction of available device memory. Call before enabling history restoration.",
       "outputs": "Updates the cache budget. A cap below the engine’s reserved scratch allocation fails.",
-      "source": "families/hstu/runtime/staged_pipeline.cpp#L89-L103"
+      "source": "families/hstu/runtime/staged_pipeline.cpp#L106-L121"
     },
     {
       "task": "structured_ranking",
@@ -40,7 +40,7 @@
       "signature": "ranking.cache_stats()",
       "inputs": "The bound StructuredRanking task.",
       "outputs": "Supported flag, budget, reserved, used and peak bytes, active sequences, and allocation failures.",
-      "source": "families/hstu/runtime/sdk.cpp#L54-L57"
+      "source": "families/hstu/runtime/sdk.cpp#L41-L45"
     }
   ],
   "controls": [
@@ -130,7 +130,7 @@
       "type": "uint64 / double",
       "default": "0 / 0",
       "accepted": "Choose positive bytes with ratio 0, or bytes 0 with a finite ratio in (0,1]. Both zero select the engine’s scratch allocation. Effective budget must cover the full engine profile.",
-      "source": "families/hstu/runtime/staged_pipeline.cpp#L89-L103"
+      "source": "families/hstu/runtime/staged_pipeline.cpp#L106-L121"
     }
   ],
   "cards": {

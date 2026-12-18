@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     trtmc_error* error = NULL;
     trtmc_result* result = NULL;
     trtmc_load_options_v1 options = {0};
-    trtmc_candidate_scores_view_v1 view = {0};
+    trtmc_structured_ranking_result_view_v1 view = {0};
     trtmc_ranking_cache_stats_v1 stats = {0};
     const float x[] = {.25F, .5F, .75F, 1.F};
     const int32_t n[] = {3, 4};
@@ -53,7 +53,6 @@ int main(int argc, char** argv) {
     trtmc_ranking_feature_v1 features[3];
     trtmc_structured_ranking_request_v1 request;
     char path[4096];
-    trtmc_structured_ranking_result_view_v1 outputs = {0};
     uint64_t i;
     int failed = 0;
     if (argc != 2 || trtmc_get_api(1, 0, &core) != TRTMC_OK)
@@ -96,11 +95,11 @@ int main(int argc, char** argv) {
     request.feature_count = 3;
     OK(task->run(model, &request, NULL, &result, &error));
     OK(task->result_view(result, &view, &error));
-    OK(task->outputs_view(result, &outputs, &error));
-    if (outputs.output_count != 1 || outputs.outputs[0].data != view.scores.data ||
-        outputs.outputs[0].type != TRTMC_RANKING_FLOAT32 ||
-        outputs.outputs[0].score_kind != view.kind || view.scores.count != 4 ||
-        view.scores.data[0] != 4.25F || view.scores.data[3] != 7.F) {
+    if (view.output_count != 1 || view.outputs[0].type != TRTMC_RANKING_FLOAT32 ||
+        view.outputs[0].score_kind != TRTMC_SCORE_LOGIT ||
+        view.outputs[0].byte_size != 4 * sizeof(float) ||
+        ((const float*)view.outputs[0].data)[0] != 4.25F ||
+        ((const float*)view.outputs[0].data)[3] != 7.F) {
         failed = 1;
         goto done;
     }
@@ -133,9 +132,15 @@ int main(int argc, char** argv) {
     core->model_release(model);
     model = NULL;
     OK(task->result_view(result, &view, &error));
-    for (i = 0; i < view.scores.count; ++i)
-        if (view.scores.data[i] < 4 || view.scores.data[i] > 7)
+    if (view.output_count != 1 || view.outputs[0].byte_size != 4 * sizeof(float)) {
+        failed = 1;
+        goto done;
+    }
+    for (i = 0; i < 4; ++i) {
+        const float value = ((const float*)view.outputs[0].data)[i];
+        if (value < 4 || value > 7)
             failed = 1;
+    }
     core->result_release(result);
     result = NULL;
     if (!write_bundle(path, "mixed"))
@@ -158,18 +163,12 @@ int main(int argc, char** argv) {
     OK(task->run(model, &request, NULL, &result, &error));
     core->model_release(model);
     model = NULL;
-    if (task->result_view(result, &view, &error) != TRTMC_UNSUPPORTED || view.scores.data) {
-        failed = 1;
-        goto done;
-    }
-    core->error_release(error);
-    error = NULL;
-    OK(task->outputs_view(result, &outputs, &error));
-    if (outputs.output_count != 2 || outputs.outputs[0].score_kind != TRTMC_SCORE_LOGIT ||
-        outputs.outputs[1].type != TRTMC_RANKING_INT64 || outputs.outputs[1].rank != 2 ||
-        outputs.outputs[1].shape[1] != 1 || outputs.outputs[1].name.size != 3 ||
-        memcmp(outputs.outputs[1].name.data, "ids", 3) != 0 ||
-        ((const int64_t*)outputs.outputs[1].data)[0] != t[0])
+    OK(task->result_view(result, &view, &error));
+    if (view.output_count != 2 || view.outputs[0].score_kind != TRTMC_SCORE_LOGIT ||
+        view.outputs[1].type != TRTMC_RANKING_INT64 || view.outputs[1].rank != 2 ||
+        view.outputs[1].shape[1] != 1 || view.outputs[1].name.size != 3 ||
+        memcmp(view.outputs[1].name.data, "ids", 3) != 0 ||
+        ((const int64_t*)view.outputs[1].data)[0] != t[0])
         failed = 1;
 done:
     if (failed && error) {
