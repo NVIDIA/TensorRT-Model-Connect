@@ -41,3 +41,27 @@ def test_xlm_roberta_bin_matches_safetensors(tmp_path):
     assert actual.keys() == expected.keys()
     for key in actual:
         np.testing.assert_array_equal(actual[key], expected[key])
+
+
+@pytest.mark.parametrize("zip_format", [True, False])
+def test_torch_reader_maps_zip_checkpoints_and_loads_legacy_files(tmp_path, monkeypatch, zip_format):
+    torch = pytest.importorskip("torch")
+    from packaging.version import Version
+
+    if Version(torch.__version__) < Version("2.10"):
+        pytest.skip("PyTorch 2.10 or newer is required for .bin checkpoints")
+    path = tmp_path / "pytorch_model.bin"
+    expected = torch.arange(8, dtype=torch.float32)
+    torch.save({"weight": expected}, path, _use_new_zipfile_serialization=zip_format)
+    load = torch.load
+    options = {}
+
+    def capture_load(*args, **kwargs):
+        options.update(kwargs)
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", capture_load)
+    reader = model._TorchReader(path)
+    assert options["weights_only"] is True
+    assert options["mmap"] is zip_format
+    np.testing.assert_array_equal(reader.get_tensor("weight"), expected.numpy())

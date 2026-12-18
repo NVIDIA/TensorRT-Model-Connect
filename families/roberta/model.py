@@ -21,6 +21,7 @@ Key differences from BERT:
 from __future__ import annotations
 
 import json
+import zipfile
 from typing import TYPE_CHECKING
 
 from pathlib import Path
@@ -58,7 +59,8 @@ class _TorchReader:
 
         if Version(torch.__version__) < Version("2.10"):
             raise RuntimeError("RoBERTa .bin checkpoints require PyTorch 2.10 or newer")
-        self.state = torch.load(path, map_location="cpu", weights_only=True)
+        # Note (Jiaxin Deng): Mapping zip checkpoints avoids retaining a second full copy during conversion.
+        self.state = torch.load(path, map_location="cpu", weights_only=True, mmap=zipfile.is_zipfile(path))
         if not isinstance(self.state, dict) or not all(
             isinstance(key, str) and isinstance(value, torch.Tensor)
             for key, value in self.state.items()
