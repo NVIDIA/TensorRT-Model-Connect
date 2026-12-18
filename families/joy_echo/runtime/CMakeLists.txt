@@ -17,6 +17,39 @@ if(TARGET trtmc_byok_tvm_ffi)
     trtmc_byok_tvm_ffi ${TRTMC_TVM_FFI_LIBRARY} ${CMAKE_DL_LIBS})
   set_property(TARGET trtmc_model_joy_echo APPEND PROPERTY
     INSTALL_RPATH "\$ORIGIN/../../tvm_ffi/lib;${TRTMC_TVM_FFI_LIBRARY_DIR}")
+
+  if(Python3_Interpreter_FOUND)
+    execute_process(
+      COMMAND "${Python3_EXECUTABLE}" -c
+        "import importlib.util, sys; s=importlib.util.find_spec(sys.argv[1]); print(s.submodule_search_locations[0] if s else '')"
+        torch
+      OUTPUT_VARIABLE _joy_torch_root OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    execute_process(
+      COMMAND "${Python3_EXECUTABLE}" -c
+        "import importlib.util, sys; s=importlib.util.find_spec(sys.argv[1]); print(s.submodule_search_locations[0] if s else '')"
+        cutlass_library
+      OUTPUT_VARIABLE _joy_cutlass_root OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    find_path(TRTMC_JOY_ECHO_TORCH_HEADERS
+      NAMES ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h
+      HINTS "${_joy_torch_root}/include"
+    )
+    find_path(TRTMC_JOY_ECHO_CUTLASS_HEADERS
+      NAMES cutlass/cutlass.h HINTS "${_joy_cutlass_root}/source/include"
+    )
+  endif()
+  if(TRTMC_JOY_ECHO_TORCH_HEADERS AND TRTMC_JOY_ECHO_CUTLASS_HEADERS)
+    target_sources(trtmc_model_joy_echo PRIVATE precision.cu attention.cu)
+    target_compile_definitions(trtmc_model_joy_echo PRIVATE TRTMC_JOY_ECHO_HAS_PRECISION=1)
+    target_include_directories(trtmc_model_joy_echo SYSTEM PRIVATE
+      ${TRTMC_JOY_ECHO_TORCH_HEADERS} ${TRTMC_JOY_ECHO_CUTLASS_HEADERS})
+    target_compile_options(trtmc_model_joy_echo PRIVATE
+      "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+    target_link_libraries(trtmc_model_joy_echo PRIVATE CUDA::cublas)
+  elseif(TRTMC_REQUIRE_NATIVE_PLUGINS)
+    message(FATAL_ERROR "Joy Echo requires the PyTorch CUDA headers and nvidia-cutlass==4.2.0.0")
+  endif()
 else()
   target_compile_definitions(trtmc_model_joy_echo PRIVATE TRTMC_JOY_ECHO_HAS_BYOK=0)
 endif()

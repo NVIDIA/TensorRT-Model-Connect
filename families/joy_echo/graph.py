@@ -10,6 +10,10 @@ from pathlib import Path
 
 import torch
 
+from . import precision
+
+DMD_SIGMAS = (1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0)
+
 
 class RootMeanSquareNorm(torch.nn.Module):
     def __init__(self, original):
@@ -74,16 +78,31 @@ def lower_norms(module):
 
 
 class TextGraph(torch.nn.Module):
-    def __init__(self, model, connectors):
+    def __init__(self, model, connectors, *, publisher_precision=False):
         super().__init__()
         self.model = model
         self.connectors = connectors
         self.register_buffer("positions", torch.arange(1024)[None])
         self.register_buffer("causal", torch.arange(1024)[None] <= torch.arange(1024)[:, None])
         lower_fused_norms(connectors)
-        lower_attention(connectors)
+        lower_attention(connectors, publisher_precision=publisher_precision)
         connectors.video_connector = ConnectorGraph(connectors.video_connector)
         connectors.audio_connector = ConnectorGraph(connectors.audio_connector)
+        if publisher_precision:
+            from transformers import AttentionInterface
+            from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
+
+            AttentionInterface.register("joy_echo_fp32", precision.gemma_attention)
+            model.set_attn_implementation("joy_echo_fp32")
+            model.rotary_emb = FixedGemmaRotary(model.rotary_emb, self.positions)
+            precision.lower_projections(model)
+            for name, child in list(model.named_modules()):
+                if isinstance(child, Gemma3RMSNorm):
+                    model.set_submodule(name, precision.GemmaNorm(child))
+            for layer in model.layers:
+                layer.mlp.act_fn = precision.Gelu()
+            precision.lower_projections(connectors)
+            self.connectors = ConnectorFeatures(connectors)
 
     def forward(self, input_ids, attention_mask):
         allowed = self.causal[None, None] & attention_mask[:, None, None, :].bool()
@@ -98,6 +117,51 @@ class TextGraph(torch.nn.Module):
         ).hidden_states
         video, audio, mask = self.connectors(torch.stack(hidden, dim=-1), attention_mask)
         return video, audio, mask.int()
+
+
+class FixedGemmaRotary(torch.nn.Module):
+    """Freeze Gemma's rotary frequencies on the same device as the reference."""
+
+    def __init__(self, original, positions):
+        super().__init__()
+        original.cuda()
+        sample = torch.empty((1, positions.shape[1], 1), device="cuda", dtype=torch.float32)
+        for layer_type in original.layer_types:
+            cos, sin = original(sample, positions.cuda(), layer_type)
+            self.register_buffer(f"{layer_type}_cos", cos.cpu())
+            self.register_buffer(f"{layer_type}_sin", sin.cpu())
+
+    def forward(self, hidden, positions, layer_type):
+        return getattr(self, f"{layer_type}_cos"), getattr(self, f"{layer_type}_sin")
+
+
+class ConnectorFeatures(torch.nn.Module):
+    """Fixed LTX 2.3 per-modality feature extraction before the register connectors."""
+
+    def __init__(self, original):
+        super().__init__()
+        config = original.config
+        if not config.per_modality_projections:
+            raise ValueError("Joy Echo requires per-modality text projections")
+        self.video_scale = math.sqrt(config.video_hidden_dim / config.caption_channels)
+        self.audio_scale = math.sqrt(config.audio_hidden_dim / config.caption_channels)
+        self.video_projection = original.video_text_proj_in
+        self.audio_projection = original.audio_text_proj_in
+        self.video_connector = original.video_connector
+        self.audio_connector = original.audio_connector
+
+    def forward(self, hidden, mask):
+        features = precision.FeatureNorm.apply(hidden).flatten(2, 3)
+        features = torch.where(mask.bool().unsqueeze(-1), features, torch.zeros_like(features))
+        video = self.video_projection(features * self.video_scale)
+        audio = self.audio_projection(features * self.audio_scale)
+        additive_mask = (mask[:, None, None, :].long() - 1).to(video.dtype) * torch.finfo(
+            video.dtype
+        ).max
+        video, video_mask = self.video_connector(video, additive_mask)
+        audio, _ = self.audio_connector(audio, additive_mask)
+        binary = (video_mask < 1e-6).reshape(mask.shape).long()
+        return video * binary.unsqueeze(-1), audio, binary
 
 
 class ConnectorGraph(torch.nn.Module):
@@ -154,8 +218,21 @@ def split_rotary(hidden, frequencies):
     return result.transpose(1, 2).reshape(batch, sequence, heads * 2 * half)
 
 
+class _SplitRotary(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, cos, sin):
+        return split_rotary(hidden, (cos, sin))
+
+    @staticmethod
+    def symbolic(graph, hidden, cos, sin):
+        return precision.export_kernel(graph, "rotary", (hidden, cos, sin)).setType(hidden.type())
+
+
 class Attention:
     """Published gated LTX attention with functional split-rotary products."""
+
+    def __init__(self, publisher_precision=False):
+        self.publisher_precision = publisher_precision
 
     def __call__(
         self,
@@ -181,14 +258,23 @@ class Attention:
         if query_rotary_emb is not None:
             if attn.rope_type != "split":
                 raise NotImplementedError("joy_echo requires split rotary attention")
-            query = split_rotary(query, query_rotary_emb)
-            key = split_rotary(key, query_rotary_emb if key_rotary_emb is None else key_rotary_emb)
+            key_frequencies = query_rotary_emb if key_rotary_emb is None else key_rotary_emb
+            if self.publisher_precision:
+                query = _SplitRotary.apply(query, *query_rotary_emb)
+                key = _SplitRotary.apply(key, *key_frequencies)
+            else:
+                query = split_rotary(query, query_rotary_emb)
+                key = split_rotary(key, key_frequencies)
         query = query.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
         key = key.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
         value = value.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
-        result = torch.nn.functional.scaled_dot_product_attention(
-            query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
-        ).transpose(1, 2)
+        if self.publisher_precision:
+            result = precision.attention(query, key, value, attention_mask)
+        else:
+            result = torch.nn.functional.scaled_dot_product_attention(
+                query, key, value, attn_mask=attention_mask
+            )
+        result = result.transpose(1, 2)
         if attn.to_gate_logits is not None:
             gates = 2.0 * torch.sigmoid(attn.to_gate_logits(hidden_states))
             result = result * gates[:, :, :, None]
@@ -196,12 +282,12 @@ class Attention:
         return attn.to_out[1](attn.to_out[0](result))
 
 
-def lower_attention(module):
+def lower_attention(module, *, publisher_precision=False):
     from diffusers.models.transformers.transformer_ltx2 import LTX2Attention
 
     for child in module.modules():
         if isinstance(child, LTX2Attention):
-            child.set_processor(Attention())
+            child.set_processor(Attention(publisher_precision))
 
 
 class FixedTimesteps(torch.nn.Module):
@@ -221,8 +307,35 @@ class FixedTimesteps(torch.nn.Module):
         return torch.cat((cos, sin) if self.flip else (sin, cos), dim=-1)
 
 
+class FixedModulation(torch.nn.Module):
+    """Evaluate the learned timestep embeddings for the eight DMD evaluations."""
+
+    def __init__(self, original, times, rows):
+        super().__init__()
+        projected, embedded = [], []
+        with torch.inference_mode():
+            original.cuda()
+            for time in times:
+                result, embedding = original(
+                    time.expand(rows), batch_size=1, hidden_dtype=torch.float32
+                )
+                if not torch.equal(result, result[0].expand_as(result)) or not torch.equal(
+                    embedding, embedding[0].expand_as(embedding)
+                ):
+                    raise ValueError("Joy Echo timestep embeddings differ across identical tokens")
+                projected.append(result[0].cpu())
+                embedded.append(embedding[0].cpu())
+        self.register_buffer("times", times.cpu())
+        self.register_buffer("projected", torch.stack(projected))
+        self.register_buffer("embedded", torch.stack(embedded))
+
+    def forward(self, time, **kwargs):
+        index = (time[:, None] - self.times[None]).abs().argmin(dim=-1)
+        return self.projected[index], self.embedded[index]
+
+
 class DenoisingGraph(torch.nn.Module):
-    def __init__(self, model):
+    def __init__(self, model, *, publisher_precision=False):
         super().__init__()
         self.model = model
         video = model.rope.prepare_video_coords(1, 2, 8, 8, torch.device("cpu"), fps=24.0)
@@ -240,7 +353,24 @@ class DenoisingGraph(torch.nn.Module):
             if hasattr(child, "time_proj") and child.time_proj.__class__.__name__ == "Timesteps":
                 child.time_proj = FixedTimesteps(child.time_proj)
         lower_fused_norms(model)
-        lower_attention(model)
+        lower_attention(model, publisher_precision=publisher_precision)
+        if publisher_precision:
+            from diffusers.models.transformers.transformer_ltx2 import LTX2AdaLayerNormSingle
+
+            times = torch.tensor(DMD_SIGMAS[:-1], device="cuda", dtype=torch.float32) * 1000
+            gate_scale = (
+                model.config.cross_attn_timestep_scale_multiplier
+                / model.config.timestep_scale_multiplier
+            )
+            for name in tuple(dict(model.named_children())):
+                child = getattr(model, name)
+                if isinstance(child, LTX2AdaLayerNormSingle):
+                    rows = {"time_embed": 128, "audio_time_embed": 9}.get(name, 1)
+                    child_times = times * gate_scale if name.endswith("_gate") else times
+                    setattr(model, name, FixedModulation(child, child_times, rows))
+            for name in ("norm_out", "audio_norm_out"):
+                setattr(model, name, precision.LayerNorm(getattr(model, name)))
+            precision.lower_projections(model)
 
     def forward(self, video, audio, video_context, audio_context, attention_mask, sigma):
         time = sigma.reshape(1, 1) * 1000.0
@@ -336,10 +466,16 @@ def lower_audio_filters(module):
             lower_audio_filters(child)
 
 
-def export_plan(module, inputs, names, outputs, directory: Path, *, verbose=False):
+def export_plan(
+    module, inputs, names, outputs, directory: Path, *, verbose=False, publisher_precision=False
+):
     import tensorrt as trt
 
-    if any(isinstance(child, FusedRootMeanSquareNorm) for child in module.modules()):
+    if publisher_precision:
+        from .native_kernels import register_precision
+
+        register_precision()
+    elif any(isinstance(child, FusedRootMeanSquareNorm) for child in module.modules()):
         from .native_kernels import register_rms_norm
 
         register_rms_norm()
@@ -361,13 +497,35 @@ def export_plan(module, inputs, names, outputs, directory: Path, *, verbose=Fals
     gc.collect()
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
-    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    parser = trt.OnnxParser(network, logger)
-    if not parser.parse_from_file(str(path)):
-        raise RuntimeError(
-            "joy_echo import failed: "
-            + "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
-        )
+
+    def parse():
+        network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+        parser = trt.OnnxParser(network, logger)
+        if not parser.parse_from_file(str(path)):
+            raise RuntimeError(
+                "joy_echo import failed: "
+                + "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
+            )
+        return parser, network
+
+    def float_output_dimensions(network):
+        dimensions = {}
+        for index in range(network.num_layers):
+            layer = network.get_layer(index)
+            for output in range(layer.num_outputs):
+                tensor = layer.get_output(output)
+                if tensor.dtype == trt.float32:
+                    dimensions[tensor.name] = tuple(tensor.shape)
+        return dimensions
+
+    parser, network = parse()
+    if publisher_precision:
+        # The first network supplies static shapes for the ONNX rewrite.
+        # Release its imported weights before parsing the rewritten graph.
+        dimensions = float_output_dimensions(network)
+        del parser, network
+        precision.preserve_pointwise_rounding(path, dimensions)
+        parser, network = parse()
     if [network.get_input(i).name for i in range(network.num_inputs)] != list(names):
         raise ValueError("joy_echo graph inputs disagree with the native contract")
     if network.num_outputs != len(outputs):

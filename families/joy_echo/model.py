@@ -59,7 +59,9 @@ def build(request, writer):
 
     def text():
         return graph.TextGraph(
-            load_text(directory), load_component(directory, "connectors", LTX2TextConnectors)
+            load_text(directory),
+            load_component(directory, "connectors", LTX2TextConnectors),
+            publisher_precision=True,
         )
 
     def denoiser():
@@ -77,7 +79,12 @@ def build(request, writer):
             raise NotImplementedError(
                 "joy_echo requires its complete LTX 2.3 audio-video transformer"
             )
-        return graph.DenoisingGraph(model)
+        compute_precision = torch.get_float32_matmul_precision()
+        try:
+            torch.set_float32_matmul_precision("highest")
+            return graph.DenoisingGraph(model, publisher_precision=True)
+        finally:
+            torch.set_float32_matmul_precision(compute_precision)
 
     parts = [
         (
@@ -133,6 +140,7 @@ def build(request, writer):
                     outputs,
                     Path(temporary),
                     verbose=bool(request.verbose),
+                    publisher_precision=name in ("text", "denoiser"),
                 ),
             )
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
@@ -148,6 +156,6 @@ def build(request, writer):
             "audio_channels": 2,
             "audio_samples": 17280,
             "decoder_samples": 15840,
-            "sigmas": [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0],
+            "sigmas": list(graph.DMD_SIGMAS),
         },
     )

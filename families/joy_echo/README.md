@@ -40,8 +40,10 @@ different directory.
 
 The bundle exporter searches the directories in `CMAKE_PREFIX_PATH`, the
 active Python prefix, and the installed wheel's `bin` directory for
-`libtrtmc_model_joy_echo.so` to register the RMSNorm kernel.
-For a source build, add the directory containing that library to
+`libtrtmc_model_joy_echo.so` to register the FP32 kernels used by the text
+encoder and denoiser. For a source build, install `requirements/base.txt` and
+use a CUDA-enabled PyTorch distribution so CMake can locate the CUTLASS and
+PyTorch CUDA headers. Add the directory containing the built library to
 `CMAKE_PREFIX_PATH` before exporting a bundle or running the E2E tests. When
 the library is in `TRTMC_RUNTIME_ROOT`, prepend that directory as shown below.
 

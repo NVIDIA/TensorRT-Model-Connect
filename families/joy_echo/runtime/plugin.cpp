@@ -46,6 +46,42 @@ extern "C" const char* trtmc_joy_echo_register_rms_norm() noexcept {
 #endif
 }
 
+extern "C" const char* trtmc_joy_echo_register_precision() noexcept {
+#if defined(TRTMC_JOY_ECHO_HAS_PRECISION)
+    if (const char* error = trtmc_joy_echo_register_rms_norm())
+        return error;
+    static std::once_flag once;
+    static thread_local std::string error;
+    try {
+        std::call_once(once, [] {
+            Dl_info info{};
+            if (!dladdr(reinterpret_cast<const void*>(&trtmc_joy_echo_register_precision), &info) ||
+                !info.dli_fname)
+                throw std::runtime_error("Joy Echo could not locate its native model library");
+            const auto path = std::filesystem::canonical(info.dli_fname).string();
+            const char* kernels[] = {"attention",    "linear",     "linear_biasless",
+                                     "gelu",         "rotary",     "gemma_norm",
+                                     "feature_norm", "layer_norm", "pointwise"};
+            for (const std::string kernel : kernels)
+                trtmc::load_byok_kernel(path, "joy_echo_" + kernel + "_fp32",
+                                        "joy_echo." + kernel + "_fp32_v1");
+        });
+        return nullptr;
+    } catch (const std::exception& exception) {
+        try {
+            error = exception.what();
+            return error.c_str();
+        } catch (...) {
+            return "Joy Echo precision kernel registration failed";
+        }
+    } catch (...) {
+        return "Joy Echo precision kernel registration failed";
+    }
+#else
+    return "Joy Echo requires a native runtime built with the PyTorch CUDA and CUTLASS headers";
+#endif
+}
+
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("joy_echo does not support --kv-cache-size");
@@ -64,7 +100,10 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
          {"text.plan", "denoiser.plan", "video_decoder.plan", "audio_decoder.plan"})
         if (!context.reader.find_section(name))
             throw std::invalid_argument("joy_echo missing component");
-#if TRTMC_JOY_ECHO_HAS_BYOK
+#if defined(TRTMC_JOY_ECHO_HAS_PRECISION)
+    if (const char* error = trtmc_joy_echo_register_precision())
+        throw std::runtime_error(error);
+#elif TRTMC_JOY_ECHO_HAS_BYOK
     if (const char* error = trtmc_joy_echo_register_rms_norm())
         throw std::runtime_error(error);
 #endif

@@ -1063,9 +1063,12 @@ def test_dependency_declarations_are_thin_and_family_owned() -> None:
     assert dependency_lines(REPO / "requirements/base.txt") == [
         "build>=1.2",
         "conan-py-build==0.4.3",
+        "nvidia-cutlass==4.2.0.0",
     ]
 
     pyproject = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    build_system = pyproject.split("[build-system]", 1)[1].split("\n[", 1)[0]
+    assert '"nvidia-cutlass==4.2.0.0"' in build_system
     assert 'requires-python = ">=3.12"' in pyproject
     assert "tomli" not in pyproject
     optional = pyproject.split("[project.optional-dependencies]", 1)[1].split("\n[", 1)[0]
