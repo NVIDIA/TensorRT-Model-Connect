@@ -120,6 +120,7 @@ def reference(root, case):
         local_files_only=True,
         output_loading_info=True,
         attn_implementation="eager",
+        experts_implementation="batched_mm",
         device_map="auto",
         max_memory={0: "140GiB", "cpu": "90GiB"},
         offload_buffers=True,
@@ -133,7 +134,7 @@ def reference(root, case):
         for name, p in model.named_parameters()
     )
     assert model.model.rotary_emb.inv_freq.dtype == torch.float32
-    assert model.config.get_text_config()._experts_implementation == "grouped_mm"
+    assert model.config.get_text_config()._experts_implementation == "batched_mm"
     model.eval()
     tokenizer = AutoTokenizer.from_pretrained(root, trust_remote_code=False, local_files_only=True)
     results = []

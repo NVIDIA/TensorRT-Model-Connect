@@ -12,9 +12,8 @@ It implements all 32 layers, Q/K normalization after rotary positions, fixed-alp
 NTK positions, 64 routed experts with eight selected per token, and one shared
 expert per layer. The output head shares checkpoint embedding weights.
 
-The reference uses Transformers 5.19.0 with eager attention and grouped expert
-matrix multiplication. The eight-expert regression checks the FP32 routed sum
-before it returns to BF16.
+The eight-expert regression uses grouped matrix multiplication and checks the
+FP32 routed sum before it returns to BF16.
 The projection regression also checks the FP32 K/V accumulator directly.
 
 ```bash
@@ -41,8 +40,9 @@ total checkpoint size; plan loading and storage bandwidth can dominate latency.
 All tensor arithmetic executes through TensorRT. Keep enough local storage for
 the checkpoint, staged plans and final bundle.
 
-The reference is the built-in `HunYuanMoEV1ForCausalLM` in Transformers 5.19.0,
-with eager attention and the checkpoint's disabled token-dropping configuration.
+The BF16 generation reference is the built-in `HunYuanMoEV1ForCausalLM` in
+Transformers 5.19.0 with eager attention, `batched_mm` experts for both prefill
+and decode, and the checkpoint's disabled token-dropping configuration.
 The math check asserts BF16 attention, decoder and head outputs, exact selected
 expert IDs and FP32 routing. Its intermediate attention-boundary differences
 are diagnostic. The native Task checks exact generated token IDs and text for
