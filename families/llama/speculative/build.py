@@ -66,9 +66,11 @@ def build_speculative(*, model_dir: Path, draft_dir: Path, output: Path,
                       max_sequence_length: int = 2048, max_query: int = 64,
                       draft_depth: int = 4, spec_dec: str = "eagle3", verbose: bool = False,
                       execution_profiles: str = "single", prefill_query: int = 64,
-                      _writer: BundleWriter | None = None) -> int:
+                      task: str = "text_continuation", _writer: BundleWriter | None = None) -> int:
     from .graph import build_draft, build_target
 
+    if task not in {"text_continuation", "text_generation"}:
+        raise ValueError("Llama EAGLE3 bundles require text continuation")
     if spec_dec != "eagle3":
         raise ValueError("only EAGLE3 is implemented in this prototype")
     config = ModelConfig.from_dir(model_dir)
@@ -115,7 +117,7 @@ def build_speculative(*, model_dir: Path, draft_dir: Path, output: Path,
     writer = BundleWriter(output) if owns_writer else _writer
     runtime_metadata = _runtime_config(model_dir, config)
     try:
-        writer.set_header(family="llama", task="text_generation", backend="trt")
+        writer.set_header(family="llama", task=task, backend="trt")
         metadata = {
             "version": 1, "method": spec_dec, "draft_depth": draft_depth,
             "target": target_contract.to_dict(), "draft": draft_contract.to_dict(),

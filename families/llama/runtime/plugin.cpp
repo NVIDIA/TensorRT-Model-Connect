@@ -43,6 +43,7 @@ struct RuntimeConfig {
     std::string decoder_engine_layout;
     bool dynamic_kv_cache;
     bool fp8_kv_cache;
+    bool native_kv_cache;
     // Empty unless the bundle names more than one stop token.
     std::vector<std::int32_t> eos_token_ids;
 };
@@ -56,6 +57,10 @@ T require_value(const nlohmann::json& json, const char* name) {
     } catch (const nlohmann::json::exception&) {
         throw std::runtime_error(std::string("llama runtime.json has invalid '") + name + "'");
     }
+}
+
+std::int32_t require_int32(const nlohmann::json& json, const char* key) {
+    return checked_bundle_int32(json.at(key), key);
 }
 
 RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
@@ -78,7 +83,7 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         throw std::runtime_error("llama runtime.json has an unexpected field set");
     if (json.contains("native_kv_cache") &&
         (!require_value<bool>(json, "native_kv_cache") ||
-         require_value<std::int32_t>(json, "native_kv_contract_version") != 1)) {
+         require_int32(json, "native_kv_contract_version") != 1)) {
         throw std::runtime_error("llama runtime.json has an invalid native KV contract");
     }
     if (dynamic_kv_cache && !require_value<bool>(json, "dynamic_kv_cache"))
@@ -93,29 +98,37 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         throw std::runtime_error("llama runtime.json has an invalid packed FP8 cache contract");
 
     RuntimeConfig config{
-        require_value<std::int32_t>(json, "hidden_size"),
-        require_value<std::int32_t>(json, "num_hidden_layers"),
-        require_value<std::int32_t>(json, "num_attention_heads"),
-        require_value<std::int32_t>(json, "num_key_value_heads"),
-        require_value<std::int32_t>(json, "head_dim"),
-        require_value<std::int32_t>(json, "vocab_size"),
-        require_value<std::int32_t>(json, "bos_token_id"),
-        require_value<std::int32_t>(json, "eos_token_id"),
-        require_value<std::int32_t>(json, "pad_token_id"),
-        require_value<std::int32_t>(json, "max_cache_length"),
+        require_int32(json, "hidden_size"),
+        require_int32(json, "num_hidden_layers"),
+        require_int32(json, "num_attention_heads"),
+        require_int32(json, "num_key_value_heads"),
+        require_int32(json, "head_dim"),
+        require_int32(json, "vocab_size"),
+        require_int32(json, "bos_token_id"),
+        require_int32(json, "eos_token_id"),
+        require_int32(json, "pad_token_id"),
+        require_int32(json, "max_cache_length"),
         require_value<std::string>(json, "precision"),
         require_value<std::string>(json, "decoder_engine_layout"),
         dynamic_kv_cache,
         packed_cache,
+        json.contains("native_kv_cache"),
+        {},
     };
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 || config.vocab_size <= 0 ||
-        config.max_cache_length <= 0 ||
-        config.num_key_value_heads * config.head_dim > config.hidden_size) {
+        config.max_cache_length <= 0 || config.max_cache_length > INT32_MAX / 2 ||
+        std::int64_t{config.num_key_value_heads} * config.head_dim > config.hidden_size ||
+        config.bos_token_id >= config.vocab_size || config.eos_token_id >= config.vocab_size ||
+        config.pad_token_id >= config.vocab_size) {
         throw std::runtime_error("llama runtime.json contains invalid dimensions");
     }
     if (multi_eos) {
-        config.eos_token_ids = require_value<std::vector<std::int32_t>>(json, "eos_token_ids");
+        const auto& ids = json.at("eos_token_ids");
+        if (!ids.is_array())
+            throw std::runtime_error("llama runtime.json requires an EOS ID array");
+        for (const auto& token : ids)
+            config.eos_token_ids.push_back(checked_bundle_int32(token, "eos_token_ids"));
         if (config.eos_token_ids.empty())
             throw std::runtime_error("llama runtime.json has an empty 'eos_token_ids'");
         for (const std::int32_t token_id : config.eos_token_ids) {
@@ -173,7 +186,8 @@ struct DecoderModules {
 std::int32_t prefill_token_limit(const ITrtModule& module) {
     const auto shape =
         module.input_profile_shape("token_id", module.profile_idx(), ProfileShapeSelector::kMax);
-    if (shape.size() != 1 || shape.front() <= 0)
+    if (!module.has_input("token_id") || module.tensor_dtype("token_id") != DType::kInt32 ||
+        shape.size() != 1 || shape.front() <= 0 || shape.front() > INT32_MAX)
         throw std::runtime_error("llama prefill engine has no valid token profile");
     return static_cast<std::int32_t>(shape.front());
 }
@@ -253,6 +267,12 @@ ITask* create(const FamilyContext& context) {
             "--kv-cache-size requires a bundle built with --dynamic-kv-cache");
     }
     DecoderModules modules = load_modules(context, config);
+    const auto query_limit = prefill_token_limit(*modules.prefill);
+    const LlamaKvPlanLayout kv_layout{
+        config.num_layers,   config.max_cache_length, config.num_key_value_heads, config.head_dim,
+        cache_dtype(config), config.native_kv_cache,  config.dynamic_kv_cache};
+    validate_llama_kv_plan(*modules.decode, kv_layout, 1);
+    validate_llama_kv_plan(*modules.prefill, kv_layout, query_limit);
     const std::int32_t cache_rows = runtime_cache_rows(context, config, modules);
     const cudaStream_t stream = modules.decode->stream();
     const std::int32_t kv_dim = config.num_key_value_heads * config.head_dim;
@@ -265,13 +285,14 @@ ITask* create(const FamilyContext& context) {
               << " (bundle max=" << config.max_cache_length << ")\n";
 
     LlamaTextGenConfig text_config;
+    text_config.primary_task = context.reader.info().task;
     text_config.vocab_size = config.vocab_size;
     text_config.id_bos = config.bos_token_id;
     text_config.id_eos = config.eos_token_id;
     text_config.id_eos_ids = config.eos_token_ids;
     text_config.chat_template_format =
         llama_detect_chat_template_format(chat_template(context.reader));
-    text_config.prefill_max_length = prefill_token_limit(*modules.prefill);
+    text_config.prefill_max_length = query_limit;
     text_config.num_layers = config.num_layers;
 
     return new LlamaTextGenerationPipeline(std::move(modules.decode), std::move(state),
@@ -282,5 +303,8 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::llama
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    const auto& task = context.reader.info().task;
+    if (task != trtmc::ITextGeneration::kTask && task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("Llama requires a text continuation bundle");
     return trtmc::llama::create(context);
 }

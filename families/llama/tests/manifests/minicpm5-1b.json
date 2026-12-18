@@ -4,7 +4,8 @@
   "hf_revision": "87179e5c1f455ef22e6223592d2d61351b525bfc",
   "bundle": "minicpm5-1b.bundle",
   "family": "llama",
-  "task": "text_generation",
+  "task": "text_continuation",
+  "compatible_bundle_tasks": ["text_generation"],
   "trust_remote_code": false,
   "precision": "fp16",
   "testcases": [
@@ -19,6 +20,7 @@
     },
     {
       "name": "minicpm5-1b-multilingual-digits",
+      "bundle_task": "text_generation",
       "premerge": true,
       "prompt": "你好，世界！\n1234567890\nThe next number after 9 is",
       "expected_prompt_token_ids": [

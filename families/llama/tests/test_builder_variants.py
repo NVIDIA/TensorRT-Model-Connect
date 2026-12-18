@@ -426,7 +426,8 @@ assert "torch" not in sys.modules
         PreparedLinear.from_tensor(value.packed, prefix + ".weight", tensors.__getitem__)
 
 
-def test_edge_eagle3_falls_back_to_native_with_original_pair(tmp_path, monkeypatch):
+@pytest.mark.parametrize("task", ["text_generation", "text_continuation"])
+def test_edge_eagle3_falls_back_to_native_with_original_pair(tmp_path, monkeypatch, task):
     import json
     from dataclasses import replace
     from unittest.mock import Mock
@@ -443,7 +444,7 @@ def test_edge_eagle3_falls_back_to_native_with_original_pair(tmp_path, monkeypat
     (source / "config.json").write_text(json.dumps(base))
     (draft / "config.json").write_text(json.dumps(
         dict(base, num_hidden_layers=1, draft_vocab_size=32000, max_position_embeddings=2048)))
-    request = BuildRequest(source, tmp_path / "out", "llama", "text_generation",
+    request = BuildRequest(source, tmp_path / "out", "llama", task,
                            "fp16", max_sequence_length=256)
     writer, build_native = Mock(), Mock()
     monkeypatch.setattr(speculative, "build_speculative", build_native)
@@ -464,7 +465,7 @@ def test_edge_eagle3_falls_back_to_native_with_original_pair(tmp_path, monkeypat
     build_native.assert_called_once_with(
         model_dir=source, draft_dir=draft, output=request.output_path,
         max_sequence_length=256, max_query=64, draft_depth=6, verbose=False,
-        _writer=writer)
+        task=task, _writer=writer)
     writer.finish.assert_not_called()
     writer.abort.assert_not_called()
 
@@ -651,7 +652,8 @@ def test_edge_windows_nonmatch_does_not_probe_compiler(tmp_path, monkeypatch, ca
 
 
 @pytest.mark.parametrize("options", [[], ["--precision", "fp16", "--max-sequence-length", "64"]])
-def test_declared_build_matches_legacy_request(tmp_path, monkeypatch, options):
+@pytest.mark.parametrize("task", [None, "text_generation"])
+def test_declared_build_matches_legacy_request(tmp_path, monkeypatch, options, task):
     """Owner command preserves ordinary request defaults and explicit controls."""
     import json
     from families.llama import cli as owner
@@ -665,6 +667,8 @@ def test_declared_build_matches_legacy_request(tmp_path, monkeypatch, options):
     monkeypatch.setattr(owner, "build_bundle", lambda request, output: captured.append(request))
     monkeypatch.setattr(build_cli, "build", captured.append)
     args = [str(source), "-o", str(output), *options]
+    if task is not None:
+        args.extend(["--task", task])
     assert family_cli.main(["llama", "build", *args]) == 0
     assert build_cli.main(["build", *args, "--family", "llama"]) == 0
     assert len(captured) == 2
@@ -681,7 +685,7 @@ def test_declared_build_matches_legacy_request(tmp_path, monkeypatch, options):
     with pytest.raises(ValueError, match="unknown"):
         coerce_request(SimpleNamespace(**vars(captured[1]), unexpected_option=True))
     assert captured[0].family == "llama"
-    assert captured[0].task == "text_generation"
+    assert captured[0].task == (task or "text_continuation")
     assert captured[0].precision == ("fp16" if options else "fp32")
     assert not output.exists()
 
