@@ -303,8 +303,10 @@ class EdgeTask final : public ITextGeneration,
         const auto* text = std::get_if<std::string_view>(&input.prefix);
         if (!text)
             throw std::invalid_argument("Gemma4 Edge currently accepts UTF-8 text prefixes only");
-        return generate(std::string(*text),
-                        generation_config(supplied, false, default_max_new_tokens()));
+        const auto config = generation_config(supplied, false, default_max_new_tokens());
+        if (text->size() > kGemmaMaxPromptBytes - config.system_prompt.size())
+            throw std::invalid_argument("Gemma4 text and system prompt exceed 256 KiB");
+        return generate(std::string(*text), config);
     }
 
     TextResult run(const api::ImagesTextToTextRequest& input, api::ConfigView config) override {
