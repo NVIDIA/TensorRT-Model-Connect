@@ -45,12 +45,19 @@ trtmc-bench run \
 builder and cached; pass `--no-build` when every selected bundle must already
 exist.
 
-Every bundle is read with `trtmc inspect` before use. If its
-[build provenance](../architecture/bundle-format.md#build-provenance) records a
-checkpoint other than the manifest's pinned `hf_id` and `hf_revision`, the
-bundle is rejected, whether it was just built, reused from the cache, or passed
-with `--bundle`. Bundles that record no checkpoint, and builds from
-`--model-dir`, are not compared. Each bundle-preparation record in
+A family manifest may list alternate primary Task IDs in `compatible_bundle_tasks`.
+Each ID must be an allowed choice in that family's build Task selector. For a
+bundle passed with `--bundle`, the benchmark can reuse one of those older
+headers when the family, checkpoint ID and revision, and recorded build
+settings match, including precision, quantization and parallel layout. It
+checks the stored primary and calls the requested public Task at runtime.
+
+The benchmark checks bundle identity with `trtmc inspect`. An alternate
+primary requires the recorded checkpoint to match the manifest's pinned
+`hf_id` and `hf_revision`. For the expected primary, the benchmark compares
+[build provenance](../architecture/bundle-format.md#build-provenance) with the
+manifest pin when both identify a checkpoint. A build from an explicit
+`--model-dir` uses the caller's checkpoint and skips that pin comparison. Each bundle-preparation record in
 `result.json` keeps the recorded provenance, and the report shows it with the
 case's reproduction details. The cache receipt next to a managed bundle only
 decides whether the bundle is rebuilt.
