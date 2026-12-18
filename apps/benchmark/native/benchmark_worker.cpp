@@ -17,6 +17,7 @@
 #include "trtmc/perception.hpp"
 #include "trtmc/point_cloud.hpp"
 #include "trtmc/ranking.hpp"
+#include "trtmc/runtime/engine_timing.h"
 #include "trtmc/runtime/family_loader.h"
 #include "trtmc/speech.hpp"
 #include "trtmc/structure.hpp"
@@ -131,6 +132,30 @@ double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+// GPU time of the TensorRT engine launches made by one measured call, from the
+// CUDA events the backend records around each launch. Create it just before the
+// call: it drops earlier launches. add_to() runs after the call's clock stops.
+class EngineGpuWindow {
+  public:
+    EngineGpuWindow() { (void)trtmc::take_engine_timing(); }
+
+    void add_to(Json& observation) const {
+        double total_ms = 0.0;
+        std::uint64_t launches = 0;
+        Json by_label = Json::object();
+        for (const auto& timing : trtmc::take_engine_timing()) {
+            total_ms += timing.execute_ms;
+            launches += timing.launches;
+            by_label[timing.label] = timing.execute_ms;
+        }
+        if (launches == 0)
+            return; // No TensorRT engine launch, for example a complete network offload.
+        observation["engine_gpu_ms"] = total_ms;
+        observation["engine_launches"] = launches;
+        observation["engine_gpu_ms_by_label"] = std::move(by_label);
+    }
+};
+
 Timing parse_timing(const Json& value) {
     Timing result;
     result.warmup = value.at("warmup").get<int>();
@@ -211,6 +236,7 @@ Json measure(const Timing& timing, Invoke&& invoke, Observe&& observe) {
     Json summary = Json::object();
     for (int index = 0; index < timing.iterations; ++index) {
         last.reset(); // Previous-result destruction is not part of this call.
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -218,6 +244,7 @@ Json measure(const Timing& timing, Invoke&& invoke, Observe&& observe) {
         Json observation = observe(*last);
         summary = observation;
         observation["runtime_e2e_wall_ms"] = wall_ms;
+        engine_gpu.add_to(observation);
         observations.push_back(std::move(observation));
     }
     return {{"observations", std::move(observations)}, {"output_summary", std::move(summary)}};
@@ -595,6 +622,7 @@ Json run_geometry(trtmc::ITask& task, const Json& request, const Timing& timing)
     Json observations = Json::array();
     for (int index = 0; index < timing.iterations; ++index) {
         last.reset();
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -602,6 +630,7 @@ Json run_geometry(trtmc::ITask& task, const Json& request, const Timing& timing)
         observations.push_back({{"runtime_e2e_wall_ms", wall_ms},
                                 {"geometry_images", 1},
                                 {"geometry_pixels", last->depth.size()}});
+        engine_gpu.add_to(observations.back());
     }
     if (last->height <= 0 || last->width <= 0)
         throw std::runtime_error("monocular geometry returned invalid dimensions");
@@ -762,6 +791,7 @@ Json run_disparity(trtmc::ITask& task, const Json& request, const Timing& timing
     Json observations = Json::array();
     for (int index = 0; index < timing.iterations; ++index) {
         last = {};
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -769,6 +799,7 @@ Json run_disparity(trtmc::ITask& task, const Json& request, const Timing& timing
         observations.push_back({{"runtime_e2e_wall_ms", wall_ms},
                                 {"stereo_pairs", 1},
                                 {"disparity_pixels", last.disparity.size()}});
+        engine_gpu.add_to(observations.back());
     }
     const std::string artifact = request.at("_artifact_path").get<std::string>();
     std::ofstream output(artifact, std::ios::binary);
@@ -2271,11 +2302,13 @@ Json run_encode_video(const trtmc::Model& model, const Json& request, const Timi
     Json observations = Json::array();
     for (int i = 0; i < timing.iterations; ++i) {
         last.reset();
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
         last.emplace(std::move(result));
         observations.push_back({{"runtime_e2e_wall_ms", wall_ms}, {"encoded_videos", 1}});
+        engine_gpu.add_to(observations.back());
     }
     const auto matrix = last->features();
     return {{"observations", std::move(observations)},
@@ -3969,6 +4002,7 @@ Json run_disparity(const trtmc::Model& model, const Json& request, const Timing&
     Json observations = Json::array();
     for (int i = 0; i < timing.iterations; ++i) {
         last.reset();
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -3976,6 +4010,7 @@ Json run_disparity(const trtmc::Model& model, const Json& request, const Timing&
         observations.push_back({{"runtime_e2e_wall_ms", wall_ms},
                                 {"stereo_pairs", 1},
                                 {"disparity_pixels", last->view().disparity.count}});
+        engine_gpu.add_to(observations.back());
     }
     const auto& map = last->view().disparity;
     const auto path = request.at("_artifact_path").get<std::string>();
@@ -4486,6 +4521,7 @@ Json run_geometry(const trtmc::Model& model, const Json& request, const Timing& 
     Json observations = Json::array();
     for (int i = 0; i < timing.iterations; ++i) {
         last.reset();
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -4493,6 +4529,7 @@ Json run_geometry(const trtmc::Model& model, const Json& request, const Timing& 
         observations.push_back({{"runtime_e2e_wall_ms", wall_ms},
                                 {"geometry_images", 1},
                                 {"geometry_pixels", last->view().pixel_count}});
+        engine_gpu.add_to(observations.back());
     }
     const auto& view = last->view();
     const auto prefix = request.at("_artifact_prefix").get<std::string>();
@@ -4770,6 +4807,7 @@ Json run_structure(const trtmc::Model& model, const Json& request, const Timing&
     Json observations = Json::array();
     for (int i = 0; i < timing.iterations; ++i) {
         last.reset();
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -4778,6 +4816,7 @@ Json run_structure(const trtmc::Model& model, const Json& request, const Timing&
                                 {"structures", 1},
                                 {"structure_bytes", last->structure().size()},
                                 {"document_bytes", document_size}});
+        engine_gpu.add_to(observations.back());
     }
     const bool pdb = last->format() == trtmc::MolecularStructureFormat::Pdb;
     const auto prefix = request.at("_artifact_prefix").get<std::string>();

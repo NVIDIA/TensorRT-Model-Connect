@@ -51,6 +51,17 @@ process startup, task loading, warmup, telemetry, and report generation are
 outside that measurement. Asset loading is also excluded unless a case
 explicitly includes it.
 
+Each observation also reports `engine_gpu_ms`: the GPU execution time of the
+TensorRT engine launches made by that call. The TensorRT backend records a CUDA
+event pair on the engine stream around each enqueue or CUDA graph launch, and
+the worker sums them per call (`engine_launches`, and per module timing label in
+`engine_gpu_ms_by_label`). Host work in the call, such as tokenization, input
+preparation, copies outside the launch, sampling, and synchronization, is not
+part of it, and neither is GPU work outside TensorRT engines. `result.json`
+summarizes it as `metrics.engine_gpu_ms` with the per-pass values in
+`engine_gpu_samples_ms`; it is absent when the call launches no TensorRT engine.
+The wall-clock `runtime_e2e_wall_ms` stays the primary metric.
+
 The native worker stops the clock before formatting an observation or
 destroying the previous iteration's result. New receipts explicitly include
 `observation_serialization_included: false`. Earlier worker revisions included
