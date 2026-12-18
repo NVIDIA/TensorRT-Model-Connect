@@ -10,8 +10,6 @@
 
 _Static_assert(offsetof(trtmc_structured_ranking_api_v1, header) == 0,
                "ranking ABI header is first");
-_Static_assert(offsetof(trtmc_structured_ranking_api_v2, header) == 0,
-               "ranking v2 ABI header is first");
 static trtmc_string_view text(const char* s) {
     trtmc_string_view v = {s, 0};
     v.size = strlen(s);
@@ -55,8 +53,7 @@ int main(int argc, char** argv) {
     trtmc_ranking_feature_v1 features[3];
     trtmc_structured_ranking_request_v1 request;
     char path[4096];
-    const trtmc_structured_ranking_api_v2* multi;
-    trtmc_structured_ranking_result_view_v2 outputs = {0};
+    trtmc_structured_ranking_result_view_v1 outputs = {0};
     uint64_t i;
     int failed = 0;
     if (argc != 2 || trtmc_get_api(1, 0, &core) != TRTMC_OK)
@@ -84,7 +81,7 @@ int main(int argc, char** argv) {
     options.runtime_root = text(argv[1]);
     OK(core->model_load(text(path), &options, &model, &error));
     OK(core->model_get_task_api(model, text(TRTMC_TASK_STRUCTURED_RANKING), 1, 0, &table, &error));
-    if (!table || table->byte_size != sizeof(*task)) {
+    if (!table || table->major != 1 || table->minor != 0 || table->byte_size != sizeof(*task)) {
         failed = 1;
         goto done;
     }
@@ -99,7 +96,11 @@ int main(int argc, char** argv) {
     request.feature_count = 3;
     OK(task->run(model, &request, NULL, &result, &error));
     OK(task->result_view(result, &view, &error));
-    if (view.scores.count != 4 || view.scores.data[0] != 4.25F || view.scores.data[3] != 7.F) {
+    OK(task->outputs_view(result, &outputs, &error));
+    if (outputs.output_count != 1 || outputs.outputs[0].data != view.scores.data ||
+        outputs.outputs[0].type != TRTMC_RANKING_FLOAT32 ||
+        outputs.outputs[0].score_kind != view.kind || view.scores.count != 4 ||
+        view.scores.data[0] != 4.25F || view.scores.data[3] != 7.F) {
         failed = 1;
         goto done;
     }
@@ -140,54 +141,35 @@ int main(int argc, char** argv) {
     if (!write_bundle(path, "mixed"))
         return 2;
     OK(core->model_load(text(path), &options, &model, &error));
-    if (core->model_get_task_api(model, text(TRTMC_TASK_STRUCTURED_RANKING), 1, 0, &table,
+    if (core->model_get_task_api(model, text(TRTMC_TASK_STRUCTURED_RANKING), 2, 0, &table,
                                  &error) != TRTMC_VERSION_MISMATCH ||
-        table != NULL) {
+        table) {
         failed = 1;
         goto done;
     }
     core->error_release(error);
     error = NULL;
-    if (task->run(model, &request, NULL, &result, &error) != TRTMC_VERSION_MISMATCH || result) {
+    OK(core->model_get_task_api(model, text(TRTMC_TASK_STRUCTURED_RANKING), 1, 0, &table, &error));
+    if (!table || table->byte_size < sizeof(*task)) {
         failed = 1;
         goto done;
     }
-    core->error_release(error);
-    error = NULL;
-    OK(core->model_get_task_api(model, text(TRTMC_TASK_STRUCTURED_RANKING), 2, 0, &table, &error));
-    if (!table || table->major != 2 || table->minor != 0 || table->byte_size != sizeof(*multi)) {
-        failed = 1;
-        goto done;
-    }
-    multi = (const trtmc_structured_ranking_api_v2*)table;
-    OK(multi->run(model, &request, NULL, &result, &error));
+    task = (const trtmc_structured_ranking_api_v1*)table;
+    OK(task->run(model, &request, NULL, &result, &error));
     core->model_release(model);
     model = NULL;
-    INVALID(task->result_view(result, &view, &error));
-    OK(multi->result_view(result, &outputs, &error));
+    if (task->result_view(result, &view, &error) != TRTMC_UNSUPPORTED || view.scores.data) {
+        failed = 1;
+        goto done;
+    }
+    core->error_release(error);
+    error = NULL;
+    OK(task->outputs_view(result, &outputs, &error));
     if (outputs.output_count != 2 || outputs.outputs[0].score_kind != TRTMC_SCORE_LOGIT ||
         outputs.outputs[1].type != TRTMC_RANKING_INT64 || outputs.outputs[1].rank != 2 ||
         outputs.outputs[1].shape[1] != 1 || outputs.outputs[1].name.size != 3 ||
         memcmp(outputs.outputs[1].name.data, "ids", 3) != 0 ||
         ((const int64_t*)outputs.outputs[1].data)[0] != t[0])
-        failed = 1;
-    core->result_release(result);
-    result = NULL;
-    if (!write_bundle(path, "legacy_only"))
-        return 2;
-    OK(core->model_load(text(path), &options, &model, &error));
-    if (task->run(model, &request, NULL, &result, &error) != TRTMC_VERSION_MISMATCH || result) {
-        failed = 1;
-        goto done;
-    }
-    core->error_release(error);
-    error = NULL;
-    core->model_release(model);
-    model = NULL;
-    if (!write_bundle(path, "bad_v1"))
-        return 2;
-    OK(core->model_load(text(path), &options, &model, &error));
-    if (task->run(model, &request, NULL, &result, &error) != TRTMC_INTERNAL_ERROR || result)
         failed = 1;
 done:
     if (failed && error) {

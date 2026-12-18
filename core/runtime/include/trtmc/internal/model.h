@@ -22,8 +22,8 @@ struct TaskKey {
     std::uint32_t minor{0};
 };
 
-// Contracts default to v1.0. A new compiled contract may specialize this
-// function. Families never assign their own IDs or versions.
+// All currently defined contracts are v1.0. A new compiled contract may
+// specialize this function; families never assign their own IDs or versions.
 template <class Interface,
           std::enable_if_t<std::is_same_v<Interface, typename Interface::TaskInterface>, int> = 0>
 constexpr TaskKey contract_key() noexcept {

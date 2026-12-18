@@ -8,8 +8,7 @@
 
 namespace trtmc::hstu {
 std::vector<internal::TaskInstance> StagedPipeline::task_bindings() {
-    return {internal::bind_single_score_ranking_v1(*this),
-            internal::bind<internal::IStructuredRanking>(*this)};
+    return {internal::bind<internal::IStructuredRanking>(*this)};
 }
 internal::StructuredRankingResult
 StagedPipeline::run(const internal::StructuredRankingRequest& request,

@@ -45,7 +45,7 @@ void require_valid_scores(const internal::RankingScores& scores) {
             throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned an invalid ranking score"};
 }
 
-trtmc_ranking_output_v2 output_view(const internal::RankingOutput& output) {
+trtmc_ranking_output_v1 output_view(const internal::RankingOutput& output) {
     if (output.shape.empty())
         throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned a ranking output without axes"};
     std::uint64_t count = 1;
@@ -54,7 +54,7 @@ trtmc_ranking_output_v2 output_view(const internal::RankingOutput& output) {
             throw ApiFailure{TRTMC_INTERNAL_ERROR, "invalid ranking output shape"};
         count *= extent;
     }
-    trtmc_ranking_output_v2 view{};
+    trtmc_ranking_output_v1 view{};
     view.name = borrowed_string(output.name);
     view.shape = output.shape.data();
     view.rank = output.shape.size();
@@ -78,8 +78,7 @@ trtmc_ranking_output_v2 output_view(const internal::RankingOutput& output) {
 }
 
 struct RankingStorage final : ResultStorage {
-    explicit RankingStorage(internal::StructuredRankingResult result, bool single_score)
-        : value(std::move(result)) {
+    explicit RankingStorage(internal::StructuredRankingResult result) : value(std::move(result)) {
         if (value.outputs.empty())
             throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned no ranking outputs"};
         views.reserve(value.outputs.size());
@@ -89,33 +88,11 @@ struct RankingStorage final : ResultStorage {
                 throw ApiFailure{TRTMC_INTERNAL_ERROR, "empty or duplicate ranking output name"};
             views.push_back(output_view(output));
         }
-        if (single_score && !is_score_matrix())
-            throw ApiFailure{TRTMC_INTERNAL_ERROR, "ranking v1 requires one score matrix"};
-    }
-    bool is_score_matrix() const {
-        return views.size() == 1 && views.front().type == TRTMC_RANKING_FLOAT32 &&
-               views.front().rank == 2;
     }
     internal::StructuredRankingResult value;
-    std::vector<trtmc_ranking_output_v2> views;
+    std::vector<trtmc_ranking_output_v1> views;
 };
 
-// Both tables use the current family implementation. A v1-only plugin may
-// have been built with the old C++ result layout, so never call it as v2.
-template <std::uint32_t Major>
-constexpr internal::TaskKey ranking_key{internal::IStructuredRanking::kTask, Major, 0};
-
-template <std::uint32_t Major>
-internal::IStructuredRanking& ranking_family(trtmc_model* model) {
-    auto& family = require_interface<internal::IStructuredRanking>(model, ranking_key<Major>.id);
-    if constexpr (Major == 1) {
-        if (task_implementation(model_owner(model), ranking_key<1>) != &family)
-            throw ApiFailure{TRTMC_VERSION_MISMATCH, "incompatible ranking v1 binding"};
-    }
-    return family;
-}
-
-template <std::uint32_t Major>
 trtmc_status TRTMC_CALL run_ranking(trtmc_model* model,
                                     const trtmc_structured_ranking_request_v1* request,
                                     const trtmc_config_view_v1* config, trtmc_result** out,
@@ -125,9 +102,12 @@ trtmc_status TRTMC_CALL run_ranking(trtmc_model* model,
     return guarded(error, [&] {
         require(request && out, "ranking request or result output is null");
         const std::lock_guard<std::mutex> lock(model_mutex(model));
-        auto& family = ranking_family<Major>(model);
+        auto& family = require_interface<internal::IStructuredRanking>(
+            model, internal::IStructuredRanking::kTask);
         const ConvertedConfig options(config);
-        validate_task_config(model_owner(model), ranking_key<Major>, options.view());
+        validate_task_config(model_owner(model),
+                             internal::contract_key<internal::IStructuredRanking>(),
+                             options.view());
         const auto inputs = checked_span(request->features, request->feature_count);
         require(!inputs.empty(), "ranking features are required");
         std::vector<internal::RankingFeatureView> features;
@@ -139,7 +119,7 @@ trtmc_status TRTMC_CALL run_ranking(trtmc_model* model,
             features.push_back(feature);
         }
         *out = make_result<RankingStorage>(
-            family.run({{features.data(), features.size()}}, options.view()), Major == 1);
+            family.run({{features.data(), features.size()}}, options.view()));
     });
 }
 trtmc_status TRTMC_CALL ranking_view(const trtmc_result* result,
@@ -149,9 +129,12 @@ trtmc_status TRTMC_CALL ranking_view(const trtmc_result* result,
         *out = {};
     return guarded(error, [&] {
         require(out, "ranking result view output is null");
-        const auto& storage = require_result<RankingStorage>(result);
-        require(storage.is_score_matrix(), "ranking result is not a single score matrix");
-        const auto& scores = storage.views.front();
+        const auto& outputs = require_result<RankingStorage>(result).views;
+        if (outputs.size() != 1 || outputs.front().type != TRTMC_RANKING_FLOAT32 ||
+            outputs.front().rank != 2)
+            throw ApiFailure{TRTMC_UNSUPPORTED,
+                             "use outputs_view for this structured ranking result"};
+        const auto& scores = outputs.front();
         out->scores = {static_cast<const float*>(scores.data), scores.byte_size / sizeof(float),
                        static_cast<std::uint64_t>(scores.shape[0]),
                        static_cast<std::uint64_t>(scores.shape[1])};
@@ -159,7 +142,7 @@ trtmc_status TRTMC_CALL ranking_view(const trtmc_result* result,
     });
 }
 trtmc_status TRTMC_CALL ranking_outputs(const trtmc_result* result,
-                                        trtmc_structured_ranking_result_view_v2* out,
+                                        trtmc_structured_ranking_result_view_v1* out,
                                         trtmc_error** error) noexcept {
     if (out)
         *out = {};
@@ -169,7 +152,6 @@ trtmc_status TRTMC_CALL ranking_outputs(const trtmc_result* result,
         *out = {views.data(), views.size()};
     });
 }
-template <std::uint32_t Major>
 trtmc_status TRTMC_CALL cache_stats(trtmc_model* model, trtmc_ranking_cache_stats_v1* out,
                                     trtmc_error** error) noexcept {
     if (out)
@@ -177,39 +159,34 @@ trtmc_status TRTMC_CALL cache_stats(trtmc_model* model, trtmc_ranking_cache_stat
     return guarded(error, [&] {
         require(out, "ranking cache statistics output is null");
         const std::lock_guard<std::mutex> lock(model_mutex(model));
-        auto& family = ranking_family<Major>(model);
+        auto& family = require_interface<internal::IStructuredRanking>(
+            model, internal::IStructuredRanking::kTask);
         const auto stats = family.ranking_cache_stats();
         *out = {stats.supported ? 1U : 0U, stats.budget_bytes, stats.reserved_bytes,
                 stats.used_bytes,          stats.peak_bytes,   stats.active_sequences,
                 stats.allocation_failures};
     });
 }
-template <std::uint32_t Major>
 trtmc_status TRTMC_CALL configure_cache(trtmc_model* model, std::uint64_t bytes, double ratio,
                                         trtmc_error** error) noexcept {
     return guarded(error, [&] {
         const std::lock_guard<std::mutex> lock(model_mutex(model));
-        auto& family = ranking_family<Major>(model);
+        auto& family = require_interface<internal::IStructuredRanking>(
+            model, internal::IStructuredRanking::kTask);
         family.configure_cache_budget(bytes, ratio);
     });
 }
 const trtmc_structured_ranking_api_v1 ranking_api = {
     {1, 0, sizeof(trtmc_structured_ranking_api_v1)},
-    run_ranking<1>,
+    run_ranking,
     ranking_view,
-    cache_stats<1>,
-    configure_cache<1>};
-const trtmc_structured_ranking_api_v2 ranking_api_v2 = {
-    {2, 0, sizeof(trtmc_structured_ranking_api_v2)},
-    run_ranking<2>,
-    ranking_outputs,
-    cache_stats<2>,
-    configure_cache<2>};
+    cache_stats,
+    configure_cache,
+    ranking_outputs};
 } // namespace
 Span<const TaskBinding> ranking_task_bindings() noexcept {
     static const TaskBinding bindings[] = {
-        {internal::IStructuredRanking::kTask, 1, 0, &ranking_api.header},
-        {internal::IStructuredRanking::kTask, 2, 0, &ranking_api_v2.header}};
+        {internal::IStructuredRanking::kTask, 1, 0, &ranking_api.header}};
     return {bindings};
 }
 } // namespace trtmc::api

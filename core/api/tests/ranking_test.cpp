@@ -47,6 +47,10 @@ int main(int argc, char** argv) {
             return trtmc::Model::load(path.string(), options);
         };
         auto model = load("structured_ranking");
+        const trtmc_api_header old_table{1, 0,
+                                         offsetof(trtmc_structured_ranking_api_v1, outputs_view)};
+        rejects([&] { trtmc::StructuredRanking::validate_table(&old_table); },
+                TRTMC_VERSION_MISMATCH);
         auto task = model.task<trtmc::StructuredRanking>();
         const float x[] = {.25F, .5F, .75F, 1.F};
         const std::int32_t n[] = {3, 4};

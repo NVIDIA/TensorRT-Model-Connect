@@ -56,15 +56,4 @@ class IStructuredRanking {
         throw UnsupportedTask("ranking cache configuration is unsupported");
     }
 };
-
-template <>
-constexpr TaskKey contract_key<IStructuredRanking>() noexcept {
-    return {IStructuredRanking::kTask, 2, 0};
-}
-
-// Opt in only when the complete result is one FP32 [row, candidate] matrix.
-inline TaskInstance bind_single_score_ranking_v1(IStructuredRanking& implementation,
-                                                 Span<const ConfigField> fields = {}) noexcept {
-    return {{IStructuredRanking::kTask, 1, 0}, &implementation, fields};
-}
 } // namespace trtmc::internal

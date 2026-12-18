@@ -27,8 +27,25 @@ typedef struct {
     const trtmc_ranking_feature_v1* features;
     uint64_t feature_count;
 } trtmc_structured_ranking_request_v1;
-/* Rows and columns retain family-defined input row/candidate order, including
- * padding, with positive matrix dimensions; Core does not sort scores, select candidates or remove
+/* Each result owns a nonempty array of uniquely named, contiguous host tensors.
+ * Each shape has positive rank and extents. The family defines the axes, order
+ * and padding. All pointers, including names and shapes, borrow the result.
+ * FP32 scores carry a TRTMC_SCORE_* kind per output. INT32 and INT64 tensors
+ * have score_kind 0. byte_size is the product of extents and element size. */
+typedef struct {
+    trtmc_string_view name;
+    uint32_t type;
+    const int64_t* shape;
+    uint64_t rank;
+    const void* data;
+    uint64_t byte_size;
+    uint32_t score_kind;
+} trtmc_ranking_output_v1;
+typedef struct {
+    const trtmc_ranking_output_v1* outputs;
+    uint64_t output_count;
+} trtmc_structured_ranking_result_view_v1;
+/* Single FP32 matrix in family-defined row and candidate order, including
  * padding. Nested storage borrows the owned result lifetime. */
 typedef struct {
     trtmc_f32_matrix_view_v1 scores;
@@ -45,6 +62,7 @@ typedef struct {
     trtmc_api_header header;
     trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_structured_ranking_request_v1*,
                                   const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
+    /* Single-matrix convenience view. Returns TRTMC_UNSUPPORTED for other results. */
     trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*, trtmc_candidate_scores_view_v1*,
                                           trtmc_error**);
     /* Idle statistics are copied into out. Families without a cache report
@@ -55,38 +73,11 @@ typedef struct {
                                           trtmc_error**);
     trtmc_status(TRTMC_CALL* configure_cache)(trtmc_model*, uint64_t bytes, double memory_ratio,
                                               trtmc_error**);
+    /* All named outputs. Check header.byte_size >= sizeof(trtmc_structured_ranking_api_v1)
+     * before calling this operation with an older runtime. */
+    trtmc_status(TRTMC_CALL* outputs_view)(const trtmc_result*,
+                                           trtmc_structured_ranking_result_view_v1*, trtmc_error**);
 } trtmc_structured_ranking_api_v1;
-
-/* Version 2.0 uses the same features, Config and cache operations as 1.0.
- * Each result owns a nonempty array of uniquely named, contiguous host tensors.
- * Each shape has positive rank and extents. The family defines the axes, order
- * and padding. All pointers, including names and shapes, borrow the result.
- * FP32 scores carry a TRTMC_SCORE_* kind per output. INT32 and INT64 tensors
- * have score_kind 0. byte_size is the product of extents and element size. */
-typedef struct {
-    trtmc_string_view name;
-    uint32_t type;
-    const int64_t* shape;
-    uint64_t rank;
-    const void* data;
-    uint64_t byte_size;
-    uint32_t score_kind;
-} trtmc_ranking_output_v2;
-typedef struct {
-    const trtmc_ranking_output_v2* outputs;
-    uint64_t output_count;
-} trtmc_structured_ranking_result_view_v2;
-typedef struct {
-    trtmc_api_header header;
-    trtmc_status(TRTMC_CALL* run)(trtmc_model*, const trtmc_structured_ranking_request_v1*,
-                                  const trtmc_config_view_v1*, trtmc_result**, trtmc_error**);
-    trtmc_status(TRTMC_CALL* result_view)(const trtmc_result*,
-                                          trtmc_structured_ranking_result_view_v2*, trtmc_error**);
-    trtmc_status(TRTMC_CALL* cache_stats)(trtmc_model*, trtmc_ranking_cache_stats_v1*,
-                                          trtmc_error**);
-    trtmc_status(TRTMC_CALL* configure_cache)(trtmc_model*, uint64_t bytes, double memory_ratio,
-                                              trtmc_error**);
-} trtmc_structured_ranking_api_v2;
 #ifdef __cplusplus
 }
 #endif

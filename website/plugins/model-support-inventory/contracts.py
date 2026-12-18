@@ -41,9 +41,7 @@ def sdk_types():
         text = path.read_text(encoding="utf-8").replace("\\\n", " \n")
         for match in re.finditer(r'^#define\s+(TRTMC_TASK_\w+)\s+"(\w+)"', text, re.M):
             macro, task = match.groups()
-            prefix = f"trtmc_{task}_api_v"
-            versions = re.findall(rf"\b{prefix}(\d+)\b", text)
-            table = prefix + str(max(map(int, versions), default=1))
+            table = "trtmc_" + task + "_api_v1"
             public[task] = dict(
                 macro=macro,
                 cHeader=location(path, text, match),

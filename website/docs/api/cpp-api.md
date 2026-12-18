@@ -104,7 +104,7 @@ failure can prevent error-detail allocation. C++ wrappers turn failures into
 
 ## Structured ranking
 
-`StructuredRanking` (`structured_ranking`, version 2.0) consumes named contiguous
+`StructuredRanking` (`structured_ranking`, version 1.0) consumes named contiguous
 host tensors with FP32, INT32 or INT64 elements. Each feature supplies its name,
 shape and byte span. Core checks storage, unique names and overflow; the family
 owns tensor names, axes, valid shapes/values, batching and padding. One `run`
@@ -115,15 +115,16 @@ shapes. Each FP32 score tensor has its own score kind. Core checks for finite
 scores and validates probabilities in [0,1]. INT32 and INT64 outputs preserve
 exact values such as indices and layout decisions.
 
-C callers request Task version 2.0 from `model_get_task_api` and use
-`trtmc_structured_ranking_api_v2::result_view` to read the output array.
-The request and cache types are shared with version 1.0. Families returning
-one FP32 matrix in input row and candidate order can also expose the original
-1.0 table via `bind_single_score_ranking_v1`. DLRMv3 exposes both versions.
-Rebuild family plugins with the matching runtime. Both tables call the same
-version 2.0 family implementation.
-The C++ `scores()` and `kind()` accessors require a single FP32 matrix and
-report `TRTMC_UNSUPPORTED` for other results.
+C callers use `trtmc_structured_ranking_api_v1::outputs_view` to read the
+complete output array. This operation is appended to the 1.0 table. Before
+calling it, check that `header.byte_size >= sizeof(trtmc_structured_ranking_api_v1)`.
+The C++ wrapper checks the table size when binding the Task. Rebuild ranking
+family plugins with the matching runtime.
+
+For one FP32 matrix in row and candidate order, C callers can still use
+`result_view` and C++ callers can use `scores()` and `kind()`. These accessors
+return `TRTMC_UNSUPPORTED` for other results. Both views borrow the same
+storage and preserve padding and order.
 
 `configure_cache(bytes, memory_ratio)` and `cache_stats()` expose optional cache
 controls/statistics through the same Task table; unsupported families report
@@ -244,8 +245,8 @@ independently of the image-and-words document feature Task.
 
 ## Versions and extension
 
-Core and Task table versions are negotiated independently. The core uses
-version 1.0. A successful query reports the exact requested Task table version;
+Core and Task table versions are negotiated independently. Only v1.0 is
+implemented now. A successful query reports the exact requested table version;
 an unknown version returns `TRTMC_VERSION_MISMATCH`, not an older fallback.
 
 - A family can add an optional Config key using an existing value kind without

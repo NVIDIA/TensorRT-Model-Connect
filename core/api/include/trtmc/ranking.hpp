@@ -21,45 +21,43 @@ struct RankingFeatureView {
 struct StructuredRankingRequest {
     Span<const RankingFeatureView> features;
 };
-using RankingOutputView = trtmc_ranking_output_v2;
+using RankingOutputView = trtmc_ranking_output_v1;
 class StructuredRankingResult {
-    using Result = detail::ViewResult<trtmc_structured_ranking_result_view_v2>;
-
   public:
-    StructuredRankingResult(detail::ResultOwner owner, Result::ReadView read) noexcept
-        : result_(std::move(owner), read) {}
+    StructuredRankingResult(detail::ResultOwner owner,
+                            const trtmc_structured_ranking_api_v1* api) noexcept
+        : owner_(std::move(owner)), api_(api) {}
     Span<const RankingOutputView> outputs() const {
-        const auto result = result_.view();
+        const auto result = read(api_->outputs_view);
         return {result.outputs, static_cast<std::size_t>(result.output_count)};
     }
-    // Single-matrix convenience API. Never discard other heads or select one by position.
-    trtmc_candidate_scores_view_v1 view() const {
-        const auto tensors = outputs();
-        if (tensors.empty())
-            return {};
-        if (tensors.size() != 1 || tensors[0].type != TRTMC_RANKING_FLOAT32 || tensors[0].rank != 2)
-            throw Error(TRTMC_UNSUPPORTED, "use outputs() for this structured ranking result");
-        const auto& scores = tensors[0];
-        return {{static_cast<const float*>(scores.data), scores.byte_size / sizeof(float),
-                 static_cast<std::uint64_t>(scores.shape[0]),
-                 static_cast<std::uint64_t>(scores.shape[1])},
-                scores.score_kind};
-    }
+    trtmc_candidate_scores_view_v1 view() const { return read(api_->result_view); }
     trtmc_f32_matrix_view_v1 scores() const { return view().scores; }
     std::uint32_t kind() const { return view().kind; }
 
   private:
-    Result result_;
+    template <class View>
+    View read(trtmc_status(TRTMC_CALL* get)(const trtmc_result*, View*, trtmc_error**)) const {
+        View view{};
+        if (owner_.get()) {
+            trtmc_error* error = nullptr;
+            const auto status = get(owner_.get(), &view, &error);
+            detail::check(owner_.api(), status, error);
+        }
+        return view;
+    }
+    detail::ResultOwner owner_;
+    const trtmc_structured_ranking_api_v1* api_;
 };
 using CandidateScoresResult = StructuredRankingResult;
 using RankingCacheStats = trtmc_ranking_cache_stats_v1;
 class StructuredRanking {
   public:
     static constexpr std::string_view kTask = TRTMC_TASK_STRUCTURED_RANKING;
-    static constexpr std::uint32_t kMajor = 2, kMinor = 0;
+    static constexpr std::uint32_t kMajor = 1, kMinor = 0;
     static void validate_table(const trtmc_api_header* table) {
         if (!table || table->major != kMajor || table->minor != kMinor ||
-            table->byte_size < sizeof(trtmc_structured_ranking_api_v2))
+            table->byte_size < sizeof(trtmc_structured_ranking_api_v1))
             throw Error(TRTMC_VERSION_MISMATCH, "incompatible structured ranking Task table");
     }
     std::vector<ConfigField> config_fields() const {
@@ -80,7 +78,7 @@ class StructuredRanking {
         const auto status = api_->run(model_->handle, &request, &options, &raw, &error);
         detail::ResultOwner owner(model_, raw);
         detail::check(model_->api, status, error);
-        return StructuredRankingResult(std::move(owner), api_->result_view);
+        return StructuredRankingResult(std::move(owner), api_);
     }
     RankingCacheStats cache_stats() const {
         RankingCacheStats out{};
@@ -100,8 +98,8 @@ class StructuredRanking {
     StructuredRanking(std::shared_ptr<detail::ModelState> model,
                       const trtmc_api_header* table) noexcept
         : model_(std::move(model)),
-          api_(reinterpret_cast<const trtmc_structured_ranking_api_v2*>(table)) {}
+          api_(reinterpret_cast<const trtmc_structured_ranking_api_v1*>(table)) {}
     std::shared_ptr<detail::ModelState> model_;
-    const trtmc_structured_ranking_api_v2* api_;
+    const trtmc_structured_ranking_api_v1* api_;
 };
 } // namespace trtmc

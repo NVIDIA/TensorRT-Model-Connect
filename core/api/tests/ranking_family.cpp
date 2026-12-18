@@ -18,12 +18,7 @@ class RankingModel final : public IModel, public IStructuredRanking {
     std::vector<TaskInstance> task_bindings() override {
         if (mode_ == "disabled")
             return {};
-        if (mode_ == "legacy_only")
-            return {bind_single_score_ranking_v1(*this, {fields_, 1})};
-        std::vector<TaskInstance> tasks{bind<IStructuredRanking>(*this, {fields_, 1})};
-        if (mode_ == "structured_ranking" || mode_ == "bad_v1")
-            tasks.push_back(bind_single_score_ranking_v1(*this, {fields_, 1}));
-        return tasks;
+        return {bind<IStructuredRanking>(*this, {fields_, 1})};
     }
     StructuredRankingResult run(const StructuredRankingRequest& request,
                                 ConfigView config) override {
@@ -77,7 +72,7 @@ class RankingModel final : public IModel, public IStructuredRanking {
             outputs[0].shape = {2, 0};
         if (mode_ == "empty_name")
             outputs[0].name.clear();
-        if (mode_ == "mixed" || mode_ == "bad_v1")
+        if (mode_ == "mixed")
             outputs.push_back({"ids", {2, 1}, std::vector<std::int64_t>{t[0], -1}});
         if (mode_ == "duplicate")
             outputs.push_back({"logits", {2}, std::vector<std::int32_t>{1, 0}});
