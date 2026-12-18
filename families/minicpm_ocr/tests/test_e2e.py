@@ -23,12 +23,15 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 import gc
 import json
 import os
+import struct
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from families.minicpm_ocr.native_kernels import gdn_kernels_available
 from tensorrt_model_connect import BuildRequest, build
+from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
 
 _TEST_DIR = Path(__file__).resolve().parent
 _FAMILY = _TEST_DIR.parent.name
@@ -135,7 +138,26 @@ def _bundle(manifest: dict, model_dir: Path, request) -> Path:
     return _BUNDLES[name]
 
 
-def _inspect(binary: Path, bundle: Path) -> None:
+def _read_runtime_metadata(bundle: Path) -> dict:
+    with bundle.open("rb") as f:
+        assert f.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC
+        (header_size,) = struct.unpack("<Q", f.read(8))
+        header = json.loads(f.read(header_size))
+        section = header["sections"]["runtime.json"]
+        f.seek(len(BUNDLE_MAGIC) + 8 + header_size + int(section["offset"]))
+        return json.loads(f.read(int(section["length"])))
+
+
+def _runtime_root_has_byok_bridge(runtime_root: Path) -> bool:
+    if (runtime_root / "libtrtmc_byok_tvm_ffi.so").is_file():
+        return True
+    family_lib = runtime_root / "libtrtmc_model_minicpm_ocr.so"
+    if family_lib.is_file():
+        return (family_lib.resolve().parent / "libtrtmc_byok_tvm_ffi.so").is_file()
+    return False
+
+
+def _inspect(binary: Path, bundle: Path, runtime_root: Path) -> None:
     inspected = subprocess.run([str(binary), "inspect", str(bundle)], check=True, capture_output=True, text=True,
                                timeout=60)
     record_evidence("commands", {"argv": inspected.args})
@@ -143,6 +165,10 @@ def _inspect(binary: Path, bundle: Path) -> None:
     assert payload["family"] == _FAMILY
     assert payload["task"] == "images_text_to_text"
     assert _SECTIONS <= set(payload["sections"])
+    runtime_meta = _read_runtime_metadata(bundle)
+    if _runtime_root_has_byok_bridge(runtime_root):
+        assert gdn_kernels_available(), "BYOK bridge is staged for runtime_root but unavailable"
+        assert runtime_meta.get("decoder_mode") == "dual_profile", runtime_meta
 
 
 def _thresholds(case_name: str) -> dict[str, float]:
@@ -281,7 +307,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     with evidence_stage("build"):
         bundle = _bundle(manifest, model_dir, request)
     with evidence_stage("compare"):
-        _inspect(binary, bundle)
+        _inspect(binary, bundle, runtime_root)
     with evidence_stage("native"):
         payload = _run_native(binary, runtime_root, bundle, case, tmp_path)
     native_ids = payload["token_ids"]

@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .checkpoint import Checkpoint, load_config
-from .decoder import build_decoder_engine
+from .decoder import build_decoder_engine, dynamic_decoder_max_chunk
 from .checkpoint_contract import tokenizer_bytes
 from .vision import build_vision_engine
 
@@ -117,10 +117,14 @@ def build(request, writer) -> None:
 
     writer.set_header(family="minicpm_ocr", task=request.task, backend=request.backend)
     writer.add_bytes("vision.plan", build_vision_engine(checkpoint, config, precision, MAX_PIECE_PATCHES, verbose))
-    writer.add_bytes("decoder.plan", build_decoder_engine(checkpoint, config, precision, capacity, verbose))
+    max_chunk = dynamic_decoder_max_chunk(config, capacity)
+    writer.add_bytes(
+        "decoder.plan",
+        build_decoder_engine(checkpoint, config, precision, capacity, verbose, max_chunk=max_chunk),
+    )
     text = config.text
     key_dim = text.linear_key_heads * text.linear_key_dim
-    writer.add_json("runtime.json", {
+    runtime_metadata = {
         "schema_version": 1,
         "precision": precision,
         "hidden_size": text.hidden_size,
@@ -139,5 +143,13 @@ def build(request, writer) -> None:
         "default_max_new_tokens": min(DEFAULT_MAX_NEW_TOKENS, capacity),
         "image": image,
         "tokens": _TOKENS,
-    })
+    }
+    if max_chunk is not None:
+        runtime_metadata.update({
+            "decoder_mode": "dual_profile",
+            "num_kv_heads": text.num_kv_heads,
+            "head_dim": text.head_dim,
+            "max_prefill_chunk": max_chunk,
+        })
+    writer.add_json("runtime.json", runtime_metadata)
     writer.add_bytes("tokenizer.json", tokenizer)
