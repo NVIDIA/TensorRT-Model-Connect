@@ -173,7 +173,7 @@ def test_build_refuses_other_quantization(tmp_path: Path) -> None:
         mtp_seq_len=None,
         dynamic_kv_cache=False,
         context_parallel_size=1,
-        task="stereo_disparity",
+        task="stereo_images_to_disparity",
         image_height=None,
         image_width=None,
         video_num_frames=None,
