@@ -43,6 +43,9 @@ std::vector<std::uint8_t> resize_bilinear_rgb8(const std::uint8_t* rgb, std::int
 std::vector<float> preprocess_image(const float* pixels, std::int32_t height, std::int32_t width,
                                     const PreprocessConfig& config);
 
+std::vector<float> preprocess_rgb8(const std::uint8_t* pixels, std::int32_t height,
+                                   std::int32_t width, const PreprocessConfig& config);
+
 // torch.nn.functional.interpolate(mode="bicubic", align_corners=False) of one
 // row-major [height, width] float map: cubic convolution with A = -0.75 and
 // border-clamped taps. Adapted from PyTorch; see NOTICE.

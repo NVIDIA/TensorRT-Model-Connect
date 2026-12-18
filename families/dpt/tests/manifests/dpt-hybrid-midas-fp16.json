@@ -4,7 +4,7 @@
   "hf_revision": "11eaf7a1cf4bd70740697dbc216f98980c0aeb03",
   "bundle": "dpt-hybrid-midas-fp16.bundle",
   "family": "dpt",
-  "task": "monocular_depth",
+  "task": "image_to_relative_depth",
   "precision": "fp16",
   "trust_remote_code": false,
   "testcases": [
