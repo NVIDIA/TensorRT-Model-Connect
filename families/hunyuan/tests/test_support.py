@@ -32,7 +32,8 @@ def raw_config():
 def test_support_identity():
     family, support = resolve_family(ModelMetadata(raw_config(), {}))
     assert family == "hunyuan"
-    assert support.default_task == "text_generation"
+    assert support.default_task == "text_continuation"
+    assert "text_generation" in support.tasks
 
 
 def test_dynamic_ntk_alpha_is_fixed_not_length_dependent():
