@@ -6,10 +6,21 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace trtmc::deplot {
 namespace {
+
+std::int32_t integer_option(internal::ConfigView config, Span<const internal::ConfigField> fields,
+                            std::string_view key, std::int32_t fallback) {
+    const auto value = internal::config_get<std::int64_t>(config, fields, key).value_or(fallback);
+    if (value < std::numeric_limits<std::int32_t>::min() ||
+        value > std::numeric_limits<std::int32_t>::max())
+        throw internal::ConfigError("deplot " + std::string(key) +
+                                    " must fit in a signed 32-bit integer");
+    return static_cast<std::int32_t>(value);
+}
 
 Tensor tensor(void* data, std::vector<std::int64_t> shape, DType dtype = DType::kFloat32) {
     Tensor value;
@@ -46,25 +57,60 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> encoder, std::unique_ptr<ITrtModu
         throw std::invalid_argument("deplot invalid runtime geometry");
 }
 
-std::int32_t Pipeline::default_vision_max_new_tokens() const noexcept {
-    return std::min(128, config_.decoder_capacity);
+std::vector<internal::TaskInstance> Pipeline::task_bindings() {
+    return {internal::bind<internal::IImagesTextToText>(*this, fields_)};
 }
 
-TextResult Pipeline::generate(const std::string& prompt, const float* pixels, std::int32_t height,
-                              std::int32_t width, const TextGenerationConfig& request) {
-    if ((!prompt.empty() && prompt != config_.fixed_prompt) || request.top_k != 1 ||
-        request.repetition_penalty != 1.0F || request.use_chat_template ||
-        !request.system_prompt.empty() || !request.lora_adapter_id.empty() ||
-        request.source_language_token_id >= 0 || request.forced_bos_token_id >= 0 ||
-        (request.text_generation_mode != "auto" && request.text_generation_mode != "raw"))
-        throw std::invalid_argument(
-            "deplot supports greedy chart-to-table generation with its published question");
-    const auto limit =
-        request.max_new_tokens > 0 ? request.max_new_tokens : default_vision_max_new_tokens();
-    const auto eos = request.eos_token_id >= 0 ? request.eos_token_id : config_.eos_token_id;
+TextResult Pipeline::run(const internal::ImagesTextToTextRequest& request,
+                         internal::ConfigView config) {
+    if (!request.tools.empty() || request.messages.size() != 1 || !request.messages.data() ||
+        request.messages[0].role != internal::MessageRole::User)
+        throw std::invalid_argument("deplot requires one user chart message without tools");
+    const auto parts = request.messages[0].parts;
+    if (!parts.data() || parts.size() != 2)
+        throw std::invalid_argument("deplot requires one chart image and one question text part");
+    const internal::ImageView* image = nullptr;
+    const internal::TextPartView* question = nullptr;
+    for (const auto& part : parts) {
+        if (const auto* chart = std::get_if<internal::ImageView>(&part); chart && !image)
+            image = chart;
+        else if (const auto* text = std::get_if<internal::TextPartView>(&part); text && !question)
+            question = text;
+        else
+            throw std::invalid_argument(
+                "deplot requires one chart image and one question text part");
+    }
+    if (!image || !image->data || image->format != internal::ImageFormat::Float32 ||
+        reinterpret_cast<std::uintptr_t>(image->data) % alignof(float) || image->channels != 3 ||
+        !image->height || !image->width || image->height > 8192 || image->width > 8192 ||
+        image->byte_size !=
+            static_cast<std::uint64_t>(image->height) * image->width * 3 * sizeof(float))
+        throw std::invalid_argument("deplot requires one contiguous float32 RGB chart image");
+    if (!question || (!question->text.empty() && question->text != config_.fixed_prompt))
+        throw std::invalid_argument("deplot requires the published chart question");
+    internal::validate_config(fields_, config);
+    const auto mode = *internal::config_get<std::string_view>(config, fields_, "generation_mode");
+    if ((mode != "auto" && mode != "raw") ||
+        internal::config_get<std::int64_t>(config, fields_, "top_k") != 1 ||
+        internal::config_get<double>(config, fields_, "repetition_penalty") != 1.0 ||
+        internal::config_get<bool>(config, fields_, "use_chat_template") != false)
+        throw internal::ConfigError("deplot requires greedy chart-to-table generation");
+    const auto temp = *internal::config_get<double>(config, fields_, "temperature");
+    const auto top_p = *internal::config_get<double>(config, fields_, "top_p");
+    const auto min_p = *internal::config_get<double>(config, fields_, "min_p");
+    if (!std::isfinite(temp) || temp < 0 || !(top_p >= 0 && top_p <= 1) ||
+        !(min_p >= 0 && min_p <= 1))
+        throw internal::ConfigError(
+            "deplot requires finite nonnegative temperature and cutoffs in [0,1]");
+    (void)integer_option(config, fields_, "seed", -1); // Greedy decoding never samples.
+    const auto requested = integer_option(config, fields_, "max_new_tokens", default_limit_);
+    const auto limit = requested > 0 ? requested : default_limit_;
+    const auto override_eos = integer_option(config, fields_, "eos_token_id", -1);
+    const auto eos = override_eos >= 0 ? override_eos : config_.eos_token_id;
     if (limit > config_.decoder_capacity || eos >= config_.vocab_size)
-        throw std::invalid_argument("deplot invalid generation length or EOS override");
-    auto features = preprocess(pixels, height, width, config_.preprocessing);
+        throw internal::ConfigError("deplot invalid generation length or EOS override");
+    auto features = preprocess(static_cast<const float*>(image->data), image->height, image->width,
+                               config_.preprocessing);
     const auto patches = config_.preprocessing.max_patches;
     const auto patch_width =
         config_.preprocessing.patch_size * config_.preprocessing.patch_size * 3 + 2;
