@@ -25,3 +25,12 @@ add_custom_command(TARGET trtmc_model_lfm3 POST_BUILD
     $<TARGET_FILE:TensorRTEdgeLLM::Plugin> $<TARGET_FILE_DIR:trtmc_model_lfm3>/libNvInfer_edgellm_plugin.so
   VERBATIM
 )
+
+if(TRTMC_BUILD_TESTS)
+  add_executable(test_lfm3_edge_task_request
+    "${PROJECT_SOURCE_DIR}/families/lfm3/tests/cpp/test_lfm3_edge_task_request.cpp")
+  target_include_directories(test_lfm3_edge_task_request PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(test_lfm3_edge_task_request PRIVATE trtmc_core TensorRTEdgeLLM::Core)
+  add_test(NAME lfm3_edge_task_request COMMAND test_lfm3_edge_task_request)
+  set_tests_properties(lfm3_edge_task_request PROPERTIES LABELS cpu)
+endif()
