@@ -3936,6 +3936,45 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
         observe_video);
 }
 
+Json run_relative_depth(const trtmc::Model& model, const Json& request, const Timing& timing,
+                        const std::string& task_id) {
+    const auto task = task_for_operation<trtmc::ImageToRelativeDepth>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(), {"image_path"});
+    const auto path = request.at("image_path").get<std::string>();
+    std::optional<Image> cached;
+    if (!timing.asset_loading_included)
+        cached = read_image(path);
+    auto invoke = [&]() {
+        std::optional<Image> loaded;
+        if (!cached)
+            loaded = read_image(path);
+        return task.run({sdk_image_view(cached ? *cached : *loaded)}, config);
+    };
+    for (int i = 0; i < timing.warmup; ++i)
+        (void)invoke();
+
+    std::optional<trtmc::RelativeDepthResult> last;
+    Json observations = Json::array();
+    for (int i = 0; i < timing.iterations; ++i) {
+        last.reset();
+        const auto started = Clock::now();
+        auto result = invoke();
+        const auto wall_ms = elapsed_ms(started);
+        last.emplace(std::move(result));
+        observations.push_back({{"runtime_e2e_wall_ms", wall_ms},
+                                {"depth_images", 1},
+                                {"depth_pixels", last->view().depth.count}});
+    }
+    const auto& depth = last->view().depth;
+    return {{"observations", std::move(observations)},
+            {"output_summary",
+             {{"depth_images", 1},
+              {"depth_pixels", depth.count},
+              {"height", depth.rows},
+              {"width", depth.columns},
+              {"depth", json_values(depth.data, depth.count)}}}};
+}
+
 Json run_disparity(const trtmc::Model& model, const Json& request, const Timing& timing,
                    const std::string& task_id) {
     if (task_id != trtmc::StereoImagesToDisparity::kTask)
@@ -5603,6 +5642,8 @@ Session open_session(const Json& request) {
                 selected = trtmc::TextToHeadScores::kTask;
             else if (operation == "translate")
                 selected = trtmc::TextTranslation::kTask;
+            else if (operation == "depth")
+                selected = trtmc::ImageToRelativeDepth::kTask;
             else if (operation == "geometry")
                 selected = trtmc::ImageToMetricGeometry::kTask;
             else if (operation == "detect")
@@ -5701,6 +5742,8 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             measured = run_speak(model, operation_request, timing, selected);
         else if (operation == "speech_dialogue")
             measured = run_speech_dialogue(model, operation_request, timing, selected);
+        else if (operation == "depth")
+            measured = run_relative_depth(model, operation_request, timing, selected);
         else if (operation == "disparity")
             measured = run_disparity(model, operation_request, timing, selected);
         else if (operation == "classify")

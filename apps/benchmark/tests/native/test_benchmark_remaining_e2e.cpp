@@ -615,6 +615,26 @@ int main(int argc, char** argv) {
         for (const auto& path : pose_files)
             std::filesystem::remove(path);
 
+        select("image_to_relative_depth", "perception_fixture", "depth",
+               {{"image_path", left.string()}});
+        for (const bool include_assets : {true, false}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            const auto receipt = run();
+            const auto& calls = receipt.at("observations");
+            check(calls.size() == 2, "relative depth records each measured call");
+            for (const auto& call : calls) {
+                check(call.at("depth_images") == 1 && call.at("depth_pixels") == 2 &&
+                          call.at("runtime_e2e_wall_ms").get<double>() >= 0 &&
+                          !call.contains("depth"),
+                      "relative depth retains timing and counts per call without duplicating the "
+                      "raster");
+            }
+            const auto& summary = receipt.at("output_summary");
+            check(summary.at("depth_images") == 1 && summary.at("height") == 1 &&
+                      summary.at("width") == 2 && summary.at("depth_pixels") == 2 &&
+                      summary.at("depth") == Json::array({4.0F, 3.0F}),
+                  "relative depth summary retains the second measured raster after one warmup");
+        }
         select("image_to_metric_geometry", "perception_fixture", "geometry",
                {{"image_path", left.string()}, {"config", {{"fov_x", 42.0}}}});
         std::filesystem::path geometry_prefix(output);
