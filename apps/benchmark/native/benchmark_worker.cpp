@@ -2571,8 +2571,9 @@ Json run_rank_structured(const trtmc::Model& model, const Json& request, const T
             return task.run({{views.data(), views.size()}}, config);
         },
         [](const trtmc::StructuredRankingResult& result) {
+            const auto outputs = result.outputs();
             auto tensors = Json::array();
-            for (const auto& output : result.outputs()) {
+            for (const auto& output : outputs) {
                 Json tensor{{"name", std::string(trtmc::detail::string_view(output.name))},
                             {"shape", json_values(output.shape, output.rank)}};
                 const auto values = [&](auto* data) {
@@ -2597,7 +2598,15 @@ Json run_rank_structured(const trtmc::Model& model, const Json& request, const T
                 }
                 tensors.push_back(std::move(tensor));
             }
-            return Json{{"ranked_batches", 1}, {"outputs", std::move(tensors)}};
+            Json summary{{"ranked_batches", 1}};
+            // Both AIPerf vector graders read the full score vector at the top level.
+            // A multi-output result has no implicit choice of score head.
+            if (outputs.size() == 1 && outputs[0].type == TRTMC_RANKING_FLOAT32) {
+                summary["values"] = tensors.front().at("values");
+                summary["shape"] = tensors.front().at("shape");
+            }
+            summary["outputs"] = std::move(tensors);
+            return summary;
         });
 }
 

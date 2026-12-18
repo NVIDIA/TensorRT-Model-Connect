@@ -606,6 +606,41 @@ int main(int argc, char** argv) {
         std::filesystem::remove(serve_inputs);
         std::filesystem::remove(image_path);
 
+        sdk["operation"] = "rank_structured";
+        auto feature = [&](const char* name, const char* type, Json shape, const auto& data) {
+            const auto path = runtime_root / (std::string("benchmark_rank_") + name);
+            std::ofstream file(path, std::ios::binary);
+            file.exceptions(std::ios::badbit | std::ios::failbit);
+            file.write(reinterpret_cast<const char*>(data.data()),
+                       static_cast<std::streamsize>(data.size() * sizeof(data[0])));
+            return Json{
+                {"name", name}, {"type", type}, {"shape", shape}, {"values_path", path.string()}};
+        };
+        const auto features = Json::array(
+            {feature("continuous", "float32", {2, 2}, std::vector<float>{1, 2, 3, 4}),
+             feature("counts", "int32", {2}, std::vector<std::int32_t>{1, 2}),
+             feature("times", "int64", {2}, std::vector<std::int64_t>{1LL << 40, 2LL << 40})});
+        sdk["request"] = {{"features", features}};
+        write_bundle(bundle_path, "structured_ranking", "ranking_fixture");
+        value = invoke();
+        const auto& ranking = value.at("output_summary");
+        const auto& logits = ranking.at("outputs").at(0);
+        check(ranking.at("ranked_batches") == 1 && ranking.at("outputs").size() == 1 &&
+                  logits.at("name") == "logits" && logits.at("type") == "float32" &&
+                  logits.at("score_kind") == 1 && logits.at("shape") == Json::array({2, 2}) &&
+                  logits.at("values") == Json::array({3, 4, 7, 8}) &&
+                  ranking.at("shape") == logits.at("shape") &&
+                  ranking.at("values") == logits.at("values"),
+              "ranking vector graders receive the complete named score tensor");
+        write_bundle(bundle_path, "mixed", "ranking_fixture");
+        const auto mixed = invoke().at("output_summary");
+        check(mixed.at("outputs").size() == 2 && mixed.at("outputs").at(0) == logits &&
+                  mixed.at("outputs").at(1).at("values") == Json::array({1LL << 40, -1}) &&
+                  !mixed.contains("values") && !mixed.contains("shape"),
+              "mixed ranking outputs are never reduced to one grading vector");
+        for (const auto& input : features)
+            std::filesystem::remove(input.at("values_path").get<std::string>());
+
         write_bundle(bundle_path, "series_to_regression_distribution", "numeric_fixture");
         sdk["operation"] = "regress";
         sdk["request"] = {{"past_values", {1.0, nullptr, 3.0, 4.0}},
