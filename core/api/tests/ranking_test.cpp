@@ -71,6 +71,43 @@ int main(int argc, char** argv) {
               "ranking output shape/kind");
         const auto scores = result.scores();
         check(scores.data[0] == 8.5F && scores.data[3] == 14.F, "mixed feature values truncated");
+        check(result.outputs().size() == 1 && result.outputs()[0].data == scores.data,
+              "single score view lost its storage");
+        auto mixed = load("mixed").task<trtmc::StructuredRanking>().run({{features, 3}});
+        const auto outputs = mixed.outputs();
+        check(outputs.size() == 2 && outputs[0].score_kind == TRTMC_SCORE_LOGIT &&
+                  outputs[0].type == TRTMC_RANKING_FLOAT32 && outputs[0].shape[1] == 2 &&
+                  static_cast<const float*>(outputs[0].data)[3] == 7.F,
+              "mixed score output");
+        const auto& ids = outputs[1];
+        check(std::string_view(ids.name.data, ids.name.size) == "ids" &&
+                  ids.type == TRTMC_RANKING_INT64 && ids.rank == 2 && ids.shape[0] == 2 &&
+                  ids.shape[1] == 1 && ids.byte_size == 16 && ids.score_kind == 0 &&
+                  static_cast<const std::int64_t*>(ids.data)[0] == t[0] &&
+                  static_cast<const std::int64_t*>(ids.data)[1] == -1,
+              "integer output lost its name, shape or values");
+        rejects([&] { mixed.scores(); }, TRTMC_UNSUPPORTED);
+        rejects([&] { mixed.kind(); }, TRTMC_UNSUPPORTED);
+        auto indices = load("indices").task<trtmc::StructuredRanking>().run({{features, 3}});
+        check(indices.outputs().size() == 1 && indices.outputs()[0].rank == 1 &&
+                  indices.outputs()[0].type == TRTMC_RANKING_INT64 &&
+                  static_cast<const std::int64_t*>(indices.outputs()[0].data)[1] == t[1],
+              "integer vector requires no score matrix");
+        rejects([&] { indices.scores(); }, TRTMC_UNSUPPORTED);
+        auto heads = load("heads").task<trtmc::StructuredRanking>().run({{features, 3}});
+        const auto tensors = heads.outputs();
+        check(tensors.size() == 15 && tensors[0].score_kind == TRTMC_SCORE_LOGIT,
+              "missing ranking heads");
+        for (std::size_t i = 1; i <= 12; ++i)
+            check(tensors[i].score_kind == TRTMC_SCORE_PROBABILITY &&
+                      tensors[i].type == TRTMC_RANKING_FLOAT32 &&
+                      static_cast<const float*>(tensors[i].data)[3] == .25F,
+                  "wrong per-head score metadata");
+        for (std::size_t i = 13; i < tensors.size(); ++i)
+            check(tensors[i].type == TRTMC_RANKING_INT32 && tensors[i].score_kind == 0 &&
+                      tensors[i].byte_size == 16 &&
+                      static_cast<const std::int32_t*>(tensors[i].data)[1] == int(i - 13),
+                  "wrong integer layout");
         auto fields = task.config_fields();
         check(fields.size() == 1 && fields[0].name == "scale", "ranking config metadata missing");
         task.configure_cache(0, .25);
@@ -92,7 +129,9 @@ int main(int argc, char** argv) {
         rejects([&] { input_guard.run({{features, 3}}); }, TRTMC_INVALID_ARGUMENT);
         features[1] = bad;
         rejects([&] { input_guard.run({}); }, TRTMC_INVALID_ARGUMENT);
-        for (const auto* mode : {"bad_shape", "bad_kind", "bad_scores"}) {
+        for (const auto* mode :
+             {"bad_shape", "bad_kind", "bad_scores", "empty", "empty_name", "duplicate", "no_axes",
+              "zero_extent", "overflow", "bad_probability"}) {
             auto invalid = load(mode).task<trtmc::StructuredRanking>();
             rejects([&] { invalid.run({{features, 3}}); }, TRTMC_INTERNAL_ERROR);
         }

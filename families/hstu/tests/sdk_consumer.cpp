@@ -44,6 +44,12 @@ int main(int argc, char** argv) {
                                 {static_cast<const std::uint8_t*>(t.data), t.byte_size}});
         auto result = task.run({{features.data(), features.size()}});
         const auto scores = result.scores();
+        const auto outputs = result.outputs();
+        if (outputs.size() != 1 ||
+            std::string_view(outputs[0].name.data, outputs[0].name.size) != "scores" ||
+            outputs[0].type != TRTMC_RANKING_FLOAT32 || outputs[0].data != scores.data ||
+            outputs[0].score_kind != TRTMC_SCORE_PROBABILITY)
+            throw std::runtime_error("unexpected DLRMv3 ranking output");
         if (result.kind() != TRTMC_SCORE_PROBABILITY || scores.rows != fixture.batch ||
             scores.columns != fixture.candidates)
             throw std::runtime_error("SDK ranking output schema changed");

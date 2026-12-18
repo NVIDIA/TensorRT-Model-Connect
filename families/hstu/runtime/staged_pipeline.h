@@ -25,8 +25,8 @@ class StagedPipeline final : public trtmc::IStructuredRanking,
     std::vector<FeatureTensor> score(const std::vector<FeatureTensor>& inputs) override;
     CacheStats cache_stats() const override;
     std::vector<internal::TaskInstance> task_bindings() override;
-    internal::CandidateScoresResult run(const internal::StructuredRankingRequest&,
-                                        internal::ConfigView) override;
+    internal::StructuredRankingResult run(const internal::StructuredRankingRequest&,
+                                          internal::ConfigView) override;
     internal::RankingCacheStats ranking_cache_stats() const override;
     void configure_cache_budget(std::uint64_t bytes, double ratio) override;
     bool history_supported() const noexcept override { return bool(request_); }

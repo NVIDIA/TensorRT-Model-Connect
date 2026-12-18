@@ -2570,12 +2570,42 @@ Json run_rank_structured(const trtmc::Model& model, const Json& request, const T
                                  {f.bytes.data(), f.bytes.size()}});
             return task.run({{views.data(), views.size()}}, config);
         },
-        [](const trtmc::CandidateScoresResult& result) {
-            const auto scores = result.scores();
-            return Json{{"ranked_batches", 1},
-                        {"values", json_values(trtmc::Span<const float>{
-                                       scores.data, static_cast<std::size_t>(scores.count)})},
-                        {"shape", {scores.rows, scores.columns}}};
+        [](const trtmc::StructuredRankingResult& result) {
+            const auto outputs = result.outputs();
+            if (outputs.size() == 1 && outputs[0].type == TRTMC_RANKING_FLOAT32 &&
+                outputs[0].rank == 2) {
+                const auto scores = result.scores();
+                return Json{{"ranked_batches", 1},
+                            {"values", json_values(scores.data, scores.count)},
+                            {"shape", {scores.rows, scores.columns}}};
+            }
+            auto tensors = Json::array();
+            for (const auto& output : outputs) {
+                Json tensor{{"name", std::string(trtmc::detail::string_view(output.name))},
+                            {"shape", json_values(output.shape, output.rank)}};
+                const auto values = [&](auto* data) {
+                    return json_values(data, output.byte_size / sizeof(*data));
+                };
+                switch (output.type) {
+                case TRTMC_RANKING_FLOAT32:
+                    tensor["type"] = "float32";
+                    tensor["score_kind"] = output.score_kind;
+                    tensor["values"] = values(static_cast<const float*>(output.data));
+                    break;
+                case TRTMC_RANKING_INT32:
+                    tensor["type"] = "int32";
+                    tensor["values"] = values(static_cast<const std::int32_t*>(output.data));
+                    break;
+                case TRTMC_RANKING_INT64:
+                    tensor["type"] = "int64";
+                    tensor["values"] = values(static_cast<const std::int64_t*>(output.data));
+                    break;
+                default:
+                    throw std::runtime_error("unknown ranking output type");
+                }
+                tensors.push_back(std::move(tensor));
+            }
+            return Json{{"ranked_batches", 1}, {"outputs", std::move(tensors)}};
         });
 }
 
