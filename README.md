@@ -29,6 +29,7 @@
 
 ```bash
 python -m tensorrt_model_connect build Qwen/Qwen3-0.6B \
+  --precision fp16 \
   --max-sequence-length 16384 \
   --output qwen3-0.6b.bundle
 trtmc run ./qwen3-0.6b.bundle \
@@ -44,15 +45,21 @@ The same bundle works from
 
 ```cpp
 #include <iostream>
-#include <stdexcept>
+#include <string>
 
-#include <trtmc/runtime/family_loader.h>
-#include <trtmc/task.h>
+#include <trtmc/core.hpp>
 
-auto task = trtmc::load_task("./qwen3-0.6b.bundle", "/opt/trtmc/lib");
-auto* text = dynamic_cast<trtmc::ITextGeneration*>(task.get());
-if (text == nullptr) throw std::runtime_error("unexpected task");
-std::cout << text->generate("What is the capital of France? Answer in one word.").text << '\n';
+int main() {
+    trtmc::LoadOptions options;
+    options.runtime_root = "/opt/trtmc/lib";
+    auto text = trtmc::Model::load("./qwen3-0.6b.bundle", options)
+                    .task<trtmc::TextContinuation>();
+    const trtmc::Config config{{"use_chat_template", true}, {"enable_thinking", false}};
+    const trtmc::TextContinuationRequest request{
+        std::string{"What is the capital of France? Answer in one word."}};
+    auto result = text.run(request, config);
+    std::cout << result.text() << '\n';
+}
 ```
 
 Have a private PyTorch model? The [private model tutorial](examples/private_model/README.md)
