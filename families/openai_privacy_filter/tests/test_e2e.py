@@ -82,6 +82,19 @@ _COSINE_FLOOR = 0.99999
 # The fp16 manifest allows 2.0 (1.8x the largest correct difference) and
 # 1 - cosine up to 5e-05 (3.1x): the band break fails both window cases and the
 # SwiGLU break fails every case. No decided label differs in these engines.
+#
+# The FP8 manifest (expert gate/up GEMM in FP8, B200 and B300 with TensorRT 11.5)
+# keeps the 2.0 tolerance and allows 1 - cosine up to 5e-04:
+#
+#   max |native - reference|, 1 - cosine     correct             scales x0.3       scales x0.1
+#   clinical, multilingual                   0.60, 1.09          5.22, 6.71        12.2, 12.7
+#   long-records, near-bound                 1.11, 1.11          5.93, 5.93        12.5, 12.5
+#   1 - cosine, four longer cases            2.8e-05 .. 5.1e-05  2.8e-03 .. 3.5e-03  1.6e-02 .. 1.7e-02
+#   one-token: max, 1 - cosine               0.48, 1.7e-04       3.96, 1.3e-02     8.43, 8.4e-02
+#
+# The tolerance sits 1.8x above the largest correct difference and the cosine
+# floor 2.9x above the one-token case (10x above the others); activation scales
+# x0.3 or x0.1 (under-scaled, clipping FP8 inputs) fail every case on both limits.
 
 _TOKENIZER_PROBES = (
     "HelloWorld helloWorld HELLOworld helloWORLD camelCaseIdentifier",
@@ -207,6 +220,7 @@ def _bundle(model_dir: Path, manifest_path: Path, output_dir: Path) -> Path:
             family=FAMILY,
             task=manifest["task"],
             precision=manifest["precision"],
+            quantization=manifest.get("quantization", "none"),
             max_sequence_length=int(manifest["max_sequence_length"]),
             tensor_parallel_size=int(manifest["tensor_parallel_size"]),
         )

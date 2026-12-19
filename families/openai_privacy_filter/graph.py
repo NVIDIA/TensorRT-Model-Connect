@@ -26,6 +26,9 @@ sum by ``k``; both are exact powers-of-two rescalings, so the graph omits them.
 float16 or bfloat16). The residual stream, RMSNorm, rotary embedding, router,
 top-k, attention softmax and ``score`` head are float32 in every precision, so
 the expert choice uses float32 router logits as in the reference.
+
+``quant`` (a ``quantization.QuantContext``) makes the expert gate/up GEMM of the
+listed layers FP8 (``quantization="fp8"``).
 """
 
 from __future__ import annotations
@@ -50,11 +53,14 @@ _NUMPY_TYPES = {
 class _Graph:
     """Small builder over one strongly typed network; keeps every constant alive."""
 
-    def __init__(self, network: trt.INetworkDefinition, dtype: trt.DataType = trt.float32):
+    def __init__(
+        self, network: trt.INetworkDefinition, dtype: trt.DataType = trt.float32, quant=None
+    ):
         if dtype not in _NUMPY_TYPES:
             raise ValueError(f"unsupported GEMM dtype {dtype}")
         self.network = network
         self.dtype = dtype
+        self.quant = quant
         self._arrays: list[np.ndarray] = []
 
     def constant(
@@ -349,7 +355,7 @@ def _swiglu(graph: _Graph, config: ModelConfig, gate_up, length) -> trt.ITensor:
     )  # [T, experts, inner]
 
 
-def _experts(graph, config, layer, hidden, length) -> trt.ITensor:
+def _experts(graph, config, layer, hidden, length, index: int) -> trt.ITensor:
     """Every expert in one GEMM, then a gather of each token's selected outputs.
 
     Evaluating all experts costs ``num_local_experts / num_experts_per_tok`` times
@@ -362,7 +368,13 @@ def _experts(graph, config, layer, hidden, length) -> trt.ITensor:
     )
     inner = config.intermediate_size
     indices, routing = _routing(graph, config, layer, hidden)
-    gate_up = graph.matmul(graph.cast(hidden, graph.dtype), graph.weight(layer.gate_up_weight))
+    name = f"layer.{index}.expert_gate_up"
+    if graph.quant is not None and graph.quant.quantized(name):
+        gate_up = graph.quant.matmul(
+            graph.network, graph.cast(hidden, graph.dtype), layer.gate_up_weight, name, graph.dtype
+        )
+    else:
+        gate_up = graph.matmul(graph.cast(hidden, graph.dtype), graph.weight(layer.gate_up_weight))
     gate_up = graph.add(
         graph.reshape(gate_up, (0, experts, 2 * inner)),
         graph.weight(layer.gate_up_bias, (1, experts, 2 * inner)),
@@ -387,9 +399,10 @@ def build_network(
     weights: ModelWeights,
     max_length: int,
     dtype: trt.DataType = trt.float32,
+    quant=None,
 ) -> _Graph:
     """Populate ``network``; the returned builder owns the constant arrays until serialization."""
-    graph = _Graph(network, dtype)
+    graph = _Graph(network, dtype, quant)
     input_ids = network.add_input(INPUT_NAME, trt.int32, (-1,))
     length = network.add_shape(input_ids).get_output(0)  # int64 [1]
     hidden = graph.cast(
@@ -408,11 +421,11 @@ def build_network(
     )
     mask = _BandMask(graph, config, length, max_length)
 
-    for layer in weights.layers:
+    for index, layer in enumerate(weights.layers):
         normed = graph.rms_norm(hidden, layer.input_norm, config.rms_norm_eps)
         hidden = graph.add(hidden, _attention(graph, config, layer, normed, length, cos, sin, mask))
         normed = graph.rms_norm(hidden, layer.post_attention_norm, config.rms_norm_eps)
-        hidden = graph.add(hidden, _experts(graph, config, layer, normed, length))
+        hidden = graph.add(hidden, _experts(graph, config, layer, normed, length, index))
     hidden = graph.rms_norm(hidden, weights.final_norm, config.rms_norm_eps)
     logits = graph.linear(hidden, weights.score_weight, weights.score_bias, trt.float32)
     logits.name = OUTPUT_NAME

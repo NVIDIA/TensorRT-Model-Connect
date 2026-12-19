@@ -61,6 +61,36 @@ request time (input copy, engine, logits copy) with TensorRT 11.4:
 
 Transformers itself in bfloat16 agrees on 99.97% of the labels (KL 4.1e-5).
 
+## Quantization
+
+`--quantization fp8` (with `--precision fp16` or `bf16`) quantizes the
+all-experts gate/up GEMM of every layer to FP8 (W8A8) while the engine is built;
+the default stays `--quantization none`. No FP8 checkpoint of the model is
+published, so the original checkpoint is quantized: each weight column gets the
+scale `amax / 448`, and each layer's expert input a static scale from
+`fp8_activation_scales.json`. Those scales were calibrated once with
+`calibrate_scales.py` (`max(abs(input)) / 448`, the ModelOpt max statistic) on
+1000 texts of the `nvidia/Nemotron-PII` train split, joined into 4096-token
+documents, with Transformers in float32. A checkpoint with another model config
+or other weights has no scales and is refused. The expert down projection, the
+attention projections, the router, the embedding and the `score` head keep the
+build precision.
+
+Measured with TensorRT 11.5 on the same test data as above (full request time):
+
+| Build | Label agreement | KL mean | Engine | B200 16 / 128 / 4096 tokens | B300 16 / 128 / 4096 tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| fp16 (default) | 99.993% | 1.2e-5 | 2.61 GiB | 1.76 / 1.76 / 19.0 ms | 1.74 / 1.73 / 16.3 ms |
+| fp16 + fp8 | 99.989% | 2.5e-5 | 1.84 GiB | 1.38 / 1.45 / 17.0 ms | 1.36 / 1.45 / 14.4 ms |
+| bf16 + fp8 | 99.977% | 4.2e-5 | 1.84 GiB | 1.31 / 1.42 / 16.9 ms | 1.34 / 1.49 / 14.3 ms |
+
+FP8 is 1.20x to 1.28x faster up to 128 tokens and 1.12x to 1.14x at 4096 tokens
+(1.01x to 1.15x in between); its labels stay closer to the float32 reference
+than Transformers in bfloat16. In a screen, also quantizing the expert down
+projection made the engine slower (B200 4096 tokens 16.3 instead of 14.9 ms),
+and FP8 attention projections gave no speedup at 3x to 10x the KL, so they stay
+16-bit.
+
 ## Tokenizer
 
 The runtime implements the checkpoint's `tokenizer.json` natively: added tokens
@@ -82,7 +112,9 @@ python families/openai_privacy_filter/tools/generate_unicode_classes.py \
 - `tests/test_support.py`, `tests/test_unicode_classes.py`: CPU, no checkpoint.
 - `tests/cpp/test_openai_privacy_filter_tokenizer.cpp`,
   `tests/cpp/test_openai_privacy_filter_task_contract.cpp`: CPU (`ctest`).
-- `tests/test_e2e.py`: builds each manifest's bundle (fp32 and fp16) and
+- `tests/test_quantization.py`: FP8 weight and scale rules, the scale file, the
+  refused requests (CPU), and a tiny FP8 engine against fp16 (GPU).
+- `tests/test_e2e.py`: builds each manifest's bundle (fp32, fp16 and FP8) and
   compares the native tokenizer, CLI, `--token-ids` path and C/C++ SDK
   consumers with the Transformers float32 reference on the GPU. It needs
   `requirements.txt`.
