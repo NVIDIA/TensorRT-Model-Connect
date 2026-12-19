@@ -314,10 +314,26 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
             rerun: bool = False, prefetch_next: bool = True, keep_order: bool = False) -> list[dict[str, Any]]:
     """Each profile in turn (grouped by checkpoint, or in the given order with ``keep_order``: an assignment's);
     campaign.jsonl records the host, start time, and outcome of each."""
+    def _bundle_dir_rel(item: Mapping[str, Any]) -> str | None:
+        rel = (item.get("candidate") or {}).get("bundle")
+        if not rel:
+            return None
+        parent = Path(str(rel)).parent
+        return None if parent == Path(".") else str(parent)
+
     _, hf_policy = retention.policies(environment)
+    limits = retention.failed_limits(environment)
+    protected_roots = [
+        Path(environment.values[key]) for key in ("reference_env_root", "bundle_root")
+        if environment.values.get(key)
+    ]
+    bundle_protected_roots = [
+        Path(environment.values["reference_env_root"])
+    ] if environment.values.get("reference_env_root") else []
     ordered = list(models) if keep_order else order(models)
     remaining = collections.Counter(repo for model in ordered for repo in checkpoints(model))
     failed_checkpoints: set[str] = set()
+    failed_bundle_dirs: set[str] = set()
     out_root.mkdir(parents=True, exist_ok=True)
     records = []
     with ThreadPoolExecutor(max_workers=1) as downloads, open(out_root / "campaign.jsonl", "a") as log:
@@ -354,11 +370,51 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                 record = run_one(environment, model, out)
             if record["category"] in (*HARNESS_FAILURES, "smoke-fail"):
                 failed_checkpoints.update(checkpoints(model))
+                bdir = _bundle_dir_rel(model)
+                if bdir:
+                    failed_bundle_dirs.add(bdir)
             for repo in sorted(checkpoints(model)):
                 remaining[repo] -= 1
                 if remaining[repo] == 0 and hf_policy == "delete_unused" and repo not in failed_checkpoints:
-                    record.setdefault("checkpoints_deleted", []).append(
-                        retention.delete_checkpoint(Path(environment["hf_hub_cache"]), repo))
+                    receipt = (
+                        retention.delete_checkpoint(
+                            Path(environment["hf_hub_cache"]), repo, protected_roots=protected_roots
+                        )
+                        if protected_roots
+                        else retention.delete_checkpoint(Path(environment["hf_hub_cache"]), repo)
+                    )
+                    record.setdefault("checkpoints_deleted", []).append(receipt)
+            active_bundle_dirs = [
+                bdir for later in ordered[index + 1:]
+                if (bdir := _bundle_dir_rel(later))
+            ]
+            active_repos = [repo for repo, count in remaining.items() if count > 0]
+            if (failed_bundle_dirs and environment.values.get("bundle_root")
+                    and (limits["failed_bundle_budget_bytes"] is not None
+                         or limits["failed_bundle_ttl_seconds"] is not None)):
+                pruned_bundles = retention.prune_failed_bundles(
+                    Path(environment["bundle_root"]),
+                    sorted(failed_bundle_dirs),
+                    budget_bytes=limits["failed_bundle_budget_bytes"],
+                    ttl_seconds=limits["failed_bundle_ttl_seconds"],
+                    protected_roots=bundle_protected_roots,
+                    active_bundles=active_bundle_dirs,
+                )
+                if pruned_bundles["evicted"] or pruned_bundles["protected_skipped"]:
+                    record.setdefault("failed_retention", {})["bundles"] = pruned_bundles
+            if (failed_checkpoints and hf_policy == "delete_unused" and environment.values.get("hf_hub_cache")
+                    and (limits["failed_hf_budget_bytes"] is not None
+                         or limits["failed_hf_ttl_seconds"] is not None)):
+                pruned_hf = retention.prune_failed_checkpoints(
+                    Path(environment["hf_hub_cache"]),
+                    sorted(failed_checkpoints),
+                    budget_bytes=limits["failed_hf_budget_bytes"],
+                    ttl_seconds=limits["failed_hf_ttl_seconds"],
+                    protected_roots=protected_roots,
+                    active_repos=active_repos,
+                )
+                if pruned_hf["evicted"] or pruned_hf["protected_skipped"]:
+                    record.setdefault("failed_retention", {})["checkpoints"] = pruned_hf
             record = {**record, "host": socket.gethostname(), "position": index + 1, "started_at": started_at}
             log.write(json.dumps(record) + "\n")
             log.flush()

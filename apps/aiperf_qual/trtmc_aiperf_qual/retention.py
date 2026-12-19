@@ -18,8 +18,11 @@ are kept: re-judging needs only the reports.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -28,12 +31,24 @@ from .config import ConfigError, Environment
 BUNDLE_POLICIES = ("retain", "delete_on_pass", "delete_unless_error", "delete_built_unless_error")
 HF_CACHE_POLICIES = ("retain", "delete_unused")
 TEMPORARY_POLICIES = ("retain", "delete_on_pass", "delete_unless_error")
+_FAILED_LIMIT_KEYS = (
+    "failed_bundle_budget_bytes",
+    "failed_bundle_ttl_seconds",
+    "failed_hf_budget_bytes",
+    "failed_hf_ttl_seconds",
+)
+_DIAGNOSTIC_SUFFIXES = frozenset({".json", ".jsonl", ".log", ".txt", ".md", ".html", ".yaml", ".yml"})
+_DIAGNOSTIC_MAX_BYTES = 1 << 20  # 1 MiB
+_HEAVY_SUFFIXES = frozenset({
+    ".bundle", ".engine", ".plan", ".trt", ".onnx", ".safetensors",
+    ".bin", ".pt", ".pth", ".ckpt", ".tar", ".tgz", ".gz", ".zip", ".npz", ".npy",
+})
 _REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)?$")
 
 
 def policies(environment: Environment) -> tuple[str, str]:
     configured = environment.values.get("retention") or {}
-    unknown = set(configured) - {"bundle", "hf_cache", "temporary_files"}
+    unknown = set(configured) - {"bundle", "hf_cache", "temporary_files", *_FAILED_LIMIT_KEYS}
     if unknown:
         raise ConfigError(f"unknown retention options: {', '.join(sorted(unknown))}")
     bundle, hf_cache = configured.get("bundle", "retain"), configured.get("hf_cache", "retain")
@@ -45,7 +60,20 @@ def policies(environment: Environment) -> tuple[str, str]:
         raise ConfigError("retention.hf_cache requires hf_hub_cache (the checkpoint cache to manage)")
     if configured.get("temporary_files", "retain") not in TEMPORARY_POLICIES:
         raise ConfigError(f"retention.temporary_files must be one of {', '.join(TEMPORARY_POLICIES)}")
+    for key in ("failed_bundle_budget_bytes", "failed_hf_budget_bytes"):
+        value = configured.get(key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            raise ConfigError(f"retention.{key} must be a non-negative integer")
+    for key in ("failed_bundle_ttl_seconds", "failed_hf_ttl_seconds"):
+        value = configured.get(key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0):
+            raise ConfigError(f"retention.{key} must be a non-negative number")
     return bundle, hf_cache
+
+
+def failed_limits(environment: Environment) -> dict[str, int | float | None]:
+    configured = environment.values.get("retention") or {}
+    return {key: configured.get(key) for key in _FAILED_LIMIT_KEYS}
 
 
 def should_delete_bundle(policy: str, category: str, built: bool = False) -> bool:
@@ -58,6 +86,104 @@ def should_delete_bundle(policy: str, category: str, built: bool = False) -> boo
 
 def _size(path: Path) -> int:
     return sum(item.lstat().st_size for item in path.rglob("*") if item.is_file() and not item.is_symlink())
+
+
+def _dir_size_and_mtime(path: Path) -> tuple[int, float]:
+    total = 0
+    try:
+        latest = path.lstat().st_mtime
+    except OSError:
+        latest = 0.0
+    for root_dir, _, files in os.walk(path, followlinks=False):
+        for fname in files:
+            fp = Path(root_dir) / fname
+            try:
+                st = fp.lstat()
+            except OSError:
+                continue
+            if not fp.is_symlink():
+                total += st.st_size
+            if st.st_mtime > latest:
+                latest = st.st_mtime
+    return total, latest
+
+
+_SKIP_SYMLINK_SCAN_DIRS = frozenset({"site-packages", "dist-packages", "__pycache__", ".git"})
+
+
+def collect_symlink_targets(roots: Sequence[Path]) -> set[Path]:
+    """Collect resolved targets (and their ancestor directories) of every live symlink under ``roots``.
+
+    Skips Python package trees (``site-packages``, ``dist-packages``, ``__pycache__``) so scanning a
+    ``reference_env_root`` with many venvs stays fast while inspecting all ``trtmc-reference/`` assets.
+    """
+    protected: set[Path] = set()
+    for root in roots:
+        if root is None:
+            continue
+        try:
+            resolved_root = root.resolve()
+        except OSError:
+            continue
+        if not resolved_root.is_dir():
+            continue
+        for current, dirs, files in os.walk(resolved_root, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in _SKIP_SYMLINK_SCAN_DIRS]
+            current_path = Path(current)
+            for name in (*dirs, *files):
+                candidate = current_path / name
+                if not candidate.is_symlink():
+                    continue
+                try:
+                    raw_link = Path(os.readlink(candidate))
+                    first_hop = raw_link if raw_link.is_absolute() else (current_path / raw_link)
+                    target = candidate.resolve(strict=True)
+                except OSError:
+                    continue
+                for anchor in (target, Path(os.path.normpath(str(first_hop)))):
+                    protected.add(anchor)
+                    for parent in anchor.parents:
+                        if parent == parent.parent:
+                            break
+                        protected.add(parent)
+    return protected
+
+
+def _is_protected(path: Path, protected: set[Path]) -> bool:
+    if not protected:
+        return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return resolved in protected or path in protected
+
+
+def _is_small_diagnostic(path: Path, size: int) -> bool:
+    return path.suffix.lower() in _DIAGNOSTIC_SUFFIXES and size <= _DIAGNOSTIC_MAX_BYTES
+
+
+def _evict_heavy_bundle_files(directory: Path, protected: set[Path]) -> int:
+    """Remove large/binary artifacts inside a failed bundle directory while retaining small diagnostic files."""
+    freed = 0
+    for root_dir, _, files in os.walk(directory, followlinks=False):
+        for fname in sorted(files):
+            fp = Path(root_dir) / fname
+            if fp.is_symlink() or _is_protected(fp, protected):
+                continue
+            try:
+                st = fp.lstat()
+            except OSError:
+                continue
+            if _is_small_diagnostic(fp, st.st_size):
+                continue
+            if fp.suffix.lower() in _HEAVY_SUFFIXES or st.st_size > _DIAGNOSTIC_MAX_BYTES:
+                try:
+                    fp.unlink()
+                    freed += st.st_size
+                except OSError:
+                    continue
+    return freed
 
 
 def delete_bundle(environment: Environment, model: Mapping[str, Any]) -> dict[str, Any]:
@@ -76,8 +202,15 @@ def delete_bundle(environment: Environment, model: Mapping[str, Any]) -> dict[st
     return {"status": "deleted", "path": str(directory), "bytes": size}
 
 
-def delete_checkpoint(hub_cache: Path, repo_id: str) -> dict[str, Any]:
-    """Remove one model repository (all revisions) from a Hugging Face hub cache."""
+def delete_checkpoint(
+    hub_cache: Path,
+    repo_id: str,
+    *,
+    protected_roots: Sequence[Path] = (),
+    _protected_targets: set[Path] | None = None,
+) -> dict[str, Any]:
+    """Remove one model repository (all revisions) from a Hugging Face hub cache unless a live symlink under
+    ``protected_roots`` references files inside it."""
     if not _REPO_ID.match(repo_id) or ".." in repo_id:
         raise ConfigError(f"not a Hugging Face model id: {repo_id!r}")
     folder = "models--" + repo_id.replace("/", "--")
@@ -89,10 +222,170 @@ def delete_checkpoint(hub_cache: Path, repo_id: str) -> dict[str, Any]:
         raise ConfigError(f"checkpoint cache entry must not be a symlink: {repo_id}")
     if not directory.is_dir():
         return {"status": "absent", "repo": repo_id}
+    protected = _protected_targets if _protected_targets is not None else (
+        collect_symlink_targets(protected_roots) if protected_roots else set()
+    )
+    if protected and _is_protected(directory, protected):
+        return {
+            "status": "protected",
+            "repo": repo_id,
+            "reason": "referenced by live symlink under protected roots",
+        }
     size = _size(directory)
     shutil.rmtree(directory)
     shutil.rmtree(locks, ignore_errors=True)
     return {"status": "deleted", "repo": repo_id, "bytes": size}
+
+
+def _resolve_bundle_dir(root: Path, rel: str) -> Path | None:
+    if not rel or rel in (".", ".."):
+        return None
+    candidate = root / rel
+    if candidate.is_symlink() or not candidate.is_dir():
+        return None
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return None
+    if resolved == root or not resolved.is_relative_to(root):
+        return None
+    return resolved
+
+
+def prune_failed_bundles(
+    bundle_root: Path,
+    failed_bundles: Sequence[str],
+    *,
+    budget_bytes: int | None = None,
+    ttl_seconds: float | None = None,
+    protected_roots: Sequence[Path] = (),
+    active_bundles: Sequence[str] = (),
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Enforce byte-budget and/or TTL bounds on failed bundles while keeping small diagnostics intact."""
+    if budget_bytes is None and ttl_seconds is None:
+        return {"evicted": [], "protected_skipped": [], "reclaimed_bytes": 0}
+    root = bundle_root.resolve()
+    if not root.is_dir():
+        return {"evicted": [], "protected_skipped": [], "reclaimed_bytes": 0}
+    now_ts = time.time() if now is None else float(now)
+    active_paths = {
+        p for rel in active_bundles
+        if (p := _resolve_bundle_dir(root, rel)) is not None
+    }
+    active_names = {rel for rel in active_bundles if rel}
+    external_roots = [
+        r for r in protected_roots
+        if r is not None and r.resolve() != root
+    ]
+    protected = collect_symlink_targets(external_roots)
+
+    candidate_dirs: dict[Path, str] = {}
+    for rel in failed_bundles:
+        resolved = _resolve_bundle_dir(root, rel)
+        if resolved is not None:
+            candidate_dirs[resolved] = str(resolved.relative_to(root))
+    for entry in sorted(root.iterdir()):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        resolved = entry.resolve()
+        if not resolved.is_relative_to(root):
+            continue
+        if (resolved / "error.json").is_file():
+            candidate_dirs.setdefault(resolved, str(resolved.relative_to(root)))
+
+    candidates: list[tuple[float, int, str, Path]] = []
+    protected_skipped: list[str] = []
+    for entry, label in sorted(candidate_dirs.items(), key=lambda item: item[1]):
+        if entry in active_paths or label in active_names or entry.name in active_names:
+            protected_skipped.append(label)
+            continue
+        if _is_protected(entry, protected):
+            protected_skipped.append(label)
+            continue
+        size, mtime = _dir_size_and_mtime(entry)
+        candidates.append((mtime, size, label, entry))
+
+    candidates.sort(key=lambda row: (row[0], row[2]))
+    total_bytes = sum(size for _, size, _, _ in candidates)
+    reclaimed = 0
+    evicted: list[str] = []
+    for mtime, size, label, entry in candidates:
+        expired = ttl_seconds is not None and (now_ts - mtime) >= float(ttl_seconds)
+        over_budget = budget_bytes is not None and total_bytes > int(budget_bytes)
+        if not expired and not over_budget:
+            continue
+        freed = _evict_heavy_bundle_files(entry, protected)
+        if freed > 0:
+            reclaimed += freed
+            total_bytes = max(0, total_bytes - freed)
+            evicted.append(label)
+    return {"evicted": evicted, "protected_skipped": protected_skipped, "reclaimed_bytes": reclaimed}
+
+
+def prune_failed_checkpoints(
+    hub_cache: Path,
+    failed_repos: Sequence[str],
+    *,
+    budget_bytes: int | None = None,
+    ttl_seconds: float | None = None,
+    protected_roots: Sequence[Path] = (),
+    active_repos: Sequence[str] = (),
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Enforce byte-budget and/or TTL bounds on positively identified failed HF model checkpoints.
+
+    Never touches active repositories, symlink-referenced repositories, or ``datasets--*`` entries.
+    """
+    if budget_bytes is None and ttl_seconds is None:
+        return {"evicted": [], "protected_skipped": [], "reclaimed_bytes": 0}
+    root = hub_cache.resolve()
+    if not root.is_dir():
+        return {"evicted": [], "protected_skipped": [], "reclaimed_bytes": 0}
+    now_ts = time.time() if now is None else float(now)
+    active = set(active_repos)
+    protected = collect_symlink_targets(protected_roots)
+
+    candidates: list[tuple[float, int, str, Path]] = []
+    protected_skipped: list[str] = []
+    for repo in sorted(set(failed_repos)):
+        if not _REPO_ID.match(repo) or ".." in repo:
+            continue
+        if repo in active:
+            protected_skipped.append(repo)
+            continue
+        folder = "models--" + repo.replace("/", "--")
+        directory = hub_cache / folder
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        if not directory.resolve().is_relative_to(root):
+            continue
+        if _is_protected(directory, protected):
+            protected_skipped.append(repo)
+            continue
+        size, mtime = _dir_size_and_mtime(directory)
+        candidates.append((mtime, size, repo, directory))
+
+    candidates.sort(key=lambda row: (row[0], row[2]))
+    total_bytes = sum(size for _, size, _, _ in candidates)
+    reclaimed = 0
+    evicted: list[str] = []
+    for mtime, size, repo, _ in candidates:
+        expired = ttl_seconds is not None and (now_ts - mtime) >= float(ttl_seconds)
+        over_budget = budget_bytes is not None and total_bytes > int(budget_bytes)
+        if not expired and not over_budget:
+            continue
+        receipt = delete_checkpoint(
+            hub_cache, repo, protected_roots=protected_roots, _protected_targets=protected
+        )
+        if receipt.get("status") == "deleted":
+            freed = int(receipt.get("bytes") or 0)
+            reclaimed += freed
+            total_bytes = max(0, total_bytes - freed)
+            evicted.append(repo)
+        elif receipt.get("status") == "protected":
+            protected_skipped.append(repo)
+    return {"evicted": evicted, "protected_skipped": protected_skipped, "reclaimed_bytes": reclaimed}
 
 
 def cleanup_temporary(environment: Environment, out: Path, category: str) -> dict[str, Any]:

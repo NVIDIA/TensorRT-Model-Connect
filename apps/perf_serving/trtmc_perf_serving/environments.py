@@ -93,7 +93,7 @@ def reference_python(requirements: Path | None, root: Path, *, build_isolation: 
             break  # created here
         if python.is_file() and stamp.is_file() and stamp.read_text().strip() == expected and frozen.is_file():
             try:
-                if _freeze(python) == frozen.read_text():
+                if not _broken_symlinks(environment / "trtmc-reference") and _freeze(python) == frozen.read_text():
                     return python
             except (OSError, subprocess.SubprocessError):  # a broken interpreter: replaced like a changed one
                 pass
@@ -116,6 +116,22 @@ def reference_python(requirements: Path | None, root: Path, *, build_isolation: 
     frozen.write_text(_freeze(python))
     stamp.write_text(expected + "\n")
     return python
+
+
+def _broken_symlinks(root: Path) -> list[Path]:
+    """Return any dangling symlinks under a prepared reference asset tree (e.g. after external cache eviction)."""
+    if root.is_symlink() and not root.exists():
+        return [root]
+    if not root.is_dir():
+        return []
+    broken: list[Path] = []
+    for current, dirs, files in os.walk(root, followlinks=False):
+        current_path = Path(current)
+        for name in (*dirs, *files):
+            candidate = current_path / name
+            if candidate.is_symlink() and not candidate.exists():
+                broken.append(candidate)
+    return broken
 
 
 def _freeze(python: Path) -> str:

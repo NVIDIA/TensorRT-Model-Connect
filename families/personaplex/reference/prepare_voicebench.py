@@ -34,8 +34,13 @@ def main() -> None:
     target = Path(sys.prefix) / "trtmc-reference/personaplex-model"
     target.mkdir(parents=True, exist_ok=True)
     for p in source.iterdir():
-        if p.name != "config.json" and not (target / p.name).exists():
-            (target / p.name).symlink_to(p)
+        if p.name == "config.json":
+            continue
+        dest = target / p.name
+        if dest.is_symlink() and not dest.exists():
+            dest.unlink()
+        if not dest.exists():
+            dest.symlink_to(p)
     voice = target / "NATM1.pt"
     with tarfile.open(source / "voices.tgz") as archive:
         voice.write_bytes(archive.extractfile("voices/NATM1.pt").read())
