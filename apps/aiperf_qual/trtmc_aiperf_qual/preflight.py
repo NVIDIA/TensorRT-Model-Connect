@@ -112,3 +112,374 @@ def check_serving(environment: Environment) -> dict[str, str]:
 
 def problems(checks: Mapping[str, str]) -> list[str]:
     return [key for key, value in checks.items() if not value.startswith("ok")]
+
+
+# Subprocess probe executed inside the model's ACTUAL reference environment (or serve_python when the model
+# declares no family reference env). Never runs in the orchestrator interpreter, whose transformers version
+# may diverge from the serving/reference interpreter.
+MODEL_COMPAT_PROBE = """\
+import importlib.util, json, os, sys
+from pathlib import Path
+
+payload = json.loads(sys.argv[1])
+result = {"status": "pass", "checks": {}, "errors": []}
+
+def _fail(name, error):
+    msg = f"{type(error).__name__}: {error}"[:400]
+    result["checks"][name] = f"fail: {msg}"
+    result["errors"].append(f"{name}: {msg}")
+    result["status"] = "fail"
+
+def _load_file_module(label, file_path):
+    p = Path(file_path)
+    if not p.is_file():
+        _fail(label, FileNotFoundError(f"missing {p}"))
+        return
+    try:
+        spec = importlib.util.spec_from_file_location(f"_trtmc_preflight_{label}", p)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot build module spec for {p}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        result["checks"][label] = "ok"
+    except Exception as error:
+        _fail(label, error)
+
+adapter_path = payload.get("adapter")
+if adapter_path:
+    _load_file_module("reference_adapter", adapter_path)
+
+inputs_path = payload.get("inputs")
+if inputs_path:
+    _load_file_module("reference_inputs", inputs_path)
+
+ref_model = payload.get("reference_model")
+revision = payload.get("revision") or None
+trust_remote_code = bool(payload.get("trust_remote_code"))
+local_only = bool(payload.get("offline"))
+operation = str(payload.get("operation") or "")
+require_chat_template = bool(payload.get("require_chat_template"))
+is_diffusion = operation in ("generate_image", "generate_video", "edit_image")
+has_custom_adapter = bool(adapter_path)
+needs_generic_check = (
+    bool(ref_model)
+    and not str(ref_model).startswith("timm/")
+    and payload.get("backend") == "reference"
+    and not has_custom_adapter
+)
+
+if needs_generic_check:
+    kwargs = {"trust_remote_code": trust_remote_code, "local_files_only": local_only}
+    if revision:
+        kwargs["revision"] = revision
+    if is_diffusion:
+        try:
+            from diffusers import DiffusionPipeline
+            d_kwargs = {"local_files_only": local_only}
+            if revision:
+                d_kwargs["revision"] = revision
+            cfg = DiffusionPipeline.load_config(ref_model, **d_kwargs)
+            result["checks"]["diffusion_config"] = f"ok ({cfg.get('_class_name', 'pipeline')})"
+        except Exception as error:
+            _fail("diffusion_config", error)
+    else:
+        try:
+            from transformers import AutoConfig
+            cfg = AutoConfig.from_pretrained(ref_model, **kwargs)
+            result["checks"]["auto_config"] = f"ok ({getattr(cfg, 'model_type', type(cfg).__name__)})"
+        except Exception as error:
+            _fail("auto_config", error)
+
+    if operation in ("generate", "translate", "encode", "embed", "rerank"):
+        try:
+            from transformers import AutoTokenizer
+            tok = AutoTokenizer.from_pretrained(ref_model, **kwargs)
+            result["checks"]["tokenizer"] = f"ok ({type(tok).__name__})"
+            if require_chat_template:
+                if getattr(tok, "chat_template", None):
+                    result["checks"]["chat_template"] = "ok"
+                else:
+                    _fail("chat_template", ValueError("tokenizer has no chat_template configured"))
+        except Exception as error:
+            _fail("tokenizer", error)
+    elif operation in ("classify", "detect", "segment", "segment_prompted", "extract_features"):
+        try:
+            from transformers import AutoImageProcessor, AutoProcessor
+            try:
+                proc = AutoImageProcessor.from_pretrained(ref_model, **kwargs)
+            except Exception:
+                proc = AutoProcessor.from_pretrained(ref_model, **kwargs)
+            result["checks"]["processor"] = f"ok ({type(proc).__name__})"
+        except Exception as error:
+            _fail("processor", error)
+    elif operation in ("transcribe", "generate_audio"):
+        try:
+            from transformers import AutoFeatureExtractor, AutoProcessor
+            try:
+                proc = AutoProcessor.from_pretrained(ref_model, **kwargs)
+            except Exception:
+                proc = AutoFeatureExtractor.from_pretrained(ref_model, **kwargs)
+            result["checks"]["processor"] = f"ok ({type(proc).__name__})"
+        except Exception as error:
+            _fail("processor", error)
+
+print(json.dumps(result))
+"""
+
+
+def check_family_dso(environment: Environment, model: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify the family's compiled C++ runtime DSO(s) exist under ``runtime_root``."""
+    from . import bundles
+
+    repo_raw = environment.values.get("repo")
+    runtime_raw = environment.values.get("runtime_root")
+    family = str(model.get("family") or "")
+    if not repo_raw or not family:
+        return {"status": "not_applicable", "expected": [], "missing": []}
+    expected = bundles.expected_family_dsos(Path(str(repo_raw)), family)
+    if not expected:
+        return {"status": "not_applicable", "expected": [], "missing": []}
+    if not runtime_raw:
+        return {"status": "fail", "phase": "family_dso_build", "expected": expected, "missing": expected,
+                "reason": "runtime_root is not configured"}
+    missing = bundles.missing_family_dsos(environment, model)
+    if missing:
+        return {
+            "status": "fail",
+            "phase": "family_dso_build",
+            "expected": expected,
+            "missing": missing,
+            "reason": f"missing family runtime DSO(s) in {runtime_raw}: {', '.join(missing)}",
+        }
+    return {"status": "pass", "expected": expected, "missing": []}
+
+
+def _uses_chat_template(model: Mapping[str, Any]) -> bool:
+    catalog_request = model.get("catalog_request") or {}
+    if isinstance(catalog_request, Mapping) and "messages" in catalog_request:
+        return True
+    for item in model.get("absolute") or ():
+        if isinstance(item, Mapping) and item.get("use_chat_template"):
+            return True
+    return False
+
+
+def check_reference_env_compat(
+    environment: Environment,
+    model: Mapping[str, Any],
+    *,
+    python: str | None = None,
+    prepare_env: bool = False,
+    offline: bool = True,
+) -> dict[str, Any]:
+    """Probe AutoConfig/tokenizer/processor/chat_template and family reference adapter/inputs imports
+    inside the model's actual reference Python interpreter."""
+    from . import bundles
+    from .services import _serve_env, reference_python
+
+    reference = model.get("reference") or {}
+    needs_ref_env = bool(reference.get("requirements") or reference.get("prepare"))
+    interpreter = python
+    interpreter_kind = "explicit" if python else "serve_python"
+    if interpreter is None:
+        if needs_ref_env:
+            if not prepare_env:
+                return {
+                    "status": "blocked",
+                    "phase": "ref_env_install",
+                    "interpreter": None,
+                    "interpreter_kind": "unprepared_ref_env",
+                    "checks": {},
+                    "errors": [
+                        "model declares reference requirements/prepare but ref-env was not prepared "
+                        "(pass prepare_env=True / --prepare-env to validate inside the actual ref-env)"
+                    ],
+                }
+            try:
+                interpreter = reference_python(environment, model)
+                interpreter_kind = "ref_env"
+            except Exception as error:  # noqa: BLE001
+                msg = f"{type(error).__name__}: {error}"[:400]
+                return {
+                    "status": "fail",
+                    "phase": bundles.classify_build_phase(msg, default="ref_env_install"),
+                    "interpreter": None,
+                    "interpreter_kind": "ref_env",
+                    "checks": {},
+                    "errors": [msg],
+                }
+        else:
+            interpreter = str(environment.values.get("serve_python") or "")
+            if not interpreter or not Path(interpreter).is_file():
+                return {
+                    "status": "blocked",
+                    "phase": "ref_env_install",
+                    "interpreter": interpreter or None,
+                    "interpreter_kind": "serve_python",
+                    "checks": {},
+                    "errors": [f"serve_python is missing or not executable: {interpreter!r}"],
+                }
+
+    repo = Path(str(environment.values["repo"])) if environment.values.get("repo") else None
+    adapter = reference.get("adapter")
+    if adapter and repo and not Path(str(adapter)).is_absolute():
+        adapter = str((repo / str(adapter)).resolve())
+    family = str(model.get("family") or "")
+    inputs_candidate = (repo / "families" / family / "reference" / "inputs.py") if (repo and family) else None
+    inputs_path = str(inputs_candidate) if (inputs_candidate and inputs_candidate.is_file()) else None
+
+    probe_payload = {
+        "backend": reference.get("backend") or "reference",
+        "operation": model.get("operation") or "",
+        "reference_model": reference.get("model") or (model.get("candidate") or {}).get("checkpoint"),
+        "revision": reference.get("revision") or (model.get("candidate") or {}).get("revision"),
+        "trust_remote_code": bool(reference.get("trust_remote_code")),
+        "require_chat_template": _uses_chat_template(model),
+        "adapter": adapter,
+        "inputs": inputs_path,
+        "offline": offline,
+    }
+    env = _serve_env(environment)
+    if offline:
+        env["HF_HUB_OFFLINE"] = "1"
+    completed = subprocess.run(
+        [str(interpreter), "-c", MODEL_COMPAT_PROBE, json.dumps(probe_payload)],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=repo if (repo and repo.is_dir()) else None,
+        timeout=300,
+    )
+    lines = completed.stdout.strip().splitlines()
+    try:
+        parsed = json.loads(lines[-1]) if completed.returncode == 0 and lines else None
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("status") in ("pass", "fail"):
+        return {
+            **parsed,
+            "interpreter": str(interpreter),
+            "interpreter_kind": interpreter_kind,
+        }
+    detail = (completed.stderr.strip() or completed.stdout.strip() or f"exit {completed.returncode}")[-400:]
+    return {
+        "status": "fail",
+        "phase": bundles.classify_build_phase(detail, default="ref_env_install"),
+        "interpreter": str(interpreter),
+        "interpreter_kind": interpreter_kind,
+        "checks": {},
+        "errors": [f"compatibility probe crashed: {detail}"],
+    }
+
+
+def check_dataset_plan(
+    environment: Environment,
+    model: Mapping[str, Any],
+    *,
+    min_samples: int = 1,
+) -> dict[str, Any]:
+    """Validate that every configured ``absolute`` benchmark produces at least ``min_samples`` valid
+    filtered requests (catching 32/72-token bundle truncation and dataset schema/KeyError defects)."""
+    from . import absolute
+
+    entries = list(model.get("absolute") or ())
+    if not entries:
+        return {"status": "not_applicable", "suites": [], "errors": []}
+    max_seq = (model.get("candidate") or {}).get("max_sequence_length")
+    suites_report: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for item in entries:
+        suite_name = str(item.get("suite") or item.get("name") or "<unnamed>")
+        try:
+            planned = absolute.plan(environment, model, item)
+            count = len(planned)
+        except Exception as error:  # noqa: BLE001
+            msg = f"{suite_name}: {type(error).__name__}: {error}"[:400]
+            suites_report.append({
+                "suite": suite_name,
+                "status": "fail",
+                "effective_samples": 0,
+                "min_required_samples": min_samples,
+                "max_sequence_length": max_seq,
+                "error": msg,
+            })
+            errors.append(msg)
+            continue
+        if count < min_samples:
+            msg = (
+                f"{suite_name}: filtered dataset plan has {count} sample(s) "
+                f"(minimum required: {min_samples}, max_sequence_length={max_seq})"
+            )
+            suites_report.append({
+                "suite": suite_name,
+                "status": "fail",
+                "effective_samples": count,
+                "min_required_samples": min_samples,
+                "max_sequence_length": max_seq,
+                "error": msg,
+            })
+            errors.append(msg)
+        else:
+            suites_report.append({
+                "suite": suite_name,
+                "status": "pass",
+                "effective_samples": count,
+                "min_required_samples": min_samples,
+                "max_sequence_length": max_seq,
+            })
+    return {
+        "status": "fail" if errors else "pass",
+        "suites": suites_report,
+        "errors": errors,
+    }
+
+
+def preflight_model(
+    environment: Environment,
+    model: Mapping[str, Any],
+    *,
+    python: str | None = None,
+    prepare_env: bool = False,
+    check_datasets: bool = True,
+    offline: bool = True,
+    min_samples: int = 1,
+) -> dict[str, Any]:
+    """Run full pre-qualification checks for one model: family DSO, real ref-env compatibility, and dataset plan."""
+    dso = check_family_dso(environment, model)
+    ref_compat = check_reference_env_compat(
+        environment, model, python=python, prepare_env=prepare_env, offline=offline
+    )
+    dataset = (
+        check_dataset_plan(environment, model, min_samples=min_samples)
+        if check_datasets
+        else (
+            {"status": "skipped", "suites": [], "errors": []}
+            if model.get("absolute")
+            else {"status": "not_applicable", "suites": [], "errors": []}
+        )
+    )
+    checks = {"family_dso": dso, "ref_env_compat": ref_compat, "dataset_plan": dataset}
+    skipped_checks = [name for name, entry in checks.items() if entry["status"] == "skipped"]
+    statuses = [entry["status"] for entry in checks.values()]
+    if "fail" in statuses:
+        overall = "fail"
+    elif "blocked" in statuses:
+        overall = "blocked"
+    elif skipped_checks:
+        overall = "partial"
+    else:
+        overall = "pass"
+    issue_list: list[str] = []
+    if dso["status"] == "fail":
+        issue_list.append(str(dso.get("reason") or "missing family DSO"))
+    issue_list.extend(ref_compat.get("errors") or ())
+    issue_list.extend(dataset.get("errors") or ())
+    return {
+        "profile": model.get("model") or model.get("catalog_profile"),
+        "family": model.get("family"),
+        "task": model.get("task"),
+        "status": overall,
+        "skipped_checks": skipped_checks,
+        "checks": checks,
+        "problems": issue_list,
+    }

@@ -468,6 +468,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                                                "this machine's environment file")
     check.add_argument("--fix", action="store_true")
     check.add_argument("--environment", type=Path, help="also check paths, interpreters, GPU, and model list")
+    pf = commands.add_parser("preflight", help="verify family DSOs, real ref-env compatibility, and dataset plans "
+                                               "before launching a qualification campaign")
+    pf.add_argument("--environment", type=Path, required=True)
+    pf.add_argument("--profile", action="append", help="only these profiles (names or glob patterns)")
+    pf.add_argument("--ignore-exclusions", action="store_true", help=IGNORE_HELP)
+    pf.add_argument("--prepare-env", action="store_true",
+                    help="materialize missing reference environments so compatibility runs inside the actual ref-env")
+    pf.add_argument("--skip-datasets", action="store_true", help="skip dataset plan sample-count validation")
+    pf.add_argument("--online", action="store_true", help="allow HF Hub network fetches during compatibility probes")
     text = commands.add_parser("text-profile", help="profile text through trtmc-server without qualification verdicts")
     text.add_argument("--environment", type=Path, required=True)
     text.add_argument("--config", type=Path, required=True)
@@ -729,6 +738,30 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             names, _ = machine_list()
             return write_matrix(environment, names, arguments.output)
+        if arguments.command == "preflight":
+            from . import preflight
+
+            names, _ = machine_list()
+            overall = 0
+            for name in names:
+                try:
+                    model = resolve_model(name, environment)
+                except ConfigError as error:
+                    print(json.dumps({"profile": name, "status": "fail", "phase": "support_resolution",
+                                      "problems": [str(error)]}), flush=True)
+                    overall = max(overall, 2)
+                    continue
+                report = preflight.preflight_model(
+                    environment,
+                    model,
+                    prepare_env=arguments.prepare_env,
+                    check_datasets=not arguments.skip_datasets,
+                    offline=not arguments.online,
+                )
+                print(json.dumps(report), flush=True)
+                if report["status"] in ("fail", "blocked"):
+                    overall = max(overall, 1)
+            return overall
         if arguments.command == "plan":
             from .runner import applies, native_modes, quality_only
 

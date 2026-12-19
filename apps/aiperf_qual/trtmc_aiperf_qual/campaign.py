@@ -241,15 +241,42 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
     record: dict[str, Any] = {"profile": model["model"], "task": model.get("task")}
     with ThreadPoolExecutor(max_workers=1) as warm:
         warm.submit(warm_selections, environment, model)  # CPU work while the GPU builds
-        try:
-            python = reference_python(environment, model)  # the family's requirements, as CI builds
-            prefetch(environment, model)  # outside the GPU lock the build takes
-            build = bundles.ensure_bundle(environment, model, out, python)
-        except Exception as error:  # noqa: BLE001 - recorded; a batch goes on with the next model
-            build = {"status": "failed", "reason": _error(error)}
+        runtime_raw = environment.values.get("runtime_root")
+        check_dso = bool(environment.values.get("require_family_dso")) or (
+            bool(runtime_raw) and bundles.has_populated_runtime_root(Path(str(runtime_raw)))
+        )
+        missing_dsos = bundles.missing_family_dsos(environment, model) if check_dso else []
+        if missing_dsos:
+            build = {
+                "status": "failed",
+                "build_phase": "family_dso_build",
+                "reason": (
+                    f"missing family runtime DSO for {model.get('family')}: "
+                    f"{', '.join(missing_dsos)} under {runtime_raw}"
+                ),
+            }
+        else:
+            step = "ref_env_install"
+            try:
+                python = reference_python(environment, model)  # the family's requirements, as CI builds
+                step = "asset_fetch"
+                prefetch(environment, model)  # outside the GPU lock the build takes
+                step = "engine_build"
+                build = bundles.ensure_bundle(environment, model, out, python)
+            except Exception as error:  # noqa: BLE001 - recorded; a batch goes on with the next model
+                reason = _error(error)
+                build = {
+                    "status": "failed",
+                    "build_phase": bundles.classify_build_phase(reason, default=step),
+                    "reason": reason,
+                }
     (out / "build.json").write_text(json.dumps({**record, **build}, indent=2))
     if build["status"] == "failed":
-        record.update(category="build-failed", reason=build.get("reason", ""))
+        record.update(
+            category="build-failed",
+            build_phase=build.get("build_phase") or bundles.classify_build_phase(str(build.get("reason") or "")),
+            reason=build.get("reason", ""),
+        )
     else:
         try:
             verdict = qualify(model, environment, out)["verdict"]
@@ -257,8 +284,13 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
         except gold_metrics.SandboxUnavailable as error:
             return _sandbox_blocked_result(environment, configured_model, out, started, error)
         except Exception as error:  # noqa: BLE001
-            record.update(category="error", reason=_error(error))
-            (out / "error.json").write_text(json.dumps({**record, "traceback": traceback.format_exc()}, indent=2))
+            reason = _error(error)
+            tb = traceback.format_exc()
+            failure_phase = bundles.classify_build_phase(reason, tb, default=None)
+            if failure_phase not in ("family_dso_build", "worker_load", "asset_fetch", "ref_env_install", "reference_prepare"):
+                failure_phase = None
+            record.update(category="error", reason=reason, **({"failure_phase": failure_phase} if failure_phase else {}))
+            (out / "error.json").write_text(json.dumps({**record, "traceback": tb}, indent=2))
         category = record["category"]
         if category == "measured" and record.get("acc") == "pass" and record.get("perf") == "measured":
             category = "pass"
@@ -493,10 +525,15 @@ def _row(directory: Path) -> dict[str, Any] | None:
             continue
         category = ("build-failed" if name == "build.json" else
                     "environment-blocked" if value.get("category") == "environment-blocked" else "error")
-        return {"task": value.get("task"), "category": category,
-                "directory": str(directory), "repro": value.get("repro"),
-                "time": path.stat().st_mtime,
-                "accuracy": [], "perf": [], "backend": "", "notes": value.get("reason", "")}
+        row = {"task": value.get("task"), "category": category,
+               "directory": str(directory), "repro": value.get("repro"),
+               "time": path.stat().st_mtime,
+               "accuracy": [], "perf": [], "backend": "", "notes": value.get("reason", "")}
+        if category == "build-failed" and value.get("build_phase"):
+            row["build_phase"] = value["build_phase"]
+        elif value.get("failure_phase"):
+            row["failure_phase"] = value["failure_phase"]
+        return row
     return None
 
 

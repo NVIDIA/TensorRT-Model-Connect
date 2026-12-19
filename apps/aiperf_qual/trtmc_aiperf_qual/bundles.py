@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -23,6 +24,156 @@ from .config import Environment
 from .services import build_env, gpu_exclusive
 
 BUILD_TIMEOUT_S = 3 * 3600
+
+# Diagnostic sub-phases of build-failed so operators can immediately separate asset downloads,
+# reference-env setup, C++ family DSO builds, model support resolution, TensorRT compilation,
+# bundle inspection, and native worker loading.
+BUILD_PHASES = (
+    "asset_fetch",
+    "ref_env_install",
+    "reference_prepare",
+    "family_dso_build",
+    "support_resolution",
+    "engine_build",
+    "bundle_inspect",
+    "worker_load",
+)
+
+_CMAKE_SHARED_RE = re.compile(r"add_library\s*\(\s*([A-Za-z0-9_.-]+)\s+SHARED\b")
+_CMAKE_OUTPUT_NAME_RE = re.compile(
+    r"set_target_properties\s*\(\s*([A-Za-z0-9_.-]+)\b[^)]*\bOUTPUT_NAME\s+\"?([A-Za-z0-9_.-]+)\"?",
+    re.DOTALL,
+)
+
+_PHASE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("reference_prepare", (
+        "[reference_prepare]",
+        "reference_prepare",
+        "prepared model directory is missing",
+        "preparation script not found",
+        "preparation input not found",
+    )),
+    ("ref_env_install", (
+        "[ref_env_install]",
+        "ref_env_install",
+        "reference environment for ",
+        "requirements file not found",
+        "resolutionimpossible",
+        "no matching distribution found",
+        "failed building wheel for",
+        "subprocess-exited-with-error",
+        "-m pip install",
+    )),
+    ("family_dso_build", (
+        "family_dso_build",
+        "missing family runtime dso",
+        "libtrtmc_model_",
+        "cannot open shared object file",
+        "dlopen",
+        "undefined symbol:",
+        "cmake error",
+        "ninja: build stopped",
+    )),
+    ("bundle_inspect", (
+        "bundle_inspect",
+        "cannot inspect bundle",
+        "invalid bundle inspection result",
+        "bundle identity mismatch",
+        "bundle checkpoint mismatch",
+        "trtmc inspect",
+    )),
+    ("worker_load", (
+        "worker_load",
+        "trtmc_benchmark_worker",
+        "worker exited",
+        "worker failed",
+        "worker timed out",
+        "worker returned an unsupported",
+        "load_task",
+        "family factory task mismatch",
+    )),
+    ("asset_fetch", (
+        "asset_fetch",
+        "cannot materialize checkpoint",
+        "gatedrepoerror",
+        "repositorynotfounderror",
+        "localentrynotfounderror",
+        "entrynotfounderror",
+        "hfhubhttperror",
+        "401 client error",
+        "403 client error",
+        "404 client error",
+        "snapshot_download",
+        "connectionerror",
+        "readtimeout",
+    )),
+    ("support_resolution", (
+        "support_resolution",
+        "benchmark capacity planning",
+        "model_support",
+        "resolve_model",
+        "no matching family",
+        "unsupported model",
+        "unrecognized configuration class",
+        "does not recognize this architecture",
+        "trust_remote_code",
+        "has no hf_id",
+        "model directory does not exist",
+    )),
+)
+
+
+def classify_build_phase(reason: str, log_text: str = "", *, default: str | None = "engine_build") -> str | None:
+    """Classify a build/setup failure into one of the 8 canonical ``BUILD_PHASES``."""
+    combined = f"{reason}\n{log_text}".lower()
+    for phase, markers in _PHASE_PATTERNS:
+        if any(marker in combined for marker in markers):
+            return phase
+    if default is None:
+        return None
+    return default if default in BUILD_PHASES else "engine_build"
+
+
+def expected_family_dsos(repo: Path, family: str) -> list[str]:
+    """Shared library filenames declared by ``families/<family>/runtime/CMakeLists.txt``."""
+    if not family:
+        return []
+    cmake = repo / "families" / family / "runtime" / "CMakeLists.txt"
+    if not cmake.is_file():
+        return []
+    text = cmake.read_text(errors="replace")
+    targets = _CMAKE_SHARED_RE.findall(text)
+    if not targets:
+        return []
+    output_names = dict(_CMAKE_OUTPUT_NAME_RE.findall(text))
+    dsos: list[str] = []
+    for target in targets:
+        stem = output_names.get(target, target)
+        filename = stem if stem.endswith(".so") else (f"{stem}.so" if stem.startswith("lib") else f"lib{stem}.so")
+        if filename not in dsos:
+            dsos.append(filename)
+    return dsos
+
+
+def has_populated_runtime_root(runtime_root: Path) -> bool:
+    """True when ``runtime_root`` holds compiled TRTMC shared libraries (distinguishing real hosts from empty mocks)."""
+    if not runtime_root.is_dir():
+        return False
+    return any(runtime_root.glob("libtrtmc_*.so"))
+
+
+def missing_family_dsos(environment: Environment, model: Mapping[str, Any]) -> list[str]:
+    """Return any expected ``libtrtmc_model_<family>.so`` files absent from ``runtime_root``."""
+    repo_raw = environment.values.get("repo")
+    runtime_raw = environment.values.get("runtime_root")
+    family = str(model.get("family") or "")
+    if not repo_raw or not runtime_raw or not family:
+        return []
+    runtime_root = Path(str(runtime_raw))
+    expected = expected_family_dsos(Path(str(repo_raw)), family)
+    if not expected:
+        return []
+    return [name for name in expected if not (runtime_root / name).is_file()]
 
 
 def bundle_path(environment: Environment, model: Mapping[str, Any]) -> Path:
@@ -148,7 +299,14 @@ def ensure_bundle(environment: Environment, model: Mapping[str, Any], out: Path,
     try:
         command = build_command(environment, model, work, python)
     except RuntimeError as error:
-        return {"status": "failed", "exit": None, "reason": str(error), "log": str(log)}
+        reason = str(error)
+        return {
+            "status": "failed",
+            "build_phase": classify_build_phase(reason, default="support_resolution"),
+            "exit": None,
+            "reason": reason,
+            "log": str(log),
+        }
     (work / "command.json").write_text(json.dumps(command))
     env = build_env(environment)
     # trtmc-bench stops a build after its own limit (1 h by default): the qualification's limit applies instead,
@@ -166,8 +324,10 @@ def ensure_bundle(environment: Environment, model: Mapping[str, Any], out: Path,
     if code == 0 and path.is_file():
         reused = before[1] is not None and _state(path) == before
         return {"status": "reused" if reused else "built", "bundle": str(path), "seconds": seconds, **identity(path)}
+    log_text = log.read_text(errors="replace")[-16384:] if log.is_file() else ""
     reason = _failure_reason(log) if code is not None else f"build timed out after {BUILD_TIMEOUT_S} s"
-    return {"status": "failed", "exit": code, "reason": reason, "log": str(log), "seconds": seconds}
+    phase = classify_build_phase(reason, log_text, default="engine_build")
+    return {"status": "failed", "build_phase": phase, "exit": code, "reason": reason, "log": str(log), "seconds": seconds}
 
 
 def file_sha256(path: Path) -> str:

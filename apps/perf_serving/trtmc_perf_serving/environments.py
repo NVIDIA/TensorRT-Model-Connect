@@ -50,14 +50,15 @@ def _inherit_site_packages(environment: Path) -> None:
     (children[0] / "trtmc-serving-environment.pth").write_text("\n".join(parents) + "\n")
 
 
-def _run(command: list[str], log: Path, timeout: int) -> None:
+def _run(command: list[str], log: Path, timeout: int, *, phase: str | None = None) -> None:
     env = {**os.environ, "MAX_JOBS": os.environ.get("MAX_JOBS", "4")}  # bounded extension builds
     with open(log, "a") as handle:
         handle.write(f"+ {' '.join(command)}\n")
         handle.flush()
         code = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, env=env, timeout=timeout).returncode
     if code != 0:
-        raise RuntimeError(f"{' '.join(command[:4])} failed (exit {code}); see {log}")
+        prefix = f"[{phase}] " if phase else ""
+        raise RuntimeError(f"{prefix}{' '.join(command[:4])} failed (exit {code}); see {log}")
 
 
 def reference_python(requirements: Path | None, root: Path, *, build_isolation: bool = True,
@@ -101,18 +102,26 @@ def reference_python(requirements: Path | None, root: Path, *, build_isolation: 
         # directory is created afresh.
     environment.parent.mkdir(parents=True, exist_ok=True)
     log = environment.parent / f"{environment.name}.setup.log"
-    _run([sys.executable, "-m", "venv", "--system-site-packages", str(environment)], log, timeout=600)
+    def _run_phase(command: list[str], timeout: int, phase: str) -> None:
+        try:
+            _run(command, log, timeout)
+        except RuntimeError as error:
+            if f"[{phase}]" in str(error):
+                raise
+            raise RuntimeError(f"[{phase}] {error}") from error
+
+    _run_phase([sys.executable, "-m", "venv", "--system-site-packages", str(environment)], 600, "ref_env_install")
     _inherit_site_packages(environment)
     install = [str(python), "-m", "pip", "install", "--disable-pip-version-check"]
     if requirements is not None and not build_isolation:
         install.append("--no-build-isolation")
         # A non-isolated source build imports its build backend from this environment, so it must be there
         # first (copies inherited from the serving interpreter already satisfy this).
-        _run([*install, "setuptools", "wheel"], log, timeout=PIP_TIMEOUT_S)
+        _run_phase([*install, "setuptools", "wheel"], PIP_TIMEOUT_S, "ref_env_install")
     if requirements is not None:
-        _run([*install, "-r", str(requirements)], log, timeout=PIP_TIMEOUT_S)
+        _run_phase([*install, "-r", str(requirements)], PIP_TIMEOUT_S, "ref_env_install")
     if prepare is not None:
-        _run([str(python), str(prepare.resolve()), str(environment)], log, timeout=PIP_TIMEOUT_S)
+        _run_phase([str(python), str(prepare.resolve()), str(environment)], PIP_TIMEOUT_S, "reference_prepare")
     frozen.write_text(_freeze(python))
     stamp.write_text(expected + "\n")
     return python
