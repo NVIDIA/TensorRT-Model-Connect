@@ -53,8 +53,9 @@ def test_resolve_tokenizer_json_rejects_malformed_or_empty_file(tmp_path):
             "duplicate",
         )
 
-    with pytest.raises(ValueError, match="non-empty model.merges"):
-        _validate_tokenizer_json(json.dumps({"model": {"vocab": {"a": 0}, "merges": []}}).encode("utf-8"), "empty-merges")
+    # Merge-free BPE tokenizers (merges: []) are valid in both Hugging Face tokenizers and the native OPT parser.
+    empty_merges = json.dumps({"model": {"vocab": {"</s>": 0, "h": 1, "e": 2, "l": 3, "o": 4}, "merges": []}}).encode("utf-8")
+    assert _validate_tokenizer_json(empty_merges, "empty-merges") == empty_merges
 
     for bad_merge in (["h", 3], ["only_one"], ["a", ""], "nospace", " leadingspace", "trailingspace ", 42):
         with pytest.raises(ValueError, match="malformed merge"):

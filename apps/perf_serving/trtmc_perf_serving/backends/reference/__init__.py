@@ -14,6 +14,8 @@ from .registry import (
     ADAPTER_CAPABILITIES,
     ADAPTER_SPECS,
     NO_GENERIC_TASKS,
+    TEXT_SOURCE_TASKS,
+    accepts_token_ids,
     generic_adapter_registry,
     supported_operations,
     supports_generic_reference,
@@ -23,7 +25,9 @@ __all__ = [
     "ADAPTER_CAPABILITIES",
     "ADAPTER_SPECS",
     "NO_GENERIC_TASKS",
+    "TEXT_SOURCE_TASKS",
     "ReferenceBackend",
+    "accepts_token_ids",
     "generic_adapter_registry",
     "strict_recompiles",
     "supported_operations",
@@ -77,9 +81,15 @@ class ReferenceBackend:
     def __init__(self, spec: ReferenceSpec) -> None:
         from .common import MODES, NativeHost
 
-        if spec.operation not in _ADAPTERS and not spec.adapter:
-            raise BackendUnavailable(
-                f"no Python reference adapter for {spec.operation!r}; supported: {', '.join(supported_operations())}")
+        if not spec.adapter:
+            if spec.operation not in _ADAPTERS:
+                raise BackendUnavailable(
+                    f"no Python reference adapter for {spec.operation!r}; supported: {', '.join(supported_operations())}")
+            if not supports_generic_reference(spec.operation, spec.task):
+                raise BackendUnavailable(
+                    f"task {spec.task!r} requires a family reference adapter (--reference-adapter); "
+                    f"the generic {spec.operation!r} adapter cannot serve it"
+                )
         if spec.mode not in MODES:
             raise BackendUnavailable(f"mode must be one of {MODES}")
         import importlib

@@ -54,6 +54,8 @@ class ServingConfig:
     # The content-addressed media store that ``{"$file": {"sha256": ...}}`` references name; without
     # one the server accepts inline bytes only.
     media_root: Path | None = None
+    # The resolved TRTMC Task name for this serving profile, when known (enforces Task input contracts).
+    task: str | None = None
 
 
 MAX_INLINE_ITEMS = 64
@@ -217,7 +219,7 @@ def create_app(backend: Backend, config: ServingConfig) -> FastAPI:
             if local:  # only the server's own base request may name server files
                 raise openai.RequestError(f"send {', '.join(sorted(set(local)))} inline as "
                                           '{"$file": {"suffix": ..., "b64": ...}}, not as a server path')
-            inputs = openai.merge_task_request(name, config.base_request, overrides)
+            inputs = openai.merge_task_request(name, config.base_request, overrides, task=config.task)
             result = await execute(request_id, f"/v1/tasks/{name}", inputs)
             # Generic clients (aiperf `raw` endpoint) need a text field to count a response as valid.
             text = str(result["observation"].get("text", operation))

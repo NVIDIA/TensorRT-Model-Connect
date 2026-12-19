@@ -297,8 +297,6 @@ def _validate_tokenizer_json(payload: bytes, source: str) -> bytes:
                 f"(invalid id {token_id} for {token!r})"
             )
         seen_ids.add(token_id)
-    if not merges:
-        raise ValueError(f"OPT tokenizer.json from {source} must contain non-empty model.merges")
     for idx, entry in enumerate(merges):
         if isinstance(entry, list):
             if len(entry) != 2 or not all(isinstance(part, str) and part for part in entry):

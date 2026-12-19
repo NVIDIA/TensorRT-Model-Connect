@@ -234,12 +234,7 @@ def test_render_chat_prompt_and_tokenize_chat_prompt_fallbacks():
             _tokenize_chat_prompt(empty_tok, "hello")
 
 
-def test_text_generation_rejects_ambiguous_prompt_and_token_ids_over_http(tmp_path):
-    pytest.importorskip("fastapi")
-    from fastapi.testclient import TestClient
-
-    from trtmc_perf_serving.app import ServingConfig, create_app
-
+def test_text_generation_rejects_ambiguous_prompt_and_token_ids_directly():
     gen = object.__new__(TextGeneration)
     gen.processor = None
     gen.tokenizer = SimpleNamespace(
@@ -252,25 +247,6 @@ def test_text_generation_rejects_ambiguous_prompt_and_token_ids_over_http(tmp_pa
 
     with pytest.raises(BackendError, match="not both"):
         gen._inputs({"prompt": "hi", "token_ids": [1, 2]})
-
-    class _ValidatingGenerateBackend:
-        operation = "generate"
-
-        def describe(self):
-            return {"backend": "reference", "operation": "generate"}
-
-        def invoke(self, request, artifact_base):
-            gen._inputs(request)
-            return Invocation({"text": "ok", "output_tokens": 1}, 1.0)
-
-        def close(self):
-            pass
-
-    config = ServingConfig(base_request={"prompt": "default"}, records=tmp_path / "rec.jsonl", scratch=tmp_path / "scratch")
-    client = TestClient(create_app(_ValidatingGenerateBackend(), config))
-    bad = client.post("/v1/tasks/generate", json={"request": {"prompt": "a", "token_ids": [1, 2]}})
-    assert bad.status_code == 422
-    assert bad.json()["error"]["code"] == "backend_rejected_request"
 
 
 def test_chat_renderer_passes_trust_remote_code_explicitly(monkeypatch):
@@ -372,11 +348,14 @@ def test_text_encoder_accepts_token_ids_and_rejects_ambiguous_or_oob_inputs(tmp_
     enc.model = _FakeModel()
     enc.tokenizer = None
 
-    inv = enc.invoke({"token_ids": [10, 20, 30, 63, 50]}, tmp_path / "art")
+    inv = enc.invoke({"token_ids": [10, 20, 30, 63]}, tmp_path / "art")
     assert seen["input_ids"] == [[10, 20, 30, 63]]
     assert seen["attention_mask"] == [[1, 1, 1, 1]]
     assert inv.observation["dim"] == 3
     assert inv.observation["feature_kind"] == "token"
+
+    with pytest.raises(BackendError, match="exceeds model sequence limit"):
+        enc.invoke({"token_ids": [10, 20, 30, 63, 50]}, tmp_path / "art")
 
     with pytest.raises(BackendError, match="not both"):
         enc.invoke({"prompt": "hi", "token_ids": [10, 20]}, tmp_path / "art")
@@ -429,3 +408,276 @@ def test_chat_template_internal_type_error_propagates_without_dropping_enable_th
         render_chat_prompt(tok, [{"role": "user", "content": "hi"}], enable_thinking=True)
     with pytest.raises(TypeError, match="unsupported operand"):
         _tokenize_chat_prompt(tok, "hi", enable_thinking=True)
+
+
+def test_raw_generate_budget_validation_keeps_compiled_serving_ready_and_preserves_native_zero(tmp_path):
+    """Sol P1-1: Invalid raw max_new_tokens returns 422 (BackendError) without retiring compiled serving,
+    while native /v1/tasks/generate still receives max_new_tokens=0."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from trtmc_perf_serving.app import ServingConfig, create_app
+    from trtmc_perf_serving.backends.reference import ReferenceBackend
+    from trtmc_perf_serving.backends.reference.common import ReferenceSpec
+    from trtmc_perf_serving.backends.reference.text import _generation_kwargs
+
+    for bad in ("bad", -1, 0, True, 1.5, None):
+        with pytest.raises(BackendError, match="max_new_tokens"):
+            _generation_kwargs({"max_new_tokens": bad})
+
+    gen = object.__new__(TextGeneration)
+    gen.spec = ReferenceSpec(operation="generate", model="tiny", mode="compile", device="cpu", task="text_continuation")
+    gen.processor = None
+    gen.config = SimpleNamespace(vocab_size=32, max_position_embeddings=16)
+    gen.tokenizer = SimpleNamespace(
+        chat_template=None,
+        eos_token_id=None,
+        eos_token=None,
+        model_max_length=16,
+        __call__=lambda text, return_tensors="pt": {"input_ids": torch.tensor([[1, 2]]), "attention_mask": torch.tensor([[1, 1]])},
+        decode=lambda ids, skip_special_tokens=True: "hello",
+    )
+    gen.encoder_decoder = False
+    gen.static_cache = False
+    gen.max_length = 16
+    gen.vocab_size = 32
+    gen.model = SimpleNamespace(
+        generate=lambda **kw: torch.tensor([[1, 2, 3]]),
+        get_input_embeddings=lambda: SimpleNamespace(num_embeddings=32),
+        config=gen.config,
+    )
+
+    backend = object.__new__(ReferenceBackend)
+    backend.operation = "generate"
+    backend._spec = gen.spec
+    backend._numerics = {"deterministic": False}
+    backend._adapter = gen
+
+    config = ServingConfig(
+        base_request={"prompt": "hi"},
+        records=tmp_path / "rec.jsonl",
+        scratch=tmp_path / "scratch",
+        task="text_continuation",
+    )
+    client = TestClient(create_app(backend, config))
+    bad_resp = client.post("/v1/tasks/generate", json={"request": {"max_new_tokens": "bad"}})
+    assert bad_resp.status_code == 422
+    assert bad_resp.json()["error"]["code"] == "backend_rejected_request"
+    assert client.get("/health/ready").status_code == 200
+
+    # Native backend preserves zero-token semantics on /v1/tasks/generate.
+    seen_native: list[dict] = []
+
+    class _NativeBackend:
+        operation = "generate"
+
+        def describe(self):
+            return {"backend": "trtmc", "operation": "generate"}
+
+        def invoke(self, request, artifact_base):
+            seen_native.append(dict(request))
+            return Invocation({"text": "", "output_tokens": 0, "token_ids": []}, 1.0)
+
+        def close(self):
+            pass
+
+    native_client = TestClient(create_app(_NativeBackend(), config))
+    zero_resp = native_client.post("/v1/tasks/generate", json={"request": {"max_new_tokens": 0}})
+    assert zero_resp.status_code == 200
+    assert seen_native[0]["max_new_tokens"] == 0
+
+
+def test_roberta_raw_token_ids_respect_padding_shifted_position_limit(tmp_path):
+    """Sol P1-2: Real RoBERTa with max_position_embeddings=6 and pad_token_id=1 has 4 usable slots."""
+    from transformers import RobertaConfig, RobertaModel
+
+    from trtmc_perf_serving.backends.reference.common import ReferenceSpec
+    from trtmc_perf_serving.backends.reference.text import encoder_input_limit
+
+    cfg = RobertaConfig(
+        vocab_size=32,
+        max_position_embeddings=6,
+        pad_token_id=1,
+        hidden_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        intermediate_size=32,
+    )
+    model = RobertaModel(cfg).eval()
+    unbounded_tok = SimpleNamespace(model_max_length=int(1e30))
+    assert encoder_input_limit(unbounded_tok, cfg) == 4
+    assert encoder_input_limit(unbounded_tok, cfg, model=model) == 4
+
+    enc = object.__new__(TextEncoder)
+    enc.spec = ReferenceSpec(operation="encode", model="roberta-tiny", mode="compile", device="cpu", task="text_to_token_features")
+    enc.tokenizer = unbounded_tok
+    enc.config = cfg
+    enc.model = model
+    enc.max_length = encoder_input_limit(unbounded_tok, cfg, model=model)
+    enc.vocab_size = cfg.vocab_size
+    enc.forward_kwargs = {}
+
+    # 5 valid token IDs overflow position index 6 and must be rejected as BackendError.
+    with pytest.raises(BackendError, match="exceeds model sequence limit \\(4\\)"):
+        enc.invoke({"token_ids": [3, 4, 5, 6, 7]}, tmp_path / "overflow")
+    # 4 valid token IDs fit cleanly in positions 2..5 and run through real RobertaModel.
+    ok = enc.invoke({"token_ids": [3, 4, 5, 6]}, tmp_path / "ok")
+    assert ok.observation["dim"] == 16
+
+    # Model with no verifiable sequence length limit fails closed on raw token_ids.
+    no_limit = object.__new__(TextEncoder)
+    no_limit.spec = enc.spec
+    no_limit.tokenizer = unbounded_tok
+    no_limit.config = SimpleNamespace()
+    no_limit.model = SimpleNamespace(get_input_embeddings=lambda: SimpleNamespace(num_embeddings=32), config=SimpleNamespace())
+    no_limit.max_length = None
+    no_limit.vocab_size = 32
+    no_limit.forward_kwargs = {}
+    with pytest.raises(BackendError, match="verified model sequence length limit"):
+        no_limit.invoke({"token_ids": [3, 4]}, tmp_path / "nolimit")
+
+
+def test_raw_generate_token_ids_align_with_task_contract_on_opt_and_reject_non_textsource(tmp_path):
+    """Sol P1-3: Tasks accepting TextSource (text_continuation) support bounded raw token_ids in both
+    /v1/tasks/generate and generic TextGeneration; non-TextSource generate tasks reject token_ids."""
+    from transformers import OPTConfig, OPTForCausalLM
+
+    from trtmc_perf_serving.backends.reference.common import ReferenceSpec
+
+    cfg = OPTConfig(
+        vocab_size=32,
+        max_position_embeddings=10,
+        hidden_size=16,
+        ffn_dim=32,
+        word_embed_proj_dim=16,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        eos_token_id=2,
+        pad_token_id=1,
+    )
+    opt = OPTForCausalLM(cfg).eval()
+    gen = object.__new__(TextGeneration)
+    gen.spec = ReferenceSpec(operation="generate", model="opt-tiny", device="cpu", task="text_continuation")
+    gen.processor = None
+    gen.config = cfg
+    gen.tokenizer = SimpleNamespace(
+        chat_template=None,
+        model_max_length=int(1e30),
+        decode=lambda ids, skip_special_tokens=True: f"decoded:{ids}",
+    )
+    gen.encoder_decoder = False
+    gen.static_cache = False
+    gen.model = opt
+    gen.max_length = 10
+    gen.vocab_size = 32
+
+    merged = openai.merge_task_request("generate", {"prompt": "base"}, {"token_ids": [3, 4, 5]}, task="text_continuation")
+    assert merged == {"token_ids": [3, 4, 5]}
+    inv = gen.invoke({**merged, "max_new_tokens": 2}, tmp_path / "opt")
+    assert inv.observation["output_tokens"] >= 1
+    assert inv.extra["prompt_tokens"] == 3
+
+    # Out-of-bounds token ID or length+budget exceeding learned position table fails with BackendError.
+    with pytest.raises(BackendError, match="out of range"):
+        gen.invoke({"token_ids": [3, 99], "max_new_tokens": 1}, tmp_path / "oob")
+    with pytest.raises(BackendError, match="position embedding limit"):
+        gen.invoke({"token_ids": [3, 4, 5, 6, 7], "max_new_tokens": 7}, tmp_path / "pos")
+
+    # Non-TextSource generate Tasks (images_text_to_text, text_generation) reject token_ids centrally and in adapter.
+    for non_ts_task in ("images_text_to_text", "text_generation"):
+        with pytest.raises(openai.RequestError, match="requires prompt text, not token_ids"):
+            openai.merge_task_request("generate", {"prompt": "base"}, {"token_ids": [3, 4]}, task=non_ts_task)
+        gen.spec = ReferenceSpec(operation="generate", model="opt-tiny", device="cpu", task=non_ts_task)
+        with pytest.raises(BackendError, match="requires prompt text, not token_ids"):
+            gen._inputs({"token_ids": [3, 4]})
+
+
+def test_reference_backend_enforces_registry_task_restrictions():
+    """Sol P1-4: ReferenceBackend rejects excluded Tasks (video_text_to_text, text_to_audio_video, etc.)
+    unless an explicit family --reference-adapter is supplied."""
+    from pathlib import Path
+
+    from trtmc_perf_serving.backends.base import BackendUnavailable
+    from trtmc_perf_serving.backends.reference import ReferenceBackend
+    from trtmc_perf_serving.backends.reference.common import ReferenceSpec
+    from trtmc_perf_serving.profiles import resolve_profile
+
+    families = Path(__file__).resolve().parents[3] / "families"
+    llava = resolve_profile("llava-next-video-7b", manifest_root=families, request_optional=True)
+    assert llava.task == "video_text_to_text"
+    kandinsky = resolve_profile("kandinsky6-lite-distill-5s", manifest_root=families, request_optional=True)
+    assert kandinsky.task == "text_to_audio_video"
+    assert supports_generic_reference("generate_image", "text_to_audio_video") is False
+    assert supports_generic_reference("generate", "image_video_text_to_text") is False
+
+    for operation, task in (
+        ("generate", "video_text_to_text"),
+        ("generate", "image_video_text_to_text"),
+        ("generate_image", "text_to_audio_video"),
+        ("generate_image", "world_model_generation"),
+    ):
+        with pytest.raises(BackendUnavailable, match="family reference adapter"):
+            ReferenceBackend(ReferenceSpec(operation=operation, model="unused", device="cpu", task=task))
+
+    from trtmc_perf_serving.backends.reference.media import Diffusion
+
+    with pytest.raises(BackendUnavailable, match="family reference adapter"):
+        TextGeneration(ReferenceSpec(operation="generate", model="unused", device="cpu", task="video_text_to_text"))
+    with pytest.raises(BackendUnavailable, match="family reference adapter"):
+        Diffusion(ReferenceSpec(operation="generate_image", model="unused", device="cpu", task="text_to_audio_video"))
+
+
+def test_empty_chat_template_and_blank_rendered_prompt_rejected_before_dispatch(monkeypatch):
+    """Sol P2-5: Empty chat_template='' and blank rendered chat prompts never dispatch prompt=''."""
+    import transformers
+
+    from trtmc_perf_serving import cli as serving_cli
+
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        lambda *_a, **_kw: SimpleNamespace(chat_template=""),
+    )
+    profile = SimpleNamespace(model=SimpleNamespace(hf_id="org/blank-template"))
+    assert serving_cli._chat_renderer(profile, None) is None
+
+    blank_tok = SimpleNamespace(chat_template="", apply_chat_template=lambda *_a, **_kw: "")
+    with pytest.raises(ValueError, match="empty"):
+        render_chat_prompt(blank_tok, [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}])
+    with pytest.raises(ValueError, match="empty"):
+        _tokenize_chat_prompt(blank_tok, "u")
+
+    # Even if a custom renderer returns whitespace/empty, openai.chat rejects it before dispatch.
+    with pytest.raises(openai.RequestError, match="empty prompt"):
+        openai.chat(
+            {"messages": [{"role": "system", "content": "rules"}, {"role": "user", "content": "hello"}]},
+            {"prompt": "base"},
+            renderer=lambda _msgs, _think: "   ",
+        )
+
+
+def test_vlm_image_chat_passes_tokenizer_template_explicitly_to_processor(tmp_path):
+    """Sol P2-6: When only tokenizer defines chat_template, pass it explicitly to ProcessorMixin.apply_chat_template."""
+    from PIL import Image
+
+    image_file = tmp_path / "img.png"
+    Image.new("RGB", (8, 8), color=(1, 2, 3)).save(image_file)
+    received: dict[str, object] = {}
+
+    class _TokenizerOnlyTemplateProcessor:
+        chat_template = None
+
+        def apply_chat_template(self, messages, chat_template=None, **kwargs):
+            if chat_template is None:
+                raise ValueError("Cannot use apply_chat_template because this processor does not have a chat template.")
+            received["chat_template"] = chat_template
+            received["kwargs"] = kwargs
+            return {"input_ids": torch.tensor([[1, 2, 3]]), "attention_mask": torch.tensor([[1, 1, 1]])}
+
+    gen = object.__new__(TextGeneration)
+    gen.processor = _TokenizerOnlyTemplateProcessor()
+    gen.tokenizer = SimpleNamespace(chat_template="{% for m in messages %}{{ m.role }}{% endfor %}")
+    gen.encoder_decoder = False
+    out = gen._inputs({"prompt": "describe", "image_path": str(image_file)})
+    assert out["input_ids"].tolist() == [[1, 2, 3]]
+    assert received["chat_template"] == gen.tokenizer.chat_template

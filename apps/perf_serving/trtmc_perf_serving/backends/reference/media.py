@@ -16,7 +16,17 @@ import torch
 
 from ..base import BackendError, Invocation
 from .common import (
-    ReferenceSpec, invocation, load_audio, load_image, maybe_compile, required, tensor_observation, timed,
+    ReferenceSpec,
+    invocation,
+    load_audio,
+    load_image,
+    maybe_compile,
+    parse_float,
+    parse_int,
+    require_generic_support,
+    required,
+    tensor_observation,
+    timed,
 )
 
 
@@ -27,6 +37,7 @@ class Vision:
     """
 
     def __init__(self, spec: ReferenceSpec) -> None:
+        require_generic_support(spec)
         import transformers
 
         self.spec = spec
@@ -69,10 +80,14 @@ class Vision:
             return invocation(observation, model_ms)
         operation = self.spec.operation
         kwargs: dict[str, Any] = {}
+        if operation == "detect":
+            parse_float("score_threshold", request.get("score_threshold", 0.5))
         if operation == "segment_prompted":
             # Same convention as the TRTMC worker: normalized point -> floor(x * width) pixels.
-            kwargs["input_points"] = [[[math.floor(float(request.get("point_x", 0.5)) * image.width),
-                                        math.floor(float(request.get("point_y", 0.5)) * image.height)]]]
+            point_x = parse_float("point_x", request.get("point_x", 0.5))
+            point_y = parse_float("point_y", request.get("point_y", 0.5))
+            kwargs["input_points"] = [[[math.floor(point_x * image.width),
+                                        math.floor(point_y * image.height)]]]
             kwargs["input_labels"] = [[1 if bool(request.get("is_foreground", True)) else 0]]
         batch = self.processor(images=image, return_tensors="pt", **kwargs)
         sizes = {key: batch.pop(key) for key in ("original_sizes", "reshaped_input_sizes") if key in batch}
@@ -90,7 +105,7 @@ class Vision:
             return {**tensor_observation(logits, artifact_base), "score_kind": "logit", "scores": logits[0].tolist()}
         if operation == "detect":
             result = self.processor.post_process_object_detection(
-                outputs, threshold=float(request.get("score_threshold", 0.5)),
+                outputs, threshold=parse_float("score_threshold", request.get("score_threshold", 0.5)),
                 target_sizes=[(image.height, image.width)])[0]
             boxes = result["boxes"].float().cpu()
             return {"boxes": boxes.flatten().tolist(), "class_ids": result["labels"].cpu().tolist(),
@@ -123,6 +138,7 @@ class SpeechRecognition:
     kind = "seq2seq"
 
     def __init__(self, spec: ReferenceSpec) -> None:
+        require_generic_support(spec)
         import transformers
 
         self.spec = spec
@@ -146,7 +162,9 @@ class SpeechRecognition:
             return self._invoke_transducer(audio, request)
         features = self.processor(audio, sampling_rate=self.sample_rate, return_tensors="pt").input_features
         features = features.to(self.spec.device, self.spec.dtype)
-        kwargs: dict[str, Any] = {"max_new_tokens": int(request.get("max_new_tokens", 128))}
+        kwargs: dict[str, Any] = {
+            "max_new_tokens": parse_int("max_new_tokens", request.get("max_new_tokens", 128), minimum=1),
+        }
         # A stated language, else the decoder contract the model declares (``options``: the candidate's fixed
         # prompt): without one, generation detects the language in an extra pass the candidate does not make.
         language = request.get("language") or self.spec.options.get("language")
@@ -178,7 +196,12 @@ class SpeechRecognition:
             text = self.processor.decode(predicted)
         else:
             # The request's token budget, as the TRTMC transducer applies it (else the model's default).
-            budget = {"max_new_tokens": int(request["max_new_tokens"])} if request.get("max_new_tokens") else {}
+            raw_budget = request.get("max_new_tokens")
+            budget = {}
+            if raw_budget is not None:
+                parsed_budget = parse_int("max_new_tokens", raw_budget, minimum=0)
+                if parsed_budget > 0:
+                    budget = {"max_new_tokens": parsed_budget}
             output, model_ms = timed(lambda: self.model.generate(**inputs, **budget, return_dict_in_generate=True))
             decoded = self.processor.decode(output.sequences, skip_special_tokens=True)
             text = decoded[0] if isinstance(decoded, (list, tuple)) else str(decoded)
@@ -205,6 +228,7 @@ class SpeechSynthesis:
     token models in turn, never ``BarkModel.forward``: compile mode compiles those three."""
 
     def __init__(self, spec: ReferenceSpec) -> None:
+        require_generic_support(spec)
         import transformers
 
         self.spec = spec
@@ -219,10 +243,12 @@ class SpeechSynthesis:
         # Same generation as the accepted Bark reference: Bark's own (sampled) generation configs, a
         # fixed seed (42 by default), and a semantic token budget only when the request sets one.
         inputs = self.processor(str(required(request, "prompt"))).to(self.spec.device)
-        torch.manual_seed(int(request.get("seed", 42)) if int(request.get("seed", 42)) >= 0 else 42)
+        seed = parse_int("seed", request.get("seed", 42))
+        torch.manual_seed(seed if seed >= 0 else 42)
         kwargs = {}
-        if int(request.get("max_new_tokens", 0)) > 0:
-            kwargs["semantic_max_new_tokens"] = int(request["max_new_tokens"])
+        max_new = parse_int("max_new_tokens", request.get("max_new_tokens", 0), minimum=0)
+        if max_new > 0:
+            kwargs["semantic_max_new_tokens"] = max_new
         audio, model_ms = timed(lambda: self.model.generate(**inputs, **kwargs))
         rate = int(self.model.generation_config.sample_rate)
         observation = tensor_observation(audio, artifact_base)
@@ -255,6 +281,7 @@ class Diffusion:
     Diffusers pipeline; timed pipeline call."""
 
     def __init__(self, spec: ReferenceSpec) -> None:
+        require_generic_support(spec)
         import diffusers
 
         self.spec = spec
@@ -277,27 +304,39 @@ class Diffusion:
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Invocation:
         kwargs: dict[str, Any] = {"prompt": str(required(request, "prompt")), "output_type": "np"}
-        for source, target in (("height", "height"), ("width", "width"), ("num_steps", "num_inference_steps"),
-                               ("negative_prompt", "negative_prompt")):
+        for source, target in (("height", "height"), ("width", "width"), ("num_steps", "num_inference_steps")):
             value = request.get(source)
+            if isinstance(value, bool):
+                raise BackendError(f"{source} must be an integer")
             if value not in (None, "", 0, -1):
-                kwargs[target] = value
+                kwargs[target] = parse_int(source, value, minimum=1)
+        neg_prompt = request.get("negative_prompt")
+        if neg_prompt not in (None, "", 0, -1):
+            kwargs["negative_prompt"] = neg_prompt
         guidance = request.get("guidance_scale")
-        if guidance not in (None, "") and float(guidance) != -1.0:  # -1 leaves the default; 0 turns guidance off
-            kwargs["guidance_scale"] = float(guidance)
+        if guidance not in (None, ""):
+            parsed_guidance = parse_float("guidance_scale", guidance)
+            if parsed_guidance != -1.0:  # -1 leaves the default; 0 turns guidance off
+                kwargs["guidance_scale"] = parsed_guidance
         # Qwen-Image pipelines take the classifier-free guidance scale as true_cfg_scale.
-        if "true_cfg_scale" in self.parameters and float(request.get("cfg_scale") or -1) > 0:
-            kwargs["true_cfg_scale"] = float(request["cfg_scale"])
+        raw_cfg = request.get("cfg_scale")
+        if "true_cfg_scale" in self.parameters and raw_cfg not in (None, ""):
+            parsed_cfg = parse_float("cfg_scale", raw_cfg)
+            if parsed_cfg > 0:
+                kwargs["true_cfg_scale"] = parsed_cfg
         paths = request.get("image_paths") or ([request["image_path"]] if request.get("image_path") else [])
         if paths:
             if "image" not in self.parameters:
                 raise BackendError(f"{type(self.pipe).__name__} takes no input image to edit")
             images = [load_image(path) for path in paths]
             kwargs["image"] = images if len(images) > 1 else images[0]
-        video = request.get("media_type") == "video" or int(request.get("num_frames", 1)) > 1
+        num_frames = parse_int("num_frames", request.get("num_frames", 1), minimum=1)
+        video = request.get("media_type") == "video" or num_frames > 1
         if video:
-            kwargs["num_frames"] = int(request.get("num_frames", 1))
-        kwargs["generator"] = torch.Generator(self.spec.device).manual_seed(max(int(request.get("seed", 0)), 0))
+            kwargs["num_frames"] = num_frames
+        kwargs["generator"] = torch.Generator(self.spec.device).manual_seed(
+            max(parse_int("seed", request.get("seed", 0)), 0)
+        )
         if request.get("initial_latents_path"):
             kwargs["latents"] = self._replayed_latents(request)
         result, model_ms = timed(lambda: self.pipe(**kwargs))

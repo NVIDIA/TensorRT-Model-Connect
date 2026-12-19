@@ -69,10 +69,15 @@ def test_registry_and_models_import_without_torch_in_isolated_ci_env(tmp_path):
 
 def test_multimodal_audio_and_video_tasks_require_family_adapter():
     environment = Environment({"repo": str(REPO_ROOT), "bundle_root": "/tmp/bundles"})
-    for unsupported_profile in ("music-flamingo-2601", "video-llava-7b-video-bf16"):
+    for unsupported_profile in (
+        "music-flamingo-2601",
+        "video-llava-7b-video-bf16",
+        "video-llava-7b-image-video-bf16",
+        "kandinsky6-lite-distill-5s",
+    ):
         resolved = models.resolve_model(unsupported_profile, environment)
         assert resolved["reference"]["backend"] == "unsupported", unsupported_profile
-    for adapter_profile in ("qwen2-audio-7b-instruct", "llava-next-video-7b"):
+    for adapter_profile in ("qwen2-audio-7b-instruct", "llava-next-video-7b", "pika-h3-flex"):
         resolved = models.resolve_model(adapter_profile, environment)
         assert resolved["reference"]["backend"] == "reference", adapter_profile
         assert resolved["reference"].get("adapter")

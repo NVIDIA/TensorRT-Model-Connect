@@ -11,18 +11,43 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-# Tasks whose inputs the generic adapters would silently ignore (for example a world-model context,
-# a text prompt for masks, audio/video inputs on text/image-only adapters, or an initial video frame):
-# only a family's own native adapter serves them.
+# Tasks whose inputs or outputs the generic adapters cannot serve (for example a world-model context,
+# a text prompt for masks, audio/video inputs on text/image-only adapters, joint audio-video outputs,
+# latent-conditioned decoding, action conditioning, or an initial video frame): only a family's own
+# native adapter serves them.
 NO_GENERIC_TASKS: frozenset[str] = frozenset({
     "world_model_generation",
     "text_prompted_segmentation",
+    "image_text_to_instance_masks",
     "initial_image_text_to_video",
+    "image_text_action_to_video",
+    "text_to_audio_video",
     "audio_text_to_text",
     "video_text_to_text",
+    "image_video_text_to_text",
     "audio_video_text_to_text",
     "video_text_to_video_edit",
     "masked_video_text_to_video",
+    "latent_conditioned_text_generation",
+    "latent_replay_to_text",
+})
+
+# Tasks whose native C++ request schema accepts ``TextSource`` (either UTF-8 text or raw ``token_ids``).
+TEXT_SOURCE_TASKS: frozenset[str] = frozenset({
+    "text_continuation",
+    "conditional_text_generation",
+    "text_to_token_features",
+    "text_to_pooled_features",
+    "text_to_head_scores",
+    "masked_text_to_token_scores",
+    "text_to_replaced_token_scores",
+})
+
+_TEXT_SOURCE_OPERATIONS: frozenset[str] = frozenset({
+    "generate",
+    "encode",
+    "head_scores",
+    "token_scores",
 })
 
 # Authoritative capability metadata for each generic Python reference adapter.
@@ -32,7 +57,7 @@ ADAPTER_CAPABILITIES: Mapping[str, Mapping[str, Any]] = {
     "generate": {
         "module": "text",
         "adapter": "TextGeneration",
-        "text_sources": ("prompt",),
+        "text_sources": ("prompt", "token_ids"),
         "optional_inputs": ("image_path", "use_chat_template", "enable_thinking"),
     },
     "translate": {"module": "text", "adapter": "Translation", "text_sources": ("source_text",)},
@@ -69,3 +94,12 @@ def generic_adapter_registry() -> dict[str, dict[str, Any]]:
 def supports_generic_reference(operation: str, task: str | None = None) -> bool:
     """True when a generic Hugging Face reference adapter supports ``(operation, task)``."""
     return operation in ADAPTER_CAPABILITIES and (task is None or task not in NO_GENERIC_TASKS)
+
+
+def accepts_token_ids(operation: str, task: str | None = None) -> bool:
+    """True when ``(operation, task)`` accepts raw ``token_ids`` as a ``TextSource`` input."""
+    if operation == "embed":
+        return False
+    if task is not None:
+        return task in TEXT_SOURCE_TASKS
+    return operation in _TEXT_SOURCE_OPERATIONS

@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 from typing import Any, Callable, Mapping
 
+from .backends.reference.registry import accepts_token_ids
 from .files import FILE_KEY
 
 # Sent by aiperf/OpenAI clients but irrelevant to the operation request.
@@ -21,25 +22,34 @@ _TRANSPORT_FIELDS = {"model", "stream", "stream_options", "user", "n", "response
 _TEXT_SOURCE_OPERATIONS = frozenset({"token_scores", "head_scores", "encode", "generate"})
 
 
-def merge_task_request(operation: str, base_request: Mapping[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
+def merge_task_request(
+    operation: str,
+    base_request: Mapping[str, Any],
+    overrides: Mapping[str, Any],
+    *,
+    task: str | None = None,
+) -> dict[str, Any]:
     """Merge per-request overrides over the catalog base request without leaking suppressed or conflicting fields.
 
     - Any key explicitly set to ``None`` in ``overrides`` removes that inherited base field (allowing
       model/suite configs to suppress controls the Task does not declare instead of triggering HTTP 422).
-    - For text-source operations (``token_scores``, ``head_scores``, ``encode``, ``generate``), providing
-      exactly one of ``prompt`` or ``token_ids`` replaces the catalog default rather than sending both;
-      specifying both non-null sources is rejected centrally before backend dispatch.
-    - For ``embed``, native ``TextToEmbedding`` requires UTF-8 text (``prompt``), so ``token_ids`` is rejected.
+    - For Tasks/operations that accept ``TextSource`` (``prompt`` or ``token_ids``), providing
+      exactly one replaces the catalog default rather than sending both; specifying both non-null
+      sources is rejected centrally before backend dispatch.
+    - For ``embed`` and non-``TextSource`` Tasks, ``token_ids`` is rejected before dispatch.
     """
     inputs = {**base_request, **overrides}
     for key, value in overrides.items():
         if value is None:
             inputs.pop(key, None)
-    if operation == "embed":
+    allow_token_ids = accepts_token_ids(operation, task)
+    if operation == "embed" or (operation in _TEXT_SOURCE_OPERATIONS and not allow_token_ids):
         if overrides.get("prompt") is not None and overrides.get("token_ids") is None:
             inputs.pop("token_ids", None)
         if inputs.get("token_ids") is not None:
-            raise RequestError("embed requires prompt text, not token_ids")
+            if operation == "embed":
+                raise RequestError("embed requires prompt text, not token_ids")
+            raise RequestError(f"task {task!r} requires prompt text, not token_ids")
     elif operation in _TEXT_SOURCE_OPERATIONS:
         if (overrides.get("prompt") is None) != (overrides.get("token_ids") is None):
             inputs.pop("token_ids" if overrides.get("prompt") is not None else "prompt", None)
@@ -157,7 +167,10 @@ def chat(body: Mapping[str, Any], base: Mapping[str, Any], renderer: ChatRendere
             if images:
                 raise RequestError("images are supported only in single-message chat")
             conversation.append({"role": str(message.get("role")), "content": text})
-        request.update(prompt=renderer(conversation, bool(thinking)), use_chat_template=False)
+        rendered = renderer(conversation, bool(thinking))
+        if not isinstance(rendered, str) or not rendered.strip():
+            raise RequestError("chat template rendered an empty prompt")
+        request.update(prompt=rendered, use_chat_template=False)
     _sampling(body, request)
     return request
 
