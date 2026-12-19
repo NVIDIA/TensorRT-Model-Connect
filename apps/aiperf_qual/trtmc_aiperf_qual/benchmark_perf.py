@@ -70,7 +70,7 @@ def refresh(out: Path, report: dict) -> dict:
     updated = {**report, "performance": [*performance, *evidence.natural_performance(report.get("accuracy", []))]}
     if recovered or classified:
         path = out / "execution.timing-recovered.jsonl"
-        path.write_text("".join(json.dumps(batch) + "\n" for batch in batches))
+        execution.write_batches_snapshot(path, batches)
         updated["execution"] = {**report["execution"], "records": recorded_path(out, path),
                                 "timing_recovered_records": recovered}
     return updated

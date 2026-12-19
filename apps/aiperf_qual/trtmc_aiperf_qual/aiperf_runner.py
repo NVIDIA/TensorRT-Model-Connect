@@ -52,6 +52,9 @@ _CONTROL_REQUEST_KEYS = frozenset({
 _RESPONSE_BODY_KEYS = frozenset({
     "trtmc_timing", "trtmc_observation", "usage", "request_id", "id", "choices",
 })
+_OBSERVATION_WORK_KEYS = frozenset({
+    "output_tokens", "media_digest", "audio_digest",
+})
 _METADATA_SMALL_KEYS = frozenset({
     "benchmark_phase", "conversation_id", "session_num", "turn_index", "x_request_id", "was_cancelled",
 })
@@ -674,6 +677,206 @@ class _StreamingJsonValidator:
         if self.expect == 7 and self.num_state in (1, 2, 4, 7):
             return True
         return False
+
+
+def _stream_extract_nested_object_from_chunks(
+    chunks: Iterator[tuple[bytes | None, bool]],
+    parent_key: str,
+    want_fields: frozenset[str],
+    *,
+    max_field_bytes: int = 16 * 1024,
+    deadline: float | None = None,
+) -> tuple[dict[str, Any], set[str], bool]:
+    """Stream-extract small ``want_fields`` from a depth-1 JSON object value keyed by ``parent_key``."""
+    state = "START"
+    depth = 0
+    in_string = False
+    escaped = False
+    key_buf = bytearray()
+    current_key = ""
+    in_parent = False
+    capturing = False
+    val_buf = bytearray()
+    val_overflow = False
+    val_base_depth = 0
+    captured: dict[str, bytes] = {}
+    overflowed: set[str] = set()
+
+    def _finish_val() -> None:
+        nonlocal capturing, val_buf, val_overflow
+        if capturing:
+            if val_overflow:
+                overflowed.add(current_key)
+            else:
+                captured[current_key] = bytes(val_buf).strip()
+        capturing = False
+        val_buf = bytearray()
+        val_overflow = False
+
+    steps = 0
+    for segment, chunk_to in chunks:
+        if chunk_to or (deadline is not None and time.monotonic() >= deadline):
+            return {}, overflowed, True
+        if not segment:
+            continue
+        seg_len = len(segment)
+        pos = 0
+        while pos < seg_len and state not in ("BAD", "DONE"):
+            steps += 1
+            if deadline is not None and (steps & 4095) == 0 and time.monotonic() >= deadline:
+                return {}, overflowed, True
+            if state == "START":
+                pos = _skip_ws_in_chunk(segment, pos)
+                if pos >= seg_len:
+                    break
+                if segment[pos] == 123:
+                    depth = 1
+                    state = "EXPECT_KEY"
+                    pos += 1
+                else:
+                    state = "BAD"
+            elif state == "EXPECT_KEY":
+                pos = _skip_ws_in_chunk(segment, pos)
+                if pos >= seg_len:
+                    break
+                ch = segment[pos]
+                if ch == 125:
+                    if in_parent and depth == 2:
+                        state = "DONE"
+                        break
+                    depth -= 1
+                    state = "DONE" if depth == 0 else "AFTER_VAL"
+                    pos += 1
+                elif ch == 34:
+                    key_buf = bytearray()
+                    escaped = False
+                    state = "IN_KEY"
+                    pos += 1
+                else:
+                    state = "BAD"
+            elif state == "IN_KEY":
+                sk = pos
+                pos, still_in, escaped = _scan_json_string_end(segment, pos, escaped)
+                if len(key_buf) < 4096:
+                    key_buf.extend(segment[sk:(pos - 1 if not still_in else pos)])
+                if not still_in:
+                    try:
+                        current_key = json.loads(b'"' + bytes(key_buf) + b'"')
+                    except ValueError:
+                        current_key = key_buf.decode("utf-8", errors="replace")
+                    state = "EXPECT_COLON"
+            elif state == "EXPECT_COLON":
+                pos = _skip_ws_in_chunk(segment, pos)
+                if pos >= seg_len:
+                    break
+                if segment[pos] == 58:
+                    state = "EXPECT_VAL"
+                    pos += 1
+                else:
+                    state = "BAD"
+            elif state == "EXPECT_VAL":
+                pos = _skip_ws_in_chunk(segment, pos)
+                if pos >= seg_len:
+                    break
+                ch = segment[pos]
+                if not in_parent and depth == 1 and current_key == parent_key and ch == 123:
+                    in_parent = True
+                    depth = 2
+                    state = "EXPECT_KEY"
+                    pos += 1
+                    continue
+                capturing = in_parent and depth == 2 and current_key in want_fields
+                val_buf = bytearray()
+                val_overflow = False
+                val_base_depth = depth
+                in_string = False
+                escaped = False
+                state = "IN_VAL"
+            elif state == "IN_VAL":
+                if in_string:
+                    ss = pos
+                    pos, in_string, escaped = _scan_json_string_end(segment, pos, escaped)
+                    if capturing and not val_overflow:
+                        if len(val_buf) + (pos - ss) <= max_field_bytes:
+                            val_buf.extend(segment[ss:pos])
+                        else:
+                            val_overflow = True
+                    continue
+                ch = segment[pos]
+                if ch == 34:
+                    in_string = True
+                    escaped = False
+                    if capturing and not val_overflow:
+                        if len(val_buf) + 1 <= max_field_bytes:
+                            val_buf.append(ch)
+                        else:
+                            val_overflow = True
+                    pos += 1
+                elif ch in (123, 91):
+                    depth += 1
+                    if capturing and not val_overflow:
+                        if len(val_buf) + 1 <= max_field_bytes:
+                            val_buf.append(ch)
+                        else:
+                            val_overflow = True
+                    pos += 1
+                elif ch in (125, 93):
+                    if depth == val_base_depth:
+                        _finish_val()
+                        if ch == 125:
+                            if in_parent and depth == 2:
+                                state = "DONE"
+                                break
+                            depth -= 1
+                            state = "DONE" if depth == 0 else "AFTER_VAL"
+                            pos += 1
+                        else:
+                            state = "BAD"
+                    else:
+                        depth -= 1
+                        if capturing and not val_overflow:
+                            if len(val_buf) + 1 <= max_field_bytes:
+                                val_buf.append(ch)
+                            else:
+                                val_overflow = True
+                        pos += 1
+                elif ch == 44 and depth == val_base_depth:
+                    _finish_val()
+                    state = "EXPECT_KEY"
+                    pos += 1
+                else:
+                    if not capturing or val_overflow:
+                        m = (_STRUCT_WITH_COMMA_RE if depth == val_base_depth else _STRUCT_NO_COMMA_RE).search(segment, pos + 1)
+                        pos = m.start() if m is not None else seg_len
+                    else:
+                        if len(val_buf) + 1 <= max_field_bytes:
+                            val_buf.append(ch)
+                        else:
+                            val_overflow = True
+                        pos += 1
+            elif state == "AFTER_VAL":
+                pos = _skip_ws_in_chunk(segment, pos)
+                if pos >= seg_len:
+                    break
+                ch = segment[pos]
+                if ch == 44:
+                    state = "EXPECT_KEY"
+                    pos += 1
+                elif ch == 125:
+                    depth -= 1
+                    state = "DONE" if depth == 0 else "AFTER_VAL"
+                    pos += 1
+                else:
+                    state = "BAD"
+        if state in ("BAD", "DONE"):
+            break
+    parsed: dict[str, Any] = {}
+    for k, raw in captured.items():
+        try:
+            parsed[k] = json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            overflowed.add(k)
+    return parsed, overflowed, False
 
 
 def _stream_extract_object_from_chunks(
@@ -1547,11 +1750,25 @@ def _resolve_overflow_fields(
                     continue
                 if "trtmc_timing" in body_ov or "request_id" in body_ov or "id" in body_ov:
                     resp_ok = False
-                # Never fall back to default/0-token usage when trtmc_observation or choices overflowed.
+                # Large valid observations (e.g. segmentation masks, depth maps, feature tensors) may exceed the
+                # streaming cap without invalidating HTTP 200 timing; extract small work-signature fields separately
+                # and mark truncation so variable-work checks fail closed without turning valid timings into errors.
                 if "trtmc_observation" in body_ov:
-                    resp_ok = False
-                if "choices" in body_ov and "trtmc_observation" not in body:
-                    resp_ok = False
+                    obs_work, _obs_ov, obs_to = _stream_extract_nested_object_from_chunks(
+                        _iter_unescaped_json_string_chunks(handle, ts, te, deadline=deadline),
+                        "trtmc_observation",
+                        _OBSERVATION_WORK_KEYS,
+                        deadline=deadline,
+                    )
+                    if obs_to:
+                        state["responses_idx"] = idx
+                        state["responses_ok"] = resp_ok
+                        return unverified | (overflowed - resolved), True
+                    body["_observation_truncated"] = True
+                    if obs_work:
+                        body["trtmc_observation"] = obs_work
+                elif "choices" in body_ov and "trtmc_observation" not in body:
+                    body["_observation_truncated"] = True
                 reconstructed.append({"text": json.dumps(body)})
                 idx += 1
             for k in ("responses_items", "responses_idx", "responses_out", "responses_ok", "responses_item_scan"):

@@ -197,7 +197,8 @@ The native model runs under `torch.compile` with PyTorch's defaults (`reference.
 `config/tasks.yaml`); family pipelines compile their main network through `host.maybe_compile`. One run
 supplies both its quality answers and its task-call timings, so Acc and Perf share one native mode. Before
 the full benchmark starts, every `compile` attempt (including `quality_only` workloads) runs a bounded
-up-to-two-sample compile probe (recording timing and `compiled_graphs`/`graph_breaks` to `compile-probe.json`)
+two-sample compile probe (preferring distinct inputs and replaying when only one safe input exists,
+recording timing and `compiled_graphs`/`graph_breaks` to `compile-probe.json`)
 and runs AIPerf with a fail-fast health/error monitor. Default budgets are `compile_probe_timeout_s: 600`
 (total probe selection + execution budget) and `compile_request_timeout_s: 300` (per-request timeout during
 compiled runs); both can be configured in the environment or overridden per model in `reference` (model

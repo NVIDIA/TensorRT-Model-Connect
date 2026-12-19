@@ -925,7 +925,7 @@ def qualify(model: dict[str, Any], environment: Environment, out: Path) -> dict[
     from . import gold_metrics
 
     gold_metrics.preflight_code_sandbox(model, environment.values, out)
-    (out / "execution.jsonl").write_text("")
+    execution.reset_ledger(out / "execution.jsonl")
     evidence = execution_session(model, environment, out)
     with execution.session(evidence):
         result = _qualify(model, environment, out)

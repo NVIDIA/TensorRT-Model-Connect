@@ -189,6 +189,6 @@ def recover(out: Path, model: dict, report: dict, archive: SelectionArchive) -> 
     result["accuracy_alignment"] = {"version": ALIGNMENT, "suites": sorted(updates), "runs": evidence,
                                      "original_responses_reused": True}
     aligned_path = out / "execution.aligned.jsonl"
-    aligned_path.write_text("".join(json.dumps(batch, ensure_ascii=False) + "\n" for batch in aligned))
+    execution.write_batches_snapshot(aligned_path, aligned, ensure_ascii=False)
     result["execution"] = {**report.get("execution", {}), "records": recorded_path(out, aligned_path), "alignment": ALIGNMENT}
     return result

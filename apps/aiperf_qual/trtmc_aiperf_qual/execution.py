@@ -85,6 +85,8 @@ def response_body(record: Mapping[str, Any]) -> dict[str, Any]:
 def observation(body: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(body.get("trtmc_observation"), Mapping):
         return dict(body["trtmc_observation"])
+    if body.get("_observation_truncated"):
+        return {}
     result = dict(body.get("usage") or {})
     if result.get("completion_tokens") is not None:
         result["output_tokens"] = result["completion_tokens"]
@@ -196,6 +198,29 @@ def _quarantine_batches(path: Path, batch_ids: Sequence[int]) -> None:
             os.rename(path, path.with_name(f"{path.name}.quarantined.{uuid.uuid4().hex[:8]}"))
     except OSError:
         pass
+
+
+def reset_ledger(path: Path) -> None:
+    """Initialize a fresh execution ledger, clearing any stale quarantine sidecar from earlier runs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    _quarantine_path(path).unlink(missing_ok=True)
+
+
+def write_batches_snapshot(
+    path: Path,
+    batches: Sequence[Mapping[str, Any]],
+    *,
+    ensure_ascii: bool = True,
+) -> None:
+    """Write a resolved batch snapshot (recheck / alignment / recovery) so reload preserves active vs superseded state."""
+    lines: list[str] = []
+    for batch in batches:
+        # Attempt commit/supersede state is already materialized on each batch; strip transient attempt_id so
+        # reloading the snapshot without append-only commit_attempt events never falsely supersedes active batches.
+        row = {key: value for key, value in batch.items() if key != "attempt_id"}
+        lines.append(json.dumps(row, default=str, ensure_ascii=ensure_ascii) + "\n")
+    path.write_text("".join(lines), encoding="utf-8")
 
 
 def read_batches(path: Path) -> list[dict[str, Any]]:
@@ -431,11 +456,14 @@ def _append_line_bounded(path: Path, line_bytes: bytes, *, deadline: float | Non
                 continue
             raise
     committed = False
-    start_size = 0
+    start_size: int | None = None
     total = len(line_bytes)
 
     def _rollback_to_start() -> str:
+        if start_size is None:
+            return "not_written"
         deferred_interrupt: BaseException | None = None
+        result = "not_written"
         while True:
             try:
                 cur_size = os.fstat(fd).st_size
@@ -444,9 +472,7 @@ def _append_line_bounded(path: Path, line_bytes: bytes, *, deadline: float | Non
                     result = "rolled_back"
                 else:
                     result = "not_written"
-                if deferred_interrupt is not None:
-                    raise deferred_interrupt
-                return result
+                break
             except KeyboardInterrupt as interrupt:
                 deferred_interrupt = interrupt
                 continue
@@ -454,6 +480,9 @@ def _append_line_bounded(path: Path, line_bytes: bytes, *, deadline: float | Non
                 raise LedgerIntegrityError(
                     f"failed to roll back partial ledger write at {path}: {err}"
                 ) from err
+        if deferred_interrupt is not None:
+            raise deferred_interrupt
+        return result
 
     try:
         st = os.fstat(fd)
@@ -500,7 +529,7 @@ def _append_line_bounded(path: Path, line_bytes: bytes, *, deadline: float | Non
         return "written", timed_out
     finally:
         try:
-            if not committed and fd is not None:
+            if not committed and fd is not None and start_size is not None:
                 try:
                     st_fin = os.fstat(fd)
                     if stat.S_ISREG(st_fin.st_mode) and st_fin.st_size > start_size:

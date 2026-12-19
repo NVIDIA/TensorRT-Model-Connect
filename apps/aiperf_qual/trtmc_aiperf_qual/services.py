@@ -1602,7 +1602,9 @@ def serving_replicas(environment: Environment, model: dict[str, Any], backend: s
                                     cancelled_here = True
                 except BaseException as pool_error:  # noqa: BLE001 - capture pool.__exit__ interrupt and still drain
                     failure = _prefer_error(failure, pool_error)
-                    if not isinstance(pool_error, Exception) and not cancel.EVENT.is_set():
+                    with state_cv:
+                        active = running_workers[0] > 0
+                    if active and not isinstance(pool_error, Exception) and not cancel.EVENT.is_set():
                         cancel.EVENT.set()
                         cancelled_here = True
             finally:

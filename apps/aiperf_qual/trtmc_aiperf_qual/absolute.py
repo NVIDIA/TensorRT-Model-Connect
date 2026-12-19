@@ -20,6 +20,7 @@ is judged on the per-problem seed means.
 from __future__ import annotations
 
 import contextvars
+import copy
 import functools
 import hashlib
 import json
@@ -1875,6 +1876,16 @@ def _pick_two_probes(candidates: Sequence[tuple[str, dict[str, Any]]], *,
     return chosen
 
 
+def _ensure_two_probes(probes: Sequence[tuple[str, dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
+    """Ensure every non-empty compile probe selection executes two probes (distinct inputs preferred;
+    replaying the sole input when no safe distinct variant exists)."""
+    items = list(probes)
+    if len(items) == 1:
+        route, payload = items[0]
+        items.append((route, copy.deepcopy(payload)))
+    return items[:2]
+
+
 def select_compile_probes(model: Mapping[str, Any], plans: Mapping[str, Sequence[Mapping[str, Any]]],
                           service: Mapping[str, Any],
                           probe_request: Mapping[str, Any] | None = None) -> list[tuple[str, dict[str, Any]]]:
@@ -1910,18 +1921,22 @@ def select_compile_probes(model: Mapping[str, Any], plans: Mapping[str, Sequence
                       if _probe_payload_key(pair[0], pair[1]) not in chosen_keys]
             if extras:
                 chosen.append(extras[0])
-        return [(route, {"request": _as_probe_dict(payload["request"])}
-                 if route.startswith("/v1/tasks/") and isinstance(payload.get("request"), Mapping)
-                 else payload)
-                for route, payload in chosen]
+        selected = [(route, {"request": _as_probe_dict(payload["request"])}
+                     if route.startswith("/v1/tasks/") and isinstance(payload.get("request"), Mapping)
+                     else payload)
+                    for route, payload in chosen]
+        if len(selected) == 1 and operation in ("generate", "translate") and selected[0][0].startswith("/v1/tasks/"):
+            if variant := _distinct_text_variant(selected[0][1]["request"], model):
+                selected.append((selected[0][0], {"request": variant}))
+        return _ensure_two_probes(selected)
     if plugin_candidates:
-        return _pick_two_probes(plugin_candidates, prefer_shortest_first=True)
+        return _ensure_two_probes(_pick_two_probes(plugin_candidates, prefer_shortest_first=True))
     if operation and probe_request is not None:
         clean = _capped_probe_request(_strip_server_paths(probe_request))
         probes = [(f"/v1/tasks/{operation}", {"request": clean})]
         if operation in ("generate", "translate") and (second_req := _distinct_text_variant(probe_request, model)):
             probes.append((f"/v1/tasks/{operation}", {"request": second_req}))
-        return probes
+        return _ensure_two_probes(probes)
     base = (service.get("info") or {}).get("base_request") or model.get("catalog_request") or {}
     if operation and isinstance(base, Mapping) and base:
         # Send empty/scalar overrides so the server merges its own base_request without rejecting local paths.
@@ -1930,13 +1945,13 @@ def select_compile_probes(model: Mapping[str, Any], plans: Mapping[str, Sequence
             second_req := _distinct_text_variant(base, model, base_override_only=True)
         ):
             probes.append((f"/v1/tasks/{operation}", {"request": second_req}))
-        return probes
+        return _ensure_two_probes(probes)
     return []
 
 
 def select_suite_compile_probes(model: Mapping[str, Any], suite: Any,
                                 service: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """Select up to 2 distinct-shape probe requests from a single Suite (e.g. media generation suites)."""
+    """Select 2 probe requests from a single Suite (preferring distinct shapes, replaying when singleton)."""
     if not service.get("url") or not model.get("operation") or not getattr(suite, "samples", None):
         return []
     _check_probe_select_deadline()
@@ -1952,12 +1967,12 @@ def select_suite_compile_probes(model: Mapping[str, Any], suite: Any,
     if len(chosen) == 1 and operation in ("generate", "translate"):
         if variant := _distinct_text_variant(chosen[0], model):
             chosen.append(variant)
-    return [(f"/v1/tasks/{operation}", {"request": req}) for req in chosen]
+    return _ensure_two_probes([(f"/v1/tasks/{operation}", {"request": req}) for req in chosen])
 
 
 def select_perf_compile_probes(model: Mapping[str, Any], suites: Sequence[Any],
                                service: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """Select up to 2 distinct-shape probe requests for fixed-request perf timing under torch.compile."""
+    """Select 2 probe requests for fixed-request perf timing under torch.compile (preferring distinct shapes)."""
     if not service.get("url") or not suites or not model.get("operation"):
         return []
     _check_probe_select_deadline()
@@ -1974,7 +1989,7 @@ def select_perf_compile_probes(model: Mapping[str, Any], suites: Sequence[Any],
     if len(chosen) == 1 and operation in ("generate", "translate"):
         if variant := _distinct_text_variant(chosen[0], model):
             chosen.append(variant)
-    return [(f"/v1/tasks/{operation}", {"request": req}) for req in chosen]
+    return _ensure_two_probes([(f"/v1/tasks/{operation}", {"request": req}) for req in chosen])
 
 
 def _write_compile_probe_record(out: Path | None, record: Mapping[str, Any]) -> None:
@@ -1992,6 +2007,17 @@ def run_compile_probe(environment: Environment | None, service: Mapping[str, Any
     budget_s = compile_probe_budget(environment, model)
     started = time.monotonic() if started is None else float(started)
     deadline = started + budget_s
+    probes = _ensure_two_probes(probes)
+    if not probes:
+        elapsed = time.monotonic() - started
+        reason = "compile probe selection produced no executable probe requests"
+        _force_stop_service(service)
+        _write_compile_probe_record(out, {
+            "budget_s": budget_s, "samples_planned": 0, "samples_completed": 0, "samples": [],
+            "status": "error", "elapsed_s": round(elapsed, 3), "reason": reason,
+            "compiled_graphs": 0, "graph_breaks": 0,
+        })
+        raise CompileBudgetError(reason)
     operation = str(model.get("operation") or "")
     task_route = f"/v1/tasks/{operation}" if operation else None
     instance = service.get("instance")
@@ -2113,8 +2139,19 @@ def _prepare_and_run_compile_probe(environment: Environment | None, service: Map
         raise CompileBudgetError(reason) from error
     finally:
         _PROBE_SELECT_DEADLINE.reset(token)
+    probes = _ensure_two_probes(probes or ())
     if not probes:
-        return None
+        if not service.get("url"):
+            return None
+        elapsed = time.monotonic() - started
+        reason = "compile probe selection produced no executable probe requests"
+        _force_stop_service(service)
+        _write_compile_probe_record(out, {
+            "budget_s": budget_s, "samples_planned": 0, "samples_completed": 0, "samples": [],
+            "status": "error", "elapsed_s": round(elapsed, 3), "reason": reason,
+            "compiled_graphs": 0, "graph_breaks": 0,
+        })
+        raise CompileBudgetError(reason)
     params = inspect.signature(run_compile_probe).parameters
     accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     extra: dict[str, Any] = {}
@@ -2233,17 +2270,32 @@ def make_compile_fail_fast(service: Mapping[str, Any], out: Path, *,
                 raise TimeoutError(f"final raw export error scan failed to enumerate {out}: {err}") from err
             return None
         paths = walked["shards"] + walked["merged"]
+        if not paths:
+            return None
         now = time.monotonic()
         if final:
             scan_deadline = deadline
+            ordered_paths = paths
         else:
             cap = now + min(0.05, max(0.01, health_timeout))
             scan_deadline = min(deadline, cap) if deadline is not None else cap
-        for path in paths:
-            if scan_deadline is not None and time.monotonic() >= scan_deadline:
+            start_idx = int(state.get("shard_cursor", 0)) % len(paths)
+            ordered_paths = paths[start_idx:] + paths[:start_idx]
+            state["shard_cursor"] = (start_idx + 1) % len(paths)
+        total_shards = len(ordered_paths)
+        for shard_idx, path in enumerate(ordered_paths):
+            now_iter = time.monotonic()
+            if scan_deadline is not None and now_iter >= scan_deadline:
                 if final:
                     raise TimeoutError("final raw export error scan timed out before reaching EOF")
                 return None
+            if final or scan_deadline is None:
+                shard_deadline = scan_deadline
+            else:
+                remaining_shards = max(1, total_shards - shard_idx)
+                remaining_budget = max(0.0, scan_deadline - now_iter)
+                slice_s = max(0.005, remaining_budget / remaining_shards)
+                shard_deadline = min(scan_deadline, now_iter + slice_s)
             try:
                 st = path.stat()
             except OSError:
@@ -2318,7 +2370,7 @@ def make_compile_fail_fast(service: Mapping[str, Any], out: Path, *,
                 continue
             bad_lines: list[int] = []
             entries, new_offset, reached_eof, ok, next_cursor, new_prefix_h = _iter_jsonl_summaries_resumable(
-                path, start_offset=offset, want_fields=want_fields, deadline=scan_deadline,
+                path, start_offset=offset, want_fields=want_fields, deadline=shard_deadline,
                 cursor=cursor, prefix_hasher=prefix_h, strict_malformed=final,
                 malformed_out=bad_lines,
             )
@@ -2343,7 +2395,7 @@ def make_compile_fail_fast(service: Mapping[str, Any], out: Path, *,
             if not reached_eof:
                 if final:
                     raise TimeoutError(f"final raw export error scan timed out before EOF on {path.name}")
-                return None
+                continue
         return None
 
     def check(*, final: bool = False, deadline: float | None = None) -> str | None:

@@ -136,14 +136,16 @@ def test_compile_probe_never_echoes_server_paths_or_lengthens_or_breaks_prompt_f
     assert "image_path" not in probes[1][1]["request"]
     assert len(probes[1][1]["request"]["prompt"]) < len("describe this image briefly")
 
-    # Short prompt or prompt_frame must NOT be lengthened or corrupted.
+    # Short prompt or prompt_frame must NOT be lengthened or corrupted; replays original as second probe.
     framed = {"operation": "generate", "prompt_frame": "Q: {prompt}\nA:"}
     framed_probes = absolute.select_compile_probes(framed, {}, media_service)
-    assert len(framed_probes) == 1
+    assert len(framed_probes) == 2
+    assert framed_probes[0] == framed_probes[1]
 
     short_service = {"url": "http://127.0.0.1:8900", "info": {"base_request": {"prompt": "hi there"}}}
     short_probes = absolute.select_compile_probes({"operation": "generate"}, {}, short_service)
-    assert len(short_probes) == 1
+    assert len(short_probes) == 2
+    assert short_probes[0] == short_probes[1]
 
 
 def test_compile_probe_timeout_aborts_within_budget_and_falls_back_to_eager(tmp_path, monkeypatch):
@@ -2549,14 +2551,16 @@ def test_pass7_streaming_whitespace_del_sha_and_observation_overflow(tmp_path):
         light = run.ledger_records(deadline=time.monotonic() + 2.0, strict_deadline=True)[0]
         assert light["_request_sha"] == expected
 
-    # 3. Overflowed trtmc_observation sets _overflow_fields and drops partial observation so work comparability fails closed.
+    # 3. Overflowed trtmc_observation preserves valid timing, extracts small work fields, and marks truncation.
     big = "m" * 730_000
     obs_body = {"trtmc_timing": {"model_call_ms": 19.75}, "id": "ri", "trtmc_observation": {"output_tokens": 9, "text": big}, "usage": {"prompt_tokens": 4}}
     raw.write_text(json.dumps({"metadata": {"benchmark_phase": "profiling"}, "status": 200, "payload": {"prompt": "hi"}, "responses": [{"text": json.dumps(obs_body)}]}) + "\n")
     light = run.ledger_records(deadline=time.monotonic() + 2.0, strict_deadline=True)[0]
-    assert "responses" in (light.get("_overflow_fields") or [])
+    assert "responses" not in (light.get("_overflow_fields") or [])
     resp_obj = json.loads(light["responses"][0]["text"])
-    assert "trtmc_observation" not in resp_obj
+    assert resp_obj["_observation_truncated"] is True
+    assert resp_obj["trtmc_timing"]["model_call_ms"] == 19.75
+    assert resp_obj["trtmc_observation"] == {"output_tokens": 9}
 
     # 4. media_type and image/video controls survive streaming >256 keys without false unstated_defaults.
     controls = {"num_steps": 28, "guidance_scale": 7.5, "width": 1024, "height": 768, "media_type": "video"}
@@ -3314,3 +3318,250 @@ def test_pass9_client_diagnostic_fifos_fail_fast(tmp_path):
                 env, out, [], command_prefix=[sys.executable, "-c", "print('ok')"], timeout_s=0.5,
             )
         assert (time.monotonic() - t0) < 0.2
+
+
+def test_pr_t1_large_segmentation_mask_preserves_valid_timing_and_work(tmp_path):
+    """PR-T1 P1-1: Valid >512 KiB segmentation masks keep valid HTTP 200 timings and fixed-work comparability."""
+    from trtmc_aiperf_qual import judge
+
+    mask_rows = [0] * (640 * 480)
+    cand_dir, ref_dir = tmp_path / "cand", tmp_path / "ref"
+    cand_dir.mkdir()
+    ref_dir.mkdir()
+    for d, ms in ((cand_dir, 11.5), (ref_dir, 22.0)):
+        body = {
+            "trtmc_timing": {"model_call_ms": ms},
+            "request_id": f"req-{d.name}",
+            "trtmc_observation": {"mask": mask_rows, "width": 640, "height": 480},
+        }
+        row = {
+            "metadata": {"benchmark_phase": "profiling", "conversation_id": "0"},
+            "status": 200,
+            "payload": {"request": {"image_path": "img.png"}},
+            "responses": [{"text": json.dumps(body)}],
+        }
+        (d / aiperf_runner.RAW_EXPORT).write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    session = execution.Session(
+        out=tmp_path,
+        measurement={},
+        gpu_probe=lambda: 0.0,
+        work_evidence=lambda obs: judge.work_signature("segment", obs),
+        same_work=lambda a, b: judge.work_check({"work": [a]}, {"work": [b]}) is None,
+    )
+    for side, d in (("candidate", cand_dir), ("reference", ref_dir)):
+        run = aiperf_runner.AiperfRun(directory=d, exit_code=0, command=[])
+        meta = {
+            "name": "ade20k", "role": "both", "warmup": 0, "expected_requests": 1, "gpu_busy_percent": 0.0,
+            "identity": {"side": side, "operation": "segment", "mode": "eager"},
+        }
+        session.record(run, meta)
+    assert all(b["records"][0]["valid"] is True for b in session.batches)
+    assert session.batches[0]["records"][0]["model_call_ms"] == pytest.approx(11.5)
+    assert session.batches[1]["records"][0]["model_call_ms"] == pytest.approx(22.0)
+    assert all(b["records"][0]["work"] == () for b in session.batches)
+
+    # Variable-work generation whose observation is truncated without output_tokens still keeps timing valid
+    # while marking work unknown (None) instead of falling back to 0-token usage.
+    gen_dir = tmp_path / "gen"
+    gen_dir.mkdir()
+    gen_body = {
+        "trtmc_timing": {"model_call_ms": 14.0},
+        "request_id": "gen-1",
+        "trtmc_observation": {"text": "x" * 700_000},
+        "usage": {"completion_tokens": 0},
+    }
+    (gen_dir / aiperf_runner.RAW_EXPORT).write_text(
+        json.dumps({"metadata": {"benchmark_phase": "profiling", "conversation_id": "0"}, "status": 200,
+                    "payload": {"prompt": "hi"}, "responses": [{"text": json.dumps(gen_body)}]}) + "\n",
+        encoding="utf-8",
+    )
+    gen_session = execution.Session(
+        out=tmp_path / "gen_out",
+        measurement={},
+        gpu_probe=lambda: 0.0,
+        work_evidence=lambda obs: judge.work_signature("generate", obs),
+        same_work=lambda a, b: False,
+    )
+    gen_run = aiperf_runner.AiperfRun(directory=gen_dir, exit_code=0, command=[])
+    gen_session.record(
+        gen_run,
+        {"name": "mmlu", "role": "both", "warmup": 0, "expected_requests": 1, "gpu_busy_percent": 0.0,
+         "identity": {"side": "reference", "operation": "generate", "mode": "eager"}},
+    )
+    assert gen_session.batches[0]["records"][0]["valid"] is True
+    assert gen_session.batches[0]["records"][0]["work"] is None
+
+
+def test_pr_t1_snapshot_roundtrip_preserves_committed_eager_and_reset_clears_quarantine(tmp_path):
+    """PR-T1 P1-2 & P2-7: Snapshot reload keeps committed eager active; reset_ledger clears stale quarantine."""
+    ledger = tmp_path / "execution.jsonl"
+    session = execution.Session(out=tmp_path, measurement={}, gpu_probe=lambda: 0.0,
+                                work_evidence=lambda _obs: (), same_work=lambda _a, _b: True)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / aiperf_runner.RAW_EXPORT).write_text(
+        json.dumps({"metadata": {"benchmark_phase": "profiling", "conversation_id": "0"}, "status": 200,
+                    "payload": {"prompt": "hi"},
+                    "responses": [{"text": json.dumps({"trtmc_timing": {"model_call_ms": 5.0}, "trtmc_observation": {}})}]}) + "\n",
+        encoding="utf-8",
+    )
+    run = aiperf_runner.AiperfRun(directory=run_dir, exit_code=0, command=[])
+    meta = {"name": "suite", "role": "both", "warmup": 0, "expected_requests": 1, "gpu_busy_percent": 0.0,
+            "identity": {"side": "reference", "operation": "encode", "mode": "compile"}}
+
+    with execution.session(session):
+        tok1, _aid1 = execution.begin_attempt()
+        try:
+            start = execution.checkpoint()
+            session.record(run, meta)
+            execution.supersede(start)
+        finally:
+            execution.end_attempt(tok1)
+
+        tok2, aid2 = execution.begin_attempt()
+        try:
+            eager_meta = {**meta, "identity": {**meta["identity"], "mode": "eager"}}
+            session.record(run, eager_meta)
+            execution.commit_attempt(aid2)
+        finally:
+            execution.end_attempt(tok2)
+
+    loaded = execution.read_batches(ledger)
+    assert loaded[0].get("superseded") is True
+    assert not loaded[1].get("superseded")
+
+    snapshot = tmp_path / "execution.rechecked.jsonl"
+    execution.write_batches_snapshot(snapshot, loaded)
+    reloaded = execution.read_batches(snapshot)
+    assert reloaded[0].get("superseded") is True
+    assert not reloaded[1].get("superseded")
+
+    # P2-7: Stale quarantine sidecar must not supersede fresh batch_id=0 after reset_ledger.
+    execution._quarantine_batches(ledger, [0])
+    assert execution._quarantine_path(ledger).is_file()
+    execution.reset_ledger(ledger)
+    assert not execution._quarantine_path(ledger).is_file()
+
+
+def test_pr_t1_fstat_failure_does_not_truncate_and_keyboard_interrupt_in_rollback_terminates(tmp_path, monkeypatch):
+    """PR-T1 P1-3 & P1-4: Failed initial fstat preserves existing ledger; KeyboardInterrupt in rollback exits loop."""
+    ledger = tmp_path / "execution.jsonl"
+    original = '{"batch_id": 0, "records": []}\n'
+    ledger.write_text(original, encoding="utf-8")
+
+    real_fstat = os.fstat
+    calls = {"n": 0}
+
+    def _fail_first_fstat(fd):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError(errno.EIO, "transient fstat failure")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", _fail_first_fstat)
+    with pytest.raises(OSError, match="transient fstat failure"):
+        execution._append_line_bounded(ledger, b'{"batch_id": 1}\n', deadline=time.monotonic() + 1.0)
+    monkeypatch.setattr(os, "fstat", real_fstat)
+    assert ledger.read_text(encoding="utf-8") == original
+
+    # P1-4: KeyboardInterrupt during _rollback_to_start retries once, truncates back, and raises without looping.
+    real_write = os.write
+    real_ftruncate = os.ftruncate
+    state = {"wrote": False, "trunc_calls": 0}
+
+    def _partial_write(fd, data):
+        if not state["wrote"]:
+            state["wrote"] = True
+            return real_write(fd, bytes(data)[:5])
+        raise KeyboardInterrupt("cancel mid-write")
+
+    def _interrupt_first_truncate(fd, size):
+        state["trunc_calls"] += 1
+        if state["trunc_calls"] == 1:
+            raise KeyboardInterrupt("cancel during rollback")
+        return real_ftruncate(fd, size)
+
+    monkeypatch.setattr(os, "write", _partial_write)
+    monkeypatch.setattr(os, "ftruncate", _interrupt_first_truncate)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            execution._append_line_bounded(ledger, b'{"batch_id": 2, "records": []}\n', deadline=time.monotonic() + 1.0)
+    finally:
+        cancel.EVENT.clear()
+    assert state["trunc_calls"] == 2
+    assert ledger.read_text(encoding="utf-8") == original
+
+
+def test_pr_t1_singleton_probe_executes_two_http_requests_and_empty_selection_fails(tmp_path):
+    """PR-T1 P1-5: Singleton smoke/metric/plugin workloads execute 2 actual HTTP probes; empty selections fail."""
+    hits: list[str] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            hits.append(self.path)
+            payload = json.dumps({"trtmc_timing": {"model_call_ms": 1.0, "compiled_graphs": 1, "graph_breaks": 0}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        service = {"url": url}
+        model = {"operation": "encode", "absolute": [{"suite": "s", "metric": "m"}]}
+        plans = {"s": [{"request": {"prompt": "only smoke problem"}}]}
+        summary = absolute._prepare_and_run_compile_probe(
+            Environment({"compile_probe_timeout_s": 5.0}),
+            service,
+            model,
+            lambda: absolute.select_compile_probes(model, plans, service),
+            out=tmp_path,
+        )
+        assert summary is not None
+        assert summary["samples_completed"] == 2
+        assert len(hits) == 2
+
+        # Empty selection must fail fast instead of silently skipping compile probing.
+        with pytest.raises(absolute.CompileBudgetError, match="no executable probe"):
+            absolute._prepare_and_run_compile_probe(
+                Environment({"compile_probe_timeout_s": 5.0}),
+                service,
+                {"operation": "encode"},
+                lambda: [],
+                out=tmp_path / "empty",
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_pr_t1_busy_first_shard_does_not_starve_error_in_second_shard(tmp_path):
+    """PR-T1 P1-6: Continuously growing shard 1 cannot starve HTTP 500 detection in shard 2."""
+    raw_dir = tmp_path / "raw_records"
+    raw_dir.mkdir()
+    shard1 = raw_dir / "shard_00.jsonl"
+    shard2 = raw_dir / "shard_01.jsonl"
+    big_200 = json.dumps({"status": 200, "metadata": {"x_request_id": "ok"}, "payload": {"pad": "x" * 200_000}}) + "\n"
+    shard1.write_text(big_200 * 30, encoding="utf-8")
+    shard2.write_text(json.dumps({"status": 500, "error": "boom", "metadata": {"x_request_id": "bad"}}) + "\n", encoding="utf-8")
+
+    monitor = absolute.make_compile_fail_fast({"urls": [], "pids": []}, tmp_path, request_timeout_s=5.0)
+    reason = None
+    for _ in range(3):
+        with open(shard1, "a", encoding="utf-8") as handle:
+            handle.write(big_200 * 5)
+        reason = monitor()
+        if reason is not None:
+            break
+    assert reason is not None
+    assert "500" in reason
