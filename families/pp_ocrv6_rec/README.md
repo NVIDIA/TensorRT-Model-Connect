@@ -17,3 +17,21 @@ The manifest checks two generated text-line fixtures through the public SDK
 against Transformers 5.20.2, requiring exact recognized text and character IDs.
 Native tests cover BGR normalization, right padding, float validation and CTC
 blank/duplicate handling, including repeated and Unicode characters.
+
+## Quantization
+
+FP8 and NVFP4 are not used; the build accepts only FP32 and rejects
+quantization. This was not measured on GPU for this family. The FP8 recipes in
+this repository run on an fp16 graph, so an fp16 build would come first.
+
+- The checkpoint has 19.2M weights (about 77 MB in fp32, about 10 microseconds
+  to read at about 8 TB/s), so the engine is not bound by weight reads.
+- One 48 x 320 text line takes about 5.7 GMAC. 94% of it (5.3 GMAC) is in the
+  1 x 1 convolutions of the PP-LCNetV4 backbone (256 to 1536 channels), but
+  they run on small feature maps of 3 x 80 to 12 x 80 positions: as GEMMs they
+  have only 240 to 960 rows, for example 480 x 512 x 1024. The CTC head
+  (192 to 18710 classes over 40 time steps) adds 0.14 GMAC. At this size the
+  engine time is set by the number of layers and kernel launches, not by the
+  math that FP8 would speed up.
+- NVFP4: TensorRT has no FP4 convolution, which covers almost all of the
+  compute; the only large linear layer is the CTC head.
