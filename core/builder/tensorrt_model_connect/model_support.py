@@ -9,7 +9,7 @@ import importlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -25,6 +25,7 @@ class ModelMetadata:
     config: dict[str, Any]
     model_index: dict[str, Any]
     files: tuple[str, ...] = ()
+    _supplemental_modular_index: Path | None = None
 
     @property
     def model_type(self) -> str:
@@ -182,20 +183,34 @@ def _read_object(path: Path) -> dict[str, Any]:
 
 
 def load_model_metadata(model_dir: str | Path) -> ModelMetadata:
-    """Read the standard Hugging Face identity files from a local snapshot."""
+    """Read standard metadata and identify a supplemental modular index for resolution."""
 
     root = Path(model_dir)
     config = _read_object(root / "config.json")
     index_path = root / "model_index.json"
+    configured = ModelMetadata(config=config, model_index={})
+    has_config_identity = bool(_key(configured.model_type)) or any(
+        _key(name) for name in configured.architectures
+    )
+    supplemental_index = None
     if not index_path.exists():
-        index_path = root / "modular_model_index.json"
+        modular_index = root / "modular_model_index.json"
+        if not has_config_identity:
+            index_path = modular_index
+        elif modular_index.is_file():
+            supplemental_index = modular_index.absolute()
     model_index = _read_object(index_path)
     files = tuple(
         sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
     )
     if not files:
         raise ValueError(f"model snapshot is empty: {root}")
-    return ModelMetadata(config=config, model_index=model_index, files=files)
+    return ModelMetadata(
+        config=config,
+        model_index=model_index,
+        files=files,
+        _supplemental_modular_index=supplemental_index,
+    )
 
 
 def resolve_model(model: str, revision: str | None = None) -> Path:
@@ -247,6 +262,20 @@ def _describe_family(family: Path, metadata: ModelMetadata) -> FamilySupport | N
     return support
 
 
+def _matching_families(
+    directories: list[Path], metadata: ModelMetadata
+) -> list[tuple[str, FamilySupport]]:
+    return [
+        (family.name, support)
+        for family in directories
+        if (support := _describe_family(family, metadata)) is not None
+    ]
+
+
+def _with_modular_index(metadata: ModelMetadata, index: Path) -> ModelMetadata:
+    return replace(metadata, model_index=_read_object(index), _supplemental_modular_index=None)
+
+
 def resolve_family(
     metadata: ModelMetadata, requested_family: str | None = None
 ) -> tuple[str, FamilySupport]:
@@ -259,13 +288,13 @@ def resolve_family(
                 "family must be a lowercase identifier containing only letters, digits, "
                 "and underscores"
             )
-        selected = next(
-            (family for family in directories if family.name == requested_family), None
-        )
+        selected = next((family for family in directories if family.name == requested_family), None)
         if selected is None:
             raise FamilyResolutionError(
                 f"unknown family {requested_family!r}; omit --family to discover compatible families"
             )
+        if metadata._supplemental_modular_index is not None:
+            metadata = _with_modular_index(metadata, metadata._supplemental_modular_index)
         support = _describe_family(selected, metadata)
         if support is None:
             raise FamilyResolutionError(
@@ -274,11 +303,17 @@ def resolve_family(
             )
         return requested_family, support
 
-    matches: list[tuple[str, FamilySupport]] = []
-    for family in directories:
-        support = _describe_family(family, metadata)
-        if support is not None:
-            matches.append((family.name, support))
+    matches = _matching_families(directories, metadata)
+    if metadata._supplemental_modular_index is not None:
+        # A match based only on files must not hide a modular family match.
+        config_metadata = replace(metadata, files=())
+        matched_names = {name for name, _ in matches}
+        config_matches = _matching_families(
+            [family for family in directories if family.name in matched_names], config_metadata
+        )
+        if not config_matches:
+            metadata = _with_modular_index(metadata, metadata._supplemental_modular_index)
+            matches = _matching_families(directories, metadata)
 
     if not matches:
         identity = metadata.model_type or metadata.pipeline_class or "unknown"
