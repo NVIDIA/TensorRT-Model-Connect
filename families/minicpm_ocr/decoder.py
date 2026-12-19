@@ -104,17 +104,20 @@ class _Builder:
     def projection(self, name: str, out_width: int, in_width: int) -> np.ndarray:
         return np.ascontiguousarray(self.weight(name, (out_width, in_width)).T)
 
+    def project(self, x, name: str, out_width: int, in_width: int):
+        """The linear layer of checkpoint module ``name`` (FP8 when the build quantizes it)."""
+        return self.g.linear(x, self.projection(f"{name}.weight", out_width, in_width), name=name)
+
     def centred_norm(self, x, name: str, width: int):
         # Qwen3_5RMSNorm: norm in FP32, scale by (1 + w), cast back.
         return self.g.rms_norm(x, 1.0 + self.weight(name, (width,)), self.t.rms_norm_eps)
 
     def mlp(self, x, prefix: str):
         t, g = self.t, self.g
-        gate = g.linear(x, self.projection(f"{prefix}.mlp.gate_proj.weight", t.intermediate_size, t.hidden_size))
-        up = g.linear(x, self.projection(f"{prefix}.mlp.up_proj.weight", t.intermediate_size, t.hidden_size))
+        gate = self.project(x, f"{prefix}.mlp.gate_proj", t.intermediate_size, t.hidden_size)
+        up = self.project(x, f"{prefix}.mlp.up_proj", t.intermediate_size, t.hidden_size)
         hidden = g.mul(g.silu(gate), up)
-        return g.linear(hidden, self.projection(f"{prefix}.mlp.down_proj.weight", t.hidden_size,
-                                                t.intermediate_size))
+        return self.project(hidden, f"{prefix}.mlp.down_proj", t.hidden_size, t.intermediate_size)
 
     def softplus(self, x):
         """F.softplus (beta 1, threshold 20) in FP32 with an accurate log1p."""
@@ -135,10 +138,10 @@ class _Builder:
         g, t = self.g, self.t
         p = f"{prefix}.linear_attn"
         heads, key_dim, value_dim = t.linear_value_heads, t.linear_key_dim, t.linear_value_dim
-        qkv = g.linear(x, self.projection(f"{p}.in_proj_qkv.weight", self.conv_dim, t.hidden_size))
-        z = g.linear(x, self.projection(f"{p}.in_proj_z.weight", self.value_dim, t.hidden_size))
-        b = g.linear(x, self.projection(f"{p}.in_proj_b.weight", heads, t.hidden_size))
-        a = g.linear(x, self.projection(f"{p}.in_proj_a.weight", heads, t.hidden_size))
+        qkv = self.project(x, f"{p}.in_proj_qkv", self.conv_dim, t.hidden_size)
+        z = self.project(x, f"{p}.in_proj_z", self.value_dim, t.hidden_size)
+        b = self.project(x, f"{p}.in_proj_b", heads, t.hidden_size)
+        a = self.project(x, f"{p}.in_proj_a", heads, t.hidden_size)
 
         # Depthwise causal conv over [previous kernel - 1 inputs, current input], then SiLU.
         kernel = t.linear_conv_kernel
@@ -191,18 +194,17 @@ class _Builder:
         normed = g.mul(normed, g.constant(norm_w.reshape(1, value_dim), g.np_work))
         gate = g.silu32(g.reshape(z, (heads, value_dim)))
         gated = g.to_work(g.mul(g.fp32(normed), gate))
-        out = g.linear(g.reshape(gated, (1, self.value_dim)),
-                       self.projection(f"{p}.out_proj.weight", t.hidden_size, self.value_dim))
+        out = self.project(g.reshape(gated, (1, self.value_dim)), f"{p}.out_proj", t.hidden_size, self.value_dim)
         return out, present_conv, state
 
     def delta_net_dynamic(self, x, conv_state, ssm_state, prefix: str, max_chunk: int):
         g, t = self.g, self.t
         p = f"{prefix}.linear_attn"
         heads, key_heads, head_dim = t.linear_value_heads, t.linear_key_heads, t.linear_value_dim
-        qkv = g.linear(x, self.projection(f"{p}.in_proj_qkv.weight", self.conv_dim, t.hidden_size))
-        z = g.linear(x, self.projection(f"{p}.in_proj_z.weight", self.value_dim, t.hidden_size))
-        b = g.linear(x, self.projection(f"{p}.in_proj_b.weight", heads, t.hidden_size))
-        a = g.linear(x, self.projection(f"{p}.in_proj_a.weight", heads, t.hidden_size))
+        qkv = self.project(x, f"{p}.in_proj_qkv", self.conv_dim, t.hidden_size)
+        z = self.project(x, f"{p}.in_proj_z", self.value_dim, t.hidden_size)
+        b = self.project(x, f"{p}.in_proj_b", heads, t.hidden_size)
+        a = self.project(x, f"{p}.in_proj_a", heads, t.hidden_size)
 
         kernel = t.linear_conv_kernel
         conv_w = g.constant(
@@ -238,7 +240,7 @@ class _Builder:
             max_tokens=max_chunk,
             eps=t.rms_norm_eps,
         )
-        out = g.linear(gated, self.projection(f"{p}.out_proj.weight", t.hidden_size, self.value_dim))
+        out = self.project(gated, f"{p}.out_proj", t.hidden_size, self.value_dim)
         return out, present_conv, present_ssm
 
     def attention(self, x, cache_k, cache_v, mask, position, cos, sin, prefix: str):
@@ -248,10 +250,13 @@ class _Builder:
         q_proj = self.projection(f"{p}.q_proj.weight", 2 * heads * head_dim, t.hidden_size)
         # The q projection interleaves per head: [query (head_dim), gate (head_dim)].
         columns = np.arange(2 * heads * head_dim).reshape(heads, 2 * head_dim)
-        query = g.linear(x, np.ascontiguousarray(q_proj[:, columns[:, :head_dim].reshape(-1)]))
-        gate = g.linear(x, np.ascontiguousarray(q_proj[:, columns[:, head_dim:].reshape(-1)]))
-        key = g.linear(x, self.projection(f"{p}.k_proj.weight", self.kv_dim, t.hidden_size))
-        value = g.linear(x, self.projection(f"{p}.v_proj.weight", self.kv_dim, t.hidden_size))
+        # Both halves read the same input, so they share the input scale of q_proj.
+        query = g.linear(x, np.ascontiguousarray(q_proj[:, columns[:, :head_dim].reshape(-1)]),
+                         name=f"{p}.q_proj")
+        gate = g.linear(x, np.ascontiguousarray(q_proj[:, columns[:, head_dim:].reshape(-1)]),
+                        name=f"{p}.q_proj")
+        key = self.project(x, f"{p}.k_proj", self.kv_dim, t.hidden_size)
+        value = self.project(x, f"{p}.v_proj", self.kv_dim, t.hidden_size)
 
         def norm_heads(tensor, count, name):
             rows = g.reshape(tensor, (1, count, head_dim))
@@ -279,7 +284,7 @@ class _Builder:
         context = g.grouped_query_attention(g.reshape(q, (heads, head_dim)), heads_first(keys), heads_first(values),
                                             g.reshape(mask, (window,)), scale=head_dim ** -0.5)
         gated = g.mul(context, g.activation(gate, trt.ActivationType.SIGMOID))
-        out = g.linear(gated, self.projection(f"{p}.o_proj.weight", t.hidden_size, heads * head_dim))
+        out = self.project(gated, f"{p}.o_proj", t.hidden_size, heads * head_dim)
         return out, k_row, v_row
 
     def attention_dynamic(
@@ -290,10 +295,13 @@ class _Builder:
         heads, kv_heads, head_dim = t.num_heads, t.num_kv_heads, t.head_dim
         q_proj = self.projection(f"{p}.q_proj.weight", 2 * heads * head_dim, t.hidden_size)
         columns = np.arange(2 * heads * head_dim).reshape(heads, 2 * head_dim)
-        query = g.linear(x, np.ascontiguousarray(q_proj[:, columns[:, :head_dim].reshape(-1)]))
-        gate = g.linear(x, np.ascontiguousarray(q_proj[:, columns[:, head_dim:].reshape(-1)]))
-        key = g.linear(x, self.projection(f"{p}.k_proj.weight", self.kv_dim, t.hidden_size))
-        value = g.linear(x, self.projection(f"{p}.v_proj.weight", self.kv_dim, t.hidden_size))
+        # Both halves read the same input, so they share the input scale of q_proj.
+        query = g.linear(x, np.ascontiguousarray(q_proj[:, columns[:, :head_dim].reshape(-1)]),
+                         name=f"{p}.q_proj")
+        gate = g.linear(x, np.ascontiguousarray(q_proj[:, columns[:, head_dim:].reshape(-1)]),
+                        name=f"{p}.q_proj")
+        key = self.project(x, f"{p}.k_proj", self.kv_dim, t.hidden_size)
+        value = self.project(x, f"{p}.v_proj", self.kv_dim, t.hidden_size)
 
         pos_2d = g.reshape(position, (1, -1))
 
@@ -353,7 +361,7 @@ class _Builder:
         ctx = g.transpose(ctx_4d, (0, 2, 1, 3))
         ctx = g.reshape(ctx, (-1, heads * head_dim))
         gated = g.mul(ctx, g.activation(gate, trt.ActivationType.SIGMOID))
-        out = g.linear(gated, self.projection(f"{p}.o_proj.weight", t.hidden_size, heads * head_dim))
+        out = self.project(gated, f"{p}.o_proj", t.hidden_size, heads * head_dim)
         return out, cache_k_out, cache_v_out
 
 
@@ -364,6 +372,7 @@ def _build_dynamic_decoder_engine(
     capacity: int,
     max_chunk: int,
     verbose: bool,
+    quant=None,
 ) -> bytes:
     t = config.text
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -375,7 +384,10 @@ def _build_dynamic_decoder_engine(
         build_config.clear_flag(trt.BuilderFlag.TF32)
     else:
         build_config.set_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, trt.float16 if precision == "fp16" else trt.float32)
+    if quant is not None:
+        # Keep layer names and kernels in the plan, so that the FP8 GEMMs can be checked.
+        build_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    g = Graph(network, trt.float16 if precision == "fp16" else trt.float32, quant)
     b = _Builder(g, checkpoint, config, capacity)
 
     token = network.add_input("token_id", trt.int32, (-1,))
@@ -484,13 +496,14 @@ def build_decoder_engine(
     verbose: bool,
     *,
     max_chunk: int | None | object = _UNSET,
+    quant=None,
 ) -> bytes:
     resolved_max_chunk = (
         dynamic_decoder_max_chunk(config, capacity) if max_chunk is _UNSET else max_chunk
     )
     if resolved_max_chunk is not None:
         return _build_dynamic_decoder_engine(
-            checkpoint, config, precision, capacity, int(resolved_max_chunk), verbose
+            checkpoint, config, precision, capacity, int(resolved_max_chunk), verbose, quant
         )
     t = config.text
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -504,7 +517,10 @@ def build_decoder_engine(
         # FP32 matrix products only ever multiply FP16 values cast to FP32 (exact in TF32); the recurrence uses
         # elementwise products and sums, which TF32 does not touch.
         build_config.set_flag(trt.BuilderFlag.TF32)
-    g = Graph(network, trt.float16 if precision == "fp16" else trt.float32)
+    if quant is not None:
+        # Keep layer names and kernels in the plan, so that the FP8 GEMMs can be checked.
+        build_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    g = Graph(network, trt.float16 if precision == "fp16" else trt.float32, quant)
     b = _Builder(g, checkpoint, config, capacity)
 
     token = network.add_input("token_id", trt.int32, (1,))

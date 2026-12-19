@@ -90,8 +90,11 @@ def build(request, writer) -> None:
         raise ValueError(f"{FAMILY} runs on one GPU without tensor or context parallelism")
     if request.max_batch_size != 1:
         raise ValueError(f"{FAMILY} supports max_batch_size 1 only")
-    if request.quantization is not None:
-        raise ValueError(f"{FAMILY} does not support quantization")
+    quantization = str(request.quantization or "none").lower()
+    if quantization not in {"none", "fp8"}:
+        raise ValueError(f"{FAMILY} quantization must be none or fp8, not {request.quantization!r}")
+    if quantization != "none" and precision != "fp16":
+        raise ValueError(f"{FAMILY} builds FP8 quantization with fp16 precision only")
     if request.fp32_layers:
         raise ValueError(f"{FAMILY} does not support fp32_layers")
     if request.image_height is not None or request.image_width is not None:
@@ -114,13 +117,19 @@ def build(request, writer) -> None:
     tokenizer = tokenizer_bytes(model_dir)
     checkpoint = Checkpoint(model_dir)
     verbose = bool(request.verbose)
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        norm = checkpoint.tensor("model.language_model.norm.weight", (config.text.hidden_size,))
+        quant = decoder_quantization(config.text, norm, quantization)
 
     writer.set_header(family="minicpm_ocr", task=request.task, backend=request.backend)
     writer.add_bytes("vision.plan", build_vision_engine(checkpoint, config, precision, MAX_PIECE_PATCHES, verbose))
     max_chunk = dynamic_decoder_max_chunk(config, capacity)
     writer.add_bytes(
         "decoder.plan",
-        build_decoder_engine(checkpoint, config, precision, capacity, verbose, max_chunk=max_chunk),
+        build_decoder_engine(checkpoint, config, precision, capacity, verbose, max_chunk=max_chunk, quant=quant),
     )
     text = config.text
     key_dim = text.linear_key_heads * text.linear_key_dim
