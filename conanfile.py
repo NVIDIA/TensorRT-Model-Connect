@@ -64,7 +64,7 @@ def _package_families(source: Path, package: Path) -> None:
 
 class TensorRTModelConnectConan(ConanFile):
     name = "tensorrt-model-connect"
-    version = "0.1.0"
+    version = "0.1.1"
     package_type = "application"
 
     settings = "os", "compiler", "build_type", "arch"
