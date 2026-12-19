@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+
 from tools.e2e_evidence import evidence_stage, record_evidence
 from families.flux.tests.reporting import (
     native_snapshot,
@@ -17,13 +19,14 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 import pytest
 import numpy as np
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "flux"
-TASKS = frozenset({"image_generation", "image_generation_batch"})
+TASKS = frozenset({"text_to_image", "batch_text_to_image"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -155,9 +158,35 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
-def _runtime(manifest: dict) -> tuple[Path, Path]:
-    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
-    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
+def _runtime(manifest: dict) -> tuple[Path, Path, dict[str, Path]]:
+    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT").resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    configured = (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK)
+
+    def locate(name: str) -> Path:
+        if configured:
+            return native_build / name
+        for root in (runtime_root, native_build):
+            path = root / name
+            if path.is_file() and os.access(path, os.X_OK):
+                return path
+        return runtime_root / name
+
+    consumers = {lang: locate(f"test_flux_sdk_{lang}") for lang in ("c", "cpp")}
+    targets = [path.name for path in consumers.values()]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        path = Path(explicit)
+        if not path.is_file() and "/" not in explicit:
+            path = Path(shutil.which(explicit) or explicit)
+        binary = path.resolve()
+        assert binary.is_file() and os.access(binary, os.X_OK), f"missing executable: {binary}"
+    else:
+        binary = locate("trtmc")
+        targets.append("trtmc")
+    if configured:
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1800)
+    for path in (binary, *consumers.values()):
+        assert path.is_file() and os.access(path, os.X_OK), f"missing executable: {path}"
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
     import torch
@@ -167,7 +196,7 @@ def _runtime(manifest: dict) -> tuple[Path, Path]:
     assert torch.cuda.device_count() >= required_gpus, (
         f"selected {FAMILY} E2E requires {required_gpus} GPUs, found {torch.cuda.device_count()}"
     )
-    return (binary, runtime_root)
+    return binary, runtime_root, consumers
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -191,6 +220,27 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
     )
 
 
+def _run_process(
+    invocation: list[str], runtime_root: Path, ranks: int, timeout: int, rendezvous_root: Path,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(runtime_root), env.get("LD_LIBRARY_PATH"))))
+    with ExitStack() as resources:
+        if ranks > 1:
+            directory = resources.enter_context(
+                tempfile.TemporaryDirectory(prefix="flux-rendezvous-", dir=rendezvous_root)
+            )
+            mpirun = shutil.which("mpirun")
+            assert mpirun, "selected multi-GPU E2E requires mpirun"
+            env["TRTMC_NCCL_RENDEZVOUS"] = str(Path(directory) / "group.id")
+            prefix = [mpirun, "--tag-output", "-np", str(ranks)]
+            for name in ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "TRTMC_NCCL_RENDEZVOUS"):
+                if name in env:
+                    prefix.extend(["-x", name])
+            invocation = prefix + invocation
+        return subprocess.run(invocation, check=True, capture_output=True, text=True, env=env, timeout=timeout)
+
+
 def _run_json(
     binary: Path,
     runtime_root: Path,
@@ -209,32 +259,8 @@ def _run_json(
         *arguments,
     ]
     parallel_size = _parallel_size(manifest)
-    env = os.environ.copy()
-    if parallel_size > 1:
-        mpirun = shutil.which("mpirun")
-        assert mpirun, "selected multi-GPU E2E requires mpirun"
-        env["TRTMC_NCCL_RENDEZVOUS"] = str(bundle.with_suffix(".nccl-rendezvous"))
-        invocation = [
-            mpirun,
-            "--tag-output",
-            "-x",
-            "LD_LIBRARY_PATH",
-            "-x",
-            "TRTMC_NCCL_RENDEZVOUS",
-            "-np",
-            str(parallel_size),
-            *invocation,
-        ]
-    env["LD_LIBRARY_PATH"] = ":".join(
-        (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
-    )
-    completed = subprocess.run(
-        invocation,
-        check=True,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=int(case.get("runtime_timeout_s", 3600)),
+    completed = _run_process(
+        invocation, runtime_root, parallel_size, int(case.get("runtime_timeout_s", 3600)), bundle.parent
     )
     record_evidence("commands", {"argv": getattr(completed, "args", None)})
     record_evidence(
@@ -278,7 +304,9 @@ def _asset(raw: str) -> Path:
 
 def _case_text(case: dict) -> str:
     inputs = case.get("inputs") or {}
-    value = str(case.get("prompt") or case.get("test_prompt") or inputs.get("prompt") or "")
+    batch = inputs.get("batch_prompts", [])
+    value = str(case.get("prompt") or case.get("test_prompt") or inputs.get("prompt") or
+                (batch[0] if batch else ""))
     assert value, f"selected {FAMILY} E2E requires a direct prompt"
     return value
 
@@ -330,7 +358,7 @@ def _native(
     initial_latents: np.ndarray | None,
 ):
     task = manifest["task"]
-    if task == "image_generation":
+    if task == "text_to_image":
         frames = int(manifest["video_num_frames"]) if "video_num_frames" in manifest else 1
         is_video = frames > 1 or "video" in str(case.get("test_type", ""))
         command = "generate-video" if is_video else "generate-image"
@@ -363,7 +391,7 @@ def _native(
         payload["artifact"] = str(output)
         record_native_preview(output)
         return payload
-    if task == "image_generation_batch":
+    if task == "batch_text_to_image":
         inputs = case["inputs"]
         prompts = [str(prompt) for prompt in inputs["batch_prompts"]]
         seeds = [int(seed) for seed in inputs["batch_seeds"]]
@@ -429,7 +457,7 @@ def _official_reference(
         load_options["low_cpu_mem_usage"] = True
     pipeline = pipeline_class.from_pretrained(model_dir, **load_options)
     pipeline.enable_sequential_cpu_offload()
-    if task == "image_generation_batch":
+    if task == "batch_text_to_image":
         prompts = [str(prompt) for prompt in case["inputs"]["batch_prompts"]]
         generator = [
             torch.Generator(device="cuda").manual_seed(int(seed))
@@ -455,7 +483,7 @@ def _official_reference(
         "width": int(manifest["image_width"]),
         "num_inference_steps": int(case["num_inference_steps"]),
     }
-    if task == "image_generation_batch":
+    if task == "batch_text_to_image":
         kwargs["generator"] = generator
     else:
         kwargs["latents"] = reference_latents
@@ -542,7 +570,7 @@ def _assert_contract(actual, expected, manifest: dict, case: dict, thresholds: d
     expected_images = expected["images"]
     assert expected_images
     expected_count = int(case.get("inputs", {}).get("expected_batch_size", 1))
-    if manifest["task"] == "image_generation_batch":
+    if manifest["task"] == "batch_text_to_image":
         assert len(actual_images) == len(expected_images) == expected_count
         pairwise_mae = min(
             float(np.mean(np.abs(actual_images[left] - actual_images[right])))
@@ -601,6 +629,93 @@ def test_semantic_artifacts_are_paired(monkeypatch, tmp_path: Path) -> None:
     }
 
 
+def _verify_public_clients(
+    consumers: dict[str, Path], runtime_root: Path, bundle: Path, manifest: dict,
+    case: dict, actual: dict, tmp_path: Path,
+) -> None:
+    from PIL import Image
+
+    batch = manifest["task"] == "batch_text_to_image"
+    if batch:
+        inputs = case["inputs"]
+        items = [
+            {"prompt": str(prompt), "seed": int(seed)}
+            for prompt, seed in zip(inputs["batch_prompts"], inputs["batch_seeds"], strict=True)
+        ]
+        paths = [Path(actual["artifact"]) / f"{i}.png" for i in range(len(items))]
+    else:
+        items = [{"prompt": _case_text(case), "seed": int(case["seed"])}]
+        paths = [Path(actual["artifact"])]
+    height, width = int(manifest["image_height"]), int(manifest["image_width"])
+    fixture = {
+        "batch": batch, "batch_available": int(manifest.get("max_batch_size", 1)) > 1, "items": items,
+        "height": height, "width": width, "steps": int(case["num_inference_steps"]),
+    }
+    for name in ("guidance_scale", "cfg_scale"):
+        if name in case:
+            fixture[name] = float(case[name])
+    if case.get("negative_prompt"):
+        fixture["negative_prompt"] = case["negative_prompt"]
+    if not batch:
+        fixture["latents"] = str(tmp_path / "initial-latents.raw")
+    fixture_path = tmp_path / "sdk-input.json"
+    fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+    ranks = _parallel_size(manifest)
+    receipts = []
+    outputs = []
+    shape = (len(items), height, width, 3)
+    for language in ("c", "cpp"):
+        output = tmp_path / f"sdk-{language}.f32"
+        if language == "cpp":
+            command = [str(consumers[language]), str(bundle), str(runtime_root), str(fixture_path), str(output)]
+        else:
+            command = [
+                str(consumers[language]), str(bundle), str(runtime_root), str(output),
+                str(height), str(width), str(fixture["steps"]), str(int(batch)),
+                fixture.get("latents", ""), str(fixture.get("guidance_scale", "")),
+                str(fixture.get("cfg_scale", "")), fixture.get("negative_prompt", ""),
+            ]
+            for item in items:
+                command.extend([str(item["seed"]), item["prompt"]])
+        completed = _run_process(
+            command, runtime_root, ranks, int(case.get("runtime_timeout_s", 3600)), tmp_path
+        )
+        seen = set()
+        for line in completed.stdout.splitlines():
+            start = line.find("{")
+            if start < 0:
+                continue
+            try:
+                data = json.loads(line[start:])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(data, dict) or "flux_sdk" not in data:
+                continue
+            rank = data["rank"]
+            if ranks > 1:
+                tag = MPIRUN_TAG.match(line)
+                assert tag and int(tag.group("rank")) == rank
+            assert 0 <= rank < ranks and rank not in seen
+            assert data == {"flux_sdk": language, "rank": rank, "worker": rank != 0, "items": len(items)}
+            receipts.append(data)
+            seen.add(rank)
+        assert seen == set(range(ranks)), f"missing FLUX SDK rank receipts: {completed.stdout[-1000:]}"
+        assert output.stat().st_size == len(items) * height * width * 3 * np.dtype(np.float32).itemsize
+        pixels = np.memmap(output, dtype=np.float32, mode="r", shape=shape)
+        for item, path in zip(pixels, paths, strict=True):
+            with Image.open(path) as image:
+                reference = np.asarray(image.convert("RGB"))
+            png_pixels = np.floor(item * np.float32(255) + np.float32(0.5)).astype(np.uint8)
+            np.testing.assert_array_equal(png_pixels, reference)
+        outputs.append(pixels)
+    np.testing.assert_array_equal(outputs[0].view(np.uint32), outputs[1].view(np.uint32))
+    record_evidence(
+        "public_sdk",
+        {"ranks": receipts, "shape": list(shape), "compared_float32_values": int(outputs[0].size),
+         "matched_cli_pngs": len(paths)},
+    )
+
+
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
@@ -613,12 +728,12 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             "hf_revision": manifest.get("hf_revision"),
         },
     )
-    binary, runtime_root = _runtime(manifest)
+    binary, runtime_root, consumers = _runtime(manifest)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
     initial_latents = (
-        None if manifest["task"] == "image_generation_batch" else _initial_latents(manifest, case)
+        None if manifest["task"] == "batch_text_to_image" else _initial_latents(manifest, case)
     )
     record_evidence(
         "inputs",
@@ -645,3 +760,5 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         _assert_contract(
             actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name))
         )
+    with evidence_stage("public_sdk"):
+        _verify_public_clients(consumers, runtime_root, bundle, manifest, case, actual, tmp_path)

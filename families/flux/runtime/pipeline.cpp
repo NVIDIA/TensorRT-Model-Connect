@@ -19,6 +19,7 @@
 #include "families/flux/runtime/flux_generation_plan.h"
 #include "families/flux/runtime/flux_rope_helpers.h"
 #include "families/flux/runtime/flux_text_helpers.h"
+#include "families/flux/runtime/geometry.h"
 #include "families/flux/runtime/gpu_matmul.h"
 
 #include <algorithm>
@@ -49,24 +50,25 @@ constexpr int32_t kFluxClipDim = 768;
 // CPU math helpers (standalone, not methods on a base class)
 // ---------------------------------------------------------------------------
 
-void cpu_matmul_bias(const float* A, const float* B, const float* bias, float* out, int32_t M,
-                     int32_t K, int32_t N) {
+void cpu_matmul_bias(FluxGpuMatmul& gpu, const float* A, const float* B, const float* bias,
+                     float* out, int32_t M, int32_t K, int32_t N) {
     // Offload to cuBLAS when the matmul is large enough to justify H2D/D2H.
     // Context embedder (512×15360×6144) and temb MLPs (1×6144×6144) hit this.
-    if (int64_t(M) * K * N > 100000) {
-        flux_gpu_matmul_bias(A, B, bias, out, M, K, N);
+    if (int64_t(M) * K > 100000 / N) {
+        gpu.bias(A, B, bias, out, M, K, N);
         return;
     }
     for (int32_t i = 0; i < M; ++i) {
         for (int32_t j = 0; j < N; ++j) {
             double acc = 0.0;
             for (int32_t k = 0; k < K; ++k) {
-                acc += static_cast<double>(A[i * K + k]) * static_cast<double>(B[k * N + j]);
+                acc += static_cast<double>(A[static_cast<std::size_t>(i) * K + k]) *
+                       static_cast<double>(B[static_cast<std::size_t>(k) * N + j]);
             }
             if (bias != nullptr) {
                 acc += static_cast<double>(bias[j]);
             }
-            out[i * N + j] = static_cast<float>(acc);
+            out[static_cast<std::size_t>(i) * N + j] = static_cast<float>(acc);
         }
     }
 }
@@ -388,7 +390,7 @@ make_flux_unpack_fn(bool is_flux2, int32_t z_dim, int32_t h_lat, int32_t w_lat,
 // Context embedder projection
 // ---------------------------------------------------------------------------
 
-void project_flux_encoder_hidden(const std::vector<float>& text_embeddings,
+void project_flux_encoder_hidden(FluxGpuMatmul& gpu, const std::vector<float>& text_embeddings,
                                  const std::vector<float>& ctx_embed_w,
                                  const std::vector<float>& ctx_embed_b, int32_t text_seq,
                                  int32_t t5_dim, int32_t dit_dim,
@@ -398,7 +400,7 @@ void project_flux_encoder_hidden(const std::vector<float>& text_embeddings,
         return;
     }
 
-    cpu_matmul_bias(text_embeddings.data(), ctx_embed_w.data(),
+    cpu_matmul_bias(gpu, text_embeddings.data(), ctx_embed_w.data(),
                     ctx_embed_b.empty() ? nullptr : ctx_embed_b.data(), encoder_hidden.data(),
                     text_seq, t5_dim, dit_dim);
     std::cerr << "[flux] Context embedder projection done\n";
@@ -423,8 +425,9 @@ void log_flux_dynamic_shift(const FlowMatchEulerState& scheduler) {
 // ---------------------------------------------------------------------------
 
 std::function<void(const std::vector<float>&, std::vector<float>&)>
-make_flux_hidden_embedder(const std::vector<float>& x_embed_w, const std::vector<float>& x_embed_b,
-                          int32_t num_img_tokens, const FluxPackLayout& layout, int32_t dit_dim) {
+make_flux_hidden_embedder(FluxGpuMatmul& gpu, const std::vector<float>& x_embed_w,
+                          const std::vector<float>& x_embed_b, int32_t num_img_tokens,
+                          const FluxPackLayout& layout, int32_t dit_dim) {
     if (x_embed_w.empty()) {
         std::cerr << "[flux] Warning: No x_embedder weights, hidden_states are zero\n";
         return [](const std::vector<float>& /*packed*/, std::vector<float>& hidden_out) {
@@ -434,9 +437,9 @@ make_flux_hidden_embedder(const std::vector<float>& x_embed_w, const std::vector
 
     const auto* x_embed_w_ptr = &x_embed_w;
     const auto* x_embed_b_ptr = &x_embed_b;
-    return [x_embed_w_ptr, x_embed_b_ptr, num_img_tokens, layout,
+    return [&gpu, x_embed_w_ptr, x_embed_b_ptr, num_img_tokens, layout,
             dit_dim](const std::vector<float>& packed, std::vector<float>& hidden_out) {
-        cpu_matmul_bias(packed.data(), x_embed_w_ptr->data(),
+        cpu_matmul_bias(gpu, packed.data(), x_embed_w_ptr->data(),
                         x_embed_b_ptr->empty() ? nullptr : x_embed_b_ptr->data(), hidden_out.data(),
                         num_img_tokens, layout.packed_channels, dit_dim);
     };
@@ -488,14 +491,16 @@ void convert_flux_vae_output_to_image(const float* vae_output, int32_t h_out, in
     result.height = h_out;
     result.width = w_out;
     result.channels = 3;
-    result.pixels.resize(static_cast<std::size_t>(h_out * w_out * 3));
+    const auto plane = static_cast<std::size_t>(h_out) * w_out;
+    result.pixels.resize(plane * 3);
     for (int32_t h = 0; h < h_out; ++h) {
         for (int32_t w = 0; w < w_out; ++w) {
             for (int32_t c = 0; c < 3; ++c) {
-                const auto src =
-                    static_cast<std::size_t>(c) * static_cast<std::size_t>(h_out * w_out) +
-                    static_cast<std::size_t>(h * w_out + w);
-                const auto dst = static_cast<std::size_t>(h * w_out * 3 + w * 3 + c);
+                const auto pixel = static_cast<std::size_t>(h) * w_out + w;
+                const auto src = static_cast<std::size_t>(c) * plane + pixel;
+                const auto dst = pixel * 3 + c;
+                if (!std::isfinite(vae_output[src]))
+                    throw std::runtime_error("FLUX VAE returned a nonfinite RGB sample");
                 float v = (vae_output[src] + 1.0F) * 0.5F;
                 result.pixels[dst] = std::max(0.0F, std::min(1.0F, v));
             }
@@ -591,18 +596,38 @@ bool run_flux_denoising_loop(FlowMatchEulerState& scheduler, int32_t num_inferen
 // FluxPipeline constructor
 // ===========================================================================
 
+namespace {
+int32_t native_batch_capacity(const ITrtModule& denoiser, int32_t declared) {
+    if (declared == 1)
+        return 1;
+    // Legacy FLUX.2 metadata records the requested envelope even for fixed DiT plans.
+    if (denoiser.input_rank("hidden_states") == 2 && !denoiser.input_is_dynamic("hidden_states"))
+        return 1;
+    const auto profile = denoiser.profile_idx();
+    const auto low =
+        denoiser.input_profile_shape("hidden_states", profile, ProfileShapeSelector::kMin);
+    const auto high =
+        denoiser.input_profile_shape("hidden_states", profile, ProfileShapeSelector::kMax);
+    if (denoiser.input_rank("hidden_states") != 3 || !denoiser.input_is_dynamic("hidden_states") ||
+        low.size() != 3 || high.size() != 3 || low.front() != 1 || high.front() < declared)
+        throw std::runtime_error("FLUX denoiser cannot execute its declared batch profile");
+    return declared;
+}
+} // namespace
+
 FluxPipeline::FluxPipeline(std::vector<std::unique_ptr<ITrtModule>> text_encoders,
                            std::unique_ptr<ITrtModule> denoiser, std::unique_ptr<ITrtModule> vae,
                            FluxDiffusionConfig config, FluxPreprocessorWeights weights,
                            std::shared_ptr<ITokenizer> tokenizer,
                            std::unique_ptr<ITokenizer> clip_tokenizer, std::string model_id_str,
                            std::shared_ptr<void> distributed_owner, int32_t parallel_rank,
-                           int32_t parallel_size)
+                           int32_t parallel_size, std::string primary)
     : distributed_owner_(std::move(distributed_owner)), parallel_rank_(parallel_rank),
       parallel_size_(parallel_size), text_encoders_(std::move(text_encoders)),
       denoiser_(std::move(denoiser)), vae_(std::move(vae)), config_(std::move(config)),
       weights_(std::move(weights)), tokenizer_(std::move(tokenizer)),
       clip_tokenizer_(std::move(clip_tokenizer)), model_id_(std::move(model_id_str)) {
+    flux::validate_profile(config_, weights_);
     // Compute FLUX latent layout
     h_latent_ = config_.video_height / config_.scale_factor_spatial;
     w_latent_ = config_.video_width / config_.scale_factor_spatial;
@@ -613,6 +638,7 @@ FluxPipeline::FluxPipeline(std::vector<std::unique_ptr<ITrtModule>> text_encoder
         pw = config_.patch_size[2];
     }
     num_img_tokens_ = (h_latent_ / ph) * (w_latent_ / pw);
+    packed_channels_ = config_.z_dim * ph * pw;
 
     std::cerr << "[flux] FluxPipeline created: img_tokens=" << num_img_tokens_
               << ", dit_dim=" << config_.dit_dim << ", h_lat=" << h_latent_
@@ -621,12 +647,38 @@ FluxPipeline::FluxPipeline(std::vector<std::unique_ptr<ITrtModule>> text_encoder
               << ", x_embedder=" << (weights_.patch_embed_weight.empty() ? "MISSING" : "OK")
               << ", ctx_embedder=" << (weights_.context_embed_weight.empty() ? "MISSING" : "OK")
               << "\n";
-    flux_gpu_matmul_init();
+    primary_ = primary.empty() ? (config_.max_batch_size.dit > 1 ? IImageBatchGeneration::kTask
+                                                                 : IImageGeneration::kTask)
+                               : std::move(primary);
+    if (!denoiser_)
+        throw std::runtime_error("FLUX requires a denoiser");
+    native_batch_size_ = native_batch_capacity(*denoiser_, config_.max_batch_size.dit);
+    const bool batch = config_.max_batch_size.dit > 1;
+    const bool valid_primary =
+        batch ? (primary_ == IImageBatchGeneration::kTask ||
+                 (native_batch_size_ > 1 && primary_ == internal::IBatchTextToImage::kTask))
+              : (primary_ == IImageGeneration::kTask || primary_ == internal::ITextToImage::kTask);
+    if (!valid_primary)
+        throw std::runtime_error("FLUX primary Task disagrees with its built batch profile");
+    using K = internal::ConfigKind;
+    fields_ = {{"seed", K::I64, int64_t{42}, "Seed for family noise initialization."},
+               {"num_steps", K::I64, int64_t{config_.num_inference_steps},
+                "Denoising steps, up to 10000. Nonpositive values select the bundle default."},
+               {"guidance_scale", K::F64, double(config_.guidance_scale),
+                "Guidance scale; negative selects the bundle default."},
+               {"height", K::I64, int64_t{config_.video_height}, "Fixed output height."},
+               {"width", K::I64, int64_t{config_.video_width}, "Fixed output width."}};
+    fields_.push_back(
+        {"negative_prompt", K::String, std::string_view{},
+         config_.true_cfg
+             ? "Negative text for true classifier-free guidance."
+             : "Compatibility text. This checkpoint does not run a negative conditioning branch."});
+    fields_.push_back(
+        {"cfg_scale", K::F64, -1.0,
+         "Compatibility setting. This family uses guidance_scale for its scheduler."});
 }
 
-FluxPipeline::~FluxPipeline() {
-    flux_gpu_matmul_shutdown();
-}
+FluxPipeline::~FluxPipeline() = default;
 
 // ===========================================================================
 // CLIP encoder via ITrtModule
@@ -657,7 +709,7 @@ bool FluxPipeline::run_clip_encoder(const std::vector<int32_t>& input_ids,
     auto outputs = clip_module->forward(inputs);
 
     auto& pooled_tensor = outputs.at("pooled_output");
-    const auto* data = static_cast<const float*>(pooled_tensor.data);
+    const auto* data = flux::checked_floats(pooled_tensor, {kFluxClipDim}, "pooled_output", true);
     pooled_output.assign(data, data + pooled_tensor.numel());
     return true;
 }
@@ -692,7 +744,8 @@ bool FluxPipeline::run_t5_encoder(int32_t encoder_idx, const std::vector<int32_t
 
     auto& emb_tensor = outputs.at("text_embeddings");
     const auto emb_size = static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(te_dim);
-    const auto* emb_data = static_cast<const float*>(emb_tensor.data);
+    const auto* emb_data =
+        flux::checked_floats(emb_tensor, {1, seq_len, te_dim}, "text_embeddings");
     text_embeddings.assign(emb_data, emb_data + emb_size);
 
     // Diffusers feeds FLUX.2's full Mistral output to the denoiser, including
@@ -744,7 +797,8 @@ bool FluxPipeline::run_flux_denoiser(const std::vector<float>& hidden,
     auto outputs = denoiser_->forward(inputs);
 
     auto& out_tensor = outputs.at("output");
-    const auto* out_data = static_cast<const float*>(out_tensor.data);
+    const auto* out_data =
+        flux::checked_floats(out_tensor, {num_img_tokens_, packed_channels_}, "output", true);
     output.assign(out_data, out_data + out_tensor.numel());
 
     return true;
@@ -787,7 +841,8 @@ bool FluxPipeline::run_flux2_denoiser(const std::vector<float>& hidden,
 
     auto outputs = denoiser_->forward(inputs);
     auto& out_tensor = outputs.at("output");
-    const auto* out_data = static_cast<const float*>(out_tensor.data);
+    const auto* out_data =
+        flux::checked_floats(out_tensor, {num_img_tokens_, packed_channels_}, "output", true);
     output.assign(out_data, out_data + out_tensor.numel());
     return true;
 }
@@ -841,7 +896,8 @@ bool FluxPipeline::run_t5_encoder_batch(int32_t encoder_idx,
     auto& emb_tensor = outputs.at("text_embeddings");
     const auto emb_size = static_cast<std::size_t>(B) * static_cast<std::size_t>(seq_len) *
                           static_cast<std::size_t>(te_dim);
-    const auto* emb_data = static_cast<const float*>(emb_tensor.data);
+    const auto* emb_data =
+        flux::checked_floats(emb_tensor, {B, seq_len, te_dim}, "text_embeddings");
     text_embeddings_batch.assign(emb_data, emb_data + emb_size);
 
     diffusion::flux_text::clear_padding_rows(text_embeddings_batch, valid_tokens, seq_len, te_dim,
@@ -893,7 +949,8 @@ bool FluxPipeline::run_flux_denoiser_batch(int32_t batch, const std::vector<floa
 
     auto outputs = denoiser_->forward(inputs);
     auto& out_tensor = outputs.at("output");
-    const auto* out_data = static_cast<const float*>(out_tensor.data);
+    const auto* out_data =
+        flux::checked_floats(out_tensor, {batch, num_img_tokens_, packed_channels_}, "output");
     output.assign(out_data, out_data + out_tensor.numel());
     return true;
 }
@@ -943,7 +1000,8 @@ bool FluxPipeline::run_flux2_denoiser_batch(int32_t batch, const std::vector<flo
 
     auto outputs = denoiser_->forward(inputs);
     auto& out_tensor = outputs.at("output");
-    const auto* out_data = static_cast<const float*>(out_tensor.data);
+    const auto* out_data =
+        flux::checked_floats(out_tensor, {batch, num_img_tokens_, packed_channels_}, "output");
     output.assign(out_data, out_data + out_tensor.numel());
     return true;
 }
@@ -968,26 +1026,26 @@ void FluxPipeline::compute_flux_timestep_embedding(float timestep, float guidanc
 
     // timestep_embedder MLP: sinusoidal -> Linear -> SiLU -> Linear
     std::vector<float> t_proj(static_cast<std::size_t>(dim));
-    cpu_matmul_bias(t_emb.data(), weights_.time_emb_0_weight.data(),
+    cpu_matmul_bias(matmul_, t_emb.data(), weights_.time_emb_0_weight.data(),
                     bias_or_null(weights_.time_emb_0_bias), t_proj.data(), 1, freq_dim, dim);
     cpu_silu_inplace(t_proj.data(), static_cast<std::size_t>(dim));
 
     std::vector<float> t_proj2(static_cast<std::size_t>(dim));
-    cpu_matmul_bias(t_proj.data(), weights_.time_emb_2_weight.data(),
+    cpu_matmul_bias(matmul_, t_proj.data(), weights_.time_emb_2_weight.data(),
                     bias_or_null(weights_.time_emb_2_bias), t_proj2.data(), 1, dim, dim);
 
     // text_embedder MLP: pooled -> Linear -> SiLU -> Linear
     std::vector<float> text_proj(static_cast<std::size_t>(dim));
     if (!weights_.text_proj_weight.empty() && !pooled_text.empty()) {
         const int32_t text_in_dim = static_cast<int32_t>(pooled_text.size());
-        cpu_matmul_bias(pooled_text.data(), weights_.text_proj_weight.data(),
+        cpu_matmul_bias(matmul_, pooled_text.data(), weights_.text_proj_weight.data(),
                         bias_or_null(weights_.text_proj_bias), text_proj.data(), 1, text_in_dim,
                         dim);
         cpu_silu_inplace(text_proj.data(), static_cast<std::size_t>(dim));
 
         if (!weights_.text_proj_2_weight.empty()) {
             std::vector<float> text_proj2(static_cast<std::size_t>(dim));
-            cpu_matmul_bias(text_proj.data(), weights_.text_proj_2_weight.data(),
+            cpu_matmul_bias(matmul_, text_proj.data(), weights_.text_proj_2_weight.data(),
                             bias_or_null(weights_.text_proj_2_bias), text_proj2.data(), 1, dim,
                             dim);
             text_proj = std::move(text_proj2);
@@ -1009,12 +1067,12 @@ void FluxPipeline::compute_flux_timestep_embedding(float timestep, float guidanc
 
         // Linear -> SiLU -> Linear
         std::vector<float> g_proj(static_cast<std::size_t>(dim));
-        cpu_matmul_bias(g_emb.data(), weights_.guidance_emb_0_weight.data(),
+        cpu_matmul_bias(matmul_, g_emb.data(), weights_.guidance_emb_0_weight.data(),
                         bias_or_null(weights_.guidance_emb_0_bias), g_proj.data(), 1, freq_dim,
                         dim);
         cpu_silu_inplace(g_proj.data(), static_cast<std::size_t>(dim));
 
-        cpu_matmul_bias(g_proj.data(), weights_.guidance_emb_2_weight.data(),
+        cpu_matmul_bias(matmul_, g_proj.data(), weights_.guidance_emb_2_weight.data(),
                         bias_or_null(weights_.guidance_emb_2_bias), guidance_proj.data(), 1, dim,
                         dim);
 
@@ -1032,7 +1090,8 @@ void FluxPipeline::compute_flux_timestep_embedding(float timestep, float guidanc
     }
 
     combine_flux_embeddings(t_proj2, text_proj, guidance_proj, temb);
-    log_flux_temb_stats(timestep, guidance, temb);
+    if (legacy_diagnostics_)
+        log_flux_temb_stats(timestep, guidance, temb);
 }
 
 // ===========================================================================
@@ -1115,7 +1174,6 @@ bool FluxPipeline::prepare_conditioning(const std::string& prompt, const ImageGe
 
     // 1. Prepare prompt (FLUX.2 chat template)
     const std::string prepared = prepare_flux_prompt(prompt, is_flux2, config_.text_template);
-    raw_prompt_ = prepared;
 
     // 2. Tokenize with primary tokenizer (T5)
     std::vector<int32_t> input_ids;
@@ -1133,7 +1191,7 @@ bool FluxPipeline::prepare_conditioning(const std::string& prompt, const ImageGe
         return run_clip_encoder(ids, pooled);
     };
     prepare_flux_clip_conditioning(static_cast<int32_t>(text_encoders_.size()),
-                                   clip_tokenizer_.get(), raw_prompt_, run_clip, pooled_output);
+                                   clip_tokenizer_.get(), prepared, run_clip, pooled_output);
 
     // 5. Run T5 encoder
     auto run_t5 = [this](int32_t idx, const std::vector<int32_t>& ids,
@@ -1186,7 +1244,7 @@ void FluxPipeline::prepare_denoising_state(const diffusion::FluxGenerationPlan& 
         // FLUX.1: project T5 embeddings via CPU/cuBLAS
         encoder_hidden.assign(
             static_cast<std::size_t>(text_seq) * static_cast<std::size_t>(dit_dim), 0.0F);
-        project_flux_encoder_hidden(text_embeddings, weights_.context_embed_weight,
+        project_flux_encoder_hidden(matmul_, text_embeddings, weights_.context_embed_weight,
                                     weights_.context_embed_bias, text_seq, t5_dim, dit_dim,
                                     encoder_hidden);
     }
@@ -1280,8 +1338,8 @@ bool FluxPipeline::run_denoising(const diffusion::FluxGenerationPlan& plan,
         };
     } else {
         embed_hidden =
-            make_flux_hidden_embedder(weights_.patch_embed_weight, weights_.patch_embed_bias,
-                                      num_img_tokens_, layout, dit_dim);
+            make_flux_hidden_embedder(matmul_, weights_.patch_embed_weight,
+                                      weights_.patch_embed_bias, num_img_tokens_, layout, dit_dim);
     }
 
     FlowMatchEulerState scheduler = diffusion::make_flux_scheduler_state(plan);
@@ -1292,7 +1350,8 @@ bool FluxPipeline::run_denoising(const diffusion::FluxGenerationPlan& plan,
         return false;
     }
 
-    maybe_dump_flux_latents(latents);
+    if (legacy_diagnostics_)
+        maybe_dump_flux_latents(latents);
     return true;
 }
 
@@ -1333,7 +1392,7 @@ bool FluxPipeline::decode_and_convert(const diffusion::FluxGenerationPlan& plan,
     auto vae_outputs = vae_->forward(vae_inputs);
 
     auto& image_tensor = vae_outputs.at("image");
-    const auto* vae_out_data = static_cast<const float*>(image_tensor.data);
+    const auto* vae_out_data = flux::checked_floats(image_tensor, {3, h_out, w_out}, "image", true);
 
     // 13. Convert to ImageResult
     convert_flux_vae_output_to_image(vae_out_data, h_out, w_out, result);
@@ -1384,6 +1443,16 @@ std::vector<ImageResult>
 FluxPipeline::generate_image_batch(const std::vector<std::string>& prompts,
                                    const std::vector<std::uint32_t>& per_sample_seeds,
                                    const ImageGenerationConfig& cfg) {
+    const std::vector<std::string_view> views(prompts.begin(), prompts.end());
+    return generate_batch(views, per_sample_seeds, cfg, true);
+}
+
+std::vector<ImageResult>
+FluxPipeline::generate_batch(const std::vector<std::string_view>& prompts,
+                             const std::vector<std::uint32_t>& per_sample_seeds,
+                             const ImageGenerationConfig& cfg, bool legacy_diagnostics) {
+    const std::lock_guard<std::mutex> lock(execution_);
+    legacy_diagnostics_ = legacy_diagnostics;
     if (prompts.size() != per_sample_seeds.size()) {
         throw std::invalid_argument("FluxPipeline::generate_image_batch: prompts.size() must equal "
                                     "per_sample_seeds.size()");
@@ -1397,7 +1466,9 @@ FluxPipeline::generate_image_batch(const std::vector<std::string>& prompts,
     }
 
     const auto total = static_cast<int32_t>(prompts.size());
-    const int32_t cap = std::max(1, config_.max_batch_size.dit);
+    const int32_t cap = native_batch_size_;
+    if (total > 1 && cap == 1 && config_.max_batch_size.dit > 1)
+        throw std::invalid_argument("FLUX denoiser has a fixed single-image input");
     if (config_.true_cfg && cap > 1) {
         throw std::invalid_argument("FLUX.2-klein true CFG supports max_batch_size=1 only");
     }
@@ -1408,10 +1479,11 @@ FluxPipeline::generate_image_batch(const std::vector<std::string>& prompts,
 
     std::size_t cursor = 0;
     for (int32_t chunk_size : chunks) {
-        if (chunk_size == 1) {
+        // A batch plan requires its leading axis even when the final chunk has one item.
+        if (cap == 1) {
             // Single-sample path.
-            results.push_back(
-                generate_one_for_batch(prompts[cursor], per_sample_seeds[cursor], cfg));
+            results.push_back(generate_one_for_batch(std::string(prompts[cursor]),
+                                                     per_sample_seeds[cursor], cfg));
         } else {
             auto chunk_results =
                 generate_image_batch_chunk(prompts, per_sample_seeds, cursor, chunk_size, cfg);
@@ -1473,7 +1545,7 @@ void FluxPipeline::project_flux_context_embed_batch(const std::vector<float>& te
                         static_cast<std::ptrdiff_t>(static_cast<std::size_t>(b) * per_sample_in),
                     per_sample_in, one_in.begin());
         std::fill(one_out.begin(), one_out.end(), 0.0F);
-        project_flux_encoder_hidden(one_in, weights_.context_embed_weight,
+        project_flux_encoder_hidden(matmul_, one_in, weights_.context_embed_weight,
                                     weights_.context_embed_bias, text_seq, t5_dim, dit_dim,
                                     one_out);
         std::copy_n(one_out.begin(), per_sample_out,
@@ -1489,8 +1561,8 @@ FluxPipeline::make_flux_embed_hidden_for_batch(bool is_flux2,
     if (is_flux2) {
         return [](const std::vector<float>& packed, std::vector<float>& out) { out = packed; };
     }
-    return make_flux_hidden_embedder(weights_.patch_embed_weight, weights_.patch_embed_bias,
-                                     num_img_tokens_, layout, dit_dim);
+    return make_flux_hidden_embedder(matmul_, weights_.patch_embed_weight,
+                                     weights_.patch_embed_bias, num_img_tokens_, layout, dit_dim);
 }
 
 // ===========================================================================
@@ -1500,9 +1572,11 @@ FluxPipeline::make_flux_embed_hidden_for_batch(bool is_flux2,
 // inline body.
 // ===========================================================================
 
-std::vector<ImageResult> FluxPipeline::generate_image_batch_chunk(
-    const std::vector<std::string>& prompts, const std::vector<std::uint32_t>& per_sample_seeds,
-    std::size_t chunk_begin, int32_t B, const ImageGenerationConfig& cfg) {
+std::vector<ImageResult>
+FluxPipeline::generate_image_batch_chunk(const std::vector<std::string_view>& prompts,
+                                         const std::vector<std::uint32_t>& per_sample_seeds,
+                                         std::size_t chunk_begin, int32_t B,
+                                         const ImageGenerationConfig& cfg) {
     using Clock = std::chrono::steady_clock;
     const auto t_chunk_start = Clock::now();
 
@@ -1517,6 +1591,14 @@ std::vector<ImageResult> FluxPipeline::generate_image_batch_chunk(
                                          pooled_batch, encoder_hidden_batch, cos_batch, sin_batch,
                                          latents_batch)) {
         return {};
+    }
+
+    if (!cfg.initial_latents.empty()) {
+        std::string error;
+        if (B != 1 || !diffusion::apply_flux_initial_latents(plan.latent_size, cfg.initial_latents,
+                                                             latents_batch, error))
+            throw std::invalid_argument(
+                "FLUX singleton batch replay requires its complete latent tensor");
     }
 
     if (!run_flux_denoising_loop_batch(B, plan, pooled_batch, encoder_hidden_batch, cos_batch,
@@ -1542,11 +1624,12 @@ std::vector<ImageResult> FluxPipeline::generate_image_batch_chunk(
 // ===========================================================================
 
 bool FluxPipeline::prepare_flux_batch_conditioning(
-    const std::vector<std::string>& prompts, const std::vector<std::uint32_t>& per_sample_seeds,
-    std::size_t chunk_begin, int32_t B, const ImageGenerationConfig& cfg,
-    diffusion::FluxGenerationPlan& plan, std::vector<float>& pooled_batch,
-    std::vector<float>& encoder_hidden_batch, std::vector<float>& cos_batch,
-    std::vector<float>& sin_batch, std::vector<float>& latents_batch) {
+    const std::vector<std::string_view>& prompts,
+    const std::vector<std::uint32_t>& per_sample_seeds, std::size_t chunk_begin, int32_t B,
+    const ImageGenerationConfig& cfg, diffusion::FluxGenerationPlan& plan,
+    std::vector<float>& pooled_batch, std::vector<float>& encoder_hidden_batch,
+    std::vector<float>& cos_batch, std::vector<float>& sin_batch,
+    std::vector<float>& latents_batch) {
     const bool is_flux2 = !weights_.vae_bn_mean.empty();
     const auto chunk_end = chunk_begin + static_cast<std::size_t>(B);
 
@@ -1557,7 +1640,7 @@ bool FluxPipeline::prepare_flux_batch_conditioning(
     prepared_prompts.reserve(static_cast<std::size_t>(B));
     for (std::size_t i = chunk_begin; i < chunk_end; ++i) {
         const std::string prepared =
-            prepare_flux_prompt(prompts[i], is_flux2, config_.text_template);
+            prepare_flux_prompt(std::string(prompts[i]), is_flux2, config_.text_template);
         prepared_prompts.push_back(prepared);
         std::vector<int32_t> ids;
         if (tokenizer_) {
@@ -1565,7 +1648,6 @@ bool FluxPipeline::prepare_flux_batch_conditioning(
         }
         per_sample_input_ids.push_back(std::move(ids));
     }
-    raw_prompt_ = prepared_prompts.front();
 
     plan =
         diffusion::make_flux_generation_plan(config_, weights_, cfg.num_steps, cfg.guidance_scale,
@@ -1778,7 +1860,8 @@ void FluxPipeline::decode_flux_vae_per_sample(int32_t B, const diffusion::FluxGe
                    DType::kFloat32};
         auto vae_outputs = vae_->forward(vae_inputs);
         auto& image_tensor = vae_outputs.at("image");
-        const auto* vae_out_data = static_cast<const float*>(image_tensor.data);
+        const auto* vae_out_data =
+            flux::checked_floats(image_tensor, {3, h_out, w_out}, "image", true);
         convert_flux_vae_output_to_image(vae_out_data, h_out, w_out, one);
         out.push_back(std::move(one));
     }

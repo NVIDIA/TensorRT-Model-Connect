@@ -156,3 +156,15 @@ def test_preprocessor_keeps_core_weights_required() -> None:
         call = "\n".join(source.split(f'"{key}"', maxsplit=1)[0].splitlines()[-2:])
         assert "load_preprocessor_floats" in call
         assert "load_optional_preprocessor_floats" not in call
+
+
+def test_semantic_batch_rejects_fixed_flux2_before_export(tmp_path):
+    from families.flux.model import build
+    from tensorrt_model_connect.build import BuildRequest
+
+    (tmp_path / "model_index.json").write_text('{"_class_name": "Flux2Pipeline"}')
+    (tmp_path / "transformer").mkdir()
+    (tmp_path / "transformer" / "config.json").write_text('{"_class_name": "Flux2Transformer2DModel"}')
+    request = BuildRequest(tmp_path, tmp_path / "out", "flux", "batch_text_to_image", "fp16", max_batch_size=2)
+    with pytest.raises(ValueError, match="fixed single-image denoiser"):
+        build(request, None)
