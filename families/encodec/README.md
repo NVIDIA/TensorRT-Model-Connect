@@ -33,3 +33,25 @@ run `pytest families/encodec/tests --e2e-model encodec -q` with
 `TRTMC_ENCODEC_MODEL_DIR`, `TRTMC_RUNTIME_ROOT` and `TRTMC_BINARY` set.
 Quantization, mixed precision, sharding, dynamic KV caching, text, image, video,
 stereo, chunk overlap, and amplitude normalization are outside this profile.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family; the build accepts only fp32 and rejects quantization.
+Weight quantization does not fit this codec:
+
+- `facebook/encodec_24khz` has 23.3M fp32 weights (about 93 MB, about 0.01 ms
+  to read at about 8 TB/s). At one request the engine is not bound by weight
+  reads.
+- The work per request is small. The 6400-sample input is reduced by strides
+  2, 4, 5 and 8 to 20 frames; the convolutions run on 6400 positions with 32
+  channels at the start and on 20 positions with 512 channels at the end. The
+  two-layer LSTMs of the encoder and decoder run as TensorRT loops over 20
+  frames, one step at a time; FP8 does not shorten that chain.
+- The encoder output is discrete: each frame picks the nearest of 1024
+  codebook entries, twice. The tests require exact codebook indices, and a
+  small change of the encoder output can pick another entry.
+- The closest precedent is `mimi`, another codec with SEANet convolutions,
+  whose README explains the same decision.
+- NVFP4: TensorRT has no FP4 convolution, and the LSTM and codebook steps are
+  not GEMMs that 4-bit weights could speed up.
