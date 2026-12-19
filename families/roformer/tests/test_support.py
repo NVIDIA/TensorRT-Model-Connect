@@ -23,6 +23,7 @@ def test_support_claims_bidirectional_roformer_masked_lm():
         Variant(precision="fp32"),
         Variant(precision="fp16"),
         Variant(precision="bf16"),
+        Variant(precision="fp32", quantization="fp8"),
     )
 
 
