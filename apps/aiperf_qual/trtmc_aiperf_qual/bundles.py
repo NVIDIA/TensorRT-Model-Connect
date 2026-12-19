@@ -86,9 +86,12 @@ _PHASE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("worker_load", (
         "worker_load",
         "trtmc_benchmark_worker",
+        "worker startup timed out",
+        "worker startup",
         "worker exited",
         "worker failed",
         "worker timed out",
+        "worker emitted a non-protocol line",
         "worker returned an unsupported",
         "load_task",
         "family factory task mismatch",
@@ -313,14 +316,28 @@ def _diagnostic_artifact_tails(diagnostic: Mapping[str, Any] | None, *, allowed_
     if not isinstance(diagnostic, Mapping):
         return ""
     artifacts = diagnostic.get("artifacts")
-    if not isinstance(artifacts, Mapping):
+    raw_paths: list[str] = []
+    if isinstance(artifacts, Mapping):
+        for key in ("stderr", "stdout"):
+            raw = artifacts.get(key)
+            if isinstance(raw, str) and raw:
+                raw_paths.append(raw)
+    elif isinstance(artifacts, list):
+        # BenchmarkError.command_diagnostic() emits [{"label": ..., "path": ...}, ...].
+        ordered = sorted(
+            (item for item in artifacts if isinstance(item, Mapping) and isinstance(item.get("path"), str)),
+            key=lambda item: (0 if "stderr" in str(item.get("label") or "").lower() else 1),
+        )
+        for item in ordered:
+            raw = str(item.get("path") or "")
+            if raw:
+                raw_paths.append(raw)
+    if not raw_paths:
         return ""
     roots = [root.resolve() for root in allowed_roots]
     chunks: list[str] = []
-    for key in ("stderr", "stdout"):
-        raw = artifacts.get(key)
-        if not isinstance(raw, str) or not raw:
-            continue
+    seen: set[Path] = set()
+    for raw in raw_paths:
         candidate = Path(raw)
         if candidate.is_symlink():
             continue
@@ -328,8 +345,9 @@ def _diagnostic_artifact_tails(diagnostic: Mapping[str, Any] | None, *, allowed_
             resolved = candidate.resolve()
         except OSError:
             continue
-        if not resolved.is_file() or not any(resolved.is_relative_to(root) for root in roots):
+        if resolved in seen or not resolved.is_file() or not any(resolved.is_relative_to(root) for root in roots):
             continue
+        seen.add(resolved)
         tail = _read_tail(resolved, 16384)
         if tail:
             chunks.append(tail)
@@ -395,8 +413,8 @@ def ensure_bundle(environment: Environment, model: Mapping[str, Any], out: Path,
                 "preexisting": preexisting, **identity(path)}
     log_text = _read_tail(log, 32768) if log.is_file() else ""
     diagnostic = _parse_benchmark_diagnostic(log_text)
-    child_text = _diagnostic_artifact_tails(diagnostic, allowed_roots=(work, path.parent))
-    diag_meta = " ".join(str((diagnostic or {}).get(k) or "") for k in ("stage", "code", "message"))
+    child_text = _diagnostic_artifact_tails(diagnostic, allowed_roots=(out, path.parent))
+    diag_meta = " ".join(str((diagnostic or {}).get(k) or "") for k in ("stage", "domain", "code", "message"))
     reason = _failure_reason(log, child_text) if code is not None else f"build timed out after {BUILD_TIMEOUT_S} s"
     combined_logs = "\n".join(part for part in (diag_meta, child_text, log_text) if part)
     phase = classify_build_phase(reason, combined_logs, default="engine_build")

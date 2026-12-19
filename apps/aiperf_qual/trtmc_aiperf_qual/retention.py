@@ -18,6 +18,8 @@ are kept: re-judging needs only the reports.
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import re
@@ -68,27 +70,103 @@ def _read_failure_ledger(root: Path, filename: str) -> dict[str, dict[str, Any]]
     return out
 
 
-def _write_failure_ledger(root: Path, filename: str, entries: Mapping[str, Mapping[str, Any]]) -> None:
-    if not root.is_dir():
-        return
-    path = root / filename
-    if path.is_symlink():
-        return
-    payload = json.dumps({"entries": dict(entries)}, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", dir=root)
+def _write_failure_ledger(root: Path, filename: str, entries: Mapping[str, Mapping[str, Any]]) -> bool:
+    try:
+        if not root.is_dir():
+            return False
+        path = root / filename
+        if path.is_symlink():
+            return False
+        payload = json.dumps({"entries": dict(entries)}, indent=2, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", dir=root)
+    except OSError:
+        return False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
         os.replace(tmp_name, path)
+        return True
     except OSError:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
+        return False
+
+
+def _file_sha256(path: Path) -> str | None:
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            while chunk := handle.read(1 << 20):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _bundle_artifact_fingerprint(directory: Path) -> dict[str, Any]:
+    """Snapshot the heavy files and build receipts inside ``directory`` so stale failure ledgers
+    cannot evict a replacement bundle built later into the same directory."""
+    heavy: dict[str, dict[str, int]] = {}
+    receipts: dict[str, str] = {}
+    for root_dir, _, files in os.walk(directory, followlinks=False):
+        for fname in sorted(files):
+            fp = Path(root_dir) / fname
+            if fp.is_symlink():
+                continue
+            try:
+                st = fp.lstat()
+            except OSError:
+                continue
+            rel = str(fp.relative_to(directory))
+            if fname.endswith(".benchmark.json"):
+                sha = _file_sha256(fp)
+                if sha is not None:
+                    receipts[rel] = sha
+            if _is_small_diagnostic(fp, st.st_size):
+                continue
+            if fp.suffix.lower() in _HEAVY_SUFFIXES or st.st_size > _DIAGNOSTIC_MAX_BYTES:
+                heavy[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino}
+    return {"heavy": heavy, "receipts": receipts}
+
+
+def has_heavy_bundle_files(directory: Path) -> bool:
+    if not directory.is_dir() or directory.is_symlink():
+        return False
+    return bool(_bundle_artifact_fingerprint(directory)["heavy"])
+
+
+def _fingerprint_matches(directory: Path, recorded: Any) -> bool:
+    if not isinstance(recorded, Mapping):
+        return False
+    rec_heavy = recorded.get("heavy")
+    rec_receipts = recorded.get("receipts")
+    if not isinstance(rec_heavy, Mapping) or not rec_heavy:
+        return False
+    if not isinstance(rec_receipts, Mapping):
+        return False
+    current = _bundle_artifact_fingerprint(directory)
+    if current["receipts"] != dict(rec_receipts):
+        return False
+    cur_heavy = current["heavy"]
+    if not cur_heavy:
+        return False
+    # Every currently present heavy file must match the recorded failed artifact identity.
+    for rel, meta in cur_heavy.items():
+        if rec_heavy.get(rel) != meta:
+            return False
+    return True
 
 
 def _record_ledger_entry(
-    root: Path, filename: str, key: str, *, profile: str = "", now: float | None = None
+    root: Path,
+    filename: str,
+    key: str,
+    *,
+    profile: str = "",
+    now: float | None = None,
+    extra: Mapping[str, Any] | None = None,
 ) -> None:
     entries = _read_failure_ledger(root, filename)
     existing = entries.get(key) or {}
@@ -97,11 +175,14 @@ def _record_ledger_entry(
         profiles.append(str(existing["profile"]))
     if profile and profile not in profiles:
         profiles.append(profile)
-    entries[key] = {
+    entry: dict[str, Any] = {
         "failed_at": time.time() if now is None else float(now),
         "profile": profile or (profiles[-1] if profiles else ""),
         "profiles": profiles,
     }
+    if extra:
+        entry.update(extra)
+    entries[key] = entry
     _write_failure_ledger(root, filename, entries)
 
 
@@ -127,10 +208,24 @@ def _clear_ledger_entry(root: Path, filename: str, key: str, *, profile: str = "
 
 
 def record_failed_bundle(bundle_root: Path, bundle_rel: str, *, profile: str = "", now: float | None = None) -> None:
-    """Persist a failed bundle directory in ``bundle_root`` so budgets and TTL survive across campaigns."""
+    """Persist a failed bundle directory and its artifact fingerprint in ``bundle_root`` so budgets and TTL
+    survive across campaigns without ever evicting a later replacement bundle."""
     if not bundle_rel or bundle_rel in (".", "..") or not bundle_root.is_dir():
         return
-    _record_ledger_entry(bundle_root, FAILED_BUNDLES_LEDGER, bundle_rel, profile=profile, now=now)
+    resolved = _resolve_bundle_dir(bundle_root.resolve(), bundle_rel)
+    if resolved is None:
+        return
+    fingerprint = _bundle_artifact_fingerprint(resolved)
+    if not fingerprint["heavy"]:
+        return
+    _record_ledger_entry(
+        bundle_root,
+        FAILED_BUNDLES_LEDGER,
+        bundle_rel,
+        profile=profile,
+        now=now,
+        extra={"artifact_fingerprint": fingerprint},
+    )
 
 
 def clear_failed_bundle(bundle_root: Path, bundle_rel: str, *, profile: str = "") -> None:
@@ -152,6 +247,13 @@ def clear_failed_checkpoint(hub_cache: Path, repo_id: str, *, profile: str = "")
     if not repo_id or not hub_cache.is_dir():
         return
     _clear_ledger_entry(hub_cache, FAILED_CHECKPOINTS_LEDGER, repo_id, profile=profile)
+
+
+def is_failed_checkpoint(hub_cache: Path, repo_id: str) -> bool:
+    """True when ``repo_id`` still has an outstanding failed entry in ``hub_cache``'s failure ledger."""
+    if not repo_id or not hub_cache.is_dir():
+        return False
+    return repo_id in _read_failure_ledger(hub_cache, FAILED_CHECKPOINTS_LEDGER)
 
 
 def has_failed_ledger_entries(root: Path, filename: str) -> bool:
@@ -223,41 +325,74 @@ def _dir_size_and_mtime(path: Path) -> tuple[int, float]:
 _SKIP_SYMLINK_SCAN_DIRS = frozenset({"site-packages", "dist-packages", "__pycache__", ".git"})
 
 
-def collect_symlink_targets(roots: Sequence[Path]) -> set[Path]:
-    """Collect resolved targets (and their ancestor directories) of every live symlink under ``roots``.
+def scan_symlink_targets(roots: Sequence[Path]) -> tuple[set[Path], list[str]]:
+    """Collect resolved targets (and their ancestor directories) of every live symlink under ``roots``,
+    plus any scan errors that prevented complete traversal (such as unreadable directories).
 
     Skips Python package trees (``site-packages``, ``dist-packages``, ``__pycache__``) so scanning a
     ``reference_env_root`` with many venvs stays fast while inspecting all ``trtmc-reference/`` assets.
     """
     protected: set[Path] = set()
+    errors: list[str] = []
+
+    def _on_walk_error(error: OSError) -> None:
+        errors.append(f"{type(error).__name__}: {error}")
+
     for root in roots:
         if root is None:
             continue
         try:
+            root_exists = root.exists() or root.is_symlink()
+        except OSError as error:
+            errors.append(f"{type(error).__name__}: {error}")
+            continue
+        if not root_exists:
+            continue
+        try:
             resolved_root = root.resolve()
-        except OSError:
+        except OSError as error:
+            errors.append(f"{type(error).__name__}: {error}")
             continue
         if not resolved_root.is_dir():
             continue
-        for current, dirs, files in os.walk(resolved_root, followlinks=False):
+        for current, dirs, files in os.walk(resolved_root, followlinks=False, onerror=_on_walk_error):
             dirs[:] = [d for d in dirs if d not in _SKIP_SYMLINK_SCAN_DIRS]
             current_path = Path(current)
             for name in (*dirs, *files):
                 candidate = current_path / name
-                if not candidate.is_symlink():
+                try:
+                    is_link = candidate.is_symlink()
+                except OSError as error:
+                    errors.append(f"{type(error).__name__}: {error}")
+                    continue
+                if not is_link:
                     continue
                 try:
                     raw_link = Path(os.readlink(candidate))
-                    first_hop = raw_link if raw_link.is_absolute() else (current_path / raw_link)
-                    target = candidate.resolve(strict=True)
-                except OSError:
+                except OSError as error:
+                    errors.append(f"{type(error).__name__}: {error}")
                     continue
-                for anchor in (target, Path(os.path.normpath(str(first_hop)))):
+                first_hop = raw_link if raw_link.is_absolute() else (current_path / raw_link)
+                anchors = [Path(os.path.normpath(str(first_hop)))]
+                try:
+                    target = candidate.resolve(strict=True)
+                except OSError as error:
+                    if error.errno != errno.ENOENT:
+                        errors.append(f"{type(error).__name__}: {error}")
+                else:
+                    anchors.insert(0, target)
+                for anchor in anchors:
                     protected.add(anchor)
                     for parent in anchor.parents:
                         if parent == parent.parent:
                             break
                         protected.add(parent)
+    return protected, errors
+
+
+def collect_symlink_targets(roots: Sequence[Path]) -> set[Path]:
+    """Collect resolved targets (and their ancestor directories) of every live symlink under ``roots``."""
+    protected, _ = scan_symlink_targets(roots)
     return protected
 
 
@@ -320,9 +455,10 @@ def delete_checkpoint(
     *,
     protected_roots: Sequence[Path] = (),
     _protected_targets: set[Path] | None = None,
+    _scan_errors: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Remove one model repository (all revisions) from a Hugging Face hub cache unless a live symlink under
-    ``protected_roots`` references files inside it."""
+    ``protected_roots`` references files inside it or the protection scan was incomplete."""
     if not _REPO_ID.match(repo_id) or ".." in repo_id:
         raise ConfigError(f"not a Hugging Face model id: {repo_id!r}")
     folder = "models--" + repo_id.replace("/", "--")
@@ -334,9 +470,19 @@ def delete_checkpoint(
         raise ConfigError(f"checkpoint cache entry must not be a symlink: {repo_id}")
     if not directory.is_dir():
         return {"status": "absent", "repo": repo_id}
-    protected = _protected_targets if _protected_targets is not None else (
-        collect_symlink_targets(protected_roots) if protected_roots else set()
-    )
+    if _protected_targets is not None:
+        protected = _protected_targets
+        scan_errors = list(_scan_errors or ())
+    elif protected_roots:
+        protected, scan_errors = scan_symlink_targets(protected_roots)
+    else:
+        protected, scan_errors = set(), []
+    if scan_errors:
+        return {
+            "status": "protected",
+            "repo": repo_id,
+            "reason": f"incomplete symlink scan under protected roots: {scan_errors[0]}",
+        }
     if protected and _is_protected(directory, protected):
         return {
             "status": "protected",
@@ -386,30 +532,51 @@ def prune_failed_bundles(
         if (p := _resolve_bundle_dir(root, rel)) is not None
     }
     active_names = {rel for rel in active_bundles if rel}
-    external_roots = [
-        r for r in protected_roots
-        if r is not None and r.resolve() != root
-    ]
-    protected = collect_symlink_targets(external_roots)
+    external_roots: list[Path] = []
+    for r in protected_roots:
+        if r is None:
+            continue
+        try:
+            if r.resolve() == root:
+                continue
+        except OSError:
+            pass
+        external_roots.append(r)
+    protected, scan_errors = scan_symlink_targets(external_roots)
 
     ledger = _read_failure_ledger(root, FAILED_BUNDLES_LEDGER)
     ledger_dirty = False
+    explicit_dirs: set[Path] = set()
     candidate_dirs: dict[Path, str] = {}
-    for rel in [*failed_bundles, *ledger.keys()]:
+    for rel in failed_bundles:
         resolved = _resolve_bundle_dir(root, rel)
         if resolved is not None:
             candidate_dirs[resolved] = str(resolved.relative_to(root))
-        elif rel in ledger:
+            explicit_dirs.add(resolved)
+    for rel in list(ledger.keys()):
+        resolved = _resolve_bundle_dir(root, rel)
+        if resolved is not None:
+            label = str(resolved.relative_to(root))
+            # Verify persisted failure ledger entries still match the exact failed bundle artifact;
+            # a replacement bundle invalidates the stale ledger entry and must never be evicted.
+            if resolved not in explicit_dirs and not _fingerprint_matches(resolved, (ledger.get(rel) or {}).get("artifact_fingerprint")):
+                ledger.pop(rel, None)
+                ledger_dirty = True
+                continue
+            candidate_dirs[resolved] = label
+        else:
             ledger.pop(rel, None)
             ledger_dirty = True
-    for entry in sorted(root.iterdir()):
-        if entry.is_symlink() or not entry.is_dir():
-            continue
-        resolved = entry.resolve()
-        if not resolved.is_relative_to(root):
-            continue
-        if (resolved / "error.json").is_file():
-            candidate_dirs.setdefault(resolved, str(resolved.relative_to(root)))
+
+    if scan_errors:
+        if ledger_dirty:
+            _write_failure_ledger(root, FAILED_BUNDLES_LEDGER, ledger)
+        return {
+            "evicted": [],
+            "protected_skipped": sorted(candidate_dirs.values()),
+            "reclaimed_bytes": 0,
+            "scan_errors": scan_errors,
+        }
 
     candidates: list[tuple[float, int, str, Path]] = []
     protected_skipped: list[str] = []
@@ -422,7 +589,7 @@ def prune_failed_bundles(
             continue
         size, mtime = _dir_size_and_mtime(entry)
         recorded_ts = (ledger.get(label) or {}).get("failed_at")
-        effective_ts = min(mtime, float(recorded_ts)) if isinstance(recorded_ts, (int, float)) else mtime
+        effective_ts = float(recorded_ts) if isinstance(recorded_ts, (int, float)) else mtime
         candidates.append((effective_ts, size, label, entry))
 
     candidates.sort(key=lambda row: (row[0], row[2]))
@@ -468,7 +635,7 @@ def prune_failed_checkpoints(
         return {"evicted": [], "protected_skipped": [], "reclaimed_bytes": 0}
     now_ts = time.time() if now is None else float(now)
     active = set(active_repos)
-    protected = collect_symlink_targets(protected_roots)
+    protected, scan_errors = scan_symlink_targets(protected_roots)
 
     ledger = _read_failure_ledger(root, FAILED_CHECKPOINTS_LEDGER)
     ledger_dirty = False
@@ -489,13 +656,23 @@ def prune_failed_checkpoints(
             continue
         if not directory.resolve().is_relative_to(root):
             continue
-        if _is_protected(directory, protected):
+        if scan_errors or _is_protected(directory, protected):
             protected_skipped.append(repo)
             continue
         size, mtime = _dir_size_and_mtime(directory)
         recorded_ts = (ledger.get(repo) or {}).get("failed_at")
-        effective_ts = min(mtime, float(recorded_ts)) if isinstance(recorded_ts, (int, float)) else mtime
+        effective_ts = float(recorded_ts) if isinstance(recorded_ts, (int, float)) else mtime
         candidates.append((effective_ts, size, repo, directory))
+
+    if scan_errors:
+        if ledger_dirty:
+            _write_failure_ledger(root, FAILED_CHECKPOINTS_LEDGER, ledger)
+        return {
+            "evicted": [],
+            "protected_skipped": sorted(set(protected_skipped)),
+            "reclaimed_bytes": 0,
+            "scan_errors": scan_errors,
+        }
 
     candidates.sort(key=lambda row: (row[0], row[2]))
     total_bytes = sum(size for _, size, _, _ in candidates)
@@ -507,7 +684,11 @@ def prune_failed_checkpoints(
         if not expired and not over_budget:
             continue
         receipt = delete_checkpoint(
-            hub_cache, repo, protected_roots=protected_roots, _protected_targets=protected
+            hub_cache,
+            repo,
+            protected_roots=protected_roots,
+            _protected_targets=protected,
+            _scan_errors=scan_errors,
         )
         if receipt.get("status") == "deleted":
             freed = int(receipt.get("bytes") or 0)

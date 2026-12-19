@@ -741,8 +741,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arguments.command == "preflight":
             from . import preflight
 
-            names, _ = machine_list()
+            names, excluded = machine_list()
             overall = 0
+            for item in excluded:
+                print(json.dumps({**item, "status": "excluded", "category": "excluded"}), flush=True)
+            if arguments.profile and excluded:
+                overall = max(overall, 2)
             for name in names:
                 try:
                     model = resolve_model(name, environment)

@@ -261,6 +261,38 @@ def _classify_report_failure_phase(report: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _bundle_dir_rel(item: Mapping[str, Any]) -> str | None:
+    rel = (item.get("candidate") or {}).get("bundle")
+    if not rel:
+        return None
+    parent = Path(str(rel)).parent
+    return None if parent == Path(".") else str(parent)
+
+
+def _finished_failure_owns_checkpoint(out: Path, category: str) -> bool:
+    """Whether a resumed failed result in ``out`` reached checkpoint-consuming work and still owns its checkpoints."""
+    if category not in _EVICTABLE_FAILURE_CATEGORIES:
+        return False
+    for name in ("build.json", "error.json"):
+        path = out / name
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        if name == "build.json" and data.get("status") != "failed":
+            continue
+        if "checkpoint_touched" in data:
+            return bool(data["checkpoint_touched"])
+        if name == "build.json":
+            return data.get("build_phase") not in ("family_dso_build", "ref_env_install")
+        return True
+    return (out / "report.json").is_file()
+
+
 def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[str, Any]:
     """Build the bundle when missing, qualify, and apply the bundle retention policy. A previous run
     in ``out`` is set aside first."""
@@ -276,7 +308,8 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
     limit, probe_error = _probe_capacity(environment, model)  # before any download or build
     if probe_error:
         record = {"profile": model["model"], "task": model.get("task"), "category": "error", "reason": probe_error,
-                  "bundle_touched": False, "seconds": round(time.time() - started)}
+                  "bundle_built": False, "bundle_touched": False, "checkpoint_touched": False,
+                  "seconds": round(time.time() - started)}
         (out / "error.json").write_text(json.dumps(record, indent=2))
         return record
     if limit:
@@ -296,13 +329,16 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
                 f"{', '.join(missing_dsos)} under {runtime_raw}"
             ),
             "preexisting": True,
+            "checkpoint_touched": False,
         }
         (out / "build.json").write_text(json.dumps({**record, **build}, indent=2))
         record.update(
             category="build-failed",
             build_phase="family_dso_build",
             reason=build["reason"],
+            bundle_built=False,
             bundle_touched=False,
+            checkpoint_touched=False,
         )
         cleanup = {"bundle_policy": bundle_policy, "hf_cache_policy": hf_policy,
                    "temporary_files": retention.cleanup_temporary(environment, out, "build-failed")}
@@ -312,18 +348,18 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
         return record
 
     (out / RUN_KEY).write_text(run_key(environment, model) + "\n")
-    bundle_preexisted = (
-        bundles.bundle_path(environment, model).is_file()
-        if environment.values.get("bundle_root") and (model.get("candidate") or {}).get("bundle")
-        else False
-    )
+    has_bundle = bool(environment.values.get("bundle_root") and (model.get("candidate") or {}).get("bundle"))
+    bundle_file = bundles.bundle_path(environment, model) if has_bundle else None
+    bundle_preexisted = bundle_file.is_file() if bundle_file is not None else False
     reached_build = False
+    checkpoint_touched = False
     with ThreadPoolExecutor(max_workers=1) as warm:
         warm.submit(warm_selections, environment, model)  # CPU work while the GPU builds
         step = "ref_env_install"
         try:
             python = reference_python(environment, model)  # the family's requirements, as CI builds
             step = "asset_fetch"
+            checkpoint_touched = True
             prefetch(environment, model)  # outside the GPU lock the build takes
             step = "engine_build"
             reached_build = True
@@ -335,13 +371,23 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
                 "build_phase": bundles.classify_build_phase(reason, default=step),
                 "reason": reason,
                 "preexisting": bundle_preexisted,
+                "checkpoint_touched": checkpoint_touched,
             }
-    (out / "build.json").write_text(json.dumps({**record, **build}, indent=2))
-    bundle_touched = (
+    bundle_built = (
         build.get("status") == "built"
-        or (reached_build and build.get("status") == "failed" and not build.get("preexisting", bundle_preexisted))
+        or (
+            reached_build
+            and build.get("status") == "failed"
+            and not build.get("preexisting", bundle_preexisted)
+            and bundle_file is not None
+            and retention.has_heavy_bundle_files(bundle_file.parent)
+        )
     )
+    bundle_touched = bundle_built or build.get("status") == "reused"
+    record["bundle_built"] = bundle_built
     record["bundle_touched"] = bundle_touched
+    record["checkpoint_touched"] = checkpoint_touched
+    (out / "build.json").write_text(json.dumps({**record, **build}, indent=2))
     if build["status"] == "failed":
         record.update(
             category="build-failed",
@@ -371,6 +417,20 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
             category = "pass"
         if retention.should_delete_bundle(bundle_policy, category, built=build.get("status") == "built"):
             record["bundle_deleted"] = retention.delete_bundle(environment, model)
+    # Reconcile persisted failure ledgers after standalone `run` as well as campaign `run-all`
+    # (clear_* is a no-op when no ledger entry exists and never creates files on unmanaged caches).
+    if record["category"] not in _EVICTABLE_FAILURE_CATEGORIES and record["category"] != "environment-blocked":
+        bdir = _bundle_dir_rel(model)
+        if bdir and environment.values.get("bundle_root"):
+            bundle_root_path = Path(environment["bundle_root"])
+            if build.get("status") == "built":
+                retention.clear_failed_bundle(bundle_root_path, bdir)
+            else:
+                retention.clear_failed_bundle(bundle_root_path, bdir, profile=model["model"])
+        if environment.values.get("hf_hub_cache"):
+            hf_cache_path = Path(environment["hf_hub_cache"])
+            for repo in checkpoints(model):
+                retention.clear_failed_checkpoint(hf_cache_path, repo, profile=model["model"])
     category = record["category"]
     if category == "measured" and record.get("acc") == "pass" and record.get("perf") == "measured":
         category = "pass"
@@ -421,15 +481,18 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
             rerun: bool = False, prefetch_next: bool = True, keep_order: bool = False) -> list[dict[str, Any]]:
     """Each profile in turn (grouped by checkpoint, or in the given order with ``keep_order``: an assignment's);
     campaign.jsonl records the host, start time, and outcome of each."""
-    def _bundle_dir_rel(item: Mapping[str, Any]) -> str | None:
-        rel = (item.get("candidate") or {}).get("bundle")
-        if not rel:
-            return None
-        parent = Path(str(rel)).parent
-        return None if parent == Path(".") else str(parent)
-
     bundle_policy, hf_policy = retention.policies(environment)
     limits = retention.failed_limits(environment)
+    manage_bundle_ledger = (
+        bundle_policy != "retain"
+        or limits["failed_bundle_budget_bytes"] is not None
+        or limits["failed_bundle_ttl_seconds"] is not None
+    )
+    manage_hf_ledger = (
+        hf_policy != "retain"
+        or limits["failed_hf_budget_bytes"] is not None
+        or limits["failed_hf_ttl_seconds"] is not None
+    )
     protected_roots = [
         Path(environment.values[key]) for key in ("reference_env_root", "bundle_root")
         if environment.values.get(key)
@@ -485,34 +548,50 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                 record = run_one(environment, model, out)
             category = record["category"]
             bdir = _bundle_dir_rel(model)
-            if record.get("status") != "skipped":
+            if record.get("status") == "skipped":
+                if category in _EVICTABLE_FAILURE_CATEGORIES and _finished_failure_owns_checkpoint(out, category):
+                    for repo in checkpoints(model):
+                        failed_checkpoints.add(repo)
+                        failed_checkpoint_profiles.setdefault(repo, set()).add(profile)
+            else:
                 if category in _EVICTABLE_FAILURE_CATEGORIES:
-                    if record.get("build_phase") != "family_dso_build":
+                    checkpoint_evictable = (
+                        record.get("checkpoint_touched") is not False
+                        and record.get("build_phase") != "family_dso_build"
+                    )
+                    if checkpoint_evictable:
                         for repo in checkpoints(model):
                             failed_checkpoints.add(repo)
                             failed_checkpoint_profiles.setdefault(repo, set()).add(profile)
-                            if hf_cache_path is not None:
+                            if hf_cache_path is not None and manage_hf_ledger:
                                 retention.record_failed_checkpoint(hf_cache_path, repo, profile=profile)
                     bundle_evictable = (
-                        record.get("bundle_touched") is True
+                        (record.get("bundle_built") is True if "bundle_built" in record
+                         else record.get("bundle_touched") is True)
                         if bundle_policy == "delete_built_unless_error"
                         else record.get("bundle_touched") is not False
                     )
                     if bdir and bundle_evictable:
                         failed_bundle_dirs.add(bdir)
                         failed_bundle_profiles.setdefault(bdir, set()).add(profile)
-                        if bundle_root_path is not None:
+                        if bundle_root_path is not None and manage_bundle_ledger:
                             retention.record_failed_bundle(bundle_root_path, bdir, profile=profile)
                 elif category != "environment-blocked":
                     if bdir:
-                        remaining_b = failed_bundle_profiles.get(bdir)
-                        if remaining_b is not None:
-                            remaining_b.discard(profile)
-                            if not remaining_b:
-                                failed_bundle_profiles.pop(bdir, None)
-                                failed_bundle_dirs.discard(bdir)
-                        if bundle_root_path is not None:
-                            retention.clear_failed_bundle(bundle_root_path, bdir, profile=profile)
+                        if record.get("bundle_built") is True:
+                            failed_bundle_profiles.pop(bdir, None)
+                            failed_bundle_dirs.discard(bdir)
+                            if bundle_root_path is not None:
+                                retention.clear_failed_bundle(bundle_root_path, bdir)
+                        else:
+                            remaining_b = failed_bundle_profiles.get(bdir)
+                            if remaining_b is not None:
+                                remaining_b.discard(profile)
+                                if not remaining_b:
+                                    failed_bundle_profiles.pop(bdir, None)
+                                    failed_bundle_dirs.discard(bdir)
+                            if bundle_root_path is not None:
+                                retention.clear_failed_bundle(bundle_root_path, bdir, profile=profile)
                     for repo in checkpoints(model):
                         remaining_c = failed_checkpoint_profiles.get(repo)
                         if remaining_c is not None:
@@ -526,8 +605,9 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                 remaining[repo] -= 1
                 if (remaining[repo] == 0 and hf_policy == "delete_unused"
                         and repo not in failed_checkpoints
-                        and category != "environment-blocked"
-                        and record.get("build_phase") != "family_dso_build"):
+                        and not (hf_cache_path is not None and retention.is_failed_checkpoint(hf_cache_path, repo))
+                        and category not in _EVICTABLE_FAILURE_CATEGORIES
+                        and category != "environment-blocked"):
                     receipt = (
                         retention.delete_checkpoint(
                             Path(environment["hf_hub_cache"]), repo, protected_roots=protected_roots

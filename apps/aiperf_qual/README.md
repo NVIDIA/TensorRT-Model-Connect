@@ -407,9 +407,13 @@ batch advances (all default to `retain`):
 
 | key | values | effect |
 |---|---|---|
-| `bundle` | `retain`, `delete_on_pass`, `delete_unless_error`, `delete_built_unless_error` | delete `bundle_root/<name>/` after the model's run (`delete_built_unless_error`: only a bundle the run built itself); an `error` verdict always keeps it for the rerun |
+| `bundle` | `retain`, `delete_on_pass`, `delete_unless_error`, `delete_built_unless_error` | delete `bundle_root/<name>/` after the model's run (`delete_built_unless_error`: only a bundle the run built itself); `error`, `build-failed`, and `smoke-fail` verdicts keep the bundle unless bounded by `failed_bundle_*` limits |
 | `temporary_files` | `retain`, `delete_on_pass`, `delete_unless_error` | after scoring and server shutdown, remove generated request `scratch/` directories (images, videos, audio, arrays, uploaded inputs and initial noise); keep raw exports, scores, timings and logs |
-| `hf_cache` | `retain`, `delete_unused` | `run-all` deletes a checkpoint repository from `hf_hub_cache` once no remaining profile of the batch uses it |
+| `hf_cache` | `retain`, `delete_unused` | `run-all` deletes a checkpoint repository from `hf_hub_cache` once no remaining profile of the batch (and no unresolved failure entry) uses it |
+| `failed_bundle_budget_bytes` | non-negative integer | optional byte cap on retained failed bundles; evicts heavy binaries (`.bundle`, `.engine`, `.plan`, `.safetensors`, etc.) oldest-first while preserving small diagnostic logs/JSON |
+| `failed_bundle_ttl_seconds` | non-negative number | optional TTL (seconds since failure) after which heavy binaries in failed bundles are evicted |
+| `failed_hf_budget_bytes` | non-negative integer | optional byte cap on failed HF checkpoints (requires `hf_cache: delete_unused`); evicts oldest failed repos first while preserving active repos, `datasets--*`, and repos referenced by live symlinks under `reference_env_root`/`bundle_root` |
+| `failed_hf_ttl_seconds` | non-negative number | optional TTL (seconds since failure) after which failed HF checkpoints become eligible for eviction under `hf_cache: delete_unused` |
 
 `delete_on_pass` also accepts a benchmark result with passing Acc and complete Perf (`measured`).
 Partial timings and failed Acc keep their bundles under that policy.
@@ -419,9 +423,28 @@ statistics are excluded when a fallback succeeds.
 Use a cache and bundle root dedicated to this campaign when enabling deletion: `delete_unused`
 means unused by the selected batch, not by unrelated processes or campaigns sharing that cache.
 HF cache deletion removes raw checkpoint weights, so it is opt-in; the default keeps them.
-Even with `delete_unused`, a checkpoint needed by any profile with a framework/build error is kept.
-Build and framework errors keep bundles and temporary files. `retention.json` records the policies,
-removed paths and recovered bytes; checkpoint deletion is also recorded in `campaign.jsonl`.
+By default, even with `delete_unused`, a checkpoint needed by any profile with a framework/build error is kept.
+When non-`retain` policies or `failed_*` bounds are configured, persistent ledgers
+(`.trtmc-failed-bundles.json` under `bundle_root` and `.trtmc-failed-checkpoints.json` under `hf_hub_cache`)
+track failed artifact identities and failure timestamps across resumes and campaign fragments, reconcile
+them when profiles later pass or replace bundles, and defer deletion whenever live symlinks under
+`reference_env_root`/`bundle_root` reference a checkpoint or cannot be fully scanned.
+Build and framework errors keep bundles and temporary files unless `failed_bundle_*` bounds evict heavy
+binaries. `retention.json` records the policies, removed paths and recovered bytes; checkpoint deletion
+and bounded failure evictions are also recorded in `campaign.jsonl`.
+
+### Pre-flight validation and build-phase diagnostics
+
+Run `trtmc-aiperf-qual preflight --environment <env.yaml> [--profile <name> ...] [--prepare-env] [--online] [--skip-datasets]`
+before a campaign to validate each profile's required family C++ runtime DSO under `runtime_root`,
+reference environment compatibility (`AutoConfig`, tokenizer/processor, chat templates, `timm`, and family
+`adapter.py`/`inputs.py` inside the model's actual reference Python interpreter), and filtered `absolute`
+dataset plans (catching zero-sample sequence truncation and dataset schema errors). Excluded profiles are
+emitted explicitly with `status: "excluded"`.
+
+Build and startup failures in `build.json`, `campaign.jsonl`, and HTML reports are classified into eight
+diagnostic phases: `asset_fetch`, `ref_env_install`, `reference_prepare`, `family_dso_build`,
+`support_resolution`, `engine_build`, `bundle_inspect`, and `worker_load`.
 
 For disk-constrained runs that keep raw weights:
 

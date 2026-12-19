@@ -387,7 +387,8 @@ def test_preflight_catches_missing_adapter_class_and_chat_endpoint_and_online_en
     adapter.parent.mkdir(parents=True)
     adapter.write_text("VALUE = 1\n")  # imports cleanly, but defines no Adapter class
 
-    env = Environment({"repo": str(repo), "serve_python": sys.executable})
+    real_serving = str(Path(__file__).resolve().parents[3] / "apps" / "perf_serving")
+    env = Environment({"repo": str(repo), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": real_serving}})
     model = {
         "model": "no-adapter-cls",
         "family": "no_cls",
@@ -418,3 +419,208 @@ def test_preflight_catches_missing_adapter_class_and_chat_endpoint_and_online_en
     assert "HF_HUB_OFFLINE" not in seen_env
     preflight.check_reference_env_compat(env, model, python=sys.executable, offline=True)
     assert seen_env.get("HF_HUB_OFFLINE") == "1"
+
+
+def test_diagnostic_artifact_tails_parses_real_benchmark_error_list_schema(tmp_path):
+    bench_root = Path(__file__).resolve().parents[3] / "apps" / "benchmark"
+    if str(bench_root) not in sys.path:
+        sys.path.insert(0, str(bench_root))
+    from trtmc_benchmark.types import BenchmarkError
+
+    out = tmp_path / "out"
+    out.mkdir()
+    stderr_file = out / "child.stderr.log"
+    stderr_file.write_text("ValueError: Unrecognized configuration class for model_type foo\n")
+    err = BenchmarkError(
+        "build failed",
+        stage="build",
+        domain="model_support",
+        code="unsupported_model",
+        artifacts=(("stderr", stderr_file),),
+    )
+    diag = err.command_diagnostic()
+    assert isinstance(diag, dict) and isinstance(diag["artifacts"], list)
+    tail = bundles._diagnostic_artifact_tails(diag, allowed_roots=[out])
+    assert "Unrecognized configuration class" in tail
+    assert bundles.classify_build_phase("build failed", tail) == "support_resolution"
+
+
+def test_worker_startup_timeout_attributes_to_worker_load():
+    msg = "worker startup timed out after 900s"
+    assert bundles.classify_build_phase(msg, default=None) == "worker_load"
+    report = {"verdict": {"category": "error"}, "errors": {"candidate": msg}}
+    assert campaign._classify_report_failure_phase(report) == "worker_load"
+
+
+def test_reference_prepare_timeout_attributes_to_reference_prepare(tmp_path, monkeypatch):
+    serving_root = Path(__file__).resolve().parents[3] / "apps" / "perf_serving"
+    if str(serving_root) not in sys.path:
+        sys.path.insert(0, str(serving_root))
+    from trtmc_perf_serving import environments
+
+    prepare_script = tmp_path / "prepare_demo.py"
+    prepare_script.write_text("print('prep')\n")
+
+    def fake_run(cmd, *args, **kwargs):
+        if str(prepare_script) in [str(c) for c in cmd]:
+            raise environments.subprocess.TimeoutExpired(cmd, timeout=10)
+        if "-m" in cmd and "venv" in cmd:
+            env_dir = Path(cmd[-1])
+            (env_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (env_dir / "bin" / "python").write_text("#!/bin/sh\n")
+            (env_dir / "lib" / "python3.12" / "site-packages").mkdir(parents=True, exist_ok=True)
+        return type("Res", (), {"returncode": 0, "stdout": ""})()
+
+    monkeypatch.setattr(environments.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError) as exc_info:
+        environments.reference_python(None, tmp_path / "ref-envs", prepare=prepare_script)
+    assert "[reference_prepare]" in str(exc_info.value)
+    assert bundles.classify_build_phase(str(exc_info.value), default="ref_env_install") == "reference_prepare"
+
+
+def test_preflight_chat_template_checks_vlm_text_chat_and_nested_suite_request(tmp_path):
+    # Nested suite_definition.request.use_chat_template is detected for vision and text suites.
+    vlm_vision_model = {
+        "model": "qwen3-vl-8b",
+        "operation": "generate",
+        "absolute": [
+            {
+                "suite": "mmstar-val-1500",
+                "metric": "exact",
+                "suite_definition": {
+                    "fields": {"prompt": "prompt", "image": "image_path"},
+                    "request": {"use_chat_template": True},
+                },
+            }
+        ],
+    }
+    assert preflight._chat_template_requirements(vlm_vision_model) == (False, True)
+    assert preflight._uses_chat_template(vlm_vision_model) is True
+
+    # VLM running text-only chat requires tokenizer.chat_template; processor.chat_template alone must fail.
+    fake_site = tmp_path / "fake_site"
+    fake_site.mkdir()
+    (fake_site / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'gemma3'\n"
+        "    vision_config = {}\n"
+        "class _Tok:\n"
+        "    chat_template = None\n"
+        "class _Proc:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    tokenizer = _Tok()\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoProcessor:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Proc()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Tok()\n"
+    )
+    env = Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(fake_site)}})
+    vlm_text_chat_model = {
+        "model": "gemma-3-4b-it",
+        "family": "gemma3",
+        "operation": "generate",
+        "candidate": {"checkpoint": "google/gemma-3-4b-it"},
+        "reference": {"backend": "reference", "model": "google/gemma-3-4b-it"},
+        "absolute": [{"suite": "mmlu-0shot", "endpoint": "chat"}],
+    }
+    assert preflight._chat_template_requirements(vlm_text_chat_model) == (True, False)
+    res = preflight.check_reference_env_compat(env, vlm_text_chat_model, python=sys.executable)
+    assert res["status"] == "fail"
+    assert res["checks"]["chat_template"].startswith("fail:")
+
+
+def test_preflight_adapter_import_failure_and_missing_timm_are_not_masked(tmp_path):
+    repo = tmp_path / "repo"
+    adapter = repo / "families" / "sam3" / "reference" / "adapter.py"
+    adapter.parent.mkdir(parents=True)
+    adapter.write_text("class Adapter:\n    pass\n")
+
+    # Shadow trtmc_perf_serving with an ImportError simulating missing torch in the serving interpreter.
+    broken_site = tmp_path / "broken_site"
+    (broken_site / "trtmc_perf_serving" / "backends").mkdir(parents=True)
+    (broken_site / "trtmc_perf_serving" / "__init__.py").write_text("")
+    (broken_site / "trtmc_perf_serving" / "backends" / "__init__.py").write_text("")
+    (broken_site / "trtmc_perf_serving" / "backends" / "reference.py").write_text(
+        "raise ModuleNotFoundError(\"No module named 'torch'\")\n"
+    )
+    (broken_site / "timm.py").write_text("raise ModuleNotFoundError(\"No module named 'timm'\")\n")
+
+    env = Environment({"repo": str(repo), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(broken_site)}})
+    sam_model = {
+        "model": "sam3",
+        "family": "sam3",
+        "operation": "segment_prompted",
+        "candidate": {},
+        "reference": {"backend": "reference", "adapter": str(adapter)},
+    }
+    sam_res = preflight.check_reference_env_compat(env, sam_model, python=sys.executable)
+    assert sam_res["status"] == "fail"
+    assert "torch" in sam_res["checks"]["reference_adapter"]
+
+    timm_model = {
+        "model": "hrnet-w18",
+        "family": "hrnet",
+        "operation": "classify",
+        "candidate": {"checkpoint": "timm/hrnet_w18.ms_aug_in1k"},
+        "reference": {"backend": "reference", "model": "timm/hrnet_w18.ms_aug_in1k"},
+    }
+    timm_res = preflight.check_reference_env_compat(env, timm_model, python=sys.executable)
+    assert timm_res["status"] == "fail"
+    assert "timm" in timm_res["checks"]
+
+
+def test_preflight_failed_prepare_env_does_not_repeat_setup_during_dataset_plan(tmp_path, monkeypatch):
+    from trtmc_aiperf_qual import services
+
+    calls = 0
+
+    def failing_ref_python(*a, **k):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("[ref_env_install] pip install failed")
+
+    monkeypatch.setattr(services, "reference_python", failing_ref_python)
+    env = Environment({"repo": str(tmp_path), "serve_python": sys.executable})
+    model = {
+        "model": "dlrmv3-fp32",
+        "family": "dlrmv3",
+        "task": "recommendation",
+        "operation": "regress",
+        "candidate": {},
+        "reference": {"backend": "reference", "requirements": "families/dlrmv3/requirements.txt"},
+        "absolute": [
+            {"suite": "dlrm-suite", "metric": "mse", "suite_definition": {"source": {"kind": "family_inputs"}}}
+        ],
+    }
+    report = preflight.preflight_model(env, model, prepare_env=True)
+    assert report["status"] == "fail"
+    assert calls == 1
+    assert report["checks"]["dataset_plan"]["status"] == "fail"
+
+
+def test_preflight_cli_emits_explicit_exclusion_record_and_nonzero_exit(tmp_path, monkeypatch, capsys):
+    from trtmc_aiperf_qual import cli, selection
+
+    env_file = tmp_path / "env.yaml"
+    env_file.write_text(f"repo: {tmp_path}\nserve_python: {sys.executable}\n")
+    monkeypatch.setattr(
+        selection,
+        "machine_run_list",
+        lambda env, profiles, ignore_exclusions=False: (
+            [],
+            [{"profile": "mpt-tiny-random-fp32", "task": "text_generation", "reason": "excluded by test", "source": "machine"}],
+        ),
+    )
+    rc = cli.main(["preflight", "--environment", str(env_file), "--profile", "mpt-tiny-random-fp32"])
+    out = capsys.readouterr().out.strip().splitlines()
+    assert rc == 2
+    assert len(out) == 1
+    payload = json.loads(out[0])
+    assert payload["profile"] == "mpt-tiny-random-fp32"
+    assert payload["status"] == "excluded"
+    assert payload["category"] == "excluded"

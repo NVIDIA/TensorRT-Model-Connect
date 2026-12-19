@@ -50,15 +50,19 @@ def _inherit_site_packages(environment: Path) -> None:
     (children[0] / "trtmc-serving-environment.pth").write_text("\n".join(parents) + "\n")
 
 
-def _run(command: list[str], log: Path, timeout: int, *, phase: str | None = None) -> None:
+def _run(command: list[str], log: Path, timeout: int) -> None:
     env = {**os.environ, "MAX_JOBS": os.environ.get("MAX_JOBS", "4")}  # bounded extension builds
     with open(log, "a") as handle:
         handle.write(f"+ {' '.join(command)}\n")
         handle.flush()
-        code = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, env=env, timeout=timeout).returncode
+        try:
+            code = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, env=env, timeout=timeout).returncode
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"{' '.join(command[:4])} timed out after {timeout}s; see {log}") from error
+        except OSError as error:
+            raise RuntimeError(f"{' '.join(command[:4])} failed to start ({error}); see {log}") from error
     if code != 0:
-        prefix = f"[{phase}] " if phase else ""
-        raise RuntimeError(f"{prefix}{' '.join(command[:4])} failed (exit {code}); see {log}")
+        raise RuntimeError(f"{' '.join(command[:4])} failed (exit {code}); see {log}")
 
 
 def reference_python(requirements: Path | None, root: Path, *, build_isolation: bool = True,
@@ -105,6 +109,10 @@ def reference_python(requirements: Path | None, root: Path, *, build_isolation: 
     def _run_phase(command: list[str], timeout: int, phase: str) -> None:
         try:
             _run(command, log, timeout)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"[{phase}] {' '.join(command[:4])} timed out after {timeout}s; see {log}") from error
+        except OSError as error:
+            raise RuntimeError(f"[{phase}] {' '.join(command[:4])} failed to start ({error}); see {log}") from error
         except RuntimeError as error:
             if f"[{phase}]" in str(error):
                 raise

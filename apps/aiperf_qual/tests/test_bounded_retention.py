@@ -393,3 +393,276 @@ def test_prune_failed_bundles_rejects_path_traversal_outside_bundle_root(tmp_pat
     receipt = retention.prune_failed_bundles(bundles_root, ["../outside"], budget_bytes=0)
     assert receipt["evicted"] == []
     assert secret.is_file()
+
+
+def test_resuming_failed_campaign_and_shared_checkpoint_keep_retained_weights(tmp_path, monkeypatch):
+    bundles_root = tmp_path / "bundles"
+    hub = tmp_path / "hub"
+    out_root = tmp_path / "out"
+    bundles_root.mkdir()
+    hub.mkdir()
+
+    ckpt = hub / "models--org--shared" / "weights.bin"
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_bytes(b"S" * 4096)
+
+    model_a = {
+        "model": "profile-a",
+        "task": "text_generation",
+        "candidate": {"bundle": "profile-a/profile-a.bundle", "checkpoint": "org/shared"},
+        "reference": {"model": "org/shared"},
+    }
+    model_b = {
+        "model": "profile-b",
+        "task": "text_generation",
+        "candidate": {"bundle": "profile-b/profile-b.bundle", "checkpoint": "org/shared"},
+        "reference": {"model": "org/shared"},
+    }
+
+    monkeypatch.setattr(campaign, "_probe_capacity", lambda env, m: (None, None))
+    monkeypatch.setattr(campaign.gold_metrics, "preflight_code_sandbox", lambda *a, **k: None)
+    monkeypatch.setattr(campaign, "run_key", lambda env, m: f"key-{m['model']}")
+
+    # Scenario A: Profile A fails its build without any budget/TTL; resuming unchanged must keep checkpoint.
+    def fail_a(env, model, out):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / campaign.RUN_KEY).write_text(f"key-{model['model']}\n")
+        (out / "build.json").write_text(json.dumps({"status": "failed", "build_phase": "engine_build", "checkpoint_touched": True}))
+        return {"profile": model["model"], "category": "build-failed", "build_phase": "engine_build", "checkpoint_touched": True}
+
+    monkeypatch.setattr(campaign, "run_one", fail_a)
+    env_no_limits = Environment({
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(hub),
+        "retention": {"bundle": "delete_on_pass", "hf_cache": "delete_unused"},
+    })
+    campaign.run_all(env_no_limits, [model_a], out_root, prefetch_next=False, keep_order=True)
+    assert ckpt.is_file()
+
+    # Remove ledger to prove resumed skipped profile alone also protects the checkpoint.
+    ledger_path = hub / retention.FAILED_CHECKPOINTS_LEDGER
+    if ledger_path.exists():
+        ledger_path.unlink()
+    resumed = campaign.run_all(env_no_limits, [model_a], out_root, prefetch_next=False, keep_order=True)
+    assert resumed[0]["status"] == "skipped"
+    assert ckpt.is_file()
+
+    # Scenario B: Profile A fails under 24h TTL; separate campaign passes Profile B sharing org/shared.
+    env_ttl = Environment({
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(hub),
+        "retention": {"bundle": "delete_on_pass", "hf_cache": "delete_unused", "failed_hf_ttl_seconds": 86400},
+    })
+    campaign.run_all(env_ttl, [model_a], out_root / "frag-a", prefetch_next=False, keep_order=True)
+    assert ckpt.is_file()
+
+    monkeypatch.setattr(
+        campaign,
+        "run_one",
+        lambda env, m, o: {"profile": m["model"], "category": "pass", "bundle_touched": True, "checkpoint_touched": True},
+    )
+    campaign.run_all(env_ttl, [model_b], out_root / "frag-b", prefetch_next=False, keep_order=True)
+    assert ckpt.is_file()
+
+
+def test_stale_bundle_ledger_does_not_evict_replacement_and_standalone_run_reconciles(tmp_path, monkeypatch):
+    bundles_root = tmp_path / "bundles"
+    hub = tmp_path / "hub"
+    bundles_root.mkdir()
+    hub.mkdir()
+
+    # Empty failed bundle directory must not even be registered in the failure ledger.
+    empty_dir = bundles_root / "m-empty"
+    empty_dir.mkdir()
+    retention.record_failed_bundle(bundles_root, "m-empty", profile="m-empty", now=1000.0)
+    assert not retention.has_failed_ledger_entries(bundles_root, retention.FAILED_BUNDLES_LEDGER)
+
+    # Record a real failed bundle, then replace it with a fresh valid bundle.
+    bdir = bundles_root / "m-repl"
+    bdir.mkdir()
+    bfile = bdir / "m-repl.bundle"
+    bfile.write_bytes(b"OLD" * 2048)
+    retention.record_failed_bundle(bundles_root, "m-repl", profile="m-repl", now=1000.0)
+    assert retention.has_failed_ledger_entries(bundles_root, retention.FAILED_BUNDLES_LEDGER)
+
+    # Replacement bundle written later has new content/size/inode -> stale ledger must be invalidated, not evicted.
+    bfile.unlink()
+    bfile.write_bytes(b"NEW-VALID-BUNDLE" * 1024)
+    receipt = retention.prune_failed_bundles(bundles_root, [], budget_bytes=0, now=5000.0)
+    assert receipt["evicted"] == []
+    assert bfile.is_file()
+    assert not retention.has_failed_ledger_entries(bundles_root, retention.FAILED_BUNDLES_LEDGER)
+
+    # Standalone run_one() passing reconciles persisted bundle and checkpoint failure ledgers.
+    retention.record_failed_bundle(bundles_root, "m-repl", profile="m-repl", now=1000.0)
+    retention.record_failed_checkpoint(hub, "org/m-repl", profile="m-repl", now=1000.0)
+    model = {
+        "model": "m-repl",
+        "task": "text_generation",
+        "candidate": {"bundle": "m-repl/m-repl.bundle", "checkpoint": "org/m-repl"},
+        "reference": {"model": "org/m-repl"},
+    }
+    env = Environment({
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(hub),
+        "retention": {"bundle": "retain", "hf_cache": "retain"},
+    })
+    monkeypatch.setattr(campaign.gold_metrics, "preflight_code_sandbox", lambda *a, **k: None)
+    monkeypatch.setattr(campaign, "_probe_capacity", lambda *a, **k: (None, None))
+    monkeypatch.setattr(campaign, "_missing_family_dsos", lambda *a, **k: [])
+    monkeypatch.setattr(campaign, "run_key", lambda *a, **k: "k-repl")
+    monkeypatch.setattr(campaign, "warm_selections", lambda *a, **k: None)
+    monkeypatch.setattr(campaign, "reference_python", lambda *a, **k: "/usr/bin/python3")
+    monkeypatch.setattr(campaign, "prefetch", lambda *a, **k: None)
+    monkeypatch.setattr(campaign.bundles, "ensure_bundle", lambda *a, **k: {"status": "reused"})
+    monkeypatch.setattr(campaign, "qualify", lambda *a, **k: {"verdict": {"category": "pass"}})
+
+    rec = campaign.run_one(env, model, tmp_path / "standalone-out")
+    assert rec["category"] == "pass"
+    assert not retention.has_failed_ledger_entries(bundles_root, retention.FAILED_BUNDLES_LEDGER)
+    assert not retention.has_failed_ledger_entries(hub, retention.FAILED_CHECKPOINTS_LEDGER)
+
+
+def test_readonly_cache_and_unmanaged_policies_never_abort_campaign(tmp_path, monkeypatch):
+    bundles_root = tmp_path / "bundles"
+    hub = tmp_path / "hub"
+    out_root = tmp_path / "out"
+    bundles_root.mkdir()
+    hub.mkdir()
+
+    model = {
+        "model": "m-ro",
+        "task": "text_generation",
+        "candidate": {"bundle": "m-ro/m-ro.bundle", "checkpoint": "org/m-ro"},
+        "reference": {"model": "org/m-ro"},
+    }
+    monkeypatch.setattr(campaign, "_probe_capacity", lambda *a, **k: (None, None))
+    monkeypatch.setattr(campaign.gold_metrics, "preflight_code_sandbox", lambda *a, **k: None)
+    monkeypatch.setattr(
+        campaign,
+        "run_one",
+        lambda e, m, o: {"profile": m["model"], "category": "error", "bundle_touched": True, "checkpoint_touched": True},
+    )
+
+    os.chmod(hub, 0o555)
+    os.chmod(bundles_root, 0o555)
+    try:
+        # Unmanaged default retain policy skips ledger writes and succeeds cleanly.
+        env_retain = Environment({"bundle_root": str(bundles_root), "hf_hub_cache": str(hub)})
+        recs = campaign.run_all(env_retain, [model], out_root / "r1", prefetch_next=False, keep_order=True)
+        assert len(recs) == 1
+        assert (out_root / "r1" / "campaign.jsonl").is_file()
+
+        # Even with managed policy on read-only cache, PermissionError in ledger write must not abort campaign.
+        env_managed = Environment({
+            "bundle_root": str(bundles_root),
+            "hf_hub_cache": str(hub),
+            "retention": {"bundle": "delete_on_pass", "hf_cache": "delete_unused", "failed_hf_budget_bytes": 1024},
+        })
+        recs2 = campaign.run_all(env_managed, [model], out_root / "r2", prefetch_next=False, keep_order=True)
+        assert len(recs2) == 1
+        assert (out_root / "r2" / "campaign.jsonl").is_file()
+    finally:
+        os.chmod(hub, 0o755)
+        os.chmod(bundles_root, 0o755)
+
+
+def test_incomplete_symlink_scan_defers_checkpoint_deletion(tmp_path):
+    hub = tmp_path / "hub"
+    ref_root = tmp_path / "ref-envs"
+    weights = hub / "models--org--linked" / "weights.bin"
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"W" * 4096)
+
+    overlay = ref_root / "env1" / "trtmc-reference" / "locked-dir"
+    overlay.mkdir(parents=True)
+    link = overlay / "weights.bin"
+    link.symlink_to(weights)
+
+    # Permit traversal (execute) but deny directory listing (read) so os.walk fails on locked-dir.
+    os.chmod(overlay, 0o111)
+    try:
+        assert link.read_bytes() == b"W" * 4096
+        direct = retention.delete_checkpoint(hub, "org/linked", protected_roots=[ref_root])
+        assert direct["status"] == "protected"
+        assert "incomplete symlink scan" in direct["reason"]
+        assert weights.is_file()
+
+        pruned = retention.prune_failed_checkpoints(
+            hub, ["org/linked"], budget_bytes=0, ttl_seconds=0, protected_roots=[ref_root]
+        )
+        assert pruned["evicted"] == []
+        assert "org/linked" in pruned["protected_skipped"]
+        assert pruned.get("scan_errors")
+        assert weights.is_file()
+    finally:
+        os.chmod(overlay, 0o755)
+
+
+def test_failed_capacity_probe_never_evicts_untouched_checkpoint(tmp_path, monkeypatch):
+    bundles_root = tmp_path / "bundles"
+    hub = tmp_path / "hub"
+    out_root = tmp_path / "out"
+    bundles_root.mkdir()
+    hub.mkdir()
+    ckpt = hub / "models--org--pre" / "weights.bin"
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_bytes(b"P" * 4096)
+
+    model = {
+        "model": "m-probe-fail",
+        "task": "text_generation",
+        "candidate": {"bundle": "m-probe-fail/m-probe-fail.bundle", "checkpoint": "org/pre"},
+        "reference": {"model": "org/pre"},
+    }
+    monkeypatch.setattr(campaign.gold_metrics, "preflight_code_sandbox", lambda *a, **k: None)
+    monkeypatch.setattr(campaign, "_probe_capacity", lambda *a, **k: (None, "platform probe failed: no GPU"))
+
+    env = Environment({
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(hub),
+        "retention": {"bundle": "delete_on_pass", "hf_cache": "delete_unused", "failed_hf_budget_bytes": 0},
+    })
+    recs = campaign.run_all(env, [model], out_root, prefetch_next=False, keep_order=True)
+    assert recs[0]["category"] == "error"
+    assert recs[0]["checkpoint_touched"] is False
+    assert ckpt.is_file()
+
+
+def test_new_failure_ttl_uses_recorded_failure_time_not_old_file_mtime(tmp_path):
+    hub = tmp_path / "hub"
+    bundles_root = tmp_path / "bundles"
+    hub.mkdir()
+    bundles_root.mkdir()
+
+    # Old checkpoint cached long ago (mtime=1000) fails for the first time at t=10000.
+    ckpt = hub / "models--org--old-cached" / "weights.bin"
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_bytes(b"C" * 4096)
+    os.utime(ckpt, (1000, 1000))
+    os.utime(ckpt.parent, (1000, 1000))
+    retention.record_failed_checkpoint(hub, "org/old-cached", profile="p1", now=10000.0)
+
+    keep = retention.prune_failed_checkpoints(hub, [], ttl_seconds=3600, now=10100.0)
+    assert keep["evicted"] == []
+    assert ckpt.is_file()
+
+    expire = retention.prune_failed_checkpoints(hub, [], ttl_seconds=3600, now=13700.0)
+    assert expire["evicted"] == ["org/old-cached"]
+    assert not ckpt.exists()
+
+    # Same behavior for old bundle directory whose first recorded failure is recent.
+    bfile = bundles_root / "old-b" / "old-b.bundle"
+    bfile.parent.mkdir(parents=True)
+    bfile.write_bytes(b"B" * 4096)
+    os.utime(bfile, (1000, 1000))
+    os.utime(bfile.parent, (1000, 1000))
+    retention.record_failed_bundle(bundles_root, "old-b", profile="p1", now=10000.0)
+
+    keep_b = retention.prune_failed_bundles(bundles_root, [], ttl_seconds=3600, now=10100.0)
+    assert keep_b["evicted"] == []
+    assert bfile.is_file()
+
+    expire_b = retention.prune_failed_bundles(bundles_root, [], ttl_seconds=3600, now=13700.0)
+    assert expire_b["evicted"] == ["old-b"]
+    assert not bfile.exists()

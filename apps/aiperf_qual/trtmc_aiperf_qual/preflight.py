@@ -153,20 +153,8 @@ def _load_adapter_class(file_path):
         _fail("reference_adapter", FileNotFoundError(f"missing {p}"))
         return
     try:
-        try:
-            from trtmc_perf_serving.backends.reference import _family_adapter
-            adapter_cls = _family_adapter(str(p))
-        except ImportError:
-            name = f"trtmc_family_native_{p.parent.parent.name}"
-            spec = importlib.util.spec_from_file_location(name, p)
-            if spec is None or spec.loader is None:
-                raise ImportError(f"cannot build module spec for {p}")
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[name] = mod
-            spec.loader.exec_module(mod)
-            if not hasattr(mod, "Adapter"):
-                raise RuntimeError(f"{p} defines no Adapter")
-            adapter_cls = mod.Adapter
+        from trtmc_perf_serving.backends.reference import _family_adapter
+        adapter_cls = _family_adapter(str(p))
         if not callable(adapter_cls):
             raise TypeError(f"{p}: Adapter is not callable")
         result["checks"]["reference_adapter"] = f"ok ({getattr(adapter_cls, '__name__', type(adapter_cls).__name__)})"
@@ -189,15 +177,28 @@ trust_remote_code = bool(payload.get("trust_remote_code"))
 local_only = bool(payload.get("offline"))
 operation = str(payload.get("operation") or "")
 require_chat_template = bool(payload.get("require_chat_template"))
+require_text_chat_template = bool(payload.get("require_text_chat_template", require_chat_template))
+require_vision_chat_template = bool(payload.get("require_vision_chat_template", False))
 processor_kwargs = dict(payload.get("processor_kwargs") or {})
 is_diffusion = operation in ("generate_image", "generate_video", "edit_image")
 has_custom_adapter = bool(adapter_path)
+is_timm = bool(ref_model) and str(ref_model).startswith("timm/")
 needs_generic_check = (
     bool(ref_model)
-    and not str(ref_model).startswith("timm/")
+    and not is_timm
     and payload.get("backend") == "reference"
     and not has_custom_adapter
 )
+
+if is_timm and payload.get("backend") == "reference" and not has_custom_adapter:
+    try:
+        import timm
+        import torch
+        if not callable(getattr(timm, "create_model", None)):
+            raise AttributeError("timm.create_model is not callable")
+        result["checks"]["timm"] = f"ok ({getattr(timm, '__version__', 'installed')}, torch {getattr(torch, '__version__', '?')})"
+    except Exception as error:
+        _fail("timm", error)
 
 if needs_generic_check:
     kwargs = {"trust_remote_code": trust_remote_code, "local_files_only": local_only}
@@ -233,11 +234,19 @@ if needs_generic_check:
                     _fail("tokenizer", AttributeError(f"{type(proc).__name__} has no tokenizer"))
                 else:
                     result["checks"]["tokenizer"] = f"ok ({type(tok).__name__})"
-                    if require_chat_template:
-                        if getattr(proc, "chat_template", None) or getattr(tok, "chat_template", None):
+                    if require_text_chat_template:
+                        # Text-only chat on a VLM calls self.tokenizer.apply_chat_template directly;
+                        # processor.chat_template alone does not satisfy tokenizer chat rendering.
+                        if getattr(tok, "chat_template", None):
                             result["checks"]["chat_template"] = "ok"
                         else:
-                            _fail("chat_template", ValueError("processor/tokenizer has no chat_template configured"))
+                            _fail("chat_template", ValueError("tokenizer has no chat_template configured for text chat"))
+                    if require_vision_chat_template:
+                        vkey = "vision_chat_template" if require_text_chat_template else "chat_template"
+                        if getattr(proc, "chat_template", None) or getattr(tok, "chat_template", None):
+                            result["checks"][vkey] = "ok"
+                        else:
+                            _fail(vkey, ValueError("processor/tokenizer has no chat_template configured"))
             except Exception as error:
                 _fail("processor", error)
         else:
@@ -245,7 +254,7 @@ if needs_generic_check:
                 from transformers import AutoTokenizer
                 tok = AutoTokenizer.from_pretrained(ref_model, **kwargs)
                 result["checks"]["tokenizer"] = f"ok ({type(tok).__name__})"
-                if require_chat_template:
+                if require_text_chat_template or require_vision_chat_template:
                     if getattr(tok, "chat_template", None):
                         result["checks"]["chat_template"] = "ok"
                     else:
@@ -257,7 +266,7 @@ if needs_generic_check:
             from transformers import AutoTokenizer
             tok = AutoTokenizer.from_pretrained(ref_model, **kwargs)
             result["checks"]["tokenizer"] = f"ok ({type(tok).__name__})"
-            if require_chat_template:
+            if require_text_chat_template or require_vision_chat_template:
                 if getattr(tok, "chat_template", None):
                     result["checks"]["chat_template"] = "ok"
                 else:
@@ -286,19 +295,24 @@ if needs_generic_check:
         except Exception as error:
             _fail("processor", error)
 
-if require_chat_template and candidate_model and "chat_template" not in result["checks"]:
+if require_text_chat_template and candidate_model and (
+    "chat_template" not in result["checks"]
+    or candidate_model != ref_model
+    or candidate_revision != revision
+):
     cand_kwargs = {"trust_remote_code": trust_remote_code, "local_files_only": local_only}
     if candidate_revision:
         cand_kwargs["revision"] = candidate_revision
+    cand_key = "candidate_chat_template" if "chat_template" in result["checks"] else "chat_template"
     try:
         from transformers import AutoTokenizer
         ctok = AutoTokenizer.from_pretrained(candidate_model, **cand_kwargs)
         if getattr(ctok, "chat_template", None):
-            result["checks"]["chat_template"] = "ok"
+            result["checks"][cand_key] = "ok"
         else:
-            _fail("chat_template", ValueError("candidate tokenizer has no chat_template configured"))
+            _fail(cand_key, ValueError("candidate tokenizer has no chat_template configured"))
     except Exception as error:
-        _fail("chat_template", error)
+        _fail(cand_key, error)
 
 print(json.dumps(result))
 """
@@ -331,14 +345,59 @@ def check_family_dso(environment: Environment, model: Mapping[str, Any]) -> dict
     return {"status": "pass", "expected": expected, "missing": []}
 
 
-def _uses_chat_template(model: Mapping[str, Any]) -> bool:
-    catalog_request = model.get("catalog_request") or {}
-    if isinstance(catalog_request, Mapping) and ("messages" in catalog_request or catalog_request.get("use_chat_template")):
-        return True
+def _chat_template_requirements(model: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Return ``(require_text_chat_template, require_vision_chat_template)`` from all resolved requests."""
+    text = False
+    vision = False
+    operation = str(model.get("operation") or "")
+    catalog_request = model.get("catalog_request")
+    if isinstance(catalog_request, Mapping):
+        if catalog_request.get("image_path"):
+            if operation == "generate" or catalog_request.get("use_chat_template"):
+                vision = True
+        elif "messages" in catalog_request or catalog_request.get("use_chat_template"):
+            text = True
     for item in model.get("absolute") or ():
-        if isinstance(item, Mapping) and (item.get("use_chat_template") or item.get("endpoint") == "chat"):
-            return True
-    return False
+        if not isinstance(item, Mapping):
+            continue
+        suite_def = item.get("suite_definition") if isinstance(item.get("suite_definition"), Mapping) else {}
+        suite_req = suite_def.get("request") if isinstance(suite_def.get("request"), Mapping) else {}
+        fields = suite_def.get("fields") if isinstance(suite_def.get("fields"), Mapping) else {}
+        has_image = bool(suite_req.get("image_path") or "image" in fields or "images" in fields)
+        effective_chat = item.get("use_chat_template") if "use_chat_template" in item else suite_req.get("use_chat_template")
+        if item.get("endpoint") == "chat" or effective_chat:
+            if has_image:
+                vision = True
+            else:
+                text = True
+        elif has_image and effective_chat is not False and operation == "generate":
+            vision = True
+    perf = model.get("performance")
+    perf_suite = perf.get("suite") if isinstance(perf, Mapping) else None
+    if isinstance(perf_suite, Mapping):
+        perf_req = perf_suite.get("request") if isinstance(perf_suite.get("request"), Mapping) else {}
+        perf_fields = perf_suite.get("fields") if isinstance(perf_suite.get("fields"), Mapping) else {}
+        has_image = bool(perf_req.get("image_path") or "image" in perf_fields or "images" in perf_fields)
+        if perf_req.get("use_chat_template") or "messages" in perf_req:
+            if has_image:
+                vision = True
+            else:
+                text = True
+    for item in model.get("supplementary") or ():
+        if not isinstance(item, Mapping):
+            continue
+        req = item.get("request") if isinstance(item.get("request"), Mapping) else {}
+        if req.get("use_chat_template") or "messages" in req:
+            if req.get("image_path"):
+                vision = True
+            else:
+                text = True
+    return text, vision
+
+
+def _uses_chat_template(model: Mapping[str, Any]) -> bool:
+    text, vision = _chat_template_requirements(model)
+    return text or vision
 
 
 def check_reference_env_compat(
@@ -433,6 +492,7 @@ def check_reference_env_compat(
         ref_model = candidate_checkpoint
         ref_revision = reference.get("revision") or candidate_revision
 
+    require_text_chat, require_vision_chat = _chat_template_requirements(model)
     probe_payload = {
         "backend": reference.get("backend") or "reference",
         "operation": model.get("operation") or "",
@@ -441,7 +501,9 @@ def check_reference_env_compat(
         "candidate_model": candidate_checkpoint,
         "candidate_revision": candidate_revision,
         "trust_remote_code": bool(reference.get("trust_remote_code")),
-        "require_chat_template": _uses_chat_template(model),
+        "require_chat_template": require_text_chat or require_vision_chat,
+        "require_text_chat_template": require_text_chat,
+        "require_vision_chat_template": require_vision_chat,
         "processor_kwargs": dict((reference.get("options") or {}).get("processor_kwargs") or {}),
         "adapter": adapter,
         "inputs": inputs_path,
@@ -500,6 +562,7 @@ def check_dataset_plan(
     min_samples: int = 1,
     ref_python: str | None = None,
     ref_env_blocked: bool = False,
+    ref_env_failed: bool = False,
 ) -> dict[str, Any]:
     """Validate that every configured ``absolute`` benchmark produces at least ``min_samples`` valid
     filtered requests (catching 32/72-token bundle truncation and dataset schema/KeyError defects)."""
@@ -527,6 +590,18 @@ def check_dataset_plan(
             })
             errors.append(msg)
             blocked = True
+            continue
+        if source_kind == "family_inputs" and ref_env_failed:
+            msg = f"{suite_name}: reference environment preparation failed; skipping family_inputs dataset plan"
+            suites_report.append({
+                "suite": suite_name,
+                "status": "fail",
+                "effective_samples": 0,
+                "min_required_samples": min_samples,
+                "max_sequence_length": max_seq,
+                "error": msg,
+            })
+            errors.append(msg)
             continue
         try:
             planned = (
@@ -594,10 +669,11 @@ def preflight_model(
     )
     ref_python = ref_compat.get("interpreter") if ref_compat.get("status") != "blocked" else None
     ref_env_blocked = ref_compat.get("status") == "blocked"
+    ref_env_failed = ref_compat.get("status") == "fail" and ref_python is None
     dataset = (
         check_dataset_plan(
             environment, model, min_samples=min_samples,
-            ref_python=ref_python, ref_env_blocked=ref_env_blocked,
+            ref_python=ref_python, ref_env_blocked=ref_env_blocked, ref_env_failed=ref_env_failed,
         )
         if check_datasets
         else (
