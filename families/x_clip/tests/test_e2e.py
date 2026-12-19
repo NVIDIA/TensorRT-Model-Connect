@@ -15,9 +15,14 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((ROOT / "manifests/xclip-base-patch16-zero-shot.json").read_text())
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
-OWNED = {MANIFEST["family"], MANIFEST["name"], *CASES}
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+# The fp32 manifest names the checkpoint; every manifest pins the same one.
+MANIFEST = next(m for m in MANIFESTS if m["name"] == "xclip-base-patch16-zero-shot")
+assert all((m["hf_id"], m["hf_revision"]) == (MANIFEST["hf_id"], MANIFEST["hf_revision"])
+           for m in MANIFESTS)
+CASES = {case["name"]: case for manifest in MANIFESTS for case in manifest["testcases"]}
+CASE_MANIFEST = {case["name"]: manifest for manifest in MANIFESTS for case in manifest["testcases"]}
+OWNED = {MANIFEST["family"], *(m["name"] for m in MANIFESTS), *CASES}
 UNMATCHED = "<unmatched-xclip-testcase>"
 # Allow FP32 backend rounding in the independent logit comparison.
 MAX_ABSOLUTE_ERROR = 5e-4
@@ -41,8 +46,8 @@ def pytest_generate_tests(metafunc):
         names = [pytest.param(name, marks=pytest.mark.skip(reason="select the X-CLIP E2E explicitly"))
                  for name in CASES]
     else:
-        common = {MANIFEST["family"], MANIFEST["name"]}
-        names = [name for name in CASES if (not models or models & (common | {name}))
+        names = [name for name in CASES
+                 if (not models or models & {MANIFEST["family"], CASE_MANIFEST[name]["name"], name})
                  and (not tests or name in tests)]
         if not names and models & OWNED:
             raise pytest.UsageError(f"X-CLIP selection matches no case: {sorted(tests)}")
@@ -142,13 +147,23 @@ def _check_image(probe, temp, source, *, floating):
 
 
 @pytest.fixture(scope="session")
-def xclip_bundle(snapshot, tmp_path_factory, frontend_parity):
-    path = tmp_path_factory.mktemp("xclip-bundle") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(BuildRequest(model_dir=snapshot, output_path=path, family=MANIFEST["family"],
-                           task=MANIFEST["task"], precision=MANIFEST["precision"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"]))
-    return path
+def xclip_bundles(snapshot, tmp_path_factory, frontend_parity):
+    """Build each manifest's bundle once, on first use."""
+    built = {}
+
+    def bundle_for(manifest):
+        if manifest["name"] not in built:
+            path = tmp_path_factory.mktemp("xclip-bundle") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(BuildRequest(model_dir=snapshot, output_path=path,
+                                   family=manifest["family"], task=manifest["task"],
+                                   precision=manifest["precision"],
+                                   tensor_parallel_size=manifest["tensor_parallel_size"],
+                                   quantization=manifest.get("quantization")))
+            built[manifest["name"]] = path
+        return built[manifest["name"]]
+
+    return bundle_for
 
 
 @pytest.fixture(scope="session")
@@ -200,7 +215,9 @@ def test_xclip_e2e(case_name, request, tmp_path):
     case = CASES[case_name]
     candidates = case["candidates"]
     record_evidence("checkpoint", request.getfixturevalue("checkpoint_source"))
-    bundle = request.getfixturevalue("xclip_bundle")
+    bundle = request.getfixturevalue("xclip_bundles")(CASE_MANIFEST[case_name])
+    # A reduced-precision case states its own logit bound; the default is the fp32 bound.
+    max_error = float(case.get("max_abs_error", MAX_ABSOLUTE_ERROR))
     model, tokenizer = request.getfixturevalue("xclip_reference")
 
     path, preview = tmp_path / "input.npy", tmp_path / "input.png"
@@ -236,10 +253,11 @@ def test_xclip_e2e(case_name, request, tmp_path):
         "native": native_path, "reference": reference_path,
         "checks": [{"name": "max_abs_error", "label": "Maximum absolute logit error",
                     "scope": "independent_reference", "actual": error, "operator": "<=",
-                    "expected": MAX_ABSOLUTE_ERROR, "passed": error <= MAX_ABSOLUTE_ERROR},
+                    "expected": max_error, "passed": error <= max_error},
                    {"name": "top_candidates", "label": "Top candidate indices match reference and scene",
                     "scope": "contract", "actual": top_matches, "operator": "==",
                     "expected": True, "passed": top_matches}],
     })
-    assert error <= MAX_ABSOLUTE_ERROR
+    print(f"X-CLIP {case_name}: max logit error {error:.4g}, top {native_top} vs {reference_top}")
+    assert error <= max_error, f"max logit error {error} above {max_error}"
     assert top_matches, (native_top, reference_top, case["expected_top"])

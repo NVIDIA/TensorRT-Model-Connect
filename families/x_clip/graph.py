@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed float32 video encoding and per-candidate scoring graphs."""
+"""Strongly typed video encoding and per-candidate scoring graphs.
+
+The work precision is fp16 (default) or fp32. In fp16 the layer norms take their
+statistics in fp32, and the embedding normalization, the cosine and the logit stay fp32.
+"""
 
 import math
 
@@ -12,13 +16,14 @@ from . import config as c
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, dtype=np.float32):
         self.network = network
         self.weights = weights
         self.constants = []
+        self.dtype = dtype
 
-    def constant(self, data, dtype=np.float32):
-        array = np.ascontiguousarray(data, dtype=dtype)
+    def constant(self, data, dtype=None):
+        array = np.ascontiguousarray(data, dtype=self.dtype if dtype is None else dtype)
         self.constants.append(array)
         return self.network.add_constant(array.shape, array).get_output(0)
 
@@ -31,8 +36,13 @@ class Graph:
     def mul(self, left, right):
         return self.binary(left, right, trt.ElementWiseOperation.PROD)
 
-    def scalar(self, value, rank):
-        return self.constant(np.full((1,) * rank, value, dtype=np.float32))
+    def scalar(self, value, rank, dtype=None):
+        return self.constant(np.full((1,) * rank, value, dtype=np.float32), dtype=dtype)
+
+    def cast(self, value, dtype):
+        if value.dtype == dtype:
+            return value
+        return self.network.add_cast(value, dtype).get_output(0)
 
     def unary(self, value, op):
         return self.network.add_unary(value, op).get_output(0)
@@ -73,11 +83,13 @@ class Graph:
         return result
 
     def norm(self, value, name):
-        gamma = self.constant(self.weights[name + ".weight"][None, None])
-        beta = self.constant(self.weights[name + ".bias"][None, None])
-        layer = self.network.add_normalization(value, gamma, beta, 1 << 2)
+        # The statistics are taken in fp32 whatever the work precision.
+        source = self.cast(value, trt.float32)
+        gamma = self.constant(self.weights[name + ".weight"][None, None], dtype=np.float32)
+        beta = self.constant(self.weights[name + ".bias"][None, None], dtype=np.float32)
+        layer = self.network.add_normalization(source, gamma, beta, 1 << 2)
         layer.epsilon = c.EPSILON
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), value.dtype)
 
     def quick_gelu(self, value):
         scaled = self.mul(value, self.scalar(1.702, 3))
@@ -132,12 +144,19 @@ class Graph:
         self.network.mark_output(value)
 
 
+def _work_type(graph):
+    return trt.float16 if graph.dtype == np.float16 else trt.float32
+
+
 def _video(graph):
     network = graph.network
     frames = network.add_input("pixels", trt.float32, (c.FRAMES, 3, c.IMAGE, c.IMAGE))
+    patch_weight = np.ascontiguousarray(
+        graph.weights["vision_model.embeddings.patch_embedding.weight"], dtype=graph.dtype)
+    graph.constants.append(patch_weight)
     convolution = network.add_convolution_nd(
-        frames, c.VISION, (c.PATCH, c.PATCH),
-        trt.Weights(graph.weights["vision_model.embeddings.patch_embedding.weight"]), trt.Weights())
+        graph.cast(frames, _work_type(graph)), c.VISION, (c.PATCH, c.PATCH),
+        trt.Weights(patch_weight), trt.Weights())
     convolution.stride_nd = (c.PATCH, c.PATCH)
     patches = graph.shuffle(convolution.get_output(0), (c.FRAMES, c.VISION, c.PATCHES),
                             second=(0, 2, 1))
@@ -167,8 +186,8 @@ def _video(graph):
     patches = graph.norm(graph.rows(rows, 1, c.PATCHES), "prompts_visual_layernorm")
     patches = graph.linear(patches, "prompts_visual_projection", bias=False, transpose=False)
     patches = graph.reduce(patches, trt.ReduceOperation.AVG, 0)
-    graph.output(graph.unit_vector(video), "video")
-    graph.output(patches, "patches")
+    graph.output(graph.unit_vector(graph.cast(video, trt.float32)), "video")
+    graph.output(graph.cast(patches, trt.float32), "patches")
 
 
 def _score(graph):
@@ -176,7 +195,8 @@ def _score(graph):
     ids = network.add_input("ids", trt.int32, (c.TOKENS,))
     eos = network.add_input("eos", trt.int32, (1,))
     video = network.add_input("video", trt.float32, (1, 1, c.EMBED))
-    patches = network.add_input("patches", trt.float32, (1, c.PATCHES, c.EMBED))
+    patches = graph.cast(network.add_input("patches", trt.float32, (1, c.PATCHES, c.EMBED)),
+                         _work_type(graph))
     table = graph.constant(graph.weights["text_model.embeddings.token_embedding.weight"])
     rows = network.add_gather(table, ids, 0).get_output(0)
     rows = graph.shuffle(rows, (1, c.TOKENS, c.TEXT))
@@ -199,7 +219,7 @@ def _score(graph):
         prompt = graph.add(prompt, graph.mlp(graph.norm(prompt, prefix + "norm3"),
                                            prefix + "mlp.0", prefix + "mlp.3"))
     gained = graph.mul(prompt, graph.constant(graph.weights["prompts_generator.alpha"][None, None]))
-    text = graph.unit_vector(graph.add(text, gained))
+    text = graph.unit_vector(graph.cast(graph.add(text, gained), trt.float32))
     cosine = graph.matmul(video, text, transpose=True)
     log_scale = float(graph.weights["logit_scale"])
     if log_scale > math.log(float(np.finfo(np.float32).max)):
@@ -207,18 +227,19 @@ def _score(graph):
     scale = np.float32(math.exp(log_scale))
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("X-CLIP logit scale must be finite and positive")
-    logit = graph.mul(cosine, graph.scalar(scale, 3))
+    logit = graph.mul(cosine, graph.scalar(scale, 3, dtype=np.float32))
     graph.output(graph.shuffle(logit, (1,)), "logit")
 
 
-def build_plan(weights, *, video, verbose):
+def build_plan(weights, *, video, verbose, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
-    options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights)
+    if precision == "fp32":
+        options.clear_flag(trt.BuilderFlag.TF32)
+    graph = Graph(network, weights, np.float16 if precision == "fp16" else np.float32)
     (_video if video else _score)(graph)
     plan = builder.build_serialized_network(network, options)
     if plan is None:

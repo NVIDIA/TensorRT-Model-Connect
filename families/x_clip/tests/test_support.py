@@ -11,7 +11,7 @@ def test_model_type_owns_ordered_video_relevance():
     assert support is not None
     assert support.tasks == ("text_video_to_relevance",)
     assert support.default_task == "text_video_to_relevance"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_architecture_resolves_to_the_same_task():

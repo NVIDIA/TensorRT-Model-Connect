@@ -48,14 +48,14 @@ def test_header_checks_all_weights_before_loading(case):
         validate_header(header)
 
 
-@pytest.mark.parametrize("precision", ["fp16", "bf16"])
+@pytest.mark.parametrize("precision", ["bf16", "int8"])
 def test_unqualified_precision_fails_before_engine_build(precision, tmp_path):
     from tensorrt_model_connect import BuildRequest
 
     from families.x_clip.model import TASK, build
 
     request = BuildRequest(tmp_path, tmp_path / "unused.bundle", "x_clip", TASK, precision)
-    with pytest.raises(ValueError, match="FP32"):
+    with pytest.raises(ValueError, match="fp16 or fp32"):
         build(request, object())
 
 

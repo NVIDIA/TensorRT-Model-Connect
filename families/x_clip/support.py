@@ -10,4 +10,5 @@ describe = family_support(
     architectures=("XCLIPModel",),
     tasks=("text_video_to_relevance",),
     default_task="text_video_to_relevance",
+    default_precision="fp16",
 )

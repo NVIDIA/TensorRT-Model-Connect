@@ -10,8 +10,9 @@ TASK = "text_video_to_relevance"
 
 
 def build(request, writer):
-    if request.task != TASK or request.backend != "trt" or request.precision.lower() != "fp32":
-        raise ValueError("X-CLIP requires text_video_to_relevance, the trt backend and FP32")
+    precision = request.precision.lower()
+    if request.task != TASK or request.backend != "trt" or precision not in ("fp16", "fp32"):
+        raise ValueError("X-CLIP requires text_video_to_relevance, the trt backend and fp16 or fp32")
     for name, value, expected, optional in (
         ("max_batch_size", request.max_batch_size, 1, False),
         ("tensor_parallel_size", request.tensor_parallel_size, 1, False),
@@ -43,6 +44,8 @@ def build(request, writer):
     from .graph import build_plan
 
     writer.set_header(family="x_clip", task=request.task, backend=request.backend)
-    writer.add_bytes("video.plan", build_plan(weights, video=True, verbose=request.verbose))
-    writer.add_bytes("scoring.plan", build_plan(weights, video=False, verbose=request.verbose))
+    writer.add_bytes("video.plan", build_plan(weights, video=True, verbose=request.verbose,
+                                              precision=precision))
+    writer.add_bytes("scoring.plan", build_plan(weights, video=False, verbose=request.verbose,
+                                                precision=precision))
     writer.add_bytes("tokenizer.json", tokenizer)
