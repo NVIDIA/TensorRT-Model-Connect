@@ -15,6 +15,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import threading
 import time
 import uuid
 from collections import Counter
@@ -2996,6 +2997,10 @@ class FailFastError(RuntimeError):
     """An active run was aborted early by its fail-fast health/stall monitor."""
 
 
+class ExportFinalizationError(RuntimeError):
+    """AIPerf exited cleanly, but its merged export did not cover all shard records within the settle window."""
+
+
 @dataclass(frozen=True)
 class AiperfRun:
     directory: Path
@@ -3785,30 +3790,48 @@ def _reap_client_tree(pid: int | None, *, marker: str, root_start: str | None,
                       process: subprocess.Popen | None = None,
                       tracked_tree: dict[int, str] | None = None,
                       min_start: int | None = None,
-                      reaper_pid: int | None = None) -> None:
+                      reaper_pid: int | None = None,
+                      on_verified: Callable[[], None] | None = None) -> None:
     from . import services
 
-    if reaper_pid is None and process is not None:
-        reaper_pid = getattr(process, "reaper_pid", None)
-    if root_start is None and process is not None:
-        root_start = getattr(process, "root_start", None)
-    if root_start is None and process is not None and process.poll() is None:
-        root_start = services._pid_starttime(process.pid)
-    tree: dict[int, str] = dict(tracked_tree) if tracked_tree is not None else {}
-    # Snapshot descendants BEFORE killing the leader (~0.1 ms) so env-stripped children are captured while linked.
-    roots = [p for p, s in tree.items() if services._pid_starttime(p) == s]
-    if pid is not None and ((root_start is not None and services._pid_starttime(pid) == root_start)
-                            or (process is not None and process.poll() is None)):
-        roots.append(pid)
-    if reaper_pid is not None:
-        roots.append(reaper_pid)
-    fast = services._descendants_fast(roots, known_starts=tree)
-    if reaper_pid is not None:
-        fast.pop(reaper_pid, None)
-    services._merge_tree(tree, fast)
-    if root_start is not None and pid is not None and services._pid_starttime(pid) == root_start:
-        tree.setdefault(pid, root_start)
-    try:
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigint = None
+    sigint_deferred = False
+    deferred_interrupt: BaseException | None = None
+    if in_main_thread:
+        try:
+            prev_sigint = signal.getsignal(signal.SIGINT)
+
+            def _defer_sigint(_signum: int, _frame: Any) -> None:
+                nonlocal sigint_deferred
+                sigint_deferred = True
+
+            signal.signal(signal.SIGINT, _defer_sigint)
+        except (ValueError, OSError):
+            prev_sigint = None
+
+    def _run_reap() -> None:
+        nonlocal reaper_pid, root_start
+        if reaper_pid is None and process is not None:
+            reaper_pid = getattr(process, "reaper_pid", None)
+        if root_start is None and process is not None:
+            root_start = getattr(process, "root_start", None)
+        if root_start is None and process is not None and process.poll() is None:
+            root_start = services._pid_starttime(process.pid)
+        tree: dict[int, str] = dict(tracked_tree) if tracked_tree is not None else {}
+        # Snapshot descendants BEFORE killing the leader (~0.1 ms) so env-stripped children are captured while linked.
+        roots = [p for p, s in tree.items() if services._pid_starttime(p) == s]
+        if pid is not None and ((root_start is not None and services._pid_starttime(pid) == root_start)
+                                or (process is not None and process.poll() is None)):
+            roots.append(pid)
+        if reaper_pid is not None:
+            roots.append(reaper_pid)
+        fast = services._descendants_fast(roots, known_starts=tree)
+        if reaper_pid is not None:
+            fast.pop(reaper_pid, None)
+        services._merge_tree(tree, fast)
+        if root_start is not None and pid is not None and services._pid_starttime(pid) == root_start:
+            tree.setdefault(pid, root_start)
         unreaped_root = process is not None and process.poll() is None
         if pid is not None and ((root_start is not None and services._pid_starttime(pid) == root_start) or unreaped_root):
             try:
@@ -3872,10 +3895,30 @@ def _reap_client_tree(pid: int | None, *, marker: str, root_start: str | None,
             raise services.GpuStateError(
                 f"cannot verify AIPerf client process cleanup (pid {pid}, /proc scan failed: {scan_err}); refusing to continue"
             )
+        if on_verified is not None:
+            on_verified()
+
+    try:
+        try:
+            _run_reap()
+        except KeyboardInterrupt as exc:
+            deferred_interrupt = exc
+            _run_reap()
     finally:
-        close_reaper = getattr(process, "close_reaper", None)
-        if callable(close_reaper):
-            close_reaper(wait_s=0.5 if (process is None or process.poll() is not None) else 0.0)
+        try:
+            close_reaper = getattr(process, "close_reaper", None)
+            if callable(close_reaper):
+                close_reaper(wait_s=0.5 if (process is None or process.poll() is not None) else 0.0)
+        finally:
+            if in_main_thread and prev_sigint is not None:
+                try:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                except (ValueError, OSError):
+                    pass
+    if deferred_interrupt is not None:
+        raise deferred_interrupt
+    if sigint_deferred:
+        raise KeyboardInterrupt()
 
 
 def _run(command: Sequence[str], log: Any, env: Mapping[str, str], timeout_s: float, *, cwd: Path | None = None,
@@ -4012,13 +4055,21 @@ def _reap_once(proc_info: dict[str, Any], marker: str) -> None:
     if proc_info.get("reaped") or proc_info.get("pid") is None:
         return
     t0 = time.monotonic()
+    verified = False
+
+    def _mark_verified() -> None:
+        nonlocal verified
+        verified = True
+
     try:
         _reap_client_tree(proc_info.get("pid"), marker=marker, root_start=proc_info.get("root_start"),
                           process=proc_info.get("process"), tracked_tree=proc_info.get("tree"),
-                          min_start=proc_info.get("min_start"), reaper_pid=proc_info.get("reaper_pid"))
+                          min_start=proc_info.get("min_start"), reaper_pid=proc_info.get("reaper_pid"),
+                          on_verified=_mark_verified)
     finally:
         proc_info["reap_elapsed_s"] = round(time.monotonic() - t0, 4)
-        proc_info["reaped"] = True
+        if verified:
+            proc_info["reaped"] = True
 
 
 def _invoke_record(run: AiperfRun, evidence: Mapping[str, Any] | None, *,
@@ -4068,11 +4119,20 @@ def run_aiperf(environment: Environment, out: Path, arguments: Sequence[str], *,
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, timeout_s)
-        ready = _invoke_wait_ready(out, timeout_s=min(180.0, remaining), exit_code=code,
-                                   proc_info=proc_info, fail_fast=fail_fast, poll_interval_s=poll_interval_s)
+        settle_status: dict[str, str] = {}
+        wait_limit_s = min(180.0, remaining)
+        ready = _invoke_wait_ready(out, timeout_s=wait_limit_s, exit_code=code,
+                                   proc_info=proc_info, fail_fast=fail_fast, poll_interval_s=poll_interval_s,
+                                   status_out=settle_status)
         cancel.check()
-        if time.monotonic() >= deadline or (code == 0 and ready is False):
+        if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(command, timeout_s)
+        if code == 0 and ready is False:
+            if settle_status.get("reason") == "incomplete_export":
+                raise ExportFinalizationError(
+                    f"AIPerf export incomplete: merged raw export did not cover shard records after settle grace ({out})"
+                )
+            raise subprocess.TimeoutExpired(command, wait_limit_s)
         if fail_fast is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -4097,7 +4157,7 @@ def run_aiperf(environment: Environment, out: Path, arguments: Sequence[str], *,
             raise subprocess.TimeoutExpired(command, timeout_s)
         cancel.check()
         return run
-    except (FailFastError, subprocess.TimeoutExpired, cancel.Cancelled) as abort_error:
+    except (FailFastError, ExportFinalizationError, subprocess.TimeoutExpired, cancel.Cancelled) as abort_error:
         reap_error: BaseException | None = None
         try:
             _reap_once(proc_info, marker)
@@ -4120,13 +4180,15 @@ def run_aiperf(environment: Environment, out: Path, arguments: Sequence[str], *,
 def _invoke_wait_ready(out: Path, *, timeout_s: float = 180.0, exit_code: int = 0,
                        proc_info: Mapping[str, Any] | None = None,
                        fail_fast: Callable[[], str | None] | None = None,
-                       poll_interval_s: float = 1.0) -> bool | None:
+                       poll_interval_s: float = 1.0,
+                       status_out: dict[str, str] | None = None) -> bool | None:
     """Call ``_wait_ready`` while staying compatible with 1-arg test doubles ``lambda out: None``."""
     params = inspect.signature(_wait_ready).parameters
     accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     kwargs = {key: value for key, value in (("timeout_s", timeout_s), ("exit_code", exit_code),
                                             ("proc_info", proc_info), ("fail_fast", fail_fast),
-                                            ("poll_interval_s", poll_interval_s))
+                                            ("poll_interval_s", poll_interval_s),
+                                            ("status_out", status_out))
               if accepts_var_kw or key in params}
     return _wait_ready(out, **kwargs)
 
@@ -4198,7 +4260,8 @@ def _merged_covers_shards(out: Path, *, deadline: float | None = None) -> bool:
 def _wait_ready(out: Path, timeout_s: float = 180, *, exit_code: int = 0,
                 proc_info: Mapping[str, Any] | None = None,
                 fail_fast: Callable[[], str | None] | None = None,
-                poll_interval_s: float = 1.0) -> bool:
+                poll_interval_s: float = 1.0,
+                status_out: dict[str, str] | None = None) -> bool:
     """AIPerf finalizes exports asynchronously after the CLI returns; wait until any detached export
     worker finishes, the ready marker appears, merged exports cover raw shards, and sizes settle."""
     deadline = time.monotonic() + timeout_s
@@ -4246,6 +4309,8 @@ def _wait_ready(out: Path, timeout_s: float = 180, *, exit_code: int = 0,
         _poll_fail_fast()
         time.sleep(min(marker_step, max(0.005, deadline - time.monotonic())))
     if exit_code == 0 and (not _has_ready_marker(out) or _has_live_workers()):
+        if status_out is not None:
+            status_out["reason"] = "wait_timeout"
         return False
     settle_step = min(0.05 if proc_info else 1.0, max(0.01, timeout_s / 6.0))
     previous = None
@@ -4274,11 +4339,17 @@ def _wait_ready(out: Path, timeout_s: float = 180, *, exit_code: int = 0,
                 return True
             now = time.monotonic()
             if now >= deadline:
+                if status_out is not None:
+                    status_out["reason"] = "wait_timeout"
                 return False
             if mismatch_since is None:
                 mismatch_since = now
             elif now - mismatch_since >= mismatch_grace:
+                if status_out is not None:
+                    status_out["reason"] = "incomplete_export"
                 return False
         previous = sizes
         time.sleep(min(settle_step, max(0.005, deadline - time.monotonic())))
+    if status_out is not None:
+        status_out["reason"] = "wait_timeout"
     return False

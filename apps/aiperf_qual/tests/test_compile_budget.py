@@ -3670,3 +3670,140 @@ def test_pr_t1_pass2_aborted_large_export_persists_truncated_partial_evidence(tm
     assert len(persisted["records"]) >= 1
     if len(persisted["records"]) < 80:
         assert persisted.get("truncated") is True
+
+
+def test_pr_t1_sol_sigint_during_prestop_scans_still_stops_server_and_client(tmp_path, monkeypatch):
+    """PR-T1 Sol P1: KeyboardInterrupt during server memory_nodes or client initial descendant scan never leaks processes."""
+    # Server path: launch a real sleeping process, interrupt memory_nodes, verify _invoke_stop kills it and KI propagates.
+    proc = services._spawn_supervised([sys.executable, "-c", "import time; time.sleep(60)"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      env={**os.environ, services.SERVER_INSTANCE_ENV: "sol-srv-marker"})
+    monkeypatch.setattr(services, "_spawn_supervised", lambda *a, **kw: (kw["owner"].append(proc) if kw.get("owner") is not None else None, proc)[1])
+    monkeypatch.setattr(services, "_wait_ready", lambda *a, **kw: {"backend": "reference", "mode": "eager"})
+    monkeypatch.setattr(services, "memory_nodes", lambda _pid: (_ for _ in ()).throw(KeyboardInterrupt("sigint in numa scan")))
+    env = Environment({
+        "repo": str(tmp_path), "serve_python": sys.executable,
+        "reference_env_root": str(tmp_path / "envs"), "hf_cache": str(tmp_path / "hf"),
+        "ports": {"candidate": 19901, "reference": 19902},
+    })
+    model = {
+        "profile": "sol-srv", "catalog_profile": "sol-srv", "operation": "generate",
+        "candidate": {"precision": "fp16"}, "reference": {"checkpoint": "org/m", "precision": "fp16"},
+    }
+    try:
+        with pytest.raises(KeyboardInterrupt, match="sigint in numa scan"):
+            with services.serving(env, model, "reference", tmp_path / "srv_out", mode="eager"):
+                pass
+        assert proc.poll() is not None
+        assert services._pid_starttime(proc.pid) is None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    # Client path: KeyboardInterrupt during initial _descendants_fast still kills live client and marks verified.
+    cproc = services._spawn_supervised([sys.executable, "-c", "import time; time.sleep(60)"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       env={**os.environ, services.SERVER_INSTANCE_ENV: "sol-cli-marker"})
+    orig_fast = services._descendants_fast
+    fast_calls = {"n": 0}
+
+    def _interrupt_first_fast(*args, **kwargs):
+        fast_calls["n"] += 1
+        if fast_calls["n"] == 1:
+            raise KeyboardInterrupt("sigint in client scan")
+        return orig_fast(*args, **kwargs)
+
+    monkeypatch.setattr(services, "_descendants_fast", _interrupt_first_fast)
+    proc_info = {
+        "pid": cproc.pid, "root_start": getattr(cproc, "root_start", None),
+        "process": cproc, "tree": {}, "min_start": None,
+        "reaper_pid": getattr(cproc, "reaper_pid", None), "reaped": False,
+    }
+    try:
+        with pytest.raises(KeyboardInterrupt, match="sigint in client scan"):
+            aiperf_runner._reap_once(proc_info, "sol-cli-marker")
+        assert cproc.poll() is not None
+        assert services._pid_starttime(cproc.pid) is None
+        assert proc_info["reaped"] is True
+    finally:
+        if cproc.poll() is None:
+            cproc.kill()
+            cproc.wait()
+
+    # If _reap_client_tree aborts before verification, proc_info["reaped"] MUST remain False.
+    fail_info = {"pid": 999999, "reaped": False}
+    monkeypatch.setattr(aiperf_runner, "_reap_client_tree", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("aborted")))
+    with pytest.raises(RuntimeError, match="aborted"):
+        aiperf_runner._reap_once(fail_info, "m")
+    assert fail_info["reaped"] is False
+
+
+def test_pr_t1_sol_latched_503_propagates_keyboard_interrupt_and_incomplete_export_not_timeout(tmp_path, monkeypatch):
+    """PR-T1 Sol P2-1 & P2-2: Latched HTTP 503 never swallows KeyboardInterrupt; incomplete export raises ExportFinalizationError."""
+    # P2-1: server sends HTTP 503 header and pauses body; KeyboardInterrupt during wait_for must propagate, not return 503.
+    ready_evt = threading.Event()
+    release_evt = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(1)
+
+    def _drip_503():
+        ready_evt.set()
+        conn, _ = srv.accept()
+        try:
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n{\"reason\":\"compile")
+            release_evt.wait(timeout=3.0)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    t = threading.Thread(target=_drip_503, daemon=True)
+    t.start()
+    ready_evt.wait(timeout=2.0)
+    real_wait_for = cancel.wait_for
+
+    def _ki_after_latch(fn, *, timeout_s):
+        def _wrapped():
+            return fn()
+        # Let connection latch 503, then raise KeyboardInterrupt from wait_for.
+        holder = threading.Thread(target=lambda: real_wait_for(_wrapped, timeout_s=0.15), daemon=True)
+        holder.start()
+        holder.join(timeout=0.15)
+        raise KeyboardInterrupt("ctrl-c during 503 health check")
+
+    monkeypatch.setattr(cancel, "wait_for", _ki_after_latch)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="ctrl-c during 503"):
+            services._probe_health_ready(f"http://127.0.0.1:{port}", timeout_s=1.0)
+    finally:
+        release_evt.set()
+        srv.close()
+        t.join(timeout=2.0)
+        monkeypatch.setattr(cancel, "wait_for", real_wait_for)
+
+    # P2-2: CLI exits 0 with shard containing 2 records while merged export has only 1 -> ExportFinalizationError (not TimeoutExpired).
+    out = tmp_path / "incomplete_export"
+    r1 = {"status": 200, "metadata": {"benchmark_phase": "profiling", "x_request_id": "a"}, "responses": []}
+    r2 = {"status": 200, "metadata": {"benchmark_phase": "profiling", "x_request_id": "b"}, "responses": []}
+    cli = (
+        f"import json, pathlib; d = pathlib.Path({str(out)!r}); "
+        "(d / 'raw_records').mkdir(parents=True, exist_ok=True); "
+        f"(d / 'raw_records' / 's0.jsonl').write_text({(json.dumps(r1) + chr(10) + json.dumps(r2) + chr(10))!r}); "
+        f"(d / {aiperf_runner.RAW_EXPORT!r}).write_text({(json.dumps(r1) + chr(10))!r}); "
+        f"(d / {aiperf_runner.READY_MARKER!r}).write_text('{{}}')"
+    )
+    env = Environment({"aiperf": sys.executable, "hf_datasets_cache": str(tmp_path / "cache")})
+    with pytest.raises(aiperf_runner.ExportFinalizationError, match="export incomplete"):
+        aiperf_runner.run_aiperf(
+            env,
+            out,
+            [],
+            command_prefix=[sys.executable, "-c", cli],
+            timeout_s=30.0,
+            poll_interval_s=0.05,
+        )

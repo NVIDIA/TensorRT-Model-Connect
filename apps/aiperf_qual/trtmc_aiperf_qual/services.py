@@ -1166,36 +1166,73 @@ def serving(environment: Environment, model: dict[str, Any], backend: str, out: 
             fatal_error = outer_error
         raise
     finally:
-        if process is None and proc_owner:
-            process = proc_owner[0]
-            if root_start is None:
-                root_start = getattr(process, "root_start", None) or _pid_starttime(process.pid)
-        mem_text: str | None = None
-        if process is not None and not force_stop["flag"]:
+        teardown_main_thread = threading.current_thread() is threading.main_thread()
+        prev_teardown_sigint = None
+        teardown_sigint_deferred = False
+        teardown_interrupt: BaseException | None = None
+        if teardown_main_thread:
             try:
-                mem_text = json.dumps(memory_nodes(process.pid), indent=2) + "\n"
-            except Exception:  # noqa: BLE001 - diagnostic read failure must never delay stopping
-                mem_text = None
-        stop_error: BaseException | None = None
+                prev_teardown_sigint = signal.getsignal(signal.SIGINT)
+
+                def _defer_teardown_sigint(_signum: int, _frame: Any) -> None:
+                    nonlocal teardown_sigint_deferred
+                    teardown_sigint_deferred = True
+
+                signal.signal(signal.SIGINT, _defer_teardown_sigint)
+            except (ValueError, OSError):
+                prev_teardown_sigint = None
         try:
-            if process is not None:
-                _invoke_stop(process, force=force_stop["flag"], port=port, marker=marker,
-                             root_start=root_start, min_start=min_start)
-        except BaseException as err:
-            stop_error = err
-        finally:
-            if log_handle is not None:
+            if process is None and proc_owner:
+                process = proc_owner[0]
+                if root_start is None:
+                    root_start = getattr(process, "root_start", None) or _pid_starttime(process.pid)
+            mem_text: str | None = None
+            if process is not None and not force_stop["flag"]:
                 try:
-                    log_handle.close()
-                except OSError:
-                    pass
-        if process is not None and mem_text is None:
+                    mem_text = json.dumps(memory_nodes(process.pid), indent=2) + "\n"
+                except KeyboardInterrupt as exc:
+                    teardown_interrupt = exc
+                    force_stop["flag"] = True
+                    mem_text = None
+                except Exception:  # noqa: BLE001 - diagnostic read failure must never delay stopping
+                    mem_text = None
+            if teardown_sigint_deferred:
+                force_stop["flag"] = True
+            stop_error: BaseException | None = None
             try:
-                mem_text = json.dumps(memory_nodes(process.pid), indent=2) + "\n"
-            except Exception:  # noqa: BLE001
-                mem_text = None
-        if mem_text is not None:
-            _atomic_write_text(out / MEMORY_NODES, mem_text)
+                if process is not None:
+                    try:
+                        _invoke_stop(process, force=force_stop["flag"], port=port, marker=marker,
+                                     root_start=root_start, min_start=min_start)
+                    except KeyboardInterrupt as exc:
+                        teardown_interrupt = teardown_interrupt or exc
+                        force_stop["flag"] = True
+                        _invoke_stop(process, force=True, port=port, marker=marker,
+                                     root_start=root_start, min_start=min_start)
+            except BaseException as err:
+                stop_error = err
+            finally:
+                if log_handle is not None:
+                    try:
+                        log_handle.close()
+                    except OSError:
+                        pass
+            if process is not None and mem_text is None and teardown_interrupt is None and not teardown_sigint_deferred:
+                try:
+                    mem_text = json.dumps(memory_nodes(process.pid), indent=2) + "\n"
+                except KeyboardInterrupt as exc:
+                    teardown_interrupt = exc
+                    mem_text = None
+                except Exception:  # noqa: BLE001
+                    mem_text = None
+            if mem_text is not None:
+                _atomic_write_text(out / MEMORY_NODES, mem_text)
+        finally:
+            if teardown_main_thread and prev_teardown_sigint is not None:
+                try:
+                    signal.signal(signal.SIGINT, prev_teardown_sigint)
+                except (ValueError, OSError):
+                    pass
         if isinstance(fatal_error, GpuStateError):
             raise fatal_error
         if isinstance(stop_error, GpuStateError):
@@ -1204,6 +1241,10 @@ def serving(environment: Environment, model: dict[str, Any], backend: str, out: 
             raise fatal_error
         if stop_error is not None:
             raise stop_error
+        if teardown_interrupt is not None:
+            raise teardown_interrupt
+        if teardown_sigint_deferred:
+            raise KeyboardInterrupt()
 
 
 LOADED_LIBRARIES = "loaded-libraries.json"
@@ -1889,7 +1930,7 @@ def _probe_health_ready(url: str, timeout_s: float) -> tuple[int, bytes]:
         return cancel.wait_for(fetch, timeout_s=max(0.01, deadline - time.monotonic()))
     except cancel.Cancelled:
         raise
-    except BaseException:
+    except Exception:
         if latched["status"] == 503:
             cancel.check()
             return 503, latched["body"]
