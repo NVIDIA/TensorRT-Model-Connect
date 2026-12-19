@@ -1692,12 +1692,13 @@ def _pick_two_requests(requests: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     chosen: list[Mapping[str, Any]] = [first]
     if len(requests) >= 2:
         first_size = _request_size(first)
-        first_key = _probe_payload_key("/v1/tasks/probe", {"request": first})
+        first_payload = {"request": first}
+        first_key = _probe_payload_key("/v1/tasks/probe", first_payload)
         best_second: Mapping[str, Any] | None = None
         best_delta = -1
         for req in requests[1:]:
             _check_probe_select_deadline()
-            if _probe_payload_key("/v1/tasks/probe", {"request": req}) != first_key:
+            if _probes_distinct("/v1/tasks/probe", first_payload, first_key, "/v1/tasks/probe", {"request": req}):
                 delta = abs(_request_size(req) - first_size)
                 if best_second is None or delta > best_delta:
                     best_second = req
@@ -1826,13 +1827,71 @@ def _hash_value(hasher: Any, value: Any, *, budget: list[int] | None = None) -> 
         hasher.update(repr(value)[:256].encode("utf-8", errors="surrogatepass"))
 
 
+def _probe_target(route: str, payload: Mapping[str, Any]) -> Any:
+    return payload["request"] if (route.startswith("/v1/tasks/") and isinstance(payload.get("request"), Mapping)) else payload
+
+
 def _probe_payload_key(route: str, payload: Mapping[str, Any]) -> str:
-    target = payload["request"] if (route.startswith("/v1/tasks/") and isinstance(payload.get("request"), Mapping)) else payload
+    target = _probe_target(route, payload)
     hasher = hashlib.sha256()
     hasher.update(route.encode("utf-8"))
     hasher.update(b":")
     _hash_value(hasher, target)
     return f"{route}:{hasher.hexdigest()}"
+
+
+def _exact_values_equal(a: Any, b: Any, *, deadline: float | None = None) -> bool:
+    """Deadline-checked exact structural comparison used to resolve sampled-key collisions."""
+    _check_probe_select_deadline(deadline)
+    if a is b:
+        return True
+    if isinstance(a, str) and isinstance(b, str):
+        if len(a) != len(b):
+            return False
+        step = 65536
+        for start in range(0, len(a), step):
+            _check_probe_select_deadline(deadline)
+            if a[start:start + step] != b[start:start + step]:
+                return False
+        return True
+    if isinstance(a, (bytes, bytearray)) and isinstance(b, (bytes, bytearray)):
+        if len(a) != len(b):
+            return False
+        step = 65536
+        for start in range(0, len(a), step):
+            _check_probe_select_deadline(deadline)
+            if a[start:start + step] != b[start:start + step]:
+                return False
+        return True
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        if len(a) != len(b):
+            return False
+        for key, val in a.items():
+            _check_probe_select_deadline(deadline)
+            if key not in b or not _exact_values_equal(val, b[key], deadline=deadline):
+                return False
+        return True
+    if (isinstance(a, Sequence) and not isinstance(a, (str, bytes, bytearray))
+            and isinstance(b, Sequence) and not isinstance(b, (str, bytes, bytearray))):
+        if len(a) != len(b):
+            return False
+        for left, right in zip(a, b):
+            _check_probe_select_deadline(deadline)
+            if not _exact_values_equal(left, right, deadline=deadline):
+                return False
+        return True
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    return bool(a == b)
+
+
+def _probes_distinct(route_a: str, payload_a: Mapping[str, Any], key_a: str,
+                     route_b: str, payload_b: Mapping[str, Any]) -> bool:
+    if route_a != route_b:
+        return True
+    if _probe_payload_key(route_b, payload_b) != key_a:
+        return True
+    return not _exact_values_equal(_probe_target(route_a, payload_a), _probe_target(route_b, payload_b))
 
 
 def _probe_payload_size(route: str, payload: Mapping[str, Any]) -> int:
@@ -1856,7 +1915,10 @@ def _pick_two_probes(candidates: Sequence[tuple[str, dict[str, Any]]], *,
         if len(ordered) >= 2:
             first_size = _probe_payload_size(first[0], first[1])
             first_key = _probe_payload_key(first[0], first[1])
-            distinct_key = [pair for pair in ordered[1:] if _probe_payload_key(pair[0], pair[1]) != first_key]
+            distinct_key = [
+                pair for pair in ordered[1:]
+                if _probes_distinct(first[0], first[1], first_key, pair[0], pair[1])
+            ]
             distinct_len = [pair for pair in distinct_key if _probe_payload_size(pair[0], pair[1]) != first_size]
             if distinct_len:
                 pick = distinct_len[min(len(distinct_len) - 1, max(0, len(distinct_len) // 4))]
@@ -1869,7 +1931,10 @@ def _pick_two_probes(candidates: Sequence[tuple[str, dict[str, Any]]], *,
     if len(candidates) >= 2:
         first_size = _probe_payload_size(first[0], first[1])
         first_key = _probe_payload_key(first[0], first[1])
-        distinct = [pair for pair in candidates[1:] if _probe_payload_key(pair[0], pair[1]) != first_key]
+        distinct = [
+            pair for pair in candidates[1:]
+            if _probes_distinct(first[0], first[1], first_key, pair[0], pair[1])
+        ]
         if distinct:
             second = max(distinct, key=lambda pair: abs(_probe_payload_size(pair[0], pair[1]) - first_size))
             chosen.append(second)

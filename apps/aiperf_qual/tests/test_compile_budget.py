@@ -3807,3 +3807,280 @@ def test_pr_t1_sol_latched_503_propagates_keyboard_interrupt_and_incomplete_expo
             timeout_s=30.0,
             poll_interval_s=0.05,
         )
+
+
+def test_sol_r2_p1_sigint_during_teardown_handler_setup_still_stops_server_and_reaps_client(tmp_path, monkeypatch):
+    """Sol R2 P1-1: Real SIGINT arriving during signal handler setup in serve() teardown or _reap_client_tree()
+    still terminates supervised server and client processes cleanly and propagates KeyboardInterrupt."""
+    # 1. Server teardown: inject real SIGINT on the first signal.signal(SIGINT, ...) call during teardown.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    real_signal = signal.signal
+    fired_srv = [False]
+
+    def _sigint_on_first_install(sig, handler):
+        if sig == signal.SIGINT and not fired_srv[0]:
+            fired_srv[0] = True
+            os.kill(os.getpid(), signal.SIGINT)
+        return real_signal(sig, handler)
+
+    try:
+        monkeypatch.setattr(services, "_spawn_supervised", lambda *a, **k: child)
+        monkeypatch.setattr(services, "_wait_ready", lambda *a, **k: {"status": "ok", "backend": "trtmc"})
+        monkeypatch.setattr(services, "_port_free", lambda port: True)
+        monkeypatch.setattr(services, "loaded_libraries", lambda pid: [])
+        monkeypatch.setattr(services, "memory_nodes", lambda pid: {"pid": pid})
+
+        env = Environment({
+            "repo": str(tmp_path),
+            "serve_python": sys.executable,
+            "serve_env": {},
+            "bundle_root": str(tmp_path),
+            "runtime_root": str(tmp_path),
+            "worker": "worker",
+            "ports": {"candidate": 18080, "reference": 18081},
+        })
+        model = {
+            "model": "demo",
+            "catalog_profile": "demo",
+            "operation": "generate",
+            "candidate": {"bundle": "demo.bundle", "precision": "fp16"},
+            "reference": {},
+        }
+        with pytest.raises(KeyboardInterrupt):
+            with services.serving(env, model, "trtmc", tmp_path / "srv"):
+                monkeypatch.setattr(signal, "signal", _sigint_on_first_install)
+        assert fired_srv[0] is True
+        assert child.poll() is not None, "server child must be stopped even when SIGINT hits during handler setup"
+    finally:
+        monkeypatch.setattr(signal, "signal", real_signal)
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2.0)
+
+    # 2. Client reaper: inject real SIGINT on the first signal.signal(SIGINT, ...) call inside _reap_client_tree().
+    client = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    fired_cli = [False]
+    verified = [False]
+
+    def _sigint_on_client_install(sig, handler):
+        if sig == signal.SIGINT and not fired_cli[0]:
+            fired_cli[0] = True
+            os.kill(os.getpid(), signal.SIGINT)
+        return real_signal(sig, handler)
+
+    try:
+        monkeypatch.setattr(signal, "signal", _sigint_on_client_install)
+        with pytest.raises(KeyboardInterrupt):
+            aiperf_runner._reap_client_tree(
+                client.pid,
+                marker="sol-r2-client",
+                root_start=services._pid_starttime(client.pid),
+                process=client,
+                on_verified=lambda: verified.__setitem__(0, True),
+            )
+        assert fired_cli[0] is True
+        assert verified[0] is True
+        assert client.poll() is not None, "client child must be reaped even when SIGINT hits during handler setup"
+    finally:
+        monkeypatch.setattr(signal, "signal", real_signal)
+        if client.poll() is None:
+            client.kill()
+            client.wait(timeout=2.0)
+
+
+def test_sol_r2_p1_sigint_after_ledger_lock_acquire_never_deadlocks_supersede(tmp_path):
+    """Sol R2 P1-2: Real SIGINT delivered immediately after Lock.acquire() releases the ledger lock cleanly
+    so supersede() in first_native() never deadlocks."""
+    sess = execution.Session(
+        out=tmp_path,
+        measurement={"concurrency": 1},
+        gpu_probe=lambda: 0.0,
+        work_evidence=lambda obs: obs,
+        same_work=lambda a, b: a == b,
+    )
+    real_lock = sess._lock
+    fired = [False]
+
+    class _SigintAfterAcquireLock:
+        def acquire(self, *args, **kwargs):
+            got = real_lock.acquire(*args, **kwargs)
+            if got and not fired[0]:
+                fired[0] = True
+                os.kill(os.getpid(), signal.SIGINT)
+            return got
+
+        def release(self):
+            return real_lock.release()
+
+        def locked(self):
+            return real_lock.locked()
+
+    sess._lock = _SigintAfterAcquireLock()  # type: ignore[assignment]
+
+    class _FakeRun:
+        directory = tmp_path / "run"
+        exit_code = 0
+
+        def conversation_indices(self, **kwargs):
+            return {}
+
+        def ledger_records(self, **kwargs):
+            return []
+
+    meta = {
+        "name": "suite",
+        "role": "quality",
+        "identity": {"side": "reference", "precision": "fp16", "timing_scope": "task-call-wall", "concurrency": 1},
+        "gpu_busy_percent": 0.0,
+        "warmup": 0,
+    }
+    with execution.session(sess):
+        with pytest.raises(KeyboardInterrupt):
+            sess.record(_FakeRun(), meta, deadline=time.monotonic() + 5.0, strict_deadline=True)
+        assert fired[0] is True
+        assert not real_lock.locked(), "ledger lock must be released when SIGINT fires right after acquire()"
+        # supersede() must acquire and complete immediately without deadlocking.
+        execution.supersede(0)
+        assert not real_lock.locked()
+
+
+def test_sol_r2_p2_failed_cli_with_partial_shard_and_no_marker_returns_exit_code_not_timeout(tmp_path):
+    """Sol R2 P2-3: A failed CLI (exit 2) that writes a partial shard without READY_MARKER returns
+    AiperfRun(exit_code=2) promptly instead of timing out waiting for READY_MARKER."""
+    out = tmp_path / "failed_partial"
+    row = {"status": 200, "metadata": {"benchmark_phase": "profiling", "x_request_id": "x1"}, "responses": []}
+    cli = (
+        f"import json, pathlib, sys; d = pathlib.Path({str(out)!r}); "
+        "(d / 'raw_records').mkdir(parents=True, exist_ok=True); "
+        f"(d / 'raw_records' / 's0.jsonl').write_text({(json.dumps(row) + chr(10))!r}); "
+        "sys.exit(2)"
+    )
+    env = Environment({"aiperf": sys.executable, "hf_datasets_cache": str(tmp_path / "cache")})
+    t0 = time.monotonic()
+    run = aiperf_runner.run_aiperf(
+        env,
+        out,
+        [],
+        command_prefix=[sys.executable, "-c", cli],
+        timeout_s=2.0,
+        poll_interval_s=0.05,
+    )
+    elapsed = time.monotonic() - t0
+    assert run.exit_code == 2
+    assert elapsed < 1.5, f"failed CLI with partial shard should settle fast, took {elapsed:.2f}s"
+
+
+def test_sol_r2_p2_distinct_8192_char_inputs_differing_at_offset_2500_select_both_probes():
+    """Sol R2 P2-4: Two 8,192-char inputs differing only at offset 2,500 (unsampled middle band)
+    must still be detected as distinct via exact comparison instead of replaying the first input."""
+    text_a = "A" * 8192
+    text_b = ("A" * 2500) + "B" + ("A" * (8192 - 2501))
+    assert len(text_a) == len(text_b) == 8192
+    # Confirm sampled keys actually collide on this pair.
+    req_a = {"prompt": text_a}
+    req_b = {"prompt": text_b}
+    assert absolute._probe_payload_key("/v1/tasks/probe", {"request": req_a}) == absolute._probe_payload_key(
+        "/v1/tasks/probe", {"request": req_b}
+    )
+    picked_reqs = absolute._pick_two_requests([req_a, req_b])
+    assert len(picked_reqs) == 2
+    assert picked_reqs[0]["prompt"] != picked_reqs[1]["prompt"]
+
+    cands = [
+        ("/v1/completions", {"model": "trtmc", "prompt": text_a, "max_tokens": 1}),
+        ("/v1/completions", {"model": "trtmc", "prompt": text_b, "max_tokens": 1}),
+    ]
+    picked_probes = absolute._pick_two_probes(cands, prefer_shortest_first=True)
+    assert len(picked_probes) == 2
+    assert picked_probes[0][1]["prompt"] != picked_probes[1][1]["prompt"]
+
+
+def test_sol_r2_p2_strict_ledger_timeout_before_commit_runs_best_effort_recovery(tmp_path, monkeypatch):
+    """Sol R2 P2-5: TimeoutError during strict ledger parsing before committing a batch triggers bounded
+    best-effort evidence capture, whereas a post-commit TimeoutError does not double-record."""
+    out = tmp_path / "strict_timeout"
+    row = {
+        "status": 200,
+        "metadata": {"conversation_id": "0", "benchmark_phase": "profiling", "x_request_id": "r1"},
+        "payload": {"request": {"prompt": "hi"}},
+        "responses": [{"text": json.dumps({"text": "ok", "trtmc_timing": {"model_call_ms": 5.0}})}],
+    }
+    cli = (
+        f"import json, pathlib; d = pathlib.Path({str(out)!r}); d.mkdir(parents=True, exist_ok=True); "
+        f"(d / {aiperf_runner.RAW_EXPORT!r}).write_text({(json.dumps(row) + chr(10))!r}); "
+        f"(d / {aiperf_runner.READY_MARKER!r}).write_text('{{}}')"
+    )
+    sess = execution.Session(
+        out=tmp_path / "ledger",
+        measurement={"concurrency": 1},
+        gpu_probe=lambda: 0.0,
+        work_evidence=lambda obs: obs,
+        same_work=lambda a, b: a == b,
+    )
+    real_record = execution.record
+    calls: list[bool] = []
+
+    def _timeout_on_strict(run, metadata, *, deadline=None, strict_deadline=False):
+        calls.append(strict_deadline)
+        if strict_deadline:
+            raise TimeoutError("simulated strict parse timeout before commit")
+        return real_record(run, metadata, deadline=deadline, strict_deadline=strict_deadline)
+
+    monkeypatch.setattr(execution, "record", _timeout_on_strict)
+    env = Environment({"aiperf": sys.executable, "hf_datasets_cache": str(tmp_path / "cache")})
+    with execution.session(sess), execution.service(
+        {"side": "reference", "precision": "fp16", "timing_scope": "task-call-wall", "concurrency": 1}
+    ), execution.workload("suite", "quality"):
+        with pytest.raises(subprocess.TimeoutExpired):
+            aiperf_runner.run_aiperf(
+                env,
+                out,
+                [],
+                command_prefix=[sys.executable, "-c", cli],
+                timeout_s=5.0,
+                poll_interval_s=0.05,
+            )
+    assert calls == [True, False], "strict timeout before commit must invoke best-effort recovery"
+    assert len(sess.batches) == 1 and len(sess.batches[0]["records"]) == 1
+
+
+def test_sol_r2_p2_huge_inputs_json_never_starves_raw_row_abort_capture(tmp_path):
+    """Sol R2 P2-6: Slow/huge inputs.json indexing gets a bounded sub-slice and never starves raw row
+    recovery during best-effort abort capture."""
+    run_dir = tmp_path / "run_big_inputs"
+    run_dir.mkdir()
+    row = {
+        "status": 200,
+        "metadata": {"conversation_id": "conv-0", "benchmark_phase": "profiling", "x_request_id": "x1"},
+        "payload": {"request": {"prompt": "hello"}},
+        "responses": [{"text": json.dumps({"text": "world", "trtmc_timing": {"model_call_ms": 4.2}})}],
+    }
+    (run_dir / aiperf_runner.RAW_EXPORT).write_text(json.dumps(row) + "\n")
+
+    class _SlowIndexRun(aiperf_runner.AiperfRun):
+        def conversation_indices(self, *, deadline=None, strict_deadline=False):
+            # Simulate a huge 278 MiB inputs.json that burns its entire allocated indexing deadline.
+            if deadline is not None:
+                while time.monotonic() < deadline:
+                    time.sleep(0.005)
+            return {}
+
+    sess = execution.Session(
+        out=tmp_path / "ledger_big",
+        measurement={"concurrency": 1},
+        gpu_probe=lambda: 0.0,
+        work_evidence=lambda obs: obs,
+        same_work=lambda a, b: a == b,
+    )
+    meta = {
+        "name": "suite",
+        "role": "quality",
+        "identity": {"side": "reference", "precision": "fp16", "timing_scope": "task-call-wall", "concurrency": 1},
+        "gpu_busy_percent": 0.0,
+        "warmup": 0,
+    }
+    run = _SlowIndexRun(run_dir, -1, ["aiperf"])
+    sess.record(run, meta, deadline=time.monotonic() + 0.25, strict_deadline=False)
+    assert len(sess.batches) == 1
+    assert len(sess.batches[0]["records"]) == 1, "raw row must still be saved even when input indexing exhausts its slice"
+    assert sess.batches[0]["records"][0]["sample_id"] == "conv-0"

@@ -16,6 +16,7 @@ import json
 import math
 import os
 import select
+import signal
 import stat
 import statistics
 import threading
@@ -282,13 +283,19 @@ def end_attempt(token: Any) -> None:
             pass
 
 
+def committed_batch_count() -> int | None:
+    """Return the number of batches committed to the active session, or None when no session is active."""
+    active = _SESSION.get()
+    return len(active.batches) if active is not None else None
+
+
 def commit_attempt(attempt_id: str | None) -> None:
     """Persist positive completion for an attempt so reloaded sessions accept its batches."""
     cancel.check()
     active = _SESSION.get()
     if active is None or not attempt_id:
         return
-    with active._lock:
+    with active._hold_lock():
         cancel.check()
         pending = [b for b in active.batches if b.get("attempt_id") == attempt_id and not b.get("superseded")]
         if not pending:
@@ -321,7 +328,7 @@ def supersede(start: int) -> None:
     """Keep failed-attempt evidence, but never mix it with a replacement attempt."""
     active = _SESSION.get()
     if active is not None:
-        with active._lock:
+        with active._hold_lock():
             batches = active.batches[start:]
             if batches:
                 batch_ids = [batch["batch_id"] for batch in batches]
@@ -561,21 +568,67 @@ class Session:
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     _next_batch_id: int = field(default=0, init=False, repr=False, compare=False)
 
-    def _acquire_lock(self, *, deadline: float | None = None, strict_deadline: bool = False) -> None:
-        while True:
-            if strict_deadline:
-                cancel.check()
-            if deadline is None:
-                if self._lock.acquire(timeout=0.05):
-                    return
-                continue
-            rem = deadline - time.monotonic()
-            if rem <= 0:
+    @contextmanager
+    def _hold_lock(self, *, deadline: float | None = None, strict_deadline: bool = False) -> Iterator[None]:
+        """Acquire ``self._lock`` with SIGINT deferred across acquisition and entry into the release guard
+        so an interrupt arriving right after ``Lock.acquire()`` can never leave the ledger deadlocked."""
+        in_main_thread = threading.current_thread() is threading.main_thread()
+        acquired = False
+        prev_sigint: Any = None
+        sigint_deferred = False
+
+        def _defer_sigint(_signum: int, _frame: Any) -> None:
+            nonlocal sigint_deferred
+            sigint_deferred = True
+
+        try:
+            while not acquired:
                 if strict_deadline:
                     cancel.check()
-                raise TimeoutError("ledger lock wait exceeded run deadline")
-            if self._lock.acquire(timeout=min(0.02, rem)):
-                return
+                if deadline is None:
+                    wait_s = 0.05
+                else:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        if strict_deadline:
+                            cancel.check()
+                        raise TimeoutError("ledger lock wait exceeded run deadline")
+                    wait_s = min(0.02, rem)
+                if in_main_thread:
+                    try:
+                        prev_sigint = signal.signal(signal.SIGINT, _defer_sigint)
+                    except (ValueError, OSError):
+                        prev_sigint = None
+                try:
+                    acquired = self._lock.acquire(timeout=wait_s)
+                finally:
+                    if not acquired and in_main_thread and prev_sigint is not None:
+                        restore = prev_sigint
+                        prev_sigint = None
+                        try:
+                            signal.signal(signal.SIGINT, restore)
+                        except (ValueError, OSError):
+                            pass
+                if sigint_deferred and not acquired:
+                    raise KeyboardInterrupt()
+            if in_main_thread and prev_sigint is not None:
+                restore = prev_sigint
+                prev_sigint = None
+                try:
+                    signal.signal(signal.SIGINT, restore)
+                except (ValueError, OSError):
+                    pass
+            if sigint_deferred:
+                raise KeyboardInterrupt()
+            yield
+        finally:
+            if acquired:
+                self._lock.release()
+            if in_main_thread and prev_sigint is not None:
+                try:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                except (ValueError, OSError):
+                    pass
 
     def record(self, run: Any, metadata: Mapping[str, Any], *, deadline: float | None = None,
                strict_deadline: bool = False) -> None:
@@ -588,31 +641,49 @@ class Session:
         identity = dict(metadata["identity"])
         units = metadata.get("units")
         rows = []
-        # For best-effort partial abort capture (strict_deadline=False), reserve a bounded tail of the budget
-        # for serialization, lock acquisition, and atomic append so recovered prefix rows are never lost.
-        parse_deadline = deadline
+        # For best-effort partial abort capture (strict_deadline=False), reserve independent time windows
+        # for input indexing, raw record parsing, metrics capture, and atomic append so a huge inputs.json
+        # can never starve raw row recovery.
+        index_deadline = deadline
+        raw_deadline = deadline
+        metrics_deadline = deadline
         persist_deadline = deadline
+        raw_share = 0.0
+        metrics_share = 0.0
         if not strict_deadline and deadline is not None:
             now_mono = time.monotonic()
             remaining = max(0.0, deadline - now_mono)
-            parse_share = max(0.01, remaining * 0.70)
-            parse_deadline = min(deadline, now_mono + parse_share)
-            persist_deadline = max(deadline, parse_deadline + max(0.15, remaining * 0.30))
+            index_share = min(0.05, remaining * 0.20)
+            raw_share = max(0.02, remaining * 0.50)
+            metrics_share = max(0.01, remaining * 0.15)
+            index_deadline = min(deadline, now_mono + index_share)
+            raw_deadline = min(deadline, now_mono + index_share + raw_share)
+            metrics_deadline = min(deadline, now_mono + index_share + raw_share + metrics_share)
+            persist_deadline = max(deadline, metrics_deadline + max(0.15, remaining * 0.15))
         if hasattr(run, "conversation_indices"):
             ci_params = inspect.signature(run.conversation_indices).parameters
             ci_kw: dict[str, Any] = {}
             if "deadline" in ci_params:
-                ci_kw["deadline"] = parse_deadline
+                ci_kw["deadline"] = index_deadline
             if "strict_deadline" in ci_params:
                 ci_kw["strict_deadline"] = strict_deadline
             indices = run.conversation_indices(**ci_kw)
         else:
             indices = {}
+        index_truncated = bool(not strict_deadline and index_deadline is not None and time.monotonic() >= index_deadline)
+        if not strict_deadline and deadline is not None:
+            raw_start = time.monotonic()
+            min_raw_window = min(0.05, max(0.02, raw_share))
+            raw_deadline = max(raw_deadline, raw_start + min_raw_window)
+            metrics_deadline = max(metrics_deadline, raw_deadline + min(0.02, metrics_share))
         if hasattr(run, "ledger_records"):
-            records = run.ledger_records(deadline=parse_deadline, strict_deadline=strict_deadline)
+            records = run.ledger_records(deadline=raw_deadline, strict_deadline=strict_deadline)
         else:
             records = run.raw_records()
-        truncated = bool(not strict_deadline and parse_deadline is not None and time.monotonic() >= parse_deadline)
+        truncated = bool(
+            not strict_deadline
+            and (index_truncated or (raw_deadline is not None and time.monotonic() >= raw_deadline))
+        )
         for ordinal, raw in enumerate(records):
             if strict_deadline and deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("ledger recording exceeded run deadline")
@@ -657,7 +728,7 @@ class Session:
             cancel.check()
         if strict_deadline and deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("ledger recording exceeded run deadline")
-        captured_metrics = aiperf_metrics.capture(run, deadline=parse_deadline, strict_deadline=strict_deadline)
+        captured_metrics = aiperf_metrics.capture(run, deadline=metrics_deadline, strict_deadline=strict_deadline)
         if strict_deadline:
             cancel.check()
         if strict_deadline and deadline is not None and time.monotonic() >= deadline:
@@ -665,8 +736,7 @@ class Session:
         if not strict_deadline and persist_deadline is not None:
             persist_deadline = max(persist_deadline, time.monotonic() + 0.15)
         attempt_id = _ATTEMPT_ID.get()
-        self._acquire_lock(deadline=persist_deadline, strict_deadline=strict_deadline)
-        try:
+        with self._hold_lock(deadline=persist_deadline, strict_deadline=strict_deadline):
             if strict_deadline:
                 cancel.check()
             if strict_deadline and deadline is not None and time.monotonic() >= deadline:
@@ -698,9 +768,9 @@ class Session:
             if strict_deadline:
                 cancel.check()
             if write_timed_out and strict_deadline:
-                raise TimeoutError("ledger write exceeded run deadline")
-        finally:
-            self._lock.release()
+                err = TimeoutError("ledger write exceeded run deadline")
+                setattr(err, "committed", True)
+                raise err
 
     def natural_performance(self, accuracy: Sequence[Mapping[str, Any]] = ()) -> list[dict[str, Any]]:
         grouped: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))

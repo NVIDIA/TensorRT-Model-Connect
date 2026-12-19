@@ -1167,48 +1167,65 @@ def serving(environment: Environment, model: dict[str, Any], backend: str, out: 
         raise
     finally:
         teardown_main_thread = threading.current_thread() is threading.main_thread()
-        prev_teardown_sigint = None
+        prev_teardown_sigint: Any = None
         teardown_sigint_deferred = False
         teardown_interrupt: BaseException | None = None
-        if teardown_main_thread:
+        stop_error: BaseException | None = None
+
+        def _defer_teardown_sigint(_signum: int, _frame: Any) -> None:
+            nonlocal teardown_sigint_deferred
+            teardown_sigint_deferred = True
+
+        def _install_teardown_sigint() -> None:
+            nonlocal prev_teardown_sigint
+            if not teardown_main_thread or prev_teardown_sigint is not None:
+                return
             try:
-                prev_teardown_sigint = signal.getsignal(signal.SIGINT)
-
-                def _defer_teardown_sigint(_signum: int, _frame: Any) -> None:
-                    nonlocal teardown_sigint_deferred
-                    teardown_sigint_deferred = True
-
-                signal.signal(signal.SIGINT, _defer_teardown_sigint)
+                prev_teardown_sigint = signal.signal(signal.SIGINT, _defer_teardown_sigint)
             except (ValueError, OSError):
                 prev_teardown_sigint = None
+
         try:
+            mem_text: str | None = None
+            try:
+                _install_teardown_sigint()
+                if process is None and proc_owner:
+                    process = proc_owner[0]
+                    if root_start is None:
+                        root_start = getattr(process, "root_start", None) or _pid_starttime(process.pid)
+                if process is not None and not force_stop["flag"]:
+                    try:
+                        mem_text = json.dumps(memory_nodes(process.pid), indent=2) + "\n"
+                    except Exception:  # noqa: BLE001 - diagnostic read failure must never delay stopping
+                        mem_text = None
+            except KeyboardInterrupt as exc:
+                teardown_interrupt = exc
+                force_stop["flag"] = True
+                mem_text = None
+                try:
+                    _install_teardown_sigint()
+                except KeyboardInterrupt:
+                    pass
             if process is None and proc_owner:
                 process = proc_owner[0]
                 if root_start is None:
                     root_start = getattr(process, "root_start", None) or _pid_starttime(process.pid)
-            mem_text: str | None = None
-            if process is not None and not force_stop["flag"]:
-                try:
-                    mem_text = json.dumps(memory_nodes(process.pid), indent=2) + "\n"
-                except KeyboardInterrupt as exc:
-                    teardown_interrupt = exc
-                    force_stop["flag"] = True
-                    mem_text = None
-                except Exception:  # noqa: BLE001 - diagnostic read failure must never delay stopping
-                    mem_text = None
             if teardown_sigint_deferred:
                 force_stop["flag"] = True
-            stop_error: BaseException | None = None
             try:
                 if process is not None:
-                    try:
-                        _invoke_stop(process, force=force_stop["flag"], port=port, marker=marker,
-                                     root_start=root_start, min_start=min_start)
-                    except KeyboardInterrupt as exc:
-                        teardown_interrupt = teardown_interrupt or exc
-                        force_stop["flag"] = True
-                        _invoke_stop(process, force=True, port=port, marker=marker,
-                                     root_start=root_start, min_start=min_start)
+                    for attempt_idx in range(2):
+                        try:
+                            _invoke_stop(process, force=(force_stop["flag"] or attempt_idx > 0), port=port,
+                                         marker=marker, root_start=root_start, min_start=min_start)
+                            break
+                        except KeyboardInterrupt as exc:
+                            teardown_interrupt = teardown_interrupt or exc
+                            force_stop["flag"] = True
+                            try:
+                                _install_teardown_sigint()
+                            except KeyboardInterrupt:
+                                pass
             except BaseException as err:
                 stop_error = err
             finally:

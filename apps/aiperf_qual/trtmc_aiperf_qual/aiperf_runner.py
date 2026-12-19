@@ -3795,18 +3795,20 @@ def _reap_client_tree(pid: int | None, *, marker: str, root_start: str | None,
     from . import services
 
     in_main_thread = threading.current_thread() is threading.main_thread()
-    prev_sigint = None
+    prev_sigint: Any = None
     sigint_deferred = False
     deferred_interrupt: BaseException | None = None
-    if in_main_thread:
+
+    def _defer_sigint(_signum: int, _frame: Any) -> None:
+        nonlocal sigint_deferred
+        sigint_deferred = True
+
+    def _install_sigint() -> None:
+        nonlocal prev_sigint
+        if not in_main_thread or prev_sigint is not None:
+            return
         try:
-            prev_sigint = signal.getsignal(signal.SIGINT)
-
-            def _defer_sigint(_signum: int, _frame: Any) -> None:
-                nonlocal sigint_deferred
-                sigint_deferred = True
-
-            signal.signal(signal.SIGINT, _defer_sigint)
+            prev_sigint = signal.signal(signal.SIGINT, _defer_sigint)
         except (ValueError, OSError):
             prev_sigint = None
 
@@ -3900,9 +3902,14 @@ def _reap_client_tree(pid: int | None, *, marker: str, root_start: str | None,
 
     try:
         try:
+            _install_sigint()
             _run_reap()
         except KeyboardInterrupt as exc:
             deferred_interrupt = exc
+            try:
+                _install_sigint()
+            except KeyboardInterrupt:
+                pass
             _run_reap()
     finally:
         try:
@@ -4022,15 +4029,15 @@ def _run(command: Sequence[str], log: Any, env: Mapping[str, str], timeout_s: fl
         if process is not None:
             _reap_client_tree(process.pid, marker=marker, root_start=local_info.get("root_start"),
                               process=process, tracked_tree=tracked_tree, min_start=min_start,
-                              reaper_pid=reaper_pid)
-            local_info["reaped"] = True
+                              reaper_pid=reaper_pid,
+                              on_verified=lambda: local_info.__setitem__("reaped", True))
         raise
     finally:
         if cleanup_on_exit and not aborted and not local_info.get("reaped") and process is not None:
             _reap_client_tree(process.pid, marker=marker, root_start=local_info.get("root_start"),
                               process=process, tracked_tree=tracked_tree, min_start=min_start,
-                              reaper_pid=reaper_pid)
-            local_info["reaped"] = True
+                              reaper_pid=reaper_pid,
+                              on_verified=lambda: local_info.__setitem__("reaped", True))
 
 
 def _invoke_run(command: Sequence[str], log: Any, env: Mapping[str, str], timeout_s: float, *,
@@ -4110,7 +4117,7 @@ def run_aiperf(environment: Environment, out: Path, arguments: Sequence[str], *,
     services._write_regular_text(out.parent / f"{out.name}.command.json", json.dumps(command))
     started = time.monotonic()
     deadline = started + timeout_s
-    record_timed_out = False
+    record_committed = False
     try:
         with services._open_regular_file(out.parent / f"{out.name}.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, "w") as log:
             code = _invoke_run(command, log, client_env, timeout_s, fail_fast=fail_fast,
@@ -4148,10 +4155,16 @@ def run_aiperf(environment: Environment, out: Path, arguments: Sequence[str], *,
         if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(command, timeout_s)
         run = AiperfRun(out, code, command)
-        record_timed_out = True
+        batches_before = execution.committed_batch_count()
         try:
             _invoke_record(run, evidence, deadline=deadline, strict_deadline=True)
-        except TimeoutError:
+            record_committed = True
+        except TimeoutError as err:
+            batches_after = execution.committed_batch_count()
+            record_committed = bool(
+                getattr(err, "committed", False)
+                or (batches_before is not None and batches_after is not None and batches_after > batches_before)
+            )
             raise subprocess.TimeoutExpired(command, timeout_s) from None
         if time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(command, timeout_s)
@@ -4163,7 +4176,7 @@ def run_aiperf(environment: Environment, out: Path, arguments: Sequence[str], *,
             _reap_once(proc_info, marker)
         except BaseException as error:  # noqa: BLE001 - preserve GpuStateError while recording partial rows
             reap_error = error
-        if not record_timed_out:
+        if not record_committed:
             abort_deadline = time.monotonic() + min(0.25, max(0.03, timeout_s * 0.25))
             try:  # record any already-written raw rows within a tight cap so first_native() supersedes them cleanly
                 _invoke_record(AiperfRun(out, -1, command), evidence, deadline=abort_deadline, strict_deadline=False)
@@ -4293,8 +4306,9 @@ def _wait_ready(out: Path, timeout_s: float = 180, *, exit_code: int = 0,
 
     if exit_code != 0:
         # A CLI failure (for example bad arguments, exit 2) never writes READY_MARKER; wait briefly
-        # for any partial exports to appear/settle, then return without burning the full 180s window.
-        grace_deadline = min(deadline, time.monotonic() + 1.0)
+        # for any partial exports to appear, then settle purely by worker liveness and export size.
+        rem_now = max(0.0, deadline - time.monotonic())
+        grace_deadline = min(deadline, time.monotonic() + min(1.0, max(0.05, rem_now * 0.25)))
         while time.monotonic() < grace_deadline:
             cancel.check()
             if _has_ready_marker(out) or _export_sizes(out):
@@ -4302,9 +4316,10 @@ def _wait_ready(out: Path, timeout_s: float = 180, *, exit_code: int = 0,
             time.sleep(min(0.05, max(0.01, grace_deadline - time.monotonic())))
         if not _has_ready_marker(out) and not _export_sizes(out):
             return True
-        deadline = min(deadline, time.monotonic() + 10.0)
+        rem_settle = max(0.0, deadline - time.monotonic())
+        deadline = min(deadline, time.monotonic() + min(2.0, max(0.15, rem_settle * 0.25)))
     marker_step = min(0.05, max(0.01, timeout_s / 6.0))
-    while time.monotonic() < deadline and (not _has_ready_marker(out) or _has_live_workers()):
+    while time.monotonic() < deadline and ((exit_code == 0 and not _has_ready_marker(out)) or _has_live_workers()):
         cancel.check()
         _poll_fail_fast()
         time.sleep(min(marker_step, max(0.005, deadline - time.monotonic())))
@@ -4312,7 +4327,9 @@ def _wait_ready(out: Path, timeout_s: float = 180, *, exit_code: int = 0,
         if status_out is not None:
             status_out["reason"] = "wait_timeout"
         return False
-    settle_step = min(0.05 if proc_info else 1.0, max(0.01, timeout_s / 6.0))
+    if exit_code != 0 and not _export_sizes(out) and not _has_live_workers():
+        return True
+    settle_step = min(0.05 if (proc_info or exit_code != 0) else 1.0, max(0.01, timeout_s / 6.0))
     previous = None
     mismatch_since: float | None = None
     mismatch_grace = min(2.0, max(0.25, timeout_s))
