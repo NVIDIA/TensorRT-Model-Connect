@@ -919,6 +919,115 @@ REPLICA_HEADROOM_MIB = 24 * 1024  # GPU memory left free next to the replicas
 REPLICA_GROWTH = 1.5  # a replica's peak over its memory once loaded (activations, KV cache)
 
 
+def _teardown_served_process(
+    *,
+    process: Any,
+    proc_owner: list[Any],
+    log_handle: Any,
+    out: Path,
+    port: int,
+    marker: str,
+    root_start: str | None,
+    min_start: int | None,
+    force_stop: dict[str, bool],
+    state: dict[str, Any],
+) -> None:
+    """Stop a supervised server process with SIGINT deferred and re-entrant safety across retry/outer-finally."""
+    teardown_main_thread = threading.current_thread() is threading.main_thread()
+    prev_teardown_sigint: Any = None
+    teardown_sigint_deferred = False
+
+    def _defer_teardown_sigint(_signum: int, _frame: Any) -> None:
+        nonlocal teardown_sigint_deferred
+        teardown_sigint_deferred = True
+
+    def _install_teardown_sigint() -> None:
+        nonlocal prev_teardown_sigint
+        if not teardown_main_thread or prev_teardown_sigint is not None:
+            return
+        try:
+            prev_teardown_sigint = signal.signal(signal.SIGINT, _defer_teardown_sigint)
+        except (ValueError, OSError):
+            prev_teardown_sigint = None
+
+    try:
+        mem_text: str | None = None
+        try:
+            _install_teardown_sigint()
+            if process is None and proc_owner:
+                process = proc_owner[0]
+            if process is not None and root_start is None:
+                root_start = getattr(process, "root_start", None) or _pid_starttime(process.pid)
+            if process is not None and not force_stop["flag"] and not state.get("mem_read"):
+                try:
+                    mem_text = json.dumps(memory_nodes(process.pid), indent=2) + "\n"
+                    state["mem_read"] = True
+                except Exception:  # noqa: BLE001 - diagnostic read failure must never delay stopping
+                    mem_text = None
+        except KeyboardInterrupt as exc:
+            state["interrupt"] = state.get("interrupt") or exc
+            force_stop["flag"] = True
+            mem_text = None
+            try:
+                _install_teardown_sigint()
+            except KeyboardInterrupt:
+                pass
+        if process is None and proc_owner:
+            process = proc_owner[0]
+        if process is not None and root_start is None:
+            root_start = getattr(process, "root_start", None) or _pid_starttime(process.pid)
+        if teardown_sigint_deferred:
+            state["sigint_deferred"] = True
+            force_stop["flag"] = True
+        try:
+            if process is not None and not state.get("stopped"):
+                for attempt_idx in range(2):
+                    try:
+                        _invoke_stop(process, force=(force_stop["flag"] or attempt_idx > 0), port=port,
+                                     marker=marker, root_start=root_start, min_start=min_start)
+                        state["stopped"] = True
+                        break
+                    except KeyboardInterrupt as exc:
+                        state["interrupt"] = state.get("interrupt") or exc
+                        force_stop["flag"] = True
+                        try:
+                            _install_teardown_sigint()
+                        except KeyboardInterrupt:
+                            pass
+            elif process is None:
+                state["stopped"] = True
+        except BaseException as err:
+            state["stop_error"] = err
+            state["stopped"] = True
+        finally:
+            if log_handle is not None and not state.get("log_closed"):
+                state["log_closed"] = True
+                try:
+                    log_handle.close()
+                except OSError:
+                    pass
+        if (process is not None and mem_text is None and not state.get("mem_read")
+                and state.get("interrupt") is None and not teardown_sigint_deferred):
+            try:
+                mem_text = json.dumps(memory_nodes(process.pid), indent=2) + "\n"
+                state["mem_read"] = True
+            except KeyboardInterrupt as exc:
+                state["interrupt"] = exc
+                mem_text = None
+            except Exception:  # noqa: BLE001
+                mem_text = None
+        if mem_text is not None:
+            _atomic_write_text(out / MEMORY_NODES, mem_text)
+    finally:
+        if teardown_sigint_deferred:
+            state["sigint_deferred"] = True
+        if teardown_main_thread and prev_teardown_sigint is not None:
+            try:
+                signal.signal(signal.SIGINT, prev_teardown_sigint)
+            except (ValueError, OSError):
+                pass
+
+
 def _serve_env(environment: Environment) -> dict[str, str]:
     repo = environment.path("repo")
     env = {**os.environ, "HF_HUB_OFFLINE": "1", "PYTHONDONTWRITEBYTECODE": "1",
@@ -1126,130 +1235,70 @@ def serving(environment: Environment, model: dict[str, Any], backend: str, out: 
     url = f"http://127.0.0.1:{port}"
     force_stop = {"flag": False}
     fatal_error: BaseException | None = None
+    teardown_state: dict[str, Any] = {
+        "stopped": False, "log_closed": False, "mem_read": False,
+        "stop_error": None, "interrupt": None, "sigint_deferred": False,
+    }
     try:
-        log_handle = _open_regular_file(out / "server.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, "w")
-        spawn_params = inspect.signature(_spawn_supervised).parameters
-        spawn_kw: dict[str, Any] = {"stdout": log_handle, "stderr": subprocess.STDOUT, "env": env, "cwd": repo}
-        if "owner" in spawn_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in spawn_params.values()):
-            spawn_kw["owner"] = proc_owner
-        process = _spawn_supervised(command, **spawn_kw)
-        root_start = getattr(process, "root_start", None) or _pid_starttime(process.pid)
-        info = _wait_ready(process, url, out)
-        if info.get("backend") != backend:
-            raise ServiceError(f"port {port} answered as {info.get('backend')!r}, not this {backend} server")
-        if backend == "trtmc":  # which TensorRT and CUDA libraries the loaded bundle actually runs on
-            _write_regular_text(out / LOADED_LIBRARIES, json.dumps(loaded_libraries(process.pid), indent=2) + "\n")
-        from .execution import service as execution_service
-
-        identity = {**info, "side": "candidate" if backend == "trtmc" else "reference", "mode": mode,
-                    "precision": model["candidate"]["precision"] if backend == "trtmc" else
-                    info.get("precision", precision or reference.get("precision", "fp32")),
-                    **({"compile_fallback": compile_fallback} if compile_fallback else {})}
-        with ExitStack() as service_stack:
-            if _register_execution_service:
-                service_stack.enter_context(execution_service(identity))
-            try:
-                yield {"url": url, "info": info, "records": out / "records.jsonl", "mode": mode,
-                       "backend": backend, "pid": process.pid, "out": out, "instance": marker,
-                       "_force_stop": lambda: force_stop.__setitem__("flag", True)}
-            except BaseException as body_error:
-                if isinstance(body_error, (GpuStateError, cancel.Cancelled)):
-                    fatal_error = body_error
-                if backend != "trtmc" and mode == "compile":
-                    force_stop["flag"] = True
-                raise
-        if backend != "trtmc" and mode == "compile" and (reason := _stopped_serving(url)):
-            force_stop["flag"] = True
-            raise ServiceError(f"the torch.compile reference stopped serving: {reason}")
-    except BaseException as outer_error:
-        if isinstance(outer_error, GpuStateError) or (isinstance(outer_error, cancel.Cancelled) and fatal_error is None):
-            fatal_error = outer_error
-        raise
-    finally:
-        teardown_main_thread = threading.current_thread() is threading.main_thread()
-        prev_teardown_sigint: Any = None
-        teardown_sigint_deferred = False
-        teardown_interrupt: BaseException | None = None
-        stop_error: BaseException | None = None
-
-        def _defer_teardown_sigint(_signum: int, _frame: Any) -> None:
-            nonlocal teardown_sigint_deferred
-            teardown_sigint_deferred = True
-
-        def _install_teardown_sigint() -> None:
-            nonlocal prev_teardown_sigint
-            if not teardown_main_thread or prev_teardown_sigint is not None:
-                return
-            try:
-                prev_teardown_sigint = signal.signal(signal.SIGINT, _defer_teardown_sigint)
-            except (ValueError, OSError):
-                prev_teardown_sigint = None
-
         try:
-            mem_text: str | None = None
-            try:
-                _install_teardown_sigint()
-                if process is None and proc_owner:
-                    process = proc_owner[0]
-                    if root_start is None:
-                        root_start = getattr(process, "root_start", None) or _pid_starttime(process.pid)
-                if process is not None and not force_stop["flag"]:
-                    try:
-                        mem_text = json.dumps(memory_nodes(process.pid), indent=2) + "\n"
-                    except Exception:  # noqa: BLE001 - diagnostic read failure must never delay stopping
-                        mem_text = None
-            except KeyboardInterrupt as exc:
-                teardown_interrupt = exc
-                force_stop["flag"] = True
-                mem_text = None
+            log_handle = _open_regular_file(out / "server.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, "w")
+            spawn_params = inspect.signature(_spawn_supervised).parameters
+            spawn_kw: dict[str, Any] = {"stdout": log_handle, "stderr": subprocess.STDOUT, "env": env, "cwd": repo}
+            if "owner" in spawn_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in spawn_params.values()):
+                spawn_kw["owner"] = proc_owner
+            process = _spawn_supervised(command, **spawn_kw)
+            root_start = getattr(process, "root_start", None) or _pid_starttime(process.pid)
+            info = _wait_ready(process, url, out)
+            if info.get("backend") != backend:
+                raise ServiceError(f"port {port} answered as {info.get('backend')!r}, not this {backend} server")
+            if backend == "trtmc":  # which TensorRT and CUDA libraries the loaded bundle actually runs on
+                _write_regular_text(out / LOADED_LIBRARIES, json.dumps(loaded_libraries(process.pid), indent=2) + "\n")
+            from .execution import service as execution_service
+
+            identity = {**info, "side": "candidate" if backend == "trtmc" else "reference", "mode": mode,
+                        "precision": model["candidate"]["precision"] if backend == "trtmc" else
+                        info.get("precision", precision or reference.get("precision", "fp32")),
+                        **({"compile_fallback": compile_fallback} if compile_fallback else {})}
+            with ExitStack() as service_stack:
+                if _register_execution_service:
+                    service_stack.enter_context(execution_service(identity))
                 try:
-                    _install_teardown_sigint()
-                except KeyboardInterrupt:
-                    pass
-            if process is None and proc_owner:
-                process = proc_owner[0]
-                if root_start is None:
-                    root_start = getattr(process, "root_start", None) or _pid_starttime(process.pid)
-            if teardown_sigint_deferred:
+                    yield {"url": url, "info": info, "records": out / "records.jsonl", "mode": mode,
+                           "backend": backend, "pid": process.pid, "out": out, "instance": marker,
+                           "_force_stop": lambda: force_stop.__setitem__("flag", True)}
+                except BaseException as body_error:
+                    if isinstance(body_error, (GpuStateError, cancel.Cancelled)):
+                        fatal_error = body_error
+                    if backend != "trtmc" and mode == "compile":
+                        force_stop["flag"] = True
+                    raise
+            if backend != "trtmc" and mode == "compile" and (reason := _stopped_serving(url)):
                 force_stop["flag"] = True
-            try:
-                if process is not None:
-                    for attempt_idx in range(2):
-                        try:
-                            _invoke_stop(process, force=(force_stop["flag"] or attempt_idx > 0), port=port,
-                                         marker=marker, root_start=root_start, min_start=min_start)
-                            break
-                        except KeyboardInterrupt as exc:
-                            teardown_interrupt = teardown_interrupt or exc
-                            force_stop["flag"] = True
-                            try:
-                                _install_teardown_sigint()
-                            except KeyboardInterrupt:
-                                pass
-            except BaseException as err:
-                stop_error = err
-            finally:
-                if log_handle is not None:
-                    try:
-                        log_handle.close()
-                    except OSError:
-                        pass
-            if process is not None and mem_text is None and teardown_interrupt is None and not teardown_sigint_deferred:
-                try:
-                    mem_text = json.dumps(memory_nodes(process.pid), indent=2) + "\n"
-                except KeyboardInterrupt as exc:
-                    teardown_interrupt = exc
-                    mem_text = None
-                except Exception:  # noqa: BLE001
-                    mem_text = None
-            if mem_text is not None:
-                _atomic_write_text(out / MEMORY_NODES, mem_text)
+                raise ServiceError(f"the torch.compile reference stopped serving: {reason}")
+        except BaseException as outer_error:
+            if isinstance(outer_error, GpuStateError) or (isinstance(outer_error, cancel.Cancelled) and fatal_error is None):
+                fatal_error = outer_error
+            raise
         finally:
-            if teardown_main_thread and prev_teardown_sigint is not None:
-                try:
-                    signal.signal(signal.SIGINT, prev_teardown_sigint)
-                except (ValueError, OSError):
-                    pass
+            _teardown_served_process(
+                process=process, proc_owner=proc_owner, log_handle=log_handle,
+                out=out, port=port, marker=marker, root_start=root_start,
+                min_start=min_start, force_stop=force_stop, state=teardown_state,
+            )
+    finally:
+        # Outer safety net: if a real SIGINT hit before _teardown_served_process installed its SIGINT
+        # deferral handler, the signal has already been converted to KeyboardInterrupt and this outer
+        # finally guarantees the supervised process and its subreaper are still stopped.
+        if not teardown_state["stopped"] or (log_handle is not None and not teardown_state["log_closed"]):
+            force_stop["flag"] = True
+            _teardown_served_process(
+                process=process, proc_owner=proc_owner, log_handle=log_handle,
+                out=out, port=port, marker=marker, root_start=root_start,
+                min_start=min_start, force_stop=force_stop, state=teardown_state,
+            )
+        stop_error = teardown_state["stop_error"]
+        teardown_interrupt = teardown_state["interrupt"]
+        teardown_sigint_deferred = teardown_state["sigint_deferred"]
         if isinstance(fatal_error, GpuStateError):
             raise fatal_error
         if isinstance(stop_error, GpuStateError):

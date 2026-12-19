@@ -52,7 +52,7 @@ RUN_TIMEOUT_S = 12 * 3600
 # and bounded settle() calls so dynamic-shape recompiles fall back to eager instead of stalling hours.
 COMPILE_PROBE_BUDGET_S = 600.0
 COMPILE_REQUEST_TIMEOUT_S = 300.0
-SETTLE_REQUEST_TIMEOUT_S = 300.0
+SETTLE_REQUEST_TIMEOUT_S = 1800.0
 COMPILE_HIGH_GRAPH_BREAKS = 10
 COMPILE_PROBE_MAX_TOKENS = 16
 COMPILE_POLL_INTERVAL_S = 5.0
@@ -108,9 +108,19 @@ def compile_request_timeout(environment: Environment | None, model: Mapping[str,
 
 
 def settle_timeout(environment: Environment | None, model: Mapping[str, Any], *, mode: str = "eager") -> float:
-    """Per-request timeout for settle() calls: bounded well below the 12-hour whole-run default."""
-    limit = compile_request_timeout(environment, model) if mode == "compile" else SETTLE_REQUEST_TIMEOUT_S
-    return min(run_timeout(environment, model), limit)
+    """Per-request timeout for settle() calls.
+
+    For torch.compile references, cap at ``compile_request_timeout`` (bounded by ``run_timeout``).
+    For candidate and eager references, honor any explicit per-profile deadline (matching
+    ``run_timeout``) and otherwise cap the 12-hour whole-run default at ``SETTLE_REQUEST_TIMEOUT_S``.
+    """
+    total = run_timeout(environment, model)
+    if mode == "compile":
+        return min(total, compile_request_timeout(environment, model))
+    profile = model.get("catalog_profile")
+    if environment is not None and (environment.values.get("deadlines") or {}).get(profile):
+        return total
+    return min(total, SETTLE_REQUEST_TIMEOUT_S)
 
 
 @functools.lru_cache(maxsize=None)
@@ -1799,19 +1809,23 @@ def _hash_value(hasher: Any, value: Any, *, budget: list[int] | None = None) -> 
             hasher.update(bytes(value[-2048:]))
     elif isinstance(value, Mapping):
         hasher.update(f"{{{len(value)}:".encode())
-        if len(value) <= 64:
-            keys_iter: Any = sorted(value.keys(), key=lambda k: k[:64] if isinstance(k, str) else str(k)[:64])
-        else:
-            import itertools
-            keys_iter = itertools.islice(value.keys(), 64)
-        for key in keys_iter:
-            if rem[0] <= 0:
-                break
-            _check_probe_select_deadline()
-            _hash_bounded_str(hasher, key if isinstance(key, str) else str(key))
-            hasher.update(b":")
-            _hash_value(hasher, value[key], budget=rem)
-            hasher.update(b",")
+        # Keep hashing strictly key-insertion-order independent so semantically identical mappings
+        # never produce different keys and bypass _exact_values_equal().
+        if len(value) <= 4096:
+            keys_sorted = sorted(
+                value.keys(),
+                key=lambda k: k if isinstance(k, str) else (
+                    repr(int(k)) if isinstance(k, float) and math.isfinite(k) and k.is_integer() else str(k)
+                ),
+            )
+            for key in keys_sorted[:64]:
+                if rem[0] <= 0:
+                    break
+                _check_probe_select_deadline()
+                _hash_bounded_str(hasher, key if isinstance(key, str) else str(key))
+                hasher.update(b":")
+                _hash_value(hasher, value[key], budget=rem)
+                hasher.update(b",")
         hasher.update(b"}")
     elif isinstance(value, Sequence):
         hasher.update(f"[{len(value)}:".encode())
@@ -1823,6 +1837,10 @@ def _hash_value(hasher: Any, value: Any, *, budget: list[int] | None = None) -> 
         if len(value) > 64 and rem[0] > 0:
             _hash_value(hasher, value[-1], budget=rem)
         hasher.update(b"]")
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        norm = f"n:{int(fval)}" if (math.isfinite(fval) and fval.is_integer()) else f"n:{fval!r}"
+        hasher.update(norm.encode("utf-8"))
     else:
         hasher.update(repr(value)[:256].encode("utf-8", errors="surrogatepass"))
 

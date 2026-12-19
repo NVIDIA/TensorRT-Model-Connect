@@ -295,7 +295,7 @@ def commit_attempt(attempt_id: str | None) -> None:
     active = _SESSION.get()
     if active is None or not attempt_id:
         return
-    with active._hold_lock():
+    with active._hold_lock(deadline=time.monotonic() + 5.0):
         cancel.check()
         pending = [b for b in active.batches if b.get("attempt_id") == attempt_id and not b.get("superseded")]
         if not pending:
@@ -328,7 +328,7 @@ def supersede(start: int) -> None:
     """Keep failed-attempt evidence, but never mix it with a replacement attempt."""
     active = _SESSION.get()
     if active is not None:
-        with active._hold_lock():
+        with active._hold_lock(deadline=time.monotonic() + 5.0):
             batches = active.batches[start:]
             if batches:
                 batch_ids = [batch["batch_id"] for batch in batches]
@@ -570,47 +570,21 @@ class Session:
 
     @contextmanager
     def _hold_lock(self, *, deadline: float | None = None, strict_deadline: bool = False) -> Iterator[None]:
-        """Acquire ``self._lock`` with SIGINT deferred across acquisition and entry into the release guard
-        so an interrupt arriving right after ``Lock.acquire()`` can never leave the ledger deadlocked."""
+        """Acquire ``self._lock`` with SIGINT deferred across acquire, the bounded critical section,
+        and release so a real SIGINT immediately after acquire() or before release() can never leave
+        the ledger lock held and deadlock subsequent supersede()/commit_attempt() calls."""
         in_main_thread = threading.current_thread() is threading.main_thread()
         acquired = False
+        released = False
         prev_sigint: Any = None
-        sigint_deferred = False
+        sigint_state = {"deferred": False}
+        body_failed = False
 
         def _defer_sigint(_signum: int, _frame: Any) -> None:
-            nonlocal sigint_deferred
-            sigint_deferred = True
+            sigint_state["deferred"] = True
 
-        try:
-            while not acquired:
-                if strict_deadline:
-                    cancel.check()
-                if deadline is None:
-                    wait_s = 0.05
-                else:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        if strict_deadline:
-                            cancel.check()
-                        raise TimeoutError("ledger lock wait exceeded run deadline")
-                    wait_s = min(0.02, rem)
-                if in_main_thread:
-                    try:
-                        prev_sigint = signal.signal(signal.SIGINT, _defer_sigint)
-                    except (ValueError, OSError):
-                        prev_sigint = None
-                try:
-                    acquired = self._lock.acquire(timeout=wait_s)
-                finally:
-                    if not acquired and in_main_thread and prev_sigint is not None:
-                        restore = prev_sigint
-                        prev_sigint = None
-                        try:
-                            signal.signal(signal.SIGINT, restore)
-                        except (ValueError, OSError):
-                            pass
-                if sigint_deferred and not acquired:
-                    raise KeyboardInterrupt()
+        def _restore_sigint() -> None:
+            nonlocal prev_sigint
             if in_main_thread and prev_sigint is not None:
                 restore = prev_sigint
                 prev_sigint = None
@@ -618,17 +592,52 @@ class Session:
                     signal.signal(signal.SIGINT, restore)
                 except (ValueError, OSError):
                     pass
-            if sigint_deferred:
-                raise KeyboardInterrupt()
-            yield
-        finally:
-            if acquired:
-                self._lock.release()
-            if in_main_thread and prev_sigint is not None:
+
+        try:
+            try:
+                while not acquired:
+                    if strict_deadline:
+                        cancel.check()
+                    if deadline is None:
+                        wait_s = 0.05
+                    else:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            if strict_deadline:
+                                cancel.check()
+                            raise TimeoutError("ledger lock wait exceeded run deadline")
+                        wait_s = min(0.02, rem)
+                    if in_main_thread and prev_sigint is None:
+                        try:
+                            prev_sigint = signal.signal(signal.SIGINT, _defer_sigint)
+                        except (ValueError, OSError):
+                            prev_sigint = None
+                    acquired = self._lock.acquire(timeout=wait_s)
+                    if not acquired:
+                        _restore_sigint()
+                        if sigint_state["deferred"]:
+                            raise KeyboardInterrupt()
+                if sigint_state["deferred"]:
+                    raise KeyboardInterrupt()
                 try:
-                    signal.signal(signal.SIGINT, prev_sigint)
-                except (ValueError, OSError):
+                    yield
+                except BaseException:
+                    body_failed = True
+                    raise
+            finally:
+                if acquired and not released:
+                    self._lock.release()
+                    released = True
+        finally:
+            if acquired and not released:
+                try:
+                    self._lock.release()
+                except RuntimeError:
                     pass
+                released = True
+            _restore_sigint()
+            if sigint_state["deferred"] and not body_failed:
+                raise KeyboardInterrupt()
 
     def record(self, run: Any, metadata: Mapping[str, Any], *, deadline: float | None = None,
                strict_deadline: bool = False) -> None:
@@ -760,7 +769,7 @@ class Session:
             if strict_deadline and deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("ledger recording exceeded run deadline")
             self.out.mkdir(parents=True, exist_ok=True)
-            _, write_timed_out = _append_line_bounded(
+            write_status, write_timed_out = _append_line_bounded(
                 self.out / self.records_name, line_bytes,
                 deadline=persist_deadline, strict_deadline=strict_deadline,
                 on_committed=lambda: self.batches.append(batch),
@@ -769,7 +778,7 @@ class Session:
                 cancel.check()
             if write_timed_out and strict_deadline:
                 err = TimeoutError("ledger write exceeded run deadline")
-                setattr(err, "committed", True)
+                setattr(err, "committed", write_status == "written")
                 raise err
 
     def natural_performance(self, accuracy: Sequence[Mapping[str, Any]] = ()) -> list[dict[str, Any]]:

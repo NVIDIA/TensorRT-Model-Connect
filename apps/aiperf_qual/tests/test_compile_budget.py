@@ -611,9 +611,17 @@ def test_settle_and_compile_timeouts_are_bounded_and_validated():
     env = Environment({})
     model = {"catalog_profile": "demo"}
     assert absolute.run_timeout(env, model) == 12 * 3600
-    assert absolute.settle_timeout(env, model, mode="eager") == absolute.SETTLE_REQUEST_TIMEOUT_S == 300.0
+    assert absolute.settle_timeout(env, model, mode="eager") == absolute.SETTLE_REQUEST_TIMEOUT_S == 1800.0
     assert absolute.settle_timeout(env, model, mode="compile") == absolute.COMPILE_REQUEST_TIMEOUT_S == 300.0
     assert absolute.compile_probe_budget(env, model) == absolute.COMPILE_PROBE_BUDGET_S == 600.0
+
+    long_env = Environment({"deadlines": {"demo": 1200}})
+    assert absolute.settle_timeout(long_env, model, mode="eager") == 1200.0
+    assert absolute.settle_timeout(long_env, model, mode="compile") == 300.0
+
+    very_long_env = Environment({"deadlines": {"demo": 3600}})
+    assert absolute.settle_timeout(very_long_env, model, mode="eager") == 3600.0
+    assert absolute.settle_timeout(very_long_env, model, mode="compile") == 300.0
 
     short_env = Environment({"deadlines": {"demo": 90}})
     assert absolute.settle_timeout(short_env, model, mode="eager") == 90.0
@@ -4084,3 +4092,282 @@ def test_sol_r2_p2_huge_inputs_json_never_starves_raw_row_abort_capture(tmp_path
     assert len(sess.batches) == 1
     assert len(sess.batches[0]["records"]) == 1, "raw row must still be saved even when input indexing exhausts its slice"
     assert sess.batches[0]["records"][0]["sample_id"] == "conv-0"
+
+
+def test_sol_r3_p1_real_sigint_before_teardown_guard_still_stops_server_and_client(tmp_path, monkeypatch):
+    """Sol R3 P1-1: A real SIGINT delivered right as serve() or _reap_client_tree() enters teardown
+    (before the teardown SIGINT deferral handler is installed) must never leak the supervised process
+    or its subreaper."""
+    # 1) Server teardown: deliver real SIGINT on entry to _teardown_served_process before signal.signal().
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    out = tmp_path / "srv"
+    env = Environment({
+        "repo": str(repo),
+        "serve_python": sys.executable,
+        "bundle_root": str(tmp_path),
+        "runtime_root": str(tmp_path),
+        "worker": str(tmp_path / "worker"),
+        "ports": {"candidate": 18081, "reference": 18082},
+    })
+    model = {
+        "model": "demo",
+        "catalog_profile": "demo",
+        "operation": "generate",
+        "candidate": {"precision": "fp16", "bundle": "bundle"},
+        "reference": {"precision": "fp32", "model": "demo"},
+    }
+    spawned: list[Any] = []
+    real_spawn = services._spawn_supervised
+
+    def _capture_spawn(cmd, **kw):
+        proc = real_spawn([sys.executable, "-c", "import time; time.sleep(60)"], **kw)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(services, "_spawn_supervised", _capture_spawn)
+    monkeypatch.setattr(services, "_wait_ready", lambda proc, url, d: {"backend": "trtmc", "timing_scope": "task-call-wall"})
+    monkeypatch.setattr(services, "_port_free", lambda _port: True)
+    monkeypatch.setattr(services, "loaded_libraries", lambda _pid: {})
+
+    fired_srv = {"done": False}
+    prev_trace = sys.gettrace()
+
+    def _srv_tracer(frame, event, _arg):
+        if event == "call" and frame.f_code.co_name == "_teardown_served_process" and not fired_srv["done"]:
+            fired_srv["done"] = True
+            os.kill(os.getpid(), signal.SIGINT)
+        return None
+
+    sys.settrace(_srv_tracer)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with services.serving(env, model, "trtmc", out, _register_execution_service=False):
+                pass
+    finally:
+        sys.settrace(prev_trace)
+
+    assert fired_srv["done"]
+    assert len(spawned) == 1
+    srv_proc = spawned[0]
+    assert services._pid_starttime(srv_proc.pid) is None, "supervised server must be dead after pre-guard SIGINT"
+    reaper_pid = getattr(srv_proc, "reaper_pid", None)
+    if reaper_pid is not None:
+        assert services._pid_starttime(reaper_pid) is None, "server subreaper must be dead after pre-guard SIGINT"
+
+    # 2a) Client teardown via run_aiperf(): deliver real SIGINT on entry to _reap_client_tree (before its guard).
+    monkeypatch.undo()
+    cli_env = Environment({"aiperf": sys.executable, "hf_datasets_cache": str(tmp_path / "cache")})
+    pid_file = tmp_path / "worker.pid"
+    out_cli = tmp_path / "cli_sigint"
+    cli_script = (
+        "import pathlib, subprocess, sys; "
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); "
+        "sys.exit(2)"
+    )
+    fired_cli_run = {"done": False}
+
+    def _cli_run_tracer(frame, event, _arg):
+        if event == "call" and frame.f_code.co_name == "_reap_client_tree" and not fired_cli_run["done"]:
+            fired_cli_run["done"] = True
+            os.kill(os.getpid(), signal.SIGINT)
+        return None
+
+    sys.settrace(_cli_run_tracer)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            aiperf_runner.run_aiperf(
+                cli_env,
+                out_cli,
+                [],
+                command_prefix=[sys.executable, "-c", cli_script],
+                timeout_s=10.0,
+                poll_interval_s=0.05,
+            )
+    finally:
+        sys.settrace(prev_trace)
+
+    assert fired_cli_run["done"]
+    worker_pid = int(pid_file.read_text().strip())
+    assert services._pid_starttime(worker_pid) is None, "detached client worker must be dead after pre-guard SIGINT"
+
+    # 2b) Direct _reap_client_tree() call: deliver real SIGINT on entry to _reap_client_tree_guarded.
+    marker = "sol-r3-client-pre-guard"
+    client_proc = services._spawn_supervised(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={**os.environ, services.SERVER_INSTANCE_ENV: marker},
+    )
+    client_reaper = getattr(client_proc, "reaper_pid", None)
+    fired_cli = {"done": False}
+
+    def _cli_tracer(frame, event, _arg):
+        if event == "call" and frame.f_code.co_name == "_reap_client_tree_guarded" and not fired_cli["done"]:
+            fired_cli["done"] = True
+            os.kill(os.getpid(), signal.SIGINT)
+        return None
+
+    sys.settrace(_cli_tracer)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            aiperf_runner._reap_client_tree(
+                client_proc.pid,
+                marker=marker,
+                root_start=getattr(client_proc, "root_start", None),
+                process=client_proc,
+            )
+    finally:
+        sys.settrace(prev_trace)
+
+    assert fired_cli["done"]
+    assert services._pid_starttime(client_proc.pid) is None, "supervised client must be dead after pre-guard SIGINT"
+    if client_reaper is not None:
+        assert services._pid_starttime(client_reaper) is None, "client subreaper must be dead after pre-guard SIGINT"
+
+
+def test_sol_r3_p1_real_sigint_immediately_before_ledger_lock_release_never_deadlocks_supersede(tmp_path):
+    """Sol R3 P1-2: A real SIGINT delivered immediately before _lock.release() inside Session._hold_lock()
+    must still release the lock cleanly so subsequent execution.supersede() completes without deadlocking."""
+    ledger_dir = tmp_path / "ledger_sigint_release"
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    sess = execution.Session(
+        out=ledger_dir,
+        measurement={"concurrency": 1},
+        gpu_probe=lambda: 0.0,
+        work_evidence=lambda obs: obs,
+        same_work=lambda a, b: a == b,
+    )
+    sess.batches.append({"batch_id": 0, "records": []})
+
+    import inspect
+
+    lines, start_lineno = inspect.getsourcelines(execution.Session._hold_lock)
+    release_linenos = [start_lineno + idx for idx, line in enumerate(lines) if "self._lock.release()" in line]
+    assert release_linenos
+    target_lineno = release_linenos[0]
+
+    fired = {"done": False}
+    prev_trace = sys.gettrace()
+
+    def _tracer(frame, event, _arg):
+        if event == "line" and frame.f_code.co_name == "_hold_lock" and frame.f_lineno == target_lineno and not fired["done"]:
+            fired["done"] = True
+            os.kill(os.getpid(), signal.SIGINT)
+        return _tracer
+
+    with execution.session(sess):
+        sys.settrace(_tracer)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                with sess._hold_lock(deadline=time.monotonic() + 2.0):
+                    pass
+        finally:
+            sys.settrace(prev_trace)
+
+        assert fired["done"]
+        assert not sess._lock.locked(), "ledger lock must be released even when real SIGINT hits before release()"
+        execution.supersede(0)
+        assert sess.batches[0]["superseded"] is True
+
+
+def test_sol_r3_p2_strict_append_rollback_timeout_sets_committed_false_and_recovers_row(tmp_path, monkeypatch):
+    """Sol R3 P2-3: When _append_line_bounded times out and rolls back ('rolled_back'), Session.record must
+    set err.committed = False so run_aiperf's best-effort abort recovery still records the readable raw row."""
+    out = tmp_path / "rollback_recover"
+    row = {
+        "status": 200,
+        "metadata": {"conversation_id": "0", "benchmark_phase": "profiling", "x_request_id": "r1"},
+        "payload": {"request": {"prompt": "hi"}},
+        "responses": [{"text": json.dumps({"text": "ok", "trtmc_timing": {"model_call_ms": 3.0}})}],
+    }
+    cli = (
+        f"import json, pathlib; d = pathlib.Path({str(out)!r}); d.mkdir(parents=True, exist_ok=True); "
+        f"(d / {aiperf_runner.RAW_EXPORT!r}).write_text({(json.dumps(row) + chr(10))!r}); "
+        f"(d / {aiperf_runner.READY_MARKER!r}).write_text('{{}}')"
+    )
+    sess = execution.Session(
+        out=tmp_path / "ledger_rb",
+        measurement={"concurrency": 1},
+        gpu_probe=lambda: 0.0,
+        work_evidence=lambda obs: obs,
+        same_work=lambda a, b: a == b,
+    )
+    real_append = execution._append_line_bounded
+    append_calls = {"n": 0}
+
+    def _rollback_first_strict(path, line, *, deadline=None, strict_deadline=False, on_committed=None):
+        append_calls["n"] += 1
+        if strict_deadline and append_calls["n"] == 1:
+            return "rolled_back", True
+        return real_append(path, line, deadline=deadline, strict_deadline=strict_deadline, on_committed=on_committed)
+
+    monkeypatch.setattr(execution, "_append_line_bounded", _rollback_first_strict)
+    env = Environment({"aiperf": sys.executable, "hf_datasets_cache": str(tmp_path / "cache")})
+    with execution.session(sess), execution.service(
+        {"side": "reference", "precision": "fp16", "timing_scope": "task-call-wall", "concurrency": 1}
+    ), execution.workload("suite", "quality"):
+        with pytest.raises(subprocess.TimeoutExpired):
+            aiperf_runner.run_aiperf(
+                env,
+                out,
+                [],
+                command_prefix=[sys.executable, "-c", cli],
+                timeout_s=5.0,
+                poll_interval_s=0.05,
+            )
+    assert append_calls["n"] == 2
+    assert len(sess.batches) == 1 and len(sess.batches[0]["records"]) == 1
+
+
+def test_sol_r3_p2_failed_cli_waits_for_live_detached_exporter_first_write(tmp_path):
+    """Sol R3 P2-4: When CLI exits non-zero (exit 2) while a detached exporter worker is still live and writes
+    its first raw export row at 1.2s (within a 5s budget), _wait_ready must not kill the exporter early."""
+    out = tmp_path / "delayed_exporter"
+    row = {
+        "status": 200,
+        "metadata": {"conversation_id": "0", "benchmark_phase": "profiling", "x_request_id": "r1"},
+        "payload": {"request": {"prompt": "delayed"}},
+        "responses": [{"text": json.dumps({"text": "flushed", "trtmc_timing": {"model_call_ms": 2.0}})}],
+    }
+    worker_code = (
+        f"import json, pathlib, time; time.sleep(1.2); "
+        f"d = pathlib.Path({str(out)!r}); d.mkdir(parents=True, exist_ok=True); "
+        f"(d / {aiperf_runner.RAW_EXPORT!r}).write_text({(json.dumps(row) + chr(10))!r})"
+    )
+    cli_code = (
+        f"import subprocess, sys; "
+        f"subprocess.Popen([sys.executable, '-c', {worker_code!r}], start_new_session=True); "
+        f"sys.exit(2)"
+    )
+    env = Environment({"aiperf": sys.executable, "hf_datasets_cache": str(tmp_path / "cache")})
+    run = aiperf_runner.run_aiperf(
+        env,
+        out,
+        [],
+        command_prefix=[sys.executable, "-c", cli_code],
+        timeout_s=5.0,
+        poll_interval_s=0.05,
+    )
+    assert run.exit_code == 2
+    assert (out / aiperf_runner.RAW_EXPORT).exists(), "detached exporter must finish writing its row before teardown"
+    assert len(run.raw_records()) == 1
+
+
+def test_sol_r3_p2_reordered_large_json_mapping_does_not_displace_distinct_probe():
+    """Sol R3 P2-5: Two semantically identical 65-key mappings with different key insertion orders must hash
+    identically and be deduplicated so a third distinct request is selected as the second compile probe."""
+    keys = [f"k{i:03d}" for i in range(65)]
+    map_a = {k: i for i, k in enumerate(keys)}
+    map_b = {k: i for i, k in reversed(list(enumerate(keys)))}
+    map_c = {**map_a, "k000": 999}
+    candidates = [
+        ("/v1/tasks/generate", {"request": {"prompt": "same", "meta": map_a}}),
+        ("/v1/tasks/generate", {"request": {"prompt": "same", "meta": map_b}}),
+        ("/v1/tasks/generate", {"request": {"prompt": "different", "meta": map_c}}),
+    ]
+    picked = absolute._pick_two_probes(candidates)
+    assert len(picked) == 2
+    prompts = [p[1]["request"]["prompt"] for p in picked]
+    assert prompts == ["same", "different"]
