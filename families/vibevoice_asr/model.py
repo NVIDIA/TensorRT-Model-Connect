@@ -409,8 +409,9 @@ def build(request, writer) -> None:
         raise ValueError(f"{FAMILY} supports only backend=trt")
     if str(request.precision).lower() != "bf16":
         raise NotImplementedError(f"{FAMILY} builds the checkpoint's native bf16 only")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError(f"{FAMILY} does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"{FAMILY} quantization must be none or fp8, not {quantization!r}")
     if request.fp32_layers:
         raise NotImplementedError(f"{FAMILY} does not support fp32_layers")
     if request.dynamic_kv_cache:
@@ -429,6 +430,8 @@ def build(request, writer) -> None:
         raise NotImplementedError(f"{FAMILY} does not support video_num_frames")
     if request.mtp_seq_len is not None:
         raise NotImplementedError(f"{FAMILY} does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("vibevoice_asr does not support max_prefill_tokens")
     if request.graph_transform is not None:
         raise NotImplementedError(f"{FAMILY} does not support graph transforms")
 
@@ -442,6 +445,23 @@ def build(request, writer) -> None:
 
     writer.set_header(family="vibevoice_asr", task=request.task, backend=request.backend)
     weights = _open_safetensors(model_dir)
+    quant = None
+    if quantization != "none":
+        quantized = [
+            name
+            for name in weights.names()
+            if name.endswith(("weight_scale", "input_scale", "weight_scale_2", "_amax"))
+        ]
+        if quantized:
+            weights.close()
+            raise ValueError(
+                f"{FAMILY} checkpoint is already quantized; FP8 self-quantization needs the "
+                f"original BF16 checkpoint (found {quantized[0]})"
+            )
+        from .quantization import decoder_quantization
+
+        norm = weights.bf16("model.language_model.norm.weight", (cfg.decoder.hidden_size,))
+        quant = decoder_quantization(cfg.decoder, norm, quantization)
     try:
         writer.add_bytes(
             "audio_encoder.plan",
@@ -461,6 +481,7 @@ def build(request, writer) -> None:
                 capacity=capacity,
                 max_prefill_rows=runtime["max_prefill_rows"],
                 verbose=verbose,
+                quant=quant,
             ),
         )
     finally:

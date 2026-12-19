@@ -8,15 +8,24 @@ from pathlib import Path
 import numpy as np
 import tensorrt as trt
 
-from .builders import Graph
+from .builders import WORK_DTYPES, Graph
+from .quantization import QUANTIZATIONS, fp8_quantization, reject_quantized_checkpoint
 
 
-def build_engine(weights, cfg, length, *, decoder=False, verbose=False):
+def build_engine(
+    weights, cfg, length, *, decoder=False, verbose=False, quant=None, precision="fp32"
+):
+    """Build the text encoder or decoder plan.
+
+    ``precision`` is the work dtype of the network (``fp16`` or ``fp32``). Layer norm
+    statistics run in fp32, and the engine inputs and outputs stay fp32 at every
+    precision, so the native runtime is the same for both.
+    """
     from transformers.models.seamless_m4t_v2.modeling_seamless_m4t_v2 import (
         SeamlessM4Tv2SinusoidalPositionalEmbedding,
     )
 
-    graph = Graph(weights, verbose)
+    graph = Graph(weights, verbose, quant, precision)
     net = graph.net
     width = cfg["hidden_size"]
     prefix = "text_decoder" if decoder else "text_encoder"
@@ -33,21 +42,24 @@ def build_engine(weights, cfg, length, *, decoder=False, verbose=False):
     hidden = graph.add(hidden, net.add_gather(graph.const(table), positions, 0).get_output(0))
 
     def mask(tensor):
-        valid = graph.reshape(net.add_cast(tensor, trt.float32).get_output(0), (1, 1, 1, length))
+        valid = graph.cast(net.add_cast(tensor, trt.float32).get_output(0), graph.dtype)
+        valid = graph.reshape(valid, (1, 1, 1, length))
         invalid = net.add_elementwise(
             graph.const(np.ones((1, 1, 1, 1))), valid, trt.ElementWiseOperation.SUB
         ).get_output(0)
-        return graph.mul(invalid, graph.const(np.full((1, 1, 1, 1), -1e9)))
+        return graph.mul(invalid, graph.const(np.full((1, 1, 1, 1), graph.mask_value)))
 
     attention_mask = mask(valid)
     if decoder:
-        memory = net.add_input("encoder_hidden", trt.float32, (length, width))
+        memory = graph.cast(
+            net.add_input("encoder_hidden", trt.float32, (length, width)), graph.dtype
+        )
         source_valid = net.add_input("encoder_mask", trt.int32, (length,))
         source_mask = mask(source_valid)
         last = net.add_input("last_index", trt.int32, (1,))
         attention_mask = graph.add(
             attention_mask,
-            graph.const(np.triu(np.full((1, 1, length, length), -1e9, np.float32), k=1)),
+            graph.const(np.triu(np.full((1, 1, length, length), graph.mask_value), k=1)),
         )
     heads = cfg["decoder_attention_heads" if decoder else "encoder_attention_heads"]
     for index in range(cfg["decoder_layers" if decoder else "encoder_layers"]):
@@ -72,8 +84,10 @@ def build_engine(weights, cfg, length, *, decoder=False, verbose=False):
     hidden = graph.norm(hidden, prefix + ".layer_norm", 1e-5)
     if decoder:
         hidden = graph.linear(net.add_gather(hidden, last, 0).get_output(0), "lm_head")
+        hidden = graph.cast(hidden, trt.float32)
         hidden.name = "logits"
     else:
+        hidden = graph.cast(hidden, trt.float32)
         hidden.name = "encoder_hidden"
     net.mark_output(hidden)
     return graph.finish()
@@ -84,12 +98,16 @@ def build(request, writer):
         raise ValueError("SeamlessM4T v2 requires text_translation with backend=trt")
     if request.dynamic_kv_cache:
         raise NotImplementedError("seamless_m4t_v2 does not support dynamic_kv_cache")
+    precision = str(request.precision).lower()
+    if precision not in WORK_DTYPES:
+        raise NotImplementedError(
+            f"SeamlessM4T v2 builds fp16 (default) or fp32 text translation, not {precision}"
+        )
     if (
-        request.precision != "fp32"
-        or request.tensor_parallel_size != 1
+        request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", *QUANTIZATIONS)
         or request.fp32_layers
         or request.dynamic_kv_cache
         or request.image_height is not None
@@ -97,7 +115,9 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("SeamlessM4T v2 supports one fp32 text translation")
+        raise NotImplementedError("SeamlessM4T v2 supports one fp16 or fp32 text translation")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("seamless_m4t_v2 does not support max_prefill_tokens")
     from transformers import AutoTokenizer, SeamlessM4Tv2Config
     from safetensors import safe_open
 
@@ -111,6 +131,9 @@ def build(request, writer):
             "SeamlessM4T v2 profile must fit source tokens and decoder language prefix"
         )
     index = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
+    quantized = request.quantization not in (None, "none")
+    if quantized:
+        reject_quantized_checkpoint(cfg, index)
     selected = {
         key: shard
         for key, shard in index.items()
@@ -131,11 +154,19 @@ def build(request, writer):
     for language, token in languages.items():
         if tokenizer.convert_tokens_to_ids(f"__{language}__") != token:
             raise ValueError("SeamlessM4T v2 tokenizer and generation language map disagree")
+    quant = fp8_quantization(cfg, weights, request.quantization) if quantized else None
     writer.set_header(family="seamless_m4t_v2", task=request.task, backend=request.backend)
-    writer.add_bytes("encoder.plan", build_engine(weights, cfg, length, verbose=request.verbose))
-    writer.add_bytes(
-        "decoder.plan", build_engine(weights, cfg, length, decoder=True, verbose=request.verbose)
-    )
+    for name, decoder in (("encoder.plan", False), ("decoder.plan", True)):
+        plan = build_engine(
+            weights,
+            cfg,
+            length,
+            decoder=decoder,
+            verbose=request.verbose,
+            quant=quant,
+            precision=precision,
+        )
+        writer.add_bytes(name, plan)
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",

@@ -835,8 +835,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("K2-Horizon does not support tensor parallelism")
     if request.context_parallel_size != 1:
         raise NotImplementedError("K2-Horizon does not support context parallelism")
-    if request.task != "text_generation":
-        raise ValueError("K2-Horizon supports only task=text_generation")
+    if request.task not in {"text_continuation", "text_generation"}:
+        raise ValueError("K2-Horizon requires text_continuation or the legacy text_generation task")
     if str(request.precision).lower() != "bf16":
         raise ValueError("K2-Horizon currently supports only BF16 builds")
     if request.quantization not in {None, "none", "fp8"}:
@@ -847,6 +847,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("K2-Horizon does not support mixed-FP32 layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("K2-Horizon does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("k2_horizon does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     source_config = _load_config(model_dir)

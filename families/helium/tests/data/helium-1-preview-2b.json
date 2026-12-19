@@ -1,0 +1,4 @@
+{
+  "prompt": "Extrait d’un atlas géographique. Les exemples suivants donnent des pays européens et leurs capitales. Chaque ligne présente un pays sur la gauche et sa capitale sur la droite. Le même format est conservé pour chaque entrée. Les noms sont écrits en français.\nAllemagne : Berlin\nItalie : Rome\nEspagne : Madrid\nPortugal : Lisbonne\nAutriche : Vienne\nGrèce : Athènes\nFrance :",
+  "expected_first_line": "Paris"
+}

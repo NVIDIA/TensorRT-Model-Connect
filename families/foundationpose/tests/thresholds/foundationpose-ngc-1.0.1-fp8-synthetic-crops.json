@@ -7,7 +7,6 @@
     "tracking_throughput_hz": 10.0,
     "tracking_latency_p95_ms": 100.0,
     "tracking_jitter_ms": 40.0,
-    "startup_ms": 10000.0,
-    "gpu_memory_delta_mib": 4096.0
+    "startup_ms": 10000.0
   }
 }

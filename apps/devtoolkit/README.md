@@ -96,7 +96,9 @@ python3 apps/devtoolkit/examples/local_build.py \
 
 Local preparation intentionally does not install generic C++ or checkout
 Python build dependencies. The host must provide CMake, a C++ compiler,
-Ninja or Make, and nlohmann-json 3.11 or newer. The current top-level CMake
+Ninja or Make, and nlohmann-json 3.11 or newer. Builds that include GIT,
+including the default all-family build, also require ICU development files
+(for example, `libicu-dev` on Ubuntu). The current top-level CMake
 configuration also imports Torch for the SANA-WM family even when the example
 does not build that family. Select an interpreter containing Torch when needed:
 

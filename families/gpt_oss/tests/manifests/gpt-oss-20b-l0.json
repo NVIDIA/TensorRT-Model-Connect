@@ -4,7 +4,7 @@
   "hf_revision": "6cee5e81ee83917806bbde320786a8fb61efebee",
   "bundle": "gpt-oss-20b-l0.bundle",
   "family": "gpt_oss",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp16",
   "reference_precision": "bf16",
   "trust_remote_code": false,

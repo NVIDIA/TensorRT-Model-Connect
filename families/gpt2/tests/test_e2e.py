@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import struct
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY, path
-        assert manifest["task"] == "text_generation", path
+        assert manifest["task"] == "text_continuation", path
         assert isinstance(manifest["precision"], str), path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert isinstance(manifest["tensor_parallel_size"], int), path
@@ -118,7 +119,7 @@ def _validation_bundle(manifest: dict, model_dir: Path, default: Path, binary: P
             _build_bundle(manifest, model_dir, default)
         return default
     revision = _validation_revision(manifest)
-    assert manifest["task"] == "text_generation", "prebuilt validation supports text generation only"
+    assert manifest["task"] == "text_continuation", "prebuilt validation supports text continuation only"
     bundle = Path(value)
     assert bundle.is_file() and bundle.stat().st_size > 0, bundle
     provenance = _prebuilt_provenance(binary, bundle, model_dir, manifest, revision)
@@ -139,7 +140,7 @@ def _prebuilt_provenance(
 ) -> dict:
     """Compare the core build provenance with the selected, pinned HF snapshot."""
     info = _inspect(binary, bundle)
-    assert (info.get("family"), info.get("task")) == (_FAMILY, "text_generation"), (
+    assert (info.get("family"), info.get("task")) == (_FAMILY, "text_continuation"), (
         "prebuilt bundle has the wrong family or task"
     )
     provenance = info.get("provenance")
@@ -218,7 +219,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
             model_dir=model_dir,
             output_path=bundle,
             family=_FAMILY,
-            task="text_generation",
+            task="text_continuation",
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
@@ -241,7 +242,7 @@ def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
     record_evidence("native", {"stdout": getattr(inspected, "stdout", None), "stderr": getattr(inspected, "stderr", None)})
     payload = json.loads(inspected.stdout)
     assert payload["family"] == _FAMILY
-    assert payload["task"] == "text_generation"
+    assert payload["task"] == "text_continuation"
     if tp_size > 1:
         rank_sections = {
             name
@@ -557,6 +558,44 @@ def _assert_correctness(
     assert _normalized_edit_distance(actual_text, reference_text) <= _text_threshold(thresholds)
 
 
+def _assert_sdk_consumers(
+    runtime_root: Path, bundle: Path, manifest: dict, case: dict, prompt: str,
+    tmp_path: Path, expected: dict, model_dir: Path,
+) -> None:
+    from transformers import AutoTokenizer
+
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR", runtime_root))
+    languages = ("c", "cpp")
+    targets = [f"test_gpt2_sdk_{language}" for language in languages]
+    if any(not (native_build / target).is_file() for target in targets):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets],
+                       check=True, timeout=600)
+    ids = tmp_path / "expected-token-ids.bin"
+    ids.write_bytes(b"".join(struct.pack("=i", token) for token in expected["token_ids"]))
+    text = tmp_path / "expected-text.txt"
+    text.write_bytes(expected["text"].encode("utf-8"))
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
+    prefix_ids = tmp_path / "prefix-ids.txt"
+    prefix = _render_prompt(tokenizer, prompt, case)["input_ids"][0].tolist()
+    prefix_ids.write_text(" ".join(map(str, prefix)), encoding="ascii")
+    tp = int(manifest["tensor_parallel_size"])
+    for language, target in zip(languages, targets):
+        command = [str(native_build / target), str(bundle), str(runtime_root), prompt,
+                   str(case["max_new_tokens"]), str(ids), str(text)]
+        if language == "cpp":
+            command.append(str(prefix_ids))
+        env = os.environ.copy()
+        if tp > 1:
+            env["TRTMC_NCCL_RENDEZVOUS"] = str(tmp_path / f"sdk-{language}-nccl-rendezvous")
+            command = ["mpirun", "--tag-output", "-np", str(tp), "-x", "TRTMC_NCCL_RENDEZVOUS",
+                       *command]
+        completed = subprocess.run(command, capture_output=True, text=True, env=env,
+                                   timeout=int(case.get("runtime_timeout_s", 600)))
+        assert completed.returncode == 0, completed.stderr
+        record_evidence(f"sdk_{language}", {"token_ids": expected["token_ids"],
+                                            "text": expected["text"]})
+
+
 @pytest.mark.parametrize("case_name", sorted(_CASES))
 def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     manifest, case = _CASES[case_name]
@@ -614,3 +653,5 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
         _record_text_diagnostics(payload["token_ids"], reference[0])
     with evidence_stage("compare"):
         _assert_correctness(payload, case, record_evidence("thresholds", _thresholds(case_name)), *reference)
+    with evidence_stage("sdk"):
+        _assert_sdk_consumers(runtime_root, bundle, manifest, case, prompt, tmp_path, payload, model_dir)

@@ -10,12 +10,12 @@ registry.
 | Layer | Public surface | Owner |
 | --- | --- | --- |
 | Build | `BuildRequest` and `python -m tensorrt_model_connect build` flags | Shared typing/validation; selected family implements or rejects the value. |
-| Runtime task | Typed configs in `core/runtime/include/trtmc/task.h` | Public Task contract and selected family implementation. |
+| Runtime task | [Task declarations and SDK calls](../api/task-interfaces.md) | The selected family defines its supported configuration and defaults. |
 | Family state | Named bundle sections such as `runtime.json` | The owning family only. |
 | Backend load | Runtime root, optional cache/CUDA graph settings | Exact loader and selected backend. |
 
-There is no current `--config` / `--set` surface, schema registry, layered
-defaults object, or effective-config artifact. Family-specific policy stays in
+The native CLI accepts `--set NAME=VALUE` for supported SDK Task fields.
+Use `config_fields()` on the loaded Task to inspect them. Family-specific policy stays in
 `families/<family>/`; a stable model-agnostic input is added to the narrow
 shared request or Task type only when justified.
 

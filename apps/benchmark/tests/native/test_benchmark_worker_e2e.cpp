@@ -376,6 +376,21 @@ int main(int argc, char** argv) {
                   !rejected_selector.contains("output_summary"),
               "explicit SDK Task selection cannot fall back through the existing interface");
         sdk = text_request;
+        write_bundle(bundle_path, "text_generation", "text_fixture");
+        sdk["expected_family"] = "text_fixture";
+        sdk["expected_task"] = "text_generation";
+        sdk["selected_task"] = "text_continuation";
+        const auto compatible = invoke();
+        check(
+            compatible.at("task") == "text_generation" &&
+                compatible.at("selected_task") == "text_continuation" &&
+                compatible.at("output_summary").at("text") == "single:Hellodone",
+            "a legacy header retains its identity while the selected SDK Task handles the prompt");
+        sdk["expected_task"] = "text_continuation";
+        check(invoke(false).at("error").get<std::string>().find("bundle identity mismatch") !=
+                  std::string::npos,
+              "the selected Task cannot override the expected physical header");
+        sdk = text_request;
         for (const auto* id : {"text_continuation", "conditional_text_generation",
                                "corrupted_text_reconstruction", "text_summarization"}) {
             write_bundle(bundle_path, id, "text_fixture");
@@ -408,6 +423,15 @@ int main(int argc, char** argv) {
         sdk["request"] = text_request.at("request");
         for (const auto* id : {"text_continuation", "conditional_text_generation"}) {
             write_bundle(bundle_path, id, "text_fixture");
+            sdk["request"] = {{"prompt", "Hello"}, {"use_chat_template", false}};
+            check(
+                invoke().at("output_summary").at("text").get<std::string>().find("Hello") !=
+                    std::string::npos,
+                "the completions route can pass a raw prompt to a Task without a template option");
+            sdk["request"]["use_chat_template"] = true;
+            check(invoke(false).at("error").get<std::string>().find("use_chat_template") !=
+                      std::string::npos,
+                  "a template request still fails when the Task has no template option");
             sdk["request"] = {{"token_ids", {7, 9}}, {"config", {{"suffix", "done"}}}};
             const auto tokens = invoke().at("output_summary").at("text").get<std::string>();
             check(tokens.find("tokens:7:9done") != std::string::npos,
@@ -546,7 +570,76 @@ int main(int argc, char** argv) {
                           std::string::npos,
                   "VLM input and asset timing policy preserved");
         }
+        write_bundle(bundle_path, "images_text_to_text", "dataset_fixture");
+        sdk["request"] = Json::object();
+        const auto serve_inputs = runtime_root / "benchmark_serve_inputs.jsonl";
+        {
+            std::ofstream startup(request_path);
+            startup << sdk;
+            std::ofstream inputs(serve_inputs);
+            inputs << Json{{"id", "text"}, {"request", {{"prompt", "Hello"}}}} << '\n'
+                   << Json{{"id", "image"},
+                           {"request",
+                            {{"prompt", "Describe"}, {"image_path", image_path.string()}}}}
+                   << '\n'
+                   << Json{{"id", "text-again"}, {"request", {{"prompt", "Again"}}}} << '\n';
+        }
+        const auto serve_command =
+            shell_quote(argv[1]) + " --serve " + shell_quote(request_path.string()) + " < " +
+            shell_quote(serve_inputs.string()) + " > " + shell_quote(output_path.string());
+        check(std::system(serve_command.c_str()) == 0, "mixed-modality serving completed");
+        {
+            std::ifstream replies(output_path);
+            Json message;
+            replies >> message;
+            check(message.at("event") == "ready", "mixed-modality session opened");
+            for (const auto& [id, expected] :
+                 {std::tuple{"text", "Hello"}, std::tuple{"image", "image received"},
+                  std::tuple{"text-again", "Again"}}) {
+                replies >> message;
+                check(message.at("id") == id && message.at("ok").get<bool>() &&
+                          message.at("observation").at("text").get<std::string>().find(expected) !=
+                              std::string::npos,
+                      "persistent generate dispatch follows the request's modality");
+            }
+        }
+        std::filesystem::remove(serve_inputs);
         std::filesystem::remove(image_path);
+
+        sdk["operation"] = "rank_structured";
+        auto feature = [&](const char* name, const char* type, Json shape, const auto& data) {
+            const auto path = runtime_root / (std::string("benchmark_rank_") + name);
+            std::ofstream file(path, std::ios::binary);
+            file.exceptions(std::ios::badbit | std::ios::failbit);
+            file.write(reinterpret_cast<const char*>(data.data()),
+                       static_cast<std::streamsize>(data.size() * sizeof(data[0])));
+            return Json{
+                {"name", name}, {"type", type}, {"shape", shape}, {"values_path", path.string()}};
+        };
+        const auto features = Json::array(
+            {feature("continuous", "float32", {2, 2}, std::vector<float>{1, 2, 3, 4}),
+             feature("counts", "int32", {2}, std::vector<std::int32_t>{1, 2}),
+             feature("times", "int64", {2}, std::vector<std::int64_t>{1LL << 40, 2LL << 40})});
+        sdk["request"] = {{"features", features}};
+        write_bundle(bundle_path, "structured_ranking", "ranking_fixture");
+        value = invoke();
+        const auto& ranking = value.at("output_summary");
+        const auto& logits = ranking.at("outputs").at(0);
+        check(ranking.at("ranked_batches") == 1 && ranking.at("outputs").size() == 1 &&
+                  logits.at("name") == "logits" && logits.at("type") == "float32" &&
+                  logits.at("score_kind") == 1 && logits.at("shape") == Json::array({2, 2}) &&
+                  logits.at("values") == Json::array({3, 4, 7, 8}) &&
+                  ranking.at("shape") == logits.at("shape") &&
+                  ranking.at("values") == logits.at("values"),
+              "ranking vector graders receive the complete named score tensor");
+        write_bundle(bundle_path, "mixed", "ranking_fixture");
+        const auto mixed = invoke().at("output_summary");
+        check(mixed.at("outputs").size() == 2 && mixed.at("outputs").at(0) == logits &&
+                  mixed.at("outputs").at(1).at("values") == Json::array({1LL << 40, -1}) &&
+                  !mixed.contains("values") && !mixed.contains("shape"),
+              "mixed ranking outputs are never reduced to one grading vector");
+        for (const auto& input : features)
+            std::filesystem::remove(input.at("values_path").get<std::string>());
 
         write_bundle(bundle_path, "series_to_regression_distribution", "numeric_fixture");
         sdk["operation"] = "regress";

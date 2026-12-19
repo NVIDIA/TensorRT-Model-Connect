@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+accelerate>=1.0
+diffusers==0.39.0
+ftfy==6.3.1
+imageio[ffmpeg]==2.38.2
+ml-dtypes>=0.5

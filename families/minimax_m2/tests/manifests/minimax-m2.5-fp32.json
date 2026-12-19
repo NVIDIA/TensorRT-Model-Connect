@@ -1,0 +1,20 @@
+{
+  "name": "minimax-m2.5-fp32",
+  "hf_id": "MiniMaxAI/MiniMax-M2.5",
+  "hf_revision": "36f171c15db66576b4b40a4011eb77fe9ac770c2",
+  "bundle": "minimax-m2.5-fp32.bundle",
+  "family": "minimax_m2",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "minimax-m2.5-native",
+      "premerge": true,
+      "prompt": "The capital of France is",
+      "max_new_tokens": 1,
+      "max_abs_logits": 0.003
+    }
+  ]
+}

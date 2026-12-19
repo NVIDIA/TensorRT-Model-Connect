@@ -1,0 +1,24 @@
+{
+  "name": "youtu-llm-2b",
+  "hf_id": "tencent/Youtu-LLM-2B",
+  "hf_revision": "d69af0fc88814aafe7528eda55b63283c7790931",
+  "bundle": "youtu-llm-2b.bundle",
+  "family": "youtu",
+  "task": "text_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "youtu-llm-2b-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 16,
+      "prompts": [
+        "The capital of France is",
+        "The sum of two and three is",
+        "Write a sentence about a café."
+      ]
+    }
+  ]
+}

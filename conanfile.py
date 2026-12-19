@@ -47,6 +47,7 @@ def _make_executable(path: Path) -> None:
 
 def _package_families(source: Path, package: Path) -> None:
     """Keep test reference implementations out of the product wheel."""
+
     def ignore(directory: str, names: list[str]) -> set[str]:
         excluded = {"__pycache__"}
         if Path(directory).name == "tests":
@@ -63,7 +64,7 @@ def _package_families(source: Path, package: Path) -> None:
 
 class TensorRTModelConnectConan(ConanFile):
     name = "tensorrt-model-connect"
-    version = "0.1.0"
+    version = "0.1.1"
     package_type = "application"
 
     settings = "os", "compiler", "build_type", "arch"
@@ -76,6 +77,8 @@ class TensorRTModelConnectConan(ConanFile):
     def generate(self) -> None:
         toolchain = CMakeToolchain(self)
         toolchain.cache_variables["TRTMC_BUILD_TESTS"] = False
+        # A wheel must not ship without the optional family plugin libraries that bundles need.
+        toolchain.cache_variables["TRTMC_REQUIRE_NATIVE_PLUGINS"] = True
         for name in (
             "TRT_ROOT",
             "CMAKE_CUDA_ARCHITECTURES",
@@ -132,6 +135,14 @@ class TensorRTModelConnectConan(ConanFile):
         copy(
             self,
             "libtrtmc_model_*.so",
+            src=str(build),
+            dst=str(module_bin),
+            keep_path=False,
+        )
+        # Optional family plugin libraries (for example a TensorRT plugin that a model engine needs).
+        copy(
+            self,
+            "libtrtmc_*_native_plugin.so",
             src=str(build),
             dst=str(module_bin),
             keep_path=False,
@@ -228,13 +239,14 @@ class TensorRTModelConnectConan(ConanFile):
             *backends,
             *module_bin.glob("libtrtmc_model_*.so"),
             *module_bin.glob("libtrtmc_cli_*.so"),
+            *module_bin.glob("libtrtmc_*_native_plugin.so"),
         ):
             runpaths = ["$ORIGIN", "$ORIGIN/../../tensorrt_libs", "/usr/local/cuda/lib64"]
-            if any(
-                dependency.startswith(("libtorch", "libc10"))
-                for dependency in _needed_libraries(library)
-            ):
+            dependencies = _needed_libraries(library)
+            if any(dependency.startswith(("libtorch", "libc10")) for dependency in dependencies):
                 runpaths.append("$ORIGIN/../../torch/lib")
+            if any(dependency.startswith("libtvm_ffi.so") for dependency in dependencies):
+                runpaths.append("$ORIGIN/../../tvm_ffi/lib")
             _set_runpath(
                 library,
                 ":".join(runpaths),

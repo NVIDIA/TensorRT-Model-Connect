@@ -31,12 +31,12 @@ def matches(raw: dict, draft: dict) -> bool:
             and quant.get("group_size") == 16)
 
 
-def _portable_config(path, original, role, prefix, files, draft_meta):
+def _portable_config(path, original, role, prefix, files, draft_meta, release):
     """Retain native identity checks; let a relocated runtime verify its tensors."""
     cfg = json.loads(path.read_text(encoding="utf-8"))
     meta = cfg.get("dflash_config", {})
     key = "max_spec_verify_tokens" if role == "base" else "max_spec_draft_tokens"
-    if (cfg.get("edgellm_version") != "0.12.0" or cfg.get("engine_role") != role
+    if (cfg.get("edgellm_version") != release or cfg.get("engine_role") != role
             or cfg.get("spec_decode_type") != "dflash" or meta.get("block_size") != 8
             or any(meta.get(k) != draft_meta[k] for k in ("target_layer_ids", "mask_token_id"))
             or cfg.get("builder_config", {}).get(key) != 16):
@@ -64,13 +64,13 @@ def _portable_config(path, original, role, prefix, files, draft_meta):
     path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
 
-def package_engines(engine: Path, source: Path, draft: Path):
+def package_engines(engine: Path, source: Path, draft: Path, release: str):
     """Keep both source namespaces and their original bytes without staging extra copies."""
     files = {}
     meta = json.loads((draft / "config.json").read_text(encoding="utf-8"))["dflash_config"]
     for role, original, prefix in (("base", source, "edge_llm/checkpoint"),
                                    ("draft", draft, "edge_llm/checkpoint/draft")):
-        _portable_config(engine / f"{role}_config.json", original, role, prefix, files, meta)
+        _portable_config(engine / f"{role}_config.json", original, role, prefix, files, meta, release)
     for name in ("spec_base.engine", "spec_draft.engine", "base_config.json", "draft_config.json",
                  "multistage_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
         path = engine / name
@@ -82,9 +82,9 @@ def package_engines(engine: Path, source: Path, draft: Path):
 
 def prepare(request, raw, draft, limit, target, staging, log_path, package, *, top_k):
     """Build the shared chain/DDTree engine pair with the released checkpoint-direct CLI."""
-    from .builder import exporter_command, release_marker
+    from .builder import RELEASE_REVISIONS, exporter_command, release_marker
 
-    if package["version"] != "0.12.0" or top_k not in (1, 4):
+    if package["version"] not in RELEASE_REVISIONS or top_k not in (1, 4):
         raise ValueError("Bolt block8 requires Edge 0.12 and chain top-k 1 or DDTree top-k 4")
     source = Path(request.model_dir).resolve()
     engine = staging / "edge_llm/engine"
@@ -101,7 +101,7 @@ def prepare(request, raw, draft, limit, target, staging, log_path, package, *, t
         log.write(json.dumps(command) + "\n")
         log.flush()
         subprocess.run(command, check=True, cwd=staging, env=env, stdout=log, stderr=subprocess.STDOUT)
-    files = package_engines(engine, source, draft)
+    files = package_engines(engine, source, draft, package["version"])
     return files, {"version": 1, **release_marker(package), "target": target, "precision": "fp16",
                    "max_sequence_length": limit, "max_input_length": min(512, limit), "max_batch_size": 1,
                    "execution_variant": "dflash", "builder_flow": "checkpoint_direct", "draft_block_size": 8,

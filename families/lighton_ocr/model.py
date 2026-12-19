@@ -92,6 +92,8 @@ def build(request, writer):
         raise ValueError("lighton_ocr supports batch 1, TP1, and CP1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("lighton_ocr does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("lighton_ocr does not support max_prefill_tokens")
     if request.quantization not in {None, "none"}:
         raise ValueError("lighton_ocr requires unquantized weights and its compact request-owned K/V cache")
     if request.fp32_layers:

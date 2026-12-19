@@ -1,0 +1,18 @@
+{
+  "name": "depth-pro-hf",
+  "hf_id": "apple/DepthPro-hf",
+  "hf_revision": "de816c8ce7168afcb231f96d501d72b869d0beda",
+  "bundle": "depth-pro-hf.bundle",
+  "family": "depth_pro",
+  "task": "image_to_metric_geometry",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "testcases": [
+    {
+      "name": "depth-pro-hf-vehicle",
+      "premerge": true,
+      "image": "data/test_img.jpeg"
+    }
+  ]
+}

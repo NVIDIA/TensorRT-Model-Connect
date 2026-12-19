@@ -98,12 +98,16 @@ def _matmul(
     work_dtype,
     constant_keepalive: list[np.ndarray],
     name: str,
+    quant_ctx=None,
+    weight_name: str | None = None,
 ):
     expected = (lhs_width, rhs_width)
     if tuple(np.asarray(rhs).shape) != expected:
         raise ValueError(
             f"mapped Uno weight {name} must have shape {expected}, got {np.asarray(rhs).shape}"
         )
+    if quant_ctx is not None and weight_name is not None and quant_ctx.should_quantize(weight_name):
+        return quant_ctx.quantized_matmul(network, lhs, weight_name, name=name)
     rhs_tensor = _work_constant(
         network,
         expected,
@@ -213,8 +217,14 @@ def _conditional_projection(
     work_dtype,
     constant_keepalive: list[np.ndarray],
     name: str,
+    quant_ctx=None,
+    weight_name: str | None = None,
 ):
-    """Compute ``xW + mask * scale * (xA)B`` on the mask rows and ``xW`` on the other rows."""
+    """Compute ``xW + mask * scale * (xA)B`` on the mask rows and ``xW`` on the other rows.
+
+    With ``quant_ctx`` the base ``xW`` of a calibrated projection is an FP8 GEMM; the LoRA
+    ``(xA)B`` always stays bf16.
+    """
 
     rows, remaining = lora_rows
 
@@ -227,6 +237,8 @@ def _conditional_projection(
         work_dtype=work_dtype,
         constant_keepalive=constant_keepalive,
         name=name + ".base",
+        quant_ctx=quant_ctx,
+        weight_name=weight_name,
     )
     low_rank = _matmul(
         network,
@@ -462,8 +474,13 @@ def build_engine(
     max_cache_length: int,
     *,
     verbose: bool = False,
+    quant_ctx=None,
 ) -> bytes:
-    """Build one dynamic ``S=1..8`` BF16 engine with conditional Uno LoRA."""
+    """Build one dynamic ``S=1..8`` BF16 engine with conditional Uno LoRA.
+
+    With ``quant_ctx`` (``quantization.calibrate_k2_horizon_uno_fp8``) the base projections it
+    holds run as FP8 GEMMs; without it every projection is the BF16 matmul.
+    """
 
     if isinstance(max_cache_length, bool) or not isinstance(max_cache_length, int):
         raise ValueError("K2-Horizon-Uno max_cache_length must be an integer")
@@ -482,6 +499,10 @@ def build_engine(
     builder_config = builder.create_builder_config()
     builder_config.builder_optimization_level = 1
     builder_config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 16 << 30)
+    if quant_ctx is not None:
+        from .quantization import configure_fp8_build
+
+        configure_fp8_build(builder_config, quant_ctx)
 
     token_id = network.add_input("token_id", trt.int32, (-1,))
     position_id = network.add_input("position_id", trt.int32, (-1,))
@@ -562,6 +583,8 @@ def build_engine(
                 work_dtype=work_dtype,
                 constant_keepalive=constant_keepalive,
                 name=f"{prefix}.{graph_name}",
+                quant_ctx=quant_ctx,
+                weight_name=f"{prefix}.{logical}",
             )
 
         normed = _grouped_rms_norm(
@@ -692,7 +715,8 @@ def build_engine(
         print(
             "[trtmc build] Building K2-Horizon-Uno BF16 dynamic-block engine "
             f"(layers={cfg.num_hidden_layers}, cache={max_cache_length}, "
-            f"block=1..{cfg.max_block_size}, rank={cfg.lora_rank}) ...",
+            f"block=1..{cfg.max_block_size}, rank={cfg.lora_rank}, "
+            f"fp8_projections={0 if quant_ctx is None else len(quant_ctx.scales)}) ...",
             file=sys.stderr,
         )
     try:
@@ -726,19 +750,24 @@ def _load_config(model_dir: Path) -> SimpleNamespace:
 
 
 def _resolve_base_model() -> Path:
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import constants, snapshot_download
 
     return Path(
         snapshot_download(
             repo_id=BASE_MODEL_ID,
             revision=BASE_REVISION,
             allow_patterns=_BASE_ALLOW_PATTERNS,
+            local_files_only=constants.HF_HUB_OFFLINE,
         )
     )
 
 
 def build(request: "BuildRequest", writer: "BundleWriter") -> None:
-    """Build the qualified BF16 dynamic-block K2-Horizon-7B-Uno bundle."""
+    """Build the qualified BF16 dynamic-block K2-Horizon-7B-Uno bundle.
+
+    ``quantization=fp8`` runs the calibrated base projections as FP8 GEMMs; the bundle sections
+    and ``runtime.json`` are the same as for the BF16 build.
+    """
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("k2_horizon_uno does not support dynamic_kv_cache")
@@ -752,18 +781,22 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("K2-Horizon-Uno does not support tensor parallelism")
     if request.context_parallel_size != 1:
         raise NotImplementedError("K2-Horizon-Uno does not support context parallelism")
-    if request.task != "text_generation":
-        raise ValueError("K2-Horizon-Uno supports only task=text_generation")
+    if request.task not in {"text_continuation", "text_generation"}:
+        raise ValueError("K2-Horizon-Uno requires text_continuation or its legacy text_generation alias")
     if str(request.precision).lower() != "bf16":
         raise ValueError("K2-Horizon-Uno currently supports only BF16 builds")
     if request.backend != "trt":
         raise NotImplementedError("K2-Horizon-Uno currently supports only backend=trt")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("K2-Horizon-Uno does not support quantized builds")
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError(
+            f"K2-Horizon-Uno does not support quantization={request.quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("K2-Horizon-Uno does not support mixed-FP32 layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("K2-Horizon-Uno does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("k2_horizon_uno does not support max_prefill_tokens")
 
     adapter_dir = Path(request.model_dir)
     load_and_validate_adapter_config(adapter_dir / "adapter_config.json")
@@ -771,6 +804,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise FileNotFoundError(f"K2-Horizon-Uno adapter is missing {ADAPTER_FILENAME}")
     base_dir = _resolve_base_model()
     source_config = _load_config(base_dir)
+    if request.quantization == "fp8":
+        from .quantization import refuse_quantized_checkpoint
+
+        refuse_quantized_checkpoint(source_config.raw)
     config = validate_config(source_config)
     max_cache_length = (
         min(256, config.max_position_embeddings)
@@ -790,11 +827,17 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         adapter_dir,
         config,
     )
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import calibrate_k2_horizon_uno_fp8
+
+        quant_ctx = calibrate_k2_horizon_uno_fp8(config, weights)
     plan = build_engine(
         config,
         weights,
         max_cache_length,
         verbose=bool(request.verbose),
+        quant_ctx=quant_ctx,
     )
 
     tokenizer = base_dir / "tokenizer.json"

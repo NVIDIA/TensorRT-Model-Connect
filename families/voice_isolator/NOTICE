@@ -1,0 +1,6 @@
+Voice Isolator architecture and band-plan semantics are adapted from
+Inworld Voice Isolator, Copyright 2026 Inworld AI, licensed under Apache-2.0.
+https://github.com/inworld-ai/voice-isolator/tree/c73b3fab81a870410cbac50d2f05f25edc4d10aa
+
+The TensorRT graph and native pipeline run independently of the upstream
+Python implementation. No model weights or recordings are redistributed.

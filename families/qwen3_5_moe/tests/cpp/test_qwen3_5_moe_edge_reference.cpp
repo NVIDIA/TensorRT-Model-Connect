@@ -114,12 +114,25 @@ int main(int argc, char** argv) {
         if (!initialize || !initialize(logger, ""))
             throw std::runtime_error("Cannot initialize Edge plugin");
         Stream stream;
+#ifdef TRTMC_QWEN35_MOE_EDGE_0121
+        trt_edgellm::rt::DeploymentOptions options{};
+        options.engineDir = args.at("--engine-dir");
+        if (args.at("--task") == "vision_language_generation")
+            options.multimodalEngineDir = options.engineDir;
+        options.checkpointDir = args.at("--checkpoint-dir");
+        int device;
+        if (cudaStreamGetDevice(stream.value, &device) != cudaSuccess)
+            throw std::runtime_error("Cannot identify the reference stream device");
+        options.parallelConfig.devices = {device};
+        trt_edgellm::rt::LLMInferenceRuntime runtime(std::move(options), stream.value);
+#else
         trt_edgellm::rt::LLMInferenceRuntime runtime(
             args.at("--engine-dir"),
             args.at("--task") == "vision_language_generation" ? args.at("--engine-dir")
                                                               : std::string{},
             std::unordered_map<std::string, std::string>{}, stream.value,
             trt_edgellm::rt::ContextCacheConfig{}, args.at("--checkpoint-dir"));
+#endif
         std::ifstream request_file(args.at("--requests"));
         const std::vector<char> request_bytes((std::istreambuf_iterator<char>(request_file)), {});
         const auto requests = nlohmann::json::parse(request_bytes.begin(), request_bytes.end());
@@ -155,7 +168,9 @@ int main(int argc, char** argv) {
             }
             report["results"].push_back(std::move(output));
         }
-#ifdef TRTMC_QWEN35_MOE_EDGE_012
+#if defined(TRTMC_QWEN35_MOE_EDGE_0121)
+        report["edge_release"] = "0.12.1";
+#elif defined(TRTMC_QWEN35_MOE_EDGE_012)
         report["edge_release"] = "0.12.0";
 #else
         report["edge_release"] = "0.11.0";

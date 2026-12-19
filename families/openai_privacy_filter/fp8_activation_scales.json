@@ -1,0 +1,24 @@
+{
+  "openai_privacy_filter-h640-l8-e128-i640": {
+    "final_norm_head": [
+      5.625,
+      7.21875,
+      5.3125,
+      5.84375,
+      5.625,
+      4.75,
+      6.625,
+      6.5
+    ],
+    "scales": {
+      "layer.0.expert_gate_up": 0.01345847440617425,
+      "layer.1.expert_gate_up": 0.010620663208620889,
+      "layer.2.expert_gate_up": 0.008053979171173913,
+      "layer.3.expert_gate_up": 0.0095022480402674,
+      "layer.4.expert_gate_up": 0.008852977837835039,
+      "layer.5.expert_gate_up": 0.012617220836026328,
+      "layer.6.expert_gate_up": 0.012103439441749029,
+      "layer.7.expert_gate_up": 0.08055439165660314
+    }
+  }
+}

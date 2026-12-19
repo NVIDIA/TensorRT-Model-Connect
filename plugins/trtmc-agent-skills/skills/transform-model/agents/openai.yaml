@@ -3,5 +3,5 @@
 
 interface:
   display_name: "Transform Model"
-  short_description: "Add or transform a HuggingFace model into a TRT bundle"
-  default_prompt: "Use $transform-model to add this HuggingFace model and produce validation output."
+  short_description: "Discover, build and check a local or Hugging Face model"
+  default_prompt: "Use $transform-model to support this model locally."

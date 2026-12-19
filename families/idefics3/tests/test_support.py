@@ -12,3 +12,4 @@ def test_idefics3_checkpoint_has_one_owner():
     assert family == "idefics3"
     assert support.tasks == ("images_text_to_text",)
     assert support.default_task == "images_text_to_text"
+    assert support.default_precision == "fp16"

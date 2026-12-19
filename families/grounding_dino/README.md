@@ -6,45 +6,37 @@ text tower, six fusion and enhancer encoder layers, six cross-modality decoder
 layers, and the box and contrastive heads. The engine takes the image (one
 square 800 x 800 input, batch 1) and the tokenized prompt (padded to 256 tokens
 and masked), in fp16 or fp32 (the manifest uses fp16). The host side of the text
-inputs (phrase mask, position ids) is built by the runtime. The family has no
-quantized build.
+inputs (phrase mask, position ids) is built by the runtime. `--quantization fp8`
+builds the engine with an FP8 text tower (see below); the default stays
+unquantized.
 
-## FP8 quantization study (not shipped)
+## FP8 quantization
 
-FP8 self-quantization of the linear projections was built and measured on
-TensorRT 11.4 (and 11.1) for `grounding-dino-tiny`. It is not shipped: the only
-part that keeps the detections at the fp16 level (the BERT text tower) makes the
-plan 23% smaller but is not faster (1.00x on B200, 1.01x on B300, TensorRT 11.4).
-Quantizing all 319 projections gives at most 1.03x and loses 4 to 5 points of
-precision and recall. This section records the recipe, the method and the
-numbers, so that the study does not have to be repeated. The FP8 code was not
-merged; this family has no FP8 build.
+`--quantization fp8` (with the default fp16 precision) quantizes the 72
+projections of the BERT text tower to FP8. The default build is unchanged
+(`--quantization none`). FP8 makes the bundle 23% smaller at the fp16 latency
+and keeps the detections at the fp16 level. The other parts are not quantized:
+they lose precision or recall, or get no FP8 GEMM kernel (see the part table
+below).
 
-### Summary and decision
+### Summary
 
-| Item | fp16 (manifest) | FP8 text tower | FP8 all projections |
+Re-measured on the shipped code, batch 1, 800 x 800:
+
+| Item | fp16 (default) | FP8 text tower | FP8 vs fp16 |
 |---|---|---|---|
-| Latency, batch 1, B200 / B300 (TensorRT 11.4) | 8.727 / 8.576 ms | 8.711 / 8.491 ms | 8.581 / 8.315 ms |
-| Speedup vs fp16, B200 / B300 | - | 1.00x / 1.01x | 1.02x / 1.03x |
-| Plan size, B200 | 352.0 MiB | 272.0 MiB (-23%) | 221.6 MiB (-37%) |
-| Precision / recall vs PyTorch fp32, B200 | 0.987 / 0.985 | 0.984 / 0.991 | 0.940 / 0.943 |
-| Non-finite outputs | 0 | 0 | 0 |
+| Latency, B200, TensorRT 11.4 / 11.1 | 8.570 / 8.554 ms | 8.553 / 8.508 ms | 1.00x / 1.01x |
+| Latency, B300, TensorRT 11.4 / 11.1 | 8.408 / 8.359 ms | 8.326 / 8.252 ms | 1.01x / 1.01x |
+| Bundle size | 352.7 MiB | 272.7 MiB | -23% |
+| Precision / recall vs PyTorch fp32, 120 images with their own prompts (study, B200) | 0.987 / 0.985 | 0.984 / 0.991 | at the fp16 level |
+| Non-finite outputs | 0 | 0 | none |
 
-Decision: do not ship FP8 for Grounding DINO.
+Quantizing all 319 projections gives at most 1.03x and loses 4 to 5 points of
+precision and recall, so only the text tower is quantized. Most of the time is
+in the six deformable-attention sampling kernels and in many small fused
+kernels of the 256-wide encoder and decoder, which FP8 does not change.
 
-- Speed: the GEMMs that lower to FP8 kernels (the 768-wide BERT projections and
-  part of Swin) are a small share of the 8.6 to 8.7 ms. Most of the time is in
-  the six deformable-attention sampling kernels and in many small fused kernels
-  of the 256-wide encoder and decoder.
-- The 256-wide encoder, decoder and head projections get no FP8 GEMM kernel
-  (none found in the plan), so quantizing them costs quality and gives no speed.
-- Quality: Swin, the encoder deformable attention, the decoder self- and
-  cross-attention and the heads each lose precision or recall when quantized
-  alone.
-- The only gain of the quality-neutral text tower is plan size, and a size-only
-  gain is not a reason to ship.
-
-### Recipe that was measured
+### Recipe
 
 No FP8 or NVFP4 checkpoint of Grounding DINO exists on the Hub, and no official
 quantization config exists for it. The recipe follows the ModelOpt and Edge-LLM
@@ -63,6 +55,13 @@ the weight `FP8 constant -> Dequantize(fp16)`; one Quantize per shared input.
 | Activation scale | static, per tensor; ModelOpt `FP8_DEFAULT_CFG` (max calibration) on PyTorch (`transformers` 5.17.0), 200 COCO validation images at 800 x 800 with one prompt each |
 | Outlier rule | a scale above 20x the median of its kind stays fp16; measured: no outlier |
 | Dequantize type | fp16; no non-finite value, fp32 Dequantize was not needed |
+| Scale key | model config plus four weight sums, so other checkpoints raise instead of using wrong scales |
+| Refused | fp32 precision, an already quantized checkpoint, a model config without scales, other `--quantization` values |
+
+The scale file holds all 319 candidate projections, so a recipe change needs no
+new calibration. To support another checkpoint, run
+`python -m families.grounding_dino.calibrate_fp8_scales` (see its help) and add
+the printed table to `fp8_activation_scales.json`.
 
 ### Method
 
@@ -78,11 +77,19 @@ the weight `FP8 constant -> Dequantize(fp16)`; one Quantize per shared input.
   detected queries. The fp16 engine against PyTorch is the floor.
 - Non-finite scan: the held-out images plus noise, all-white and all-black
   images.
-- Speed: batch 1, same image and prompt for all variants; per variant 20
-  warm-up runs, then the mean of 100 back-to-back runs; best of 3 interleaved
-  rounds.
+- Speed (study tables below): batch 1, same image and prompt for all variants;
+  per variant 20 warm-up runs, then the mean of 100 back-to-back runs; best of 3
+  interleaved rounds. Summary table: the shipped build path, CUDA graph replay,
+  median of 9 interleaved rounds of 200 runs.
+- E2E: the `grounding-dino-tiny-fp8` premerge case builds the FP8 bundle and
+  runs the native runtime against PyTorch with the test prompt. Each detection
+  must match with box IoU at least 0.95 and score error at most 0.075. The
+  calibrated build has a worst score error of 0.042 to 0.055 (the fp16 bundle:
+  0.056 to 0.063, from the tie-sensitive query selection); builds with the
+  activation scales multiplied by 0.1 (an extra detection) or 0.3 (score error
+  0.090) fail; x3 scales pass.
 
-### Results
+### Study results
 
 Speed and size, default parts (x is fp16 time over FP8 time):
 
@@ -150,7 +157,7 @@ fail in FP8 would lose more at 4 bits. No NVFP4 engine was built.
 | fp32 engine as the control | not measured; the manifest uses fp16 |
 | Other checkpoints (Swin-B, MM Grounding DINO) | not measured |
 | Percentile or entropy calibration, per-channel weight scales | not measured |
-| Native runtime with an FP8 bundle, H100 | not measured |
+| H100, GB300 | not measured |
 
 ### When to revisit
 
@@ -159,5 +166,3 @@ fail in FP8 would lose more at 4 bits. No NVFP4 engine was built.
   larger share of the time.
 - A larger checkpoint (Swin-B backbone) or larger batches, where the GEMM share
   is larger.
-- A plan-size target on its own: the text tower alone gives 23% with no quality
-  loss.

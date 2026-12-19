@@ -1,0 +1,20 @@
+{
+  "name": "edgetam-onnx-fp16",
+  "hf_id": "onnx-community/EdgeTAM-ONNX",
+  "hf_revision": "9c77c7bff7fd0f3079585fa17af7f730ddc531ed",
+  "bundle": "edgetam-onnx-fp16.bundle",
+  "family": "edgetam",
+  "task": "image_points_to_masks",
+  "precision": "fp16",
+  "testcases": [
+    {
+      "name": "edgetam-onnx-fp16",
+      "premerge": true,
+      "test_image": "data/test_img.png",
+      "point_x_frac": 0.625,
+      "point_y_frac": 0.602,
+      "box_xyxy": [260.0, 95.0, 605.0, 375.0]
+    }
+  ],
+  "tensor_parallel_size": 1
+}

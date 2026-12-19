@@ -1,0 +1,3 @@
+numpy>=2.0
+torch==2.12.0
+transformers==5.19.0

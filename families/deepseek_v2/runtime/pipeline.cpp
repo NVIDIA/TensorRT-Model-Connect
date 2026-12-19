@@ -76,7 +76,8 @@ DeepseekV2TextGenerationPipeline::DeepseekV2TextGenerationPipeline(
         throw std::runtime_error("DeepseekV2TextGenerationPipeline: invalid inference state");
     }
 
-    decoder_->enable_cuda_graph();
+    if (config_.enable_cuda_graph)
+        decoder_->enable_cuda_graph();
 }
 
 // Encode a prompt, optionally applying a chat template first.
@@ -103,14 +104,20 @@ static std::vector<int32_t> encode_prompt(const ITokenizer& tokenizer,
 
 TextResult DeepseekV2TextGenerationPipeline::generate(const std::string& prompt,
                                                       const TextGenerationConfig& cfg) {
+    auto resolved = cfg;
+    if (resolved.max_new_tokens <= 0)
+        resolved.max_new_tokens = 128;
+    return generate_text_ids(encode_prompt(*tokenizer_, config_, prompt, cfg), resolved);
+}
 
-    auto input_ids = encode_prompt(*tokenizer_, config_, prompt, cfg);
-    int32_t max_new = (cfg.max_new_tokens > 0) ? cfg.max_new_tokens : 128;
+TextResult
+DeepseekV2TextGenerationPipeline::generate_text_ids(const std::vector<int32_t>& input_ids,
+                                                    const TextGenerationConfig& cfg) {
     int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
 
     auto sp = deepseek_v2_sampling_params_from_config(cfg, eos);
     last_setup_ms_ = 0.0;
-    auto timed = generate_from_ids(input_ids, max_new, sp, cfg);
+    auto timed = generate_from_ids(input_ids, cfg.max_new_tokens, sp, cfg);
 
     // Decode only the NEW tokens (skip input)
     std::vector<int32_t> new_tokens(timed.token_ids.begin() +
@@ -322,10 +329,13 @@ int32_t DeepseekV2TextGenerationPipeline::run_decode_loop(
         const DeepseekV2SampleResult result = sampler->sample(logits.data(), vocab_size, params);
         output.push_back(result.token_id);
         ++steps;
-        if (should_stop_on_answer(output, prompt_token_count, cfg, steps, stop_interval,
-                                  result.is_eos))
+        const bool eos = result.is_eos ||
+                         (cfg.eos_token_id < 0 &&
+                          std::find(config_.additional_eos.begin(), config_.additional_eos.end(),
+                                    result.token_id) != config_.additional_eos.end());
+        if (should_stop_on_answer(output, prompt_token_count, cfg, steps, stop_interval, eos))
             break;
-        if (result.is_eos)
+        if (eos)
             break;
         if (kv_cache_full(*state_))
             break;

@@ -1,0 +1,5 @@
+{
+  "prompt": "user\nWhat is the capital city of France? Reply with only the city name.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+  "expected_answer": "paris",
+  "long_prompt": "user\nRead the following short geographic note carefully and answer the final question with only the city name.\n\nEurope contains many historic capitals connected by high-speed rail, rivers, and trade routes that shaped art, science, diplomacy, and architecture across centuries. Visitors frequently travel between London, Berlin, Madrid, Rome, Vienna, Prague, Lisbon, Amsterdam, Brussels, and Paris to study museums, universities, bridges, and libraries. Among these cities, the capital of France lies along the Seine River in northern central France and is famous for the Louvre, Notre-Dame, and the Eiffel Tower.\n\nQuestion: What is the capital city of France? Reply with only the city name.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+}

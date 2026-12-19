@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/dinov2_with_registers/reference/adapter.py
+  precision: fp32
+
+absolute: [feature_parity]
+benchmarks:
+  feature_parity:
+    suite: coco-feature-parity
+    suite_definition: coco-val2017-depth-50
+    metric: family_parity
+    gate:
+      checker: families.dinov2_with_registers.reference.validation:compare
+      feature_atol: 0.005
+performance:
+  suite: {from_benchmark: coco-feature-parity}

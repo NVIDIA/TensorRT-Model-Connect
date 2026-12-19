@@ -1,0 +1,11 @@
+{
+  "illustration": {
+    "nvidia/Riva-Translate-4B-Instruct-v1.1": "translation"
+  },
+  "studies": [
+    {
+      "title": "Mistral W8A16 with Edge-LLM",
+      "url": "/models-recipes/mistral-edge-llm"
+    }
+  ]
+}

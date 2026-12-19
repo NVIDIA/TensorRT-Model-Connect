@@ -1,0 +1,18 @@
+{
+  "name": "lwdetr-small-60e-coco",
+  "family": "lw_detr",
+  "task": "image_to_boxes",
+  "hf_id": "AnnaZhang/lwdetr_small_60e_coco",
+  "hf_revision": "deebf67dc6e174fe3f4c83d7d5f9ea7eaa651197",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1,
+  "bundle": "lwdetr-small-60e-coco.bundle",
+  "testcases": [
+    {
+      "name": "lwdetr-small-60e-coco",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg"
+    }
+  ]
+}

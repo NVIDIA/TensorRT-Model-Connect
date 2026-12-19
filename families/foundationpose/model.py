@@ -35,8 +35,11 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.dynamic_kv_cache:
         raise NotImplementedError("foundationpose does not support dynamic_kv_cache")
 
-    if request.task != "pose_hypothesis_refinement":
-        raise ValueError("foundationpose supports only task=pose_hypothesis_refinement")
+    if request.task not in {"pose_hypotheses_crops_to_refined_poses", "pose_hypothesis_refinement"}:
+        raise ValueError(
+            "foundationpose supports task=pose_hypothesis_refinement and "
+            "pose_hypotheses_crops_to_refined_poses"
+        )
     if request.precision not in {"fp16", "fp32"}:
         raise ValueError("foundationpose supports only fp16 or fp32 precision")
     if request.max_sequence_length not in {None, 1}:
@@ -62,6 +65,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("foundationpose does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("foundationpose does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("foundationpose does not support max_prefill_tokens")
 
     refiner, scorer = _model_files(Path(request.model_dir))
     refiner_plan = build_foundationpose_engine(

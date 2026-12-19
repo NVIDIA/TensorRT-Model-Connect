@@ -1,0 +1,49 @@
+Kandinsky ImageSR 2.0 Family Third-Party Notices
+
+This family implements TensorRT graph definitions and C++ runtime orchestration
+aligned with the public reference implementations of:
+
+1. Kandinsky ImageSR 2.0 (MIT License)
+   https://github.com/kandinskylab/kandinsky-image-sr
+   Pinned reference revision: 908daa1a26cf942b1ecb06a0b02cab5776e39bb6
+   - src/kandinsky_image_sr/baked_transformer.py
+   - src/kandinsky_image_sr/pipeline.py
+   - src/kandinsky_image_sr/tiling.py
+
+   MIT License
+
+   Copyright (c) 2026 kandinskylab
+   Copyright (c) 2026 gen-ai-team
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+2. Hugging Face Diffusers v0.42.1 (Apache License 2.0)
+   https://github.com/huggingface/diffusers/tree/v0.42.1
+   Licensed under the Apache License, Version 2.0. See the repository root LICENSE.
+   - src/diffusers/models/transformers/transformer_kandinsky.py:
+     Copyright 2025 The Kandinsky Team and The HuggingFace Team. All rights reserved.
+   - src/diffusers/models/autoencoders/autoencoder_kl.py and vae.py:
+     Copyright 2025 The HuggingFace Team. All rights reserved.
+
+3. PyTorch v2.12.0 (BSD-3-Clause License)
+   Separable Keys bicubic interpolation (a = -0.75, align_corners = False) in
+   runtime/tiling.cpp aligns with PyTorch's F.interpolate(mode="bicubic", align_corners=False)
+   specification (https://github.com/pytorch/pytorch/tree/v2.12.0).
+
+See the repository root ASSET_LICENSES.md for test media fixture licensing.

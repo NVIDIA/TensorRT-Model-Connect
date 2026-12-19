@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Keep timm's dependency closure compatible with the TensorRT validation image.
+huggingface-hub==1.21.0
+numpy>=1.24,<2.5
+Pillow==13.0.0
+setuptools>=80,<82
+timm==1.0.28
+torch==2.12.0
+torchvision==0.27.0

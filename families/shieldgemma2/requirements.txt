@@ -1,0 +1,2 @@
+# Build-time Jinja2 chat template rendering for ShieldGemma 2 policy prompts.
+jinja2>=3.1

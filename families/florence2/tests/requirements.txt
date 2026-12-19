@@ -1,0 +1,4 @@
+einops==0.8.2
+Pillow==13.0.0
+timm
+transformers==4.51.3

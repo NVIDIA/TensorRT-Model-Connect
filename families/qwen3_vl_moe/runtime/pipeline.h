@@ -51,7 +51,7 @@ class Qwen3VlMoePipeline final : public ITextGeneration,
                                  public internal::IImagesTextToText {
   public:
     const char* task() const noexcept override { return IVisionLanguageGeneration::kTask; }
-    std::int32_t default_max_new_tokens() const override { return config_.prefill_max_length; }
+    std::int32_t default_max_new_tokens() const override { return kDefaultMaxNewTokens; }
     std::vector<internal::TaskInstance> task_bindings() override;
     ILoraAdapterManager* lora_adapters() noexcept override {
         return has_dynamic_lora() ? this : nullptr;
@@ -93,6 +93,10 @@ class Qwen3VlMoePipeline final : public ITextGeneration,
     void select_lora_adapter(const std::string& adapter_id);
 
   private:
+    // Default generation budget when a request gives none; bounded by the
+    // cache space left after the prompt.
+    static constexpr std::int32_t kDefaultMaxNewTokens = 64;
+
     std::unique_ptr<ITrtModule> text_decoder_;
     std::unique_ptr<ITrtModule> prefill_;
     std::unique_ptr<ITrtModule> vision_encoder_;

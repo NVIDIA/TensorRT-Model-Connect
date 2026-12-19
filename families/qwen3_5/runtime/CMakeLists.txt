@@ -4,6 +4,7 @@
 add_library(trtmc_model_qwen3_5 SHARED
   bpe_tokenizer.cpp
   chat_templates.cpp
+  gdn_kernels_init.cpp
   hybrid_state.cpp
   kv_cache.cpp
   pipeline.cpp
@@ -41,6 +42,22 @@ set_target_properties(trtmc_model_qwen3_5 PROPERTIES
   BUILD_RPATH "\$ORIGIN"
   INSTALL_RPATH "\$ORIGIN"
 )
+if(TARGET trtmc_byok_tvm_ffi)
+  target_sources(trtmc_model_qwen3_5 PRIVATE
+    gdn_kernels.cu
+    gdn_kernels_ffi.cpp
+  )
+  target_include_directories(trtmc_model_qwen3_5 SYSTEM PRIVATE
+    ${TRTMC_TVM_FFI_INCLUDE_DIR}
+  )
+  add_dependencies(trtmc_model_qwen3_5 trtmc_byok_tvm_ffi)
+  target_compile_definitions(trtmc_model_qwen3_5 PRIVATE TRTMC_QWEN3_5_HAS_GDN_KERNELS=1)
+  target_compile_options(trtmc_model_qwen3_5 PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=true;--prec-div=true;--prec-sqrt=true;--ftz=false>"
+  )
+else()
+  target_compile_definitions(trtmc_model_qwen3_5 PRIVATE TRTMC_QWEN3_5_HAS_GDN_KERNELS=0)
+endif()
 install(TARGETS trtmc_model_qwen3_5
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )

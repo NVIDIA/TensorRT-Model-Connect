@@ -125,7 +125,7 @@ def load_vision_weights(model_dir: Path, config: VisionConfig, *, readers=None):
             if prepared is None or (prepared.out_features, prepared.in_features) != (out_width, in_width):
                 raise ValueError(f"Invalid prepared Qwen visual projection: {source}")
             input_scale = quant._read_input_scale(readers, source)
-            if not isinstance(prepared, quant._AWQWeight) and input_scale is None:
+            if not isinstance(prepared, quant._GroupInt4Weight) and input_scale is None:
                 raise ValueError(f"Missing prepared visual activation scale: {source}")
             scales[name] = quant._LayerScales(input_scale, prepared)
         else:
@@ -333,4 +333,29 @@ def add_mrope_rows(network, cosine, sine, coordinates, rope, half_dim, dtype):
         rows = network.add_gather(table, coordinates, 0).get_output(0)
         selected = network.add_elementwise(rows, mask, trt.ElementWiseOperation.PROD).get_output(0)
         outputs.append(network.add_reduce(selected, trt.ReduceOperation.SUM, 1, keep_dims=True).get_output(0))
+    return tuple(outputs)
+
+
+def add_mrope_prompt_rows(network, cosine, sine, coordinates, rope, half_dim, dtype):
+    """Route batched [T, 3] temporal/height/width coordinates into [T, half_dim] cos/sin rows."""
+    sections = rope.get("mrope_section")
+    if (not isinstance(sections, (list, tuple)) or len(sections) != 3
+            or any(type(n) is not int or n < 0 for n in sections) or sum(sections) != half_dim):
+        raise ValueError("Qwen media requires three MRoPE sections matching partial rotary dimensions")
+    axes = np.zeros(half_dim, dtype=np.int32)
+    if rope.get("mrope_interleaved", True):
+        for axis in (1, 2):
+            axes[axis:sections[axis] * 3:3] = axis
+    else:
+        axes = np.repeat(np.arange(3, dtype=np.int32), sections)
+    masks = (np.arange(3, dtype=np.int32)[:, None] == axes[None, :]).astype(dtype).reshape(1, 3, half_dim)
+    mask = graph_ops.add_constant(network, masks.shape, masks, dtype=dtype)
+    if mask.dtype != cosine.dtype:
+        mask = network.add_cast(mask, cosine.dtype).get_output(0)
+    outputs = []
+    for table in (cosine, sine):
+        rows = network.add_gather(table, coordinates, 0).get_output(0)
+        selected = network.add_elementwise(rows, mask, trt.ElementWiseOperation.PROD).get_output(0)
+        outputs.append(
+            network.add_reduce(selected, trt.ReduceOperation.SUM, 1 << 1, keep_dims=False).get_output(0))
     return tuple(outputs)

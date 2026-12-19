@@ -22,6 +22,9 @@ inline trt_edgellm::rt::LLMGenerationRequest make_request(const std::string& pro
     validate_generation(config);
     trt_edgellm::rt::LLMGenerationRequest request{};
     request.requests.resize(1);
+#ifdef TRTMC_QWEN35_EDGE_0121
+    request.requests.front().repetitionPenalty = config.repetition_penalty;
+#endif
     auto& message = request.requests.front().messages.emplace_back();
     message.role = "user";
     if (has_image)

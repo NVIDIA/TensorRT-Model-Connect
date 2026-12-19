@@ -1,0 +1,21 @@
+{
+  "beforeRun": [
+    {
+      "command": "prepare-structure",
+      "title": "Prepare the request",
+      "args": "{model} --revision {revision} --input request.yaml --output request.b2rq",
+      "note": "Supply a local request file compatible with the model. Reuse the same bundle for subsequent inputs."
+    }
+  ],
+  "run": [
+    "Run the prepared request",
+    "--input request.b2rq --output prediction.cif",
+    "Read the prediction from the output file."
+  ],
+  "cards": {
+    "boltz-community/boltz-2": {
+      "title": "Boltz-2",
+      "rank": 8
+    }
+  }
+}

@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Preserve the original transcript by selecting only complete short utterances.
+suite: granite-speech-4.1-2b-plus-librispeech-short
+version: 1
+source:
+  kind: aiperf_public
+  dataset: librispeech
+  label_column: text
+  cluster_column: speaker_id
+  audio_sample_rate: 16000
+  max_audio_seconds: 4.16
+  pad_audio_samples: 66560
+selection: {method: seeded, field: speaker_id, count: 500}
+fields: {audio: audio_path}
+request: {max_new_tokens: 64}

@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/yoso/reference/adapter.py
+  precision: fp32
+  options: {max_sequence_length: 64}
+benchmarks:
+  token_score_parity:
+    suite: yoso-4096-masked-token-parity
+    truncate_tokens: null
+    suite_definition:
+      suite: yoso-4096-masked-token-parity
+      version: 1
+      source:
+        kind: inline
+        records:
+          - {"id": "yoso-len5", "request": {"token_ids": [50264, 50264, 1, 50264, 286]}}
+          - {"id": "yoso-len8", "request": {"token_ids": [0, 133, 724, 9, 50264, 16, 1470, 2]}}
+          - {"id": "yoso-len13", "request": {"token_ids": [50264, 50264, 1, 215, 286, 357, 428, 499, 570, 641, 712, 50264, 854]}}
+          - {"id": "yoso-len16", "request": {"token_ids": [0, 31414, 16, 5, 50264, 9, 1470, 4, 20, 381, 16, 50264, 11, 5, 456, 2]}}
+          - {"id": "yoso-len32", "request": {"token_ids": [50264, 50264, 1, 215, 286, 357, 428, 499, 570, 641, 712, 783, 854, 925, 996, 1067, 1138, 1209, 1280, 1351, 1422, 1493, 1564, 1635, 1706, 1777, 1848, 1919, 1990, 2061, 50264, 2203]}}
+          - {"id": "yoso-len64", "request": {"token_ids": [50264, 50264, 1, 215, 286, 357, 428, 499, 570, 641, 712, 783, 854, 925, 996, 1067, 1138, 1209, 1280, 1351, 1422, 1493, 1564, 1635, 1706, 1777, 1848, 1919, 1990, 2061, 2132, 2203, 2274, 2345, 2416, 2487, 2558, 2629, 2700, 2771, 2842, 2913, 2984, 3055, 3126, 3197, 3268, 3339, 3410, 3481, 3552, 3623, 3694, 3765, 3836, 3907, 3978, 4049, 4120, 4191, 4262, 4333, 50264, 4475]}}
+      selection: {method: first, count: 6}
+      smoke_samples: 4
+performance:
+  suite: {from_benchmark: yoso-4096-masked-token-parity}

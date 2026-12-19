@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/mask2former/reference/adapter.py  # universal segmentation model (not AutoModelForSemanticSegmentation)
+  requirements: families/mask2former/requirements.txt  # Mask2FormerForUniversalSegmentation constructor needs scipy

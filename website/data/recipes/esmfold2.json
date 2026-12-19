@@ -1,0 +1,7 @@
+{
+  "run": [
+    "Read the input document",
+    "--input protein.fasta --output prediction.cif",
+    "Use the single-record format accepted by this family."
+  ]
+}

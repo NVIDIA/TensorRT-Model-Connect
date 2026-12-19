@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# HunyuanOCR reads text from images with an explicit extraction instruction: OCRBench text-recognition crops.
+absolute: [{name: ocrbench_text, request: {prompt: "Extract all text from the image."}}]
+
+reference:
+  requirements: families/hunyuan_vl/requirements.txt  # Transformers 5.22.2 provides HunYuanVLForConditionalGeneration
+
+# Catalog testcases state no prompt: time the first text-recognition crop.
+performance: {suite: {from_benchmark: ocrbench-text}}

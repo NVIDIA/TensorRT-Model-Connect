@@ -1395,11 +1395,13 @@ def build(request, writer) -> None:
     """Build one native MoGe-2 bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("MoGe does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("moge does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("moge does not support dynamic_kv_cache")
 
-    if request.task != "monocular_geometry":
-        raise ValueError("moge supports only task=monocular_geometry")
+    if request.task != "image_to_metric_geometry":
+        raise ValueError("moge supports only task=image_to_metric_geometry")
     if request.precision not in {"fp32", "fp16"}:
         raise ValueError("moge supports only precision=fp32 or precision=fp16")
     if request.image_height is not None or request.image_width is not None:

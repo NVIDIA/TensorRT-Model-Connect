@@ -15,7 +15,8 @@
       "test_image": "data/test_img.jpeg",
       "prompt": "a car. a mountain. the sky. the ocean.",
       "box_threshold": 0.3,
-      "text_threshold": 0.25
+      "text_threshold": 0.25,
+      "max_score_error": 0.075
     }
   ],
   "tensor_parallel_size": 1

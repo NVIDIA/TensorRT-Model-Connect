@@ -1,0 +1,16 @@
+{
+  "name": "mlcd-bigg-336",
+  "hf_id": "DeepGlint-AI/mlcd-vit-bigG-patch14-336",
+  "hf_revision": "2ddb78b3b2e5c578aa9afbe1821d11ae3719d749",
+  "family": "mlcd",
+  "task": "image_to_pooled_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "mlcd-bigg.bundle",
+  "testcases": [
+    {
+      "name": "mlcd-bigg-336",
+      "premerge": true
+    }
+  ]
+}

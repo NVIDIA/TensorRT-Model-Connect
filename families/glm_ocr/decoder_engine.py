@@ -21,6 +21,7 @@ import tensorrt as trt
 
 from .checkpoint import Checkpoint, GlmOcrConfig
 from .graph import DTYPES, Net, build_engine
+from .quantization import DecoderFP8, configure_build
 
 _PREFIX = "model.language_model"
 # Tactic selection point for prompt rows and cached rows.
@@ -39,17 +40,27 @@ def _rotate(net: Net, tensor: trt.ITensor, cos: trt.ITensor, sin: trt.ITensor) -
 
 
 def _layer(net: Net, x: trt.ITensor, index: int, ck: Checkpoint, config: GlmOcrConfig,
-           cos: trt.ITensor, sin: trt.ITensor, decode: bool) -> trt.ITensor:
+           cos: trt.ITensor, sin: trt.ITensor, decode: bool,
+           quant: DecoderFP8 | None = None) -> trt.ITensor:
     t = config.text
     network = net.network
     p = f"{_PREFIX}.layers.{index}"
     heads, kv_heads, head_dim = t.num_attention_heads, t.num_key_value_heads, t.head_dim
     eps = t.rms_norm_eps
 
+    def linear(rows: trt.ITensor, weight, module: str) -> trt.ITensor:
+        """A projection; FP8 Q/DQ when ``quant`` quantizes ``module`` (see quantization.py)."""
+        if quant is None:
+            return net.linear(rows, weight)
+        return quant.linear(net, rows, weight, f"{p}.{module}")
+
     h = net.rms_norm(x, ck.get(f"{p}.input_layernorm.weight"), eps)
-    query = net.reshape(net.linear(h, ck.get(f"{p}.self_attn.q_proj.weight")), (0, heads, head_dim))
-    key = net.reshape(net.linear(h, ck.get(f"{p}.self_attn.k_proj.weight")), (0, kv_heads, head_dim))
-    value = net.reshape(net.linear(h, ck.get(f"{p}.self_attn.v_proj.weight")), (0, kv_heads, head_dim))
+    query = net.reshape(linear(h, ck.get(f"{p}.self_attn.q_proj.weight"), "self_attn.q_proj"),
+                        (0, heads, head_dim))
+    key = net.reshape(linear(h, ck.get(f"{p}.self_attn.k_proj.weight"), "self_attn.k_proj"),
+                      (0, kv_heads, head_dim))
+    value = net.reshape(linear(h, ck.get(f"{p}.self_attn.v_proj.weight"), "self_attn.v_proj"),
+                        (0, kv_heads, head_dim))
     query = _rotate(net, query, cos, sin)
     key = _rotate(net, key, cos, sin)
 
@@ -80,14 +91,15 @@ def _layer(net: Net, x: trt.ITensor, index: int, ck: Checkpoint, config: GlmOcrC
 
     h = net.rms_norm(x, ck.get(f"{p}.post_attention_layernorm.weight"), eps)
     gate_up = ck.get(f"{p}.mlp.gate_up_proj.weight")
-    gate = net.linear(h, gate_up[: t.intermediate_size])
-    up = net.linear(h, gate_up[t.intermediate_size:])
-    mlp = net.linear(net.mul(up, net.silu(gate)), ck.get(f"{p}.mlp.down_proj.weight"))
+    gate = linear(h, gate_up[: t.intermediate_size], "mlp.gate_up_proj")
+    up = linear(h, gate_up[t.intermediate_size:], "mlp.gate_up_proj")
+    mlp = linear(net.mul(up, net.silu(gate)), ck.get(f"{p}.mlp.down_proj.weight"), "mlp.down_proj")
     mlp = net.rms_norm(mlp, ck.get(f"{p}.post_mlp_layernorm.weight"), eps)
     return net.add(x, mlp)
 
 
-def _populate(net: Net, ck: Checkpoint, config: GlmOcrConfig, decode: bool) -> None:
+def _populate(net: Net, ck: Checkpoint, config: GlmOcrConfig, decode: bool,
+              quant: DecoderFP8 | None = None) -> None:
     t = config.text
     network = net.network
     half = t.head_dim // 2
@@ -100,7 +112,7 @@ def _populate(net: Net, ck: Checkpoint, config: GlmOcrConfig, decode: bool) -> N
 
     x = net.cast(embeds, net.dtype)
     for index in range(t.num_hidden_layers):
-        x = _layer(net, x, index, ck, config, cos4, sin4, decode)
+        x = _layer(net, x, index, ck, config, cos4, sin4, decode, quant)
     last = x if decode else net.last_row(x)
     last = net.rms_norm(last, ck.get(f"{_PREFIX}.norm.weight"), t.rms_norm_eps)
     logits = net.cast(net.linear(last, ck.get("lm_head.weight")), trt.float32)
@@ -109,8 +121,13 @@ def _populate(net: Net, ck: Checkpoint, config: GlmOcrConfig, decode: bool) -> N
 
 
 def build_decoder_engines(ck: Checkpoint, config: GlmOcrConfig, precision: str,
-                          max_rows: int, *, verbose: bool) -> tuple[bytes, bytes]:
-    """The prefill and decode plans for a cache of ``max_rows`` rows."""
+                          max_rows: int, *, verbose: bool,
+                          quant: DecoderFP8 | None = None) -> tuple[bytes, bytes]:
+    """The prefill and decode plans for a cache of ``max_rows`` rows.
+
+    ``quant`` (FP8 self-quantization, see ``quantization.py``) runs the q/k/v, gate/up and down
+    projections of every layer as FP8 Q/DQ GEMMs in both engines.
+    """
     t = config.text
     half = t.head_dim // 2
     dtype = DTYPES[precision]
@@ -126,8 +143,21 @@ def build_decoder_engines(ck: Checkpoint, config: GlmOcrConfig, precision: str,
         for kind in ("key", "value"):
             decode_profile[f"past_{kind}_{index}"] = (
                 (1, *cached), (opt, *cached), (max_rows - 1, *cached))
-    prefill = build_engine(lambda net: _populate(net, ck, config, False), dtype,
-                           [prefill_profile], verbose=verbose)
-    decode = build_engine(lambda net: _populate(net, ck, config, True), dtype,
-                          [decode_profile], verbose=verbose)
+
+    def build(decode: bool, profile: dict) -> bytes:
+        def populate(net: Net) -> None:
+            _populate(net, ck, config, decode, quant)
+
+        try:
+            return build_engine(populate, dtype, [profile], verbose=verbose)
+        except RuntimeError:
+            if quant is None:
+                raise
+            # Some TensorRT releases (11.1) cannot compile the fused gate/up GEMM with FP8
+            # inputs; build again with that fusion turned off.
+            return build_engine(populate, dtype, [profile], verbose=verbose,
+                                configure=configure_build)
+
+    prefill = build(False, prefill_profile)
+    decode = build(True, decode_profile)
     return prefill, decode

@@ -1,0 +1,12 @@
+cosmos-guardrail==0.3.2
+diffusers==0.39.0
+huggingface-hub==1.21.0
+numpy>=1.26,<2.5
+onnx==1.22.0
+opencv-python==4.13.0.92
+peft==0.18.1
+retinaface-py==0.0.2
+setuptools>=80,<82
+torch==2.12.0
+torchvision==0.27.0
+transformers==5.2.0

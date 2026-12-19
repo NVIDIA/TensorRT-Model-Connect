@@ -1,0 +1,7 @@
+{
+  "output_grader": "parity_token_exact",
+  "output_grader_params": {
+    "min_prefix": 8,
+    "accept_equal_text": true
+  }
+}

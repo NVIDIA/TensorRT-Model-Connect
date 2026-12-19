@@ -5,8 +5,9 @@
 
 #pragma once
 
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/perception.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
@@ -14,11 +15,18 @@
 
 namespace trtmc {
 
-class MogePipeline final : public IMonocularGeometry {
+class MogePipeline final : public internal::IModel, public internal::IImageToMetricGeometry {
   public:
     explicit MogePipeline(std::unique_ptr<ITrtModule> model);
 
-    GeometryResult estimate_geometry(const float* pixels, int32_t height, int32_t width) override;
+    const char* task() const noexcept override {
+        return internal::IImageToMetricGeometry::kTask.data();
+    }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::IImageToMetricGeometry>(*this)};
+    }
+    internal::MetricGeometryResult run(const internal::ImageToMetricGeometryRequest&,
+                                       internal::ConfigView) override;
 
   private:
     std::unique_ptr<ITrtModule> model_;

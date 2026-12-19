@@ -1,0 +1,28 @@
+{
+  "name": "persimmon-8b-base",
+  "hf_id": "adept/persimmon-8b-base",
+  "hf_revision": "94dc4e0bb7eeb26ec521eb3f78c36c91f6fe866b",
+  "trust_remote_code": false,
+  "family": "persimmon",
+  "task": "text_continuation",
+  "bundle": "persimmon-8b-base.bundle",
+  "precision": "bf16",
+  "max_sequence_length": 256,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "persimmon-8b-base-capital",
+      "premerge": true,
+      "input_fixture": "capital.txt",
+      "max_new_tokens": 2,
+      "expected_answer": "Paris"
+    },
+    {
+      "name": "persimmon-8b-base-gas-giant",
+      "premerge": true,
+      "input_fixture": "gas_giant.txt",
+      "max_new_tokens": 2,
+      "expected_answer": "Jupiter"
+    }
+  ]
+}

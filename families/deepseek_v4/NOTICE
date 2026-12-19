@@ -1,0 +1,38 @@
+DeepSeek-V4 tokenizer split patterns (`families/deepseek_v4/model.py`,
+`families/deepseek_v4/runtime/tokenizer.cpp`), tokenizer test fixture strings
+(`families/deepseek_v4/tests/test_tokenizer_assets.py`,
+`families/deepseek_v4/tests/test_graph_parity.py`), and the adapted
+configuration test fixture (`families/deepseek_v4/tests/test_config.py`) are
+derived from the DeepSeek-V4-Flash-0731 checkpoint:
+https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731/tree/7872f01b1d1fe23eabc4c98b48bffcef5a386062
+
+Those materials are provided by DeepSeek under the MIT License reproduced below:
+
+MIT License
+
+Copyright (c) 2023 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+The `mix_seed` helper in `families/deepseek_v4/runtime/sampler.cpp` uses the
+SplitMix64 mixing function by Sebastiano Vigna (2015), dedicated to the public
+domain under CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/).
+Source reference: https://prng.di.unimi.it/splitmix64.c

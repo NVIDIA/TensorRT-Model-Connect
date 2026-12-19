@@ -1,0 +1,25 @@
+{
+  "name": "mochi-1-preview",
+  "hf_id": "mojealterego/mochi-1-preview",
+  "hf_revision": "3e72b96c1186271c7e5d2c362f5e78e6828bdf5d",
+  "bundle": "mochi-1-preview.bundle",
+  "family": "mochi",
+  "task": "text_to_video",
+  "precision": "bf16",
+  "image_height": 320,
+  "image_width": 560,
+  "video_num_frames": 25,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "mochi-1-preview-bf16",
+      "premerge": true,
+      "prompt": "Close-up of a chameleon's eye, with its scaly skin changing color. Ultra high resolution 4k.",
+      "negative_prompt": "",
+      "seed": 42,
+      "num_steps": 40,
+      "guidance_scale": 4.5,
+      "fps": 30
+    }
+  ]
+}

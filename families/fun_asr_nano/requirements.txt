@@ -1,0 +1,4 @@
+numpy>=1.26
+safetensors>=0.6
+ml_dtypes>=0.5
+transformers==5.19.0

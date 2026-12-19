@@ -13,7 +13,32 @@ Implementing a reranker requires its checkpoint's scoring head, query/document
 tokenization and official-reference validation. Loading an encoder backbone
 from a sequence-classification checkpoint does not provide those behaviors.
 
+## Unigram score precision
+
+Vocabulary scores, unknown-token penalties and accumulated path scores use
+double precision, matching the reference tokenizer. Rounding these values to
+float can select different token IDs when competing paths have close scores.
+Exact ties retain the existing strict winner comparison.
+
+Configured `Prepend` normalizers execute in order, independently of Metaspace
+prefix insertion. Metaspace `split=false` keeps transformed pieces together;
+an earlier configured WhitespaceSplit still separates words.
+
+Rebuild the family runtime after this change. Host score elements grow from
+32 to 64 bits; process memory and latency have not been measured. This does
+not qualify checkpoint inference, model quality or performance.
+
 ## Runtime input capacity
+
+`facebook/data2vec-text-base` uses this family's absolute-position, post-norm
+encoder through the `encoding` Task only, returning its final CLS features.
+The original unprefixed `pytorch_model.bin` requires PyTorch 2.10 or newer.
+Install it separately before building a bundle from the original checkpoint.
+The equivalent safetensors checkpoint does not require PyTorch for weight loading.
+The validated B200 profile uses FP32, up to 64 tokens, and one input per batch.
+The pinned E2E cases cover
+plain and Unicode text and check cosine similarity and absolute error against
+`Data2VecTextModel`.
 
 A fixed-sequence bundle accepts at most the number of token IDs declared by its
 `input_ids` engine binding. The limit includes tokenizer-added special tokens.

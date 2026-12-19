@@ -17,6 +17,7 @@ using namespace trtmc::internal;
 std::atomic<int> boxes_batch_calls{0}, boxes_single_calls{0}, boxes_batch_items{0};
 
 class PerceptionModel final : public IModel,
+                              public IImageMaskExemplarToSemanticSegmentation,
                               public IImageToSemanticSegmentation,
                               public IImagePointsToMasks,
                               public IImageBoxToMasks,
@@ -25,6 +26,8 @@ class PerceptionModel final : public IModel,
                               public IImageTextToInstanceMasks,
                               public IImageBoxExemplarsToInstanceMasks,
                               public IStereoImagesToDisparity,
+                              public IImagesToKeypointMatches,
+                              public IImageToRelativeDepth,
                               public IImageToMetricGeometry,
                               public IImageTextToBoxes,
                               public IBatchImageTextToBoxes,
@@ -43,6 +46,7 @@ class PerceptionModel final : public IModel,
             return {bind<IPoseHypothesesCropsToRefinedPoses>(
                 *this, fields_for(IPoseHypothesesCropsToRefinedPoses::kTask))};
         return {
+            bind<IImageMaskExemplarToSemanticSegmentation>(*this),
             bind<IImageToSemanticSegmentation>(*this,
                                                fields_for(IImageToSemanticSegmentation::kTask)),
             bind<IImagePointsToMasks>(*this, fields_for(IImagePointsToMasks::kTask)),
@@ -53,6 +57,8 @@ class PerceptionModel final : public IModel,
             bind<IImageBoxExemplarsToInstanceMasks>(
                 *this, fields_for(IImageBoxExemplarsToInstanceMasks::kTask)),
             bind<IStereoImagesToDisparity>(*this, fields_for(IStereoImagesToDisparity::kTask)),
+            bind<IImagesToKeypointMatches>(*this, fields_for(IImagesToKeypointMatches::kTask)),
+            bind<IImageToRelativeDepth>(*this),
             bind<IImageToMetricGeometry>(*this, fields_for(IImageToMetricGeometry::kTask)),
             bind<IImageTextToBoxes>(*this, fields_for(IImageTextToBoxes::kTask)),
             bind<IImageTextToPoints>(*this, fields_for(IImageTextToPoints::kTask)),
@@ -87,6 +93,22 @@ class PerceptionModel final : public IModel,
             return declared;
         }
         return {};
+    }
+    void validate_request(const ImageMaskExemplarToSemanticSegmentationRequest& request,
+                          ConfigView) const override {
+        if (request.exemplar_image.width > 3)
+            throw std::invalid_argument("fixture rejects exemplar image profile");
+    }
+    SemanticSegmentationResult run(const ImageMaskExemplarToSemanticSegmentationRequest& request,
+                                   ConfigView) override {
+        SemanticSegmentationResult result;
+        result.height = request.image.height;
+        result.width = request.image.width;
+        const auto area = static_cast<std::size_t>(result.height) * result.width;
+        const auto sample = request.exemplar_labels[1];
+        result.labels.assign(area, sample);
+        result.class_ids = {sample};
+        return result;
     }
     SemanticSegmentationResult run(const ImageToSemanticSegmentationRequest& request,
                                    ConfigView config) override {
@@ -242,11 +264,45 @@ class PerceptionModel final : public IModel,
             result.boxes.clear();
         return result;
     }
+    RelativeDepthResult run(const ImageToRelativeDepthRequest& request, ConfigView) override {
+        const auto& image = request.image;
+        FloatMatrix scores{{}, image.height, image.width};
+        // Vary the benchmark primary's map so its final receipt identifies the exact call.
+        const auto first =
+            first_pixel(image) + (mode_ == IImageToRelativeDepth::kTask ? ++depth_calls_ : 0);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(image.height) * image.width; ++i)
+            scores.values.push_back(first - static_cast<float>(i));
+        if (mode_ == "misaligned_depth")
+            std::swap(scores.rows, scores.columns);
+        if (mode_ == "nonfinite_depth")
+            scores.values[0] = std::numeric_limits<float>::quiet_NaN();
+        if (mode_ == "truncated_depth")
+            scores.values.pop_back();
+        return {std::move(scores)};
+    }
     DisparityResult run(const StereoImagesToDisparityRequest& request, ConfigView config) override {
         (void)options(IStereoImagesToDisparity::kTask, config);
         const auto area = static_cast<std::size_t>(request.left.height) * request.left.width;
         return {{std::vector<float>(area, first_pixel(request.left) - first_pixel(request.right)),
                  request.left.height, request.left.width}};
+    }
+    KeypointMatchesResult run(const ImagesToKeypointMatchesRequest& request,
+                              ConfigView config) override {
+        (void)options(IImagesToKeypointMatches::kTask, config);
+        const float first = first_pixel(request.first);
+        const float second = first_pixel(request.second);
+        if (first == 0)
+            return {};
+        KeypointMatch match{{1.5F, 1.0F}, {4.0F, 3.0F}, 1, 2, first + second};
+        if (first == 1.0F) {
+            match.second_index = 3;
+            match.score = 0.5F;
+        }
+        if (first == 0.75F)
+            match.score = std::numeric_limits<float>::quiet_NaN();
+        if (first == 0.25F)
+            match.second.x = static_cast<float>(request.second.width);
+        return {{match}, 2, 3};
     }
     MetricGeometryResult run(const ImageToMetricGeometryRequest& request,
                              ConfigView config) override {
@@ -434,6 +490,7 @@ class PerceptionModel final : public IModel,
         }
         return out;
     }
+    unsigned depth_calls_{0};
     std::string mode_;
 };
 // Old-path protocol fixture, independent of the SDK implementation above.
@@ -480,6 +537,35 @@ class ExistingPreprocessed final : public trtmc::IPoseHypothesisRefinement {
             throw std::invalid_argument("old preprocessed crops changed shape");
     }
 };
+class MattingFixture final : public IModel, public IImageTrimapToAlpha {
+  public:
+    explicit MattingFixture(std::string mode) : mode_(std::move(mode)) {}
+    const char* task() const noexcept override { return mode_.c_str(); }
+    std::vector<TaskInstance> task_bindings() override {
+        return {bind<IImageTrimapToAlpha>(*this)};
+    }
+    void validate_request(const ImageTrimapToAlphaRequest&, ConfigView config) const override {
+        validate_config({}, config);
+        if (mode_ == "matting_reject_profile")
+            throw std::invalid_argument("fixture rejects image profile");
+    }
+    AlphaMatteResult run(const ImageTrimapToAlphaRequest& input, ConfigView config) override {
+        validate_request(input, config);
+        AlphaMatteResult result;
+        result.alpha.rows = input.image.height;
+        result.alpha.columns = input.image.width;
+        for (const auto state : input.trimap.states)
+            result.alpha.values.push_back(state == 1 ? 0.375F : state / 2.0F);
+        if (mode_ == "matting_bad_shape")
+            ++result.alpha.rows;
+        if (mode_ == "matting_bad_value")
+            result.alpha.values[0] = 2;
+        return result;
+    }
+
+  private:
+    std::string mode_;
+};
 } // namespace
 extern "C" int trtmc_test_boxes_batch_calls() {
     return boxes_batch_calls.load();
@@ -491,6 +577,8 @@ extern "C" int trtmc_test_boxes_batch_items() {
     return boxes_batch_items.load();
 }
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task.rfind("matting_", 0) == 0)
+        return new MattingFixture(context.reader.info().task);
     if (context.reader.info().task == trtmc::IPoseHypothesisRefinement::kTask)
         return new ExistingPreprocessed;
     return new PerceptionModel(context.reader.info().task);

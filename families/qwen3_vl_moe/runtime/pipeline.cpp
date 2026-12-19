@@ -319,13 +319,17 @@ Qwen3VlMoeKvCache* eligible_vl_prefill_cache(ITrtModule* prefill, Qwen3VlMoeInfe
                                              int32_t sequence_length, int32_t feature_dim) {
     if (prefill == nullptr)
         return nullptr;
-    if (sequence_length <= 0 || feature_dim <= 0 || config.num_layers <= 0)
+    // One-row prompts, and chunk limits that could leave a one-row chunk, use
+    // the decode engine.
+    if (sequence_length < 2 || feature_dim <= 0 || config.num_layers <= 0 ||
+        (config.prefill_max_length > 0 && config.prefill_max_length < 3))
         return nullptr;
     if (!prefill->has_input("input_embed"))
         return nullptr;
-    if (config.prefill_max_length > 0 && sequence_length > config.prefill_max_length)
+    auto* cache = dynamic_cast<Qwen3VlMoeKvCache*>(state);
+    if (cache == nullptr || cache->position() + sequence_length > cache->max_length())
         return nullptr;
-    return dynamic_cast<Qwen3VlMoeKvCache*>(state);
+    return cache;
 }
 
 bool valid_vl_features(const std::vector<float>& image_features, int32_t num_features,
@@ -337,34 +341,43 @@ bool valid_vl_features(const std::vector<float>& image_features, int32_t num_fea
     return image_features.size() >= required;
 }
 
+// Rows [start, start + count) of one prefill chunk.
+struct PrefillChunk {
+    int32_t start{0};
+    int32_t count{0};
+};
+
 void add_vl_prefill_base_inputs(TensorMap& inputs, Qwen3VlMoeInferenceState& state,
                                 const std::vector<int32_t>& input_ids,
-                                VlSequenceEmbeddingInputs& embedding_inputs, int32_t feature_dim) {
-    const auto sequence_length = static_cast<int32_t>(input_ids.size());
+                                VlSequenceEmbeddingInputs& embedding_inputs, int32_t feature_dim,
+                                PrefillChunk chunk) {
+    const auto row = static_cast<std::size_t>(chunk.start);
     inputs["token_id"] =
-        Tensor{const_cast<int32_t*>(input_ids.data()), {sequence_length}, DType::kInt32};
-    state.prepare_step(inputs, sequence_length);
-    inputs["input_embed"] = Tensor{
-        embedding_inputs.input_embed.data(), {sequence_length, feature_dim}, DType::kFloat32};
+        Tensor{const_cast<int32_t*>(input_ids.data()) + row, {chunk.count}, DType::kInt32};
+    state.prepare_step(inputs, chunk.count);
+    inputs["input_embed"] = Tensor{embedding_inputs.input_embed.data() + row * feature_dim,
+                                   {chunk.count, feature_dim},
+                                   DType::kFloat32};
     inputs["use_input_embed"] =
-        Tensor{embedding_inputs.use_input_embed.data(), {sequence_length, 1}, DType::kFloat32};
+        Tensor{embedding_inputs.use_input_embed.data() + row, {chunk.count, 1}, DType::kFloat32};
 }
 
 bool add_vl_prefill_deepstack_inputs(ITrtModule& prefill, TensorMap& inputs,
                                      VlSequenceEmbeddingInputs& embedding_inputs,
-                                     int32_t sequence_length, int32_t feature_dim) {
+                                     int32_t feature_dim, PrefillChunk chunk) {
     if (!prefill.has_input("deepstack_active"))
         return true;
+    const auto row = static_cast<std::size_t>(chunk.start);
     inputs["deepstack_active"] =
-        Tensor{embedding_inputs.deepstack_active.data(), {sequence_length, 1}, DType::kFloat32};
+        Tensor{embedding_inputs.deepstack_active.data() + row, {chunk.count, 1}, DType::kFloat32};
     for (std::size_t level = 0;; ++level) {
         const auto name = "deepstack_embed_" + std::to_string(level);
         if (!prefill.has_input(name))
             break;
         if (level >= embedding_inputs.deepstack_embed.size())
             return false;
-        inputs[name] = Tensor{embedding_inputs.deepstack_embed[level].data(),
-                              {sequence_length, feature_dim},
+        inputs[name] = Tensor{embedding_inputs.deepstack_embed[level].data() + row * feature_dim,
+                              {chunk.count, feature_dim},
                               DType::kFloat32};
     }
     return true;
@@ -569,22 +582,32 @@ std::pair<int32_t, int32_t> resolve_merged_grid(const Qwen3VlMoePreprocessedImag
 }
 
 bool add_mrope_prefill_input(ITrtModule& prefill, const std::vector<int32_t>& input_ids,
-                             const Qwen3VlMoeMropePositions* mrope, int32_t sequence_length,
+                             const Qwen3VlMoeMropePositions* mrope, PrefillChunk chunk,
                              std::vector<int32_t>& positions, TensorMap& inputs) {
     if (!prefill.has_input("mrope_position_ids"))
         return true;
     if (mrope == nullptr || mrope->token_positions.size() != input_ids.size())
         return false;
-    positions.resize(static_cast<std::size_t>(3 * sequence_length));
-    for (int32_t token_index = 0; token_index < sequence_length; ++token_index) {
+    positions.resize(static_cast<std::size_t>(3 * chunk.count));
+    for (int32_t token_index = 0; token_index < chunk.count; ++token_index) {
         for (int32_t axis = 0; axis < 3; ++axis) {
-            positions[static_cast<std::size_t>(axis * sequence_length + token_index)] =
-                mrope->token_positions[static_cast<std::size_t>(token_index)]
+            positions[static_cast<std::size_t>(axis * chunk.count + token_index)] =
+                mrope->token_positions[static_cast<std::size_t>(chunk.start + token_index)]
                                       [static_cast<std::size_t>(axis)];
         }
     }
-    inputs["mrope_position_ids"] = Tensor{positions.data(), {3, sequence_length}, DType::kInt32};
+    inputs["mrope_position_ids"] = Tensor{positions.data(), {3, chunk.count}, DType::kInt32};
     return true;
+}
+
+// Text-only prompts use the same position on all three MRoPE axes.
+Qwen3VlMoeMropePositions text_mrope_positions(std::size_t sequence_length) {
+    Qwen3VlMoeMropePositions mrope;
+    mrope.token_positions.resize(sequence_length);
+    for (std::size_t index = 0; index < sequence_length; ++index)
+        mrope.token_positions[index].fill(static_cast<int32_t>(index));
+    mrope.next_position = static_cast<int32_t>(sequence_length);
+    return mrope;
 }
 
 } // namespace
@@ -689,11 +712,14 @@ std::vector<int32_t> Qwen3VlMoePipeline::generate_from_ids(const std::vector<int
     reset_generation_context(static_cast<int32_t>(input_ids.size()));
 
     std::vector<float> logits;
-
-    for (std::size_t i = 0; i + 1 < input_ids.size(); ++i)
-        run_text_step(input_ids[i], logits);
-
-    run_text_step(input_ids.back(), logits);
+    const auto mrope = text_mrope_positions(input_ids.size());
+    const int32_t embed_dim = prefill_ && prefill_->has_input("input_embed")
+                                  ? resolve_input_embed_dim(*prefill_, config_.vision_output_dim)
+                                  : 0;
+    if (!run_vl_prefill_batched(input_ids, {}, {}, 0, embed_dim, &mrope, logits)) {
+        for (const auto token : input_ids)
+            run_text_step(token, logits);
+    }
 
     std::vector<int32_t> output = input_ids;
     const int32_t vocab_size = static_cast<int32_t>(logits.size());
@@ -764,29 +790,52 @@ bool Qwen3VlMoePipeline::run_vl_prefill_batched(
         return false;
     if (!valid_vl_features(image_features, num_features, feature_dim))
         return false;
+    if (prefill_->has_input("mrope_position_ids") &&
+        (mrope == nullptr || mrope->token_positions.size() != input_ids.size()))
+        return false;
 
     kv_cache->bind_cache_inputs(*prefill_);
     auto embedding_inputs =
         build_vl_sequence_embedding_inputs(input_ids, config_.image_token_id, image_features,
                                            deepstack_features, num_features, feature_dim);
+    // Text rows and images without DeepStack outputs feed zero DeepStack rows,
+    // as the one-token path does.
+    for (std::size_t level = embedding_inputs.deepstack_embed.size();
+         prefill_->has_input("deepstack_embed_" + std::to_string(level)); ++level) {
+        embedding_inputs.deepstack_embed.emplace_back(
+            static_cast<std::size_t>(sq) * static_cast<std::size_t>(feature_dim), 0.0F);
+    }
 
-    TensorMap inputs;
-    add_vl_prefill_base_inputs(inputs, *state_, input_ids, embedding_inputs, feature_dim);
+    // Prompts longer than the prefill profile run as consecutive chunks; each
+    // chunk attends to the cache rows written by the chunks before it. The
+    // prefill engine takes at least two rows, so no chunk is left with one.
+    const int32_t rows = config_.prefill_max_length > 0 ? config_.prefill_max_length : sq;
     std::vector<int32_t> mrope_positions;
-    if (!add_mrope_prefill_input(*prefill_, input_ids, mrope, sq, mrope_positions, inputs))
-        return false;
-    if (!add_vl_prefill_deepstack_inputs(*prefill_, inputs, embedding_inputs, sq, feature_dim))
-        return false;
-
-    auto outputs = prefill_->forward(inputs);
-    if (!copy_last_prefill_logits(outputs, config_.vocab_size, logits))
-        return false;
-
     std::vector<const void*> present_k;
     std::vector<const void*> present_v;
-    if (!gather_vl_prefill_kv_pointers(*prefill_, config_, present_k, present_v))
-        return false;
-    kv_cache->write_prefill_kv(present_k, present_v, sq);
+    for (int32_t start = 0; start < sq;) {
+        int32_t count = std::min(rows, sq - start);
+        if (sq - start - count == 1)
+            --count;
+        const PrefillChunk chunk{start, count};
+        start += count;
+        TensorMap inputs;
+        add_vl_prefill_base_inputs(inputs, *state_, input_ids, embedding_inputs, feature_dim,
+                                   chunk);
+        if (!add_mrope_prefill_input(*prefill_, input_ids, mrope, chunk, mrope_positions, inputs))
+            throw std::runtime_error("Qwen3VlMoePipeline: invalid prefill MRoPE positions");
+        if (!add_vl_prefill_deepstack_inputs(*prefill_, inputs, embedding_inputs, feature_dim,
+                                             chunk))
+            throw std::runtime_error("Qwen3VlMoePipeline: invalid prefill DeepStack inputs");
+
+        auto outputs = prefill_->forward(inputs);
+        if (chunk.start + chunk.count == sq &&
+            !copy_last_prefill_logits(outputs, config_.vocab_size, logits))
+            throw std::runtime_error("Qwen3VlMoePipeline: prefill returned no logits");
+        if (!gather_vl_prefill_kv_pointers(*prefill_, config_, present_k, present_v))
+            throw std::runtime_error("Qwen3VlMoePipeline: prefill returned no present K/V");
+        kv_cache->append_prefill_kv(present_k, present_v, chunk.count);
+    }
     return true;
 }
 

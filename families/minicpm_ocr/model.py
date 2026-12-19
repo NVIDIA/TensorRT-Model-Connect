@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .checkpoint import Checkpoint, load_config
-from .decoder import build_decoder_engine
+from .decoder import build_decoder_engine, dynamic_decoder_max_chunk
 from .checkpoint_contract import tokenizer_bytes
 from .vision import build_vision_engine
 
@@ -90,8 +90,11 @@ def build(request, writer) -> None:
         raise ValueError(f"{FAMILY} runs on one GPU without tensor or context parallelism")
     if request.max_batch_size != 1:
         raise ValueError(f"{FAMILY} supports max_batch_size 1 only")
-    if request.quantization is not None:
-        raise ValueError(f"{FAMILY} does not support quantization")
+    quantization = str(request.quantization or "none").lower()
+    if quantization not in {"none", "fp8"}:
+        raise ValueError(f"{FAMILY} quantization must be none or fp8, not {request.quantization!r}")
+    if quantization != "none" and precision != "fp16":
+        raise ValueError(f"{FAMILY} builds FP8 quantization with fp16 precision only")
     if request.fp32_layers:
         raise ValueError(f"{FAMILY} does not support fp32_layers")
     if request.image_height is not None or request.image_width is not None:
@@ -100,6 +103,8 @@ def build(request, writer) -> None:
         raise ValueError(f"{FAMILY} does not support video input")
     if request.mtp_seq_len is not None:
         raise ValueError(f"{FAMILY} has no multi-token prediction head")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("minicpm_ocr does not support max_prefill_tokens")
     if request.graph_transform is not None:
         raise ValueError(f"{FAMILY} does not support graph transforms")
 
@@ -112,13 +117,23 @@ def build(request, writer) -> None:
     tokenizer = tokenizer_bytes(model_dir)
     checkpoint = Checkpoint(model_dir)
     verbose = bool(request.verbose)
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        norm = checkpoint.tensor("model.language_model.norm.weight", (config.text.hidden_size,))
+        quant = decoder_quantization(config.text, norm, quantization)
 
     writer.set_header(family="minicpm_ocr", task=request.task, backend=request.backend)
     writer.add_bytes("vision.plan", build_vision_engine(checkpoint, config, precision, MAX_PIECE_PATCHES, verbose))
-    writer.add_bytes("decoder.plan", build_decoder_engine(checkpoint, config, precision, capacity, verbose))
+    max_chunk = dynamic_decoder_max_chunk(config, capacity)
+    writer.add_bytes(
+        "decoder.plan",
+        build_decoder_engine(checkpoint, config, precision, capacity, verbose, max_chunk=max_chunk, quant=quant),
+    )
     text = config.text
     key_dim = text.linear_key_heads * text.linear_key_dim
-    writer.add_json("runtime.json", {
+    runtime_metadata = {
         "schema_version": 1,
         "precision": precision,
         "hidden_size": text.hidden_size,
@@ -137,5 +152,13 @@ def build(request, writer) -> None:
         "default_max_new_tokens": min(DEFAULT_MAX_NEW_TOKENS, capacity),
         "image": image,
         "tokens": _TOKENS,
-    })
+    }
+    if max_chunk is not None:
+        runtime_metadata.update({
+            "decoder_mode": "dual_profile",
+            "num_kv_heads": text.num_kv_heads,
+            "head_dim": text.head_dim,
+            "max_prefill_chunk": max_chunk,
+        })
+    writer.add_json("runtime.json", runtime_metadata)
     writer.add_bytes("tokenizer.json", tokenizer)

@@ -188,23 +188,34 @@ def _read_audio(path: str) -> tuple[np.ndarray, int]:
     return soundfile.read(path, dtype="float32", always_2d=False)
 
 
+def _iter_request_paths(node: Any) -> Any:
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            if isinstance(key, str) and (key.endswith("_path") or key.endswith("_paths")):
+                for path in value if isinstance(value, list) else [value]:
+                    if isinstance(path, str):
+                        yield path
+            else:
+                yield from _iter_request_paths(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_request_paths(item)
+
+
 def preload_inputs(request: Mapping[str, Any]) -> None:
     """Read and decode the request's image and audio files, and read its other input files, ahead of the
     timed call."""
     _DECODED.clear()
-    for key, value in request.items():
-        if not (key.endswith("_path") or key.endswith("_paths")):
+    for path in _iter_request_paths(request):
+        if not Path(path).is_file():
             continue
-        for path in value if isinstance(value, list) else [value]:
-            if not isinstance(path, str) or not Path(path).is_file():
-                continue
-            suffix = Path(path).suffix.lower()
-            if suffix in IMAGE_SUFFIXES:
-                _DECODED[("image", path)] = _read_image(path)
-            elif suffix in AUDIO_SUFFIXES:
-                _DECODED[("audio", path)] = _read_audio(path)
-            else:
-                _DECODED[("bytes", path)] = Path(path).read_bytes()
+        suffix = Path(path).suffix.lower()
+        if suffix in IMAGE_SUFFIXES:
+            _DECODED[("image", path)] = _read_image(path)
+        elif suffix in AUDIO_SUFFIXES:
+            _DECODED[("audio", path)] = _read_audio(path)
+        else:
+            _DECODED[("bytes", path)] = Path(path).read_bytes()
 
 
 def release_inputs() -> None:

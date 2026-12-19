@@ -24,6 +24,7 @@ class FeaturesFixture final : public IModel,
                               public ITitleBodyToEmbedding,
                               public IMaskedTextToTokenScores,
                               public ITextPairToPretrainingRelationScores,
+                              public ITextRegionFeaturesToPretrainingScores,
                               public ITextToReplacedTokenScores,
                               public ITextPredictionPositionsToTokenScores,
                               public IImageToTokenFeatures,
@@ -71,6 +72,8 @@ class FeaturesFixture final : public IModel,
             bind<IMaskedTextToTokenScores>(*this, fields_for(IMaskedTextToTokenScores::kTask)),
             bind<ITextPairToPretrainingRelationScores>(
                 *this, fields_for(ITextPairToPretrainingRelationScores::kTask)),
+            bind<ITextRegionFeaturesToPretrainingScores>(
+                *this, fields_for(ITextRegionFeaturesToPretrainingScores::kTask)),
             bind<ITextToReplacedTokenScores>(*this, fields_for(ITextToReplacedTokenScores::kTask)),
             bind<ITextPredictionPositionsToTokenScores>(
                 *this, fields_for(ITextPredictionPositionsToTokenScores::kTask)),
@@ -221,6 +224,31 @@ class FeaturesFixture final : public IModel,
         if (request.first.empty() || request.second.empty())
             throw std::invalid_argument("fixture requires pair");
         return {{0.25F, 0.75F}, {"next", "not_next"}, ScoreKind::Probability, "fixture.relation"};
+    }
+    RegionPretrainingScoresResult run(const TextRegionFeaturesToPretrainingScoresRequest& request,
+                                      ConfigView) override {
+        if (request.token_ids.size() != 2 || request.region_features.rows != 1 ||
+            request.region_features.columns != 2 || request.text_attention_mask.size() != 2 ||
+            request.region_attention_mask.size() != 1 || request.text_segment_ids.size() != 2 ||
+            request.region_segment_ids.size() != 1 ||
+            (!request.alignment.empty() &&
+             (request.alignment_columns != 2 || request.alignment.size() != 2)))
+            throw std::invalid_argument("unexpected pretraining fixture dimensions");
+        const auto features = request.region_features.values;
+        const auto text_state =
+            10 * request.text_attention_mask[0] + request.text_attention_mask[1];
+        const auto segments = request.text_segment_ids[1] + request.region_segment_ids[0];
+        return {{{static_cast<float>(request.token_ids[1]), static_cast<float>(text_state),
+                  features[0], features[1],
+                  request.alignment.empty() ? 0.0F : static_cast<float>(request.alignment[0]),
+                  request.alignment.empty() ? 0.0F : static_cast<float>(request.alignment[1])},
+                 3,
+                 2},
+                {{static_cast<float>(-segments + request.region_attention_mask[0]),
+                  features[0] + features[1] + 1},
+                 {"related", "unrelated"},
+                 ScoreKind::Logit,
+                 "fixture.multimodal_relation"}};
     }
     ReplacedTokenScoresResult run(const TextToReplacedTokenScoresRequest&,
                                   ConfigView config) override {
@@ -667,6 +695,45 @@ class SpectralFeaturesFixture final : public IModel, public ISpectrogramToFrameF
     std::string mode_;
 };
 
+class LayoutTokensFixture final : public IModel, public IDocumentTokensToTokenAndPooledFeatures {
+  public:
+    explicit LayoutTokensFixture(std::string mode) : mode_(std::move(mode)) {}
+    const char* task() const noexcept override { return mode_.c_str(); }
+    std::vector<TaskInstance> task_bindings() override {
+        return {bind<IDocumentTokensToTokenAndPooledFeatures>(*this)};
+    }
+    DocumentTokenAndPooledFeaturesResult
+    run(const DocumentTokensToTokenAndPooledFeaturesRequest& request, ConfigView) override {
+        DocumentTokenAndPooledFeaturesResult result;
+        auto& rows = result.token_features;
+        rows.rows = request.token_ids.size();
+        rows.columns = 4;
+        for (size_t i = 0; i < rows.rows; ++i) {
+            rows.values.push_back(static_cast<float>(request.token_ids[i]));
+            rows.values.push_back(request.boxes.values[4 * i]);
+            rows.values.push_back(request.attention_mask.empty()
+                                      ? 1.0F
+                                      : static_cast<float>(request.attention_mask[i]));
+            rows.values.push_back(request.token_type_ids.empty()
+                                      ? 0.0F
+                                      : static_cast<float>(request.token_type_ids[i]));
+        }
+        result.pooled_features = {1.5F, -2.0F};
+        if (mode_ == "layout_tokens_wrong_rows")
+            ++rows.rows;
+        if (mode_ == "layout_tokens_wrong_shape")
+            ++rows.columns;
+        if (mode_ == "layout_tokens_empty_pool")
+            result.pooled_features.clear();
+        if (mode_ == "layout_tokens_nonfinite")
+            result.pooled_features[0] = std::numeric_limits<float>::quiet_NaN();
+        return result;
+    }
+
+  private:
+    std::string mode_;
+};
+
 class DocumentFeaturesFixture final : public IModel, public IDocumentWordsToTokenFeatures {
   public:
     explicit DocumentFeaturesFixture(std::string mode) : mode_(std::move(mode)) {}
@@ -707,11 +774,71 @@ class DocumentFeaturesFixture final : public IModel, public IDocumentWordsToToke
     std::string mode_;
 };
 
+class EntityRelationFixture final : public IModel, public ITextEntityPairToRelationScores {
+  public:
+    explicit EntityRelationFixture(std::string mode) : mode_(std::move(mode)) {}
+    const char* task() const noexcept override { return mode_.c_str(); }
+    std::vector<TaskInstance> task_bindings() override {
+        return {bind<ITextEntityPairToRelationScores>(*this)};
+    }
+    LabelScoresResult run(const TextEntityPairToRelationScoresRequest& input,
+                          ConfigView config) override {
+        validate_config({}, config);
+        LabelScoresResult result;
+        result.scores = {-1,
+                         2,
+                         static_cast<float>(input.subject.begin),
+                         static_cast<float>(input.subject.end),
+                         static_cast<float>(input.object.begin),
+                         static_cast<float>(input.object.end)};
+        result.labels = {"unrelated",   "knows",        "subject_begin",
+                         "subject_end", "object_begin", "object_end"};
+        result.kind = ScoreKind::Logit;
+        if (mode_ == "entity_bad_labels")
+            result.labels.clear();
+        return result;
+    }
+
+  private:
+    std::string mode_;
+};
+
 class MissingFixture final : public IModel {
   public:
     const char* task() const noexcept override { return "missing"; }
     std::vector<TaskInstance> task_bindings() override { return {}; }
 };
+class VideoRelevanceFixture final : public IModel, public ITextVideoToRelevance {
+  public:
+    explicit VideoRelevanceFixture(std::string mode) : mode_(std::move(mode)) {}
+    const char* task() const noexcept override { return mode_.c_str(); }
+    std::vector<TaskInstance> task_bindings() override {
+        return {bind<ITextVideoToRelevance>(*this)};
+    }
+    std::vector<float> run(const TextVideoToRelevanceRequest& input, ConfigView config) override {
+        validate_config({}, config);
+        const auto& video = input.video;
+        if (video.frames.size() != 2 || video.timestamps_seconds.size() != 2 ||
+            video.timestamps_seconds[0] != 2 || video.timestamps_seconds[1] != 2.5 ||
+            video.frames[0].format != ImageFormat::Float32 ||
+            video.frames[1].format != ImageFormat::Float32 ||
+            static_cast<const float*>(video.frames[0].data)[0] != 0.25F)
+            throw std::runtime_error("fixture did not receive the expected ordered clip");
+        const float offset = static_cast<const float*>(video.frames[1].data)[0];
+        std::vector<float> scores;
+        for (const auto candidate : input.candidates)
+            scores.push_back(static_cast<float>(candidate.size()) + offset);
+        if (mode_ == "relevance_video_short")
+            scores.pop_back();
+        if (mode_ == "relevance_video_nan")
+            scores.back() = std::numeric_limits<float>::quiet_NaN();
+        return scores;
+    }
+
+  private:
+    std::string mode_;
+};
+
 class VideoFeaturesFixture final : public IModel, public IVideoToTokenFeatures {
   public:
     explicit VideoFeaturesFixture(std::string mode) : mode_(std::move(mode)) {}
@@ -772,10 +899,18 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     if (context.reader.info().task.rfind("spectral_", 0) == 0)
         return new SpectralFeaturesFixture(context.reader.info().task);
 
+    if (context.reader.info().task.rfind("layout_tokens", 0) == 0 ||
+        context.reader.info().task == IDocumentTokensToTokenAndPooledFeatures::kTask)
+        return new LayoutTokensFixture(context.reader.info().task);
     if (context.reader.info().task.rfind("document_", 0) == 0)
         return new DocumentFeaturesFixture(context.reader.info().task);
+
+    if (context.reader.info().task.rfind("entity_", 0) == 0)
+        return new EntityRelationFixture(context.reader.info().task);
     if (context.reader.info().task == "missing")
         return new MissingFixture;
+    if (context.reader.info().task.rfind("relevance_video", 0) == 0)
+        return new VideoRelevanceFixture(context.reader.info().task);
     if (context.reader.info().task.rfind("video_", 0) == 0)
         return new VideoFeaturesFixture(context.reader.info().task);
     return new FeaturesFixture(context.reader.info().task);

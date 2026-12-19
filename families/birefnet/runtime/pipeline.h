@@ -6,8 +6,9 @@
 #pragma once
 
 #include "families/birefnet/runtime/image_preprocess_seam.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/perception.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <memory>
 
@@ -18,11 +19,19 @@ struct BiRefNetRuntimeConfig {
     float mask_threshold{0.5F};
 };
 
-class BiRefNetSegmentationPipeline final : public ISegmentation {
+class BiRefNetSegmentationPipeline final : public internal::IModel,
+                                           public internal::IImageToSemanticSegmentation {
   public:
     BiRefNetSegmentationPipeline(std::unique_ptr<ITrtModule> model, BiRefNetRuntimeConfig config);
 
-    SegmentResult segment(const float* pixels, std::int32_t height, std::int32_t width) override;
+    const char* task() const noexcept override {
+        return internal::IImageToSemanticSegmentation::kTask.data();
+    }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::IImageToSemanticSegmentation>(*this)};
+    }
+    internal::SemanticSegmentationResult run(const internal::ImageToSemanticSegmentationRequest&,
+                                             internal::ConfigView) override;
 
   private:
     std::unique_ptr<ITrtModule> model_;

@@ -1,0 +1,11 @@
+{
+  "optional": [
+    {
+      "command": "transcribe-batch",
+      "shared": true,
+      "title": "Transcribe a batch",
+      "args": "--input first.wav --input second.wav",
+      "note": "Supply one WAV file per --input. Canary can process more than one recording in a request."
+    }
+  ]
+}

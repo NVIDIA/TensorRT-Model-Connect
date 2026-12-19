@@ -32,6 +32,11 @@ int main() {
                                  "<|im_start|>assistant\n";
     check(trtmc::lfm2_apply_chat_template("chatml", "Who are you?") == expected,
           "renders exact official single-user template");
+    const auto thinking =
+        trtmc::lfm2_detect_chat_template_format(source + "<|im_start|>assistant\\n<think>");
+    check(thinking == "chatml_thinking", "detects the LFM2.5 always-thinking provider template");
+    check(trtmc::lfm2_apply_chat_template(thinking, "Who are you?") == expected + "<think>",
+          "retains the provider thinking prefix for single-user chat");
     check(expected.find("system") == std::string::npos, "does not inject a system prompt");
     check(trtmc::lfm2_apply_chat_template("", "raw") == "raw", "leaves raw prompts unchanged");
     return failures;

@@ -78,23 +78,34 @@ void validate_target(const nlohmann::json& target) {
 /// Own extracted engine/checkpoint files until after the Edge runtime is destroyed.
 class Artifacts {
   public:
-    explicit Artifacts(const BundleReader& bundle, const nlohmann::json& marker) {
+    explicit Artifacts(const BundleReader& bundle, const nlohmann::json& marker)
+        : embedded_(marker.value("build_flow", std::string("checkpoint-direct")) == "onnx") {
         std::set<std::string> names;
         for (const auto& entry : marker.at("artifacts")) {
             const auto name = entry.get<std::string>();
             if (!safe_artifact_path(name) || !names.insert(name).second ||
-                !bundle.find_section(name))
+                !bundle.find_section(name) ||
+                (embedded_ && name.rfind("edge_llm/checkpoint/", 0) == 0))
                 throw std::runtime_error("Invalid Cosmos3-Edge Edge artifact: " + name);
         }
-        for (const auto* required :
+        auto require = [&](const char* name) {
+            if (!names.count(name) || bundle.find_section(name)->length == 0)
+                throw std::runtime_error(
+                    std::string("Required Cosmos3-Edge Edge artifact missing: ") + name);
+        };
+        for (const auto* name :
              {"edge_llm/engine/visual/visual.engine", "edge_llm/engine/visual/config.json",
               "edge_llm/engine/llm.engine", "edge_llm/engine/config.json",
               "edge_llm/engine/tokenizer.json", "edge_llm/engine/tokenizer_config.json",
-              "edge_llm/engine/chat_template.jinja", "edge_llm/checkpoint/config.json",
-              "edge_llm/checkpoint/model.safetensors.index.json"})
-            if (!names.count(required) || bundle.find_section(required)->length == 0)
-                throw std::runtime_error(
-                    std::string("Required Cosmos3-Edge Edge artifact missing: ") + required);
+              "edge_llm/engine/chat_template.jinja"})
+            require(name);
+        if (embedded_) {
+            require("edge_llm/engine/embedding.safetensors");
+            require("edge_llm/engine/visual/preprocessor_config.json");
+        } else {
+            require("edge_llm/checkpoint/config.json");
+            require("edge_llm/checkpoint/model.safetensors.index.json");
+        }
         std::string pattern =
             (fs::temp_directory_path() / "trtmc-cosmos3_edge-edge-XXXXXX").string();
         if (!mkdtemp(pattern.data()))
@@ -119,13 +130,16 @@ class Artifacts {
     Artifacts(const Artifacts&) = delete;
     Artifacts& operator=(const Artifacts&) = delete;
     std::string engine() const { return (root_ / "edge_llm/engine").string(); }
-    std::string checkpoint() const { return (root_ / "edge_llm/checkpoint").string(); }
+    std::string checkpoint() const {
+        return embedded_ ? std::string{} : (root_ / "edge_llm/checkpoint").string();
+    }
 
   private:
     void cleanup() noexcept {
         std::error_code ignored;
         fs::remove_all(root_, ignored);
     }
+    bool embedded_;
     fs::path root_;
 };
 
@@ -297,14 +311,7 @@ class EdgeTask final : public ITextGeneration,
 ITask* create(const BundleReader& bundle) {
     const auto bytes = bundle.read_section("edge_llm.json");
     const auto marker = nlohmann::json::parse(bytes.begin(), bytes.end());
-    const auto& revision = marker.at("edge_revision");
-#ifdef TRTMC_COSMOS3_EDGE_012
-    const bool compatible =
-        marker.at("edge_release") == "0.12.0" && (revision.is_null() || revision == kRevision);
-#else
-    const bool compatible = revision == kRevision;
-#endif
-    if (marker.at("version") != 1 || !compatible ||
+    if (marker.at("version") != 1 || !accepts_marker(marker) ||
         marker.at("max_sequence_length").get<int>() <= 1 ||
         marker.at("max_input_length").get<int>() <= 0 ||
         marker.at("max_input_length").get<int>() > marker.at("max_sequence_length").get<int>() ||

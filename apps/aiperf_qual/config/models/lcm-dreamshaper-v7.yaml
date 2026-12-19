@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Explicit controls matching the LCM runtime contract (cfg_scale is unsupported by LCM; null drops it).
+request: {num_steps: 4, guidance_scale: 8.0, cfg_scale: null, height: 512, width: 512}
+
+reference:
+  adapter: families/lcm/reference/adapter.py
+  latent_adapter: families/lcm/reference/adapter.py

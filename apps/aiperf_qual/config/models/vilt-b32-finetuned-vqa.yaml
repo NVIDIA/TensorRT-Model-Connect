@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/vilt/reference/adapter.py  # ViltForQuestionAnswering (3129-class VQA head, no .generate)
+
+# ViLT VQA classifies into a fixed 3,129-answer vocabulary with a 40-token prompt limit and rejects
+# generation configs: validate exact-answer conversion parity on 50 seeded COCO images.
+absolute: [vqa_parity]
+benchmarks:
+  vqa_parity:
+    suite: vqa-parity
+    metric: text_parity
+    gate: {max_distance: 0.0}
+    suite_definition:
+      suite: vilt-coco-vqa-50
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 50}
+      fields: {image: image_path}
+      request: {prompt: "What is in this image?"}
+performance:
+  suite: {from_benchmark: vqa-parity}

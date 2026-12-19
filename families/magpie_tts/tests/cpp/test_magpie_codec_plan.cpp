@@ -39,6 +39,19 @@ void test_codec_plan_computes_sizes_and_valid_samples() {
     check(plan.valid_samples == 4096, "codec plan valid samples");
 }
 
+void test_stream_releases_held_samples_at_chunk_boundaries() {
+    using trtmc::magpie_stream_ready_samples;
+    check(magpie_stream_ready_samples(1, false) == 0 &&
+              magpie_stream_ready_samples(1, true) == 1024,
+          "single-frame final flush");
+    check(magpie_stream_ready_samples(4, false) == 0 &&
+              magpie_stream_ready_samples(5, false) == 1024,
+          "small chunks wait for future codec context");
+    check(magpie_stream_ready_samples(32, false) == 28 * 1024 &&
+              magpie_stream_ready_samples(32, true) == 32 * 1024,
+          "final flush releases four held frames even without a new decoder step");
+}
+
 void test_codec_input_transposes_and_sanitizes_codes() {
     const auto plan = trtmc::make_magpie_codec_plan(3, 2, 4);
     const std::vector<int32_t> codes = {
@@ -56,6 +69,7 @@ void test_codec_input_transposes_and_sanitizes_codes() {
 int main() {
     test_codec_plan_computes_sizes_and_valid_samples();
     test_codec_input_transposes_and_sanitizes_codes();
+    test_stream_releases_held_samples_at_chunk_boundaries();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " magpie codec plan test(s) failed\n";

@@ -171,6 +171,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("siglip does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("siglip does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("siglip does not support max_prefill_tokens")
 
     # fp32 only. Measured on this checkpoint against the reference, a
     # correct fp32 engine is 2.1e-07 off on the embeddings and an all-fp16

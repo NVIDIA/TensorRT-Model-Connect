@@ -93,6 +93,13 @@ if(TRTMC_EDGELLM_ONNX)
     endforeach()
   endforeach()
 endif()
+# Only a specially built source SDK supports null-weight plans at load time.
+# Record what the exported runtime actually implements, not the caller's intent.
+get_target_property(_edge_defines TensorRTEdgeLLM::Core INTERFACE_COMPILE_DEFINITIONS)
+set(_can_refit false)
+if("ENABLE_EXPERIMENTAL_WEIGHTLESS" IN_LIST _edge_defines)
+  set(_can_refit true)
+endif()
 set(_receipt "${CMAKE_CURRENT_BINARY_DIR}/edgellm-sdk/edge-llm.json")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/edgellm-sdk")
 file(WRITE "${_receipt}" "{
@@ -104,6 +111,7 @@ file(WRITE "${_receipt}" "{
   \"cuda_version\": \"${CUDAToolkit_VERSION_MAJOR}.${CUDAToolkit_VERSION_MINOR}\",
   \"tensorrt_version\": \"${_edge_trt_version}\",
   \"all_native_kernels\": ${_all},
+  \"weightless_refit\": ${_can_refit},
   \"onnx\": ${_onnx},
   \"onnx_builder\": \"${CMAKE_INSTALL_BINDIR}/llm_build\",
   \"visual_builder\": \"${CMAKE_INSTALL_BINDIR}/visual_build\",

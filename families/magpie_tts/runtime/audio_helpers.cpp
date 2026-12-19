@@ -5,38 +5,65 @@
 
 #include "audio_helpers.h"
 
+#include <cmath>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
 namespace trtmc {
 
+std::int32_t magpie_runtime_integer(const nlohmann::json& document, const char* name) {
+    const auto& value = document.at(name);
+    if (!value.is_number_integer() ||
+        (value.is_number_unsigned()
+             ? value.get<std::uint64_t>() > INT32_MAX
+             : value.get<std::int64_t>() < INT32_MIN || value.get<std::int64_t>() > INT32_MAX))
+        throw std::runtime_error(std::string("invalid signed Magpie runtime integer: ") + name);
+    return value.get<std::int32_t>();
+}
+
 MagpieTTSConfig build_magpie_config(const std::string& json) {
     const auto document = nlohmann::json::parse(json);
     MagpieTTSConfig magpie_cfg;
-    magpie_cfg.sample_rate = document.at("sample_rate").get<int32_t>();
-    magpie_cfg.hidden_size = document.at("hidden_size").get<int32_t>();
-    magpie_cfg.num_codebooks = document.at("num_codebooks").get<int32_t>();
-    magpie_cfg.codebook_size = document.at("codebook_size").get<int32_t>();
+    magpie_cfg.sample_rate = magpie_runtime_integer(document, "sample_rate");
+    magpie_cfg.hidden_size = magpie_runtime_integer(document, "hidden_size");
+    magpie_cfg.num_codebooks = magpie_runtime_integer(document, "num_codebooks");
+    magpie_cfg.codebook_size = magpie_runtime_integer(document, "codebook_size");
     magpie_cfg.frames_per_second = document.at("frames_per_second").get<float>();
-    magpie_cfg.num_speakers = document.at("num_speakers").get<int32_t>();
-    magpie_cfg.encoder_layers = document.at("encoder_layers").get<int32_t>();
-    magpie_cfg.decoder_layers = document.at("decoder_layers").get<int32_t>();
-    magpie_cfg.text_vocab_size = document.at("text_vocab_size").get<int32_t>();
-    magpie_cfg.max_source_positions = document.at("max_source_positions").get<int32_t>();
-    magpie_cfg.xa_n_heads = document.at("xa_n_heads").get<int32_t>();
-    magpie_cfg.xa_d_head = document.at("xa_d_head").get<int32_t>();
+    magpie_cfg.num_speakers = magpie_runtime_integer(document, "num_speakers");
+    magpie_cfg.encoder_layers = magpie_runtime_integer(document, "encoder_layers");
+    magpie_cfg.decoder_layers = magpie_runtime_integer(document, "decoder_layers");
+    magpie_cfg.text_vocab_size = magpie_runtime_integer(document, "text_vocab_size");
+    magpie_cfg.max_source_positions = magpie_runtime_integer(document, "max_source_positions");
+    magpie_cfg.xa_n_heads = magpie_runtime_integer(document, "xa_n_heads");
+    magpie_cfg.xa_d_head = magpie_runtime_integer(document, "xa_d_head");
     magpie_cfg.temperature = document.at("temperature").get<float>();
-    magpie_cfg.top_k = document.at("top_k").get<int32_t>();
+    magpie_cfg.top_k = magpie_runtime_integer(document, "top_k");
     magpie_cfg.greedy = document.at("greedy").get<bool>();
     magpie_cfg.cfg_scale = document.at("cfg_scale").get<float>();
-    magpie_cfg.finished_limit_with_eot = document.at("finished_limit_with_eot").get<int32_t>();
+    magpie_cfg.finished_limit_with_eot =
+        magpie_runtime_integer(document, "finished_limit_with_eot");
     magpie_cfg.enable_finished_limit_stop = document.at("enable_finished_limit_stop").get<bool>();
-    magpie_cfg.seed = document.at("seed").get<int64_t>();
+    const auto& seed = document.at("seed");
+    if (!seed.is_number_integer() ||
+        (seed.is_number_unsigned() && seed.get<uint64_t>() > INT64_MAX))
+        throw std::runtime_error("invalid Magpie bundle seed");
+    magpie_cfg.seed = seed.get<int64_t>();
     if (magpie_cfg.sample_rate <= 0 || magpie_cfg.hidden_size <= 0 ||
         magpie_cfg.num_codebooks <= 0 || magpie_cfg.codebook_size <= 0 ||
         magpie_cfg.encoder_layers <= 0 || magpie_cfg.decoder_layers <= 0 ||
         magpie_cfg.max_source_positions <= 0)
         throw std::runtime_error("Magpie runtime.json does not match its runtime contract");
+    if (magpie_cfg.num_codebooks != 8 || magpie_cfg.codebook_size < 2024 ||
+        magpie_cfg.codebook_size > INT32_MAX / magpie_cfg.num_codebooks ||
+        (!magpie_cfg.greedy && (magpie_cfg.top_k <= 0 || magpie_cfg.temperature <= 0)) ||
+        magpie_cfg.num_speakers < 1 || magpie_cfg.text_vocab_size < 1 ||
+        magpie_cfg.xa_n_heads < 1 || magpie_cfg.xa_d_head < 1 ||
+        magpie_cfg.xa_n_heads > INT32_MAX / magpie_cfg.xa_d_head ||
+        !std::isfinite(magpie_cfg.frames_per_second) || magpie_cfg.frames_per_second <= 0 ||
+        !std::isfinite(magpie_cfg.temperature) || !std::isfinite(magpie_cfg.cfg_scale))
+        throw std::runtime_error(
+            "Magpie bundle has invalid codec, cross-attention or sampling geometry");
     return magpie_cfg;
 }
 

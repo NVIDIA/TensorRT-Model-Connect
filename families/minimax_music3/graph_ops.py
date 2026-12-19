@@ -1312,7 +1312,7 @@ def add_tvm_ffi_kernel(
     import json
 
     registry = trt.get_plugin_registry()
-    creator = registry.get_plugin_creator("TvmFfiKernel", "1", "")
+    creator = registry.get_creator("TvmFfiKernel", "2", "")
     if creator is None:
         raise RuntimeError(
             "TvmFfiKernel plugin not found in TRT registry. "
@@ -1336,7 +1336,7 @@ def add_tvm_ffi_kernel(
                          trt.PluginFieldType.CHAR),
     ]
     fc = trt.PluginFieldCollection(fields)
-    plugin = creator.create_plugin("tvm_ffi_kernel", fc)
+    plugin = creator.create_plugin("tvm_ffi_kernel", fc, trt.TensorRTPhase.BUILD)
 
-    layer = network.add_plugin_v2(inputs, plugin)
+    layer = network.add_plugin_v3(inputs, [], plugin)
     return [layer.get_output(i) for i in range(layer.num_outputs)]

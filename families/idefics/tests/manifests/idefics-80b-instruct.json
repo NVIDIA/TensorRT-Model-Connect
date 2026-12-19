@@ -1,0 +1,29 @@
+{
+  "name": "idefics-80b-instruct",
+  "hf_id": "HuggingFaceM4/idefics-80b-instruct",
+  "hf_revision": "a14d258b1be2a74a3604483de552c33121a98391",
+  "bundle": "idefics-80b-instruct.bundle",
+  "family": "idefics",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "idefics-80b-instruct-ocr",
+      "test_image": "data/stop.png",
+      "prompt": "What word is printed? Answer with just the word.",
+      "max_new_tokens": 8,
+      "premerge": true,
+      "expected_text": "The word printed is \"stop\"."
+    },
+    {
+      "name": "idefics-80b-instruct-color",
+      "test_image": "data/red_circle.png",
+      "prompt": "What color is the circle? Answer with just the color.",
+      "max_new_tokens": 8,
+      "premerge": true,
+      "expected_text": "The color of the circle is red."
+    }
+  ]
+}

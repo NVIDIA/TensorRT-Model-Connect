@@ -85,15 +85,19 @@ from .quantization import (
 from . import graph_ops
 from . import graph_blocks
 from . import deltanet_rows
+from . import native_kernels
 from .parallel import add_all_reduce_sum, broadcast_from_rank0
 from .prepared_quantization import (
     PreparedLinear, load_fp8_kv_scales, load_projection, prepared_format, prepare_fp8_cache,
 )
 
 
-# Prefill engine rows; the chunked delta rule pads its solve to this size.
+# Prefill engine rows; the pure-TRT chunked delta rule pads its solve to this size.
 PREFILL_MAX_TOKENS = deltanet_rows.SOLVE_ROWS
 PREFILL_OPT_TOKENS = 32
+# Dynamic GDN BYOK dual-profile prefill chunk ceiling (unbounded by SOLVE_ROWS).
+DYNAMIC_PREFILL_MAX_TOKENS = 1024
+DYNAMIC_PREFILL_OPT_TOKENS = 512
 
 
 def _projection_matmul(network, dtype):
@@ -168,11 +172,11 @@ def _prepare_runtime_inputs(
         )
 
     def cast_all(tensors):
-        return [tensor if tensor.dtype == trt.fp8 else
+        return [tensor if tensor.dtype in (trt.fp8, work_trt_dtype) else
                 network.add_cast(tensor, work_trt_dtype).get_output(0) for tensor in tensors]
 
     return (
-        network.add_cast(attention_mask, work_trt_dtype).get_output(0),
+        None if attention_mask is None else network.add_cast(attention_mask, work_trt_dtype).get_output(0),
         cast_all(conv_state_inputs),
         # HF keeps the DeltaNet recurrent state in FP32. Never quantize this
         # persistent input before the per-token recurrence.
@@ -539,22 +543,30 @@ class _Qwen35Model:
         export_hidden_state: bool = False,
         feature_layers: tuple[int, ...] = (),
         prefill_rows: int | None = None,
+        dual_profile: bool = False,
+        dynamic_gdn: bool = False,
+        native_kv: bool = False,
     ) -> memoryview:
         """Build hybrid TRT engine with DeltaNet + attention layers.
 
-        ``prefill_rows`` builds the prefill engine of a split bundle instead:
-        ``S`` token rows with one profile ``1..prefill_rows``, DeltaNet as one
-        chunked delta rule and attention over the cache plus the chunk. Its
-        logits come from the last row; present K/V cover all rows and the
-        recurrent outputs hold the state after the last row. Decoding stays on
-        the one-token engine.
+        ``prefill_rows`` builds a dynamic multi-token engine: ``S`` token rows
+        with profile ``1..prefill_rows``. When ``dual_profile=True``, a second
+        profile with ``T=1`` is added for single-row decoding in the same engine.
+        When ``dynamic_gdn=True``, DeltaNet layers use the TVM-FFI BYOK dynamic
+        GDN kernel without the ``PREFILL_MAX_TOKENS`` solve cap. When
+        ``native_kv=True``, attention layers update head-major KV caches in
+        place via ``IKVCacheUpdateLayer`` and read only ``kv_len`` filled rows.
         """
-        if prefill_rows is not None and (media_inputs or export_hidden_state or feature_layers):
-            raise NotImplementedError(
-                "Qwen3.5 prefill engines are text-only without MTP or draft features"
-            )
-        if prefill_rows is not None and not 1 <= prefill_rows <= PREFILL_MAX_TOKENS:
+        if dual_profile and prefill_rows is None:
+            raise ValueError("Qwen3.5 dual_profile requires prefill_rows")
+        if prefill_rows is not None and (export_hidden_state or feature_layers):
+            raise NotImplementedError("Qwen3.5 prefill engines have no MTP or draft features")
+        if prefill_rows is not None and not dynamic_gdn and not 1 <= prefill_rows <= PREFILL_MAX_TOKENS:
             raise ValueError(f"Qwen3.5 prefill_rows must be in 1..{PREFILL_MAX_TOKENS}")
+        if prefill_rows is not None and prefill_rows < 1:
+            raise ValueError("Qwen3.5 prefill_rows must be positive")
+        if native_kv and (media_inputs or weights.get("_fp8_kv_cache", False)):
+            raise ValueError("Qwen3.5 native_kv is not compatible with media attention or FP8 KV cache")
         hidden = config.hidden_size
         vocab = config.vocab_size
         num_layers = config.num_hidden_layers
@@ -619,24 +631,45 @@ class _Qwen35Model:
         # --- Inputs ---
         rows = None if prefill_rows else 1
         row_dim = -1 if prefill_rows else 1
+        max_rows = min(prefill_rows, max_cache_length) if prefill_rows else 1
         token_id = network.add_input("token_id", trt.int32, (row_dim,))
         position_id = network.add_input("position_id", trt.int32, (row_dim,))
-        attention_mask = network.add_input(
-            "attention_mask", trt.float32, (row_dim, -1 if prefill_rows else attention_window)
-        )
+        attention_mask = None
+        cache_write_idx = None
+        kv_len = None
+        if native_kv:
+            cache_write_idx = network.add_input("cache_write_idx", trt.int32, (1,))
+            kv_len = network.add_input("kv_len", trt.int32, (1,))
+        else:
+            attention_mask = network.add_input(
+                "attention_mask", trt.float32, (row_dim, -1 if prefill_rows else attention_window)
+            )
+        profile = None
+        decode_profile = None
         if prefill_rows:
-            max_rows = min(prefill_rows, max_cache_length)
-            opt_rows = min(PREFILL_OPT_TOKENS, max_rows)
+            opt_cap = DYNAMIC_PREFILL_OPT_TOKENS if dynamic_gdn else PREFILL_OPT_TOKENS
+            opt_rows = min(opt_cap, max_rows)
             profile = builder.create_optimization_profile()
             for name in ("token_id", "position_id"):
                 profile.set_shape(name, (1,), (opt_rows,), (max_rows,))
-            profile.set_shape(
-                "attention_mask",
-                (1, max_cache_length + 1),
-                (opt_rows, max_cache_length + opt_rows),
-                (max_rows, max_cache_length + max_rows),
-            )
-            trt_config.add_optimization_profile(profile)
+            if not native_kv:
+                profile.set_shape(
+                    "attention_mask",
+                    (1, max_cache_length + 1),
+                    (opt_rows, max_cache_length + opt_rows),
+                    (max_rows, max_cache_length + max_rows),
+                )
+            if dual_profile:
+                decode_profile = builder.create_optimization_profile()
+                for name in ("token_id", "position_id"):
+                    decode_profile.set_shape(name, (1,), (1,), (1,))
+                if not native_kv:
+                    decode_profile.set_shape(
+                        "attention_mask",
+                        (1, max_cache_length + 1),
+                        (1, max_cache_length + 1),
+                        (1, max_cache_length + 1),
+                    )
 
         # DeltaNet state inputs (conv + ssm per DeltaNet layer)
         conv_state_inputs = []
@@ -658,16 +691,21 @@ class _Qwen35Model:
         # Attention KV cache inputs
         cache_k_inputs = []
         cache_v_inputs = []
+        cache_shape = (
+            (1, num_kv_heads, max_cache_length, head_dim)
+            if native_kv
+            else (max_cache_length, kv_attention_size)
+        )
         for ai in range(num_attn):
             ck = network.add_input(
                 graph_ops.layer_tensor_name("cache_k", ai),
                 cache_trt_dtype,
-                (max_cache_length, kv_attention_size),
+                cache_shape,
             )
             cv = network.add_input(
                 graph_ops.layer_tensor_name("cache_v", ai),
                 cache_trt_dtype,
-                (max_cache_length, kv_attention_size),
+                cache_shape,
             )
             cache_k_inputs.append(ck)
             cache_v_inputs.append(cv)
@@ -726,7 +764,27 @@ class _Qwen35Model:
         )
 
         rotary_position = position_id
-        if media_inputs:
+        if media_inputs and prefill_rows:
+            from .vision import add_mrope_prompt_rows
+            offsets = network.add_input("rotary_position_offsets", trt.int32, (-1, 3))
+            profile.set_shape("rotary_position_offsets", (1, 3), (opt_rows, 3), (max_rows, 3))
+            if decode_profile is not None:
+                decode_profile.set_shape("rotary_position_offsets", (1, 3), (1, 3), (1, 3))
+            column = network.add_shuffle(position_id)
+            column.reshape_dims = (-1, 1)
+            coordinates = network.add_elementwise(
+                column.get_output(0), offsets, trt.ElementWiseOperation.SUM).get_output(0)
+            text = config.raw.get("text_config", config.raw)
+            rope = text.get("rope_parameters") or text.get("rope_scaling") or {}
+            cos_half_tensor, sin_half_tensor = add_mrope_prompt_rows(
+                network, cos_half_tensor, sin_half_tensor, coordinates,
+                rope, rotary_embedding_dim // 2, work_np_dtype,
+            )
+            # Row i of the per-row tables belongs to row i: positions relative to the first row.
+            first = network.add_slice(position_id, (0,), (1,), (1,)).get_output(0)
+            rotary_position = network.add_elementwise(
+                position_id, first, trt.ElementWiseOperation.SUB).get_output(0)
+        elif media_inputs:
             from .vision import add_mrope_rows
             offsets = network.add_input("rotary_position_offsets", trt.int32, (3,))
             coordinates = network.add_elementwise(position_id, offsets, trt.ElementWiseOperation.SUM).get_output(0)
@@ -742,10 +800,20 @@ class _Qwen35Model:
         gather = network.add_gather(embedding_table, token_id, 0)
         hidden_state = gather.get_output(0)
         if media_inputs:
-            visual = network.add_input("visual_embedding", work_trt_dtype, (1, hidden))
-            selector = network.add_input("use_visual_embedding", trt.int32, (1, 1))
+            visual = network.add_input("visual_embedding", work_trt_dtype, (row_dim, hidden))
+            selector = network.add_input("use_visual_embedding", trt.int32, (row_dim, 1))
+            if prefill_rows:
+                profile.set_shape("visual_embedding", (1, hidden), (opt_rows, hidden), (max_rows, hidden))
+                profile.set_shape("use_visual_embedding", (1, 1), (opt_rows, 1), (max_rows, 1))
+                if decode_profile is not None:
+                    decode_profile.set_shape("visual_embedding", (1, hidden), (1, hidden), (1, hidden))
+                    decode_profile.set_shape("use_visual_embedding", (1, 1), (1, 1), (1, 1))
             use_visual = network.add_cast(selector, trt.bool).get_output(0)
             hidden_state = network.add_select(use_visual, visual, hidden_state).get_output(0)
+        if profile is not None:
+            trt_config.add_optimization_profile(profile)
+        if decode_profile is not None:
+            trt_config.add_optimization_profile(decode_profile)
         hidden_state = broadcast_from_rank0(network, hidden_state, weights)
 
         if debug_layer_outputs:
@@ -793,6 +861,8 @@ class _Qwen35Model:
                     dtype=layer_np_dtype,
                     quant_ctx=quant_ctx,
                     sequence_length=rows,
+                    dynamic_gdn=dynamic_gdn,
+                    max_gdn_tokens=max_rows,
                 )
                 hidden_state = result["hidden"]
                 present_conv_outputs.append(result["present_conv"])
@@ -803,11 +873,13 @@ class _Qwen35Model:
                 result = _add_full_attention_layer(
                     network=network,
                     hidden=layer_cast(hidden_state),
-                    cache_k=(cache_k_inputs[attn_counter] if cache_trt_dtype == trt.fp8 else
+                    cache_k=(cache_k_inputs[attn_counter] if (cache_trt_dtype == trt.fp8 or native_kv) else
                              layer_cast(cache_k_inputs[attn_counter])),
-                    cache_v=(cache_v_inputs[attn_counter] if cache_trt_dtype == trt.fp8 else
+                    cache_v=(cache_v_inputs[attn_counter] if (cache_trt_dtype == trt.fp8 or native_kv) else
                              layer_cast(cache_v_inputs[attn_counter])),
-                    attention_mask=layer_cast(attention_mask),
+                    attention_mask=None if native_kv else layer_cast(attention_mask),
+                    cache_write_idx=cache_write_idx,
+                    kv_len=kv_len,
                     position_id=rotary_position,
                     media_attention=media_inputs,
                     cos_half_tensor=layer_cast(cos_half_tensor),
@@ -905,12 +977,16 @@ class _Qwen35Model:
         for ai in range(num_attn):
             pk = present_k_outputs[ai]
             pv = present_v_outputs[ai]
-            if pk.dtype != cache_trt_dtype:
-                pk = network.add_cast(pk, cache_trt_dtype).get_output(0)
-            if pv.dtype != cache_trt_dtype:
-                pv = network.add_cast(pv, cache_trt_dtype).get_output(0)
-            pk.name = graph_ops.layer_tensor_name("present_k", ai)
-            pv.name = graph_ops.layer_tensor_name("present_v", ai)
+            if native_kv:
+                pk.name = graph_ops.layer_tensor_name("cache_k_out", ai)
+                pv.name = graph_ops.layer_tensor_name("cache_v_out", ai)
+            else:
+                if pk.dtype != cache_trt_dtype:
+                    pk = network.add_cast(pk, cache_trt_dtype).get_output(0)
+                if pv.dtype != cache_trt_dtype:
+                    pv = network.add_cast(pv, cache_trt_dtype).get_output(0)
+                pk.name = graph_ops.layer_tensor_name("present_k", ai)
+                pv.name = graph_ops.layer_tensor_name("present_v", ai)
             network.mark_output(pk)
             network.mark_output(pv)
 
@@ -1637,6 +1713,8 @@ def _add_deltanet_layer(
     dtype: np.dtype = np.float32,
     quant_ctx: Qwen35QuantContext | None = None,
     sequence_length: int | None = 1,
+    dynamic_gdn: bool = False,
+    max_gdn_tokens: int = 1,
 ) -> dict[str, trt.ITensor]:
     """Add one Gated DeltaNet layer over one row, or ``S`` rows when ``sequence_length`` is None.
 
@@ -1671,93 +1749,131 @@ def _add_deltanet_layer(
         network, normed, hidden_size, num_heads, weights, f"{prefix}.deltanet_a_proj", dtype=dtype, quant_ctx=quant_ctx
     )
 
-    # Beta projection (b): [1, hidden] -> [1, num_heads]
+    # Beta projection (b): [T, hidden] -> [T, num_heads]
     b_raw = _projection(
         network, normed, hidden_size, num_heads, weights, f"{prefix}.deltanet_b_proj", dtype=dtype, quant_ctx=quant_ctx
     )
 
-    mixer = _add_deltanet_mixer_rows if sequence_length is None else _add_deltanet_mixer_step
-    mixer_output, present_conv, present_ssm = mixer(
-        network,
-        qkv=qkv,
-        a_raw=a_raw,
-        b_raw=b_raw,
-        conv_state_in=conv_state_in,
-        ssm_state_in=ssm_state_in,
-        weights=weights,
-        prefix=prefix,
-        d_inner=d_inner,
-        d_conv=d_conv,
-        conv_dim=conv_dim,
-        num_heads=num_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=head_dim,
-        dtype=dtype,
-    )
-
-    # ===== 10. Gated RMSNorm per-head: weight * norm(output) * silu(z) =====
-    # The reference recurrent kernel returns the attention output in the model
-    # storage dtype before Qwen3_5RMSNormGated casts it back to FP32.
-    recurrent_output = mixer_output
-    rows = 1 if sequence_length is not None else -1
-    head_shape = (num_heads, head_dim) if sequence_length is not None else (-1, num_heads, head_dim)
-    if recurrent_output.dtype != hidden.dtype:
-        recurrent_output = network.add_cast(recurrent_output, hidden.dtype).get_output(0)
-
-    # HF norm operates per head_v_dim: reshape to [num_heads, head_dim], norm, reshape back
-    deltanet_norm_w = weights[f"{prefix}.deltanet_norm"]
-    # Use same eps as HF Qwen3_5RMSNormGated (config.rms_norm_eps = 1e-6)
-    eps_small = graph_ops.add_constant(
-        network, (1, 1), np.array([1e-6], dtype=np.float32), dtype=np.float32
-    )
-
-    # Reshape output and z to [num_heads, head_dim] for per-head norm
-    output_heads = network.add_shuffle(recurrent_output)
-    output_heads.reshape_dims = head_shape
-    norm_input = output_heads.get_output(0)
-    norm_output_dtype = norm_input.dtype
-    if dtype != np.float32:
-        norm_input = network.add_cast(norm_input, trt.float32).get_output(0)
-
-    # Per-head RMSNorm: norm each head independently
-    sq = network.add_elementwise(norm_input, norm_input, trt.ElementWiseOperation.PROD)
-    head_axis = len(head_shape) - 1
-    mean = network.add_reduce(
-        sq.get_output(0), trt.ReduceOperation.AVG, 1 << head_axis, keep_dims=True
-    )
-    if head_axis == 2:
-        eps_small = network.add_shuffle(eps_small)
-        eps_small.reshape_dims = (1, 1, 1)
-        eps_small = eps_small.get_output(0)
-    denom_in = network.add_elementwise(mean.get_output(0), eps_small, trt.ElementWiseOperation.SUM)
-    sqrt_l = network.add_unary(denom_in.get_output(0), trt.UnaryOperation.SQRT)
-    recip = network.add_unary(sqrt_l.get_output(0), trt.UnaryOperation.RECIP)
-    normalized = network.add_elementwise(
-        norm_input, recip.get_output(0), trt.ElementWiseOperation.PROD
-    )
-
-    # Reshape back and apply weight
-    norm_flat = network.add_shuffle(normalized.get_output(0))
-    norm_flat.reshape_dims = (rows, d_inner)
-    gamma_t = graph_ops.add_constant(network, (1, d_inner), deltanet_norm_w, dtype=np.float32)
-    normed_output = network.add_elementwise(
-        norm_flat.get_output(0), gamma_t, trt.ElementWiseOperation.PROD
-    )
-    normed_output_tensor = normed_output.get_output(0)
-    if normed_output_tensor.dtype != norm_output_dtype:
-        normed_output_tensor = network.add_cast(normed_output_tensor, norm_output_dtype).get_output(
-            0
+    if dynamic_gdn:
+        conv_w = graph_ops.add_constant(
+            network, (conv_dim, d_conv), weights[f"{prefix}.conv1d_weight"], dtype=dtype
+        )
+        conv_bias = graph_ops.add_constant(
+            network, (conv_dim,), weights[f"{prefix}.conv1d_bias"], dtype=dtype
+        )
+        a_const = graph_ops.add_constant(
+            network, (num_heads,), weights[f"{prefix}.A"], dtype=np.float32
+        )
+        dt_bias = graph_ops.add_constant(
+            network, (num_heads,), weights[f"{prefix}.dt_bias"], dtype=np.float32
+        )
+        norm_w = graph_ops.add_constant(
+            network, (d_inner,), weights[f"{prefix}.deltanet_norm"], dtype=np.float32
+        )
+        gated_out, present_conv, present_ssm = native_kernels.add_gdn_forward(
+            network,
+            qkv=qkv,
+            z=z,
+            a_raw=a_raw,
+            b_raw=b_raw,
+            conv_state_in=conv_state_in,
+            conv_w=conv_w,
+            conv_bias=conv_bias,
+            A=a_const,
+            dt_bias=dt_bias,
+            norm_w=norm_w,
+            ssm_state_in=ssm_state_in,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            max_tokens=max_gdn_tokens,
+            gate_type="silu",
+            eps=1e-6,
+        )
+    else:
+        mixer = _add_deltanet_mixer_rows if sequence_length is None else _add_deltanet_mixer_step
+        mixer_output, present_conv, present_ssm = mixer(
+            network,
+            qkv=qkv,
+            a_raw=a_raw,
+            b_raw=b_raw,
+            conv_state_in=conv_state_in,
+            ssm_state_in=ssm_state_in,
+            weights=weights,
+            prefix=prefix,
+            d_inner=d_inner,
+            d_conv=d_conv,
+            conv_dim=conv_dim,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
         )
 
-    # Gate: multiply by silu(z)
-    z_activated = graph_ops.add_activation(network, z, "silu", dtype=dtype)
-    gated = network.add_elementwise(
-        normed_output_tensor, z_activated, trt.ElementWiseOperation.PROD
-    )
+        # ===== 10. Gated RMSNorm per-head: weight * norm(output) * silu(z) =====
+        # The reference recurrent kernel returns the attention output in the model
+        # storage dtype before Qwen3_5RMSNormGated casts it back to FP32.
+        recurrent_output = mixer_output
+        rows = 1 if sequence_length is not None else -1
+        head_shape = (num_heads, head_dim) if sequence_length is not None else (-1, num_heads, head_dim)
+        if recurrent_output.dtype != hidden.dtype:
+            recurrent_output = network.add_cast(recurrent_output, hidden.dtype).get_output(0)
+
+        # HF norm operates per head_v_dim: reshape to [num_heads, head_dim], norm, reshape back
+        deltanet_norm_w = weights[f"{prefix}.deltanet_norm"]
+        # Use same eps as HF Qwen3_5RMSNormGated (config.rms_norm_eps = 1e-6)
+        eps_small = graph_ops.add_constant(
+            network, (1, 1), np.array([1e-6], dtype=np.float32), dtype=np.float32
+        )
+
+        # Reshape output and z to [num_heads, head_dim] for per-head norm
+        output_heads = network.add_shuffle(recurrent_output)
+        output_heads.reshape_dims = head_shape
+        norm_input = output_heads.get_output(0)
+        norm_output_dtype = norm_input.dtype
+        if dtype != np.float32:
+            norm_input = network.add_cast(norm_input, trt.float32).get_output(0)
+
+        # Per-head RMSNorm: norm each head independently
+        sq = network.add_elementwise(norm_input, norm_input, trt.ElementWiseOperation.PROD)
+        head_axis = len(head_shape) - 1
+        mean = network.add_reduce(
+            sq.get_output(0), trt.ReduceOperation.AVG, 1 << head_axis, keep_dims=True
+        )
+        if head_axis == 2:
+            eps_small = network.add_shuffle(eps_small)
+            eps_small.reshape_dims = (1, 1, 1)
+            eps_small = eps_small.get_output(0)
+        denom_in = network.add_elementwise(mean.get_output(0), eps_small, trt.ElementWiseOperation.SUM)
+        sqrt_l = network.add_unary(denom_in.get_output(0), trt.UnaryOperation.SQRT)
+        recip = network.add_unary(sqrt_l.get_output(0), trt.UnaryOperation.RECIP)
+        normalized = network.add_elementwise(
+            norm_input, recip.get_output(0), trt.ElementWiseOperation.PROD
+        )
+
+        # Reshape back and apply weight
+        norm_flat = network.add_shuffle(normalized.get_output(0))
+        norm_flat.reshape_dims = (rows, d_inner)
+        gamma_t = graph_ops.add_constant(network, (1, d_inner), deltanet_norm_w, dtype=np.float32)
+        normed_output = network.add_elementwise(
+            norm_flat.get_output(0), gamma_t, trt.ElementWiseOperation.PROD
+        )
+        normed_output_tensor = normed_output.get_output(0)
+        if normed_output_tensor.dtype != norm_output_dtype:
+            normed_output_tensor = network.add_cast(normed_output_tensor, norm_output_dtype).get_output(
+                0
+            )
+
+        # Gate: multiply by silu(z)
+        z_activated = graph_ops.add_activation(network, z, "silu", dtype=dtype)
+        gated = network.add_elementwise(
+            normed_output_tensor, z_activated, trt.ElementWiseOperation.PROD
+        )
+        gated_out = gated.get_output(0)
 
     # ===== 11. Output projection + residual =====
     out = _projection(
-        network, gated.get_output(0), d_inner, hidden_size, weights, f"{prefix}.deltanet_out_proj", dtype=dtype, quant_ctx=quant_ctx
+        network, gated_out, d_inner, hidden_size, weights, f"{prefix}.deltanet_out_proj", dtype=dtype, quant_ctx=quant_ctx
     )
 
     out = add_all_reduce_sum(network, out, weights)
@@ -2069,17 +2185,16 @@ def _add_deltanet_mixer_rows(
     conv_w = graph_ops.add_constant(
         network, (conv_dim, d_conv), weights[f"{prefix}.conv1d_weight"], dtype=dtype
     )
-    conv_columns, present_conv = deltanet_rows.add_short_conv_rows(
+    conv_rows, present_conv = deltanet_rows.add_short_conv_rows(
         network,
-        columns=shuffle(qkv, transpose=(1, 0)),
+        inputs=qkv,
         conv_state=conv_state_in,
         weight=conv_w,
         channels=conv_dim,
         kernel=d_conv,
     )
     conv_out = graph_ops.add_bias_sum(
-        network, shuffle(conv_columns, transpose=(1, 0)), conv_dim,
-        weights[f"{prefix}.conv1d_bias"], dtype=dtype,
+        network, conv_rows, conv_dim, weights[f"{prefix}.conv1d_bias"], dtype=dtype,
     )
     activated = graph_ops.add_activation(network, conv_out, "silu", dtype=dtype)
     rows = deltanet_rows.row_count(network, activated)
@@ -2193,13 +2308,61 @@ def _add_media_attention(network, q, k, v, mask, num_heads, kv_heads, head_dim, 
     return reshape(cast(context, work_dtype), (1, num_heads * head_dim))
 
 
+def _add_media_attention_rows(network, q, k, v, mask, num_heads, kv_heads, head_dim):
+    """Grouped attention of ``S`` media prompt rows over the cache plus their own rows (prefill).
+
+    The arithmetic of :func:`_add_media_attention` (compute-dtype Q pre-scale, FP32 scores and softmax,
+    FP32 context) for the per-row MRoPE tables of a prefill chunk. ``mask`` is ``[S, cache + S]`` and holds
+    the causal prefix of every row.
+    """
+    def reshape(tensor, shape):
+        layer = network.add_shuffle(tensor)
+        layer.reshape_dims = shape
+        return layer.get_output(0)
+
+    def transpose(tensor, order):
+        layer = network.add_shuffle(tensor)
+        layer.first_transpose = order
+        return layer.get_output(0)
+
+    def cast(tensor, dtype):
+        return tensor if tensor.dtype == dtype else network.add_cast(tensor, dtype).get_output(0)
+
+    work_dtype = q.dtype
+    groups = num_heads // kv_heads
+    scale = graph_ops.add_constant(network, (1, 1, 1), np.array([[[head_dim ** -0.5]]], np.float32))
+    queries = network.add_elementwise(reshape(q, (-1, num_heads, head_dim)), cast(scale, work_dtype),
+                                      trt.ElementWiseOperation.PROD).get_output(0)
+    # [S, H, D] -> [kv, g, S, D]; keys/values [W, kv, D] -> [kv, 1, W, D].
+    queries = transpose(reshape(queries, (-1, kv_heads, groups, head_dim)), (1, 2, 0, 3))
+    keys = transpose(reshape(k, (-1, kv_heads, 1, head_dim)), (1, 2, 0, 3))
+    values = transpose(reshape(v, (-1, kv_heads, 1, head_dim)), (1, 2, 0, 3))
+    scores = network.add_matrix_multiply(cast(queries, trt.float32), trt.MatrixOperation.NONE,
+                                         cast(keys, trt.float32), trt.MatrixOperation.TRANSPOSE).get_output(0)
+    # [S, W] -> [1, 1, S, W]: both sizes are runtime dimensions.
+    mask_shape = network.add_concatenation([
+        graph_ops.add_constant(network, (2,), np.ones(2, np.int64), dtype=np.int64),
+        network.add_shape(mask).get_output(0),
+    ]).get_output(0)
+    mask_4d = network.add_shuffle(cast(mask, trt.float32))
+    mask_4d.set_input(1, mask_shape)
+    scores = network.add_elementwise(scores, mask_4d.get_output(0), trt.ElementWiseOperation.SUM).get_output(0)
+    softmax = network.add_softmax(scores)
+    softmax.axes = 1 << 3
+    probabilities = cast(softmax.get_output(0), work_dtype)
+    context = network.add_matrix_multiply(cast(probabilities, trt.float32), trt.MatrixOperation.NONE,
+                                          cast(values, trt.float32), trt.MatrixOperation.NONE).get_output(0)
+    # [kv, g, S, D] -> [S, kv, g, D] -> [S, H * D]
+    return reshape(transpose(cast(context, work_dtype), (2, 0, 1, 3)), (-1, num_heads * head_dim))
+
+
 def _add_full_attention_layer(
     *,
     network: trt.INetworkDefinition,
     hidden: trt.ITensor,
     cache_k: trt.ITensor,
     cache_v: trt.ITensor,
-    attention_mask: trt.ITensor,
+    attention_mask: trt.ITensor | None,
     position_id: trt.ITensor,
     cos_half_tensor: trt.ITensor,
     sin_half_tensor: trt.ITensor,
@@ -2219,6 +2382,8 @@ def _add_full_attention_layer(
     dtype: np.dtype = np.float32,
     quant_ctx: Qwen35QuantContext | None = None,
     sequence_length: int | None = 1,
+    cache_write_idx: trt.ITensor | None = None,
+    kv_len: trt.ITensor | None = None,
 ) -> dict[str, trt.ITensor]:
     """Add one full self-attention layer with output gating.
 
@@ -2233,8 +2398,6 @@ def _add_full_attention_layer(
 
     Returns: {hidden, present_k, present_v}
     """
-    if sequence_length is None and media_attention:
-        raise NotImplementedError("Qwen3.5 media attention runs one row per launch")
     attention_window = max_cache_length + 1
     rows = -1 if sequence_length is None else sequence_length
     kv_rows = None if sequence_length is None else max_cache_length + sequence_length
@@ -2300,44 +2463,65 @@ def _add_full_attention_layer(
         sequence_length=sequence_length,
     )
 
-    # Q stays in compute precision for one-token decoding. K/V are stored
-    # after RoPE, and the current entry uses the same E4M3 grid as the cache.
-    scales = weights.get(f"{prefix}.kv_scales")
-    if scales is not None:
-        present_k, k, cache_k = prepare_fp8_cache(network, k, cache_k, scales[0])
-        present_v, v, cache_v = prepare_fp8_cache(network, v, cache_v, scales[1])
-    else:
-        present_k, present_v = k, v
-
-    # Reshape K, V for concatenation
-    k_reshape = network.add_shuffle(k)
-    k_reshape.reshape_dims = (rows, kv_attention_size)
-    v_reshape = network.add_shuffle(v)
-    v_reshape.reshape_dims = (rows, kv_attention_size)
-
-    # Concatenate with cache
-    all_k = network.add_concatenation([cache_k, k_reshape.get_output(0)])
-    all_k.axis = 0
-    all_v = network.add_concatenation([cache_v, v_reshape.get_output(0)])
-    all_v.axis = 0
-
-    mask_4d = graph_ops.add_2d_mask_to_4d(network, attention_mask)
-    if media_attention:
-        context_flat = _add_media_attention(network, q, all_k.get_output(0), all_v.get_output(0),
-                                            mask_4d, num_heads, num_kv_heads, head_dim, attention_window)
-    else:
-        context_flat = graph_ops.add_attention_from_rows(
+    if cache_write_idx is not None and kv_len is not None:
+        context_flat, present_k, present_v = graph_ops.add_native_kv_attention(
             network,
             q,
-            all_k.get_output(0),
-            all_v.get_output(0),
+            k,
+            v,
+            cache_k,
+            cache_v,
+            cache_write_idx,
+            kv_len,
             num_heads=num_heads,
-            head_dim=head_dim,
             num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
             q_seq=sequence_length,
-            kv_seq=kv_rows,
-            mask=mask_4d,
+            causal=True,
+            tag=prefix,
         )
+    else:
+        # Q stays in compute precision for one-token decoding. K/V are stored
+        # after RoPE, and the current entry uses the same E4M3 grid as the cache.
+        scales = weights.get(f"{prefix}.kv_scales")
+        if scales is not None:
+            present_k, k, cache_k = prepare_fp8_cache(network, k, cache_k, scales[0])
+            present_v, v, cache_v = prepare_fp8_cache(network, v, cache_v, scales[1])
+        else:
+            present_k, present_v = k, v
+
+        # Reshape K, V for concatenation
+        k_reshape = network.add_shuffle(k)
+        k_reshape.reshape_dims = (rows, kv_attention_size)
+        v_reshape = network.add_shuffle(v)
+        v_reshape.reshape_dims = (rows, kv_attention_size)
+
+        # Concatenate with cache
+        all_k = network.add_concatenation([cache_k, k_reshape.get_output(0)])
+        all_k.axis = 0
+        all_v = network.add_concatenation([cache_v, v_reshape.get_output(0)])
+        all_v.axis = 0
+
+        mask_4d = graph_ops.add_2d_mask_to_4d(network, attention_mask)
+        if media_attention and sequence_length is None:
+            context_flat = _add_media_attention_rows(network, q, all_k.get_output(0), all_v.get_output(0),
+                                                     attention_mask, num_heads, num_kv_heads, head_dim)
+        elif media_attention:
+            context_flat = _add_media_attention(network, q, all_k.get_output(0), all_v.get_output(0),
+                                                mask_4d, num_heads, num_kv_heads, head_dim, attention_window)
+        else:
+            context_flat = graph_ops.add_attention_from_rows(
+                network,
+                q,
+                all_k.get_output(0),
+                all_v.get_output(0),
+                num_heads=num_heads,
+                head_dim=head_dim,
+                num_kv_heads=num_kv_heads,
+                q_seq=sequence_length,
+                kv_seq=kv_rows,
+                mask=mask_4d,
+            )
 
     # Gate: applied BEFORE o_proj (HF order)
     gate_attn_w = weights.get(f"{prefix}.w_gate_attn")
@@ -2460,25 +2644,17 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
 _TWO_ENGINE_MEMORY_FRACTION = 0.8
 
 
-def _two_engines_fit(weight_bytes: int, gpu_bytes: int | None) -> bool:
-    """Whether the prefill engine, which carries its own copy of every weight, fits beside the decode engine.
+def _require_two_engines_fit(engine_bytes: int, gpu_bytes: int | None) -> None:
+    """Fail the build when the prefill engine does not fit beside the decode engine.
 
-    Without it, prompts run through the decode engine one token at a time (the bundle stays loadable). An
-    unknown GPU capacity keeps that single-engine layout, which every earlier bundle had.
+    ``engine_bytes`` is the serialized decode engine; the prefill engine carries the same weights. Prompts never
+    fall back to the decode engine one token at a time to save memory. An unknown GPU capacity builds both engines.
     """
-    if gpu_bytes is None:
-        print("Skipping the prefill engine: the GPU memory could not be queried", file=sys.stderr)
-        return False
-    if 2 * weight_bytes <= gpu_bytes * _TWO_ENGINE_MEMORY_FRACTION:
-        return True
-    print(f"Skipping the prefill engine: the decode and prefill engines need about {2 * weight_bytes / 1024**3:.0f} "
-          f"GiB of weights and the GPU has {gpu_bytes / 1024**3:.0f} GiB; prompts run through the decode engine",
-          file=sys.stderr)
-    return False
-
-
-def _host_weight_bytes(weights) -> int:
-    return sum(value.nbytes for value in weights.values() if isinstance(value, np.ndarray))
+    if gpu_bytes is None or 2 * engine_bytes <= gpu_bytes * _TWO_ENGINE_MEMORY_FRACTION:
+        return
+    raise ValueError(
+        f"qwen3_5: the decode and prefill engines need about {2 * engine_bytes / 1024**3:.0f} GiB "
+        f"and the GPU has {gpu_bytes / 1024**3:.0f} GiB; use a GPU with more memory or a smaller checkpoint")
 
 
 def _gpu_memory_bytes() -> int | None:
@@ -2613,14 +2789,24 @@ def _build_native(request: "BuildRequest", writer: "BundleWriter", *, require_mt
         return
     if require_mtp:
         model._load_mtp_weights(readers, weights, config)
-    # Text-only bundles add an engine that prefills the prompt in multi-token chunks.
-    # TensorRT 11.4 cannot lower NVFP4 dynamic activation quantization over a
-    # runtime row count, so NVFP4 bundles keep the token loop.
-    nvfp4 = quantization == "nvfp4" or getattr(quant_ctx, "has_nvfp4_weights", False)
-    split = (not visual and not require_mtp and draft_config is None and not nvfp4
-             and _two_engines_fit(_host_weight_bytes(weights), _gpu_memory_bytes()))
+    # Single-GPU bundles without MTP or a draft use one dual-profile engine
+    # (dynamic GDN BYOK prefill + T=1 decode profile) when TVM-FFI BYOK is
+    # available, avoiding a second copy of the model weights.
+    batched_prefill = not require_mtp and draft_config is None
+    dual_profile = batched_prefill and native_kernels.gdn_kernels_available()
+    split = batched_prefill and not dual_profile
+    layer_types = weights["_layer_types"]
+    fp32_attn = any(
+        0 <= i < len(layer_types) and layer_types[i] == "attention" for i in request.fp32_layers
+    )
+    native_kv = (
+        dual_profile
+        and not visual
+        and not weights.get("_fp8_kv_cache", False)
+        and not fp32_attn
+    )
     # Stage the target before building the other engines; do not retain its serialized bytes.
-    writer.add_bytes("engine.plan", model.build_engine(
+    target = model.build_engine(
         config,
         weights,
         max_sequence_length,
@@ -2631,11 +2817,21 @@ def _build_native(request: "BuildRequest", writer: "BundleWriter", *, require_mt
         quant_ctx=quant_ctx,
         export_hidden_state=require_mtp,
         feature_layers=() if draft_config is None else draft_config.feature_layers,
-    ))
+        prefill_rows=min(DYNAMIC_PREFILL_MAX_TOKENS, max_sequence_length) if dual_profile else None,
+        dual_profile=dual_profile,
+        dynamic_gdn=dual_profile,
+        native_kv=native_kv,
+    )
+    target_bytes = target.nbytes
+    writer.add_bytes("engine.plan", target)
+    del target
     if split:
+        # Measured on the built target rather than estimated from host weights, whose storage differs from the
+        # engine's (FP32 host copies, quantized payloads held outside the weight dict).
+        _require_two_engines_fit(target_bytes, _gpu_memory_bytes())
         writer.add_bytes("prefill.plan", model.build_engine(
             config, weights, max_sequence_length, precision=precision,
-            verbose=bool(request.verbose), quant_ctx=quant_ctx,
+            verbose=bool(request.verbose), quant_ctx=quant_ctx, media_inputs=visual,
             prefill_rows=PREFILL_MAX_TOKENS,
         ))
     if require_mtp:
@@ -2682,7 +2878,10 @@ def _build_native(request: "BuildRequest", writer: "BundleWriter", *, require_mt
             model,
             precision=precision,
             max_cache_length=max_sequence_length,
-            decoder_engine_layout="split" if split else "single",
+            decoder_engine_layout=(
+                "dual_profile" if dual_profile else ("split" if split else "single")
+            ),
+            **({"kv_native": True} if native_kv else {}),
             **({"has_mtp": True, "mtp_num_draft_tokens": 3} if require_mtp else {}),
             **({"kv_cache_quantization": "fp8"} if weights.get("_fp8_kv_cache", False) else {}),
         ),

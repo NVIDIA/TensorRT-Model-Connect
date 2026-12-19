@@ -11,7 +11,9 @@
   "testcases": [
     {
       "name": "smolvlm2-500m-video-instruct-fp16",
-      "premerge": false,
+      "test_image": "data/test_img.jpeg",
+      "prompt": "Can you describe this image?",
+      "premerge": true,
       "reference_precision": "fp32",
       "reference_backend": "hf_transformers",
       "oracle": "teacher_forced_near_tie"

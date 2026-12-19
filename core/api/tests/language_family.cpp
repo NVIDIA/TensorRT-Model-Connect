@@ -74,6 +74,14 @@ class LanguageFixture final : public IModel,
                     *this, fields_for(ITextEncoderDecoderHiddenStates::kTask))};
     }
     trtmc::Span<const ConfigField> fields_for(std::string_view task) const {
+        if (task == IImagesTextToText::kTask && mode_ == "vision_language_generation") {
+            static const ConfigField fixed[] = {
+                {"suffix", ConfigKind::String, ConfigValue{std::string_view{"!"}},
+                 "Synthetic response suffix."},
+                {"fixed_image_height", ConfigKind::I64, std::int64_t{4}, "Required image height."},
+                {"fixed_image_width", ConfigKind::I64, std::int64_t{8}, "Required image width."}};
+            return fixed;
+        }
         if (task.substr(0, 6) == "batch_") {
             static const auto declared = batch_fields();
             return {declared.data(), declared.size()};

@@ -1,0 +1,33 @@
+{
+  "name": "chinese-babylm-nanochat-d22-step10000",
+  "hf_id": "l0ulan/chinese-babylm-nanochat-d22-step10000",
+  "hf_revision": "7945c2a48ea4b4555509616b6942116782ef6295",
+  "bundle": "chinese-nanochat.bundle",
+  "family": "nanochat",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1024,
+  "testcases": [
+    {
+      "name": "nanochat-spring-park",
+      "premerge": true,
+      "prompt": "春天来了，公园里的花",
+      "max_new_tokens": 8
+    },
+    {
+      "name": "nanochat-library",
+      "premerge": true,
+      "prompt": "小明走进图书馆，拿起一本",
+      "max_new_tokens": 8
+    },
+    {
+      "name": "nanochat-context-limit",
+      "premerge": true,
+      "prompt_prefix": "早间天气预报。",
+      "prompt_prefix_repeats": 202,
+      "prompt": "最后一条天气预报说今天有雨，出门要带",
+      "max_new_tokens": 1
+    }
+  ]
+}

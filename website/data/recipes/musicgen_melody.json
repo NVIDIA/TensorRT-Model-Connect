@@ -1,0 +1,36 @@
+{
+  "controls": [
+    {
+      "name": "--max-sequence-length",
+      "type": "tokens",
+      "default": "256",
+      "accepted": "11 through 1,504 inclusive.",
+      "source": "families/musicgen_melody/model.py#L534-L541",
+      "scope": "Build"
+    },
+    {
+      "name": "--precision",
+      "type": "choice",
+      "default": "fp16",
+      "accepted": "FP16 or FP32 on one GPU.",
+      "source": "families/musicgen_melody/model.py#L522-L527",
+      "scope": "Build"
+    },
+    {
+      "name": "--max-batch-size",
+      "type": "integer",
+      "default": "1",
+      "accepted": "Use a single input per request.",
+      "source": "families/musicgen_melody/model.py#L528-L529",
+      "scope": "Build"
+    },
+    {
+      "name": "--quantization",
+      "type": "choice",
+      "default": "none",
+      "accepted": "Use the original weights without quantization.",
+      "source": "families/musicgen_melody/model.py#L530-L531",
+      "scope": "Build"
+    }
+  ]
+}

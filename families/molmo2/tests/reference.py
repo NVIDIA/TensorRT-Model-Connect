@@ -15,6 +15,12 @@ def main():
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--preprocess-only", action="store_true")
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path(__file__).parent / "manifests/molmo2-8b.json",
+        help="manifest whose testcases to run (the reference is always the BF16 model)",
+    )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     os.environ["HF_MODULES_CACHE"] = str(args.output / "hf-modules")
@@ -29,7 +35,7 @@ def main():
     assert transformers.__version__ == "4.57.1", (
         "use tests/requirements.txt in an isolated reference environment"
     )
-    manifest = json.loads((Path(__file__).parent / "manifests/molmo2-8b.json").read_text())
+    manifest = json.loads(args.manifest.read_text())
     processor = AutoProcessor.from_pretrained(
         args.model_dir, trust_remote_code=True, local_files_only=True
     )
@@ -90,6 +96,29 @@ def main():
         results.append(record)
         print(json.dumps(record), flush=True)
     (args.output / "reference.json").write_text(json.dumps(results, indent=2) + "\n")
+    if model is not None:
+        spec = json.loads((Path(__file__).parent / "data/text-continuation-reference.json").read_text())
+        assert (spec["hf_id"], spec["hf_revision"]) == (manifest["hf_id"], manifest["hf_revision"])
+        text_results = []
+        for case in spec["cases"]:
+            prompt = case["prompt"]
+            rendered = processor.apply_chat_template(
+                [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
+                tokenize=False, add_generation_prompt=True,
+            ) if case["chat"] else prompt
+            prefix = processor.tokenizer.encode(rendered, add_special_tokens=False)
+            bos = model.generation_config.bos_token_id
+            if not prefix or prefix[0] != bos:
+                prefix.insert(0, bos)
+            ids = torch.tensor([prefix], dtype=torch.long, device="cuda")
+            with torch.inference_mode():
+                generated = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
+                                           max_new_tokens=spec["max_new_tokens"], do_sample=False, use_cache=True)
+            suffix = generated[0, len(prefix):].tolist()
+            text_results.append({"prompt": prompt, "chat": case["chat"], "prefix": prefix,
+                                 "token_ids": suffix, "text": processor.tokenizer.decode(suffix, skip_special_tokens=True)})
+        (args.output / "text-reference.json").write_text(json.dumps({**spec, "cases": text_results}, indent=2) + "\n")
+
 
 
 if __name__ == "__main__":

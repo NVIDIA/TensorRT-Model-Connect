@@ -1,0 +1,16 @@
+{
+  "illustration": "ocr",
+  "preparation": [
+    {
+      "title": "Cache the tokenizer vocabularies",
+      "syntax": "python -m families.mgp_str.reference.prepare",
+      "note": "Run once from the repository root with network access to cache the pinned GPT-2 and BERT tokenizer files. Build with the same Hugging Face cache.",
+      "source": "families/mgp_str/reference/prepare.py"
+    }
+  ],
+  "run": [
+    "Read a word",
+    "--image word.png --prompt \"\"",
+    "Crop the image to a single word. Leave the text prompt empty."
+  ]
+}

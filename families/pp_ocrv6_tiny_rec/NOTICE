@@ -1,0 +1,8 @@
+TensorRT Model Connect PP-OCRv6 tiny recognition family
+
+This product includes a TensorRT implementation of the PP-OCRv6 tiny recognizer
+architecture. The checkpoint is distributed separately under Apache-2.0.
+
+PaddlePaddle and the Hugging Face team, PP-OCRv6 and PP-LCNetV4
+https://huggingface.co/PaddlePaddle/PP-OCRv6_tiny_rec_safetensors
+https://github.com/huggingface/transformers/tree/main/src/transformers/models/pp_ocrv6_tiny_rec

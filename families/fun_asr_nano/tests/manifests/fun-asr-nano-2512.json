@@ -1,0 +1,19 @@
+{
+  "name": "fun-asr-nano-2512",
+  "hf_id": "FunAudioLLM/Fun-ASR-Nano-2512-hf",
+  "hf_revision": "7ef6cafdc445b5beff0b730cbeb51952c793ca6e",
+  "family": "fun_asr_nano",
+  "task": "transcription",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "bundle": "fun-asr-nano-2512.bundle",
+  "testcases": [{
+    "name": "fun-asr-nano-2512-fp32",
+    "premerge": true,
+    "reference_precision": "fp32",
+    "feature_capacity": 67,
+    "max_new_tokens": 32,
+    "frontend_atol": 0.0005
+  }]
+}

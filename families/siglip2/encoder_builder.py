@@ -15,13 +15,17 @@ import numpy as np
 from . import graph as g
 
 
-def _linear(network, hidden, weights, name, dtype):
-    return g.add_linear(network, hidden, weights[f"{name}.weight"], weights[f"{name}.bias"],
-                        dtype=dtype)
+def build_layers(network, hidden, weights, prefix, cfg, *, dtype=np.float32, quant_ctx=None):
+    """Run ``cfg["num_layers"]`` pre-norm encoder layers over rows ``[seq, width]``.
 
+    ``quant_ctx`` routes the projections it holds scales for through FP8 Q/DQ.
+    """
 
-def build_layers(network, hidden, weights, prefix, cfg, *, dtype=np.float32):
-    """Run ``cfg["num_layers"]`` pre-norm encoder layers over rows ``[seq, width]``."""
+    def _linear(network, hidden, weights, name, dtype):
+        matmul = quant_ctx.matmul(name) if quant_ctx is not None else None
+        return g.add_linear(network, hidden, weights[f"{name}.weight"], weights[f"{name}.bias"],
+                            dtype=dtype, matmul=matmul)
+
     for index in range(cfg["num_layers"]):
         layer = f"{prefix}.encoder.layers.{index}"
 

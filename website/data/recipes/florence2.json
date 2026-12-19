@@ -1,0 +1,8 @@
+{
+  "illustration": "caption",
+  "run": [
+    "Caption an image",
+    "--image picture.jpg --prompt \"<CAPTION>\"",
+    "Keep the required caption token in quotes."
+  ]
+}

@@ -84,55 +84,65 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         const auto cache_count = static_cast<std::size_t>(heads) * length * dim;
         std::vector<std::vector<uint16_t>> keys(layers, std::vector<uint16_t>(cache_count, 0));
         std::vector<std::vector<uint16_t>> values(layers, std::vector<uint16_t>(cache_count, 0));
-        std::vector<uint16_t> hidden(width);
-        std::vector<float> logits;
-        int32_t position = 0;
-        auto step = [&](int32_t token) {
-            if (position >= length)
-                throw std::runtime_error("Kolibri1 exhausted its KV profile");
-            auto embedded =
+        auto embed = [&](int32_t token, uint16_t* hidden) {
+            const auto embedded =
                 embedding_->forward({{"input_ids", tensor(&token, {1}, DType::kInt32)}});
             const auto& initial = output(embedded, "result", width, DType::kFloat16);
-            std::copy_n(static_cast<const uint16_t*>(initial.data), width, hidden.data());
+            std::copy_n(static_cast<const uint16_t*>(initial.data), width, hidden);
+        };
+        auto visit_layers = [&](const auto& visit) {
             for (int32_t i = 0; i < layers; ++i) {
-                TensorMap inputs{
-                    {"hidden", tensor(hidden.data(), {1, width}, DType::kFloat16)},
-                    {"position", tensor(&position, {1}, DType::kInt32)},
-                    {"cache_k", tensor(keys[i].data(), {1, heads, length, dim}, DType::kFloat16)},
-                    {"cache_v",
-                     tensor(values[i].data(), {1, heads, length, dim}, DType::kFloat16)}};
-                std::unique_ptr<ITrtModule> transient;
-                ITrtModule* layer = nullptr;
                 if (static_cast<std::size_t>(i) < layers_.size()) {
-                    layer = layers_[i].get();
-                } else {
-                    const auto& plan = streamed_plans_.at(i - layers_.size());
-                    transient = backend_.create_module(plan.data(), plan.size(), {});
-                    if (!transient || !transient->ok())
-                        throw std::runtime_error("Kolibri1 streamed engine failed to load");
-                    layer = transient.get();
+                    visit(*layers_[i], i);
+                    continue;
                 }
-                const auto predicted = layer->forward(inputs);
-                const auto& result = output(predicted, "result", width, DType::kFloat16);
-                const auto& key = output(predicted, "present_k", cache_count, DType::kFloat16);
-                const auto& value = output(predicted, "present_v", cache_count, DType::kFloat16);
-                std::copy_n(static_cast<const uint16_t*>(result.data), width, hidden.data());
-                std::copy_n(static_cast<const uint16_t*>(key.data), cache_count, keys[i].data());
-                std::copy_n(static_cast<const uint16_t*>(value.data), cache_count,
-                            values[i].data());
+                const auto& plan = streamed_plans_.at(i - layers_.size());
+                auto transient = backend_.create_module(plan.data(), plan.size(), {});
+                if (!transient || !transient->ok())
+                    throw std::runtime_error("Kolibri1 streamed engine failed to load");
+                visit(*transient, i);
             }
+        };
+        auto apply_layer = [&](ITrtModule& layer, int32_t i, int32_t position, uint16_t* hidden) {
+            const auto predicted = layer.forward(
+                {{"hidden", tensor(hidden, {1, width}, DType::kFloat16)},
+                 {"position", tensor(&position, {1}, DType::kInt32)},
+                 {"cache_k", tensor(keys[i].data(), {1, heads, length, dim}, DType::kFloat16)},
+                 {"cache_v", tensor(values[i].data(), {1, heads, length, dim}, DType::kFloat16)}});
+            const auto& result = output(predicted, "result", width, DType::kFloat16);
+            const auto& key = output(predicted, "present_k", cache_count, DType::kFloat16);
+            const auto& value = output(predicted, "present_v", cache_count, DType::kFloat16);
+            std::copy_n(static_cast<const uint16_t*>(result.data), width, hidden);
+            std::copy_n(static_cast<const uint16_t*>(key.data), cache_count, keys[i].data());
+            std::copy_n(static_cast<const uint16_t*>(value.data), cache_count, values[i].data());
+        };
+        std::vector<float> logits;
+        auto score = [&](uint16_t* hidden) {
             const auto predicted =
-                head_->forward({{"hidden", tensor(hidden.data(), {1, width}, DType::kFloat16)}});
+                head_->forward({{"hidden", tensor(hidden, {1, width}, DType::kFloat16)}});
             const auto& scores = output(predicted, "logits", vocab);
             const auto* data = static_cast<const float*>(scores.data);
             logits.assign(data, data + vocab);
             for (const auto value : logits)
                 if (!std::isfinite(value))
                     throw std::runtime_error("Kolibri1 logit is nonfinite");
-            ++position;
         };
-        for (const auto token : ids)
-            step(token);
+
+        // Prefill each layer across the prompt in causal order. A layer's KV updates
+        // are unchanged, and each streamed engine is loaded once for the prompt.
+        const auto prefix_length = static_cast<int32_t>(ids.size());
+        std::vector<uint16_t> prefix_hidden(ids.size() * width);
+        auto hidden_at = [&](int32_t position) {
+            return prefix_hidden.data() + static_cast<std::size_t>(position) * width;
+        };
+        for (int32_t position = 0; position < prefix_length; ++position)
+            embed(ids[position], hidden_at(position));
+        visit_layers([&](ITrtModule& layer, int32_t i) {
+            for (int32_t position = 0; position < prefix_length; ++position)
+                apply_layer(layer, i, position, hidden_at(position));
+        });
+        auto* hidden = hidden_at(prefix_length - 1);
+        score(hidden);
         const auto eos = cfg_.at("eos_ids").get<std::vector<int32_t>>();
         internal::TextResult result;
         for (int64_t i = 0; i < max_new; ++i) {
@@ -141,8 +151,13 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
             result.token_ids.push_back(next);
             if (std::find(eos.begin(), eos.end(), next) != eos.end())
                 break;
-            if (i + 1 < max_new)
-                step(next);
+            if (i + 1 < max_new) {
+                embed(next, hidden);
+                visit_layers([&](ITrtModule& layer, int32_t index) {
+                    apply_layer(layer, index, prefix_length + static_cast<int32_t>(i), hidden);
+                });
+                score(hidden);
+            }
         }
         result.text = tokenizer_->decode(result.token_ids);
         return result;

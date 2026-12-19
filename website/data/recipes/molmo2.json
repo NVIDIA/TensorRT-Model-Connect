@@ -1,0 +1,28 @@
+{
+  "controls": [
+    {
+      "name": "--precision",
+      "type": "choice",
+      "default": "—",
+      "accepted": "Use FP32 or BF16. The FP8 path requires BF16 compute.",
+      "source": "families/molmo2/model.py#L64-L85",
+      "scope": "Build"
+    },
+    {
+      "name": "--max-sequence-length",
+      "type": "tokens",
+      "default": "2048",
+      "accepted": "512 through the checkpoint’s text position limit, inclusive.",
+      "source": "families/molmo2/model.py#L356-L359",
+      "scope": "Build"
+    },
+    {
+      "name": "--max-batch-size",
+      "type": "integer",
+      "default": "1",
+      "accepted": "One image on one GPU.",
+      "source": "families/molmo2/model.py#L68-L87",
+      "scope": "Build"
+    }
+  ]
+}

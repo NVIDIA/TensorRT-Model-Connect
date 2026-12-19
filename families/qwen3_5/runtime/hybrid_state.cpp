@@ -40,7 +40,10 @@ void Qwen35HybridState::bind_prefill(ITrtModule& module) {
 }
 
 void Qwen35HybridState::commit_prefill(ITrtModule& module, int32_t rows) {
-    kv_->append_prefill_from(module, rows);
+    if (kv_->is_native())
+        kv_->advance(rows);
+    else
+        kv_->append_prefill_from(module, rows);
     ssm_->advance(rows);
 }
 

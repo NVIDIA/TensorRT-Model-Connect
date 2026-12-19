@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .artifacts import recorded_path, resolve_path
 from . import aiperf_metrics
-from .judge import GPU_BUSY_PERCENT
+from .judge import CPU_REFERENCE_TIMING, GPU_BUSY_PERCENT
 from .noninferiority import t_quantile
 
 SCHEMA = "trtmc.qualification/v2"
@@ -195,7 +195,8 @@ class Session:
             except (TypeError, ValueError):
                 position = ordinal
             unit = units[position] if units is not None and 0 <= position < len(units) else sample
-            ms = (body.get("trtmc_timing") or {}).get("model_call_ms")
+            timing = body.get("trtmc_timing") or {}
+            ms = timing.get("model_call_ms")
             try:
                 ms = float(ms) if ms is not None else None
             except (TypeError, ValueError):
@@ -210,6 +211,7 @@ class Session:
             rows.append({"sample_id": sample, "unit_id": str(unit), "request_sha": request_key,
                          "model_call_ms": ms if valid_time else None, "valid": bool(valid and valid_time),
                          "output_valid": bool(valid), "work": work,
+                         **({"reference_device": timing["reference_device"]} if timing.get("reference_device") else {}),
                          "capacity_rejection": capacity_rejection(raw) if identity.get("side") == "candidate" else None,
                          "request_problems": list(self.request_problems(payload)),
                          "output_ref": {"aiperf_run": recorded_path(self.out, run.directory), "record_index": ordinal,
@@ -282,6 +284,9 @@ def paired_dataset(name: str, candidate: Sequence[Mapping[str, Any]], reference:
     precisions = [{item.get("precision") for item in values} for values in identities]
     if any(None in values or len(values) != 1 for values in precisions) or precisions[0] != precisions[1]:
         reasons.append("effective native and candidate precisions differ or are not recorded")
+    cpu_reference = any(row.get("reference_device") == "cpu" for row in rows[1] if row["valid"])
+    if cpu_reference:
+        reasons.append(CPU_REFERENCE_TIMING)
     allowed_scopes = {"task-call-wall", "public_task_call_wall"}
     if any(item.get("timing_scope") not in allowed_scopes for values in identities for item in values):
         reasons.append("server task-call timing boundary is not declared")
@@ -347,7 +352,7 @@ def paired_dataset(name: str, candidate: Sequence[Mapping[str, Any]], reference:
                                        f"recorded on {len(work)}/{len(times)} timed requests.")
     timed = all(result[side]["p50_ms"] is not None for side in ("candidate", "reference"))
     result["measurement_status"] = "unavailable" if not timed else "measured" if result["complete"] else "partial"
-    if not pairs:
+    if not pairs or cpu_reference:
         return result
     mine = [row["model_call_ms"] for row, _ in pairs]
     theirs = [row["model_call_ms"] for _, row in pairs]

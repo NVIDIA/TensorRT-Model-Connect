@@ -108,6 +108,11 @@ class BenchmarkService:
                 "timing_scope": worker_result.get("timing_scope"),
                 "asset_loading_included": worker_result.get("asset_loading_included"),
             }
+            if "engine_gpu_ms" in metrics:
+                cell["engine_gpu_samples_ms"] = [
+                    float(observation["engine_gpu_ms"])
+                    for observation in worker_result["observations"]
+                ]
             discard_success_protocol_evidence(case_dir)
         except (BenchmarkError, OSError, subprocess.SubprocessError) as error:
             cell = {

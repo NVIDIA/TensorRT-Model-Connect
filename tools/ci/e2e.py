@@ -110,6 +110,10 @@ def _stopped(result: ET.Element, stop_after: str) -> bool:
     return bool(stop_after) and f"{STOPPED_AFTER_MARKER}{stop_after}" in message
 
 
+def _not_run(result: ET.Element, stop_after: str) -> bool:
+    return result.find("skipped") is not None and not _stopped(result, stop_after)
+
+
 def _require_e2e_junit(
     path: Path,
     family: str,
@@ -127,11 +131,7 @@ def _require_e2e_junit(
     requested_counts = Counter(requested)
     selected_results = [result for name in requested_counts for result in results.get(name, ())]
     stopped = [result for result in selected_results if _stopped(result, stop_after)]
-    skipped = [
-        result
-        for result in selected_results
-        if result.find("skipped") is not None and not _stopped(result, stop_after)
-    ]
+    skipped = [result for result in selected_results if _not_run(result, stop_after)]
     failed = [
         result
         for result in selected_results
@@ -164,10 +164,7 @@ def _require_e2e_junit(
     skipped_names = sorted(
         name
         for name in requested_counts
-        if any(
-            result.find("skipped") is not None and not _stopped(result, stop_after)
-            for result in results.get(name, ())
-        )
+        if any(_not_run(result, stop_after) for result in results.get(name, ()))
     )
     if skipped_names:
         problems.append("requested E2E testcase skipped: " + ", ".join(skipped_names))

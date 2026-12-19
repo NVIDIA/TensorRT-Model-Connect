@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "trtmc/internal/audio.h"
 #include "trtmc/internal/image.h"
 #include "trtmc/internal/matrix.h"
 #include "trtmc/internal/perception.h"
@@ -142,6 +143,20 @@ struct DocumentRelevanceResult {
     std::vector<float> scores; // One per input document, retaining its order.
     ScoreKind kind{ScoreKind::Unbounded};
 };
+struct TextVideoToRelevanceRequest {
+    VideoView video;
+    Span<const std::string_view> candidates;
+};
+
+class ITextVideoToRelevance {
+  public:
+    using TaskInterface = ITextVideoToRelevance;
+    static constexpr std::string_view kTask = "text_video_to_relevance";
+    virtual ~ITextVideoToRelevance() = default;
+    // One finite logit per candidate, retaining the input order and duplicates.
+    virtual std::vector<float> run(const TextVideoToRelevanceRequest&, ConfigView) = 0;
+};
+
 struct TextQueryDocumentsToRelevanceRequest {
     std::string_view query;
     Span<const std::string_view> documents;
@@ -197,6 +212,20 @@ struct TextPairToPretrainingRelationScoresRequest {
     std::string_view first;
     std::string_view second;
 };
+struct TextRegionFeaturesToPretrainingScoresRequest {
+    Span<const int64_t> token_ids;
+    Span<const uint8_t> text_attention_mask;
+    Span<const int64_t> text_segment_ids;
+    FloatMatrixView region_features;
+    Span<const uint8_t> region_attention_mask;
+    Span<const int64_t> region_segment_ids;
+    Span<const int64_t> alignment;
+    uint64_t alignment_columns{0};
+};
+struct RegionPretrainingScoresResult {
+    FloatMatrix token_logits;
+    LabelScoresResult relation_scores;
+};
 struct TextToReplacedTokenScoresRequest {
     TextSource text;
 };
@@ -221,6 +250,9 @@ struct ImageToPooledFeaturesRequest {
 };
 struct ImageToEmbeddingRequest {
     ImageView image;
+};
+struct AudioToSpeakerEmbeddingRequest {
+    AudioView audio;
 };
 struct ImageTextToEmbeddingRequest {
     ImageView image;
@@ -319,6 +351,15 @@ class ITextPairToPretrainingRelationScores {
                                   ConfigView) = 0;
 };
 
+class ITextRegionFeaturesToPretrainingScores {
+  public:
+    using TaskInterface = ITextRegionFeaturesToPretrainingScores;
+    static constexpr std::string_view kTask = "text_region_features_to_pretraining_scores";
+    virtual ~ITextRegionFeaturesToPretrainingScores() = default;
+    virtual RegionPretrainingScoresResult run(const TextRegionFeaturesToPretrainingScoresRequest&,
+                                              ConfigView) = 0;
+};
+
 class ITextToReplacedTokenScores {
   public:
     using TaskInterface = ITextToReplacedTokenScores;
@@ -366,6 +407,15 @@ class IImageToEmbedding {
     static constexpr std::string_view kTask = "image_to_embedding";
     virtual ~IImageToEmbedding() = default;
     virtual SemanticEmbeddingResult run(const ImageToEmbeddingRequest&, ConfigView) = 0;
+};
+class IAudioToSpeakerEmbedding {
+  public:
+    using TaskInterface = IAudioToSpeakerEmbedding;
+    static constexpr std::string_view kTask = "audio_to_speaker_embedding";
+    virtual ~IAudioToSpeakerEmbedding() = default;
+    // One utterance produces one speaker vector in the loaded checkpoint's space.
+    // The family owns rate, channel count, pooling and normalization.
+    virtual SemanticEmbeddingResult run(const AudioToSpeakerEmbeddingRequest&, ConfigView) = 0;
 };
 
 class IImageTextToEmbedding {
@@ -598,6 +648,25 @@ class ISpectrogramToFrameFeatures {
                                                ConfigView) = 0;
 };
 
+// Token-level page layout. Each input token gets one returned feature row.
+struct DocumentTokensToTokenAndPooledFeaturesRequest {
+    Span<const std::int32_t> token_ids;
+    FloatMatrixView boxes; // Normalized XYXY per token.
+    Span<const std::int32_t> attention_mask, token_type_ids;
+};
+struct DocumentTokenAndPooledFeaturesResult {
+    FloatMatrix token_features;
+    std::vector<float> pooled_features;
+};
+class IDocumentTokensToTokenAndPooledFeatures {
+  public:
+    using TaskInterface = IDocumentTokensToTokenAndPooledFeatures;
+    static constexpr std::string_view kTask = "document_tokens_to_token_and_pooled_features";
+    virtual ~IDocumentTokensToTokenAndPooledFeatures() = default;
+    virtual DocumentTokenAndPooledFeaturesResult
+    run(const DocumentTokensToTokenAndPooledFeaturesRequest&, ConfigView) = 0;
+};
+
 // Ordered caller-supplied document words and original-image pixel boxes.
 // OCR, tokenization and checkpoint coordinate normalization are family-owned.
 struct DocumentWordView {
@@ -624,6 +693,23 @@ class IDocumentWordsToTokenFeatures {
     virtual ~IDocumentWordsToTokenFeatures() = default;
     virtual DocumentTokenFeaturesResult run(const DocumentWordsToTokenFeaturesRequest&,
                                             ConfigView) = 0;
+};
+
+// End-exclusive UTF-8 byte offsets. Subject and object are ordered semantic
+// roles, even when the object precedes the subject in the text.
+struct EntityByteSpan {
+    uint64_t begin{0}, end{0};
+};
+struct TextEntityPairToRelationScoresRequest {
+    std::string_view text;
+    EntityByteSpan subject, object;
+};
+class ITextEntityPairToRelationScores {
+  public:
+    using TaskInterface = ITextEntityPairToRelationScores;
+    static constexpr std::string_view kTask = "text_entity_pair_to_relation_scores";
+    virtual ~ITextEntityPairToRelationScores() = default;
+    virtual LabelScoresResult run(const TextEntityPairToRelationScoresRequest&, ConfigView) = 0;
 };
 
 } // namespace trtmc::internal

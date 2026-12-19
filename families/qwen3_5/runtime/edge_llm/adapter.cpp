@@ -205,16 +205,33 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
     const auto multimodal = marker.value("task", "text_generation") == "vision_language_generation"
                                 ? artifacts.engine()
                                 : "";
-    if (marker.value("tensor_parallel_size", 1) == 2) {
+    const auto variant = marker.value("execution_variant", "autoregressive");
 #ifdef TRTMC_QWEN35_EDGE_012
-        trt_edgellm::rt::DeploymentOptions config{};
-        config.engineDir = artifacts.engine();
-        config.multimodalEngineDir = multimodal;
-        config.checkpointDir = artifacts.checkpoint();
-        config.parallelConfig.tensorParallelSize = 2;
-        config.parallelConfig.launchMode = trt_edgellm::rt::ParallelLaunchMode::kThread;
-        return std::make_unique<Runtime>(std::move(config));
+    trt_edgellm::rt::DeploymentOptions options{};
+    options.engineDir = artifacts.engine();
+    options.multimodalEngineDir = multimodal;
+    options.checkpointDir = artifacts.checkpoint();
+    if (marker.value("tensor_parallel_size", 1) == 2) {
+        options.parallelConfig.tensorParallelSize = 2;
+        options.parallelConfig.launchMode = trt_edgellm::rt::ParallelLaunchMode::kThread;
+        return std::make_unique<Runtime>(std::move(options));
+    }
+    int device;
+    check_cuda(cudaStreamGetDevice(stream, &device));
+    options.parallelConfig.devices = {device};
+    if (variant == "dflash" || variant == "dflash_ddtree" || variant == "mtp") {
+        auto& drafting = options.draftingConfig.emplace();
+        drafting.draftTopK = variant == "dflash_ddtree" ? 4 : 1;
+        drafting.draftingStep = variant == "mtp" ? 3 : 1;
+        if (variant != "mtp")
+            drafting.proposalTokens = 15; // 16-token block includes the verification root.
+        drafting.verifyTokens = variant == "mtp" ? 4 : 16;
+        if (variant != "mtp")
+            options.draftCheckpointDir = (fs::path(artifacts.checkpoint()) / "draft").string();
+    }
+    return std::make_unique<Runtime>(std::move(options), stream);
 #else
+    if (marker.value("tensor_parallel_size", 1) == 2) {
         Runtime::ParallelExecutionConfig config{};
         config.parallelConfig.tensorParallelSize = 2;
         config.parallelConfig.launchMode = trt_edgellm::rt::ParallelLaunchMode::kThread;
@@ -222,24 +239,14 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
         return std::make_unique<Runtime>(artifacts.engine(), multimodal,
                                          std::unordered_map<std::string, std::string>{},
                                          std::move(config));
-#endif
     }
-    const auto variant = marker.value("execution_variant", "autoregressive");
     if (variant == "dflash" || variant == "dflash_ddtree" || variant == "mtp") {
         trt_edgellm::rt::SpecDecodeDraftingConfig drafting{};
-#ifdef TRTMC_QWEN35_EDGE_012
-        drafting.draftTopK = variant == "dflash_ddtree" ? 4 : 1;
-        drafting.draftingStep = variant == "mtp" ? 3 : 1;
-        if (variant != "mtp")
-            drafting.proposalTokens = 15; // 16-token block includes the verification root.
-        drafting.verifyTokens = variant == "mtp" ? 4 : 16;
-#else
         drafting.draftingTopK = variant == "dflash_ddtree" ? 4 : 1;
         drafting.draftingStep = variant == "mtp" ? 3 : 1;
         drafting.verifySize = variant == "mtp" ? 4 : 16;
         if (variant == "dflash" || variant == "dflash_ddtree")
             drafting.dflashBlockSize = 16;
-#endif
         return std::make_unique<Runtime>(
             artifacts.engine(), multimodal, std::unordered_map<std::string, std::string>{},
             drafting, stream, trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint(),
@@ -248,6 +255,7 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
     return std::make_unique<Runtime>(artifacts.engine(), multimodal,
                                      std::unordered_map<std::string, std::string>{}, stream,
                                      trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint());
+#endif
 }
 
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.
@@ -391,7 +399,7 @@ ITask* create(const BundleReader& bundle) {
     const auto& revision = marker.at("edge_revision");
 #ifdef TRTMC_QWEN35_EDGE_012
     const bool compatible =
-        marker.at("edge_release") == "0.12.0" && (revision.is_null() || revision == kRevision);
+        marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
 #else
     const bool compatible = revision == kRevision;
 #endif

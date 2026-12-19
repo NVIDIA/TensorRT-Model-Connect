@@ -1,0 +1,6 @@
+Helium model architecture and reference behavior:
+https://github.com/huggingface/transformers/tree/v5.2.0/src/transformers/models/helium
+Copyright 2024 The Kyutai and Hugging Face teams. Apache-2.0.
+
+The independently distributed kyutai/helium-1-preview-2b checkpoint is licensed under CC BY 4.0:
+https://huggingface.co/kyutai/helium-1-preview-2b

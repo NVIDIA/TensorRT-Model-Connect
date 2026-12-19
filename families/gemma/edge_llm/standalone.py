@@ -16,7 +16,7 @@ import traceback
 
 from tensorrt_model_connect.build import subprocess_environment
 
-from .builder import exporter_command, installed_package, local_target, release_marker
+from .builder import RELEASE_REVISIONS, exporter_command, installed_package, local_target, release_marker
 from .ple import package_source
 
 _LOG = logging.getLogger(__name__)
@@ -38,12 +38,12 @@ def _nvfp4_moe_target(sm: int, release: str) -> str:
     # The export target selects both the plugin and its FC1 weight packing.
     if sm in {120, 121}:
         return "sm12x"
-    if release == "0.12.0" and sm in {100, 101, 103, 110}:
+    if release in RELEASE_REVISIONS and sm in {100, 101, 103, 110}:
         return f"sm{sm}"
     raise ValueError(f"Gemma4 NVFP4 MoE: unsupported Edge {release} plugin target SM{sm}")
 
 
-def _has_fused_experts(source: Path) -> bool:
+def _checkpoint_tensor_names(source: Path):
     """Inspect the tensor names only: no shard data or conversion is needed."""
     index = source / "model.safetensors.index.json"
     if index.is_file():
@@ -53,6 +53,11 @@ def _has_fused_experts(source: Path) -> bool:
 
         with safe_open(str(source / "model.safetensors"), framework="numpy") as weights:
             names = set(weights.keys())
+    return names
+
+
+def _has_fused_experts(source: Path) -> bool:
+    names = _checkpoint_tensor_names(source)
     return any(name.endswith(".experts.gate_up_proj")
                and name.removesuffix("gate_up_proj") + "down_proj" in names for name in names)
 
@@ -70,7 +75,7 @@ def checkpoint_quantization(raw: dict, source: Path, target: dict | None,
     if any((source / name).exists() for name in ("quantize_config.json", "quant_config.json")):
         raise ValueError("Gemma4 Edge does not map this checkpoint quantization format")
     if not quant and not sidecar.exists():
-        if (release == "0.12.0" and raw.get("model_type") == "gemma4"
+        if (release in RELEASE_REVISIONS and raw.get("model_type") == "gemma4"
                 and text.get("enable_moe_block") is True and _has_fused_experts(source)):
             raise ValueError("Edge-LLM 0.12 cannot load Gemma4 fused floating-point experts "
                              "without requantizing the checkpoint")
@@ -78,6 +83,18 @@ def checkpoint_quantization(raw: dict, source: Path, target: dict | None,
     if not isinstance(quant, dict) or not sidecar.is_file():
         raise ValueError("Gemma4 NVFP4 requires matching ModelOpt config and hf_quant_config.json")
     exported = json.loads(sidecar.read_text(encoding="utf-8")).get("quantization", {})
+    if release == "0.12.1" and raw.get("model_type") == "gemma4_unified":
+        from ..gemma4_unified_quant import validate_backbone
+
+        if text.get("quantization_config") not in (None, quant):
+            raise ValueError("Gemma4 Unified has conflicting text and checkpoint quantization metadata")
+        validate_backbone(text, quant, exported, _checkpoint_tensor_names(source))
+        return quant["quant_algo"].lower()
+    if release == "0.12.1" and raw.get("model_type") == "gemma4":
+        from ..gemma4_fp8 import matches_e2b
+
+        if matches_e2b(raw, quant, exported):
+            return "fp8"
     moe = (text.get("enable_moe_block") is True
            and (text.get("hidden_size"), text.get("num_hidden_layers"),
                 text.get("num_experts"), text.get("top_k_experts")) == (2816, 30, 128, 8))
@@ -141,7 +158,7 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path):
     input_limit = min(limit - 2, 1024)
     export = exporter_command(package, target, getattr(request, "edge_builder_python", None))
     export.extend([str(source), str(onnx), "--dtype", "float16"])
-    if package["version"] == "0.12.0":
+    if package["version"] in RELEASE_REVISIONS:
         export.extend(["--externalize-weights", "all"])
     commands = [
         export,
@@ -179,7 +196,7 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path):
                            cwd=staging, env=env)
     required = ["llm.engine", "config.json", "embedding.safetensors",
                 "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"]
-    if package["version"] == "0.12.0":
+    if package["version"] in RELEASE_REVISIONS:
         package_source(engine / "config.json", source, checkpoint,
                        ple=bool(text.get("hidden_size_per_layer_input")))
     elif text.get("hidden_size_per_layer_input", 0):
@@ -196,6 +213,10 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path):
     cache_dtype = json.loads((engine / "config.json").read_text()).get("kv_cache_dtype")
     if cache_dtype not in {"fp16", "bf16", "fp8"}:
         raise ValueError("Edge Gemma4 engine has an invalid or missing kv_cache_dtype")
+    # Only engine and checkpoint files enter the bundle. Do not retain the
+    # exported model while BundleWriter stages a second copy of the engine.
+    if onnx.is_dir():
+        shutil.rmtree(onnx)
     files = {}
     for directory in (engine, checkpoint):
         for path in sorted(directory.rglob("*")):

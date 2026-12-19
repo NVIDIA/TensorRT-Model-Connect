@@ -18,7 +18,7 @@ Accuracy and performance qualification of every ready catalog model against its 
 |---|---|---|
 | Execution | One workload recorder, with native and TRTMC servers running separately and speaking the same `/v1/tasks/{operation}` protocol: TRTMC (`trtmc-perf-serve --backend trtmc`, later `trtmc-server`) and the native reference (`--backend reference`: the generic adapter of the operation, or a family's own pipeline, `families/<family>/reference/adapter.py`). AIPerf sends every request. | No (adapters: per family) |
 | Task | `config/tasks.yaml`: per catalog Task, its benchmarks (`absolute`) and checks (`supplementary`), and Perf settings. | No |
-| Model | Derived from the catalog entry and its Task; `config/models/<profile>.yaml` holds the profile's own settings (reference, benchmarks, requests, candidate build). The families hold no AIPerf settings. | Per profile |
+| Model | Derived from the catalog entry and its Task; `config/models/<profile>.yaml` holds the profile's own settings (reference, benchmarks, requests, candidate build). A supplementary check may reference a family-owned accuracy contract. | Per profile |
 
 `trtmc-aiperf-qual plan` prints the derived configuration of every model; `trtmc-aiperf-qual matrix`
 writes the execution matrix (native path, environment, workloads, checks, and whether each profile is
@@ -33,6 +33,20 @@ its official native model, using the unchanged family E2E IoU threshold of 0.90 
 This is conversion parity, not ADE20K semantic-segmentation accuracy. Acc and task-call P50 use the
 same requests. Remote-code module caches default to `hf-modules` beside the configured Hub cache;
 an explicit `HF_MODULES_CACHE` takes precedence.
+
+A `supplementary` entry can name one model-owned check with
+`{family_contract: reference/accuracy.json}`. The JSON file lives inside the
+owning family. The resolved manifest must be in that family's
+`tests/manifests` directory. The file contains a single supplementary check mapping,
+including its `check` name. The qualifier reads it as data when resolving the
+profile.
+
+Set `performance.family_contract` to a family-relative JSON path such as
+`reference/output.json` to select a family-owned output check. The file contains
+exactly `output_grader` and `output_grader_params`. Use an empty object for a
+grader without parameters. The two fields replace the Task defaults together.
+A profile cannot combine this reference with inline grading settings. The
+application profile still selects the workload and measurement settings.
 
 ### Accuracy
 
@@ -250,7 +264,9 @@ implementation, not the quantization, and its benchmark keeps the unquantized ma
 The Diffusers adapter ties a T5-style text encoder's `encoder.embed_tokens` back to `shared` when loading
 left it zero (Transformers 5.2 does not tie it for `UMT5EncoderModel`, Wan). A timed request that leaves
 `num_steps`, guidance, CFG, or frames at -1 is an error until `config/models` states them, since TRTMC and
-Diffusers apply different defaults.
+Diffusers apply different defaults. A null under `request` names a control the model takes on neither side
+(Qwen-Image 2.1 has no `guidance_scale`): every request built on the catalog request drops it, and none is
+required to state it.
 
 ## Setup
 
@@ -264,6 +280,18 @@ trtmc-aiperf-qual doctor --environment config/environments/<machine>.yaml       
 Diffusers for the generic `timm/` classifier and image-generation references. `doctor` reports a serving package
 that the serving interpreter cannot import (missing, or failing on a missing or mismatched dependency), and
 `run-all` does not start until all of them import.
+
+Rerun `setup.sh` when qualification requirements change. The AIPerf environment
+includes `rouge-score` for the LongT5 summarization workload.
+
+The WMT19 translation suite reads the processed files in the SacreBLEU cache.
+Set `SACREBLEU` to a persistent cache path and populate it while network access
+is available. Reuse that path when running qualification offline.
+
+```bash
+export SACREBLEU=/path/to/sacrebleu-cache
+/path/to/aiperf-venv/bin/python -m sacrebleu -t wmt19 -l en-de --echo src ref >/dev/null
+```
 
 ## Commands
 
@@ -333,9 +361,14 @@ file to change:
 |---|---|---|
 | `config/tasks.yaml` | the profile's Task has no defaults (no entry, no exclusion to write) | every machine |
 | `config/exclusions.yaml` | the qualification cannot qualify the profile as cataloged | every machine |
+| `config/models` | an image-generation request leaves a size, step or guidance control to the pipeline's default, so each side would choose its own; state it under `request` in `config/models/<profile>.yaml` | every machine |
 | `environment` | not in the machine's `models.include`, or in its `models.exclude` | one machine |
 | `config/platforms/<platform>.yaml` | what the hardware cannot run | one kind of hardware |
 | `environment` | a checkpoint above the machine's `models.max_checkpoint_gib` | one machine |
+
+A family that adds a profile the qualification cannot run yet does not change this application: the
+`config/tasks.yaml` and `config/models` rows leave the profile out on their own, and `plan` shows it with its
+reason.
 
 The scope is every ready catalog profile (L0 smoke and regression variants aside). `run-all`, `plan`, `assign`
 and `matrix` take the machine's list; `--profile` (names or glob patterns, in the order given) replaces its

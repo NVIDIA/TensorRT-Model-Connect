@@ -15,7 +15,8 @@
 
 namespace trtmc {
 
-bool lfm2_uses_pinned_split_byte_level_pretokenizer(const char* tokenizer_json, std::size_t size);
+bool lfm2_uses_pinned_split_byte_level_pretokenizer(const char* tokenizer_json, std::size_t size,
+                                                    bool* prefix_bos = nullptr);
 std::vector<std::string> lfm2_tokenizer_added_tokens(const char* tokenizer_json, std::size_t size);
 
 // Model-owned implementation of the pinned LFM2 Split regex. The returned
