@@ -1,0 +1,20 @@
+{
+  "name": "voxtral-realtime-fp8",
+  "family": "voxtral_realtime",
+  "hf_id": "mistralai/Voxtral-Mini-4B-Realtime-2602",
+  "hf_revision": "2769294da9567371363522aac9bbcfdd19447add",
+  "bundle": "voxtral-realtime-fp8.bundle",
+  "task": "speech_transcription",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 350,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "voxtral-realtime-fp8-librispeech",
+      "premerge": true,
+      "audio": "librispeech-test-clean-6930-75918-0003.wav",
+      "transcript": "librispeech-test-clean-6930-75918-0003.txt"
+    }
+  ]
+}

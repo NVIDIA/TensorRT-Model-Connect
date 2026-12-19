@@ -11,9 +11,10 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, quant=None):
         self.n = network
         self.weights = weights
+        self.quant = quant
         self.buffers = []
 
     def weight_buffer(self, value):
@@ -62,6 +63,12 @@ class Graph:
             y = self.add(y, self.const(self.weight(prefix + ".bias")[None]))
         return y
 
+    def projection(self, x, prefix, name):
+        """``linear(x, prefix)``, or an FP8 GEMM when the quantization lists ``name``."""
+        if self.quant is not None and self.quant.quantized(name):
+            return self.quant.linear(self, x, self.weight(prefix + ".weight"), name)
+        return self.linear(x, prefix)
+
     def gelu(self, x):
         value = self.n.add_activation(self.cast(x, trt.float32), trt.ActivationType.GELU_ERF)
         return self.cast(value.get_output(0), trt.bfloat16)
@@ -75,12 +82,17 @@ class Graph:
         normalized = self.cast(self.mul(value, inverse), trt.bfloat16)
         return self.mul(normalized, self.const(self.weight(prefix + ".weight")[None]))
 
-    def mlp(self, x, prefix, *, bias=False):
-        gate = self.cast(self.linear(x, prefix + ".gate_proj"), trt.float32)
+    def mlp(self, x, prefix, *, bias=False, layer=None):
+        def project(h, stem, name):
+            if layer is None:
+                return self.linear(h, f"{prefix}.{stem}", bias=bias and stem == "down_proj")
+            return self.projection(h, f"{prefix}.{stem}", f"layer.{layer}.{name}")
+
+        gate = self.cast(project(x, "gate_proj", "w_gate"), trt.float32)
         sigmoid = self.n.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
         activated = self.cast(self.mul(gate, sigmoid), trt.bfloat16)
-        up = self.linear(x, prefix + ".up_proj")
-        return self.linear(self.mul(activated, up), prefix + ".down_proj", bias=bias)
+        up = project(x, "up_proj", "w_up")
+        return project(self.mul(activated, up), "down_proj", "w_down")
 
     def rotary(self, x, cos, sin, heads, width):
         x = self.reshape(x, (-1, heads, width))
@@ -184,19 +196,19 @@ def _text_layer(g, x, layer, config, capacity, position, cos, sin, mask, time):
     eps = config["rms_norm_eps"]
     h = g.norm(x, prefix + ".input_layernorm", eps)
     attn = prefix + ".self_attn"
-    q = g.rotary(g.linear(h, attn + ".q_proj"), cos, sin, heads, dim)
-    k = g.rotary(g.linear(h, attn + ".k_proj"), cos, sin, kv, dim)
-    v = g.linear(h, attn + ".v_proj")
+    q = g.rotary(g.projection(h, attn + ".q_proj", f"layer.{layer}.w_q"), cos, sin, heads, dim)
+    k = g.rotary(g.projection(h, attn + ".k_proj", f"layer.{layer}.w_k"), cos, sin, kv, dim)
+    v = g.projection(h, attn + ".v_proj", f"layer.{layer}.w_v")
     q = g.reshape(q, (kv, heads // kv, dim))
     k = _cached(g, k, "k", layer, position, capacity, kv, dim)
     v = _cached(g, v, "v", layer, position, capacity, kv, dim)
     context = g.reshape(g.cached_attention(q, k, v, mask, dim), (1, heads * dim))
-    x = g.add(x, g.linear(context, attn + ".o_proj"))
+    x = g.add(x, g.projection(context, attn + ".o_proj", f"layer.{layer}.w_o"))
     h = g.norm(x, prefix + ".post_attention_layernorm", eps)
     adapt = prefix + ".ada_rms_norm"
     scale = g.linear(g.gelu(g.linear(time, adapt + ".linear1")), adapt + ".linear2")
     h = g.mul(h, g.add(g.scalar(1, scale), scale))
-    return g.add(x, g.mlp(h, prefix + ".mlp"))
+    return g.add(x, g.mlp(h, prefix + ".mlp", layer=layer))
 
 
 def _time_embedding(width, delay):
@@ -235,15 +247,17 @@ class _PlanWriter(trt.IStreamWriter):
         return self.output.write(data)
 
 
-def write_plan(output, populate, config, weights, capacity, verbose):
+def write_plan(output, populate, config, weights, capacity, verbose, quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 1
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.configure(settings)
     # TensorRT borrows the constant weight buffers until serialization completes.
-    graph = Graph(network, weights)
+    graph = Graph(network, weights, quant)
     populate(graph, config, capacity)
     writer = _PlanWriter(output)
     if not builder.build_serialized_network_to_stream(network, settings, writer):
