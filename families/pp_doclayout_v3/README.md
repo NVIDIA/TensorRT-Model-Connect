@@ -66,9 +66,10 @@ quantization. This was not measured on GPU for this family.
   the 6-layer decoder of width 256 with 300 queries, the mask and reading-order
   heads) hold 7.6M. TensorRT has no FP4 convolution, so NVFP4 could reach only
   these linears, which are small GEMMs at batch 1.
-- FP8 for `rt_detr_v2` (the same hybrid encoder and deformable decoder design)
-  was measured and not shipped: no part and no combination of parts is faster
-  than fp16 beyond the run-to-run spread (0.98x to 1.03x on B200 and B300), the
-  plan is only 3% smaller, and each quantized part moves 2 to 3 percent of the
-  detections at the runtime score threshold. See
-  `families/rt_detr_v2/README.md`.
+- `rt_detr_v2` (the same hybrid encoder and deformable decoder design) ships
+  `--quantization fp8` for 12 linears on its fp16 graph (the AIFI encoder layer
+  and the value and output projections of the deformable cross-attention). It
+  runs at the fp16 latency (1.00x to 1.01x on B200 and B300), makes the bundle
+  2% to 3% smaller and keeps COCO AP; its convolutions have no FP8 path and
+  stay fp16, and each quantized part moves 2 to 3 percent of the detections at
+  the runtime score threshold. See `families/rt_detr_v2/README.md`.
