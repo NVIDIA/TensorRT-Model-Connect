@@ -3565,3 +3565,108 @@ def test_pr_t1_busy_first_shard_does_not_starve_error_in_second_shard(tmp_path):
             break
     assert reason is not None
     assert "500" in reason
+
+
+def test_pr_t1_pass2_interrupted_teardown_completes_kill_and_blocks_eager_fallback(monkeypatch):
+    """PR-T1 Pass 2 P1-1: KeyboardInterrupt during _stop initial scan still kills the child, closes subreaper,
+    and propagates ahead of an ordinary compile body_error so first_native never starts eager fallback."""
+    proc = services._spawn_supervised(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ),
+    )
+    orig_scan = services._process_tree_checked
+    injected = {"done": False}
+
+    def interrupt_once(*args, **kwargs):
+        if not injected["done"]:
+            injected["done"] = True
+            raise KeyboardInterrupt("simulated ctrl-c during initial teardown scan")
+        return orig_scan(*args, **kwargs)
+
+    monkeypatch.setattr(services, "_process_tree_checked", interrupt_once)
+    entered_modes: list[str] = []
+
+    @contextmanager
+    def fake_serving(*_args, **_kwargs):
+        try:
+            yield {"url": "http://127.0.0.1:1", "records": Path("/tmp/r"), "pid": proc.pid}
+        finally:
+            services._stop(proc, force=False)
+
+    monkeypatch.setattr(services, "serving", fake_serving)
+
+    def attempt(cur):
+        entered_modes.append(cur.mode)
+        with services.serving_replicas(Environment({}), {"operation": "encode"}, "reference", Path("/tmp"), count=1):
+            raise RuntimeError("compile failure before interrupted teardown")
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.first_native({"mode": "compile"}, attempt, precisions=["fp32"], modes=["compile", "eager"])
+
+    assert entered_modes == ["compile"]  # eager fallback was NEVER entered
+    assert proc.poll() is not None  # compiled child was actually killed
+    assert getattr(proc, "_closed", False) is True  # subreaper was closed
+
+
+def test_pr_t1_pass2_unrelated_proc_permission_error_does_not_abort_clean_run(monkeypatch):
+    """PR-T1 Pass 2 P1-2: Unreadable /proc/1/stat on a restricted host does not fail cleanup of a cleanly exited supervised child."""
+    proc = services._spawn_supervised(
+        [sys.executable, "-c", "pass"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ),
+    )
+    proc.wait(timeout=5)
+    real_open = open
+
+    def deny_pid1(path, *args, **kwargs):
+        if str(path) == "/proc/1/stat":
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", deny_pid1)
+    tree, verified, err = services._process_tree_checked(
+        proc.pid, root_start=proc.root_start, reaper_pid=proc.reaper_pid, process=proc,
+    )
+    assert tree == {}
+    assert verified is True, f"unexpected verification failure: {err}"
+    services._stop(proc, force=False)
+
+
+def test_pr_t1_pass2_aborted_large_export_persists_truncated_partial_evidence(tmp_path):
+    """PR-T1 Pass 2 P1-3: When partial raw-export parsing exhausts the parse slice of a tight abort budget,
+    Session.record still reserves lock/write budget to persist recovered rows marked truncated=True."""
+    out_dir = tmp_path / "run"
+    out_dir.mkdir()
+    raw_path = out_dir / aiperf_runner.RAW_EXPORT
+    # Write 80 valid large records so parsing under a tight budget stops early on the parse slice.
+    pad = "x" * 200_000
+    lines = [
+        json.dumps({
+            "status": 200,
+            "metadata": {"conversation_id": str(i), "benchmark_phase": "profiling"},
+            "payload": {"prompt": f"p{i}", "pad": pad},
+            "responses": [{"text": json.dumps({"trtmc_timing": {"model_call_ms": 12.5}, "text": "ok"})}],
+        }) + "\n"
+        for i in range(80)
+    ]
+    raw_path.write_text("".join(lines), encoding="utf-8")
+
+    sess = execution.Session(
+        out=tmp_path / "ledger", measurement={}, gpu_probe=lambda: None,
+        work_evidence=lambda _obs: {"tokens": 1}, same_work=lambda a, b: True,
+    )
+    run_obj = aiperf_runner.AiperfRun(out_dir, -1, ["aiperf"])
+    meta = {
+        "name": "w", "role": "quality", "identity": {"side": "reference", "mode": "compile"},
+        "gpu_busy_percent": None, "warmup": 0, "expected_requests": 80,
+    }
+    # Give a very short deadline so ledger_records hits parse_deadline after a prefix; persistence must STILL succeed!
+    tight_deadline = time.monotonic() + 0.04
+    sess.record(run_obj, meta, deadline=tight_deadline, strict_deadline=False)
+    ledger_file = tmp_path / "ledger" / "execution.jsonl"
+    assert ledger_file.is_file() and ledger_file.stat().st_size > 0
+    assert len(sess.batches) == 1
+    persisted = json.loads(ledger_file.read_text(encoding="utf-8").splitlines()[0])
+    assert persisted["aiperf_exit"] == -1
+    assert len(persisted["records"]) >= 1
+    if len(persisted["records"]) < 80:
+        assert persisted.get("truncated") is True

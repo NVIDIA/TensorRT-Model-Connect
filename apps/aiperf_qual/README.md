@@ -200,8 +200,8 @@ the full benchmark starts, every `compile` attempt (including `quality_only` wor
 two-sample compile probe (preferring distinct inputs and replaying when only one safe input exists,
 recording timing and `compiled_graphs`/`graph_breaks` to `compile-probe.json`)
 and runs AIPerf with a fail-fast health/error monitor. Default budgets are `compile_probe_timeout_s: 600`
-(total probe selection + execution budget) and `compile_request_timeout_s: 300` (per-request timeout during
-compiled runs); both can be configured in the environment or overridden per model in `reference` (model
+(total probe selection + execution budget shared across the two compile probes) and `compile_request_timeout_s: 300`
+(per-request timeout for AIPerf and settling requests during compiled runs); both can be configured in the environment or overridden per model in `reference` (model
 `reference` takes precedence over environment, both must be positive finite seconds, and both are capped by
 the profile's `deadlines.<profile>` budget). A compile run that fails (an error, a probe or request
 timeout, a function recompiling past Dynamo's limit, or no compiled graph running) stops its server and

@@ -1664,6 +1664,7 @@ def serving_replicas(environment: Environment, model: dict[str, Any], backend: s
     finally:
         exc_info = (type(body_error), body_error, body_error.__traceback__) if body_error is not None else (None, None, None)
         teardown_fatal: BaseException | None = body_error if isinstance(body_error, GpuStateError) else None
+        teardown_base: BaseException | None = body_error if (body_error is not None and not isinstance(body_error, Exception)) else None
         teardown_cancel: BaseException | None = body_error if isinstance(body_error, cancel.Cancelled) else None
         teardown_other: BaseException | None = None
         for cm in reversed(entered):
@@ -1672,15 +1673,19 @@ def serving_replicas(environment: Environment, model: dict[str, Any], backend: s
             except BaseException as exit_err:  # noqa: BLE001 - stop every replica and preserve fatal priority
                 if isinstance(exit_err, GpuStateError):
                     teardown_fatal = teardown_fatal or exit_err
+                elif not isinstance(exit_err, Exception):
+                    teardown_base = teardown_base or exit_err
                 elif isinstance(exit_err, cancel.Cancelled):
                     teardown_cancel = teardown_cancel or exit_err
                 elif teardown_other is None and exit_err is not body_error:
                     teardown_other = exit_err
         if teardown_fatal is not None and teardown_fatal is not body_error:
             raise teardown_fatal
-        if teardown_fatal is None and teardown_cancel is not None and teardown_cancel is not body_error:
+        if teardown_fatal is None and teardown_base is not None and teardown_base is not body_error:
+            raise teardown_base
+        if teardown_fatal is None and teardown_base is None and teardown_cancel is not None and teardown_cancel is not body_error:
             raise teardown_cancel
-        if teardown_fatal is None and teardown_cancel is None and body_error is None and teardown_other is not None:
+        if teardown_fatal is None and teardown_base is None and teardown_cancel is None and body_error is None and teardown_other is not None:
             raise teardown_other
 
 
@@ -2069,24 +2074,31 @@ def _process_tree_checked(group: int, *, marker: str | None = None, root_start: 
     available, and sets ``verified=False`` whenever cleanup cannot be positively confirmed."""
     entries: dict[int, tuple[int, int, str]] = {}
     scan_error: str | None = None
-    stat_error: str | None = None
+    unreadable_stats: dict[int, tuple[str, int | None]] = {}
     me = os.getpid()
     me_str = str(me)
+    my_uid = os.getuid()
     try:
         with os.scandir("/proc") as proc_entries:
             for entry in proc_entries:
                 name = entry.name
                 if not name.isdigit() or name == me_str:
                     continue
+                pid_val = int(name)
                 try:
                     with open(f"/proc/{name}/stat", "rb") as handle:
                         fields = handle.read().rsplit(b") ", 1)[1].split()
                     if not fields or fields[0] == b"Z" or len(fields) <= 19:
                         continue
-                    entries[int(name)] = (int(fields[1]), int(fields[2]), fields[19].decode("ascii", errors="ignore"))
+                    entries[pid_val] = (int(fields[1]), int(fields[2]), fields[19].decode("ascii", errors="ignore"))
                 except OSError as err:
-                    if err.errno not in (errno.ENOENT, errno.ESRCH) and stat_error is None:
-                        stat_error = f"{type(err).__name__}: {err}"
+                    if err.errno not in (errno.ENOENT, errno.ESRCH):
+                        entry_uid: int | None = None
+                        try:
+                            entry_uid = entry.stat().st_uid
+                        except OSError:
+                            entry_uid = None
+                        unreadable_stats[pid_val] = (f"{type(err).__name__}: {err}", entry_uid)
                     continue
                 except (IndexError, ValueError):
                     continue
@@ -2150,16 +2162,37 @@ def _process_tree_checked(group: int, *, marker: str | None = None, root_start: 
         found.discard(reaper_pid)
     result = {pid: entries[pid][2] for pid in found if pid in entries}
     # Always verify subreaper liveness and merge its authoritative descendant view when supervised.
+    sub_desc: dict[int, str] | None = None
+    subreaper_authoritative = False
     sub_fn = getattr(process, "subreaper_descendants", None)
     if callable(sub_fn) and reaper_pid is not None and not getattr(process, "_closed", False):
         sub_desc = sub_fn()
         if sub_desc is None:
             return result, False, "subreaper exited or stopped responding; descendant ownership proof lost"
+        subreaper_authoritative = True
         for pid, start in sub_desc.items():
             if pid != me and pid != reaper_pid and not (known_starts and pid in known_starts and known_starts[pid] != start):
                 result.setdefault(pid, start)
-    if stat_error is not None:
-        return result, False, stat_error
+    if unreadable_stats:
+        owned_pids: set[int] = {group}
+        if reaper_pid is not None:
+            owned_pids.add(reaper_pid)
+        if known_starts:
+            owned_pids.update(known_starts.keys())
+        if sub_desc:
+            owned_pids.update(sub_desc.keys())
+        owned_pids.update(result.keys())
+        # Distinguish unrelated host process visibility restrictions (different UID or outside authoritative
+        # subreaper's confirmed descendant set) from genuine failures to verify owned processes.
+        child_exited = process is not None and hasattr(process, "poll") and process.poll() is not None
+        for pid_val, (err_msg, entry_uid) in unreadable_stats.items():
+            if pid_val in owned_pids:
+                return result, False, err_msg
+            if entry_uid is not None and entry_uid != my_uid:
+                continue
+            if subreaper_authoritative and child_exited and not sub_desc:
+                continue
+            return result, False, err_msg
     return result, True, None
 
 
@@ -2239,64 +2272,81 @@ def _stop(process: subprocess.Popen, *, force: bool = False, port: int | None = 
           marker: str | None = None, root_start: str | None = None,
           min_start: int | None = None) -> None:
     reaper_pid = getattr(process, "reaper_pid", None)
-    if root_start is None:
-        root_start = getattr(process, "root_start", None)
-    if root_start is None:
-        if marker is not None:
-            token = f"{SERVER_INSTANCE_ENV}={marker}".encode()
-            if _has_env_marker(process.pid, token):
+    deferred_interrupt: BaseException | None = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigint = None
+    sigint_deferred = False
+    if in_main_thread:
+        try:
+            prev_sigint = signal.getsignal(signal.SIGINT)
+
+            def _defer_sigint(_signum: int, _frame: Any) -> None:
+                nonlocal sigint_deferred
+                sigint_deferred = True
+
+            signal.signal(signal.SIGINT, _defer_sigint)
+        except (ValueError, OSError):
+            prev_sigint = None
+
+    def _run_cleanup(*, force_kill: bool) -> None:
+        nonlocal root_start, marker
+        if root_start is None:
+            root_start = getattr(process, "root_start", None)
+        if root_start is None:
+            if marker is not None:
+                token = f"{SERVER_INSTANCE_ENV}={marker}".encode()
+                if _has_env_marker(process.pid, token):
+                    root_start = _pid_starttime(process.pid)
+            if root_start is None and process.poll() is None:
+                # An unreaped child PID cannot be reused by the kernel until wait() completes.
                 root_start = _pid_starttime(process.pid)
-        if root_start is None and process.poll() is None:
-            # An unreaped child PID cannot be reused by the kernel until wait() completes.
-            root_start = _pid_starttime(process.pid)
-    if marker is None and root_start is not None and _pid_starttime(process.pid) == root_start:
-        marker = _read_env_marker(process.pid)
-    tree, scan_ok, scan_err = _process_tree_checked(
-        process.pid, marker=marker, root_start=root_start, min_start=min_start,
-        reaper_pid=reaper_pid, process=process,
-    )
-    if root_start is not None and process.pid not in tree and _pid_starttime(process.pid) == root_start:
-        tree[process.pid] = root_start
-
-    def _scan() -> tuple[dict[int, str], bool, str | None]:
-        nonlocal scan_ok, scan_err
-        fresh, ok, err = _process_tree_checked(
-            process.pid, marker=marker, root_start=root_start, known_starts=tree,
-            min_start=min_start, reaper_pid=reaper_pid, process=process,
+        if marker is None and root_start is not None and _pid_starttime(process.pid) == root_start:
+            marker = _read_env_marker(process.pid)
+        tree, scan_ok, scan_err = _process_tree_checked(
+            process.pid, marker=marker, root_start=root_start, min_start=min_start,
+            reaper_pid=reaper_pid, process=process,
         )
-        _merge_tree(tree, fresh)
-        scan_ok = ok
-        scan_err = err
-        return fresh, ok, err
+        if root_start is not None and process.pid not in tree and _pid_starttime(process.pid) == root_start:
+            tree[process.pid] = root_start
 
-    def _living_pids(fresh_scan: Mapping[int, str] | None = None) -> dict[int, str]:
-        nonlocal scan_ok, scan_err
-        living: dict[int, str] = {}
-        for pid, start in tree.items():
-            pst, pok = _pid_starttime_checked(pid)
-            if not pok:
-                scan_ok = False
-                scan_err = scan_err or f"/proc/{pid}/stat unreadable"
-                living[pid] = start
-            elif pst == start:
-                living[pid] = start
-        if fresh_scan:
-            for pid, start in fresh_scan.items():
-                if pid in tree and tree[pid] == start:
-                    living.setdefault(pid, start)
-        return living
+        def _scan() -> tuple[dict[int, str], bool, str | None]:
+            nonlocal scan_ok, scan_err
+            fresh, ok, err = _process_tree_checked(
+                process.pid, marker=marker, root_start=root_start, known_starts=tree,
+                min_start=min_start, reaper_pid=reaper_pid, process=process,
+            )
+            _merge_tree(tree, fresh)
+            scan_ok = ok
+            scan_err = err
+            return fresh, ok, err
 
-    def _signal_with_fallback(targets: Mapping[int, str], sig: int) -> tuple[bool, bool]:
-        attempted, succeeded = _signal_tree(process.pid, targets, sig, root_start=root_start, process=process)
-        if scan_err is not None and os.kill is _REAL_OS_KILL and os.killpg is _REAL_OS_KILLPG:
-            sub_kill = getattr(process, "subreaper_kill", None)
-            if callable(sub_kill) and sub_kill(sig) is not None:
-                attempted = True
-                succeeded = True
-        return attempted, succeeded
+        def _living_pids(fresh_scan: Mapping[int, str] | None = None) -> dict[int, str]:
+            nonlocal scan_ok, scan_err
+            living: dict[int, str] = {}
+            for pid, start in tree.items():
+                pst, pok = _pid_starttime_checked(pid)
+                if not pok:
+                    scan_ok = False
+                    scan_err = scan_err or f"/proc/{pid}/stat unreadable"
+                    living[pid] = start
+                elif pst == start:
+                    living[pid] = start
+            if fresh_scan:
+                for pid, start in fresh_scan.items():
+                    if pid in tree and tree[pid] == start:
+                        living.setdefault(pid, start)
+            return living
 
-    try:
-        if force:
+        def _signal_with_fallback(targets: Mapping[int, str], sig: int) -> tuple[bool, bool]:
+            attempted, succeeded = _signal_tree(process.pid, targets, sig, root_start=root_start, process=process)
+            if scan_err is not None and os.kill is _REAL_OS_KILL and os.killpg is _REAL_OS_KILLPG:
+                sub_kill = getattr(process, "subreaper_kill", None)
+                if callable(sub_kill) and sub_kill(sig) is not None:
+                    attempted = True
+                    succeeded = True
+            return attempted, succeeded
+
+        if force_kill:
             attempted, succeeded = _signal_with_fallback(tree, signal.SIGTERM)
             wait_cap = FORCE_STOP_S if (succeeded or not attempted) else min(FORCE_STOP_S, 0.1)
             deadline = time.monotonic() + wait_cap
@@ -2395,10 +2445,29 @@ def _stop(process: subprocess.Popen, *, force: bool = False, port: int | None = 
                 )
             if not _port_free(port):
                 raise GpuStateError(f"port {port} remained in use after stopping server (pid {process.pid}); refusing to continue on unclean GPU")
+
+    try:
+        try:
+            _run_cleanup(force_kill=force)
+        except KeyboardInterrupt as exc:
+            deferred_interrupt = exc
+            # Complete forced SIGKILL cleanup and verification even if an interrupt hit mid-scan or mid-stop.
+            _run_cleanup(force_kill=True)
     finally:
-        close_reaper = getattr(process, "close_reaper", None)
-        if callable(close_reaper):
-            close_reaper(wait_s=0.5 if process.poll() is not None else 0.0)
+        try:
+            close_reaper = getattr(process, "close_reaper", None)
+            if callable(close_reaper):
+                close_reaper(wait_s=0.5 if process.poll() is not None else 0.0)
+        finally:
+            if in_main_thread and prev_sigint is not None:
+                try:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                except (ValueError, OSError):
+                    pass
+    if deferred_interrupt is not None:
+        raise deferred_interrupt
+    if sigint_deferred:
+        raise KeyboardInterrupt()
 
 
 def _invoke_stop(process: subprocess.Popen, *, force: bool = False, port: int | None = None,

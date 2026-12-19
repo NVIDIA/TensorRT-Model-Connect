@@ -588,20 +588,31 @@ class Session:
         identity = dict(metadata["identity"])
         units = metadata.get("units")
         rows = []
+        # For best-effort partial abort capture (strict_deadline=False), reserve a bounded tail of the budget
+        # for serialization, lock acquisition, and atomic append so recovered prefix rows are never lost.
+        parse_deadline = deadline
+        persist_deadline = deadline
+        if not strict_deadline and deadline is not None:
+            now_mono = time.monotonic()
+            remaining = max(0.0, deadline - now_mono)
+            parse_share = max(0.01, remaining * 0.70)
+            parse_deadline = min(deadline, now_mono + parse_share)
+            persist_deadline = max(deadline, parse_deadline + max(0.15, remaining * 0.30))
         if hasattr(run, "conversation_indices"):
             ci_params = inspect.signature(run.conversation_indices).parameters
             ci_kw: dict[str, Any] = {}
             if "deadline" in ci_params:
-                ci_kw["deadline"] = deadline
+                ci_kw["deadline"] = parse_deadline
             if "strict_deadline" in ci_params:
                 ci_kw["strict_deadline"] = strict_deadline
             indices = run.conversation_indices(**ci_kw)
         else:
             indices = {}
         if hasattr(run, "ledger_records"):
-            records = run.ledger_records(deadline=deadline, strict_deadline=strict_deadline)
+            records = run.ledger_records(deadline=parse_deadline, strict_deadline=strict_deadline)
         else:
             records = run.raw_records()
+        truncated = bool(not strict_deadline and parse_deadline is not None and time.monotonic() >= parse_deadline)
         for ordinal, raw in enumerate(records):
             if strict_deadline and deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("ledger recording exceeded run deadline")
@@ -646,13 +657,15 @@ class Session:
             cancel.check()
         if strict_deadline and deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("ledger recording exceeded run deadline")
-        captured_metrics = aiperf_metrics.capture(run, deadline=deadline, strict_deadline=strict_deadline)
+        captured_metrics = aiperf_metrics.capture(run, deadline=parse_deadline, strict_deadline=strict_deadline)
         if strict_deadline:
             cancel.check()
         if strict_deadline and deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("ledger recording exceeded run deadline")
+        if not strict_deadline and persist_deadline is not None:
+            persist_deadline = max(persist_deadline, time.monotonic() + 0.15)
         attempt_id = _ATTEMPT_ID.get()
-        self._acquire_lock(deadline=deadline, strict_deadline=strict_deadline)
+        self._acquire_lock(deadline=persist_deadline, strict_deadline=strict_deadline)
         try:
             if strict_deadline:
                 cancel.check()
@@ -669,6 +682,7 @@ class Session:
                      "identity": identity, "gpu_busy_percent": metadata["gpu_busy_percent"],
                      "warmup": metadata["warmup"], "expected_requests": metadata.get("expected_requests"),
                      "aiperf_exit": run.exit_code, "aiperf_metrics": captured_metrics, "records": rows,
+                     **({"truncated": True} if truncated else {}),
                      **({"attempt_id": attempt_id} if attempt_id is not None else {})}
             line_bytes = (json.dumps(batch, default=str) + "\n").encode("utf-8")
             if strict_deadline:
@@ -678,7 +692,7 @@ class Session:
             self.out.mkdir(parents=True, exist_ok=True)
             _, write_timed_out = _append_line_bounded(
                 self.out / self.records_name, line_bytes,
-                deadline=deadline, strict_deadline=strict_deadline,
+                deadline=persist_deadline, strict_deadline=strict_deadline,
                 on_committed=lambda: self.batches.append(batch),
             )
             if strict_deadline:
