@@ -24,6 +24,14 @@ bool is_char_field(const nvinfer1::PluginField& f) noexcept {
            f.length >= 0;
 }
 
+std::string read_char_field(const nvinfer1::PluginField& field) {
+    std::string value(static_cast<const char*>(field.data), static_cast<std::size_t>(field.length));
+    // ONNX can include the NUL in the field length. V3 serializes the string without it.
+    if (!value.empty() && value.back() == '\0')
+        value.pop_back();
+    return value;
+}
+
 bool read_plugin_fields(nvinfer1::PluginFieldCollection const* fc, std::string& kernel_name,
                         std::string& shape_spec) {
     bool has_kernel_name = false;
@@ -37,11 +45,10 @@ bool read_plugin_fields(nvinfer1::PluginFieldCollection const* fc, std::string& 
             continue;
         }
         if (std::strcmp(f.name, "kernel_name") == 0) {
-            kernel_name.assign(static_cast<const char*>(f.data),
-                               static_cast<std::size_t>(f.length));
+            kernel_name = read_char_field(f);
             has_kernel_name = true;
         } else if (std::strcmp(f.name, "shape_spec") == 0) {
-            shape_spec.assign(static_cast<const char*>(f.data), static_cast<std::size_t>(f.length));
+            shape_spec = read_char_field(f);
             has_shape_spec = true;
         }
     }
