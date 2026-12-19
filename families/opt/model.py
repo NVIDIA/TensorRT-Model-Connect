@@ -288,8 +288,36 @@ def _validate_tokenizer_json(payload: bytes, source: str) -> bytes:
         for token, token_id in vocab.items()
     ):
         raise ValueError(f"OPT tokenizer.json from {source} must contain a non-empty model.vocab with integer token IDs")
+    vocab_size = len(vocab)
+    seen_ids: set[int] = set()
+    for token, token_id in vocab.items():
+        if token_id >= vocab_size or token_id in seen_ids:
+            raise ValueError(
+                f"OPT tokenizer.json from {source} must have unique, dense model.vocab IDs in [0, {vocab_size}) "
+                f"(invalid id {token_id} for {token!r})"
+            )
+        seen_ids.add(token_id)
     if not merges:
         raise ValueError(f"OPT tokenizer.json from {source} must contain non-empty model.merges")
+    for idx, entry in enumerate(merges):
+        if isinstance(entry, list):
+            if len(entry) != 2 or not all(isinstance(part, str) and part for part in entry):
+                raise ValueError(
+                    f"OPT tokenizer.json from {source} has malformed merge at index {idx}: "
+                    "array merges must contain two non-empty strings"
+                )
+        elif isinstance(entry, str):
+            space_pos = entry.find(" ")
+            if space_pos <= 0 or space_pos >= len(entry) - 1:
+                raise ValueError(
+                    f"OPT tokenizer.json from {source} has malformed merge at index {idx}: "
+                    "string merges must be 'first second' with two non-empty tokens"
+                )
+        else:
+            raise ValueError(
+                f"OPT tokenizer.json from {source} has malformed merge at index {idx}: "
+                "merges must be 'first second' strings or [first, second] string pairs"
+            )
     return payload
 
 

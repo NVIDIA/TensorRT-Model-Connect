@@ -164,12 +164,17 @@ serving path:
   `torch.compile` is known to be unsuitable for the native model, pin
   `reference.mode: eager` with a brief reason.
 - Verify the qualification environment, inspect the derived profile plan, and
-  run a local smoke qualification when an environment file is available:
+  run a local smoke qualification when an environment file is available. Run
+  these commands with the qualification orchestrator Python environment created
+  by `apps/aiperf_qual/setup.sh` (not the TensorRT build interpreter):
 
 ```bash
-PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. python3 -m trtmc_aiperf_qual doctor --environment "$ENV"
-PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. python3 -m trtmc_aiperf_qual plan --environment "$ENV" --profile "$PROFILE"
-PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. python3 -m trtmc_aiperf_qual run --environment "$ENV" --profile "$PROFILE" --out "out/$PROFILE" --smoke
+# Activate the qualification environment created by apps/aiperf_qual/setup.sh,
+# or point QUAL_PYTHON directly at its interpreter (e.g. "$QUAL_VENV/bin/python").
+QUAL_PYTHON="${QUAL_PYTHON:-python3}"
+PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. "$QUAL_PYTHON" -m trtmc_aiperf_qual doctor --environment "$ENV"
+PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. "$QUAL_PYTHON" -m trtmc_aiperf_qual plan --environment "$ENV" --profile "$PROFILE"
+PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. "$QUAL_PYTHON" -m trtmc_aiperf_qual run --environment "$ENV" --profile "$PROFILE" --out "out/$PROFILE" --smoke
 ```
 
 Return the resolved model and revision, family, Task, actual commands,

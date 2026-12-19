@@ -16,7 +16,11 @@ from families.opt.model import _resolve_tokenizer_json, _validate_tokenizer_json
 def _valid_bpe_payload() -> bytes:
     return json.dumps({
         "version": "1.0",
-        "model": {"type": "BPE", "vocab": {"</s>": 2, "hello": 3}, "merges": ["h e", "he l"]},
+        "model": {
+            "type": "BPE",
+            "vocab": {"</s>": 0, "h": 1, "e": 2, "l": 3, "o": 4, "he": 5, "hel": 6, "hell": 7, "hello": 8},
+            "merges": ["h e", ["he", "l"], "hel l", "hell o"],
+        },
     }).encode("utf-8")
 
 
@@ -37,8 +41,27 @@ def test_resolve_tokenizer_json_rejects_malformed_or_empty_file(tmp_path):
     with pytest.raises(ValueError, match="non-empty model.vocab"):
         _validate_tokenizer_json(json.dumps({"model": {"vocab": {"a": True}, "merges": ["a b"]}}).encode("utf-8"), "bad-id")
 
+    # Sparse IDs (>= len(vocab)) and duplicate IDs are discarded/corrupted by the native C++ BPE tokenizer.
+    with pytest.raises(ValueError, match="unique, dense model.vocab IDs"):
+        _validate_tokenizer_json(
+            json.dumps({"model": {"vocab": {"</s>": 2, "hello": 3}, "merges": ["h e"]}}).encode("utf-8"),
+            "sparse",
+        )
+    with pytest.raises(ValueError, match="unique, dense model.vocab IDs"):
+        _validate_tokenizer_json(
+            json.dumps({"model": {"vocab": {"a": 0, "b": 0}, "merges": ["a b"]}}).encode("utf-8"),
+            "duplicate",
+        )
+
     with pytest.raises(ValueError, match="non-empty model.merges"):
         _validate_tokenizer_json(json.dumps({"model": {"vocab": {"a": 0}, "merges": []}}).encode("utf-8"), "empty-merges")
+
+    for bad_merge in (["h", 3], ["only_one"], ["a", ""], "nospace", " leadingspace", "trailingspace ", 42):
+        with pytest.raises(ValueError, match="malformed merge"):
+            _validate_tokenizer_json(
+                json.dumps({"model": {"vocab": {"h": 0, "e": 1}, "merges": [bad_merge]}}).encode("utf-8"),
+                "bad-merge",
+            )
 
     with pytest.raises(ValueError, match="not valid JSON"):
         _validate_tokenizer_json(b"{not-json", "test")

@@ -33,28 +33,49 @@ def test_generic_adapter_registry_is_consistent_and_authoritative():
     assert set(registry) == ops
     assert set(ADAPTER_CAPABILITIES) == ops
     assert registry["generate_audio"]["text_sources"] == ("prompt",)
+    assert registry["embed"]["text_sources"] == ("prompt",)
+    assert registry["encode"]["text_sources"] == ("prompt", "token_ids")
     assert supports_generic_reference("generate", "text_generation") is True
-    assert supports_generic_reference("encode", "text_to_embedding") is True
+    assert supports_generic_reference("embed", "text_to_embedding") is True
     for excluded in NO_GENERIC_TASKS:
+        assert supports_generic_reference("generate", excluded) is False
         assert supports_generic_reference("generate_image", excluded) is False
+    for multimodal_task in (
+        "audio_text_to_text",
+        "video_text_to_text",
+        "audio_video_text_to_text",
+        "video_text_to_video_edit",
+        "masked_video_text_to_video",
+    ):
+        assert multimodal_task in NO_GENERIC_TASKS
     assert supports_generic_reference("nonexistent_op", "text_generation") is False
 
 
-@pytest.mark.parametrize("operation", ["encode", "embed", "generate", "token_scores"])
+@pytest.mark.parametrize("operation", ["encode", "head_scores", "generate", "token_scores"])
 @pytest.mark.parametrize("base,override,expected", [
     ({"token_ids": [1, 2, 3]}, {"prompt": "hello"}, {"prompt": "hello"}),
     ({"prompt": "default"}, {"token_ids": [4, 5]}, {"token_ids": [4, 5]}),
     ({"prompt": "default"}, {"prompt": None, "token_ids": [4, 5]}, {"token_ids": [4, 5]}),
     ({"token_ids": [1, 2, 3]}, {"prompt": "hello", "token_ids": None}, {"prompt": "hello"}),
     ({"prompt": "default", "temperature": 0.7, "frequency": 1}, {"prompt": "new", "temperature": None, "frequency": None}, {"prompt": "new"}),
-    # Explicit both prompt and token_ids are preserved so the backend rejects the ambiguous request.
-    ({"prompt": "default"}, {"prompt": "a", "token_ids": [1, 2]}, {"prompt": "a", "token_ids": [1, 2]}),
 ])
 def test_merge_task_request_replaces_text_sources_and_drops_null_overrides(operation, base, override, expected):
     assert openai.merge_task_request(operation, base, override) == expected
 
 
-@pytest.mark.parametrize("operation", ["encode", "embed", "generate", "token_scores"])
+@pytest.mark.parametrize("operation", ["encode", "head_scores", "generate", "token_scores"])
+def test_merge_task_request_rejects_simultaneous_prompt_and_token_ids(operation):
+    with pytest.raises(openai.RequestError, match="not both"):
+        openai.merge_task_request(operation, {"prompt": "default"}, {"prompt": "a", "token_ids": [1, 2]})
+
+
+def test_merge_task_request_rejects_token_ids_for_embed():
+    assert openai.merge_task_request("embed", {"prompt": "old"}, {"prompt": "new"}) == {"prompt": "new"}
+    with pytest.raises(openai.RequestError, match="prompt text, not token_ids"):
+        openai.merge_task_request("embed", {"prompt": "old"}, {"token_ids": [1, 2]})
+
+
+@pytest.mark.parametrize("operation", ["encode", "head_scores", "generate", "token_scores"])
 @pytest.mark.parametrize("base,override,expected", [
     ({"token_ids": [1, 2, 3]}, {"prompt": "hello"}, {"prompt": "hello"}),
     ({"prompt": "default"}, {"token_ids": [4, 5]}, {"token_ids": [4, 5]}),
@@ -87,6 +108,53 @@ def test_task_route_merges_text_sources_and_drops_null_overrides(tmp_path, opera
     response = client.post(f"/v1/tasks/{operation}", json={"request": override})
     assert response.status_code == 200
     assert seen == [expected]
+
+
+def test_task_route_rejects_ambiguous_sources_and_invalid_token_limits_before_dispatch(tmp_path):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from trtmc_perf_serving.app import ServingConfig, create_app
+
+    calls = []
+
+    class _StrictBackend:
+        def __init__(self):
+            self.operation = "generate"
+
+        def describe(self):
+            return {"backend": "reference", "operation": "generate", "mode": "compile"}
+
+        def invoke(self, request, artifact_base):
+            calls.append(dict(request))
+            return Invocation({"text": "ok", "output_tokens": 1, "token_ids": [1]}, 1.0)
+
+        def close(self):
+            pass
+
+    config = ServingConfig(base_request={"prompt": "base"}, records=tmp_path / "records.jsonl", scratch=tmp_path / "scratch")
+    client = TestClient(create_app(_StrictBackend(), config))
+
+    # Simultaneous prompt and token_ids are rejected with HTTP 400 before reaching any adapter (including family adapters).
+    bad_task = client.post("/v1/tasks/generate", json={"request": {"prompt": "hi", "token_ids": [1, 2]}})
+    assert bad_task.status_code == 400
+    assert calls == []
+
+    # Invalid token limits return HTTP 400 without dispatching or poisoning compiled serving readiness.
+    for field in ("max_output_tokens", "max_tokens", "max_completion_tokens"):
+        for bad_value in (0, -5, "bad", True, 1.5):
+            r1 = client.post("/v1/completions", json={"prompt": "hi", field: bad_value})
+            assert r1.status_code == 400, (field, bad_value, r1.status_code)
+            r2 = client.post(
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "hi"}], field: bad_value},
+            )
+            assert r2.status_code == 400, (field, bad_value, r2.status_code)
+    assert calls == []
+    assert client.get("/health/ready").status_code == 200
+    ok = client.post("/v1/completions", json={"prompt": "hi", "max_output_tokens": 4})
+    assert ok.status_code == 200
+    assert len(calls) == 1 and calls[0]["max_new_tokens"] == 4
 
 
 def test_openai_mappers_drop_inherited_token_ids_and_map_max_output_tokens():
@@ -333,3 +401,31 @@ def test_text_encoder_accepts_token_ids_and_rejects_ambiguous_or_oob_inputs(tmp_
     for bad_ids in ([65, 66, 67, 1114112], [65]):
         with pytest.raises(BackendError, match="explicit embedding vocabulary bound"):
             unbounded.invoke({"token_ids": bad_ids}, tmp_path / "unbounded")
+
+    # embed operation aligns with native TextToEmbedding and rejects raw token_ids.
+    emb = object.__new__(TextEncoder)
+    emb.spec = SimpleNamespace(operation="embed", device="cpu", options={})
+    emb.max_length = 4
+    emb.vocab_size = 64
+    emb.forward_kwargs = {}
+    emb.model = _FakeModel()
+    emb.tokenizer = None
+    with pytest.raises(BackendError, match="embed requires prompt text, not token_ids"):
+        emb.invoke({"token_ids": [1, 2]}, tmp_path / "embed")
+
+
+def test_chat_template_internal_type_error_propagates_without_dropping_enable_thinking():
+    class _ThinkingBugTokenizer:
+        chat_template = "{% if enable_thinking %}{{ 1 + 'bad' }}{% endif %}"
+
+        def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=True,
+                                return_tensors=None, return_dict=False, **template_kwargs):
+            if template_kwargs.get("enable_thinking"):
+                raise TypeError("unsupported operand type(s) for +: 'int' and 'str'")
+            return "FALLBACK_NO_THINKING"
+
+    tok = _ThinkingBugTokenizer()
+    with pytest.raises(TypeError, match="unsupported operand"):
+        render_chat_prompt(tok, [{"role": "user", "content": "hi"}], enable_thinking=True)
+    with pytest.raises(TypeError, match="unsupported operand"):
+        _tokenize_chat_prompt(tok, "hi", enable_thinking=True)

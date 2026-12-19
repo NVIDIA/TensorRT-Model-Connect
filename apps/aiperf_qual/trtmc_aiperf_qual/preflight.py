@@ -77,8 +77,13 @@ def missing_packages(environment: Environment, packages: tuple[str, ...]) -> lis
     """Import ``packages`` in serve_python and return failing entries ([] when all import), or probe error."""
     from .services import _serve_env
 
-    completed = subprocess.run([str(environment["serve_python"]), "-c", IMPORT_PROBE, *packages],
-                               capture_output=True, text=True, env=_serve_env(environment), timeout=300)
+    try:
+        completed = subprocess.run([str(environment["serve_python"]), "-c", IMPORT_PROBE, *packages],
+                                   capture_output=True, text=True, env=_serve_env(environment), timeout=300)
+    except subprocess.TimeoutExpired as error:
+        return f"the import probe timed out after {error.timeout}s"
+    except OSError as error:
+        return f"the import probe failed to start: {error}"
     lines = completed.stdout.strip().splitlines()
     try:
         missing = json.loads(lines[-1]) if completed.returncode == 0 and lines else None

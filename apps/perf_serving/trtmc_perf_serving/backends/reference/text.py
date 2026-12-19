@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -12,6 +13,23 @@ import torch
 
 from ..base import BackendError, Invocation
 from .common import ReferenceSpec, invocation, load_image, maybe_compile, required, tensor_observation, timed
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """True when ``fn`` can accept keyword argument ``name`` by signature (explicitly or via ``**kwargs``)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def _plain_chat_text(messages: list[Mapping[str, Any]]) -> str:
@@ -31,20 +49,19 @@ def _is_single_user_message(messages: list[Mapping[str, Any]]) -> bool:
 
 
 def render_chat_prompt(tokenizer: Any, messages: list[dict[str, Any]], *, enable_thinking: bool = False) -> str:
-    """Render ``messages`` to a string with ``tokenizer.apply_chat_template``, handling custom tokenizers
-    that do not accept ``enable_thinking``. Falls back to plain text only for a single user message when
-    the tokenizer defines no ``chat_template``; configuration/template errors and multi-message requests
-    without a template raise rather than dropping conversation roles."""
+    """Render ``messages`` to a string with ``tokenizer.apply_chat_template``, omitting ``enable_thinking``
+    only when the tokenizer's ``apply_chat_template`` signature does not accept it. Falls back to plain text
+    only for a single user message when the tokenizer defines no ``chat_template``; configuration/template
+    errors and multi-message requests without a template raise rather than dropping conversation roles."""
     if getattr(tokenizer, "chat_template", None) is None:
         if _is_single_user_message(messages):
             return _plain_chat_text(messages)
         raise ValueError("tokenizer has no chat_template; cannot render multi-message or non-user conversation")
-    kwargs: dict[str, Any] = {"add_generation_prompt": True, "tokenize": False, "enable_thinking": enable_thinking}
-    try:
-        return str(tokenizer.apply_chat_template(messages, **kwargs))
-    except TypeError:
-        kwargs.pop("enable_thinking", None)
-        return str(tokenizer.apply_chat_template(messages, **kwargs))
+    apply_fn = tokenizer.apply_chat_template
+    kwargs: dict[str, Any] = {"add_generation_prompt": True, "tokenize": False}
+    if _accepts_kwarg(apply_fn, "enable_thinking"):
+        kwargs["enable_thinking"] = enable_thinking
+    return str(apply_fn(messages, **kwargs))
 
 
 def _tokenize_chat_prompt(
@@ -60,21 +77,18 @@ def _tokenize_chat_prompt(
     if getattr(tokenizer, "chat_template", None) is None:
         inputs = tokenizer(prompt, return_tensors="pt")
         return inputs if encoder_decoder else _without_appended_eos(inputs, tokenizer, prompt)
+    apply_fn = tokenizer.apply_chat_template
+    if not (_accepts_kwarg(apply_fn, "return_tensors") and _accepts_kwarg(apply_fn, "return_dict")):
+        text = render_chat_prompt(tokenizer, messages, enable_thinking=enable_thinking)
+        return tokenizer(text, return_tensors="pt", add_special_tokens=False)
     kwargs: dict[str, Any] = {
         "add_generation_prompt": True,
         "return_tensors": "pt",
         "return_dict": True,
-        "enable_thinking": enable_thinking,
     }
-    try:
-        rendered = tokenizer.apply_chat_template(messages, **kwargs)
-    except TypeError:
-        kwargs.pop("enable_thinking", None)
-        try:
-            rendered = tokenizer.apply_chat_template(messages, **kwargs)
-        except TypeError:
-            text = render_chat_prompt(tokenizer, messages, enable_thinking=enable_thinking)
-            return tokenizer(text, return_tensors="pt", add_special_tokens=False)
+    if _accepts_kwarg(apply_fn, "enable_thinking"):
+        kwargs["enable_thinking"] = enable_thinking
+    rendered = apply_fn(messages, **kwargs)
     if isinstance(rendered, str):
         return tokenizer(rendered, return_tensors="pt", add_special_tokens=False)
     if isinstance(rendered, list):
@@ -334,7 +348,10 @@ class TextEncoder:
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Invocation:
         if request.get("prompt") is not None and request.get("token_ids") is not None:
             raise BackendError("specify either prompt or token_ids, not both")
+        pooled = self.spec.operation == "embed"
         if request.get("token_ids") is not None:
+            if pooled:
+                raise BackendError("embed requires prompt text, not token_ids")
             raw_ids = request["token_ids"]
             if not isinstance(raw_ids, list) or not raw_ids or not all(isinstance(t, int) and not isinstance(t, bool) for t in raw_ids):
                 raise BackendError("token_ids must be a non-empty list of integers")
@@ -353,7 +370,6 @@ class TextEncoder:
         else:
             batch = self.tokenizer(str(required(request, "prompt")), return_tensors="pt", truncation=self.max_length is not None,
                                    max_length=self.max_length).to(self.spec.device)
-        pooled = self.spec.operation == "embed"
         all_tokens = not pooled and bool(self.spec.options.get("all_tokens"))
 
         def run() -> torch.Tensor:

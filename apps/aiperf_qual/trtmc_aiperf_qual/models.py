@@ -17,6 +17,7 @@ A precision variant without a configuration of its own takes its highest-precisi
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -28,20 +29,24 @@ from .config import CONFIG_ROOT, ConfigError, Environment, load_suite
 from .compat import configuration
 
 def _load_generic_adapter_registry() -> tuple[set[str], set[str]]:
-    """Consume the single authoritative generic reference registry from ``trtmc_perf_serving``."""
-    try:
-        from trtmc_perf_serving.backends.reference.registry import NO_GENERIC_TASKS as _SERVE_NO_GENERIC
-        from trtmc_perf_serving.backends.reference.registry import supported_operations
+    """Consume the single authoritative generic reference registry from ``trtmc_perf_serving``.
 
-        return set(supported_operations()), set(_SERVE_NO_GENERIC)
-    except ImportError:
-        repo_serving = Path(__file__).resolve().parents[2] / "perf_serving"
-        if repo_serving.is_dir() and str(repo_serving) not in sys.path:
-            sys.path.insert(0, str(repo_serving))
-        from trtmc_perf_serving.backends.reference.registry import NO_GENERIC_TASKS as _SERVE_NO_GENERIC
-        from trtmc_perf_serving.backends.reference.registry import supported_operations
+    Prefer the checkout's own ``registry.py`` directly (without importing the parent serving
+    package or PyTorch) so an older installed ``trtmc_perf_serving`` on ``sys.path`` cannot
+    shadow it or pull in optional runtime dependencies.
+    """
+    registry_file = Path(__file__).resolve().parents[2] / "perf_serving" / "trtmc_perf_serving" / "backends" / "reference" / "registry.py"
+    if registry_file.is_file():
+        spec = importlib.util.spec_from_file_location("_trtmc_checkout_reference_registry", registry_file)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"failed to load generic reference registry from {registry_file}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return set(module.supported_operations()), set(module.NO_GENERIC_TASKS)
+    from trtmc_perf_serving.backends.reference.registry import NO_GENERIC_TASKS as _SERVE_NO_GENERIC
+    from trtmc_perf_serving.backends.reference.registry import supported_operations
 
-        return set(supported_operations()), set(_SERVE_NO_GENERIC)
+    return set(supported_operations()), set(_SERVE_NO_GENERIC)
 
 
 # Operations and task exclusions consumed from trtmc_perf_serving.backends.reference.

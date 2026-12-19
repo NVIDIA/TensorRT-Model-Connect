@@ -18,7 +18,7 @@ from .files import FILE_KEY
 # Sent by aiperf/OpenAI clients but irrelevant to the operation request.
 _TRANSPORT_FIELDS = {"model", "stream", "stream_options", "user", "n", "response_format", "encoding_format"}
 # Operations accepting mutually exclusive text sources (``prompt`` or ``token_ids``).
-_TEXT_SOURCE_OPERATIONS = frozenset({"token_scores", "encode", "embed", "generate"})
+_TEXT_SOURCE_OPERATIONS = frozenset({"token_scores", "head_scores", "encode", "generate"})
 
 
 def merge_task_request(operation: str, base_request: Mapping[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
@@ -26,15 +26,25 @@ def merge_task_request(operation: str, base_request: Mapping[str, Any], override
 
     - Any key explicitly set to ``None`` in ``overrides`` removes that inherited base field (allowing
       model/suite configs to suppress controls the Task does not declare instead of triggering HTTP 422).
-    - For text-source operations (``token_scores``, ``encode``, ``embed``, ``generate``), providing exactly
-      one of ``prompt`` or ``token_ids`` replaces the catalog default rather than sending both.
+    - For text-source operations (``token_scores``, ``head_scores``, ``encode``, ``generate``), providing
+      exactly one of ``prompt`` or ``token_ids`` replaces the catalog default rather than sending both;
+      specifying both non-null sources is rejected centrally before backend dispatch.
+    - For ``embed``, native ``TextToEmbedding`` requires UTF-8 text (``prompt``), so ``token_ids`` is rejected.
     """
     inputs = {**base_request, **overrides}
     for key, value in overrides.items():
         if value is None:
             inputs.pop(key, None)
-    if operation in _TEXT_SOURCE_OPERATIONS and (overrides.get("prompt") is None) != (overrides.get("token_ids") is None):
-        inputs.pop("token_ids" if overrides.get("prompt") is not None else "prompt", None)
+    if operation == "embed":
+        if overrides.get("prompt") is not None and overrides.get("token_ids") is None:
+            inputs.pop("token_ids", None)
+        if inputs.get("token_ids") is not None:
+            raise RequestError("embed requires prompt text, not token_ids")
+    elif operation in _TEXT_SOURCE_OPERATIONS:
+        if (overrides.get("prompt") is None) != (overrides.get("token_ids") is None):
+            inputs.pop("token_ids" if overrides.get("prompt") is not None else "prompt", None)
+        if inputs.get("prompt") is not None and inputs.get("token_ids") is not None:
+            raise RequestError(f"{operation} accepts either prompt or token_ids, not both")
     return inputs
 
 
@@ -50,10 +60,17 @@ def _check_fields(body: Mapping[str, Any], allowed: set[str]) -> None:
         raise RequestError("only n=1 is supported")
 
 
+def _positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise RequestError(f"{name} must be a positive integer")
+    return value
+
+
 def _sampling(body: Mapping[str, Any], request: dict[str, Any]) -> None:
-    for source, target in (("max_output_tokens", "max_new_tokens"), ("max_tokens", "max_new_tokens"),
-                           ("max_completion_tokens", "max_new_tokens"),
-                           ("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
+    for source in ("max_output_tokens", "max_tokens", "max_completion_tokens"):
+        if body.get(source) is not None:
+            request["max_new_tokens"] = _positive_int(source, body[source])
+    for source, target in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
                            ("min_p", "min_p"), ("seed", "seed")):
         if body.get(source) is not None:
             request[target] = body[source]

@@ -3,8 +3,8 @@
 
 """Dependency-free capability registry for generic Python reference adapters.
 
-Kept free of PyTorch and serving-runtime imports so isolated orchestrator tools
-(such as ``trtmc_aiperf_qual``) can consume the authoritative registry directly.
+Kept free of PyTorch and serving-runtime imports so external qualification and
+orchestrator tools can consume the authoritative registry directly.
 """
 
 from __future__ import annotations
@@ -12,11 +12,17 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 # Tasks whose inputs the generic adapters would silently ignore (for example a world-model context,
-# a text prompt for masks, or an initial video frame): only a family's own native adapter serves them.
+# a text prompt for masks, audio/video inputs on text/image-only adapters, or an initial video frame):
+# only a family's own native adapter serves them.
 NO_GENERIC_TASKS: frozenset[str] = frozenset({
     "world_model_generation",
     "text_prompted_segmentation",
     "initial_image_text_to_video",
+    "audio_text_to_text",
+    "video_text_to_text",
+    "audio_video_text_to_text",
+    "video_text_to_video_edit",
+    "masked_video_text_to_video",
 })
 
 # Authoritative capability metadata for each generic Python reference adapter.
@@ -31,7 +37,7 @@ ADAPTER_CAPABILITIES: Mapping[str, Mapping[str, Any]] = {
     },
     "translate": {"module": "text", "adapter": "Translation", "text_sources": ("source_text",)},
     "encode": {"module": "text", "adapter": "TextEncoder", "text_sources": ("prompt", "token_ids")},
-    "embed": {"module": "text", "adapter": "TextEncoder", "text_sources": ("prompt", "token_ids")},
+    "embed": {"module": "text", "adapter": "TextEncoder", "text_sources": ("prompt",)},
     "rerank": {"module": "text", "adapter": "Reranker", "text_sources": ("query", "documents")},
     "classify": {"module": "media", "adapter": "Vision", "media_inputs": ("image_path",)},
     "detect": {"module": "media", "adapter": "Vision", "media_inputs": ("image_path",)},
