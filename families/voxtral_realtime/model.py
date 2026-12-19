@@ -78,12 +78,14 @@ def build(request, writer):
         raise ValueError("Voxtral Realtime requires speech_transcription with the BF16 TensorRT backend")
     if request.dynamic_kv_cache:
         raise NotImplementedError("voxtral_realtime does not support dynamic_kv_cache")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"Voxtral Realtime quantization must be none or fp8, not {quantization!r}")
     if (request.max_batch_size != 1 or request.tensor_parallel_size != 1
-            or request.context_parallel_size != 1
-            or request.quantization not in (None, "none") or request.fp32_layers
+            or request.context_parallel_size != 1 or request.fp32_layers
             or request.image_height or request.image_width or request.video_num_frames
             or request.mtp_seq_len):
-        raise ValueError("Voxtral Realtime requires a single unquantized fixed-capacity audio decoder")
+        raise ValueError("Voxtral Realtime requires a single fixed-capacity audio decoder")
     from .graph import audio_encoder, text_decoder, write_plan
 
     path = Path(request.model_dir)
@@ -105,9 +107,20 @@ def build(request, writer):
         raise ValueError("mel filters have an unexpected shape")
     writer.set_header(family="voxtral_realtime", task=request.task, backend=request.backend)
     with safe_open(path / "model.safetensors", framework="np") as weights:
-        for name, graph in (("encoder.plan", audio_encoder), ("decoder.plan", text_decoder)):
+        quant = None
+        if quantization != "none":
+            from .quantization import NORM, decoder_quantization
+
+            quantized = [name for name in weights.keys()
+                         if name.endswith(("weight_scale", "input_scale", "weight_scale_2", "_amax"))]
+            if quantized or "quantization_config" in config or "quantization" in config:
+                raise ValueError("Voxtral Realtime checkpoint is already quantized; FP8 self-quantization "
+                                 "needs the original checkpoint")
+            quant = decoder_quantization(config, weights.get_tensor(NORM), quantization)
+        for name, graph, recipe in (("encoder.plan", audio_encoder, None),
+                                    ("decoder.plan", text_decoder, quant)):
             with writer.open_section(name) as output:
-                write_plan(output, graph, config, weights, capacity, request.verbose)
+                write_plan(output, graph, config, weights, capacity, request.verbose, recipe)
     writer.add_json("runtime.json", metadata)
     writer.add_bytes("mel_filters.f32", mel.tobytes())
     writer.add_bytes("vocabulary.bin", _vocabulary(path / "tekken.json", text["vocab_size"],
