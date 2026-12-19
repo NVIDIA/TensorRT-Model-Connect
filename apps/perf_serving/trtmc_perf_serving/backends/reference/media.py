@@ -23,6 +23,7 @@ from .common import (
     maybe_compile,
     parse_float,
     parse_int,
+    parse_seed,
     require_generic_support,
     required,
     tensor_observation,
@@ -243,7 +244,7 @@ class SpeechSynthesis:
         # Same generation as the accepted Bark reference: Bark's own (sampled) generation configs, a
         # fixed seed (42 by default), and a semantic token budget only when the request sets one.
         inputs = self.processor(str(required(request, "prompt"))).to(self.spec.device)
-        seed = parse_int("seed", request.get("seed", 42))
+        seed = parse_seed("seed", request.get("seed", 42))
         torch.manual_seed(seed if seed >= 0 else 42)
         kwargs = {}
         max_new = parse_int("max_new_tokens", request.get("max_new_tokens", 0), minimum=0)
@@ -303,7 +304,10 @@ class Diffusion:
             maybe_compile(denoiser, spec)
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Invocation:
-        kwargs: dict[str, Any] = {"prompt": str(required(request, "prompt")), "output_type": "np"}
+        raw_prompt = required(request, "prompt")
+        if not isinstance(raw_prompt, str):
+            raise BackendError("prompt must be a string")
+        kwargs: dict[str, Any] = {"prompt": raw_prompt, "output_type": "np"}
         for source, target in (("height", "height"), ("width", "width"), ("num_steps", "num_inference_steps")):
             value = request.get(source)
             if isinstance(value, bool):
@@ -335,7 +339,7 @@ class Diffusion:
         if video:
             kwargs["num_frames"] = num_frames
         kwargs["generator"] = torch.Generator(self.spec.device).manual_seed(
-            max(parse_int("seed", request.get("seed", 0)), 0)
+            max(parse_seed("seed", request.get("seed", 0)), 0)
         )
         if request.get("initial_latents_path"):
             kwargs["latents"] = self._replayed_latents(request)

@@ -67,6 +67,28 @@ def test_resolve_tokenizer_json_rejects_malformed_or_empty_file(tmp_path):
     with pytest.raises(ValueError, match="not valid JSON"):
         _validate_tokenizer_json(b"{not-json", "test")
 
+    # Sol R2 P2-7: Validate fields whose types the C++ BpeTokenizer loader enforces strictly.
+    base_model = {"vocab": {"</s>": 0, "h": 1}, "merges": []}
+    for bad_payload, match in (
+        ({"model": {**base_model, "byte_fallback": "true"}}, "byte_fallback"),
+        ({"model": base_model, "added_tokens": [{"content": "</s>", "id": "0"}]}, "added_tokens"),
+        ({"model": base_model, "added_tokens": [{"content": "</s>", "id": 0, "special": "yes"}]}, "special"),
+        ({"model": base_model, "pre_tokenizer": {"type": "Whitespace"}}, "unsupported pre_tokenizer"),
+        ({"model": base_model, "post_processor": {"type": "RobertaProcessing", "cls": ["<s>", "0"]}}, "RobertaProcessing"),
+        ({"model": base_model, "decoder": {"type": "Sequence", "decoders": [{"type": "Strip", "start": "1"}]}}, "Strip start"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            _validate_tokenizer_json(json.dumps(bad_payload).encode("utf-8"), "strict-type")
+
+    valid_with_extras = json.dumps({
+        "model": {**base_model, "byte_fallback": True},
+        "added_tokens": [{"content": "</s>", "id": 0, "special": True}],
+        "pre_tokenizer": {"type": "ByteLevel"},
+        "post_processor": {"type": "ByteLevel"},
+        "decoder": {"type": "ByteLevel"},
+    }).encode("utf-8")
+    assert _validate_tokenizer_json(valid_with_extras, "valid-extras") == valid_with_extras
+
 
 def test_resolve_tokenizer_json_synthesizes_when_missing(tmp_path, monkeypatch):
     payload = _valid_bpe_payload()

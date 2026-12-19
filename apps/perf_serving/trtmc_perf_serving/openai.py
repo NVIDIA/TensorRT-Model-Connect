@@ -153,6 +153,10 @@ def chat(body: Mapping[str, Any], base: Mapping[str, Any], renderer: ChatRendere
         text, images = _parts(messages[0])
         if len(images) > 1:
             raise RequestError("at most one image is supported")
+        if not images and renderer is not None:
+            rendered = renderer([{"role": "user", "content": text}], bool(thinking))
+            if not isinstance(rendered, str) or not rendered.strip():
+                raise RequestError("chat template rendered an empty prompt")
         request.update(prompt=text, use_chat_template=True)
         if images:
             request["image_path"] = images[0]

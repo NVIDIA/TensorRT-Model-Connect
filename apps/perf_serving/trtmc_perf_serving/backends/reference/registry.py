@@ -17,6 +17,7 @@ from typing import Any, Mapping
 # native adapter serves them.
 NO_GENERIC_TASKS: frozenset[str] = frozenset({
     "world_model_generation",
+    "image_generation_batch",
     "text_prompted_segmentation",
     "image_text_to_instance_masks",
     "initial_image_text_to_video",

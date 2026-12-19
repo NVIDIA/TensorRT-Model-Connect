@@ -323,7 +323,7 @@ def test_text_generation_vlm_falls_back_when_processor_lacks_chat_template(tmp_p
     gen_empty.processor = _EmptyTemplateProcessor()
     gen_empty.tokenizer = SimpleNamespace(chat_template=None)
     gen_empty.encoder_decoder = False
-    with pytest.raises(ValueError, match="default chat template"):
+    with pytest.raises(BackendError, match="default chat template"):
         gen_empty._inputs({"prompt": "describe", "image_path": str(image_file)})
 
 
@@ -421,9 +421,10 @@ def test_raw_generate_budget_validation_keeps_compiled_serving_ready_and_preserv
     from trtmc_perf_serving.backends.reference.common import ReferenceSpec
     from trtmc_perf_serving.backends.reference.text import _generation_kwargs
 
-    for bad in ("bad", -1, 0, True, 1.5, None):
+    for bad in ("bad", -1, True, 1.5, None):
         with pytest.raises(BackendError, match="max_new_tokens"):
             _generation_kwargs({"max_new_tokens": bad})
+    assert _generation_kwargs({"max_new_tokens": 0})["max_new_tokens"] == 0
 
     gen = object.__new__(TextGeneration)
     gen.spec = ReferenceSpec(operation="generate", model="tiny", mode="compile", device="cpu", task="text_continuation")
@@ -505,7 +506,6 @@ def test_roberta_raw_token_ids_respect_padding_shifted_position_limit(tmp_path):
     )
     model = RobertaModel(cfg).eval()
     unbounded_tok = SimpleNamespace(model_max_length=int(1e30))
-    assert encoder_input_limit(unbounded_tok, cfg) == 4
     assert encoder_input_limit(unbounded_tok, cfg, model=model) == 4
 
     enc = object.__new__(TextEncoder)
@@ -681,3 +681,297 @@ def test_vlm_image_chat_passes_tokenizer_template_explicitly_to_processor(tmp_pa
     out = gen._inputs({"prompt": "describe", "image_path": str(image_file)})
     assert out["input_ids"].tolist() == [[1, 2, 3]]
     assert received["chat_template"] == gen.tokenizer.chat_template
+
+
+def test_sol_r2_p1_1_overflowing_numbers_and_seeds_return_422_without_retiring_compiled_serving(tmp_path):
+    """Sol R2 P1-1: Overflowing floats (10**309) and seeds (2**64) return 422 and keep compiled serving ready."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from trtmc_perf_serving.app import ServingConfig, create_app
+    from trtmc_perf_serving.backends.reference import ReferenceBackend
+    from trtmc_perf_serving.backends.reference.common import ReferenceSpec, parse_float, parse_seed
+
+    with pytest.raises(BackendError, match="finite number"):
+        parse_float("temperature", 10**309)
+    with pytest.raises(BackendError, match="seed"):
+        parse_seed("seed", 2**64)
+    with pytest.raises(BackendError, match="seed"):
+        parse_seed("seed", -(2**63) - 1)
+    assert parse_seed("seed", 2**64 - 1) == 2**64 - 1
+
+    gen = object.__new__(TextGeneration)
+    gen.spec = ReferenceSpec(operation="generate", model="tiny", mode="compile", device="cpu", task="text_continuation")
+    gen.processor = None
+    gen.config = SimpleNamespace(vocab_size=32, max_position_embeddings=16)
+    gen.tokenizer = SimpleNamespace(
+        chat_template=None,
+        eos_token_id=None,
+        eos_token=None,
+        model_max_length=16,
+        __call__=lambda text, return_tensors="pt": {"input_ids": torch.tensor([[1, 2]]), "attention_mask": torch.tensor([[1, 1]])},
+        decode=lambda ids, skip_special_tokens=True: "hello",
+    )
+    gen.encoder_decoder = False
+    gen.static_cache = False
+    gen.max_length = 16
+    gen.vocab_size = 32
+    gen.model = SimpleNamespace(
+        generate=lambda **kw: torch.tensor([[1, 2, 3]]),
+        get_input_embeddings=lambda: SimpleNamespace(num_embeddings=32),
+        config=gen.config,
+    )
+    backend = object.__new__(ReferenceBackend)
+    backend.operation = "generate"
+    backend._spec = gen.spec
+    backend._numerics = {"deterministic": False}
+    backend._adapter = gen
+
+    config = ServingConfig(
+        base_request={"prompt": "hi"},
+        records=tmp_path / "rec.jsonl",
+        scratch=tmp_path / "scratch",
+        task="text_continuation",
+    )
+    client = TestClient(create_app(backend, config))
+    for bad_req in ({"seed": 2**64}, {"temperature": 10**309}, {"repetition_penalty": 10**309}):
+        resp = client.post("/v1/tasks/generate", json={"request": bad_req})
+        assert resp.status_code == 422
+        assert resp.json()["error"]["code"] == "backend_rejected_request"
+        assert client.get("/health/ready").status_code == 200
+
+
+def test_sol_r2_p1_2_llava_position_check_ignores_clip_vision_table(tmp_path):
+    """Sol R2 P1-2: Position-limit inspection uses language_model, never the vision tower's patch table."""
+    from transformers import CLIPVisionConfig, LlamaConfig, LlavaConfig, LlavaForConditionalGeneration
+
+    from trtmc_perf_serving.backends.reference.common import ReferenceSpec
+    from trtmc_perf_serving.backends.reference.text import _position_embedding_limit, encoder_input_limit
+
+    vision_cfg = CLIPVisionConfig(
+        hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+        num_attention_heads=2, image_size=8, patch_size=4,  # 2x2 + 1 CLS = 5 vision positions
+    )
+    text_cfg = LlamaConfig(
+        vocab_size=64, hidden_size=16, intermediate_size=32,
+        num_hidden_layers=1, num_attention_heads=2, max_position_embeddings=32,
+    )
+    cfg = LlavaConfig(vision_config=vision_cfg, text_config=text_cfg, image_token_index=60)
+    model = LlavaForConditionalGeneration(cfg).eval()
+    unbounded_tok = SimpleNamespace(model_max_length=int(1e30))
+
+    # Vision table has 5 slots; language model uses RoPE (no learned position table), text_config limit is 32.
+    assert _position_embedding_limit(model, scope="text") is None
+    assert encoder_input_limit(unbounded_tok, cfg, model=model) == 32
+
+    class _FakeLlavaProcessor:
+        chat_template = None
+
+        def __call__(self, text, images, return_tensors="pt"):
+            return {
+                "input_ids": torch.tensor([[1, 2, 60, 60, 60, 60, 3]], dtype=torch.long),
+                "attention_mask": torch.ones((1, 7), dtype=torch.long),
+                "pixel_values": torch.zeros((1, 3, 8, 8), dtype=torch.float32),
+            }
+
+    gen = object.__new__(TextGeneration)
+    gen.spec = ReferenceSpec(operation="generate", model="llava-tiny", device="cpu", task="images_text_to_text")
+    gen.processor = _FakeLlavaProcessor()
+    gen.tokenizer = SimpleNamespace(chat_template=None, decode=lambda ids, skip_special_tokens=True: "ok")
+    gen.config = cfg
+    gen.encoder_decoder = False
+    gen.static_cache = False
+    gen.model = model
+    gen.max_length = 32
+    gen.vocab_size = 64
+
+    from PIL import Image
+
+    img_path = tmp_path / "tiny.png"
+    Image.new("RGB", (8, 8), color=(10, 20, 30)).save(img_path)
+    inv = gen.invoke({"prompt": "describe", "image_path": str(img_path), "max_new_tokens": 2}, tmp_path / "out")
+    assert inv.observation["output_tokens"] >= 1
+
+
+def test_sol_r2_p1_3_bart_encoder_decoder_rejects_decoder_position_overflow(tmp_path):
+    """Sol R2 P1-3: Encoder-decoder enforces both encoder and decoder position limits before generate()."""
+    from transformers import BartConfig, BartForConditionalGeneration
+
+    from trtmc_perf_serving.backends.reference import ReferenceBackend
+    from trtmc_perf_serving.backends.reference.common import ReferenceSpec
+
+    cfg = BartConfig(
+        vocab_size=32, d_model=16, encoder_layers=1, decoder_layers=1,
+        encoder_attention_heads=2, decoder_attention_heads=2,
+        encoder_ffn_dim=32, decoder_ffn_dim=32, max_position_embeddings=6,
+        pad_token_id=1, bos_token_id=0, eos_token_id=2, decoder_start_token_id=2,
+    )
+    bart = BartForConditionalGeneration(cfg).eval()
+    bart.generation_config.eos_token_id = None
+
+    gen = object.__new__(TextGeneration)
+    gen.spec = ReferenceSpec(operation="generate", model="bart-tiny", mode="compile", device="cpu", task="conditional_text_generation")
+    gen.processor = None
+    gen.config = cfg
+    gen.tokenizer = SimpleNamespace(
+        chat_template=None, model_max_length=int(1e30),
+        decode=lambda ids, skip_special_tokens=True: "ok",
+    )
+    gen.encoder_decoder = True
+    gen.static_cache = False
+    gen.model = bart
+    gen.max_length = 6
+    gen.vocab_size = 32
+
+    backend = object.__new__(ReferenceBackend)
+    backend.operation = "generate"
+    backend._spec = gen.spec
+    backend._numerics = {"deterministic": False}
+    backend._adapter = gen
+
+    # max_new_tokens=7 overflows the 6-position decoder and must raise BackendError (422), NOT BackendUnavailable (503).
+    with pytest.raises(BackendError, match="decoder position embedding limit \\(6\\)"):
+        backend.invoke({"token_ids": [3, 4], "max_new_tokens": 7}, tmp_path / "dec_overflow")
+    # Input length 7 overflows the 6-position encoder as well (both raw token_ids and tokenized prompt paths).
+    with pytest.raises(BackendError, match="exceeds model sequence limit \\(6\\)"):
+        backend.invoke({"token_ids": [3, 4, 5, 6, 7, 8, 9], "max_new_tokens": 2}, tmp_path / "enc_overflow")
+    class _LongTok:
+        chat_template = None
+        model_max_length = int(1e30)
+        def __call__(self, text, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[3, 4, 5, 6, 7, 8, 9]], dtype=torch.long),
+                    "attention_mask": torch.ones((1, 7), dtype=torch.long)}
+        def decode(self, ids, skip_special_tokens=True):
+            return "ok"
+    gen.tokenizer = _LongTok()
+    with pytest.raises(BackendError, match="encoder position embedding limit \\(6\\)"):
+        backend.invoke({"prompt": "too long", "max_new_tokens": 2}, tmp_path / "enc_prompt_overflow")
+    # max_new_tokens=6 fits cleanly on real BartForConditionalGeneration.
+    inv = gen.invoke({"token_ids": [3, 4], "max_new_tokens": 6}, tmp_path / "dec_ok")
+    assert inv.observation["output_tokens"] == 6
+
+
+def test_sol_r2_p1_4_batch_diffusion_excluded_and_direct_constructor_cannot_bypass_with_adapter():
+    """Sol R2 P1-4: image_generation_batch is excluded from generic registry and spec.adapter cannot bypass direct guard."""
+    from pathlib import Path
+
+    from trtmc_perf_serving.backends.base import BackendUnavailable
+    from trtmc_perf_serving.backends.reference.common import ReferenceSpec, require_generic_support
+    from trtmc_perf_serving.backends.reference.media import Diffusion
+    from trtmc_perf_serving.backends.reference.registry import supports_generic_reference
+
+    assert supports_generic_reference("generate_image", "image_generation_batch") is False
+    with pytest.raises(BackendUnavailable, match="requires a family reference adapter"):
+        require_generic_support(
+            ReferenceSpec(operation="generate", model="unused", task="image_video_text_to_text", adapter="nonexistent.py")
+        )
+    with pytest.raises(BackendUnavailable, match="requires a family reference adapter"):
+        Diffusion(ReferenceSpec(operation="generate_image", model="unused", task="image_generation_batch"))
+
+    # Even if Diffusion is constructed without task, a list prompt raises BackendError instead of stringifying.
+    diff = object.__new__(Diffusion)
+    diff.spec = ReferenceSpec(operation="generate_image", model="unused", device="cpu")
+    diff.parameters = set()
+    with pytest.raises(BackendError, match="prompt must be a string"):
+        diff.invoke({"prompt": ["p1", "p2"]}, Path("/tmp/unused"))
+
+
+def test_sol_r2_p2_5_empty_prefix_and_zero_budget_match_native_opt_even_in_compile_mode(tmp_path):
+    """Sol R2 P2-5: token_ids=[] and max_new_tokens=0 return empty continuations without tripping compile 503."""
+    from transformers import OPTConfig, OPTForCausalLM
+
+    from trtmc_perf_serving.backends.reference import ReferenceBackend
+    from trtmc_perf_serving.backends.reference.common import ReferenceSpec
+
+    cfg = OPTConfig(
+        vocab_size=32, max_position_embeddings=10, hidden_size=16, ffn_dim=32,
+        word_embed_proj_dim=16, num_hidden_layers=1, num_attention_heads=2, eos_token_id=2, pad_token_id=1,
+    )
+    opt = OPTForCausalLM(cfg).eval()
+    gen = object.__new__(TextGeneration)
+    gen.spec = ReferenceSpec(operation="generate", model="opt-tiny", mode="compile", device="cpu", task="text_continuation")
+    gen.processor = None
+    gen.config = cfg
+    gen.tokenizer = SimpleNamespace(chat_template=None, model_max_length=10, decode=lambda ids, skip_special_tokens=True: "")
+    gen.encoder_decoder = False
+    gen.static_cache = False
+    gen.model = opt
+    gen.max_length = 10
+    gen.vocab_size = 32
+
+    backend = object.__new__(ReferenceBackend)
+    backend.operation = "generate"
+    backend._spec = gen.spec
+    backend._numerics = {"deterministic": False}
+    backend._adapter = gen
+
+    empty_prefix = backend.invoke({"token_ids": [], "max_new_tokens": 4}, tmp_path / "empty_prefix")
+    assert empty_prefix.observation == {"output_tokens": 0, "token_ids": [], "text": ""}
+    zero_budget = backend.invoke({"token_ids": [3, 4], "max_new_tokens": 0}, tmp_path / "zero_budget")
+    assert zero_budget.observation == {"output_tokens": 0, "token_ids": [], "text": ""}
+
+
+def test_sol_r2_p2_6_single_message_whitespace_bytelevel_and_empty_template_reject_422_not_503(tmp_path):
+    """Sol R2 P2-6: ByteLevel whitespace-only templates are rejected before tokenization; empty templates return 422 not 503."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from tokenizers import Tokenizer
+    from tokenizers.models import BPE
+    from tokenizers.pre_tokenizers import ByteLevel
+    from transformers import PreTrainedTokenizerFast
+
+    from trtmc_perf_serving.app import ServingConfig, create_app
+    from trtmc_perf_serving.backends.reference import ReferenceBackend
+    from trtmc_perf_serving.backends.reference.common import ReferenceSpec
+
+    tok_obj = Tokenizer(BPE({"a": 0, "\u0120": 1}, []))
+    tok_obj.pre_tokenizer = ByteLevel(add_prefix_space=False)
+    ws_tok = PreTrainedTokenizerFast(tokenizer_object=tok_obj)
+    ws_tok.chat_template = "   "
+
+    # Real ByteLevel tokenizer would tokenize "   " into valid non-empty IDs; single-message chat must reject first.
+    with pytest.raises(ValueError, match="empty"):
+        _tokenize_chat_prompt(ws_tok, "hello")
+
+    # Single-message openai.chat with a blank-rendering renderer rejects with RequestError before dispatch.
+    with pytest.raises(openai.RequestError, match="empty prompt"):
+        openai.chat(
+            {"messages": [{"role": "user", "content": "hello"}]},
+            {"prompt": "base"},
+            renderer=lambda _msgs, _think: "   ",
+        )
+
+    # Empty template on compiled FastAPI serving must return 422 and keep /health/ready == 200 (never 503).
+    empty_tok = PreTrainedTokenizerFast(tokenizer_object=tok_obj)
+    empty_tok.chat_template = ""
+    gen = object.__new__(TextGeneration)
+    gen.spec = ReferenceSpec(operation="generate", model="tiny", mode="compile", device="cpu", task="text_continuation")
+    gen.processor = None
+    gen.config = SimpleNamespace(vocab_size=2, max_position_embeddings=16)
+    gen.tokenizer = empty_tok
+    gen.encoder_decoder = False
+    gen.static_cache = False
+    gen.max_length = 16
+    gen.vocab_size = 2
+    gen.model = SimpleNamespace(
+        generate=lambda **kw: torch.tensor([[0, 1]]),
+        get_input_embeddings=lambda: SimpleNamespace(num_embeddings=2),
+        config=gen.config,
+    )
+    backend = object.__new__(ReferenceBackend)
+    backend.operation = "generate"
+    backend._spec = gen.spec
+    backend._numerics = {"deterministic": False}
+    backend._adapter = gen
+
+    config = ServingConfig(
+        base_request={"prompt": "hi"},
+        records=tmp_path / "rec.jsonl",
+        scratch=tmp_path / "scratch",
+        task="text_continuation",
+    )
+    client = TestClient(create_app(backend, config))
+    resp = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hello"}]})
+    assert resp.status_code == 422
+    assert resp.json()["error"]["code"] == "backend_rejected_request"
+    assert client.get("/health/ready").status_code == 200

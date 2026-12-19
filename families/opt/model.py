@@ -271,6 +271,79 @@ def _runtime_config(model_dir: Path, config: ModelConfig, **updates) -> dict:
     return runtime
 
 
+def _is_int32(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and -(1 << 31) <= value < (1 << 31)
+
+
+def _validate_normalizer_json(norm: object, source: str) -> None:
+    if not isinstance(norm, dict):
+        raise ValueError(f"OPT tokenizer.json from {source} has non-object normalizer")
+    norm_type = norm.get("type")
+    if norm_type is not None and not isinstance(norm_type, str):
+        raise ValueError(f"OPT tokenizer.json from {source} has non-string normalizer.type")
+    if norm_type == "Sequence" and "normalizers" in norm:
+        children = norm["normalizers"]
+        if not isinstance(children, list):
+            raise ValueError(f"OPT tokenizer.json from {source} has non-array normalizer.normalizers")
+        for child in children:
+            _validate_normalizer_json(child, source)
+    elif norm_type == "Replace":
+        pattern = norm.get("pattern")
+        if isinstance(pattern, dict):
+            for key in ("String", "Regex"):
+                if key in pattern and not isinstance(pattern[key], str):
+                    raise ValueError(f"OPT tokenizer.json from {source} has non-string normalizer pattern.{key}")
+        if "content" in norm and not isinstance(norm["content"], str):
+            raise ValueError(f"OPT tokenizer.json from {source} has non-string normalizer content")
+
+
+def _validate_pre_tokenizer_json(pt: object, source: str) -> None:
+    if not isinstance(pt, dict):
+        raise ValueError(f"OPT tokenizer.json from {source} has non-object pre_tokenizer")
+    pt_type = pt.get("type", "")
+    if not isinstance(pt_type, str):
+        raise ValueError(f"OPT tokenizer.json from {source} has non-string pre_tokenizer.type")
+    if pt_type in ("", "ByteLevel", "Metaspace"):
+        return
+    if pt_type == "Split":
+        pattern = pt.get("pattern")
+        if isinstance(pattern, dict) and isinstance(pattern.get("String"), str) and pattern["String"] == " ":
+            return
+        raise ValueError(f"OPT tokenizer.json from {source} has unsupported pre_tokenizer type: Split")
+    if pt_type == "Sequence":
+        subs = pt.get("pretokenizers")
+        if subs is not None:
+            if not isinstance(subs, list):
+                raise ValueError(f"OPT tokenizer.json from {source} has non-array pre_tokenizer.pretokenizers")
+            for sub in subs:
+                if not isinstance(sub, dict):
+                    raise ValueError(f"OPT tokenizer.json from {source} has non-object pre_tokenizer entry")
+                sub_type = sub.get("type", "")
+                if not isinstance(sub_type, str):
+                    raise ValueError(f"OPT tokenizer.json from {source} has non-string sub pre_tokenizer.type")
+                if sub_type == "Split":
+                    pat = sub.get("pattern")
+                    if isinstance(pat, dict) and "Regex" in pat:
+                        regex = pat["Regex"]
+                        if not isinstance(regex, str):
+                            raise ValueError(f"OPT tokenizer.json from {source} has non-string Split pattern.Regex")
+                        has_boundary = "startoftext" in regex or "endoftext" in regex
+                        if has_boundary and "\\p{L}" in regex and "\\p{N}" in regex:
+                            behavior = sub.get("behavior", "")
+                            invert = sub.get("invert", False)
+                            if not isinstance(behavior, str) or not isinstance(invert, bool):
+                                raise ValueError(
+                                    f"OPT tokenizer.json from {source} has invalid CLIP Split behavior/invert types"
+                                )
+                            if not (invert and behavior in ("Removed", "Isolated")):
+                                raise ValueError(
+                                    f"OPT tokenizer.json from {source} has unsupported CLIP Split contract"
+                                )
+                        break
+        return
+    raise ValueError(f"OPT tokenizer.json from {source} has unsupported pre_tokenizer type: {pt_type}")
+
+
 def _validate_tokenizer_json(payload: bytes, source: str) -> bytes:
     try:
         parsed = json.loads(payload)
@@ -283,8 +356,10 @@ def _validate_tokenizer_json(payload: bytes, source: str) -> bytes:
         raise ValueError(
             f"OPT tokenizer.json from {source} must contain model.vocab (object) and model.merges (array)"
         )
+    if "byte_fallback" in model and not isinstance(model["byte_fallback"], bool):
+        raise ValueError(f"OPT tokenizer.json from {source} has non-boolean model.byte_fallback")
     if not vocab or not all(
-        isinstance(token, str) and isinstance(token_id, int) and not isinstance(token_id, bool) and token_id >= 0
+        isinstance(token, str) and _is_int32(token_id) and token_id >= 0
         for token, token_id in vocab.items()
     ):
         raise ValueError(f"OPT tokenizer.json from {source} must contain a non-empty model.vocab with integer token IDs")
@@ -316,6 +391,77 @@ def _validate_tokenizer_json(payload: bytes, source: str) -> bytes:
                 f"OPT tokenizer.json from {source} has malformed merge at index {idx}: "
                 "merges must be 'first second' strings or [first, second] string pairs"
             )
+    if "added_tokens" in parsed:
+        added = parsed["added_tokens"]
+        if not isinstance(added, list):
+            raise ValueError(f"OPT tokenizer.json from {source} has non-array added_tokens")
+        for idx, tok in enumerate(added):
+            if not isinstance(tok, dict) or not isinstance(tok.get("content"), str) or not _is_int32(tok.get("id")):
+                raise ValueError(f"OPT tokenizer.json from {source} has malformed added_tokens[{idx}]")
+            if "special" in tok and not isinstance(tok["special"], bool):
+                raise ValueError(f"OPT tokenizer.json from {source} has non-boolean added_tokens[{idx}].special")
+    if parsed.get("post_processor") is not None:
+        pp = parsed["post_processor"]
+        if not isinstance(pp, dict):
+            raise ValueError(f"OPT tokenizer.json from {source} has non-object post_processor")
+        pp_type = pp.get("type", "")
+        if not isinstance(pp_type, str):
+            raise ValueError(f"OPT tokenizer.json from {source} has non-string post_processor.type")
+        def _check_template_pp(node: dict) -> None:
+            if "single" in node:
+                if not isinstance(node["single"], list):
+                    raise ValueError(f"OPT tokenizer.json from {source} has non-array post_processor.single")
+                for item in node["single"]:
+                    if not isinstance(item, dict):
+                        raise ValueError(f"OPT tokenizer.json from {source} has non-object post_processor.single entry")
+                    if "SpecialToken" in item:
+                        st = item["SpecialToken"]
+                        if not isinstance(st, dict) or ("id" in st and not isinstance(st["id"], str)):
+                            raise ValueError(f"OPT tokenizer.json from {source} has malformed SpecialToken entry")
+        if pp_type == "TemplateProcessing":
+            _check_template_pp(pp)
+        elif pp_type == "Sequence" and "processors" in pp:
+            if not isinstance(pp["processors"], list):
+                raise ValueError(f"OPT tokenizer.json from {source} has non-array post_processor.processors")
+            for sub in pp["processors"]:
+                if not isinstance(sub, dict) or ("type" in sub and not isinstance(sub["type"], str)):
+                    raise ValueError(f"OPT tokenizer.json from {source} has malformed post_processor.processors entry")
+                if sub.get("type") == "TemplateProcessing":
+                    _check_template_pp(sub)
+                    break
+        elif pp_type == "RobertaProcessing":
+            for key in ("cls", "sep"):
+                if isinstance(pp.get(key), list) and len(pp[key]) >= 2 and not _is_int32(pp[key][1]):
+                    raise ValueError(f"OPT tokenizer.json from {source} has non-integer RobertaProcessing.{key}[1]")
+    if parsed.get("normalizer") is not None:
+        _validate_normalizer_json(parsed["normalizer"], source)
+    if parsed.get("pre_tokenizer") is not None:
+        _validate_pre_tokenizer_json(parsed["pre_tokenizer"], source)
+    if parsed.get("decoder") is not None:
+        dec = parsed["decoder"]
+        if not isinstance(dec, dict):
+            raise ValueError(f"OPT tokenizer.json from {source} has non-object decoder")
+        dec_type = dec.get("type", "")
+        if not isinstance(dec_type, str):
+            raise ValueError(f"OPT tokenizer.json from {source} has non-string decoder.type")
+        if dec_type == "Sequence" and "decoders" in dec:
+            if not isinstance(dec["decoders"], list):
+                raise ValueError(f"OPT tokenizer.json from {source} has non-array decoder.decoders")
+            for sub in dec["decoders"]:
+                if not isinstance(sub, dict) or ("type" in sub and not isinstance(sub["type"], str)):
+                    raise ValueError(f"OPT tokenizer.json from {source} has malformed decoder.decoders entry")
+                sub_type = sub.get("type", "")
+                if sub_type == "Replace":
+                    pat = sub.get("pattern")
+                    if isinstance(pat, dict) and "String" in pat and not isinstance(pat["String"], str):
+                        raise ValueError(f"OPT tokenizer.json from {source} has non-string decoder Replace pattern.String")
+                    if "content" in sub and not isinstance(sub["content"], str):
+                        raise ValueError(f"OPT tokenizer.json from {source} has non-string decoder Replace content")
+                elif sub_type == "Strip":
+                    if "content" in sub and not isinstance(sub["content"], str):
+                        raise ValueError(f"OPT tokenizer.json from {source} has non-string decoder Strip content")
+                    if "start" in sub and not _is_int32(sub["start"]):
+                        raise ValueError(f"OPT tokenizer.json from {source} has non-integer decoder Strip start")
     return payload
 
 

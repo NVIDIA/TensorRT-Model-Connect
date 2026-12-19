@@ -150,9 +150,10 @@ class ReferenceBackend:
         finally:
             release_inputs()
         extra = {**dict(invocation.extra or {}), "model_only_ms": invocation.model_call_ms}
+        no_model_call = bool(extra.pop("_no_model_call", False))
         if compiled:
             extra.update(compile_counts())
-            if not extra["compiled_graphs"]:
+            if not no_model_call and not extra["compiled_graphs"]:
                 raise BackendUnavailable("torch.compile reference compiled no graph: its compiled modules did not run")
         return Invocation(write_artifacts(invocation.observation), total_ms, extra)
 

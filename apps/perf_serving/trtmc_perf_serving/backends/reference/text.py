@@ -19,6 +19,7 @@ from .common import (
     maybe_compile,
     parse_float,
     parse_int,
+    parse_seed,
     require_generic_support,
     required,
     tensor_observation,
@@ -117,7 +118,11 @@ def _tokenize_chat_prompt(
     if isinstance(template, str) and not template.strip():
         raise ValueError("tokenizer chat_template is empty")
     apply_fn = tokenizer.apply_chat_template
-    if not (_accepts_kwarg(apply_fn, "return_tensors") and _accepts_kwarg(apply_fn, "return_dict")):
+    # Render to string first whenever the tokenizer supports tokenize=False so whitespace-only templates
+    # are rejected before tokenization (ByteLevel tokenizers otherwise encode spaces into valid token IDs).
+    if _accepts_kwarg(apply_fn, "tokenize") or not (
+        _accepts_kwarg(apply_fn, "return_tensors") and _accepts_kwarg(apply_fn, "return_dict")
+    ):
         text = render_chat_prompt(tokenizer, messages, enable_thinking=enable_thinking)
         return tokenizer(text, return_tensors="pt", add_special_tokens=False)
     kwargs: dict[str, Any] = {
@@ -151,7 +156,7 @@ def _generation_kwargs(request: Mapping[str, Any]) -> dict[str, Any]:
     # One beam unless the request asks for more: a checkpoint's generation config may default to beam
     # search (Marian: four), while TRTMC decodes greedily.
     kwargs: dict[str, Any] = {
-        "max_new_tokens": parse_int("max_new_tokens", request.get("max_new_tokens", 64), minimum=1),
+        "max_new_tokens": parse_int("max_new_tokens", request.get("max_new_tokens", 64), minimum=0),
         "num_beams": parse_int("num_beams", request.get("num_beams", 1), minimum=1),
     }
     rep_penalty = parse_float("repetition_penalty", request.get("repetition_penalty", 1.0),
@@ -169,7 +174,7 @@ def _generation_kwargs(request: Mapping[str, Any]) -> dict[str, Any]:
             kwargs["min_p"] = parse_float("min_p", request["min_p"], minimum=0.0, maximum=1.0)
     else:
         kwargs["do_sample"] = False
-    seed = parse_int("seed", request.get("seed", -1))
+    seed = parse_seed("seed", request.get("seed", -1))
     if seed >= 0:
         torch.manual_seed(seed)
     return kwargs
@@ -280,7 +285,11 @@ class TextGeneration:
                 config=getattr(self, "config", None),
                 vocab_size=getattr(self, "vocab_size", None),
                 declared_limit=getattr(self, "max_length", None),
+                allow_empty=True,
             )
+            if not raw_ids:
+                empty = torch.empty((1, 0), dtype=torch.long)
+                return {"input_ids": empty, "attention_mask": torch.empty((1, 0), dtype=torch.long)}
             input_ids = torch.tensor([raw_ids], dtype=torch.long)
             return {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
         prompt = str(required(request, "prompt"))
@@ -304,21 +313,29 @@ class TextGeneration:
                     "return_dict": True,
                     "return_tensors": "pt",
                 }
-                if proc_template is None and tok_template is not None:
-                    template_kwargs["chat_template"] = _resolve_chat_template_value(tok_template, source="tokenizer")
-                elif isinstance(proc_template, str) and not proc_template.strip():
-                    raise ValueError("processor chat_template is empty")
-                return self.processor.apply_chat_template(messages, **template_kwargs)
+                try:
+                    if proc_template is None and tok_template is not None:
+                        template_kwargs["chat_template"] = _resolve_chat_template_value(
+                            tok_template, source="tokenizer"
+                        )
+                    elif isinstance(proc_template, str) and not proc_template.strip():
+                        raise ValueError("processor chat_template is empty")
+                    return self.processor.apply_chat_template(messages, **template_kwargs)
+                except ValueError as error:
+                    raise BackendError(str(error)) from error
             return self.processor(text=prompt, images=image, return_tensors="pt")
         if image_path:
             raise BackendError("image_path requires an image-text-to-text model")
         if request.get("use_chat_template"):
-            return _tokenize_chat_prompt(
-                self.tokenizer,
-                prompt,
-                enable_thinking=bool(request.get("enable_thinking", False)),
-                encoder_decoder=self.encoder_decoder,
-            )
+            try:
+                return _tokenize_chat_prompt(
+                    self.tokenizer,
+                    prompt,
+                    enable_thinking=bool(request.get("enable_thinking", False)),
+                    encoder_decoder=self.encoder_decoder,
+                )
+            except ValueError as error:
+                raise BackendError(str(error)) from error
         inputs = self.tokenizer(prompt, return_tensors="pt")
         return inputs if self.encoder_decoder else _without_appended_eos(inputs, self.tokenizer, prompt)
 
@@ -329,15 +346,37 @@ class TextGeneration:
         language, manual_source = (_language_controls(self.tokenizer, request) if self.encoder_decoder
                                    else ({}, None))
         inputs = self._inputs(request)
-        _place_source_language(inputs, manual_source, self.tokenizer)
-        if not self.encoder_decoder:
-            pos_limit = _position_embedding_limit(getattr(self, "model", None))
-            prompt_len = int(inputs["input_ids"].shape[1])
-            if pos_limit is not None and prompt_len + gen_kwargs["max_new_tokens"] - 1 > pos_limit:
+        prompt_len = int(inputs["input_ids"].shape[1])
+        if prompt_len > 0:
+            _place_source_language(inputs, manual_source, self.tokenizer)
+        max_new = gen_kwargs["max_new_tokens"]
+        if self.encoder_decoder:
+            enc_limit = _position_embedding_limit(getattr(self, "model", None), scope="encoder")
+            if enc_limit is not None and prompt_len > enc_limit:
                 raise BackendError(
-                    f"input length ({prompt_len}) + max_new_tokens ({gen_kwargs['max_new_tokens']}) "
+                    f"input length ({prompt_len}) exceeds encoder position embedding limit ({enc_limit})"
+                )
+            dec_limit = _position_embedding_limit(getattr(self, "model", None), scope="decoder")
+            if dec_limit is not None and max_new > dec_limit:
+                raise BackendError(
+                    f"max_new_tokens ({max_new}) exceeds decoder position embedding limit ({dec_limit})"
+                )
+        else:
+            pos_limit = _position_embedding_limit(getattr(self, "model", None), scope="text")
+            needed = prompt_len if max_new == 0 else prompt_len + max_new - 1
+            if pos_limit is not None and needed > pos_limit:
+                raise BackendError(
+                    f"input length ({prompt_len}) + max_new_tokens ({max_new}) "
                     f"exceeds model position embedding limit ({pos_limit})"
                 )
+        if max_new == 0 or prompt_len == 0:
+            return invocation(
+                {"output_tokens": 0, "token_ids": [], "text": ""},
+                0.0,
+                prompt_tokens=prompt_len,
+                kv_cache="static" if self.static_cache else "dynamic",
+                _no_model_call=True,
+            )
         inputs = (
             inputs.to(self.spec.device)
             if hasattr(inputs, "to")
@@ -379,10 +418,24 @@ class Translation(TextGeneration):
     """``translate``: ``source_text`` into ``target_language`` (NLLB-style language tokens)."""
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Invocation:
+        kwargs = _generation_kwargs(request)
         if "source_language" in request and hasattr(self.tokenizer, "src_lang"):
             self.tokenizer.src_lang = request["source_language"]
-        inputs = self.tokenizer(str(required(request, "source_text")), return_tensors="pt").to(self.spec.device)
-        kwargs = _generation_kwargs(request)
+        inputs = self.tokenizer(str(required(request, "source_text")), return_tensors="pt")
+        prompt_len = int(inputs["input_ids"].shape[1])
+        enc_limit = _position_embedding_limit(getattr(self, "model", None), scope="encoder")
+        if enc_limit is not None and prompt_len > enc_limit:
+            raise BackendError(
+                f"input length ({prompt_len}) exceeds encoder position embedding limit ({enc_limit})"
+            )
+        dec_limit = _position_embedding_limit(getattr(self, "model", None), scope="decoder")
+        if dec_limit is not None and kwargs["max_new_tokens"] > dec_limit:
+            raise BackendError(
+                f"max_new_tokens ({kwargs['max_new_tokens']}) exceeds decoder position embedding limit ({dec_limit})"
+            )
+        if kwargs["max_new_tokens"] == 0 or prompt_len == 0:
+            return invocation({"output_tokens": 0, "token_ids": [], "text": ""}, 0.0, _no_model_call=True)
+        inputs = inputs.to(self.spec.device)
         if "target_language" in request:
             kwargs["forced_bos_token_id"] = self.tokenizer.convert_tokens_to_ids(request["target_language"])
         output, model_ms = timed(lambda: self.model.generate(**inputs, **kwargs))
@@ -391,15 +444,15 @@ class Translation(TextGeneration):
         return invocation({"output_tokens": len(token_ids), "token_ids": token_ids, "text": text}, model_ms)
 
 
-_PADDING_SHIFTED_POSITION_MODELS = frozenset({
-    "roberta",
-    "xlm-roberta",
-    "xlm-roberta-xl",
-    "camembert",
-    "mpnet",
-    "longformer",
-    "bartpho",
-    "roberta-prelayernorm",
+_NON_TEXT_PATH_TOKENS = frozenset({
+    "vision",
+    "visual",
+    "image",
+    "audio",
+    "speech",
+    "patch",
+    "projector",
+    "connector",
 })
 
 
@@ -407,10 +460,58 @@ def _unwrap_compiled_model(model: Any) -> Any:
     return getattr(model, "_orig_mod", model)
 
 
-def _position_embedding_limit(model: Any) -> int | None:
+def _is_non_text_module_path(name: str) -> bool:
+    for part in name.lower().split("."):
+        if any(token in part for token in _NON_TEXT_PATH_TOKENS):
+            return True
+    return False
+
+
+def _position_embedding_roots(base: Any, *, scope: str) -> tuple[Any, str]:
+    if scope == "encoder":
+        getter = getattr(base, "get_encoder", None)
+        if callable(getter):
+            try:
+                enc = getter()
+            except Exception:  # noqa: BLE001
+                enc = None
+            if enc is not None and hasattr(enc, "named_modules"):
+                return enc, "all"
+        inner = getattr(base, "model", base)
+        enc = getattr(inner, "encoder", None)
+        if enc is not None and hasattr(enc, "named_modules"):
+            return enc, "all"
+        return base, "encoder"
+    if scope == "decoder":
+        getter = getattr(base, "get_decoder", None)
+        if callable(getter):
+            try:
+                dec = getter()
+            except Exception:  # noqa: BLE001
+                dec = None
+            if dec is not None and hasattr(dec, "named_modules"):
+                return dec, "all"
+        inner = getattr(base, "model", base)
+        dec = getattr(inner, "decoder", None)
+        if dec is not None and hasattr(dec, "named_modules"):
+            return dec, "all"
+        return base, "decoder"
+    # Multimodal wrappers expose the language stack separately from vision/audio towers.
+    for container in (base, getattr(base, "model", None)):
+        if container is None:
+            continue
+        for attr in ("language_model", "text_model"):
+            sub = getattr(container, attr, None)
+            if sub is not None and hasattr(sub, "named_modules"):
+                return sub, "text"
+    return base, "text"
+
+
+def _position_embedding_limit(model: Any, *, scope: str = "text") -> int | None:
     """Effective maximum sequence length imposed by learned position-embedding tables on ``model``."""
     base = _unwrap_compiled_model(model)
-    named_modules = getattr(base, "named_modules", None)
+    root, path_filter = _position_embedding_roots(base, scope=scope)
+    named_modules = getattr(root, "named_modules", None)
     if not callable(named_modules):
         return None
     limit: int | None = None
@@ -418,6 +519,12 @@ def _position_embedding_limit(model: Any) -> int | None:
         if not isinstance(module, torch.nn.Embedding):
             continue
         lname = name.lower()
+        if _is_non_text_module_path(lname):
+            continue
+        if path_filter == "encoder" and ("encoder" not in lname or "decoder" in lname):
+            continue
+        if path_filter == "decoder" and ("decoder" not in lname or "encoder" in lname):
+            continue
         if "relative" in lname or "bias" in lname:
             continue
         if not (
@@ -445,18 +552,11 @@ def _position_embedding_limit(model: Any) -> int | None:
 def _config_position_limit(config: Any) -> int | None:
     if config is None:
         return None
+    text_cfg = getattr(config, "text_config", None)
+    target = text_cfg if text_cfg is not None else config
     for attr in ("max_position_embeddings", "n_positions", "max_seq_len", "seq_length"):
-        positions = getattr(config, attr, None)
+        positions = getattr(target, attr, None)
         if isinstance(positions, int) and not isinstance(positions, bool) and positions > 0:
-            model_type = str(getattr(config, "model_type", "") or "").lower()
-            pad_id = getattr(config, "pad_token_id", None)
-            if (
-                model_type in _PADDING_SHIFTED_POSITION_MODELS
-                and isinstance(pad_id, int)
-                and not isinstance(pad_id, bool)
-                and pad_id >= 0
-            ):
-                return max(positions - pad_id - 1, 0)
             return int(positions)
     return None
 
@@ -468,7 +568,8 @@ def encoder_input_limit(tokenizer: Any, config: Any, model: Any = None) -> int |
     declared = getattr(tokenizer, "model_max_length", None)
     if isinstance(declared, int) and not isinstance(declared, bool) and 0 < declared < 1_000_000:
         candidates.append(declared)
-    table_limit = _position_embedding_limit(model) if model is not None else None
+    scope = "encoder" if getattr(config, "is_encoder_decoder", False) else "text"
+    table_limit = _position_embedding_limit(model, scope=scope) if model is not None else None
     if table_limit is not None:
         candidates.append(table_limit)
     cfg_limit = _config_position_limit(config)
@@ -492,9 +593,12 @@ def _embedding_vocab_size(model: Any, fallback: int | None = None) -> int | None
         shape = getattr(weight, "shape", None)
         if shape and isinstance(shape[0], int) and shape[0] > 0:
             return int(shape[0])
-    config_vocab = getattr(getattr(base, "config", None), "vocab_size", None)
-    if isinstance(config_vocab, int) and config_vocab > 0:
-        return config_vocab
+    cfg = getattr(base, "config", None)
+    text_cfg = getattr(cfg, "text_config", None)
+    for source in (text_cfg, cfg):
+        config_vocab = getattr(source, "vocab_size", None)
+        if isinstance(config_vocab, int) and config_vocab > 0:
+            return config_vocab
     return fallback if isinstance(fallback, int) and fallback > 0 else None
 
 
@@ -506,13 +610,17 @@ def _validate_raw_token_ids(
     config: Any = None,
     vocab_size: int | None = None,
     declared_limit: int | None = None,
+    allow_empty: bool = False,
 ) -> list[int]:
     if (
         not isinstance(raw_ids, list)
-        or not raw_ids
+        or (not allow_empty and not raw_ids)
         or not all(isinstance(t, int) and not isinstance(t, bool) for t in raw_ids)
     ):
-        raise BackendError("token_ids must be a non-empty list of integers")
+        kind = "a list of integers" if allow_empty else "a non-empty list of integers"
+        raise BackendError(f"token_ids must be {kind}")
+    if not raw_ids:
+        return []
     bound_vocab = _embedding_vocab_size(model, vocab_size)
     if bound_vocab is None:
         raise BackendError(
@@ -522,8 +630,9 @@ def _validate_raw_token_ids(
         if token_id < 0 or token_id >= bound_vocab:
             raise BackendError(f"token_id {token_id} out of range for model embeddings ([0, {bound_vocab}))")
     model_config = config if config is not None else getattr(_unwrap_compiled_model(model), "config", None)
+    scope = "encoder" if getattr(model_config, "is_encoder_decoder", False) else "text"
     derived_limit = encoder_input_limit(tokenizer, model_config, model=model)
-    table_limit = _position_embedding_limit(model)
+    table_limit = _position_embedding_limit(model, scope=scope)
     limits = [
         value for value in (declared_limit, derived_limit, table_limit)
         if isinstance(value, int) and not isinstance(value, bool)

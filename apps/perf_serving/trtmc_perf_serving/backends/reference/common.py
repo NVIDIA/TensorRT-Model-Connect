@@ -118,9 +118,12 @@ def compile_counts() -> dict[str, int]:
             "graph_breaks": int(sum(counters["graph_break"].values()))}
 
 
+_MIN_INT64 = -(1 << 63)
+_MAX_INT64 = (1 << 63) - 1
+_MAX_UINT64 = (1 << 64) - 1
+
+
 def require_generic_support(spec: ReferenceSpec) -> None:
-    if spec.adapter:
-        return
     if not supports_generic_reference(spec.operation, spec.task):
         raise BackendUnavailable(
             f"task {spec.task!r} requires a family reference adapter (--reference-adapter); "
@@ -134,7 +137,13 @@ def required(request: Mapping[str, Any], name: str) -> Any:
     return request[name]
 
 
-def parse_int(name: str, value: Any, *, minimum: int | None = None, maximum: int | None = None) -> int:
+def parse_int(
+    name: str,
+    value: Any,
+    *,
+    minimum: int | None = _MIN_INT64,
+    maximum: int | None = _MAX_INT64,
+) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise BackendError(f"{name} must be an integer")
     if minimum is not None and value < minimum:
@@ -142,6 +151,10 @@ def parse_int(name: str, value: Any, *, minimum: int | None = None, maximum: int
     if maximum is not None and value > maximum:
         raise BackendError(f"{name} must be <= {maximum}")
     return value
+
+
+def parse_seed(name: str, value: Any) -> int:
+    return parse_int(name, value, minimum=_MIN_INT64, maximum=_MAX_UINT64)
 
 
 def parse_float(
@@ -154,7 +167,10 @@ def parse_float(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BackendError(f"{name} must be a finite number")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:
+        raise BackendError(f"{name} must be a finite number") from None
     if not math.isfinite(result):
         raise BackendError(f"{name} must be a finite number")
     if minimum is not None and (result <= minimum if exclusive_min else result < minimum):
