@@ -167,9 +167,9 @@ serving path:
   run a local smoke qualification when an environment file is available:
 
 ```bash
-trtmc-aiperf-qual doctor --environment "$ENV"
-trtmc-aiperf-qual plan --environment "$ENV" --profile "$PROFILE"
-trtmc-aiperf-qual run --environment "$ENV" --profile "$PROFILE" --out "out/$PROFILE" --smoke
+PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. python3 -m trtmc_aiperf_qual doctor --environment "$ENV"
+PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. python3 -m trtmc_aiperf_qual plan --environment "$ENV" --profile "$PROFILE"
+PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. python3 -m trtmc_aiperf_qual run --environment "$ENV" --profile "$PROFILE" --out "out/$PROFILE" --smoke
 ```
 
 Return the resolved model and revision, family, Task, actual commands,

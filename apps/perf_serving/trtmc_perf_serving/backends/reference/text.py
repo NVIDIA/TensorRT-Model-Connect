@@ -35,7 +35,7 @@ def render_chat_prompt(tokenizer: Any, messages: list[dict[str, Any]], *, enable
     that do not accept ``enable_thinking``. Falls back to plain text only for a single user message when
     the tokenizer defines no ``chat_template``; configuration/template errors and multi-message requests
     without a template raise rather than dropping conversation roles."""
-    if not getattr(tokenizer, "chat_template", None):
+    if getattr(tokenizer, "chat_template", None) is None:
         if _is_single_user_message(messages):
             return _plain_chat_text(messages)
         raise ValueError("tokenizer has no chat_template; cannot render multi-message or non-user conversation")
@@ -57,7 +57,7 @@ def _tokenize_chat_prompt(
     """Apply the tokenizer's chat template when present, falling back to plain-text tokenization only
     when no ``chat_template`` is defined on the tokenizer."""
     messages = [{"role": "user", "content": prompt}]
-    if not getattr(tokenizer, "chat_template", None):
+    if getattr(tokenizer, "chat_template", None) is None:
         inputs = tokenizer(prompt, return_tensors="pt")
         return inputs if encoder_decoder else _without_appended_eos(inputs, tokenizer, prompt)
     kwargs: dict[str, Any] = {
@@ -200,9 +200,9 @@ class TextGeneration:
             if prompt:
                 content.append({"type": "text", "text": prompt})
             messages = [{"role": "user", "content": content}]
-            has_template = bool(
-                getattr(self.processor, "chat_template", None)
-                or getattr(self.tokenizer, "chat_template", None)
+            has_template = (
+                getattr(self.processor, "chat_template", None) is not None
+                or getattr(self.tokenizer, "chat_template", None) is not None
             )
             if has_template and hasattr(self.processor, "apply_chat_template"):
                 return self.processor.apply_chat_template(
@@ -339,10 +339,13 @@ class TextEncoder:
             if not isinstance(raw_ids, list) or not raw_ids or not all(isinstance(t, int) and not isinstance(t, bool) for t in raw_ids):
                 raise BackendError("token_ids must be a non-empty list of integers")
             vocab_size = _embedding_vocab_size(self.model, getattr(self, "vocab_size", None))
+            if vocab_size is None:
+                raise BackendError(
+                    "raw token_ids require a model with an explicit embedding vocabulary bound; send prompt instead"
+                )
             for token_id in raw_ids:
-                if token_id < 0 or (vocab_size is not None and token_id >= vocab_size):
-                    bound = f"[0, {vocab_size})" if vocab_size is not None else ">= 0"
-                    raise BackendError(f"token_id {token_id} out of range for model embeddings ({bound})")
+                if token_id < 0 or token_id >= vocab_size:
+                    raise BackendError(f"token_id {token_id} out of range for model embeddings ([0, {vocab_size}))")
             if self.max_length is not None:
                 raw_ids = raw_ids[: self.max_length]
             input_ids = torch.tensor([raw_ids], dtype=torch.long, device=self.spec.device)

@@ -109,7 +109,7 @@ def test_transform_model_skill_documents_valid_qualification_commands(monkeypatc
     commands = [
         line.strip()
         for line in skill_text.splitlines()
-        if line.strip().startswith("trtmc-aiperf-qual ")
+        if "python3 -m trtmc_aiperf_qual " in line.strip()
     ]
     assert len(commands) >= 3
 
@@ -126,12 +126,31 @@ def test_transform_model_skill_documents_valid_qualification_commands(monkeypatc
     monkeypatch.setattr(argparse.ArgumentParser, "parse_args", _capture_parse)
     parsed_subcommands = []
     for raw in commands:
-        tokens = [
+        parts = shlex.split(raw)
+        assert parts[0].startswith("PYTHONPATH=")
+        doc_pythonpath = parts[0].split("=", 1)[1]
+        for entry in doc_pythonpath.split(os.pathsep):
+            assert (REPO_ROOT / entry).exists(), f"missing PYTHONPATH entry: {entry}"
+        assert parts[1:4] == ["python3", "-m", "trtmc_aiperf_qual"]
+        sub_tokens = [
             tok.replace("$ENV", "env.yaml").replace("$PROFILE", "opt-125m")
-            for tok in shlex.split(raw)[1:]
+            for tok in parts[4:]
         ]
+        # Verify the documented module launcher executes cleanly in a fresh subprocess.
+        env = dict(os.environ)
+        env["PYTHONPATH"] = doc_pythonpath
+        proc = subprocess.run(
+            [sys.executable, "-m", "trtmc_aiperf_qual", sub_tokens[0], "--help"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{raw} --help failed: {proc.stderr}"
+        assert "usage:" in proc.stdout.lower()
         try:
-            cli.main(tokens)
+            cli.main(sub_tokens)
         except _Parsed as captured:
             parsed_subcommands.append(captured.namespace.command)
     assert {"doctor", "plan", "run"}.issubset(set(parsed_subcommands))

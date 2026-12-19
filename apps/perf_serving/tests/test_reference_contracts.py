@@ -139,7 +139,7 @@ def test_render_chat_prompt_and_tokenize_chat_prompt_fallbacks():
     with pytest.raises(ValueError, match="chat_template"):
         render_chat_prompt(tok, [{"role": "system", "content": "rules"}])
 
-    # Ambiguous or broken chat_template errors must propagate instead of falling back to plain text.
+    # Ambiguous or empty chat_template mappings must propagate template errors instead of falling back.
     class _AmbiguousTemplateTokenizer:
         chat_template = {"tool_use": "{{ messages }}", "rag": "{{ messages }}"}
 
@@ -151,6 +151,19 @@ def test_render_chat_prompt_and_tokenize_chat_prompt_fallbacks():
         render_chat_prompt(ambiguous, [{"role": "system", "content": "rules"}, {"role": "user", "content": "input"}])
     with pytest.raises(ValueError, match="Multiple chat templates"):
         _tokenize_chat_prompt(ambiguous, "hello")
+
+    for empty_template in ([], {}):
+        class _EmptyTemplateTokenizer:
+            chat_template = empty_template
+
+            def apply_chat_template(self, messages, **_kwargs):
+                raise ValueError("Could not find a default chat template")
+
+        empty_tok = _EmptyTemplateTokenizer()
+        with pytest.raises(ValueError, match="default chat template"):
+            render_chat_prompt(empty_tok, [{"role": "user", "content": "hello"}])
+        with pytest.raises(ValueError, match="default chat template"):
+            _tokenize_chat_prompt(empty_tok, "hello")
 
 
 def test_text_generation_rejects_ambiguous_prompt_and_token_ids_over_http(tmp_path):
@@ -214,6 +227,20 @@ def test_chat_renderer_passes_trust_remote_code_explicitly(monkeypatch):
         ("org/custom-model", {"revision": "rev1", "trust_remote_code": True}),
     ]
 
+    # An empty configured template mapping ([]) must not be collapsed to None.
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        lambda *_a, **_kw: SimpleNamespace(
+            chat_template=[],
+            apply_chat_template=lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("No default chat template")),
+        ),
+    )
+    r_empty = serving_cli._chat_renderer(profile, "rev1")
+    assert callable(r_empty)
+    with pytest.raises(ValueError, match="No default chat template"):
+        r_empty([{"role": "user", "content": "hi"}], False)
+
 
 def test_text_generation_vlm_falls_back_when_processor_lacks_chat_template(tmp_path):
     from PIL import Image
@@ -237,6 +264,23 @@ def test_text_generation_vlm_falls_back_when_processor_lacks_chat_template(tmp_p
     result = gen._inputs({"prompt": "describe", "image_path": str(image_file)})
     assert called == {"text": "describe", "size": (8, 8)}
     assert result["input_ids"].tolist() == [[1, 2]]
+
+    # Empty configured template mapping on VLM processor must invoke apply_chat_template and propagate errors.
+    class _EmptyTemplateProcessor:
+        chat_template: list = []
+
+        def apply_chat_template(self, *_args, **_kwargs):
+            raise ValueError("Could not find a default chat template")
+
+        def __call__(self, **_kwargs):
+            raise AssertionError("plain-text fallback must not run when chat_template is []")
+
+    gen_empty = object.__new__(TextGeneration)
+    gen_empty.processor = _EmptyTemplateProcessor()
+    gen_empty.tokenizer = SimpleNamespace(chat_template=None)
+    gen_empty.encoder_decoder = False
+    with pytest.raises(ValueError, match="default chat template"):
+        gen_empty._inputs({"prompt": "describe", "image_path": str(image_file)})
 
 
 def test_text_encoder_accepts_token_ids_and_rejects_ambiguous_or_oob_inputs(tmp_path):
@@ -277,3 +321,15 @@ def test_text_encoder_accepts_token_ids_and_rejects_ambiguous_or_oob_inputs(tmp_
     # Subsequent valid request continues to succeed cleanly after rejected OOB requests.
     inv_after = enc.invoke({"token_ids": [0, 63]}, tmp_path / "art2")
     assert inv_after.observation["dim"] == 3
+
+    # Embedding-less architectures (e.g. CANINE with no embedding table or config.vocab_size) fail closed on raw token_ids.
+    unbounded = object.__new__(TextEncoder)
+    unbounded.spec = SimpleNamespace(operation="encode", device="cpu", options={"all_tokens": True})
+    unbounded.max_length = 2048
+    unbounded.vocab_size = None
+    unbounded.forward_kwargs = {}
+    unbounded.model = SimpleNamespace(get_input_embeddings=lambda: None, config=SimpleNamespace())
+    unbounded.tokenizer = None
+    for bad_ids in ([65, 66, 67, 1114112], [65]):
+        with pytest.raises(BackendError, match="explicit embedding vocabulary bound"):
+            unbounded.invoke({"token_ids": bad_ids}, tmp_path / "unbounded")

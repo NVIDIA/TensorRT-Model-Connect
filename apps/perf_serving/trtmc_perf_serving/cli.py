@@ -122,7 +122,7 @@ def _chat_renderer(profile: Any, revision: str | None, *, trust_remote_code: boo
     if trust_remote_code:
         kwargs["trust_remote_code"] = True
     tokenizer = AutoTokenizer.from_pretrained(profile.model.hf_id, **kwargs)
-    if not getattr(tokenizer, "chat_template", None):
+    if getattr(tokenizer, "chat_template", None) is None:
         return None
 
     def render(messages: list[dict[str, str]], enable_thinking: bool) -> str:
