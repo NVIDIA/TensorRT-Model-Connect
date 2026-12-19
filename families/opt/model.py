@@ -277,10 +277,19 @@ def _validate_tokenizer_json(payload: bytes, source: str) -> bytes:
     except Exception as error:
         raise ValueError(f"OPT tokenizer.json from {source} is not valid JSON: {error}") from error
     model = parsed.get("model") if isinstance(parsed, dict) else None
-    if not isinstance(model, dict) or not isinstance(model.get("vocab"), dict) or not isinstance(model.get("merges"), list):
+    vocab = model.get("vocab") if isinstance(model, dict) else None
+    merges = model.get("merges") if isinstance(model, dict) else None
+    if not isinstance(vocab, dict) or not isinstance(merges, list):
         raise ValueError(
             f"OPT tokenizer.json from {source} must contain model.vocab (object) and model.merges (array)"
         )
+    if not vocab or not all(
+        isinstance(token, str) and isinstance(token_id, int) and not isinstance(token_id, bool) and token_id >= 0
+        for token, token_id in vocab.items()
+    ):
+        raise ValueError(f"OPT tokenizer.json from {source} must contain a non-empty model.vocab with integer token IDs")
+    if not merges:
+        raise ValueError(f"OPT tokenizer.json from {source} must contain non-empty model.merges")
     return payload
 
 
@@ -295,6 +304,12 @@ def _resolve_tokenizer_json(model_dir: Path) -> bytes:
     direct = model_dir / "tokenizer.json"
     if direct.is_file():
         return _validate_tokenizer_json(direct.read_bytes(), str(direct))
+    missing = [name for name in ("vocab.json", "merges.txt") if not (model_dir / name).is_file()]
+    if missing:
+        raise ValueError(
+            f"OPT bundle requires tokenizer.json or both vocab.json and merges.txt in {model_dir} "
+            f"(missing: {', '.join(missing)})"
+        )
     try:
         from transformers import AutoTokenizer
 

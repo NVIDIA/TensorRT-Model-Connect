@@ -26,21 +26,25 @@ def _plain_chat_text(messages: list[Mapping[str, Any]]) -> str:
     return "\n\n".join(part for part in parts if part)
 
 
+def _is_single_user_message(messages: list[Mapping[str, Any]]) -> bool:
+    return len(messages) == 1 and str(messages[0].get("role", "")) == "user"
+
+
 def render_chat_prompt(tokenizer: Any, messages: list[dict[str, Any]], *, enable_thinking: bool = False) -> str:
     """Render ``messages`` to a string with ``tokenizer.apply_chat_template``, handling custom tokenizers
-    that do not accept ``enable_thinking`` and falling back to plain text when no ``chat_template`` is set."""
+    that do not accept ``enable_thinking``. Falls back to plain text only for a single user message when
+    the tokenizer defines no ``chat_template``; configuration/template errors and multi-message requests
+    without a template raise rather than dropping conversation roles."""
     if not getattr(tokenizer, "chat_template", None):
-        return _plain_chat_text(messages)
+        if _is_single_user_message(messages):
+            return _plain_chat_text(messages)
+        raise ValueError("tokenizer has no chat_template; cannot render multi-message or non-user conversation")
     kwargs: dict[str, Any] = {"add_generation_prompt": True, "tokenize": False, "enable_thinking": enable_thinking}
     try:
         return str(tokenizer.apply_chat_template(messages, **kwargs))
     except TypeError:
         kwargs.pop("enable_thinking", None)
         return str(tokenizer.apply_chat_template(messages, **kwargs))
-    except ValueError as error:
-        if "chat_template" in str(error).lower() or "chat template" in str(error).lower():
-            return _plain_chat_text(messages)
-        raise
 
 
 def _tokenize_chat_prompt(
@@ -50,7 +54,8 @@ def _tokenize_chat_prompt(
     enable_thinking: bool = False,
     encoder_decoder: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Apply the tokenizer's chat template when present, falling back to plain-text tokenization."""
+    """Apply the tokenizer's chat template when present, falling back to plain-text tokenization only
+    when no ``chat_template`` is defined on the tokenizer."""
     messages = [{"role": "user", "content": prompt}]
     if not getattr(tokenizer, "chat_template", None):
         inputs = tokenizer(prompt, return_tensors="pt")
@@ -70,11 +75,6 @@ def _tokenize_chat_prompt(
         except TypeError:
             text = render_chat_prompt(tokenizer, messages, enable_thinking=enable_thinking)
             return tokenizer(text, return_tensors="pt", add_special_tokens=False)
-    except ValueError as error:
-        if "chat_template" in str(error).lower() or "chat template" in str(error).lower():
-            inputs = tokenizer(prompt, return_tensors="pt")
-            return inputs if encoder_decoder else _without_appended_eos(inputs, tokenizer, prompt)
-        raise
     if isinstance(rendered, str):
         return tokenizer(rendered, return_tensors="pt", add_special_tokens=False)
     if isinstance(rendered, list):
@@ -187,6 +187,8 @@ class TextGeneration:
         self.static_cache = spec.mode == "compile" and not self.encoder_decoder and self.processor is None
 
     def _inputs(self, request: Mapping[str, Any]) -> dict[str, torch.Tensor]:
+        if request.get("prompt") is not None and request.get("token_ids") is not None:
+            raise BackendError("specify either prompt or token_ids, not both")
         prompt = str(required(request, "prompt"))
         image_path = request.get("image_path")
         # Vision-capable checkpoints (a vision_config) still take text-only requests as plain text:
@@ -203,12 +205,8 @@ class TextGeneration:
                 or getattr(self.tokenizer, "chat_template", None)
             )
             if has_template and hasattr(self.processor, "apply_chat_template"):
-                try:
-                    return self.processor.apply_chat_template(
-                        messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt")
-                except (ValueError, AttributeError) as error:
-                    if "chat_template" not in str(error).lower() and "chat template" not in str(error).lower():
-                        raise
+                return self.processor.apply_chat_template(
+                    messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt")
             return self.processor(text=prompt, images=image, return_tensors="pt")
         if image_path:
             raise BackendError("image_path requires an image-text-to-text model")
@@ -289,6 +287,26 @@ def encoder_input_limit(tokenizer: Any, config: Any) -> int | None:
     return int(positions) if isinstance(positions, int) and positions > 0 else None
 
 
+def _embedding_vocab_size(model: Any, fallback: int | None = None) -> int | None:
+    getter = getattr(model, "get_input_embeddings", None)
+    if callable(getter):
+        try:
+            embeddings = getter()
+        except Exception:  # noqa: BLE001
+            embeddings = None
+        num_embeddings = getattr(embeddings, "num_embeddings", None)
+        if isinstance(num_embeddings, int) and num_embeddings > 0:
+            return num_embeddings
+        weight = getattr(embeddings, "weight", None)
+        shape = getattr(weight, "shape", None)
+        if shape and isinstance(shape[0], int) and shape[0] > 0:
+            return int(shape[0])
+    config_vocab = getattr(getattr(model, "config", None), "vocab_size", None)
+    if isinstance(config_vocab, int) and config_vocab > 0:
+        return config_vocab
+    return fallback if isinstance(fallback, int) and fallback > 0 else None
+
+
 class TextEncoder:
     """``encode`` (first-token hidden state, TRTMC ``feature_kind: token``; every token's with the
     ``all_tokens`` option, as ``text_to_token_features`` returns them) and ``embed`` (attention-mask mean pool,
@@ -311,6 +329,7 @@ class TextEncoder:
         # Longer inputs are cut at the model's position limit (an overflow is a device-side assert that
         # poisons the CUDA context for every later request).
         self.max_length = encoder_input_limit(self.tokenizer, config)
+        self.vocab_size = _embedding_vocab_size(model, getattr(config, "vocab_size", None))
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Invocation:
         if request.get("prompt") is not None and request.get("token_ids") is not None:
@@ -319,6 +338,11 @@ class TextEncoder:
             raw_ids = request["token_ids"]
             if not isinstance(raw_ids, list) or not raw_ids or not all(isinstance(t, int) and not isinstance(t, bool) for t in raw_ids):
                 raise BackendError("token_ids must be a non-empty list of integers")
+            vocab_size = _embedding_vocab_size(self.model, getattr(self, "vocab_size", None))
+            for token_id in raw_ids:
+                if token_id < 0 or (vocab_size is not None and token_id >= vocab_size):
+                    bound = f"[0, {vocab_size})" if vocab_size is not None else ">= 0"
+                    raise BackendError(f"token_id {token_id} out of range for model embeddings ({bound})")
             if self.max_length is not None:
                 raw_ids = raw_ids[: self.max_length]
             input_ids = torch.tensor([raw_ids], dtype=torch.long, device=self.spec.device)

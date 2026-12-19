@@ -163,13 +163,13 @@ serving path:
   `mamba-ssm`), add `apps/aiperf_qual/config/models/<profile>.yaml`. If
   `torch.compile` is known to be unsuitable for the native model, pin
   `reference.mode: eager` with a brief reason.
-- Run qualification preflight (family DSO, real reference-environment
-  compatibility, and filtered dataset plan) and a local catalog-testcase smoke
-  run when an environment file is available:
+- Verify the qualification environment, inspect the derived profile plan, and
+  run a local smoke qualification when an environment file is available:
 
 ```bash
-trtmc-aiperf-qual preflight --environment <env.yaml> --profile <profile>
-trtmc-aiperf-qual run --environment <env.yaml> --model <profile> --smoke
+trtmc-aiperf-qual doctor --environment "$ENV"
+trtmc-aiperf-qual plan --environment "$ENV" --profile "$PROFILE"
+trtmc-aiperf-qual run --environment "$ENV" --profile "$PROFILE" --out "out/$PROFILE" --smoke
 ```
 
 Return the resolved model and revision, family, Task, actual commands,

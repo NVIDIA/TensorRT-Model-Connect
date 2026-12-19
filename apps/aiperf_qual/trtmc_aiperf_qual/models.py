@@ -28,30 +28,20 @@ from .config import CONFIG_ROOT, ConfigError, Environment, load_suite
 from .compat import configuration
 
 def _load_generic_adapter_registry() -> tuple[set[str], set[str]]:
-    """Consume the single authoritative generic reference registry from ``trtmc_perf_serving`` when available."""
+    """Consume the single authoritative generic reference registry from ``trtmc_perf_serving``."""
     try:
-        from trtmc_perf_serving.backends.reference import NO_GENERIC_TASKS as _SERVE_NO_GENERIC
-        from trtmc_perf_serving.backends.reference import supported_operations
+        from trtmc_perf_serving.backends.reference.registry import NO_GENERIC_TASKS as _SERVE_NO_GENERIC
+        from trtmc_perf_serving.backends.reference.registry import supported_operations
 
         return set(supported_operations()), set(_SERVE_NO_GENERIC)
     except ImportError:
-        # Orchestrator-only environments that have not installed apps/perf_serving onto sys.path.
         repo_serving = Path(__file__).resolve().parents[2] / "perf_serving"
         if repo_serving.is_dir() and str(repo_serving) not in sys.path:
             sys.path.insert(0, str(repo_serving))
-            try:
-                from trtmc_perf_serving.backends.reference import NO_GENERIC_TASKS as _SERVE_NO_GENERIC
-                from trtmc_perf_serving.backends.reference import supported_operations
+        from trtmc_perf_serving.backends.reference.registry import NO_GENERIC_TASKS as _SERVE_NO_GENERIC
+        from trtmc_perf_serving.backends.reference.registry import supported_operations
 
-                return set(supported_operations()), set(_SERVE_NO_GENERIC)
-            except ImportError:
-                pass
-        return (
-            {"generate", "translate", "encode", "embed", "rerank", "classify", "detect", "segment",
-             "segment_prompted", "extract_features", "transcribe", "generate_audio", "generate_image",
-             "solve", "regress"},
-            {"world_model_generation", "text_prompted_segmentation", "initial_image_text_to_video"},
-        )
+        return set(supported_operations()), set(_SERVE_NO_GENERIC)
 
 
 # Operations and task exclusions consumed from trtmc_perf_serving.backends.reference.

@@ -26,10 +26,19 @@ def test_resolve_tokenizer_json_reads_existing_file(tmp_path):
     assert _resolve_tokenizer_json(tmp_path) == payload
 
 
-def test_resolve_tokenizer_json_rejects_malformed_file(tmp_path):
+def test_resolve_tokenizer_json_rejects_malformed_or_empty_file(tmp_path):
     (tmp_path / "tokenizer.json").write_text(json.dumps({"model": {"vocab": {}}}))
     with pytest.raises(ValueError, match="model.merges"):
         _resolve_tokenizer_json(tmp_path)
+
+    with pytest.raises(ValueError, match="non-empty model.vocab"):
+        _validate_tokenizer_json(json.dumps({"model": {"vocab": {}, "merges": []}}).encode("utf-8"), "empty")
+
+    with pytest.raises(ValueError, match="non-empty model.vocab"):
+        _validate_tokenizer_json(json.dumps({"model": {"vocab": {"a": True}, "merges": ["a b"]}}).encode("utf-8"), "bad-id")
+
+    with pytest.raises(ValueError, match="non-empty model.merges"):
+        _validate_tokenizer_json(json.dumps({"model": {"vocab": {"a": 0}, "merges": []}}).encode("utf-8"), "empty-merges")
 
     with pytest.raises(ValueError, match="not valid JSON"):
         _validate_tokenizer_json(b"{not-json", "test")
@@ -38,6 +47,8 @@ def test_resolve_tokenizer_json_rejects_malformed_file(tmp_path):
 def test_resolve_tokenizer_json_synthesizes_when_missing(tmp_path, monkeypatch):
     payload = _valid_bpe_payload()
     seen = {}
+    (tmp_path / "vocab.json").write_text(json.dumps({"</s>": 2, "hello": 3}), encoding="utf-8")
+    (tmp_path / "merges.txt").write_text("#version: 0.2\nh e\nhe l\n", encoding="utf-8")
 
     class _FakeBackend:
         def to_str(self) -> str:
@@ -57,14 +68,42 @@ def test_resolve_tokenizer_json_synthesizes_when_missing(tmp_path, monkeypatch):
     assert seen["args"] == (str(tmp_path), True, True)
 
 
-def test_resolve_tokenizer_json_fails_fast_when_synthesis_unavailable(tmp_path, monkeypatch):
+def test_resolve_tokenizer_json_fails_fast_when_assets_missing_or_synthesis_fails(tmp_path, monkeypatch):
+    # Real OPT config without vocab.json/merges.txt must fail fast instead of synthesizing an empty vocab.
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "opt"}), encoding="utf-8")
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "GPT2Tokenizer"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="vocab.json"):
+        _resolve_tokenizer_json(tmp_path)
+
+    (tmp_path / "vocab.json").write_text(json.dumps({"</s>": 2}), encoding="utf-8")
+    (tmp_path / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
+
     class _FakeAutoTokenizer:
         @staticmethod
         def from_pretrained(path, *, local_files_only=False, use_fast=False):
-            raise OSError("missing vocab.json and merges.txt")
+            raise OSError("corrupt vocab.json")
 
     import transformers
 
     monkeypatch.setattr(transformers, "AutoTokenizer", _FakeAutoTokenizer)
     with pytest.raises(ValueError, match="OPT bundle requires tokenizer.json"):
         _resolve_tokenizer_json(tmp_path)
+
+
+def test_resolve_tokenizer_json_real_local_bpe_synthesis(tmp_path):
+    pytest.importorskip("transformers")
+    pytest.importorskip("tokenizers")
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "opt"}), encoding="utf-8")
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "GPT2Tokenizer", "bos_token": "</s>", "eos_token": "</s>", "unk_token": "</s>"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "vocab.json").write_text(
+        json.dumps({"</s>": 0, "h": 1, "e": 2, "l": 3, "o": 4, "he": 5, "hel": 6, "hell": 7, "hello": 8}),
+        encoding="utf-8",
+    )
+    (tmp_path / "merges.txt").write_text("#version: 0.2\nh e\nhe l\nhel l\nhell o\n", encoding="utf-8")
+    payload = _resolve_tokenizer_json(tmp_path)
+    parsed = json.loads(payload)
+    assert parsed["model"]["vocab"]["hello"] == 8
+    assert len(parsed["model"]["merges"]) >= 1

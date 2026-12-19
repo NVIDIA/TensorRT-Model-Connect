@@ -5,14 +5,21 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 
-from trtmc_aiperf_qual import models, preflight
+from trtmc_aiperf_qual import cli, models, preflight
 from trtmc_aiperf_qual.config import Environment
-from trtmc_perf_serving.backends.reference import NO_GENERIC_TASKS, supported_operations
+from trtmc_perf_serving.backends.reference.registry import (
+    ADAPTER_CAPABILITIES,
+    NO_GENERIC_TASKS,
+    supported_operations,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -21,13 +28,42 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 def test_models_consumes_authoritative_generic_adapter_registry():
     assert models.HF_OPERATIONS == set(supported_operations())
     assert models.NO_GENERIC_TASKS == set(NO_GENERIC_TASKS)
+    assert ADAPTER_CAPABILITIES["generate_audio"]["text_sources"] == ("prompt",)
+
+
+def test_registry_and_models_import_without_torch_in_isolated_ci_env():
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([
+        str(REPO_ROOT / "apps/aiperf_qual"),
+        str(REPO_ROOT / "apps/aiperf_qual/plugins"),
+        str(REPO_ROOT / "core/builder"),
+        str(REPO_ROOT / "apps/benchmark"),
+        str(REPO_ROOT),
+    ])
+    probe = (
+        "import importlib.abc, sys\n"
+        "class _BlockTorch(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'torch' or name.startswith('torch.'):\n"
+        "            raise ModuleNotFoundError('torch blocked in isolated CI')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockTorch())\n"
+        "from trtmc_aiperf_qual import models\n"
+        "from trtmc_perf_serving.backends.reference.registry import NO_GENERIC_TASKS, supported_operations\n"
+        "assert models.HF_OPERATIONS == set(supported_operations())\n"
+        "assert models.NO_GENERIC_TASKS == set(NO_GENERIC_TASKS)\n"
+        "assert 'torch' not in sys.modules\n"
+    )
+    result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
 
 
 def test_layoutlmv2_declares_build_isolation_false():
     environment = Environment({"repo": str(REPO_ROOT), "bundle_root": "/tmp/bundles"})
-    resolved = models.resolve_model("layoutlmv2-base-uncased", environment)
-    assert resolved["reference"]["build_isolation"] is False
-    assert resolved["reference"]["requirements"] == "families/layoutlmv2/requirements.txt"
+    for profile_name in ("layoutlmv2-base-uncased", "layoutlmv2-base-uncased-fp16"):
+        resolved = models.resolve_model(profile_name, environment)
+        assert resolved["reference"]["build_isolation"] is False
+        assert resolved["reference"]["requirements"] == "families/layoutlmv2/requirements.txt"
 
 
 def test_perf_serving_requirements_includes_common_runtime_packages():
@@ -67,9 +103,35 @@ def test_transformers_alignment_diagnostic_reports_match_and_mismatch(tmp_path, 
     assert preflight.problems(checks) == []
 
 
-def test_transform_model_skill_documents_qualification_readiness_and_smoke():
+def test_transform_model_skill_documents_valid_qualification_commands(monkeypatch):
     skill_text = (REPO_ROOT / "plugins/trtmc-agent-skills/skills/transform-model/SKILL.md").read_text(encoding="utf-8")
-    assert "trtmc-aiperf-qual preflight" in skill_text
-    assert "trtmc-aiperf-qual run" in skill_text
-    assert "--smoke" in skill_text
     assert "build_isolation: false" in skill_text
+    commands = [
+        line.strip()
+        for line in skill_text.splitlines()
+        if line.strip().startswith("trtmc-aiperf-qual ")
+    ]
+    assert len(commands) >= 3
+
+    class _Parsed(Exception):
+        def __init__(self, namespace: argparse.Namespace) -> None:
+            self.namespace = namespace
+
+    real_parse_args = argparse.ArgumentParser.parse_args
+
+    def _capture_parse(self, args=None, namespace=None):
+        parsed = real_parse_args(self, args=args, namespace=namespace)
+        raise _Parsed(parsed)
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", _capture_parse)
+    parsed_subcommands = []
+    for raw in commands:
+        tokens = [
+            tok.replace("$ENV", "env.yaml").replace("$PROFILE", "opt-125m")
+            for tok in shlex.split(raw)[1:]
+        ]
+        try:
+            cli.main(tokens)
+        except _Parsed as captured:
+            parsed_subcommands.append(captured.namespace.command)
+    assert {"doctor", "plan", "run"}.issubset(set(parsed_subcommands))

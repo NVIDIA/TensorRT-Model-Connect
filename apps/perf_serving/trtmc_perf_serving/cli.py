@@ -110,7 +110,7 @@ def _reference_precision(profile_precision: str, requested: str | None) -> str:
     return profile_precision if profile_precision in ("fp16", "bf16", "fp32") else "fp16"
 
 
-def _chat_renderer(profile: Any, revision: str | None):
+def _chat_renderer(profile: Any, revision: str | None, *, trust_remote_code: bool = False):
     """Chat-template renderer from the profile checkpoint's tokenizer, or None if it has no template."""
     from transformers import AutoTokenizer
 
@@ -119,7 +119,7 @@ def _chat_renderer(profile: Any, revision: str | None):
     kwargs: dict[str, Any] = {}
     if revision:
         kwargs["revision"] = revision
-    if getattr(profile.model, "trust_remote_code", False):
+    if trust_remote_code:
         kwargs["trust_remote_code"] = True
     tokenizer = AutoTokenizer.from_pretrained(profile.model.hf_id, **kwargs)
     if not getattr(tokenizer, "chat_template", None):
@@ -188,7 +188,7 @@ def serve(arguments: argparse.Namespace) -> int:
     chat_renderer = None
     if profile.operation == "generate":
         try:
-            chat_renderer = _chat_renderer(profile, revision)
+            chat_renderer = _chat_renderer(profile, revision, trust_remote_code=arguments.trust_remote_code)
         except Exception as error:  # noqa: BLE001 - only the OpenAI chat route needs it
             print(f"trtmc-perf-serve: chat template unavailable ({type(error).__name__}: {error}); "
                   "/v1/chat/completions will reject multi-message requests", file=sys.stderr)
