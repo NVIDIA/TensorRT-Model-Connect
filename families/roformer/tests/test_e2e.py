@@ -40,6 +40,17 @@ _MIN_COSINE = {
     "fp16": 0.99995,
     "bf16": 0.9995,
 }
+# FP8 (fp32 graph, FP8 encoder projections) against the same FP32 reference: measured at most
+# 1.04 and at least 0.99974 on the two manifest prompts (B200, B300); activation scales x0.3
+# give 2.0 to 3.7 and 0.9968 to 0.9993, x0.1 also flips the top token (see the README).
+_MAX_ABS_TOLERANCE["fp8"] = 1.5
+_MIN_COSINE["fp8"] = 0.9995
+
+
+def _variant(manifest: dict) -> str:
+    """Threshold key of a manifest: its quantization when quantized, else its precision."""
+    quantization = manifest.get("quantization")
+    return manifest["precision"] if quantization in (None, "none") else quantization
 
 
 def _load_cases() -> tuple[dict[str, dict], dict[str, tuple[dict, dict]]]:
@@ -290,6 +301,7 @@ def built_manifests(tmp_path_factory):
                     precision=manifest["precision"],
                     max_sequence_length=manifest["max_sequence_length"],
                     tensor_parallel_size=manifest["tensor_parallel_size"],
+                    quantization=manifest.get("quantization"),
                 )
             )
             ckpt_key = staged.resolve()
@@ -333,12 +345,13 @@ def built_manifests(tmp_path_factory):
 @covers_variant(precision="fp32")
 @covers_variant(precision="fp16")
 @covers_variant(precision="bf16")
+@covers_variant(precision="fp32", quantization="fp8")
 def test_e2e(case_name: str | None, request, tmp_path: Path) -> None:
     _validate_testcase_selection(case_name, request)
     assert case_name is not None
     import torch
     manifest, case = CASES[case_name]
-    precision = manifest["precision"]
+    precision = _variant(manifest)
     binary, runtime_root, sdk_c, sdk_cpp = _runtime_binaries()
     bundle, ref_tok, ref_model, expected_vocab_id = request.getfixturevalue("built_manifests")(
         manifest

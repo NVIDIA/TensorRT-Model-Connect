@@ -12,6 +12,7 @@ import ml_dtypes
 import numpy as np
 
 from .checkpoint import RoFormerConfigSpec, load_config, load_tokenizer_assets, load_weights
+from .quantization import FORMATS, quantize_roformer, reject_quantized_checkpoint
 
 _TASK = "masked_text_to_token_scores"
 _PRECISIONS = ("fp32", "fp16", "bf16")
@@ -113,6 +114,7 @@ class _RoFormerEncoderGraph:
         weights: dict[str, np.ndarray],
         length: int,
         precision: str,
+        quant_ctx=None,
     ):
         self.trt = trt
         self.network = network
@@ -121,6 +123,7 @@ class _RoFormerEncoderGraph:
         self.length = length
         self.precision = precision
         self.work_np, self.work_trt = _work_dtypes(trt, precision)
+        self.quant_ctx = quant_ctx
         self._kept_buffers: list[np.ndarray] = []
 
     def constant_fp32(self, values, shape: tuple[int, ...] | None = None):
@@ -184,8 +187,14 @@ class _RoFormerEncoderGraph:
         return layer.get_output(0)
 
     def linear_fp32_from_work_weights(self, source, name: str):
-        """Store weights in work_dtype while keeping activations and sums in FP32."""
+        """Store weights in work_dtype while keeping activations and sums in FP32.
+
+        A projection that ``quant_ctx`` quantizes runs as an FP8 GEMM with a float32 output.
+        """
         x_fp32 = self.cast(source, self.trt.float32)
+        if self.quant_ctx is not None and self.quant_ctx.should_quantize(name):
+            projected = self.quant_ctx.linear(self.trt, self.network, x_fp32, name)
+            return self.add(projected, self.constant_fp32(self.weights[f"{name}.bias"], (1, -1)))
         w_const = self.constant_work(self.weights[f"{name}.weight"])
         w_fp32 = self.cast(w_const, self.trt.float32)
         projected = self.network.add_matrix_multiply(
@@ -415,7 +424,9 @@ def build_engine(
     length: int,
     precision: str,
     verbose: bool,
+    quant_ctx=None,
 ) -> bytes:
+    """Build the plan; ``quant_ctx`` (``quantization.RoFormerQuantContext``) adds FP8 projections."""
     import tensorrt as trt
 
     _validate_tensor_budgets(config, length)
@@ -427,8 +438,10 @@ def build_engine(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        quant_ctx.configure_build(trt, options)
 
-    graph = _RoFormerEncoderGraph(trt, network, config, weights, length, precision)
+    graph = _RoFormerEncoderGraph(trt, network, config, weights, length, precision, quant_ctx)
     logits = graph.build_logits()
     logits.name = "logits"
     network.mark_output(logits)
@@ -457,8 +470,13 @@ def build(request, writer) -> None:
     if not isinstance(request.precision, str) or request.precision.lower() not in _PRECISIONS:
         raise ValueError(f"RoFormer precision must be one of {_PRECISIONS}, got {request.precision!r}")
     precision = request.precision.lower()
-    if request.quantization not in (None, "none"):
-        raise ValueError(f"RoFormer does not support quantization={request.quantization!r}")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise NotImplementedError(
+            f"RoFormer quantization must be one of {('none', *FORMATS)}, got {quantization!r}"
+        )
+    if quantization is not None and precision != "fp32":
+        raise ValueError(f"RoFormer FP8 requires precision fp32, got {precision!r}")
     if request.fp32_layers:
         raise ValueError("RoFormer does not support per-layer fp32_layers overrides")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
@@ -484,9 +502,14 @@ def build(request, writer) -> None:
         )
     _validate_tensor_budgets(config, length)
 
+    if quantization is not None:
+        reject_quantized_checkpoint(model_dir)
     tokenizer = load_tokenizer_assets(model_dir, config)
     weights = load_weights(model_dir, config)
-    plan = build_engine(config, weights, length, precision, bool(request.verbose))
+    quant_ctx = None
+    if quantization is not None:
+        quant_ctx = quantize_roformer(config, weights, quantization, precision=precision)
+    plan = build_engine(config, weights, length, precision, bool(request.verbose), quant_ctx)
 
     writer.set_header(family="roformer", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
