@@ -31,3 +31,19 @@ use one-element arrays. The response contains `values` and `shape: [24]`.
 The family E2E cases compare native forecasts to the pinned Transformers
 checkpoint on seasonal history and on a high-magnitude series with missing
 observations. They record the exact request contents and both forecasts.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family. The family builds FP32 only.
+
+- The checkpoint has 30,537 weights (about 0.12 MB in FP32). The model width
+  is 26, with two encoder and two decoder layers, two attention heads and a
+  feed-forward width of 32.
+- The largest matrix product has at most 61 rows (the history) and 32 columns,
+  far below the size where an FP8 GEMM is faster than an FP32 one. The 24
+  forecast steps run one after another, so the engine time is many small
+  kernel launches, normalizations and elementwise operations that FP8 does
+  not change.
+- NVFP4: 4-bit weights save at most the weight reads, which are already about
+  0.1 MB per forecast.
