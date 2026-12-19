@@ -26,3 +26,20 @@ Set `TRTMC_GROUPVIT_MODEL_DIR` to the pinned checkpoint directory,
 `TRTMC_BINARY` to `trtmc`, and `TRTMC_RUNTIME_ROOT` to the directory containing
 the backend and `libtrtmc_model_groupvit.so`. Without a model directory,
 the test requires the pinned checkpoint in the local Hugging Face cache.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family. The family builds fp32 only, and the FP8 recipes in this
+repository run on an fp16 graph, so an fp16 build would come first.
+
+- The text branch has 22.1M weights (about 89 MB in fp32): 12.6M in the token
+  embedding, which is a gather, and 9.5M in the 12 layers. At batch 1 the
+  engine is not bound by weight reads (the layer weights take about 0.005 ms
+  to read at about 8 TB/s).
+- The GEMMs are small: at most 77 tokens at width 256 (4 heads, MLP width
+  1024). The time is spread over many small GEMM, layer norm, QuickGELU and
+  attention kernels that FP8 does not shorten, and the extra Quantize kernels
+  add time.
+- NVFP4: 4-bit layer weights could save at most the weight-read time above,
+  and the activations would still need FP4 quantization at run time.
