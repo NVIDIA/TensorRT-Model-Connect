@@ -45,6 +45,8 @@ def build(request, writer) -> None:
         raise ValueError("CPM-Ant runs on a single GPU with batch size 1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("cpmant does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("cpmant does not support max_prefill_tokens")
     if request.quantization not in (None, "none") or request.fp32_layers:
         raise ValueError("CPM-Ant uses an unquantized FP32 graph")
     if (

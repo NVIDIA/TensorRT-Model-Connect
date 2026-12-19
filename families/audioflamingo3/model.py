@@ -77,6 +77,8 @@ def build(request, writer) -> None:
         raise ValueError(f"{FAMILY} does not support fp32_layers")
     if request.dynamic_kv_cache:
         raise NotImplementedError("audioflamingo3 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("audioflamingo3 does not support max_prefill_tokens")
     if request.image_height is not None or request.image_width is not None:
         raise ValueError(f"{FAMILY} has no image input; image_height/width are not used")
     if request.video_num_frames is not None:

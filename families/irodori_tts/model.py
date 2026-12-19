@@ -224,6 +224,8 @@ def build(request, writer) -> None:
         raise ValueError("Irodori-TTS does not support quantization or precision overrides")
     if request.dynamic_kv_cache:
         raise NotImplementedError("irodori_tts does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("irodori_tts does not support max_prefill_tokens")
     if any(
         value is not None
         for value in (

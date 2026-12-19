@@ -43,6 +43,8 @@ def build(request, writer) -> None:
         raise ValueError("nougat requires images_text_to_text, trt and fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("nougat does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("nougat does not support max_prefill_tokens")
     unsupported = {
         "max_batch_size": request.max_batch_size != 1,
         "tensor_parallel_size": request.tensor_parallel_size != 1,

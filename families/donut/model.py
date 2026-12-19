@@ -252,6 +252,8 @@ def build(request, writer):
         raise ValueError("Donut requires the checkpoint image size")
     if request.dynamic_kv_cache:
         raise NotImplementedError("donut does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("donut does not support max_prefill_tokens")
     if request.max_sequence_length not in (None, 1) or request.mtp_seq_len is not None:
         raise ValueError("Donut does not accept sequence generation options")
     if request.video_num_frames is not None or request.graph_transform is not None:

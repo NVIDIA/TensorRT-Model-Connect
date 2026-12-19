@@ -36,6 +36,8 @@ def build(request, writer):
         raise ValueError("xlstm does not support the supplied build options")
     if request.dynamic_kv_cache:
         raise NotImplementedError("xlstm does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("xlstm does not support max_prefill_tokens")
     limit = request.max_sequence_length if request.max_sequence_length is not None else 2048
     if not 2 <= limit < 2**31:
         raise ValueError("xlstm requires a sequence length from 2 to INT32_MAX")

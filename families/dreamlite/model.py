@@ -15,6 +15,8 @@ def build(request, writer):
         raise NotImplementedError("dreamlite builds backend=trt with precision=fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("dreamlite does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("dreamlite does not support max_prefill_tokens")
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1

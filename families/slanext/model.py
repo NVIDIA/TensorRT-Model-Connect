@@ -107,6 +107,8 @@ def build(request, writer):
         raise ValueError("SLANeXt supports batch 1, TP1, and CP1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("slanext does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("slanext does not support max_prefill_tokens")
     if (
         request.quantization not in (None, "none")
         or request.fp32_layers

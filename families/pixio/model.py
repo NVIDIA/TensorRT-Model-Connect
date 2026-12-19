@@ -118,6 +118,8 @@ def build(request, writer):
         raise ValueError("pixio supports image_to_token_and_pooled_features")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pixio does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("pixio does not support max_prefill_tokens")
     if request.backend != "trt" or request.precision != "fp32":
         raise NotImplementedError("pixio builds backend=trt and precision=fp32")
     if request.max_batch_size != 1 or request.tensor_parallel_size != 1 or request.context_parallel_size != 1:

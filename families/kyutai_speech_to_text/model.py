@@ -40,6 +40,8 @@ def build(request, writer):
         raise ValueError("Kyutai requires the speech_transcription task, FP32 and the TRT backend")
     if request.dynamic_kv_cache:
         raise NotImplementedError("kyutai_speech_to_text does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("kyutai_speech_to_text does not support max_prefill_tokens")
     for field, value, default in (
         ("tensor_parallel_size", request.tensor_parallel_size, 1),
         ("context_parallel_size", request.context_parallel_size, 1),

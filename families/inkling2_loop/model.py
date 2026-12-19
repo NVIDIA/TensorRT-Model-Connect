@@ -486,6 +486,8 @@ def build(request, writer) -> None:
         )
     if request.dynamic_kv_cache:
         raise NotImplementedError("inkling2_loop does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("inkling2_loop does not support max_prefill_tokens")
     if request.fp32_layers:
         raise ValueError("inkling2_loop does not support fp32_layers overrides")
     if request.image_height is not None or request.image_width is not None:

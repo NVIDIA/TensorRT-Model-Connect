@@ -182,6 +182,8 @@ def build(request, writer):
         raise NotImplementedError("kosmos2_5 supports unquantized fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("kosmos2_5 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("kosmos2_5 does not support max_prefill_tokens")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1

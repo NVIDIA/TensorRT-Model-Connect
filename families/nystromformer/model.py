@@ -80,6 +80,8 @@ def build(request, writer):
         raise ValueError("nystromformer supports one sequence on one device")
     if request.dynamic_kv_cache:
         raise NotImplementedError("nystromformer does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("nystromformer does not support max_prefill_tokens")
     if request.mtp_seq_len is not None:
         raise ValueError("nystromformer does not support speculative decoding")
     if any(

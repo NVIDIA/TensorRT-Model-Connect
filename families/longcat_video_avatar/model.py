@@ -263,6 +263,8 @@ def build(request, writer) -> None:
         )
     if request.dynamic_kv_cache:
         raise NotImplementedError("longcat_video_avatar does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("longcat_video_avatar does not support max_prefill_tokens")
     if request.fp32_layers:
         raise NotImplementedError(
             "longcat_video_avatar uses fixed architectural FP32 boundaries and rejects fp32_layers"

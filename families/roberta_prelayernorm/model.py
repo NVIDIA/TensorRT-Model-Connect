@@ -196,6 +196,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("roberta_prelayernorm builds one sequence on one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("roberta_prelayernorm does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("roberta_prelayernorm does not support max_prefill_tokens")
     if request.quantization not in (None, "none") or request.fp32_layers:
         raise NotImplementedError("roberta_prelayernorm builds an unquantized encoder")
     if any(value is not None for value in (request.image_height, request.image_width,

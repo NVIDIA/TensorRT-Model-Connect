@@ -401,6 +401,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     """Serialize the Llama 4 vision engine, staged decoder engines, and runtime assets."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("llama4 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("llama4 does not support max_prefill_tokens")
     if (
         request.task != "images_text_to_text"
         or request.backend != "trt"

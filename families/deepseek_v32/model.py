@@ -205,6 +205,8 @@ def build(request, writer):
         raise ValueError("DeepSeek V3.2 uses one device with host-streamed experts")
     if request.dynamic_kv_cache:
         raise NotImplementedError("deepseek_v32 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("deepseek_v32 does not support max_prefill_tokens")
     if request.quantization not in (None, "none") or request.fp32_layers:
         raise ValueError("unsupported DeepSeek V3.2 build options")
     if any(value is not None for value in (

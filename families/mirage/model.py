@@ -1004,6 +1004,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("mirage does not support context parallelism")
     if request.dynamic_kv_cache:
         raise NotImplementedError("mirage does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("mirage does not support max_prefill_tokens")
     if request.video_num_frames is not None:
         raise NotImplementedError("mirage does not support video_num_frames")
     if request.mtp_seq_len is not None:

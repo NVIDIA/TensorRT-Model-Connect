@@ -68,6 +68,8 @@ def build(request, writer):
         raise ValueError("pp_doclayout_v2 requires precision=fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("pp_doclayout_v2 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("pp_doclayout_v2 does not support max_prefill_tokens")
     if request.graph_transform is not None:
         raise ValueError("pp_doclayout_v2 does not support graph_transform")
     if (

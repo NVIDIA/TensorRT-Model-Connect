@@ -137,6 +137,8 @@ def build(request, writer):
         raise ValueError("DeepSeek-VL Hybrid requires batch 1, TP1 and CP1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("deepseek_vl_hybrid does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("deepseek_vl_hybrid does not support max_prefill_tokens")
     if request.quantization not in (None, "none") or request.fp32_layers:
         raise ValueError(
             "DeepSeek-VL Hybrid uses an unquantized graph and a request-owned K/V cache"

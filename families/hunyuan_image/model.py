@@ -192,6 +192,8 @@ def build(request, writer) -> None:
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("hunyuan_image does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("hunyuan_image does not support max_prefill_tokens")
 
     root = Path(request.model_dir)
     model = read_json(root / "model_index.json")

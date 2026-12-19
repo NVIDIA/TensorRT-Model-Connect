@@ -336,6 +336,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         )
     if request.dynamic_kv_cache:
         raise NotImplementedError("deepseek_v4 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("deepseek_v4 does not support max_prefill_tokens")
     if request.graph_transform is not None:
         raise ValueError("DeepSeek-V4 does not support custom graph_transform")
     if (

@@ -161,6 +161,8 @@ def build(request, writer):
         raise NotImplementedError("splinter supports one sequence on one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("splinter does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("splinter does not support max_prefill_tokens")
     if (
         request.image_height is not None
         or request.image_width is not None

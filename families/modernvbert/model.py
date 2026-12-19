@@ -172,6 +172,8 @@ def build(request, writer):
     support, vision, text = _configure(directory)
     if request.dynamic_kv_cache:
         raise NotImplementedError("modernvbert does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("modernvbert does not support max_prefill_tokens")
     if request.task not in support.tasks or request.backend != "trt" or request.precision != "bf16":
         raise ValueError("V-SPLADE requires a declared embedding Task with backend=trt and bf16")
     if (

@@ -156,6 +156,8 @@ def build(request, writer):
         raise ValueError("GLPN requires the FP32 TensorRT spatial-feature task")
     if request.dynamic_kv_cache:
         raise NotImplementedError("glpn does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("glpn does not support max_prefill_tokens")
     if (
         request.quantization not in (None, "none")
         or request.max_batch_size != 1

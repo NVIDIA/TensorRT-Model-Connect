@@ -41,6 +41,8 @@ def build(request, writer):
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("lumina2 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("lumina2 does not support max_prefill_tokens")
     height, width, length = build_dimensions(
         request.image_height, request.image_width, request.max_sequence_length,
     )

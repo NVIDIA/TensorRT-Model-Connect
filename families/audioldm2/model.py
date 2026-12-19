@@ -112,6 +112,8 @@ def build(request, writer):
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("audioldm2 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("audioldm2 does not support max_prefill_tokens")
     if (
         request.task != "audio_diffusion_generation"
         or request.precision != "fp32"

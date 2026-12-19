@@ -230,6 +230,8 @@ def _compile(writer, section, module, inputs, names, output, verbose, *, dynamic
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("kandinsky3 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("kandinsky3 does not support max_prefill_tokens")
     if (
         request.backend != "trt"
         or request.task != "text_to_image"

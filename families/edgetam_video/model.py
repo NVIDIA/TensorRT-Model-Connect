@@ -201,6 +201,8 @@ def build(request, writer) -> None:
         raise NotImplementedError(f"{FAMILY} does not support context parallelism")
     if request.dynamic_kv_cache:
         raise NotImplementedError("edgetam_video does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("edgetam_video does not support max_prefill_tokens")
     if request.video_num_frames is not None:
         raise NotImplementedError(
             f"{FAMILY} tracks arbitrary clip lengths without fixed video_num_frames"

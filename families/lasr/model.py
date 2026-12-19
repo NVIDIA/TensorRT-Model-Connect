@@ -49,6 +49,8 @@ def build(request, writer) -> None:
         raise ValueError("lasr supports only backend=trt")
     if request.dynamic_kv_cache:
         raise NotImplementedError("lasr does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("lasr does not support max_prefill_tokens")
     if request.max_batch_size != 1:
         raise NotImplementedError("lasr transcribes one clip per request (max_batch_size=1)")
     if request.tensor_parallel_size != 1:

@@ -15,6 +15,8 @@ def build(request, writer):
         raise ValueError("Unlimited-OCR requires the FP32 TensorRT images_text_to_text task")
     if request.dynamic_kv_cache:
         raise NotImplementedError("unlimited_ocr does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("unlimited_ocr does not support max_prefill_tokens")
     if (request.max_batch_size != 1 or request.tensor_parallel_size != 1
             or request.context_parallel_size != 1
             or request.quantization not in (None, "none") or request.fp32_layers

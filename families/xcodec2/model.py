@@ -23,6 +23,8 @@ def build(request, writer):
         raise ValueError("X-Codec2 supports one clip without sharding")
     if request.dynamic_kv_cache:
         raise NotImplementedError("xcodec2 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("xcodec2 does not support max_prefill_tokens")
     if (
         request.quantization not in {None, "none"}
         or request.fp32_layers

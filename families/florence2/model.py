@@ -57,6 +57,8 @@ def build(request, writer):
         raise ValueError("Florence-2 captions one image on one GPU")
     if request.dynamic_kv_cache:
         raise NotImplementedError("florence2 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("florence2 does not support max_prefill_tokens")
     if request.quantization not in (None, "none") or request.fp32_layers:
         raise ValueError("Florence-2 uses unquantized FP32 and a fixed decode capacity")
     if any(

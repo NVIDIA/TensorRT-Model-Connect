@@ -65,6 +65,8 @@ def build(request, writer):
         raise ValueError("diffusion_gemma does not implement quantization")
     if request.dynamic_kv_cache:
         raise NotImplementedError("diffusion_gemma does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("diffusion_gemma does not support max_prefill_tokens")
     if request.fp32_layers or request.mtp_seq_len is not None:
         raise ValueError("diffusion_gemma does not support layer precision overrides or MTP")
     if any(value is not None for value in (request.image_height, request.image_width, request.video_num_frames)):

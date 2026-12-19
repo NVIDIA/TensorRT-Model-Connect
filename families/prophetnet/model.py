@@ -79,6 +79,8 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise ValueError("ProphetNet requires the conditional generation task, TensorRT, and FP32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("prophetnet does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("prophetnet does not support max_prefill_tokens")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1

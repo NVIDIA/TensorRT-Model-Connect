@@ -32,6 +32,8 @@ def build(request, writer):
         raise ValueError("NLLB-MoE requires batch one with a single-device static build")
     if request.dynamic_kv_cache:
         raise NotImplementedError("nllb_moe does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("nllb_moe does not support max_prefill_tokens")
     if (
         request.image_height is not None
         or request.image_width is not None
