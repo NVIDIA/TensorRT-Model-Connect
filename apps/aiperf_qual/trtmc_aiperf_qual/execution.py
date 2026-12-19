@@ -621,8 +621,9 @@ class Session:
                     raise KeyboardInterrupt()
                 try:
                     yield
-                except BaseException:
-                    body_failed = True
+                except BaseException as err:
+                    if not isinstance(err, Exception):
+                        body_failed = True
                     raise
             finally:
                 if acquired and not released:

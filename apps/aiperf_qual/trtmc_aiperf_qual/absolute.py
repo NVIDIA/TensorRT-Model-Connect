@@ -111,16 +111,12 @@ def settle_timeout(environment: Environment | None, model: Mapping[str, Any], *,
     """Per-request timeout for settle() calls.
 
     For torch.compile references, cap at ``compile_request_timeout`` (bounded by ``run_timeout``).
-    For candidate and eager references, honor any explicit per-profile deadline (matching
-    ``run_timeout``) and otherwise cap the 12-hour whole-run default at ``SETTLE_REQUEST_TIMEOUT_S``.
+    For candidate and eager references, preserve ``run_timeout`` (identical to main).
     """
     total = run_timeout(environment, model)
     if mode == "compile":
         return min(total, compile_request_timeout(environment, model))
-    profile = model.get("catalog_profile")
-    if environment is not None and (environment.values.get("deadlines") or {}).get(profile):
-        return total
-    return min(total, SETTLE_REQUEST_TIMEOUT_S)
+    return total
 
 
 @functools.lru_cache(maxsize=None)

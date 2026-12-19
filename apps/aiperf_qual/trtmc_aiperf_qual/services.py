@@ -1597,6 +1597,11 @@ def mps(environment: Environment, directory: Path) -> Iterator[dict[str, str]]:
         _mps_stop(env, directory)
 
 
+def _cm_is_active(cm: Any) -> bool:
+    gen = getattr(cm, "gen", None)
+    return bool(gen is not None and getattr(gen, "gi_suspended", False))
+
+
 @contextmanager
 def serving_replicas(environment: Environment, model: dict[str, Any], backend: str, out: Path, *, count: int,
                      mps_env: Mapping[str, str] | None = None, reserve_mib: int = 0,
@@ -1610,6 +1615,7 @@ def serving_replicas(environment: Environment, model: dict[str, Any], backend: s
     count = min(count, MAX_COPIES)
     before = gpu_memory_mib()  # one copy's footprint, also when it is the only one (the other side reserves for it)
     entered: list[Any] = []
+    pending_enter: list[Any] = []
     body_error: BaseException | None = None
     try:
         if mps_env is not None:
@@ -1617,13 +1623,17 @@ def serving_replicas(environment: Environment, model: dict[str, Any], backend: s
         else:
             if count > 1:
                 mps_cm = mps(environment, out.parent / f"{out.name}-mps")
+                pending_enter.append(mps_cm)
                 shared = mps_cm.__enter__()
                 entered.append(mps_cm)
+                pending_enter.remove(mps_cm)
             else:
                 shared = {}
         first_cm = serving(environment, model, backend, out, extra_env=shared, **options)
+        pending_enter.append(first_cm)
         first = first_cm.__enter__()
         entered.append(first_cm)
+        pending_enter.remove(first_cm)
         urls = [first["url"]]
         records_paths = [first["records"]] if first.get("records") is not None else []
         pids = [first["pid"]] if first.get("pid") is not None else []
@@ -1664,6 +1674,7 @@ def serving_replicas(environment: Environment, model: dict[str, Any], backend: s
                     if stop_launching.is_set():
                         return None
                     running_workers[0] += 1
+                    pending_enter.append(cm)
                 try:
                     if stop_launching.is_set():
                         return None
@@ -1675,9 +1686,13 @@ def serving_replicas(environment: Environment, model: dict[str, Any], backend: s
                         raise
                     with state_cv:
                         live_entered.append((cm, svc))
+                        if cm in pending_enter:
+                            pending_enter.remove(cm)
                     return svc
                 finally:
                     with state_cv:
+                        if cm in pending_enter and not _cm_is_active(cm):
+                            pending_enter.remove(cm)
                         running_workers[0] -= 1
                         state_cv.notify_all()
 
@@ -1769,23 +1784,50 @@ def serving_replicas(environment: Environment, model: dict[str, Any], backend: s
         body_error = err
         raise
     finally:
+        prev_sigint = None
+        sigint_deferred = False
+        if threading.current_thread() is threading.main_thread():
+            def _defer_sigint(_signum: int, _frame: Any) -> None:
+                nonlocal sigint_deferred
+                sigint_deferred = True
+
+            try:
+                prev_sigint = signal.signal(signal.SIGINT, _defer_sigint)
+            except (ValueError, OSError):
+                prev_sigint = None
         exc_info = (type(body_error), body_error, body_error.__traceback__) if body_error is not None else (None, None, None)
         teardown_fatal: BaseException | None = body_error if isinstance(body_error, GpuStateError) else None
         teardown_base: BaseException | None = body_error if (body_error is not None and not isinstance(body_error, Exception)) else None
         teardown_cancel: BaseException | None = body_error if isinstance(body_error, cancel.Cancelled) else None
         teardown_other: BaseException | None = None
-        for cm in reversed(entered):
-            try:
-                cm.__exit__(*exc_info)
-            except BaseException as exit_err:  # noqa: BLE001 - stop every replica and preserve fatal priority
-                if isinstance(exit_err, GpuStateError):
-                    teardown_fatal = teardown_fatal or exit_err
-                elif not isinstance(exit_err, Exception):
-                    teardown_base = teardown_base or exit_err
-                elif isinstance(exit_err, cancel.Cancelled):
-                    teardown_cancel = teardown_cancel or exit_err
-                elif teardown_other is None and exit_err is not body_error:
-                    teardown_other = exit_err
+        try:
+            for cm in pending_enter:
+                if cm not in entered and _cm_is_active(cm):
+                    entered.append(cm)
+            for cm in reversed(entered):
+                while True:
+                    try:
+                        cm.__exit__(*exc_info)
+                        break
+                    except BaseException as exit_err:  # noqa: BLE001 - stop every replica and preserve fatal priority
+                        if isinstance(exit_err, GpuStateError):
+                            teardown_fatal = teardown_fatal or exit_err
+                        elif not isinstance(exit_err, Exception):
+                            teardown_base = teardown_base or exit_err
+                        elif isinstance(exit_err, cancel.Cancelled):
+                            teardown_cancel = teardown_cancel or exit_err
+                        elif teardown_other is None and exit_err is not body_error:
+                            teardown_other = exit_err
+                        if not _cm_is_active(cm):
+                            break
+        finally:
+            if prev_sigint is not None:
+                try:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                except (ValueError, OSError):
+                    pass
+        if sigint_deferred and teardown_base is None:
+            teardown_base = KeyboardInterrupt()
         if teardown_fatal is not None and teardown_fatal is not body_error:
             raise teardown_fatal
         if teardown_fatal is None and teardown_base is not None and teardown_base is not body_error:

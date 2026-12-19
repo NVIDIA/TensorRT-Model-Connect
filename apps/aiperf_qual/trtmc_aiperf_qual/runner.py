@@ -703,8 +703,7 @@ def _time_reference(environment: Environment, model: Mapping[str, Any], policy: 
             )
         for suite in suites:
             if mode != "compile":
-                probe(service, model["operation"], suite.samples[0]["request"],
-                      min(3600.0, absolute.run_timeout(environment, model)))
+                probe(service, model["operation"], suite.samples[0]["request"])
             run, stats = _perf_run(environment, service, model, suite, policy["measurement"],
                                    out / f"perf-reference-{tag}-{suite.name}", policy["aggregation"].get(mode, "mean"))
             if stats.get("p50_ms") is None:

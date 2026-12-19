@@ -611,7 +611,7 @@ def test_settle_and_compile_timeouts_are_bounded_and_validated():
     env = Environment({})
     model = {"catalog_profile": "demo"}
     assert absolute.run_timeout(env, model) == 12 * 3600
-    assert absolute.settle_timeout(env, model, mode="eager") == absolute.SETTLE_REQUEST_TIMEOUT_S == 1800.0
+    assert absolute.settle_timeout(env, model, mode="eager") == 12 * 3600
     assert absolute.settle_timeout(env, model, mode="compile") == absolute.COMPILE_REQUEST_TIMEOUT_S == 300.0
     assert absolute.compile_probe_budget(env, model) == absolute.COMPILE_PROBE_BUDGET_S == 600.0
 
@@ -4371,3 +4371,196 @@ def test_sol_r3_p2_reordered_large_json_mapping_does_not_displace_distinct_probe
     assert len(picked) == 2
     prompts = [p[1]["request"]["prompt"] for p in picked]
     assert prompts == ["same", "different"]
+
+
+def test_sol_r4_p1_serving_replicas_sigint_registration_and_exit_does_not_leak(tmp_path):
+    """Sol R4 P1-1: Real SIGINT at first_cm registration or right before cm.__exit__ must still stop the
+    supervised server and its subreaper before KeyboardInterrupt reaches the caller."""
+    import inspect
+    from unittest.mock import patch
+
+    fn = services.serving_replicas.__wrapped__
+    source, start = inspect.getsourcelines(fn)
+
+    for fragment in ("entered.append(first_cm)", "cm.__exit__(*exc_info)"):
+        target = start + next(i for i, line in enumerate(source) if fragment in line)
+        seen = False
+        processes = []
+        spawn = services._spawn_supervised
+
+        def capture(_command, **kwargs):
+            proc = spawn([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+            processes.append(proc)
+            return proc
+
+        def trace(frame, event, _arg):
+            nonlocal seen
+            if frame.f_code is fn.__code__ and event == "line" and frame.f_lineno == target and not seen:
+                seen = True
+                os.kill(os.getpid(), signal.SIGINT)
+            return trace
+
+        env = Environment({
+            "repo": str(tmp_path), "serve_python": sys.executable, "bundle_root": str(tmp_path),
+            "runtime_root": str(tmp_path), "worker": str(tmp_path / "worker"), "ports": {"candidate": 18081},
+        })
+        model = {
+            "model": "demo", "catalog_profile": "demo", "operation": "generate",
+            "candidate": {"precision": "fp16", "bundle": "bundle"},
+            "reference": {"precision": "fp32", "model": "demo"},
+        }
+        with patch.multiple(
+            services, _spawn_supervised=capture, _port_free=lambda _: True,
+            _wait_ready=lambda *args: {"backend": "trtmc"}, loaded_libraries=lambda _: [],
+            gpu_memory_mib=lambda: None, STOP_S=0.1, FORCE_STOP_S=0.25,
+        ):
+            previous = sys.gettrace()
+            caught = None
+            try:
+                sys.settrace(trace)
+                with services.serving_replicas(env, model, "trtmc", tmp_path / f"out_{target}", count=1):
+                    pass
+            except KeyboardInterrupt as err:
+                caught = err
+            finally:
+                sys.settrace(previous)
+        try:
+            assert seen and caught is not None and len(processes) == 1
+            proc = processes[0]
+            assert services._pid_starttime(proc.pid) is None, f"server leaked at {fragment}"
+            assert services._pid_starttime(proc.reaper_pid) is None, f"subreaper leaked at {fragment}"
+        finally:
+            for proc in processes:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                proc.close_reaper(wait_s=0.5)
+
+
+def test_sol_r4_p1_deferred_sigint_not_swallowed_by_ledger_timeout_in_first_native(tmp_path):
+    """Sol R4 P1-2: Real SIGINT deferred during a ledger write that subsequently times out must raise
+    KeyboardInterrupt and prevent first_native() from starting eager fallback."""
+    from unittest.mock import patch
+
+    out = tmp_path / "out"
+    sess = execution.Session(tmp_path / "ledger", {}, lambda: 0, lambda v: v, lambda a, b: a == b)
+    row = {
+        "status": 200, "metadata": {"benchmark_phase": "profiling", "conversation_id": "0"},
+        "payload": {"request": {}}, "responses": [{"text": '{"trtmc_timing": {"model_call_ms": 1}}'}],
+    }
+    cli = (
+        f"import pathlib; p=pathlib.Path({str(out)!r});"
+        f"(p/{aiperf_runner.RAW_EXPORT!r}).write_text({(json.dumps(row) + chr(10))!r});"
+        f"(p/{aiperf_runner.READY_MARKER!r}).touch()"
+    )
+    written = False
+    eager_started = False
+    real_write = os.write
+
+    def fake_write(fd, data):
+        nonlocal written
+        if not written and os.readlink(f"/proc/self/fd/{fd}").endswith("/execution.jsonl"):
+            written = True
+            res = real_write(fd, data[:18])
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.55)
+            return res
+        return real_write(fd, data)
+
+    def attempt(native):
+        nonlocal eager_started
+        if native.mode == "eager":
+            eager_started = True
+            return "ok"
+        return aiperf_runner.run_aiperf(
+            Environment({"hf_datasets_cache": str(tmp_path)}), out, [],
+            command_prefix=[sys.executable, "-c", cli], timeout_s=0.45,
+        )
+
+    with execution.session(sess), execution.workload("work", "quality"), patch.object(os, "write", fake_write):
+        with pytest.raises(KeyboardInterrupt):
+            runner.first_native({"mode": "compile"}, attempt, precisions=["fp16"])
+    assert written
+    assert not eager_started
+    assert not sess._lock.locked()
+
+
+def test_sol_r4_p2_empty_merged_placeholder_does_not_hide_active_shard_growth(tmp_path):
+    """Sol R4 P2-3: A zero-byte merged export placeholder must not hide growth in detached worker shards."""
+    out = tmp_path / "out"
+    worker = (
+        f"import json, pathlib, time\n"
+        f"out = pathlib.Path({str(out)!r})\n"
+        f"(out / 'raw_records').mkdir()\n"
+        f"with (out / 'raw_records/worker.jsonl').open('w', buffering=1) as f:\n"
+        f"    for i in range(12):\n"
+        f"        f.write(json.dumps({{'status': 200, 'metadata': {{'benchmark_phase': 'profiling', 'x_request_id': str(i)}}}}) + '\\n')\n"
+        f"        time.sleep(0.2)\n"
+    )
+    cli = (
+        f"import pathlib, subprocess, sys\n"
+        f"(pathlib.Path({str(out)!r}) / {aiperf_runner.RAW_EXPORT!r}).touch()\n"
+        f"subprocess.Popen([sys.executable, '-c', {worker!r}], start_new_session=True)\n"
+        f"sys.exit(2)\n"
+    )
+    run = aiperf_runner.run_aiperf(
+        Environment({"hf_datasets_cache": str(tmp_path)}), out, [],
+        command_prefix=[sys.executable, "-c", cli], timeout_s=8.0, poll_interval_s=0.05,
+    )
+    assert run.exit_code == 2
+    assert len(run.raw_records()) == 12
+
+
+def test_sol_r4_p2_large_first_shard_does_not_starve_small_shard_abort_recovery(tmp_path):
+    """Sol R4 P2-4: Abort recovery must recover complete rows from smaller shards before a huge multi-MB
+    shard exhausts the raw-record reading budget."""
+    out = tmp_path / "out"
+    shards = out / "raw_records"
+    shards.mkdir(parents=True)
+    with (shards / "a-large.jsonl").open("wb") as f:
+        f.write(b'{"status":200,"metadata":{"benchmark_phase":"profiling","conversation_id":"0"},"payload":{"request":{"array":[')
+        block = b'{"n":1},' * 65536
+        for _ in range(16):
+            f.write(block)
+        f.write(b'{"n":1}]}},"responses":[]}\n')
+    (shards / "z-short.jsonl").write_text(
+        json.dumps({"status": 200, "metadata": {"benchmark_phase": "profiling", "conversation_id": "1"}, "responses": []}) + "\n"
+    )
+    sess = execution.Session(tmp_path / "ledger", {}, lambda: 0, lambda v: v, lambda a, b: a == b)
+    run = aiperf_runner.AiperfRun(out, -1, [])
+    meta = {"identity": {"side": "reference"}, "name": "a", "role": "quality", "gpu_busy_percent": 0, "warmup": 0}
+    sess.record(run, meta, deadline=time.monotonic() + 0.25, strict_deadline=False)
+    recovered_ids = [r["sample_id"] for r in sess.batches[-1]["records"]]
+    assert "1" in recovered_ids
+
+
+def test_sol_r4_p2_eager_cold_probe_and_default_settle_preserve_main_timeouts(tmp_path):
+    """Sol R4 P2-5: Non-compile eager probes and settle_timeout must not shrink timeouts below github/main."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    model = {"operation": "generate", "catalog_profile": "demo"}
+    assert absolute.settle_timeout(Environment({}), model, mode="eager") == absolute.run_timeout(Environment({}), model) == 12 * 3600
+    assert absolute.settle_timeout(Environment({"deadlines": {"demo": 1200}}), model, mode="eager") == 1200.0
+    assert absolute.settle_timeout(Environment({}), model, mode="compile") == absolute.COMPILE_REQUEST_TIMEOUT_S
+
+    seen_timeouts: list[float] = []
+
+    @contextmanager
+    def fake_serving(*args, **kwargs):
+        yield {"url": "http://127.0.0.1:1", "mode": "eager", "info": {}}
+
+    def fake_probe(_service, _op, _request, timeout_s=3600):
+        seen_timeouts.append(timeout_s)
+        if timeout_s < 61:
+            raise TimeoutError("cold eager probe needs 61 seconds")
+
+    suite = SimpleNamespace(name="one", samples=[{"request": {}}])
+    with patch.multiple(runner, serving=fake_serving, probe=fake_probe, _perf_run=lambda *a, **kw: (None, {"p50_ms": 7})):
+        res = runner._time_reference(
+            Environment({"deadlines": {"demo": 60}}), model,
+            {"measurement": {}, "aggregation": {}}, [suite], sys.executable, "eager", "fp16", tmp_path,
+        )
+    assert "one" in res
+    assert seen_timeouts == [3600]

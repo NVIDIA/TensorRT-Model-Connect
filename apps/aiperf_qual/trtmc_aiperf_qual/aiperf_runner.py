@@ -3147,10 +3147,27 @@ class AiperfRun:
         errors_mode = "replace" if self.exit_code != 0 else "strict"
         want = frozenset({"status", "error", "metadata", "responses"})
 
-        for path in paths:
-            if deadline is not None and time.monotonic() >= deadline:
+        if self.exit_code != 0 and deadline is not None and len(paths) > 1:
+            # Recover smaller shards first so a single multi-megabyte shard cannot exhaust the abort-recovery
+            # budget before complete rows in smaller shards are captured.
+            def _shard_size(p: Path) -> tuple[int, str]:
+                try:
+                    return (p.stat().st_size, str(p))
+                except OSError:
+                    return (0, str(p))
+
+            paths = sorted(paths, key=_shard_size)
+
+        for idx, path in enumerate(paths):
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
                 _on_timeout()
                 return records
+            if self.exit_code != 0 and deadline is not None and len(paths) - idx > 1:
+                remaining_shards = len(paths) - idx
+                path_deadline: float | None = now + max(0.01, (deadline - now) / remaining_shards)
+            else:
+                path_deadline = deadline
             try:
                 handle = open(path, "rb")
             except OSError:
@@ -3159,9 +3176,11 @@ class AiperfRun:
                 raise
             with handle:
                 while True:
-                    if deadline is not None and time.monotonic() >= deadline:
-                        _on_timeout()
-                        return records
+                    if path_deadline is not None and time.monotonic() >= path_deadline:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            _on_timeout()
+                            return records
+                        break
                     line_start = handle.tell()
                     probe = handle.readline(_STREAM_LINE_THRESHOLD + 1)
                     if not probe:
@@ -3188,12 +3207,14 @@ class AiperfRun:
                         records.append(item)
                         continue
                     fields, next_off, _, timed_out, _, payload_span, _ = _stream_extract_object_fields(
-                        handle, line_start, want_fields=want, deadline=deadline,
+                        handle, line_start, want_fields=want, deadline=path_deadline,
                         compute_line_hash=False, track_payload_span=True, validate_json=True,
                     )
                     if timed_out:
-                        _on_timeout()
-                        return records
+                        if deadline is not None and time.monotonic() >= deadline:
+                            _on_timeout()
+                            return records
+                        break
                     if next_off == line_start:
                         break
                     handle.seek(next_off)
@@ -4288,8 +4309,9 @@ def _invoke_wait_ready(out: Path, *, timeout_s: float = 180.0, exit_code: int = 
 def _export_sizes(out: Path) -> tuple[int, ...] | None:
     try:
         walked = _walk_matching(out)
-        raw = walked["merged"] or walked["shards"]
-        return tuple(path.stat().st_size for path in [*raw, *walked["profiles"]])
+        # Track merged, shard, and profile files together so a zero-byte merged placeholder never
+        # hides active progress in detached worker shards.
+        return tuple(path.stat().st_size for path in [*walked["merged"], *walked["shards"], *walked["profiles"]])
     except OSError:
         return None
 
