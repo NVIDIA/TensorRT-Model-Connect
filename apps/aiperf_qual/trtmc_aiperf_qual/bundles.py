@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import signal
 import subprocess
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -25,6 +28,9 @@ from .config import Environment
 from .services import build_env, gpu_exclusive
 
 BUILD_TIMEOUT_S = 3 * 3600
+_PREFETCH_LOCK = threading.Lock()
+_ACTIVE_PREFETCH_PROCS: set[subprocess.Popen[bytes]] = set()
+_PREFETCH_GENERATION = 0
 
 # Diagnostic sub-phases of build-failed so operators can immediately separate asset downloads,
 # reference-env setup, C++ family DSO builds, model support resolution, TensorRT compilation,
@@ -480,14 +486,73 @@ def cached(environment: Environment, model: Mapping[str, Any]) -> bool:
     return subprocess.run(command, env=env, capture_output=True, timeout=600).returncode == 0
 
 
+def _kill_process_group(proc: subprocess.Popen[Any]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def abort_prefetch() -> None:
+    """Immediately terminate any in-flight lookahead prefetch subprocesses on orchestrator interruption."""
+    global _PREFETCH_GENERATION
+    with _PREFETCH_LOCK:
+        _PREFETCH_GENERATION += 1
+        procs = list(_ACTIVE_PREFETCH_PROCS)
+    for proc in procs:
+        _kill_process_group(proc)
+
+
 def prefetch(environment: Environment, model: Mapping[str, Any]) -> None:
     """Download the model's checkpoints outside the GPU lock, the way the build resolves them."""
+    with _PREFETCH_LOCK:
+        gen = _PREFETCH_GENERATION
     for repo in _downloads(model):
-        subprocess.run([str(environment["serve_python"]), "-c",
-                        "import sys; from tensorrt_model_connect.model_support import resolve_model; "
-                        "resolve_model(sys.argv[1], sys.argv[2] or None)", repo, str(_revision(model, repo) or "")],
-                       env=build_env(environment), cwd=environment.path("repo"), capture_output=True,
-                       timeout=BUILD_TIMEOUT_S, check=False)
+        with _PREFETCH_LOCK:
+            if _PREFETCH_GENERATION != gen:
+                return
+        proc = subprocess.Popen(
+            [str(environment["serve_python"]), "-c",
+             "import sys; from tensorrt_model_connect.model_support import resolve_model; "
+             "resolve_model(sys.argv[1], sys.argv[2] or None)", repo, str(_revision(model, repo) or "")],
+            env=build_env(environment), cwd=environment.path("repo"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        with _PREFETCH_LOCK:
+            if _PREFETCH_GENERATION != gen:
+                _kill_process_group(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                return
+            _ACTIVE_PREFETCH_PROCS.add(proc)
+        deadline = time.monotonic() + BUILD_TIMEOUT_S
+        try:
+            while True:
+                with _PREFETCH_LOCK:
+                    aborted = _PREFETCH_GENERATION != gen
+                if aborted or time.monotonic() >= deadline:
+                    _kill_process_group(proc)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if aborted:
+                        return
+                    break
+                try:
+                    proc.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            with _PREFETCH_LOCK:
+                _ACTIVE_PREFETCH_PROCS.discard(proc)
 
 
 def _downloads(model: Mapping[str, Any]) -> list[str]:

@@ -221,9 +221,12 @@ def _snapshot_prepared_files(environment: Path) -> list[str]:
         for entry in entries:
             candidate = Path(entry.path)
             if entry.is_symlink():
-                recorded.append(str(candidate.relative_to(environment)))
+                rel = str(candidate.relative_to(environment))
                 if candidate.is_dir():
+                    recorded.append(f"{rel}/")
                     stack.append(candidate)
+                else:
+                    recorded.append(rel)
             elif entry.is_dir(follow_symlinks=False):
                 stack.append(candidate)
             else:
@@ -244,6 +247,12 @@ def _missing_prepared_paths(environment: Path, required_paths: Sequence[str] = (
             if isinstance(recorded, list):
                 for rel in recorded:
                     if not isinstance(rel, str) or not rel:
+                        continue
+                    if rel.endswith("/"):
+                        clean_rel = rel.rstrip("/")
+                        target = environment / clean_rel
+                        if not clean_rel or not target.is_dir():
+                            missing.append(rel)
                         continue
                     target = environment / rel
                     if not target.is_file():

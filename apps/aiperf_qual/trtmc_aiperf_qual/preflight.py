@@ -238,6 +238,26 @@ if needs_generic_check:
                 rendered = renderer.apply_chat_template(sample, tokenize=False, add_generation_prompt=True)
                 if not isinstance(rendered, str) or not rendered.strip():
                     raise ValueError("apply_chat_template returned empty output")
+                if vision:
+                    # Serving invokes processor.apply_chat_template(..., tokenize=True, return_dict=True,
+                    # return_tensors="pt") with a real PIL image; verify the tokenized image path as well.
+                    dummy_image = None
+                    try:
+                        from PIL import Image
+                        dummy_image = Image.new("RGB", (32, 32), color=(128, 128, 128))
+                    except Exception:
+                        dummy_image = None
+                    tok_content = [
+                        {"type": "image", **({"image": dummy_image} if dummy_image is not None else {})},
+                        {"type": "text", "text": "Describe."},
+                    ]
+                    tok_kwargs = {"add_generation_prompt": True, "tokenize": True, "return_dict": True}
+                    try:
+                        import torch  # noqa: F401
+                        tok_kwargs["return_tensors"] = "pt"
+                    except Exception:
+                        pass
+                    renderer.apply_chat_template([{"role": "user", "content": tok_content}], **tok_kwargs)
             except Exception as error:
                 _fail(key, error)
                 return

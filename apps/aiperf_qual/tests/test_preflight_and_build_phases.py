@@ -942,3 +942,79 @@ def test_pr_t2_sol_r2_p2_directory_in_place_of_required_file_and_vlm_processor_t
     amb = AmbiguousFamilyError((("fam_a", object()), ("fam_b", object())))
     assert "[support_resolution]" in str(amb)
     assert bundles.classify_build_phase(str(amb)) == "support_resolution"
+
+
+def test_pr_t2_sol_r3_p2_short_http_response_vlm_tokenized_probe_and_prepared_dir_symlink(tmp_path, monkeypatch):
+    """PR-T2 Sol R3 P2-6, P2-7, P2-8: Short Content-Length HTTP body fails asset_fetch without publishing;
+    VLM preflight validates tokenized image chat template; prepared directory symlinks validate cleanly."""
+    import http.client
+    import io
+    import urllib.request
+    from trtmc_benchmark import builder
+    from trtmc_perf_serving import environments
+
+    # P2-6: Real HTTPResponse advertising 100 bytes but delivering only 5 bytes.
+    class _FakeSock:
+        def makefile(self, mode):
+            return io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+
+    def fake_urlopen(url, timeout=600):
+        resp = http.client.HTTPResponse(_FakeSock())
+        resp.begin()
+        return resp
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    model_dir = tmp_path / "ckpt_short"
+    model_dir.mkdir()
+    manifest_path = tmp_path / "manifest_short.json"
+    manifest_path.write_text(json.dumps({"external_files": [{"path": "tokenizer.json", "url": "https://example.invalid/tok"}]}))
+    dest = tmp_path / "stage_short"
+    with pytest.raises(builder.BenchmarkError) as exc_info:
+        builder._with_external_files(manifest_path, model_dir, dest)
+    assert "[asset_fetch]" in str(exc_info.value)
+    assert not (dest / "tokenizer.json").exists()
+    assert not (dest / "tokenizer.json.partial").exists()
+
+    # P2-7: VLM processor passes tokenize=False but fails tokenize=True image request -> preflight must fail.
+    fake_pkg = tmp_path / "fake_vlm_tok"
+    (fake_pkg / "transformers").mkdir(parents=True)
+    (fake_pkg / "transformers" / "__init__.py").write_text(
+        "class AutoConfig:\n"
+        "    @classmethod\n"
+        "    def from_pretrained(cls, *a, **kw):\n"
+        "        return type('Cfg', (), {'model_type': 'vlm', 'vision_config': object()})()\n"
+        "class AutoProcessor:\n"
+        "    @classmethod\n"
+        "    def from_pretrained(cls, *a, **kw):\n"
+        "        class _Proc:\n"
+        "            chat_template = 'ok'\n"
+        "            tokenizer = object()\n"
+        "            def apply_chat_template(self, messages, *, tokenize=False, **kwargs):\n"
+        "                if not tokenize:\n"
+        "                    return '<image>Describe.'\n"
+        "                raise ValueError('image processor initialization failed')\n"
+        "        return _Proc()\n"
+    )
+    vlm_env = Environment({
+        "repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(fake_pkg)},
+    })
+    vlm_model = {
+        "model": "vlm-tok-fail", "operation": "generate",
+        "candidate": {"checkpoint": "org/vlm"}, "reference": {"backend": "reference", "model": "org/vlm"},
+        "absolute": [{"suite": "vision", "metric": "exact", "suite_definition": {"fields": {"prompt": "prompt", "image": "image_path"}}}],
+    }
+    vres = preflight.check_reference_env_compat(vlm_env, vlm_model, python=sys.executable)
+    assert vres["status"] == "fail"
+    assert "image processor initialization failed" in str(vres["checks"].get("chat_template", ""))
+
+    # P2-8: Valid prepared directory symlink must not be rejected as missing regular file.
+    env_dir = tmp_path / "ref_env_dir_link"
+    shared = tmp_path / "shared_weights"
+    shared.mkdir()
+    (shared / "config.json").write_text("{}\n")
+    (env_dir / "trtmc-reference").mkdir(parents=True)
+    (env_dir / "trtmc-reference" / "prepared-model").symlink_to(shared)
+    recorded = environments._snapshot_prepared_files(env_dir)
+    (env_dir / environments.PREPARED_FILES_MANIFEST).write_text(json.dumps(recorded))
+    assert "trtmc-reference/prepared-model/" in recorded
+    assert environments._missing_prepared_paths(env_dir) == []
