@@ -23,3 +23,13 @@ PYTHONPATH=core/builder:apps/benchmark:. python -m pytest \
 
 The E2E test checks every logit against the upstream Transformers reference on
 nonsquare original and mirrored inputs with distinct color-channel patterns.
+
+## Quantization
+
+The family builds FP32 only; FP8 and NVFP4 are not used and were not measured.
+MobileViTv2-1.0 has 4.9M parameters and about 1.8 GFLOP per 256x256 image; the
+largest model config (width 2.0) has 18M parameters. The graph is depthwise 3x3
+convolutions, small 1x1 convolutions, separable linear attention and GroupNorm,
+so a batch-1 call is bound by kernel launches and memory traffic rather than by
+GEMM math. Depthwise convolutions have no FP8 GEMM path, and TensorRT does not
+run NVFP4 on convolutions.
