@@ -83,19 +83,22 @@ def gpu_exclusive(environment: Environment) -> Iterator[None]:
 
 
 def _required_prepared_paths(model: Mapping[str, Any]) -> list[str]:
-    """Relative paths inside a model's reference environment that must exist for reuse/preflight/build."""
+    """Relative paths inside a model's reference environment that must exist for reuse/preflight/build.
+
+    Directory requirements end with ``/``; all other entries must be regular files (or symlinks to files).
+    """
     paths: list[str] = []
     candidate = model.get("candidate") or {}
     reference = model.get("reference") or {}
     cand_dir = candidate.get("model_directory")
     if isinstance(cand_dir, str) and cand_dir:
-        paths.append(cand_dir)
+        paths.append(cand_dir.rstrip("/") + "/")
         for rel in candidate.get("required_files") or ():
             if isinstance(rel, str) and rel:
                 paths.append(str(Path(cand_dir) / rel))
     ref_dir = reference.get("model_directory")
     if isinstance(ref_dir, str) and ref_dir:
-        paths.append(ref_dir)
+        paths.append(ref_dir.rstrip("/") + "/")
         for rel in reference.get("required_files") or ():
             if isinstance(rel, str) and rel:
                 paths.append(str(Path(ref_dir) / rel))

@@ -246,41 +246,55 @@ def _missing_prepared_paths(environment: Path, required_paths: Sequence[str] = (
                     if not isinstance(rel, str) or not rel:
                         continue
                     target = environment / rel
-                    if not target.exists():
+                    if not target.is_file():
                         missing.append(rel)
     for rel in required_paths:
         if not rel:
             continue
-        rel_path = Path(rel)
-        if rel_path.is_absolute() or ".." in rel_path.parts:
+        expect_dir = rel.endswith("/")
+        clean_rel = rel.rstrip("/") if expect_dir else rel
+        rel_path = Path(clean_rel)
+        if not clean_rel or rel_path.is_absolute() or ".." in rel_path.parts:
             missing.append(rel)
             continue
         target = environment / rel_path
-        if not target.exists():
+        try:
+            exists = target.exists()
+        except (OSError, RuntimeError):
+            exists = False
+        if not exists:
             missing.append(rel)
             continue
         try:
             if not target.is_symlink() and not target.resolve().is_relative_to(env_root):
                 missing.append(rel)
                 continue
-        except OSError:
+        except (OSError, RuntimeError):
             missing.append(rel)
             continue
-        if target.is_dir():
+        if expect_dir:
+            if not target.is_dir():
+                missing.append(rel)
+                continue
             try:
                 if not any(target.iterdir()):
                     missing.append(rel)
             except OSError:
                 missing.append(rel)
+        elif not target.is_file():
+            missing.append(rel)
     return sorted(set(missing))
 
 
 def _broken_symlinks(root: Path) -> list[Path]:
-    """Return any dangling symlinks under a prepared reference asset tree (following directory symlinks safely)."""
-    if root.is_symlink() and not root.exists():
+    """Return any dangling or looping symlinks under a prepared reference asset tree (following directory symlinks safely)."""
+    try:
+        if root.is_symlink() and not root.exists():
+            return [root]
+        if not root.is_dir():
+            return []
+    except (OSError, RuntimeError):
         return [root]
-    if not root.is_dir():
-        return []
     broken: list[Path] = []
     visited: set[tuple[int, int]] = set()
     stack: list[Path] = [root]
@@ -288,7 +302,8 @@ def _broken_symlinks(root: Path) -> list[Path]:
         current = stack.pop()
         try:
             st = current.stat()
-        except OSError:
+        except (OSError, RuntimeError):
+            broken.append(current)
             continue
         key = (st.st_dev, st.st_ino)
         if key in visited:
@@ -302,9 +317,13 @@ def _broken_symlinks(root: Path) -> list[Path]:
         for entry in entries:
             candidate = Path(entry.path)
             if entry.is_symlink():
-                if not candidate.exists():
+                try:
+                    candidate.resolve(strict=True)
+                    is_dir = candidate.is_dir()
+                except (OSError, RuntimeError):
                     broken.append(candidate)
-                elif candidate.is_dir():
+                    continue
+                if is_dir:
                     stack.append(candidate)
             elif entry.is_dir(follow_symlinks=False):
                 stack.append(candidate)

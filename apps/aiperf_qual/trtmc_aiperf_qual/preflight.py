@@ -259,9 +259,10 @@ if needs_generic_check:
                         # processor.chat_template alone does not satisfy tokenizer chat rendering.
                         _verify_chat_template("chat_template", tok, vision=False)
                     if require_vision_chat_template:
+                        # Vision requests in serving call self.processor.apply_chat_template directly;
+                        # never fall back to tokenizer.chat_template when the processor template is absent or broken.
                         vkey = "vision_chat_template" if require_text_chat_template else "chat_template"
-                        v_renderer = proc if getattr(proc, "chat_template", None) else tok
-                        _verify_chat_template(vkey, v_renderer, vision=True)
+                        _verify_chat_template(vkey, proc, vision=True)
             except Exception as error:
                 _fail("processor", error)
         else:
@@ -428,7 +429,7 @@ def _chat_template_requirements(model: Mapping[str, Any]) -> tuple[bool, bool]:
                 vision = True
             else:
                 text = True
-        elif has_image and effective_chat is not False and operation == "generate":
+        elif has_image and operation == "generate":
             vision = True
     perf = model.get("performance")
     perf_suite = perf.get("suite") if isinstance(perf, Mapping) else None
@@ -443,7 +444,7 @@ def _chat_template_requirements(model: Mapping[str, Any]) -> tuple[bool, bool]:
                 vision = True
             else:
                 text = True
-        elif has_image and perf_req.get("use_chat_template") is not False and operation == "generate":
+        elif has_image and operation == "generate":
             vision = True
     elif manifest_tc and not (model.get("absolute") or model.get("supplementary")):
         if effective_catalog.get("image_path"):
@@ -458,11 +459,14 @@ def _chat_template_requirements(model: Mapping[str, Any]) -> tuple[bool, bool]:
         if item.get("suite_definition") and isinstance(item.get("suite_definition"), Mapping):
             if _uses_catalog_request(item["suite_definition"]):
                 req = {**effective_catalog, **req}
+        has_image = bool(req.get("image_path"))
         if req.get("use_chat_template") or "messages" in req:
-            if req.get("image_path"):
+            if has_image:
                 vision = True
             else:
                 text = True
+        elif has_image and operation == "generate":
+            vision = True
     return text, vision
 
 
@@ -502,9 +506,13 @@ def _check_prepared_paths(env_root: Path, model: Mapping[str, Any]) -> tuple[dic
             for entry in entries:
                 p = Path(entry.path)
                 if entry.is_symlink():
-                    if not p.exists():
+                    try:
+                        p.resolve(strict=True)
+                        is_dir = p.is_dir()
+                    except (OSError, RuntimeError):
                         broken.append(p)
-                    elif p.is_dir():
+                        continue
+                    if is_dir:
                         stack.append(p)
                 elif entry.is_dir(follow_symlinks=False):
                     stack.append(p)
@@ -514,7 +522,13 @@ def _check_prepared_paths(env_root: Path, model: Mapping[str, Any]) -> tuple[dic
         rel = section.get("model_directory")
         if not rel:
             continue
-        prepared_dir = (env_root / str(rel)).resolve()
+        try:
+            prepared_dir = (env_root / str(rel)).resolve()
+        except (OSError, RuntimeError) as error:
+            msg = f"prepared {label} cannot be resolved ({rel}): {error}"
+            checks[label] = f"fail: {msg}"
+            errors.append(msg)
+            continue
         if not prepared_dir.is_dir():
             msg = f"prepared {label} is missing: {prepared_dir}"
             checks[label] = f"fail: {msg}"
@@ -542,8 +556,17 @@ def _check_prepared_paths(env_root: Path, model: Mapping[str, Any]) -> tuple[dic
 
     missing_assets: list[str] = []
     for rel in _required_prepared_paths(model):
-        target = env_root / rel
-        if not target.exists():
+        expect_dir = rel.endswith("/")
+        clean_rel = rel.rstrip("/") if expect_dir else rel
+        target = env_root / clean_rel
+        try:
+            if expect_dir:
+                ok = target.is_dir() and any(target.iterdir())
+            else:
+                ok = target.is_file()
+        except (OSError, RuntimeError):
+            ok = False
+        if not ok:
             missing_assets.append(rel)
     if missing_assets:
         msg = f"missing required prepared asset(s) in {env_root}: {', '.join(missing_assets)}"

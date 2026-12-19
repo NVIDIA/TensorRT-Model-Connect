@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import hashlib
+import http.client
 import importlib
 import importlib.util
 import json
@@ -554,9 +555,12 @@ def _with_external_files(manifest_path: Path, model_dir: Path, destination: Path
         try:
             with urllib.request.urlopen(url, timeout=600) as response, open(partial, "wb") as handle:
                 shutil.copyfileobj(response, handle)
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             partial.unlink(missing_ok=True)
             raise BenchmarkError(f"[asset_fetch] cannot download external file {relative} from {url}: {error}") from error
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
         partial.rename(target)
     return destination
 

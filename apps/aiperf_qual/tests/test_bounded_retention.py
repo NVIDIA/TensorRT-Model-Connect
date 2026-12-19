@@ -843,3 +843,329 @@ def test_pr_t2_sol_resume_restores_failure_age_and_bundle_ownership_when_bounds_
     ledger = retention._read_failure_ledger(hub, retention.FAILED_CHECKPOINTS_LEDGER)
     assert "org/aged" in ledger
     assert abs(time.time() - float(ledger["org/aged"]["failed_at"])) < 60.0
+
+
+def test_pr_t2_sol_r2_p1_dir_swap_during_pruning_never_deletes_outside_bundle_root(tmp_path, monkeypatch):
+    """PR-T2 Sol R2 P1-1: Replacing a nested dir with a symlink mid-prune must not delete files outside bundle_root."""
+    import shutil
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "victim.engine"
+    secret.write_bytes(b"S" * 4096)
+
+    bundles_root = tmp_path / "bundles"
+    nested = bundles_root / "failed" / "sub"
+    nested.mkdir(parents=True)
+    (nested / "local.engine").write_bytes(b"L" * 4096)
+
+    real_listdir = os.listdir
+    swapped = {"done": False}
+
+    def racing_listdir(fd):
+        entries = real_listdir(fd)
+        if not swapped["done"] and "sub" in entries:
+            swapped["done"] = True
+            shutil.rmtree(nested)
+            nested.symlink_to(outside)
+        return entries
+
+    monkeypatch.setattr(retention.os, "listdir", racing_listdir)
+    retention.prune_failed_bundles(bundles_root, ["failed"], budget_bytes=0)
+    assert swapped["done"] is True
+    assert secret.is_file()
+
+
+def test_pr_t2_sol_r2_p1_nested_active_and_cross_bundle_symlink_protected_but_self_link_not(tmp_path):
+    """PR-T2 Sol R2 P1-2: Failed parent cannot swallow active child, cross-bundle symlinks protect target, self-links do not."""
+    bundles_root = tmp_path / "bundles"
+    parent_file = bundles_root / "group" / "parent.engine"
+    child_file = bundles_root / "group" / "active_child" / "child.engine"
+    parent_file.parent.mkdir(parents=True)
+    child_file.parent.mkdir(parents=True)
+    parent_file.write_bytes(b"P" * 4096)
+    child_file.write_bytes(b"C" * 4096)
+
+    # Active nested bundle must protect its parent from being pruned.
+    res = retention.prune_failed_bundles(
+        bundles_root, ["group"], budget_bytes=0, active_bundles=["group/active_child"]
+    )
+    assert "group" in res["protected_skipped"]
+    assert child_file.is_file()
+    assert parent_file.is_file()
+
+    # Cross-bundle symlink in bundle_root protects the failed bundle; internal self-symlink does not.
+    shared = bundles_root / "failed_shared"
+    shared.mkdir()
+    shared_w = shared / "weights.bundle"
+    shared_w.write_bytes(b"W" * 4096)
+    later = bundles_root / "later_profile"
+    later.mkdir()
+    (later / "weights.bundle").symlink_to(shared_w)
+
+    self_only = bundles_root / "failed_self"
+    self_only.mkdir()
+    self_w = self_only / "weights.bundle"
+    self_w.write_bytes(b"S" * 4096)
+    (self_only / "latest.bundle").symlink_to(self_w)
+
+    res2 = retention.prune_failed_bundles(bundles_root, ["failed_shared", "failed_self"], budget_bytes=0)
+    assert "failed_shared" in res2["protected_skipped"]
+    assert shared_w.is_file()
+    assert "failed_self" in res2["evicted"]
+    assert not self_w.exists()
+
+
+def test_pr_t2_sol_r2_p1_in_root_symlink_alias_preserves_file_ownership(tmp_path):
+    """PR-T2 Sol R2 P1-3: owned_files keyed via an in-root symlink alias must still protect untouched files."""
+    bundles_root = tmp_path / "bundles"
+    canonical = bundles_root / "canonical" / "model"
+    canonical.mkdir(parents=True)
+    preexisting = canonical / "converted.safetensors"
+    failed_part = canonical / "partial.engine"
+    preexisting.write_bytes(b"K" * 4096)
+    failed_part.write_bytes(b"F" * 4096)
+    (bundles_root / "alias").symlink_to(bundles_root / "canonical")
+
+    retention.record_failed_bundle(
+        bundles_root, "alias/model", profile="m", owned_files=["partial.engine"], built=True
+    )
+    res = retention.prune_failed_bundles(
+        bundles_root,
+        ["alias/model"],
+        budget_bytes=0,
+        owned_files={"alias/model": ["partial.engine"]},
+    )
+    assert "canonical/model" in res["evicted"]
+    assert not failed_part.exists()
+    assert preexisting.is_file()
+
+
+def test_pr_t2_sol_r2_p1_resume_does_not_transfer_stale_ownership_to_replacement_file(tmp_path):
+    """PR-T2 Sol R2 P1-4: Replaced files whose identity changed must not inherit old owned_files on resume."""
+    bundles_root = tmp_path / "bundles"
+    bdir = bundles_root / "shared"
+    bdir.mkdir(parents=True)
+    file_a = bdir / "a.engine"
+    file_b = bdir / "b.engine"
+    file_a.write_bytes(b"A" * 4096)
+
+    retention.record_failed_bundle(bundles_root, "shared", profile="p1", owned_files=["a.engine"], built=True)
+    # Replace a.engine with a freshly converted file (different size/inode).
+    file_a.unlink()
+    file_a.write_bytes(b"R" * 8192)
+    file_b.write_bytes(b"B" * 4096)
+
+    retention.record_failed_bundle(
+        bundles_root, "shared", profile="p2", owned_files=["b.engine"], built=True, preserve_existing=True
+    )
+    res = retention.prune_failed_bundles(bundles_root, [], budget_bytes=0)
+    assert "shared" in res["evicted"]
+    assert not file_b.exists()
+    assert file_a.is_file() and file_a.read_bytes() == b"R" * 8192
+
+
+def test_pr_t2_sol_r2_p1_built_only_retention_never_evicts_reused_prebuilt_ledger_entry(tmp_path):
+    """PR-T2 Sol R2 P1-5: Switching to delete_built_unless_error must not delete a reused bundle recorded under an earlier policy."""
+    bundles_root = tmp_path / "bundles"
+    prebuilt_dir = bundles_root / "prebuilt"
+    built_dir = bundles_root / "built"
+    prebuilt_dir.mkdir(parents=True)
+    built_dir.mkdir(parents=True)
+    (prebuilt_dir / "prebuilt.bundle").write_bytes(b"P" * 4096)
+    (built_dir / "built.bundle").write_bytes(b"B" * 4096)
+
+    retention.record_failed_bundle(bundles_root, "prebuilt", profile="p1", built=False)
+    retention.record_failed_bundle(bundles_root, "built", profile="p2", built=True)
+
+    res = retention.prune_failed_bundles(bundles_root, [], budget_bytes=0, built_only=True)
+    assert "prebuilt" in res["protected_skipped"]
+    assert (prebuilt_dir / "prebuilt.bundle").is_file()
+    assert "built" in res["evicted"]
+    assert not (built_dir / "built.bundle").exists()
+
+
+def test_pr_t2_sol_r2_p1_hf_cleanup_protects_symlinks_inside_site_packages(tmp_path):
+    """PR-T2 Sol R2 P1-6: Live symlinks inside site-packages must still protect HF checkpoints."""
+    hub = tmp_path / "hub"
+    blob = hub / "models--org--pkg" / "blobs" / "weights.safetensors"
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"W" * 4096)
+
+    ref_root = tmp_path / "ref-envs"
+    pkg_dir = ref_root / "venv" / "lib" / "python3.12" / "site-packages" / "my_pkg"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "weights.safetensors").symlink_to(blob)
+
+    res = retention.prune_failed_checkpoints(
+        hub, ["org/pkg"], budget_bytes=0, protected_roots=[ref_root]
+    )
+    assert "org/pkg" in res["protected_skipped"]
+    assert blob.is_file()
+
+
+def test_pr_t2_sol_r2_p1_old_failure_does_not_expire_fresh_hf_revision_on_resume(tmp_path, monkeypatch):
+    """PR-T2 Sol R2 P1-7: Resuming a 7-day-old failure must not delete a freshly downloaded HF revision."""
+    bundles_root = tmp_path / "bundles"
+    hub = tmp_path / "hub"
+    out_root = tmp_path / "out"
+    bundles_root.mkdir()
+    hub.mkdir()
+
+    snap_old = hub / "models--org--rev" / "snapshots" / "oldrev" / "model.safetensors"
+    snap_old.parent.mkdir(parents=True)
+    snap_old.write_bytes(b"O" * 4096)
+
+    model = {
+        "model": "rev-model",
+        "task": "text_generation",
+        "candidate": {"bundle": "rev/rev.bundle", "checkpoint": "org/rev"},
+        "reference": {"model": "org/rev"},
+    }
+    monkeypatch.setattr(campaign, "_probe_capacity", lambda env, m: (None, None))
+    monkeypatch.setattr(campaign, "_missing_family_dsos", lambda env, m: [])
+    monkeypatch.setattr(campaign, "run_key", lambda env, m: "key-rev-1")
+    monkeypatch.setattr(campaign, "warm_selections", lambda env, m: None)
+    monkeypatch.setattr(campaign, "reference_python", lambda env, m: sys.executable)
+    monkeypatch.setattr(campaign, "prefetch", lambda env, m: None)
+    monkeypatch.setattr(
+        campaign.bundles,
+        "ensure_bundle",
+        lambda env, m, out, py: (_ for _ in ()).throw(RuntimeError("build failed")),
+    )
+
+    env_old = Environment({
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(hub),
+        "retention": {"bundle": "retain", "hf_cache": "retain"},
+    })
+    campaign.run_all(env_old, [model], out_root, prefetch_next=False, keep_order=True)
+    # Age the failure_evidence timestamp by 7 days.
+    ret_path = out_root / "rev-model" / "retention.json"
+    ret_data = json.loads(ret_path.read_text())
+    ret_data["failure_evidence"]["failed_at"] = time.time() - 7 * 86400
+    ret_path.write_text(json.dumps(ret_data, indent=2))
+
+    # Populate a fresh revision in the same HF repo before resuming under a 24h TTL.
+    snap_new = hub / "models--org--rev" / "snapshots" / "newrev" / "model.safetensors"
+    snap_new.parent.mkdir(parents=True)
+    snap_new.write_bytes(b"N" * 8192)
+
+    env_ttl = Environment({
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(hub),
+        "retention": {
+            "bundle": "retain",
+            "hf_cache": "delete_unused",
+            "failed_hf_ttl_seconds": 86400,
+        },
+    })
+    recs = campaign.run_all(env_ttl, [model], out_root, prefetch_next=False, keep_order=True)
+    assert recs[0]["status"] == "skipped"
+    assert snap_new.is_file()
+
+
+def test_pr_t2_sol_r2_p2_symlink_loop_and_concurrent_ledger_writes(tmp_path):
+    """PR-T2 Sol R2 P2-1 & P2-2: Symlink loop defers cleanup cleanly; concurrent ledger writers lose no entries."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    # P2-1: Self-referencing symlink loop must not raise RuntimeError.
+    hub = tmp_path / "hub"
+    blob = hub / "models--org--loop" / "model.safetensors"
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"L" * 4096)
+    ref_root = tmp_path / "ref-envs"
+    ref_root.mkdir()
+    (ref_root / "self_loop").symlink_to(ref_root / "self_loop")
+
+    res = retention.prune_failed_checkpoints(
+        hub, ["org/loop"], budget_bytes=0, protected_roots=[ref_root]
+    )
+    assert res["evicted"] == []
+    assert "org/loop" in res["protected_skipped"]
+    assert res.get("scan_errors")
+    assert blob.is_file()
+
+    # P2-2: Concurrent ledger writes for distinct repos must retain every entry.
+    repos = [f"org/m{i}" for i in range(8)]
+    for repo in repos:
+        d = hub / ("models--" + repo.replace("/", "--"))
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "weights.bin").write_bytes(b"X" * 128)
+    barrier = threading.Barrier(len(repos))
+
+    def writer(repo: str) -> None:
+        barrier.wait()
+        retention.record_failed_checkpoint(hub, repo, profile=repo)
+
+    with ThreadPoolExecutor(max_workers=len(repos)) as pool:
+        list(pool.map(writer, repos))
+    ledger = retention._read_failure_ledger(hub, retention.FAILED_CHECKPOINTS_LEDGER)
+    assert set(repos).issubset(set(ledger.keys()))
+
+
+def test_pr_t2_sol_r2_p2_standalone_run_one_updates_ledgers_and_enforces_zero_budget(tmp_path, monkeypatch):
+    """PR-T2 Sol R2 P2-3: Standalone run_one must enforce zero-budget bundle eviction and protect failed shared checkpoints."""
+    bundles_root = tmp_path / "bundles"
+    hub = tmp_path / "hub"
+    bundles_root.mkdir()
+    hub.mkdir()
+    ckpt = hub / "models--org--shared" / "model.safetensors"
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_bytes(b"S" * 4096)
+
+    failed_model = {
+        "model": "standalone-fail",
+        "task": "text_generation",
+        "candidate": {"bundle": "sf/sf.bundle", "checkpoint": "org/shared"},
+        "reference": {"model": "org/shared"},
+    }
+    pass_model = {
+        "model": "later-pass",
+        "task": "text_generation",
+        "candidate": {"bundle": "lp/lp.bundle", "checkpoint": "org/shared"},
+        "reference": {"model": "org/shared"},
+    }
+
+    monkeypatch.setattr(campaign, "_probe_capacity", lambda env, m: (None, None))
+    monkeypatch.setattr(campaign, "_missing_family_dsos", lambda env, m: [])
+    monkeypatch.setattr(campaign, "run_key", lambda env, m: f"key-{m['model']}")
+    monkeypatch.setattr(campaign, "warm_selections", lambda env, m: None)
+    monkeypatch.setattr(campaign, "reference_python", lambda env, m: sys.executable)
+    monkeypatch.setattr(campaign, "prefetch", lambda env, m: None)
+
+    def fake_build(env, m, out, py):
+        bpath = bundles_root / m["candidate"]["bundle"]
+        bpath.parent.mkdir(parents=True, exist_ok=True)
+        bpath.write_bytes(b"B" * 4096)
+        if m["model"] == "standalone-fail":
+            raise RuntimeError("engine build failed after partial output")
+        return {"status": "built", "bundle": str(bpath)}
+
+    monkeypatch.setattr(campaign.bundles, "ensure_bundle", fake_build)
+    monkeypatch.setattr(
+        campaign,
+        "qualify",
+        lambda m, env, out: {"verdict": {"category": "pass", "acc": "pass", "perf": "measured"}},
+    )
+
+    env = Environment({
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(hub),
+        "retention": {
+            "bundle": "delete_built_unless_error",
+            "hf_cache": "delete_unused",
+            "failed_bundle_budget_bytes": 0,
+        },
+    })
+    rec = campaign.run_one(env, failed_model, tmp_path / "out_single")
+    assert rec["category"] == "build-failed"
+    # Zero-budget failed bundle must be evicted immediately by standalone run_one.
+    assert not (bundles_root / "sf" / "sf.bundle").exists()
+    # Shared checkpoint must be recorded in the HF ledger so a later passing fragment does not delete it.
+    assert retention.is_failed_checkpoint(hub, "org/shared")
+
+    recs_pass = campaign.run_all(env, [pass_model], tmp_path / "out_pass", prefetch_next=False, keep_order=True)
+    assert recs_pass[0]["category"] == "pass"
+    assert ckpt.is_file()

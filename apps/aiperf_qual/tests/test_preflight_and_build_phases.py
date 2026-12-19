@@ -824,3 +824,121 @@ def test_pr_t2_sol_explicit_asset_fetch_and_support_resolution_markers_override_
     assert bundles.classify_build_phase(
         "family 'wrong' does not support this model; omit --family to discover compatible families"
     ) == "support_resolution"
+
+
+def test_pr_t2_sol_r2_p2_directory_in_place_of_required_file_and_vlm_processor_template_and_build_phases(tmp_path, monkeypatch):
+    """PR-T2 Sol R2 P2-4, P2-5, P2-6:
+    - Nonempty directory named system_prompt.npz is rejected by preflight and cache validation.
+    - VLM preflight rejects missing processor.chat_template even when tokenizer.chat_template is set.
+    - Truncated HTTP download cleans up .partial and reports [asset_fetch]; AmbiguousFamilyError reports [support_resolution].
+    """
+    import http.client
+    import urllib.request
+    from trtmc_aiperf_qual import services
+    from trtmc_benchmark import builder
+    from trtmc_perf_serving import environments
+    from tensorrt_model_connect.model_support import AmbiguousFamilyError
+
+    # P2-4: Nonempty directory in place of PersonaPlex's system_prompt.npz MUST fail both checks.
+    env_dir = tmp_path / "env"
+    prep = env_dir / "trtmc-reference" / "personaplex-model"
+    prep.mkdir(parents=True)
+    (prep / "config.json").write_text("{}\n")
+    (prep / "NATM1.pt").write_text("pt\n")
+    (prep / "benchmark-capacity.json").write_text("{}\n")
+    fake_prompt_dir = prep / "system_prompt.npz"
+    fake_prompt_dir.mkdir()
+    (fake_prompt_dir / "dummy").write_text("not a file\n")
+    model = {
+        "model": "personaplex-7b",
+        "candidate": {
+            "model_directory": "trtmc-reference/personaplex-model",
+            "required_files": ["config.json", "system_prompt.npz", "NATM1.pt", "benchmark-capacity.json"],
+        },
+        "reference": {
+            "model_directory": "trtmc-reference/personaplex-model",
+            "required_files": ["config.json", "system_prompt.npz", "NATM1.pt", "benchmark-capacity.json"],
+        },
+    }
+    req_paths = services._required_prepared_paths(model)
+    assert "trtmc-reference/personaplex-model/system_prompt.npz" in environments._missing_prepared_paths(env_dir, req_paths)
+    _, errs = preflight._check_prepared_paths(env_dir, model)
+    assert any("system_prompt.npz" in e for e in errs)
+
+    # P2-5: LLaVA-NeXT style VLM with tokenizer.chat_template set but processor.chat_template=None MUST fail vision preflight.
+    fake_pkg = tmp_path / "fake_vlm_pkg"
+    fake_pkg.mkdir()
+    (fake_pkg / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llava_next'\n"
+        "    vision_config = {}\n"
+        "class _Tok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):\n"
+        "        return 'rendered'\n"
+        "class _Proc:\n"
+        "    chat_template = None\n"
+        "    tokenizer = _Tok()\n"
+        "    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):\n"
+        "        raise ValueError('processor.chat_template is not set')\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoProcessor:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Proc()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Tok()\n"
+    )
+    vlm_env = Environment({
+        "repo": str(tmp_path),
+        "serve_python": sys.executable,
+        "serve_env": {"PYTHONPATH": str(fake_pkg)},
+    })
+    llava_model = {
+        "model": "llava-next-7b",
+        "operation": "generate",
+        "candidate": {"checkpoint": "llava-hf/llava-v1.6"},
+        "reference": {"backend": "reference", "model": "llava-hf/llava-v1.6"},
+        "absolute": [
+            {
+                "suite": "vision-suite",
+                "metric": "exact",
+                "suite_definition": {
+                    "fields": {"prompt": "prompt", "image": "image_path"},
+                    "request": {"use_chat_template": False},
+                },
+            }
+        ],
+    }
+    assert preflight._chat_template_requirements(llava_model) == (False, True)
+    vres = preflight.check_reference_env_compat(vlm_env, llava_model, python=sys.executable)
+    assert vres["status"] == "fail"
+    assert "chat_template" in vres["checks"]
+
+    # P2-6a: Truncated HTTP download must raise BenchmarkError([asset_fetch]) and delete .partial.
+    class _BrokenResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self, n=-1):
+            raise http.client.IncompleteRead(b"part", expected=100)
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout=600: _BrokenResp())
+    model_dir = tmp_path / "ckpt"
+    model_dir.mkdir()
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({"external_files": [{"path": "tok.json", "url": "https://example.com/tok.json"}]}))
+    dest = tmp_path / "dl"
+    with pytest.raises(builder.BenchmarkError) as dl_exc:
+        builder._with_external_files(manifest_path, model_dir, dest)
+    assert "[asset_fetch]" in str(dl_exc.value)
+    assert bundles.classify_build_phase(str(dl_exc.value)) == "asset_fetch"
+    assert not (dest / "tok.json.partial").exists()
+
+    # P2-6b: AmbiguousFamilyError must carry [support_resolution] and classify accordingly.
+    amb = AmbiguousFamilyError((("fam_a", object()), ("fam_b", object())))
+    assert "[support_resolution]" in str(amb)
+    assert bundles.classify_build_phase(str(amb)) == "support_resolution"

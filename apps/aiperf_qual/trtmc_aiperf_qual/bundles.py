@@ -119,6 +119,7 @@ _PHASE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "resolve_model",
         "no matching family",
         "no family supports model",
+        "multiple families support this model",
         "does not support this model",
         "unknown family ",
         "unsupported model",

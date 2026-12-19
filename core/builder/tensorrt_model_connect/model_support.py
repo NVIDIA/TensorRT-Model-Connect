@@ -117,7 +117,7 @@ class AmbiguousFamilyError(FamilyResolutionError):
     def __init__(self, matches: tuple[tuple[str, FamilySupport], ...]) -> None:
         self.matches = matches
         names = ", ".join(family for family, _ in matches)
-        super().__init__(f"multiple families support this model: {names}")
+        super().__init__(f"[support_resolution] multiple families support this model: {names}")
 
 
 def _key(value: str) -> str:
