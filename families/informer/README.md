@@ -55,3 +55,20 @@ with `TRTMC_BUILD_TESTS=ON`. If separate from the runtime directory, set
 PYTHONPATH=core/builder:apps/benchmark:. python3 -m pytest \
   families/informer/tests --e2e-model informer -q
 ```
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family. The family builds fp32 only, and the FP8 recipes in this
+repository run on an fp16 graph, so an fp16 build would come first.
+
+- The checkpoint has about 0.1M weights (a 0.4 MB fp32 file). Width is 32 with
+  2 attention heads and feed-forward width 32, in 4 encoder and 4 decoder
+  layers.
+- The GEMMs are tiny: at most 61 rows of width 32 in the encoder, and fewer
+  after each distillation max-pool. The time goes to kernel launches and to the
+  many small ProbSparse attention, circular convolution, batch norm and
+  Student-T head steps of the encoder and the 24 decoder-prefix engines, not to
+  GEMM math or weight reads. FP8 would add Quantize kernels without a GEMM to
+  shorten.
+- NVFP4: the same holds; 4-bit weights save nothing at this size.
