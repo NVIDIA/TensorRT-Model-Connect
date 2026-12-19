@@ -204,6 +204,29 @@ def test_translation_metrics_keep_token_rates_and_stage_timings() -> None:
     assert metrics["reported_stages_ms"]["decode_ms"]["p50"] == 3.0
 
 
+def test_engine_gpu_time_is_summarized_next_to_wall_time() -> None:
+    metrics = reduce_metrics("generate", [
+        {"runtime_e2e_wall_ms": 20.0, "output_tokens": 4, "engine_gpu_ms": 12.0,
+         "engine_launches": 5, "engine_gpu_ms_by_label": {"prefill": 4.0, "decode": 8.0}},
+        {"runtime_e2e_wall_ms": 22.0, "output_tokens": 4, "engine_gpu_ms": 14.0,
+         "engine_launches": 5, "engine_gpu_ms_by_label": {"decode": 14.0}},
+    ])
+    assert metrics["primary"]["name"] == "runtime_e2e_wall_ms.p50"
+    assert metrics["engine_gpu_ms"]["p50"] == 13.0
+    assert metrics["engine_launches"]["mean"] == 5.0
+    assert metrics["engine_gpu_ms_by_label"]["decode"]["min"] == 8.0
+    # A call without prefill launches counts zero prefill GPU time.
+    assert metrics["engine_gpu_ms_by_label"]["prefill"]["min"] == 0.0
+
+
+def test_engine_gpu_time_needs_every_observation() -> None:
+    metrics = reduce_metrics("generate", [
+        {"runtime_e2e_wall_ms": 20.0, "output_tokens": 4, "engine_gpu_ms": 12.0},
+        {"runtime_e2e_wall_ms": 22.0, "output_tokens": 4},
+    ])
+    assert "engine_gpu_ms" not in metrics
+
+
 def test_unconditional_generation_has_no_fabricated_prompt(tmp_path: Path) -> None:
     default = resolve_task_case("unconditional_text_generation", {}, tmp_path)
     assert default.operation == "generate" and default.request == {}

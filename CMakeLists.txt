@@ -91,6 +91,7 @@ add_library(trtmc_core SHARED
   core/runtime/bundle/bundle_format.cpp
   core/runtime/primitives/cuda_common.cpp
   core/runtime/primitives/device_tensor.cpp
+  core/runtime/primitives/engine_timing.cpp
   core/runtime/primitives/trt_common.cpp
 )
 target_include_directories(trtmc_core
@@ -460,6 +461,7 @@ if(TRTMC_BUILD_EXAMPLES)
     trtmc_media_io
     trtmc_c
     trtmc_runtime
+    trtmc_core
     CUDA::cudart
     nlohmann_json::nlohmann_json
   )
@@ -500,6 +502,11 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_cuda_mem_pool PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME cuda_mem_pool COMMAND test_cuda_mem_pool)
   set_tests_properties(cuda_mem_pool PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+
+  add_executable(test_engine_timing core/runtime/tests/test_engine_timing.cpp)
+  target_link_libraries(test_engine_timing PRIVATE trtmc_core)
+  target_compile_options(test_engine_timing PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME engine_timing COMMAND test_engine_timing)
 
   add_executable(test_task_api core/runtime/tests/test_task_api.cpp)
   target_include_directories(test_task_api PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
