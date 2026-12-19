@@ -20,6 +20,8 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "hunyuandit"
 CASE = "hunyuandit-distilled-1024"
+# The FP8 case quantizes the denoiser at build time (``quantization`` in its manifest).
+CASES = (CASE, "hunyuandit-distilled-1024-fp8")
 TEST_ROOT = Path(__file__).parent
 ELSEWHERE = "hunyuandit-other-family"
 
@@ -44,10 +46,12 @@ def pytest_generate_tests(metafunc):
         params = [
             pytest.param(CASE, marks=pytest.mark.skip(reason="select the HunyuanDiT E2E case"))
         ]
-    elif models and not models.intersection({FAMILY, CASE}):
+    elif models and not models.intersection({FAMILY, *CASES}):
         params = []
-    elif CASE in cases or not cases:
-        params = [CASE]
+    elif not cases:
+        params = list(CASES)
+    elif cases.intersection(CASES):
+        params = [name for name in CASES if name in cases]
     elif models:
         raise pytest.UsageError("HunyuanDiT selectors matched no case")
     else:
@@ -124,6 +128,7 @@ def test_e2e(case_name, tmp_path, monkeypatch, request):
             image_height=manifest["image_height"],
             image_width=manifest["image_width"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization"),
         )
     )
 
