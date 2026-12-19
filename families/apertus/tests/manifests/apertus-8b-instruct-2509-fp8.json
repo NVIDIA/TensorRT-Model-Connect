@@ -25,7 +25,7 @@
       "premerge": true,
       "input": "text",
       "oracle": "teacher_forced_near_tie",
-      "prompt": "The Swiss Alps are a major mountain range. Their highest peak is",
+      "prompt": "Switzerland is a landlocked country in Central Europe. Its capital city is",
       "max_new_tokens": 48
     }
   ]

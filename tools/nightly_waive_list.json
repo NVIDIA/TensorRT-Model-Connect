@@ -1,11 +1,4 @@
 {
   "schema_version": 1,
-  "waives": [
-    {
-      "family": "apertus",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3444",
-      "reason": "apertus-8b-fp8-text exceeds numerical error tolerance (11.54 > 3.0) after TensorRT 11.5.0.63 upgrade (#3247).",
-      "testcase": "apertus-8b-fp8-text"
-    }
-  ]
+  "waives": []
 }
