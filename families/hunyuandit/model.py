@@ -10,7 +10,7 @@ from .checkpoint import IMAGE_SIZE, ComponentWeights, validate_snapshot
 from .tokenizer_asset import tokenizer_assets
 
 
-def _write_engine(root, writer, component, define, precision, verbose):
+def _write_engine(root, writer, component, define, precision, verbose, quantization=None):
     import tensorrt as trt
 
     from .graph_ops import Graph
@@ -22,10 +22,19 @@ def _write_engine(root, writer, component, define, precision, verbose):
     graph = Graph(network, precision)
     with ExitStack() as stack:
         weights = ComponentWeights(stack, root, component)
-        define(graph, weights)
+        quant = None
+        if quantization is None:
+            define(graph, weights)
+        else:
+            from .quantization import denoiser_quantization
+
+            quant = denoiser_quantization(weights, quantization)
+            define(graph, weights, quant)
         config = builder.create_builder_config()
         config.builder_optimization_level = 3 if component == "transformer" else 1
         config.clear_flag(trt.BuilderFlag.TF32)
+        if quant is not None:
+            quant.configure(config)
         if any(-1 in network.get_input(i).shape for i in range(network.num_inputs)):
             profile = builder.create_optimization_profile()
             for i in range(network.num_inputs):
@@ -60,9 +69,11 @@ def build(request, writer) -> None:
         or request.context_parallel_size != 1
     ):
         raise ValueError("HunyuanDiT builds for one image on one device")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, "fp8"):
+        raise ValueError(f"HunyuanDiT quantization must be none or fp8, not {quantization!r}")
     if (
-        request.quantization not in (None, "none")
-        or request.fp32_layers
+        request.fp32_layers
         or request.mtp_seq_len is not None
         or request.video_num_frames is not None
         or request.max_sequence_length is not None
@@ -92,4 +103,12 @@ def build(request, writer) -> None:
         ("vae", build_vae_decoder_network),
     )
     for component, define in components:
-        _write_engine(root, writer, component, define, request.precision, request.verbose)
+        _write_engine(
+            root,
+            writer,
+            component,
+            define,
+            request.precision,
+            request.verbose,
+            quantization if component == "transformer" else None,
+        )
