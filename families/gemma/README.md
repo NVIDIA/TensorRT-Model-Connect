@@ -1,5 +1,9 @@
 # Gemma native Task SDK
 
+Install the family reference dependencies with
+`python -m pip install -r families/gemma/requirements.txt` to load Gemma 4
+checkpoints in the Hugging Face parity tests.
+
 Text-only Gemma checkpoints build with `text_continuation` as their primary
 Task. A UTF-8 prefix can use the checkpoint chat template. A native token-ID
 prefix is already formatted and is passed to the decoder directly. Both
