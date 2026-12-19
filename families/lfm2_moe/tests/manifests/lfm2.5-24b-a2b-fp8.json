@@ -1,0 +1,32 @@
+{
+  "name": "lfm2.5-24b-a2b-fp8",
+  "hf_id": "LiquidAI/LFM2.5-24B-A2B",
+  "hf_revision": "3dc4cd09c9a2a99e1e819693e79d3aba5e9bb4f2",
+  "family": "lfm2_moe",
+  "bundle": "lfm2.5-24b-a2b-fp8.bundle",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "quantization": "fp8",
+  "max_sequence_length": 128,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "lfm2.5-24b-a2b-fp8",
+      "premerge": true,
+      "prompts": [
+        "The capital of France is",
+        "def fibonacci(n):\n    "
+      ],
+      "teacher_forced_prompts": [
+        "The theory of relativity states that",
+        "import numpy as np\n\n",
+        "Once upon a time, in a small village,",
+        "The main causes of the First World War were",
+        "Water boils at"
+      ],
+      "max_new_tokens": 64,
+      "teacher_forced_top1_min": 0.8,
+      "teacher_forced_kl_mean": 0.14
+    }
+  ]
+}

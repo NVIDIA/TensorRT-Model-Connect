@@ -3,18 +3,19 @@
 
 """Pinned LFM2 MoE MoE parity through native incremental text continuation.
 
-An fp32 case must reproduce the FP32 ``transformers`` greedy tokens exactly. A bf16 case is
-teacher-forced instead: the bundle's engine is fed the FP32 ``transformers`` greedy tokens one
-step at a time, like the native runtime, for ``prompts`` and ``teacher_forced_prompts``. At
-every step the engine is scored against the FP32 logits of the same prefix (case fields):
+An unquantized fp32 case must reproduce the FP32 ``transformers`` greedy tokens exactly. A bf16
+or quantized (``quantization`` in the manifest) case is teacher-forced instead: the bundle's
+engine is fed the FP32 ``transformers`` greedy tokens one step at a time, like the native
+runtime, for ``prompts`` and ``teacher_forced_prompts``. At every step the engine is scored
+against the FP32 logits of the same prefix (case fields):
 
 * ``teacher_forced_top1_min``: the share of steps where the engine, after the repetition
   penalty the runtime applies, picks the FP32 token;
 * ``teacher_forced_kl_mean``: the mean KL(FP32 || engine) of the unpenalized distributions.
 
 The native runtime runs ``prompts`` greedily and must pick the engine's token at every step
-while its text still follows the FP32 tokens. A free-running bf16 continuation may leave the
-FP32 text after one near tie, so its later tokens are not compared.
+while its text still follows the FP32 tokens. A free-running bf16 or FP8 continuation may leave
+the FP32 text after one near tie, so its later tokens are not compared.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ def _case_index() -> dict[str, tuple[Path, dict, dict]]:
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == FAMILY
         assert manifest["task"] in TASKS
+        assert manifest.get("quantization") in (None, "fp8")
         for case in manifest["testcases"]:
             name = str(case["name"])
             assert name not in result
@@ -274,7 +276,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
     with evidence_stage("build"):
         _build(directory, bundle, manifest)
     record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
-    if manifest["precision"] != "fp32":
+    if manifest["precision"] != "fp32" or manifest.get("quantization"):
         _check_teacher_forced(
             directory, tokenizer, binary, runtime_root, bundle, manifest, case, request
         )
@@ -516,6 +518,7 @@ def _check_teacher_forced(
     record_evidence("thresholds", thresholds)
     generation = json.loads((directory / "generation_config.json").read_text())
     penalty = float(generation.get("repetition_penalty") or 1.0)
+    label = manifest.get("quantization") or manifest["precision"]
     prompts = [*case["prompts"], *case.get("teacher_forced_prompts", ())]
     native = []
     for prompt in case["prompts"]:
@@ -572,7 +575,7 @@ def _check_teacher_forced(
             assert native_ids[:compared] == picks[:compared], (prompt, native_ids, picks)
             note = f"; native runtime follows FP32 for {shared} tokens"
         print(
-            f"LFM2 MoE {manifest['precision']} {prompt!r}: {len(tokens)} steps, "
+            f"LFM2 MoE {label} {prompt!r}: {len(tokens)} steps, "
             f"top-1 {sum(step_agree)}/{len(step_agree)}, KL mean "
             f"{sum(step_kl) / len(step_kl):.4f} max {max(step_kl):.4f}; FP32 gap of the other "
             f"picks {[(i, round(g, 3)) for i, (g, a) in enumerate(zip(step_gaps, step_agree)) if not a]}"
@@ -583,7 +586,7 @@ def _check_teacher_forced(
         kl += step_kl
     top1, kl_mean = sum(agree) / len(agree), sum(kl) / len(kl)
     print(
-        f"LFM2 MoE {manifest['precision']} teacher-forced over {len(kl)} steps: top-1 "
+        f"LFM2 MoE {label} teacher-forced over {len(kl)} steps: top-1 "
         f"{top1:.4f}, KL mean {kl_mean:.4f}, largest FP32 gap of an engine pick {max(gaps):.3f}"
     )
     record_evidence(
