@@ -18,9 +18,11 @@ are kept: re-judging needs only the reports.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import tempfile
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -44,6 +46,116 @@ _HEAVY_SUFFIXES = frozenset({
     ".bin", ".pt", ".pth", ".ckpt", ".tar", ".tgz", ".gz", ".zip", ".npz", ".npy",
 })
 _REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)?$")
+FAILED_BUNDLES_LEDGER = ".trtmc-failed-bundles.json"
+FAILED_CHECKPOINTS_LEDGER = ".trtmc-failed-checkpoints.json"
+
+
+def _read_failure_ledger(root: Path, filename: str) -> dict[str, dict[str, Any]]:
+    path = root / filename
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    entries = data.get("entries") if isinstance(data.get("entries"), dict) else data
+    out: dict[str, dict[str, Any]] = {}
+    for key, meta in entries.items():
+        if isinstance(key, str) and key and isinstance(meta, dict):
+            out[key] = dict(meta)
+    return out
+
+
+def _write_failure_ledger(root: Path, filename: str, entries: Mapping[str, Mapping[str, Any]]) -> None:
+    if not root.is_dir():
+        return
+    path = root / filename
+    if path.is_symlink():
+        return
+    payload = json.dumps({"entries": dict(entries)}, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{filename}.", dir=root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_name, path)
+    except OSError:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def _record_ledger_entry(
+    root: Path, filename: str, key: str, *, profile: str = "", now: float | None = None
+) -> None:
+    entries = _read_failure_ledger(root, filename)
+    existing = entries.get(key) or {}
+    profiles = [p for p in (existing.get("profiles") or []) if isinstance(p, str) and p]
+    if existing.get("profile") and existing["profile"] not in profiles:
+        profiles.append(str(existing["profile"]))
+    if profile and profile not in profiles:
+        profiles.append(profile)
+    entries[key] = {
+        "failed_at": time.time() if now is None else float(now),
+        "profile": profile or (profiles[-1] if profiles else ""),
+        "profiles": profiles,
+    }
+    _write_failure_ledger(root, filename, entries)
+
+
+def _clear_ledger_entry(root: Path, filename: str, key: str, *, profile: str = "") -> None:
+    entries = _read_failure_ledger(root, filename)
+    existing = entries.get(key)
+    if existing is None:
+        return
+    if profile:
+        profiles = [p for p in (existing.get("profiles") or []) if isinstance(p, str) and p]
+        if existing.get("profile") and existing["profile"] not in profiles:
+            profiles.append(str(existing["profile"]))
+        if profiles:
+            remaining = [p for p in profiles if p != profile]
+            if remaining:
+                existing["profiles"] = remaining
+                existing["profile"] = remaining[-1]
+                entries[key] = existing
+                _write_failure_ledger(root, filename, entries)
+                return
+    entries.pop(key, None)
+    _write_failure_ledger(root, filename, entries)
+
+
+def record_failed_bundle(bundle_root: Path, bundle_rel: str, *, profile: str = "", now: float | None = None) -> None:
+    """Persist a failed bundle directory in ``bundle_root`` so budgets and TTL survive across campaigns."""
+    if not bundle_rel or bundle_rel in (".", "..") or not bundle_root.is_dir():
+        return
+    _record_ledger_entry(bundle_root, FAILED_BUNDLES_LEDGER, bundle_rel, profile=profile, now=now)
+
+
+def clear_failed_bundle(bundle_root: Path, bundle_rel: str, *, profile: str = "") -> None:
+    """Remove a bundle directory (or one profile's failure) from the failed ledger after a passing run."""
+    if not bundle_rel or not bundle_root.is_dir():
+        return
+    _clear_ledger_entry(bundle_root, FAILED_BUNDLES_LEDGER, bundle_rel, profile=profile)
+
+
+def record_failed_checkpoint(hub_cache: Path, repo_id: str, *, profile: str = "", now: float | None = None) -> None:
+    """Persist a failed HF checkpoint repo in ``hub_cache`` so budgets and TTL survive across campaigns."""
+    if not _REPO_ID.match(repo_id) or ".." in repo_id or not hub_cache.is_dir():
+        return
+    _record_ledger_entry(hub_cache, FAILED_CHECKPOINTS_LEDGER, repo_id, profile=profile, now=now)
+
+
+def clear_failed_checkpoint(hub_cache: Path, repo_id: str, *, profile: str = "") -> None:
+    """Remove a checkpoint repo (or one profile's failure) from the failed ledger after a passing run."""
+    if not repo_id or not hub_cache.is_dir():
+        return
+    _clear_ledger_entry(hub_cache, FAILED_CHECKPOINTS_LEDGER, repo_id, profile=profile)
+
+
+def has_failed_ledger_entries(root: Path, filename: str) -> bool:
+    return bool(_read_failure_ledger(root, filename))
 
 
 def policies(environment: Environment) -> tuple[str, str]:
@@ -280,11 +392,16 @@ def prune_failed_bundles(
     ]
     protected = collect_symlink_targets(external_roots)
 
+    ledger = _read_failure_ledger(root, FAILED_BUNDLES_LEDGER)
+    ledger_dirty = False
     candidate_dirs: dict[Path, str] = {}
-    for rel in failed_bundles:
+    for rel in [*failed_bundles, *ledger.keys()]:
         resolved = _resolve_bundle_dir(root, rel)
         if resolved is not None:
             candidate_dirs[resolved] = str(resolved.relative_to(root))
+        elif rel in ledger:
+            ledger.pop(rel, None)
+            ledger_dirty = True
     for entry in sorted(root.iterdir()):
         if entry.is_symlink() or not entry.is_dir():
             continue
@@ -304,7 +421,9 @@ def prune_failed_bundles(
             protected_skipped.append(label)
             continue
         size, mtime = _dir_size_and_mtime(entry)
-        candidates.append((mtime, size, label, entry))
+        recorded_ts = (ledger.get(label) or {}).get("failed_at")
+        effective_ts = min(mtime, float(recorded_ts)) if isinstance(recorded_ts, (int, float)) else mtime
+        candidates.append((effective_ts, size, label, entry))
 
     candidates.sort(key=lambda row: (row[0], row[2]))
     total_bytes = sum(size for _, size, _, _ in candidates)
@@ -320,6 +439,11 @@ def prune_failed_bundles(
             reclaimed += freed
             total_bytes = max(0, total_bytes - freed)
             evicted.append(label)
+            if label in ledger:
+                ledger.pop(label, None)
+                ledger_dirty = True
+    if ledger_dirty:
+        _write_failure_ledger(root, FAILED_BUNDLES_LEDGER, ledger)
     return {"evicted": evicted, "protected_skipped": protected_skipped, "reclaimed_bytes": reclaimed}
 
 
@@ -346,9 +470,11 @@ def prune_failed_checkpoints(
     active = set(active_repos)
     protected = collect_symlink_targets(protected_roots)
 
+    ledger = _read_failure_ledger(root, FAILED_CHECKPOINTS_LEDGER)
+    ledger_dirty = False
     candidates: list[tuple[float, int, str, Path]] = []
     protected_skipped: list[str] = []
-    for repo in sorted(set(failed_repos)):
+    for repo in sorted(set(failed_repos) | set(ledger.keys())):
         if not _REPO_ID.match(repo) or ".." in repo:
             continue
         if repo in active:
@@ -357,6 +483,9 @@ def prune_failed_checkpoints(
         folder = "models--" + repo.replace("/", "--")
         directory = hub_cache / folder
         if directory.is_symlink() or not directory.is_dir():
+            if repo in ledger:
+                ledger.pop(repo, None)
+                ledger_dirty = True
             continue
         if not directory.resolve().is_relative_to(root):
             continue
@@ -364,7 +493,9 @@ def prune_failed_checkpoints(
             protected_skipped.append(repo)
             continue
         size, mtime = _dir_size_and_mtime(directory)
-        candidates.append((mtime, size, repo, directory))
+        recorded_ts = (ledger.get(repo) or {}).get("failed_at")
+        effective_ts = min(mtime, float(recorded_ts)) if isinstance(recorded_ts, (int, float)) else mtime
+        candidates.append((effective_ts, size, repo, directory))
 
     candidates.sort(key=lambda row: (row[0], row[2]))
     total_bytes = sum(size for _, size, _, _ in candidates)
@@ -383,8 +514,13 @@ def prune_failed_checkpoints(
             reclaimed += freed
             total_bytes = max(0, total_bytes - freed)
             evicted.append(repo)
+            if repo in ledger:
+                ledger.pop(repo, None)
+                ledger_dirty = True
         elif receipt.get("status") == "protected":
             protected_skipped.append(repo)
+    if ledger_dirty:
+        _write_failure_ledger(root, FAILED_CHECKPOINTS_LEDGER, ledger)
     return {"evicted": evicted, "protected_skipped": protected_skipped, "reclaimed_bytes": reclaimed}
 
 

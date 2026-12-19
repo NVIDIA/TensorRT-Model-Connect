@@ -136,18 +136,46 @@ def _load_file_module(label, file_path):
         _fail(label, FileNotFoundError(f"missing {p}"))
         return
     try:
-        spec = importlib.util.spec_from_file_location(f"_trtmc_preflight_{label}", p)
+        mod_name = f"_trtmc_preflight_{label}"
+        spec = importlib.util.spec_from_file_location(mod_name, p)
         if spec is None or spec.loader is None:
             raise ImportError(f"cannot build module spec for {p}")
         mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
         spec.loader.exec_module(mod)
         result["checks"][label] = "ok"
     except Exception as error:
         _fail(label, error)
 
+def _load_adapter_class(file_path):
+    p = Path(file_path).resolve()
+    if not p.is_file():
+        _fail("reference_adapter", FileNotFoundError(f"missing {p}"))
+        return
+    try:
+        try:
+            from trtmc_perf_serving.backends.reference import _family_adapter
+            adapter_cls = _family_adapter(str(p))
+        except ImportError:
+            name = f"trtmc_family_native_{p.parent.parent.name}"
+            spec = importlib.util.spec_from_file_location(name, p)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"cannot build module spec for {p}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            if not hasattr(mod, "Adapter"):
+                raise RuntimeError(f"{p} defines no Adapter")
+            adapter_cls = mod.Adapter
+        if not callable(adapter_cls):
+            raise TypeError(f"{p}: Adapter is not callable")
+        result["checks"]["reference_adapter"] = f"ok ({getattr(adapter_cls, '__name__', type(adapter_cls).__name__)})"
+    except Exception as error:
+        _fail("reference_adapter", error)
+
 adapter_path = payload.get("adapter")
 if adapter_path:
-    _load_file_module("reference_adapter", adapter_path)
+    _load_adapter_class(adapter_path)
 
 inputs_path = payload.get("inputs")
 if inputs_path:
@@ -155,10 +183,13 @@ if inputs_path:
 
 ref_model = payload.get("reference_model")
 revision = payload.get("revision") or None
+candidate_model = payload.get("candidate_model")
+candidate_revision = payload.get("candidate_revision") or None
 trust_remote_code = bool(payload.get("trust_remote_code"))
 local_only = bool(payload.get("offline"))
 operation = str(payload.get("operation") or "")
 require_chat_template = bool(payload.get("require_chat_template"))
+processor_kwargs = dict(payload.get("processor_kwargs") or {})
 is_diffusion = operation in ("generate_image", "generate_video", "edit_image")
 has_custom_adapter = bool(adapter_path)
 needs_generic_check = (
@@ -172,6 +203,7 @@ if needs_generic_check:
     kwargs = {"trust_remote_code": trust_remote_code, "local_files_only": local_only}
     if revision:
         kwargs["revision"] = revision
+    cfg = None
     if is_diffusion:
         try:
             from diffusers import DiffusionPipeline
@@ -190,7 +222,37 @@ if needs_generic_check:
         except Exception as error:
             _fail("auto_config", error)
 
-    if operation in ("generate", "translate", "encode", "embed", "rerank"):
+    if operation == "generate":
+        if cfg is not None and hasattr(cfg, "vision_config"):
+            try:
+                from transformers import AutoProcessor
+                proc = AutoProcessor.from_pretrained(ref_model, **kwargs, **processor_kwargs)
+                tok = getattr(proc, "tokenizer", None)
+                result["checks"]["processor"] = f"ok ({type(proc).__name__})"
+                if tok is None:
+                    _fail("tokenizer", AttributeError(f"{type(proc).__name__} has no tokenizer"))
+                else:
+                    result["checks"]["tokenizer"] = f"ok ({type(tok).__name__})"
+                    if require_chat_template:
+                        if getattr(proc, "chat_template", None) or getattr(tok, "chat_template", None):
+                            result["checks"]["chat_template"] = "ok"
+                        else:
+                            _fail("chat_template", ValueError("processor/tokenizer has no chat_template configured"))
+            except Exception as error:
+                _fail("processor", error)
+        else:
+            try:
+                from transformers import AutoTokenizer
+                tok = AutoTokenizer.from_pretrained(ref_model, **kwargs)
+                result["checks"]["tokenizer"] = f"ok ({type(tok).__name__})"
+                if require_chat_template:
+                    if getattr(tok, "chat_template", None):
+                        result["checks"]["chat_template"] = "ok"
+                    else:
+                        _fail("chat_template", ValueError("tokenizer has no chat_template configured"))
+            except Exception as error:
+                _fail("tokenizer", error)
+    elif operation in ("translate", "encode", "embed", "rerank"):
         try:
             from transformers import AutoTokenizer
             tok = AutoTokenizer.from_pretrained(ref_model, **kwargs)
@@ -202,26 +264,41 @@ if needs_generic_check:
                     _fail("chat_template", ValueError("tokenizer has no chat_template configured"))
         except Exception as error:
             _fail("tokenizer", error)
-    elif operation in ("classify", "detect", "segment", "segment_prompted", "extract_features"):
+    elif operation == "segment_prompted":
         try:
-            from transformers import AutoImageProcessor, AutoProcessor
-            try:
-                proc = AutoImageProcessor.from_pretrained(ref_model, **kwargs)
-            except Exception:
-                proc = AutoProcessor.from_pretrained(ref_model, **kwargs)
+            from transformers import SamProcessor
+            proc = SamProcessor.from_pretrained(ref_model, **kwargs, **processor_kwargs)
+            result["checks"]["processor"] = f"ok ({type(proc).__name__})"
+        except Exception as error:
+            _fail("processor", error)
+    elif operation in ("classify", "detect", "segment", "extract_features"):
+        try:
+            from transformers import AutoImageProcessor
+            proc = AutoImageProcessor.from_pretrained(ref_model, **kwargs, **processor_kwargs)
             result["checks"]["processor"] = f"ok ({type(proc).__name__})"
         except Exception as error:
             _fail("processor", error)
     elif operation in ("transcribe", "generate_audio"):
         try:
-            from transformers import AutoFeatureExtractor, AutoProcessor
-            try:
-                proc = AutoProcessor.from_pretrained(ref_model, **kwargs)
-            except Exception:
-                proc = AutoFeatureExtractor.from_pretrained(ref_model, **kwargs)
+            from transformers import AutoProcessor
+            proc = AutoProcessor.from_pretrained(ref_model, **kwargs, **processor_kwargs)
             result["checks"]["processor"] = f"ok ({type(proc).__name__})"
         except Exception as error:
             _fail("processor", error)
+
+if require_chat_template and candidate_model and "chat_template" not in result["checks"]:
+    cand_kwargs = {"trust_remote_code": trust_remote_code, "local_files_only": local_only}
+    if candidate_revision:
+        cand_kwargs["revision"] = candidate_revision
+    try:
+        from transformers import AutoTokenizer
+        ctok = AutoTokenizer.from_pretrained(candidate_model, **cand_kwargs)
+        if getattr(ctok, "chat_template", None):
+            result["checks"]["chat_template"] = "ok"
+        else:
+            _fail("chat_template", ValueError("candidate tokenizer has no chat_template configured"))
+    except Exception as error:
+        _fail("chat_template", error)
 
 print(json.dumps(result))
 """
@@ -256,10 +333,10 @@ def check_family_dso(environment: Environment, model: Mapping[str, Any]) -> dict
 
 def _uses_chat_template(model: Mapping[str, Any]) -> bool:
     catalog_request = model.get("catalog_request") or {}
-    if isinstance(catalog_request, Mapping) and "messages" in catalog_request:
+    if isinstance(catalog_request, Mapping) and ("messages" in catalog_request or catalog_request.get("use_chat_template")):
         return True
     for item in model.get("absolute") or ():
-        if isinstance(item, Mapping) and item.get("use_chat_template"):
+        if isinstance(item, Mapping) and (item.get("use_chat_template") or item.get("endpoint") == "chat"):
             return True
     return False
 
@@ -328,13 +405,44 @@ def check_reference_env_compat(
     inputs_candidate = (repo / "families" / family / "reference" / "inputs.py") if (repo and family) else None
     inputs_path = str(inputs_candidate) if (inputs_candidate and inputs_candidate.is_file()) else None
 
+    candidate = model.get("candidate") or {}
+    candidate_checkpoint = candidate.get("checkpoint")
+    candidate_revision = candidate.get("revision")
+    ref_model_dir = reference.get("model_directory")
+    if ref_model_dir:
+        prepared_dir = (Path(str(interpreter)).parent.parent / str(ref_model_dir)).resolve()
+        if not prepared_dir.is_dir():
+            return {
+                "status": "fail",
+                "phase": "reference_prepare",
+                "interpreter": str(interpreter),
+                "interpreter_kind": interpreter_kind,
+                "checks": {"model_directory": f"fail: missing {prepared_dir}"},
+                "errors": [f"prepared reference model_directory is missing: {prepared_dir}"],
+            }
+        ref_model: str | None = str(prepared_dir)
+        ref_revision: str | None = None
+    elif reference.get("model"):
+        ref_model = str(reference["model"])
+        ref_revision = (
+            reference.get("revision")
+            if ref_model != candidate_checkpoint
+            else (reference.get("revision") or candidate_revision)
+        )
+    else:
+        ref_model = candidate_checkpoint
+        ref_revision = reference.get("revision") or candidate_revision
+
     probe_payload = {
         "backend": reference.get("backend") or "reference",
         "operation": model.get("operation") or "",
-        "reference_model": reference.get("model") or (model.get("candidate") or {}).get("checkpoint"),
-        "revision": reference.get("revision") or (model.get("candidate") or {}).get("revision"),
+        "reference_model": ref_model,
+        "revision": ref_revision,
+        "candidate_model": candidate_checkpoint,
+        "candidate_revision": candidate_revision,
         "trust_remote_code": bool(reference.get("trust_remote_code")),
         "require_chat_template": _uses_chat_template(model),
+        "processor_kwargs": dict((reference.get("options") or {}).get("processor_kwargs") or {}),
         "adapter": adapter,
         "inputs": inputs_path,
         "offline": offline,
@@ -342,14 +450,27 @@ def check_reference_env_compat(
     env = _serve_env(environment)
     if offline:
         env["HF_HUB_OFFLINE"] = "1"
-    completed = subprocess.run(
-        [str(interpreter), "-c", MODEL_COMPAT_PROBE, json.dumps(probe_payload)],
-        capture_output=True,
-        text=True,
-        env=env,
-        cwd=repo if (repo and repo.is_dir()) else None,
-        timeout=300,
-    )
+    else:
+        env.pop("HF_HUB_OFFLINE", None)
+    try:
+        completed = subprocess.run(
+            [str(interpreter), "-c", MODEL_COMPAT_PROBE, json.dumps(probe_payload)],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=repo if (repo and repo.is_dir()) else None,
+            timeout=300,
+        )
+    except (subprocess.TimeoutExpired, OSError) as error:
+        msg = f"{type(error).__name__}: {error}"[:400]
+        return {
+            "status": "fail",
+            "phase": "ref_env_install",
+            "interpreter": str(interpreter),
+            "interpreter_kind": interpreter_kind,
+            "checks": {},
+            "errors": [f"compatibility probe failed to execute: {msg}"],
+        }
     lines = completed.stdout.strip().splitlines()
     try:
         parsed = json.loads(lines[-1]) if completed.returncode == 0 and lines else None
@@ -377,6 +498,8 @@ def check_dataset_plan(
     model: Mapping[str, Any],
     *,
     min_samples: int = 1,
+    ref_python: str | None = None,
+    ref_env_blocked: bool = False,
 ) -> dict[str, Any]:
     """Validate that every configured ``absolute`` benchmark produces at least ``min_samples`` valid
     filtered requests (catching 32/72-token bundle truncation and dataset schema/KeyError defects)."""
@@ -388,10 +511,29 @@ def check_dataset_plan(
     max_seq = (model.get("candidate") or {}).get("max_sequence_length")
     suites_report: list[dict[str, Any]] = []
     errors: list[str] = []
+    blocked = False
     for item in entries:
         suite_name = str(item.get("suite") or item.get("name") or "<unnamed>")
+        source_kind = ((item.get("suite_definition") or {}).get("source") or {}).get("kind") if item.get("metric") else None
+        if source_kind == "family_inputs" and ref_env_blocked:
+            msg = f"{suite_name}: requires prepared reference environment (--prepare-env) for family_inputs"
+            suites_report.append({
+                "suite": suite_name,
+                "status": "blocked",
+                "effective_samples": 0,
+                "min_required_samples": min_samples,
+                "max_sequence_length": max_seq,
+                "error": msg,
+            })
+            errors.append(msg)
+            blocked = True
+            continue
         try:
-            planned = absolute.plan(environment, model, item)
+            planned = (
+                absolute.plan(environment, model, item, python=ref_python)
+                if source_kind == "family_inputs" and ref_python
+                else absolute.plan(environment, model, item)
+            )
             count = len(planned)
         except Exception as error:  # noqa: BLE001
             msg = f"{suite_name}: {type(error).__name__}: {error}"[:400]
@@ -427,8 +569,9 @@ def check_dataset_plan(
                 "min_required_samples": min_samples,
                 "max_sequence_length": max_seq,
             })
+    failed = any(s["status"] == "fail" for s in suites_report)
     return {
-        "status": "fail" if errors else "pass",
+        "status": "fail" if failed else ("blocked" if blocked else "pass"),
         "suites": suites_report,
         "errors": errors,
     }
@@ -449,8 +592,13 @@ def preflight_model(
     ref_compat = check_reference_env_compat(
         environment, model, python=python, prepare_env=prepare_env, offline=offline
     )
+    ref_python = ref_compat.get("interpreter") if ref_compat.get("status") != "blocked" else None
+    ref_env_blocked = ref_compat.get("status") == "blocked"
     dataset = (
-        check_dataset_plan(environment, model, min_samples=min_samples)
+        check_dataset_plan(
+            environment, model, min_samples=min_samples,
+            ref_python=ref_python, ref_env_blocked=ref_env_blocked,
+        )
         if check_datasets
         else (
             {"status": "skipped", "suites": [], "errors": []}

@@ -17,6 +17,7 @@ import json
 import re
 import subprocess
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -135,14 +136,14 @@ def classify_build_phase(reason: str, log_text: str = "", *, default: str | None
 
 
 def expected_family_dsos(repo: Path, family: str) -> list[str]:
-    """Shared library filenames declared by ``families/<family>/runtime/CMakeLists.txt``."""
+    """Required family model runtime plugin shared libraries declared by ``families/<family>/runtime/CMakeLists.txt``."""
     if not family:
         return []
     cmake = repo / "families" / family / "runtime" / "CMakeLists.txt"
     if not cmake.is_file():
         return []
-    text = cmake.read_text(errors="replace")
-    targets = _CMAKE_SHARED_RE.findall(text)
+    text = re.sub(r"#[^\n]*", "", cmake.read_text(errors="replace"))
+    targets = [t for t in _CMAKE_SHARED_RE.findall(text) if t.startswith("trtmc_model_")]
     if not targets:
         return []
     output_names = dict(_CMAKE_OUTPUT_NAME_RE.findall(text))
@@ -275,9 +276,74 @@ def build_command(environment: Environment, model: Mapping[str, Any], work: Path
             "--worker", str(environment["worker"]), "-o", str(work / "prepare")]
 
 
-def _failure_reason(log: Path) -> str:
+_DIAGNOSTIC_PREFIX = "TRTMC_DIAGNOSTIC_JSON="
+
+
+def _read_tail(path: Path, max_bytes: int = 16384) -> str:
+    try:
+        if not path.is_file():
+            return ""
+        size = path.stat().st_size
+        with open(path, "rb") as handle:
+            if size > max_bytes:
+                handle.seek(size - max_bytes)
+            return handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _parse_benchmark_diagnostic(log_text: str) -> dict[str, Any] | None:
+    """Extract the last ``TRTMC_DIAGNOSTIC_JSON=`` payload emitted by ``trtmc_benchmark``."""
+    for line in reversed(log_text.splitlines()):
+        idx = line.find(_DIAGNOSTIC_PREFIX)
+        if idx < 0:
+            continue
+        raw = line[idx + len(_DIAGNOSTIC_PREFIX):].strip()
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _diagnostic_artifact_tails(diagnostic: Mapping[str, Any] | None, *, allowed_roots: Sequence[Path]) -> str:
+    """Read bounded tails from child stdout/stderr artifacts referenced by the current build invocation."""
+    if not isinstance(diagnostic, Mapping):
+        return ""
+    artifacts = diagnostic.get("artifacts")
+    if not isinstance(artifacts, Mapping):
+        return ""
+    roots = [root.resolve() for root in allowed_roots]
+    chunks: list[str] = []
+    for key in ("stderr", "stdout"):
+        raw = artifacts.get(key)
+        if not isinstance(raw, str) or not raw:
+            continue
+        candidate = Path(raw)
+        if candidate.is_symlink():
+            continue
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if not resolved.is_file() or not any(resolved.is_relative_to(root) for root in roots):
+            continue
+        tail = _read_tail(resolved, 16384)
+        if tail:
+            chunks.append(tail)
+    return "\n".join(chunks)
+
+
+def _failure_reason(log: Path, child_text: str = "") -> str:
+    if child_text:
+        child_lines = [line.strip() for line in child_text.splitlines() if line.strip()]
+        child_errors = [line for line in child_lines if "rror" in line or "Exception" in line or "failed" in line.lower()]
+        if child_errors:
+            return child_errors[-1][:300]
     lines = log.read_text(errors="replace").splitlines() if log.is_file() else []
-    errors = [line for line in lines if "rror" in line]
+    errors = [line for line in lines if "rror" in line and not line.lstrip().startswith(_DIAGNOSTIC_PREFIX)]
     return (errors or lines[-3:] or [""])[-1][:300]
 
 
@@ -292,6 +358,7 @@ def ensure_bundle(environment: Environment, model: Mapping[str, Any], out: Path,
     {"status": reused | built | failed, ...}."""
     path = bundle_path(environment, model)
     before = _state(path)
+    preexisting = before[1] is not None
     work = out / "artifacts" / "build"
     work.mkdir(parents=True, exist_ok=True)
     log = work / "build.log"
@@ -306,6 +373,7 @@ def ensure_bundle(environment: Environment, model: Mapping[str, Any], out: Path,
             "exit": None,
             "reason": reason,
             "log": str(log),
+            "preexisting": preexisting,
         }
     (work / "command.json").write_text(json.dumps(command))
     env = build_env(environment)
@@ -322,12 +390,18 @@ def ensure_bundle(environment: Environment, model: Mapping[str, Any], out: Path,
             code = None
     seconds = round(time.time() - started)
     if code == 0 and path.is_file():
-        reused = before[1] is not None and _state(path) == before
-        return {"status": "reused" if reused else "built", "bundle": str(path), "seconds": seconds, **identity(path)}
-    log_text = log.read_text(errors="replace")[-16384:] if log.is_file() else ""
-    reason = _failure_reason(log) if code is not None else f"build timed out after {BUILD_TIMEOUT_S} s"
-    phase = classify_build_phase(reason, log_text, default="engine_build")
-    return {"status": "failed", "build_phase": phase, "exit": code, "reason": reason, "log": str(log), "seconds": seconds}
+        reused = preexisting and _state(path) == before
+        return {"status": "reused" if reused else "built", "bundle": str(path), "seconds": seconds,
+                "preexisting": preexisting, **identity(path)}
+    log_text = _read_tail(log, 32768) if log.is_file() else ""
+    diagnostic = _parse_benchmark_diagnostic(log_text)
+    child_text = _diagnostic_artifact_tails(diagnostic, allowed_roots=(work, path.parent))
+    diag_meta = " ".join(str((diagnostic or {}).get(k) or "") for k in ("stage", "code", "message"))
+    reason = _failure_reason(log, child_text) if code is not None else f"build timed out after {BUILD_TIMEOUT_S} s"
+    combined_logs = "\n".join(part for part in (diag_meta, child_text, log_text) if part)
+    phase = classify_build_phase(reason, combined_logs, default="engine_build")
+    return {"status": "failed", "build_phase": phase, "exit": code, "reason": reason, "log": str(log),
+            "seconds": seconds, "preexisting": preexisting}
 
 
 def file_sha256(path: Path) -> str:

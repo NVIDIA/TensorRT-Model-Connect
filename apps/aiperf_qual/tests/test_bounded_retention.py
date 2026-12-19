@@ -164,18 +164,20 @@ def test_personaplex_prepare_voicebench_repairs_dangling_symlinks_on_rerun(tmp_p
     assert (target / "model.safetensors").is_symlink()
     assert not (target / "model.safetensors").exists()
 
-    # Exercise the exact symlink loop from families/personaplex/reference/prepare_voicebench.py.
-    for p in source.iterdir():
-        if p.name == "config.json":
-            continue
-        dest = target / p.name
-        if dest.is_symlink() and not dest.exists():
-            dest.unlink()
-        if not dest.exists():
-            dest.symlink_to(p)
+    # Exercise the actual sync_source_overlay helper from families/personaplex/reference/prepare_voicebench.py.
+    import importlib.util
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[3] / "families" / "personaplex" / "reference" / "prepare_voicebench.py"
+    spec = importlib.util.spec_from_file_location("_test_prepare_voicebench", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.sync_source_overlay(source, target)
 
     assert (target / "model.safetensors").is_symlink()
     assert (target / "model.safetensors").read_bytes() == b"fresh"
+    assert not (target / "config.json").exists()
 
 
 def test_campaign_run_all_enforces_bounded_failure_retention_and_protects_ref_symlinks(tmp_path, monkeypatch):
@@ -267,3 +269,127 @@ def test_prune_failed_bundles_handles_nested_dirs_and_internal_symlinks(tmp_path
     assert receipt["evicted"] == ["fam/m-nested"]
     assert not heavy.exists()
     assert (nested / "error.json").is_file()
+
+
+def test_failed_retention_ledger_persists_across_campaigns_and_clears_on_pass(tmp_path, monkeypatch):
+    bundles_root = tmp_path / "bundles"
+    hub = tmp_path / "hub"
+    out_root = tmp_path / "out"
+    bundles_root.mkdir()
+    hub.mkdir()
+
+    # Campaign 1 records a failed bundle and failed checkpoint in the persistent ledgers.
+    old_bundle = bundles_root / "m-old" / "m-old.bundle"
+    old_bundle.parent.mkdir(parents=True)
+    old_bundle.write_bytes(b"O" * 4096)
+    (old_bundle.parent / "error.json").write_text("{}")
+    retention.record_failed_bundle(bundles_root, "m-old", now=1000.0, profile="m-old")
+
+    old_ckpt = hub / "models--org--m-old" / "weights.bin"
+    old_ckpt.parent.mkdir(parents=True)
+    old_ckpt.write_bytes(b"W" * 4096)
+    retention.record_failed_checkpoint(hub, "org/m-old", now=1000.0, profile="m-old")
+
+    # Campaign 2 runs a completely unrelated passing model m-ok; TTL pruning must still evict m-old from ledger.
+    ok_model = {
+        "model": "m-ok",
+        "task": "text_generation",
+        "candidate": {"bundle": "m-ok/m-ok.bundle", "checkpoint": "org/m-ok"},
+        "reference": {"model": "org/m-ok"},
+    }
+    monkeypatch.setattr(
+        campaign,
+        "run_one",
+        lambda env, model, out: {"profile": model["model"], "category": "pass", "bundle_touched": True},
+    )
+    monkeypatch.setattr(campaign, "_probe_capacity", lambda env, model: (None, None))
+    monkeypatch.setattr(campaign.gold_metrics, "preflight_code_sandbox", lambda *a, **k: None)
+
+    env = Environment({
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(hub),
+        "retention": {
+            "bundle": "delete_on_pass",
+            "hf_cache": "delete_unused",
+            "failed_bundle_ttl_seconds": 60,
+            "failed_hf_ttl_seconds": 60,
+        },
+    })
+    records = campaign.run_all(env, [ok_model], out_root, prefetch_next=False, keep_order=True)
+    assert len(records) == 1
+    assert not old_bundle.exists()
+    assert (old_bundle.parent / "error.json").is_file()
+    assert not (hub / "models--org--m-old").exists()
+
+    # Passing a previously failed profile reconciles and removes it from the ledger.
+    retention.record_failed_bundle(bundles_root, "m-ok", now=1000.0, profile="m-ok")
+    ok_bundle = bundles_root / "m-ok" / "m-ok.bundle"
+    ok_bundle.parent.mkdir(parents=True, exist_ok=True)
+    ok_bundle.write_bytes(b"K" * 4096)
+    campaign.run_all(env, [ok_model], out_root / "r2", prefetch_next=False, keep_order=True)
+    assert ok_bundle.is_file()
+
+
+def test_delete_built_unless_error_and_environment_blocked_never_evict_untouched_preexisting_bundle(
+    tmp_path, monkeypatch
+):
+    bundles_root = tmp_path / "bundles"
+    hub = tmp_path / "hub"
+    out_root = tmp_path / "out"
+    bundles_root.mkdir()
+    hub.mkdir()
+
+    preexisting = bundles_root / "m-pre" / "m-pre.bundle"
+    preexisting.parent.mkdir(parents=True)
+    preexisting.write_bytes(b"P" * 4096)
+    ckpt = hub / "models--org--m-pre" / "weights.bin"
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_bytes(b"C" * 4096)
+
+    model = {
+        "model": "m-pre",
+        "task": "text_generation",
+        "candidate": {"bundle": "m-pre/m-pre.bundle", "checkpoint": "org/m-pre"},
+        "reference": {"model": "org/m-pre"},
+    }
+    monkeypatch.setattr(campaign.gold_metrics, "preflight_code_sandbox", lambda *a, **k: None)
+    monkeypatch.setattr(campaign, "_probe_capacity", lambda env, m: ("gpu memory below 80 GiB", None))
+
+    env = Environment({
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(hub),
+        "retention": {
+            "bundle": "delete_built_unless_error",
+            "hf_cache": "delete_unused",
+            "failed_bundle_budget_bytes": 0,
+            "failed_hf_budget_bytes": 0,
+        },
+    })
+    records = campaign.run_all(env, [model], out_root, prefetch_next=False, keep_order=True)
+    assert records[0]["category"] == "environment-blocked"
+    assert preexisting.is_file()
+    assert ckpt.is_file()
+
+    # Even if a reused preexisting bundle errors during qualification under delete_built_unless_error,
+    # it was not created by this attempt and must not be deleted by bounded failure eviction.
+    monkeypatch.setattr(campaign, "_probe_capacity", lambda env, m: (None, None))
+    monkeypatch.setattr(
+        campaign,
+        "run_one",
+        lambda e, m, o: {"profile": m["model"], "category": "error", "bundle_touched": False},
+    )
+    campaign.run_all(env, [model], out_root / "r2", prefetch_next=False, keep_order=True)
+    assert preexisting.is_file()
+
+
+def test_prune_failed_bundles_rejects_path_traversal_outside_bundle_root(tmp_path):
+    bundles_root = tmp_path / "bundles"
+    bundles_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "important.bundle"
+    secret.write_bytes(b"S" * 4096)
+
+    receipt = retention.prune_failed_bundles(bundles_root, ["../outside"], budget_bytes=0)
+    assert receipt["evicted"] == []
+    assert secret.is_file()

@@ -134,6 +134,8 @@ def _issue(profile: str, row: Mapping[str, Any], result: str) -> str:
         errors = [str(item.get("error") or "") for item in accuracy if item.get("status") == "error"]
         if row["category"] == "build-failed" and row.get("build_phase"):
             return f"build failed ({row['build_phase']})"
+        if row.get("failure_phase"):
+            return f"{NO_VERDICT_LABELS.get(row['category'], row['category'])} ({row['failure_phase']})"
         return (f"HTTP {status[1]}" if status else "no problem fits the bundle" if any(
             text.startswith("no ") and "fits the bundle" in text for text in errors)
             else "Acc incomplete" if errors else NO_VERDICT_LABELS.get(row["category"], row["category"]))

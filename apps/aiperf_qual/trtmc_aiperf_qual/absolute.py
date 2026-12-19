@@ -173,15 +173,17 @@ def selection_environment(environment: Environment, model: Mapping[str, Any], it
     return environ
 
 
-def plan(environment: Environment, model: Mapping[str, Any], item: Mapping[str, Any]) -> list[dict[str, Any]]:
+def plan(environment: Environment, model: Mapping[str, Any], item: Mapping[str, Any], *,
+         python: str | None = None) -> list[dict[str, Any]]:
     """The problems a run sends, in request order: their task and gold answer (and the request)."""
     if item.get("metric"):
         definition = item["suite_definition"]
         if definition["source"].get("kind") == "family_inputs":  # the family's script, in its environment
-            from .services import reference_python
+            if python is None:
+                from .services import reference_python
 
-            definition = {**definition, "source": {**definition["source"],
-                                                   "python": reference_python(environment, dict(model))}}
+                python = reference_python(environment, dict(model))
+            definition = {**definition, "source": {**definition["source"], "python": python}}
         suite = build_suite(definition, environment)
         samples = suite.samples
         if item.get("truncate_tokens"):  # the same text on both sides, whatever each side's own cut

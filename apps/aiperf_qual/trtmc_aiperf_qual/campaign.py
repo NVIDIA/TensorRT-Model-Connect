@@ -216,6 +216,51 @@ def _probe_capacity(environment: Environment, model: Mapping[str, Any]) -> tuple
         return None, f"platform probe for capacity_limits failed: {_error(error)}"
 
 
+_FAILURE_PHASES = frozenset({
+    "family_dso_build", "worker_load", "bundle_inspect", "asset_fetch", "ref_env_install", "reference_prepare",
+})
+_EVICTABLE_FAILURE_CATEGORIES = ("error", "build-failed", "smoke-fail")
+
+
+def _missing_family_dsos(environment: Environment, model: Mapping[str, Any]) -> list[str]:
+    runtime_raw = environment.values.get("runtime_root")
+    check_dso = bool(environment.values.get("require_family_dso")) or (
+        bool(runtime_raw) and bundles.has_populated_runtime_root(Path(str(runtime_raw)))
+    )
+    return bundles.missing_family_dsos(environment, model) if check_dso else []
+
+
+def _dso_run_key(environment: Environment, model: Mapping[str, Any], missing_dsos: Sequence[str]) -> str:
+    value = {
+        "model": model,
+        "harness": harness_digest(),
+        "smoke": bool(environment.values.get("smoke")),
+        "blocked_by": "family_dso_build",
+        "runtime_root": str(environment.values.get("runtime_root") or ""),
+        "missing_dsos": list(missing_dsos),
+    }
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _classify_report_failure_phase(report: Mapping[str, Any]) -> str | None:
+    """Classify candidate/runtime startup errors captured inside ``report['errors']`` (such as worker_load)."""
+    category = (report.get("verdict") or {}).get("category")
+    if category not in ("error", "smoke-fail"):
+        return None
+    errors = report.get("errors")
+    if not isinstance(errors, Mapping) or not errors:
+        return None
+    ordered_keys = ["candidate", *[k for k in errors if k != "candidate"]]
+    for key in ordered_keys:
+        text = errors.get(key)
+        if not isinstance(text, str) or not text:
+            continue
+        phase = bundles.classify_build_phase(text, default=None)
+        if phase in _FAILURE_PHASES:
+            return phase
+    return None
+
+
 def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[str, Any]:
     """Build the bundle when missing, qualify, and apply the bundle retention policy. A previous run
     in ``out`` is set aside first."""
@@ -231,46 +276,72 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
     limit, probe_error = _probe_capacity(environment, model)  # before any download or build
     if probe_error:
         record = {"profile": model["model"], "task": model.get("task"), "category": "error", "reason": probe_error,
-                  "seconds": round(time.time() - started)}
+                  "bundle_touched": False, "seconds": round(time.time() - started)}
         (out / "error.json").write_text(json.dumps(record, indent=2))
         return record
     if limit:
         return _blocked_result(environment, configured_model, out, started, "device_capacity", limit)
-    (out / RUN_KEY).write_text(run_key(environment, model) + "\n")
     bundle_policy, hf_policy = retention.policies(environment)
     record: dict[str, Any] = {"profile": model["model"], "task": model.get("task")}
+    missing_dsos = _missing_family_dsos(environment, model)
+    if missing_dsos:
+        # Fail fast before run_key/reference_python, warm_selections, or prefetch can run.
+        runtime_raw = environment.values.get("runtime_root")
+        (out / RUN_KEY).write_text(_dso_run_key(environment, configured_model, missing_dsos) + "\n")
+        build = {
+            "status": "failed",
+            "build_phase": "family_dso_build",
+            "reason": (
+                f"missing family runtime DSO for {model.get('family')}: "
+                f"{', '.join(missing_dsos)} under {runtime_raw}"
+            ),
+            "preexisting": True,
+        }
+        (out / "build.json").write_text(json.dumps({**record, **build}, indent=2))
+        record.update(
+            category="build-failed",
+            build_phase="family_dso_build",
+            reason=build["reason"],
+            bundle_touched=False,
+        )
+        cleanup = {"bundle_policy": bundle_policy, "hf_cache_policy": hf_policy,
+                   "temporary_files": retention.cleanup_temporary(environment, out, "build-failed")}
+        (out / "retention.json").write_text(json.dumps(cleanup, indent=2))
+        record["temporary_files"] = cleanup["temporary_files"]
+        record["seconds"] = round(time.time() - started)
+        return record
+
+    (out / RUN_KEY).write_text(run_key(environment, model) + "\n")
+    bundle_preexisted = (
+        bundles.bundle_path(environment, model).is_file()
+        if environment.values.get("bundle_root") and (model.get("candidate") or {}).get("bundle")
+        else False
+    )
+    reached_build = False
     with ThreadPoolExecutor(max_workers=1) as warm:
         warm.submit(warm_selections, environment, model)  # CPU work while the GPU builds
-        runtime_raw = environment.values.get("runtime_root")
-        check_dso = bool(environment.values.get("require_family_dso")) or (
-            bool(runtime_raw) and bundles.has_populated_runtime_root(Path(str(runtime_raw)))
-        )
-        missing_dsos = bundles.missing_family_dsos(environment, model) if check_dso else []
-        if missing_dsos:
+        step = "ref_env_install"
+        try:
+            python = reference_python(environment, model)  # the family's requirements, as CI builds
+            step = "asset_fetch"
+            prefetch(environment, model)  # outside the GPU lock the build takes
+            step = "engine_build"
+            reached_build = True
+            build = bundles.ensure_bundle(environment, model, out, python)
+        except Exception as error:  # noqa: BLE001 - recorded; a batch goes on with the next model
+            reason = _error(error)
             build = {
                 "status": "failed",
-                "build_phase": "family_dso_build",
-                "reason": (
-                    f"missing family runtime DSO for {model.get('family')}: "
-                    f"{', '.join(missing_dsos)} under {runtime_raw}"
-                ),
+                "build_phase": bundles.classify_build_phase(reason, default=step),
+                "reason": reason,
+                "preexisting": bundle_preexisted,
             }
-        else:
-            step = "ref_env_install"
-            try:
-                python = reference_python(environment, model)  # the family's requirements, as CI builds
-                step = "asset_fetch"
-                prefetch(environment, model)  # outside the GPU lock the build takes
-                step = "engine_build"
-                build = bundles.ensure_bundle(environment, model, out, python)
-            except Exception as error:  # noqa: BLE001 - recorded; a batch goes on with the next model
-                reason = _error(error)
-                build = {
-                    "status": "failed",
-                    "build_phase": bundles.classify_build_phase(reason, default=step),
-                    "reason": reason,
-                }
     (out / "build.json").write_text(json.dumps({**record, **build}, indent=2))
+    bundle_touched = (
+        build.get("status") == "built"
+        or (reached_build and build.get("status") == "failed" and not build.get("preexisting", bundle_preexisted))
+    )
+    record["bundle_touched"] = bundle_touched
     if build["status"] == "failed":
         record.update(
             category="build-failed",
@@ -279,15 +350,19 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
         )
     else:
         try:
-            verdict = qualify(model, environment, out)["verdict"]
+            report = qualify(model, environment, out)
+            verdict = report["verdict"]
             record.update(verdict)
+            failure_phase = _classify_report_failure_phase(report)
+            if failure_phase:
+                record["failure_phase"] = failure_phase
         except gold_metrics.SandboxUnavailable as error:
             return _sandbox_blocked_result(environment, configured_model, out, started, error)
         except Exception as error:  # noqa: BLE001
             reason = _error(error)
             tb = traceback.format_exc()
             failure_phase = bundles.classify_build_phase(reason, tb, default=None)
-            if failure_phase not in ("family_dso_build", "worker_load", "asset_fetch", "ref_env_install", "reference_prepare"):
+            if failure_phase not in _FAILURE_PHASES:
                 failure_phase = None
             record.update(category="error", reason=reason, **({"failure_phase": failure_phase} if failure_phase else {}))
             (out / "error.json").write_text(json.dumps({**record, "traceback": tb}, indent=2))
@@ -353,7 +428,7 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
         parent = Path(str(rel)).parent
         return None if parent == Path(".") else str(parent)
 
-    _, hf_policy = retention.policies(environment)
+    bundle_policy, hf_policy = retention.policies(environment)
     limits = retention.failed_limits(environment)
     protected_roots = [
         Path(environment.values[key]) for key in ("reference_env_root", "bundle_root")
@@ -362,10 +437,14 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
     bundle_protected_roots = [
         Path(environment.values["reference_env_root"])
     ] if environment.values.get("reference_env_root") else []
+    bundle_root_path = Path(environment["bundle_root"]) if environment.values.get("bundle_root") else None
+    hf_cache_path = Path(environment["hf_hub_cache"]) if environment.values.get("hf_hub_cache") else None
     ordered = list(models) if keep_order else order(models)
     remaining = collections.Counter(repo for model in ordered for repo in checkpoints(model))
     failed_checkpoints: set[str] = set()
+    failed_checkpoint_profiles: dict[str, set[str]] = {}
     failed_bundle_dirs: set[str] = set()
+    failed_bundle_profiles: dict[str, set[str]] = {}
     out_root.mkdir(parents=True, exist_ok=True)
     records = []
     with ThreadPoolExecutor(max_workers=1) as downloads, open(out_root / "campaign.jsonl", "a") as log:
@@ -379,7 +458,7 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                     # Note (Jiaxin Deng): run_one records the blocked profile without speculative weight downloads.
                     pass
                 else:
-                    if not any(_probe_capacity(environment, following)):  # blocked or unknown: no download
+                    if not any(_probe_capacity(environment, following)) and not _missing_family_dsos(environment, following):
                         downloads.submit(prefetch, environment, following)
             started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             finished = None
@@ -392,22 +471,63 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                 else:
                     limit, probe_error = _probe_capacity(environment, model)
                     if not probe_error:  # a failed probe leaves the profile unfinished: run_one records it
-                        key = (_sandbox_run_key(environment, model, out, limit, "device_capacity") if limit
-                               else run_key(environment, model))
+                        missing_dsos = _missing_family_dsos(environment, model) if not limit else []
+                        key = (
+                            _sandbox_run_key(environment, model, out, limit, "device_capacity") if limit
+                            else _dso_run_key(environment, model, missing_dsos) if missing_dsos
+                            else run_key(environment, model)
+                        )
                 finished = _finished(out, key) if key else None
             if finished and not rerun:
                 record = {"profile": profile, "status": "skipped", "category": finished}
             else:
                 set_aside(out)
                 record = run_one(environment, model, out)
-            if record["category"] in (*HARNESS_FAILURES, "smoke-fail"):
-                failed_checkpoints.update(checkpoints(model))
-                bdir = _bundle_dir_rel(model)
-                if bdir:
-                    failed_bundle_dirs.add(bdir)
+            category = record["category"]
+            bdir = _bundle_dir_rel(model)
+            if record.get("status") != "skipped":
+                if category in _EVICTABLE_FAILURE_CATEGORIES:
+                    if record.get("build_phase") != "family_dso_build":
+                        for repo in checkpoints(model):
+                            failed_checkpoints.add(repo)
+                            failed_checkpoint_profiles.setdefault(repo, set()).add(profile)
+                            if hf_cache_path is not None:
+                                retention.record_failed_checkpoint(hf_cache_path, repo, profile=profile)
+                    bundle_evictable = (
+                        record.get("bundle_touched") is True
+                        if bundle_policy == "delete_built_unless_error"
+                        else record.get("bundle_touched") is not False
+                    )
+                    if bdir and bundle_evictable:
+                        failed_bundle_dirs.add(bdir)
+                        failed_bundle_profiles.setdefault(bdir, set()).add(profile)
+                        if bundle_root_path is not None:
+                            retention.record_failed_bundle(bundle_root_path, bdir, profile=profile)
+                elif category != "environment-blocked":
+                    if bdir:
+                        remaining_b = failed_bundle_profiles.get(bdir)
+                        if remaining_b is not None:
+                            remaining_b.discard(profile)
+                            if not remaining_b:
+                                failed_bundle_profiles.pop(bdir, None)
+                                failed_bundle_dirs.discard(bdir)
+                        if bundle_root_path is not None:
+                            retention.clear_failed_bundle(bundle_root_path, bdir, profile=profile)
+                    for repo in checkpoints(model):
+                        remaining_c = failed_checkpoint_profiles.get(repo)
+                        if remaining_c is not None:
+                            remaining_c.discard(profile)
+                            if not remaining_c:
+                                failed_checkpoint_profiles.pop(repo, None)
+                                failed_checkpoints.discard(repo)
+                        if hf_cache_path is not None:
+                            retention.clear_failed_checkpoint(hf_cache_path, repo, profile=profile)
             for repo in sorted(checkpoints(model)):
                 remaining[repo] -= 1
-                if remaining[repo] == 0 and hf_policy == "delete_unused" and repo not in failed_checkpoints:
+                if (remaining[repo] == 0 and hf_policy == "delete_unused"
+                        and repo not in failed_checkpoints
+                        and category != "environment-blocked"
+                        and record.get("build_phase") != "family_dso_build"):
                     receipt = (
                         retention.delete_checkpoint(
                             Path(environment["hf_hub_cache"]), repo, protected_roots=protected_roots
@@ -417,15 +537,17 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                     )
                     record.setdefault("checkpoints_deleted", []).append(receipt)
             active_bundle_dirs = [
-                bdir for later in ordered[index + 1:]
-                if (bdir := _bundle_dir_rel(later))
+                later_bdir for later in ordered[index + 1:]
+                if (later_bdir := _bundle_dir_rel(later))
             ]
             active_repos = [repo for repo, count in remaining.items() if count > 0]
-            if (failed_bundle_dirs and environment.values.get("bundle_root")
+            if (bundle_root_path is not None
                     and (limits["failed_bundle_budget_bytes"] is not None
-                         or limits["failed_bundle_ttl_seconds"] is not None)):
+                         or limits["failed_bundle_ttl_seconds"] is not None)
+                    and (failed_bundle_dirs
+                         or retention.has_failed_ledger_entries(bundle_root_path, retention.FAILED_BUNDLES_LEDGER))):
                 pruned_bundles = retention.prune_failed_bundles(
-                    Path(environment["bundle_root"]),
+                    bundle_root_path,
                     sorted(failed_bundle_dirs),
                     budget_bytes=limits["failed_bundle_budget_bytes"],
                     ttl_seconds=limits["failed_bundle_ttl_seconds"],
@@ -434,11 +556,13 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
                 )
                 if pruned_bundles["evicted"] or pruned_bundles["protected_skipped"]:
                     record.setdefault("failed_retention", {})["bundles"] = pruned_bundles
-            if (failed_checkpoints and hf_policy == "delete_unused" and environment.values.get("hf_hub_cache")
+            if (hf_policy == "delete_unused" and hf_cache_path is not None
                     and (limits["failed_hf_budget_bytes"] is not None
-                         or limits["failed_hf_ttl_seconds"] is not None)):
+                         or limits["failed_hf_ttl_seconds"] is not None)
+                    and (failed_checkpoints
+                         or retention.has_failed_ledger_entries(hf_cache_path, retention.FAILED_CHECKPOINTS_LEDGER))):
                 pruned_hf = retention.prune_failed_checkpoints(
-                    Path(environment["hf_hub_cache"]),
+                    hf_cache_path,
                     sorted(failed_checkpoints),
                     budget_bytes=limits["failed_hf_budget_bytes"],
                     ttl_seconds=limits["failed_hf_ttl_seconds"],
@@ -511,16 +635,20 @@ def _row(directory: Path) -> dict[str, Any] | None:
             continue
         value = normalized_report(json.loads(path.read_text())) if name == "report.json" else json.loads(path.read_text())
         if name == "report.json":
-            return {"task": value.get("task"), "category": value["verdict"]["category"],
-                    "precision": _precision(value, directory),
-                    "directory": str(directory), "repro": value.get("repro"), "service_metrics": value.get("service_metrics"),
-                    "aiperf_metrics": value.get("aiperf_metrics", []),
-                    "performance_source": value.get("performance_source"),
-                    "time": float(value.get("started") or path.stat().st_mtime),
-                    "accuracy": value.get("accuracy", []), "perf": value.get("performance", []),
-                    "backend": (value.get("reference") or {}).get("backend", ""),
-                    "notes": "; ".join([*([f"coverage: {value['coverage']}"] if value.get("coverage") else []),
-                                        *(f"{key}: {text[:100]}" for key, text in value.get("errors", {}).items())])}
+            failure_phase = value.get("failure_phase") or _classify_report_failure_phase(value)
+            row = {"task": value.get("task"), "category": value["verdict"]["category"],
+                   "precision": _precision(value, directory),
+                   "directory": str(directory), "repro": value.get("repro"), "service_metrics": value.get("service_metrics"),
+                   "aiperf_metrics": value.get("aiperf_metrics", []),
+                   "performance_source": value.get("performance_source"),
+                   "time": float(value.get("started") or path.stat().st_mtime),
+                   "accuracy": value.get("accuracy", []), "perf": value.get("performance", []),
+                   "backend": (value.get("reference") or {}).get("backend", ""),
+                   "notes": "; ".join([*([f"coverage: {value['coverage']}"] if value.get("coverage") else []),
+                                       *(f"{key}: {text[:100]}" for key, text in value.get("errors", {}).items())])}
+            if failure_phase:
+                row["failure_phase"] = failure_phase
+            return row
         if name == "build.json" and value.get("status") != "failed":
             continue
         category = ("build-failed" if name == "build.json" else

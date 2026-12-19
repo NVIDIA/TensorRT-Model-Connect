@@ -15,23 +15,14 @@ from pathlib import Path
 import sys
 import tarfile
 
-from datasets import Audio, load_dataset
-from huggingface_hub import snapshot_download
-import soundfile
-
-from families.personaplex.reference.prepare import main as prepare_official
-from families.personaplex.system_prompt import prepare
-
 MODEL_REVISION = "fdaf4090a61cb315c138a1faee287ffd6c716309"
 DATASET_REVISION = "b02edcef1330480be3a11bd6f7434ac32f05ad08"
 TEXT_PROMPT = ("You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way. "
                "For multiple-choice questions, say the option letter and its answer. Keep your answer brief.")
 
 
-def main() -> None:
-    prepare_official()
-    source = Path(snapshot_download("nvidia/personaplex-7b-v1", revision=MODEL_REVISION))
-    target = Path(sys.prefix) / "trtmc-reference/personaplex-model"
+def sync_source_overlay(source: Path, target: Path) -> None:
+    """Populate ``target`` with symlinks to ``source`` files (except ``config.json``), replacing dangling symlinks."""
     target.mkdir(parents=True, exist_ok=True)
     for p in source.iterdir():
         if p.name == "config.json":
@@ -41,6 +32,20 @@ def main() -> None:
             dest.unlink()
         if not dest.exists():
             dest.symlink_to(p)
+
+
+def main() -> None:
+    from datasets import Audio, load_dataset
+    from huggingface_hub import snapshot_download
+    import soundfile
+
+    from families.personaplex.reference.prepare import main as prepare_official
+    from families.personaplex.system_prompt import prepare
+
+    prepare_official()
+    source = Path(snapshot_download("nvidia/personaplex-7b-v1", revision=MODEL_REVISION))
+    target = Path(sys.prefix) / "trtmc-reference/personaplex-model"
+    sync_source_overlay(source, target)
     voice = target / "NATM1.pt"
     with tarfile.open(source / "voices.tgz") as archive:
         voice.write_bytes(archive.extractfile("voices/NATM1.pt").read())

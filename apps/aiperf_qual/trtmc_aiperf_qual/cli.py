@@ -751,13 +751,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                                       "problems": [str(error)]}), flush=True)
                     overall = max(overall, 2)
                     continue
-                report = preflight.preflight_model(
-                    environment,
-                    model,
-                    prepare_env=arguments.prepare_env,
-                    check_datasets=not arguments.skip_datasets,
-                    offline=not arguments.online,
-                )
+                try:
+                    report = preflight.preflight_model(
+                        environment,
+                        model,
+                        prepare_env=arguments.prepare_env,
+                        check_datasets=not arguments.skip_datasets,
+                        offline=not arguments.online,
+                    )
+                except Exception as error:  # noqa: BLE001 - isolate per-profile failures across the batch
+                    report = {
+                        "profile": name,
+                        "family": model.get("family"),
+                        "task": model.get("task"),
+                        "status": "fail",
+                        "skipped_checks": [],
+                        "checks": {},
+                        "problems": [f"{type(error).__name__}: {error}"[:400]],
+                    }
                 print(json.dumps(report), flush=True)
                 if report["status"] in ("fail", "blocked"):
                     overall = max(overall, 1)
