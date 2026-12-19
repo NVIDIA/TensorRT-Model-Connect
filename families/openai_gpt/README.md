@@ -13,7 +13,8 @@ trtmc build openai-community/openai-gpt --revision 1e0d4f3028acbffb47fe933cea646
 ```
 
 The checkpoint is float32. The engine builds in fp16 by default; `--precision fp32` builds the float32 engine (TF32
-off). In fp16 the weights, the projections, GELU and the residual stream run in fp16, while the KV cache, the
+off), and `--precision fp16 --quantization fp8` an FP8 engine (see "FP8 quantization"). In fp16 the weights, the
+projections, GELU and the residual stream run in fp16, while the KV cache, the
 attention products and softmax, the layer-norm statistics and the logits stay float32 (with fp16 attention the logits
 were far from the reference), so the runtime and the bundle contract are the same for both precisions. One engine has a prefill profile (a
 whole prefix in one launch) and a one-token decode profile over the same weights; both update one KV cache of
@@ -61,6 +62,23 @@ test sequences (6,176 teacher-forced positions) the fp16 engine has perplexity 8
 transformers model, top-1 agreement 99.6%, KL 3e-5; all 16 greedy 32-token continuations are identical. The fp16
 E2E cases bound the gap between the reference's top logit and each generated token's logit at 1.0 (measured at most
 0.002).
+
+## FP8 quantization
+
+`--precision fp16 --quantization fp8` quantizes the original checkpoint while the engine is built; no FP8 weights are
+stored. Recipe (dense-LLM guideline, ModelOpt and Edge-LLM public recipes, narrowed by measurement): `attn.c_proj`,
+`mlp.c_fc` and `mlp.c_proj` of the 12 blocks W8A8 with FP8 e4m3 weights (one scale per output channel, `amax / 448`,
+floor 2^-24) and static per-tensor input scales (`max(abs(input)) / 448` over 256 sequences of 512 tokens of
+cnn_dailymail text, `calibrate_fp8_scales.py`, stored in `fp8_activation_scales.json`). The fused query/key/value
+`attn.c_attn` stays fp16: with it in FP8 the KL divergence to the float32 model on held-out text was 0.040 instead of
+0.007 and the perplexity 87.4 instead of 84.8. The embeddings, norms, the float32 attention and KV cache and the LM head
+are not quantized.
+
+TensorRT 11.4, FP8 against fp16: prefill of 64 / 512 tokens 1.03x / 1.00x (B200) and 1.03x / 0.97x (B300), one
+decode step at 64 / 448 cached rows 1.02x / 1.01x (B200) and 1.05x / 1.04x (B300); the plan is 226 MiB instead of 285
+MiB. On the held-out WikiText-2 sequences the perplexity is 84.78 against 84.39 (fp16) and 84.38 (float32
+reference), top-1 agreement 94.5%, KL 0.007; no output is non-finite. The FP8 E2E cases bound the logit gap at 1.5
+(measured 0); with the activation scales multiplied by 0.1 or 0.3 the gap reaches 3.9 to 13.6 and 3.3 to 4.4.
 
 ## Validation
 
