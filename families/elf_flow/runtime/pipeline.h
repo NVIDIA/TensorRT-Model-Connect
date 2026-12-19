@@ -8,8 +8,10 @@
 // ElfFlowPipeline: numeric API path for GitHub ELF denoiser/decoder bundles.
 
 #include "families/elf_flow/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/numeric.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
@@ -19,7 +21,15 @@
 
 namespace trtmc {
 
-class ElfFlowPipeline final : public ITextGeneration, public INeuralOperator {
+class ElfFlowPipeline final : public ITextGeneration,
+                              public INeuralOperator,
+                              public internal::IModel,
+                              public internal::IConditionalTextGeneration,
+                              public internal::IUnconditionalTextGeneration,
+                              public internal::ILatentConditionedTextGeneration,
+                              public internal::ILatentReplayToText,
+                              public internal::ILatentDenoisingStep,
+                              public internal::ILatentToTokenLogits {
   public:
     ElfFlowPipeline(std::unique_ptr<ITrtModule> model, int32_t max_length, int32_t max_input_length,
                     int32_t input_dim, int32_t text_dim, int32_t vocab_size,
@@ -27,12 +37,24 @@ class ElfFlowPipeline final : public ITextGeneration, public INeuralOperator {
                     float t_eps, std::shared_ptr<ITokenizer> tokenizer = nullptr,
                     std::string model_id_str = "",
                     std::unique_ptr<ITrtModule> text_encoder = nullptr, float latent_mean = 0.0F,
-                    float latent_std = 1.0F, int32_t encoder_pad_token_id = 0);
+                    float latent_std = 1.0F, int32_t encoder_pad_token_id = 0,
+                    std::string primary_task = "text_generation");
     ~ElfFlowPipeline() override;
 
     TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
     int32_t default_max_new_tokens() const override { return 0; }
-    const char* task() const noexcept override { return ITextGeneration::kTask; }
+    const char* task() const noexcept override { return primary_task_.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::ConditionalTextGenerationRequest&,
+                   internal::ConfigView) override;
+    TextResult run(internal::ConfigView) override;
+    TextResult run(const internal::LatentConditionedTextGenerationRequest&,
+                   internal::ConfigView) override;
+    TextResult run(const internal::LatentReplayToTextRequest&, internal::ConfigView) override;
+    internal::DenoisedLatentsResult run(const internal::LatentDenoisingStepRequest&,
+                                        internal::ConfigView) override;
+    internal::LatentTokenLogitsResult run(const internal::LatentToTokenLogitsRequest&,
+                                          internal::ConfigView) override;
 
     EmbeddingResult solve(const float* branch_input, int32_t branch_len, const float* trunk_input,
                           int32_t trunk_len) override;
@@ -76,13 +98,10 @@ class ElfFlowPipeline final : public ITextGeneration, public INeuralOperator {
     };
     struct DeviceSamplingWorkspace;
 
-    static const Tensor* select_output(const TensorMap& outputs, bool decoder_mode);
-    static std::vector<float> copy_tensor_data(const Tensor& tensor);
     void configure_model_dimensions();
     void configure_text_encoder();
     void validate_generate_config(const TextGenerationConfig& cfg) const;
     void add_self_cond_cfg_input(TensorMap& inputs, Tensor& tensor) const;
-    int32_t resolve_forward_row_dim(const Tensor& tensor, bool decoder_mode) const;
     ForwardOutput forward_model(const std::vector<float>& latent, float timestep,
                                 float self_cond_cfg_scale, bool decoder_mode);
     DenoiseOutput denoise_pass(const std::vector<float>& z, float timestep,
@@ -103,13 +122,14 @@ class ElfFlowPipeline final : public ITextGeneration, public INeuralOperator {
                                        int32_t max_output_tokens);
     std::vector<float> make_condition_latents(const TextGenerationConfig& cfg) const;
     std::vector<float> make_condition_mask(const TextGenerationConfig& cfg) const;
+    PromptCondition condition_from_tokens(const std::vector<int32_t>& encoded,
+                                          int32_t eos_token_id);
     PromptCondition make_prompt_condition(const std::string& prompt, int32_t eos_token_id);
     PromptTokenSpan trim_prompt_tokens(const std::vector<int32_t>& encoded,
                                        int32_t eos_token_id) const;
     PromptEncoderInputs make_prompt_encoder_inputs(const std::vector<int32_t>& encoded,
                                                    const PromptTokenSpan& span) const;
     std::vector<float> run_prompt_encoder(const PromptEncoderInputs& inputs) const;
-    std::vector<float> normalize_prompt_latents(const Tensor& embeddings) const;
     ConditionState make_condition_state(const std::string& prompt, const TextGenerationConfig& cfg,
                                         int32_t eos_token_id);
     SamplingOptions resolve_sampling_options(const TextGenerationConfig& cfg,
@@ -167,6 +187,11 @@ class ElfFlowPipeline final : public ITextGeneration, public INeuralOperator {
     int32_t resolve_max_output_tokens(const TextGenerationConfig& cfg, bool has_condition) const;
     int32_t resolve_eos_token_id(const TextGenerationConfig& cfg) const;
 
+    internal::FloatMatrix run_latent_step(internal::FloatMatrixView, internal::FloatMatrixView,
+                                          double, bool, internal::ConfigView);
+    TextResult generate_replay(Span<const float>, Span<const float>, Span<const float>,
+                               Span<const float>, std::string_view, internal::ConfigView);
+
     std::unique_ptr<ITrtModule> model_;
     std::unique_ptr<ITrtModule> text_encoder_;
     int32_t max_length_{0};
@@ -184,6 +209,7 @@ class ElfFlowPipeline final : public ITextGeneration, public INeuralOperator {
     int32_t encoder_pad_token_id_{0};
     std::shared_ptr<ITokenizer> tokenizer_;
     std::string model_id_;
+    std::string primary_task_;
     std::unique_ptr<DeviceSamplingWorkspace> device_sampling_workspace_;
 };
 
