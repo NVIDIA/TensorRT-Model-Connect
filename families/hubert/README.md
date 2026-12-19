@@ -113,10 +113,12 @@ FP8 and NVFP4 are not used, and the builder refuses quantization.
 `facebook/hubert-large-ls960-ft` (24 layers, width 1024, about 0.32B
 parameters) runs one clip at batch 1, and the existing fp16 build is already
 4.5x to 11x faster than fp32 (table above). The closest measured precedent is
-wav2vec2, the same encoder design: FP8 on the fp16 graph of
-`facebook/wav2vec2-base-960h` was only 1.01x to 1.02x faster on B200 and 1.05x
-to 1.08x on B300, changed 13% of the transcripts against the reference model
-and failed the exact E2E transcript check, so it was not shipped (see
+wav2vec2, the same encoder design, which ships `quantization=fp8` on its fp16
+graph for `facebook/wav2vec2-base-960h` (the 72 encoder projections): it is
+only 1.01x to 1.03x faster than fp16 on B200 and 1.05x to 1.09x on B300, and it
+keeps the WER against the reference text but changes 12% to 13% of the
+transcripts against the Transformers model, so its premerge case checks the
+word error rate instead of the exact transcript (see
 `families/wav2vec2/README.md`). FP8 touches only the encoder GEMMs; the
 convolutional feature encoder, the normalisations and the attention stay as
 they are, and fp16 alone already changes 15 of 2,620 `test-clean`
