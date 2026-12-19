@@ -97,6 +97,10 @@ def build_parser() -> argparse.ArgumentParser:
     env.add_argument("--prepare-input", type=Path, action="append", default=[],
                      help="a file or directory the --prepare script reads; its contents key the environment "
                           "(repeatable)")
+    env.add_argument("--require-path", action="append", default=[],
+                     help="a path relative to the reference environment that must exist for reuse (repeatable)")
+    env.add_argument("--check-only", action="store_true",
+                     help="look up an already-valid cached reference environment without creating one")
 
     payload = commands.add_parser("payload", help="write aiperf mooncake_trace payloads for /v1/tasks")
     _profile_arguments(payload)
@@ -216,10 +220,30 @@ def write_payload(arguments: argparse.Namespace) -> int:
 
 
 def reference_env(arguments: argparse.Namespace) -> int:
-    from .environments import reference_python
+    from .environments import find_cached_reference_python, reference_python
 
+    if arguments.check_only:
+        python = (
+            find_cached_reference_python(
+                arguments.requirements,
+                arguments.root,
+                build_isolation=not arguments.no_build_isolation,
+                prepare=arguments.prepare,
+                prepare_inputs=arguments.prepare_input,
+                required_paths=arguments.require_path,
+            )
+            if arguments.requirements or arguments.prepare
+            else Path(sys.executable)
+        )
+        print(json.dumps({
+            "python": str(python) if python is not None else None,
+            "cached": python is not None,
+            "requirements": str(arguments.requirements or "") or None,
+        }))
+        return 0
     python = (reference_python(arguments.requirements, arguments.root, build_isolation=not arguments.no_build_isolation,
-                               prepare=arguments.prepare, prepare_inputs=arguments.prepare_input)
+                               prepare=arguments.prepare, prepare_inputs=arguments.prepare_input,
+                               required_paths=arguments.require_path)
               if arguments.requirements or arguments.prepare else Path(sys.executable))
     print(json.dumps({"python": str(python), "requirements": str(arguments.requirements or "") or None}))
     return 0

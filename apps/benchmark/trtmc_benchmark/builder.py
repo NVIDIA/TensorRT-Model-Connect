@@ -556,7 +556,7 @@ def _with_external_files(manifest_path: Path, model_dir: Path, destination: Path
                 shutil.copyfileobj(response, handle)
         except OSError as error:
             partial.unlink(missing_ok=True)
-            raise BenchmarkError(f"cannot download external file {relative} from {url}: {error}") from error
+            raise BenchmarkError(f"[asset_fetch] cannot download external file {relative} from {url}: {error}") from error
         partial.rename(target)
     return destination
 

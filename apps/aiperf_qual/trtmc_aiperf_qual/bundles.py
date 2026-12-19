@@ -98,6 +98,7 @@ _PHASE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("asset_fetch", (
         "asset_fetch",
+        "cannot download external file",
         "cannot materialize checkpoint",
         "gatedrepoerror",
         "repositorynotfounderror",
@@ -117,6 +118,9 @@ _PHASE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "model_support",
         "resolve_model",
         "no matching family",
+        "no family supports model",
+        "does not support this model",
+        "unknown family ",
         "unsupported model",
         "unrecognized configuration class",
         "does not recognize this architecture",
@@ -126,9 +130,23 @@ _PHASE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
 )
 
+_EXPLICIT_PHASE_RE = re.compile(r"\[([a-z_]+)\]")
+_BUILD_PHASE_SET = frozenset(BUILD_PHASES)
+
+
+def _extract_explicit_phase(text: str) -> str | None:
+    matches = [tag for tag in _EXPLICIT_PHASE_RE.findall(text.lower()) if tag in _BUILD_PHASE_SET]
+    return matches[-1] if matches else None
+
 
 def classify_build_phase(reason: str, log_text: str = "", *, default: str | None = "engine_build") -> str | None:
-    """Classify a build/setup failure into one of the 8 canonical ``BUILD_PHASES``."""
+    """Classify a build/setup failure into one of the 8 canonical ``BUILD_PHASES``.
+
+    Structured ``[<phase>]`` markers emitted at failure sources take precedence over heuristic log matching.
+    """
+    explicit = _extract_explicit_phase(reason) or _extract_explicit_phase(log_text)
+    if explicit is not None:
+        return explicit
     combined = f"{reason}\n{log_text}".lower()
     for phase, markers in _PHASE_PATTERNS:
         if any(marker in combined for marker in markers):
@@ -212,10 +230,20 @@ def _descriptor(model: Mapping[str, Any], work: Path, python: str | None) -> Pat
     manifest["testcases"] = _absolute_assets(manifest.get("testcases", []), manifest_path.parent.parent)
     if candidate.get("model_directory"):
         if not python:
-            raise RuntimeError("a model_directory build needs the model's reference environment")
-        directory = (Path(python).parent.parent / candidate["model_directory"]).resolve()
+            raise RuntimeError("[reference_prepare] a model_directory build needs the model's reference environment")
+        env_root = Path(python).parent.parent
+        directory = (env_root / candidate["model_directory"]).resolve()
         if not directory.is_dir():
-            raise RuntimeError(f"prepared model directory is missing: {directory}")
+            raise RuntimeError(f"[reference_prepare] prepared model directory is missing: {directory}")
+        missing_files = [
+            rel for rel in (candidate.get("required_files") or ())
+            if isinstance(rel, str) and rel and not (directory / rel).is_file()
+        ]
+        if missing_files:
+            raise RuntimeError(
+                f"[reference_prepare] prepared model directory {directory} is missing required file(s): "
+                f"{', '.join(missing_files)}"
+            )
         manifest.update(hf_id=str(directory), hf_revision="")
     work.mkdir(parents=True, exist_ok=True)
     path = work / "candidate-model.json"

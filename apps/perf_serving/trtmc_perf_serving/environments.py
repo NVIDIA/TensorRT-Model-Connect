@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import json
 import os
 import site
 import subprocess
@@ -22,6 +23,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 PIP_TIMEOUT_S = 7200  # native extensions (for example FlashAttention) build for a long time on aarch64
+PREPARED_FILES_MANIFEST = ".prepared-files.json"
 
 
 def _digest(requirements: Path | None, build_isolation: bool, prepare: Path | None = None,
@@ -65,45 +67,99 @@ def _run(command: list[str], log: Path, timeout: int) -> None:
         raise RuntimeError(f"{' '.join(command[:4])} failed (exit {code}); see {log}")
 
 
+def _resolve_env_inputs(
+    requirements: Path | None,
+    build_isolation: bool,
+    prepare: Path | None = None,
+    prepare_inputs: Sequence[Path] = (),
+) -> tuple[Path | None, Path | None, list[Path], str, str]:
+    if requirements is None and prepare is None:
+        raise RuntimeError("a reference environment needs requirements or a preparation script")
+    if prepare_inputs and prepare is None:
+        raise RuntimeError("preparation inputs need a preparation script")
+    resolved_inputs = [path.resolve() for path in prepare_inputs]
+    for path in resolved_inputs:
+        if not path.exists():
+            raise RuntimeError(f"preparation input not found: {path}")
+    resolved_req = requirements.resolve() if requirements is not None else None
+    if resolved_req is not None and not resolved_req.is_file():
+        raise RuntimeError(f"requirements file not found: {resolved_req}")
+    resolved_prep = prepare.resolve() if prepare is not None else None
+    if resolved_prep is not None and not resolved_prep.is_file():
+        raise RuntimeError(f"preparation script not found: {prepare}")
+    expected = _digest(resolved_req, build_isolation, resolved_prep, resolved_inputs)
+    if resolved_req is None:
+        name = resolved_prep.stem
+    else:
+        name = resolved_req.parent.name if resolved_req.name == "requirements.txt" else resolved_req.stem
+    return resolved_req, resolved_prep, resolved_inputs, expected, name
+
+
+def _is_valid_cached_env(
+    environment: Path,
+    expected: str,
+    *,
+    required_paths: Sequence[str] = (),
+) -> Path | None:
+    python, stamp, frozen = environment / "bin/python", environment / ".requirements.sha256", environment / ".freeze"
+    if not (python.is_file() and stamp.is_file() and stamp.read_text().strip() == expected and frozen.is_file()):
+        return None
+    try:
+        if (
+            not _broken_symlinks(environment / "trtmc-reference")
+            and not _missing_prepared_paths(environment, required_paths)
+            and _freeze(python) == frozen.read_text()
+        ):
+            return python
+    except (OSError, subprocess.SubprocessError):  # a broken interpreter: replaced like a changed one
+        return None
+    return None
+
+
+def find_cached_reference_python(
+    requirements: Path | None,
+    root: Path,
+    *,
+    build_isolation: bool = True,
+    prepare: Path | None = None,
+    prepare_inputs: Sequence[Path] = (),
+    required_paths: Sequence[str] = (),
+) -> Path | None:
+    """Return an existing validated cached reference interpreter without creating or modifying anything."""
+    _, _, _, expected, name = _resolve_env_inputs(requirements, build_isolation, prepare, prepare_inputs)
+    resolved_root = root.resolve()
+    if not resolved_root.is_dir():
+        return None
+    for attempt in itertools.count():
+        environment = resolved_root / (f"{name}-{expected[:12]}" + (f"-r{attempt}" if attempt else ""))
+        if not environment.exists() and not environment.is_symlink():
+            return None
+        found = _is_valid_cached_env(environment, expected, required_paths=required_paths)
+        if found is not None:
+            return found
+
+
 def reference_python(requirements: Path | None, root: Path, *, build_isolation: bool = True,
-                     prepare: Path | None = None, prepare_inputs: Sequence[Path] = ()) -> Path:
+                     prepare: Path | None = None, prepare_inputs: Sequence[Path] = (),
+                     required_paths: Sequence[str] = ()) -> Path:
     """The interpreter of the environment for ``requirements`` (created on first use); ``prepare`` runs once
     after the install, in the environment's directory (for example an upstream checkout). Without requirements
     the environment only holds what ``prepare`` writes (for example a prepared checkpoint). ``prepare_inputs``
     are the files and directories the script reads besides itself: a change to any of them prepares a fresh
     environment, as a change to the script does."""
-    if requirements is None and prepare is None:
-        raise RuntimeError("a reference environment needs requirements or a preparation script")
-    if prepare_inputs and prepare is None:
-        raise RuntimeError("preparation inputs need a preparation script")
-    prepare_inputs = [path.resolve() for path in prepare_inputs]
-    for path in prepare_inputs:
-        if not path.exists():
-            raise RuntimeError(f"preparation input not found: {path}")
-    if requirements is not None:
-        requirements = requirements.resolve()
-        if not requirements.is_file():
-            raise RuntimeError(f"requirements file not found: {requirements}")
-    if prepare is not None and not prepare.resolve().is_file():
-        raise RuntimeError(f"preparation script not found: {prepare}")
-    expected = _digest(requirements, build_isolation, prepare.resolve() if prepare else None, prepare_inputs)
-    if requirements is None:
-        name = prepare.stem
-    else:
-        name = requirements.parent.name if requirements.name == "requirements.txt" else requirements.stem
+    requirements, prepare, prepare_inputs, expected, name = _resolve_env_inputs(
+        requirements, build_isolation, prepare, prepare_inputs
+    )
     for attempt in itertools.count():
         environment = root.resolve() / (f"{name}-{expected[:12]}" + (f"-r{attempt}" if attempt else ""))
         python, stamp, frozen = environment / "bin/python", environment / ".requirements.sha256", environment / ".freeze"
-        if not environment.exists():
+        if not environment.exists() and not environment.is_symlink():
             break  # created here
-        if python.is_file() and stamp.is_file() and stamp.read_text().strip() == expected and frozen.is_file():
-            try:
-                if not _broken_symlinks(environment / "trtmc-reference") and _freeze(python) == frozen.read_text():
-                    return python
-            except (OSError, subprocess.SubprocessError):  # a broken interpreter: replaced like a changed one
-                pass
-        # Unfinished, changed since its creation, or without its freeze record: left as it is, and the next
-        # directory is created afresh.
+        found = _is_valid_cached_env(environment, expected, required_paths=required_paths)
+        if found is not None:
+            return found
+        # Unfinished, changed since its creation, missing prepared assets, or without its freeze record:
+        # left as it is, and the next directory is created afresh.
     environment.parent.mkdir(parents=True, exist_ok=True)
     log = environment.parent / f"{environment.name}.setup.log"
     def _run_phase(command: list[str], timeout: int, phase: str) -> None:
@@ -129,25 +185,129 @@ def reference_python(requirements: Path | None, root: Path, *, build_isolation: 
     if requirements is not None:
         _run_phase([*install, "-r", str(requirements)], PIP_TIMEOUT_S, "ref_env_install")
     if prepare is not None:
-        _run_phase([str(python), str(prepare.resolve()), str(environment)], PIP_TIMEOUT_S, "reference_prepare")
+        _run_phase([str(python), str(prepare), str(environment)], PIP_TIMEOUT_S, "reference_prepare")
+        prepared = _snapshot_prepared_files(environment)
+        (environment / PREPARED_FILES_MANIFEST).write_text(json.dumps(prepared, indent=2) + "\n")
+    missing = _missing_prepared_paths(environment, required_paths)
+    if missing:
+        raise RuntimeError(f"[reference_prepare] missing required prepared asset(s) after setup: {', '.join(missing)}")
     frozen.write_text(_freeze(python))
     stamp.write_text(expected + "\n")
     return python
 
 
+def _snapshot_prepared_files(environment: Path) -> list[str]:
+    ref_root = environment / "trtmc-reference"
+    if not ref_root.exists():
+        return []
+    recorded: list[str] = []
+    visited: set[tuple[int, int]] = set()
+    stack: list[Path] = [ref_root]
+    while stack:
+        current = stack.pop()
+        try:
+            st = current.stat()
+        except OSError:
+            continue
+        key = (st.st_dev, st.st_ino)
+        if key in visited:
+            continue
+        visited.add(key)
+        try:
+            with os.scandir(current) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            candidate = Path(entry.path)
+            if entry.is_symlink():
+                recorded.append(str(candidate.relative_to(environment)))
+                if candidate.is_dir():
+                    stack.append(candidate)
+            elif entry.is_dir(follow_symlinks=False):
+                stack.append(candidate)
+            else:
+                recorded.append(str(candidate.relative_to(environment)))
+    return sorted(set(recorded))
+
+
+def _missing_prepared_paths(environment: Path, required_paths: Sequence[str] = ()) -> list[str]:
+    missing: list[str] = []
+    env_root = environment.resolve()
+    manifest = environment / PREPARED_FILES_MANIFEST
+    if manifest.is_file():
+        try:
+            recorded = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            missing.append(PREPARED_FILES_MANIFEST)
+        else:
+            if isinstance(recorded, list):
+                for rel in recorded:
+                    if not isinstance(rel, str) or not rel:
+                        continue
+                    target = environment / rel
+                    if not target.exists():
+                        missing.append(rel)
+    for rel in required_paths:
+        if not rel:
+            continue
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            missing.append(rel)
+            continue
+        target = environment / rel_path
+        if not target.exists():
+            missing.append(rel)
+            continue
+        try:
+            if not target.is_symlink() and not target.resolve().is_relative_to(env_root):
+                missing.append(rel)
+                continue
+        except OSError:
+            missing.append(rel)
+            continue
+        if target.is_dir():
+            try:
+                if not any(target.iterdir()):
+                    missing.append(rel)
+            except OSError:
+                missing.append(rel)
+    return sorted(set(missing))
+
+
 def _broken_symlinks(root: Path) -> list[Path]:
-    """Return any dangling symlinks under a prepared reference asset tree (e.g. after external cache eviction)."""
+    """Return any dangling symlinks under a prepared reference asset tree (following directory symlinks safely)."""
     if root.is_symlink() and not root.exists():
         return [root]
     if not root.is_dir():
         return []
     broken: list[Path] = []
-    for current, dirs, files in os.walk(root, followlinks=False):
-        current_path = Path(current)
-        for name in (*dirs, *files):
-            candidate = current_path / name
-            if candidate.is_symlink() and not candidate.exists():
-                broken.append(candidate)
+    visited: set[tuple[int, int]] = set()
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            st = current.stat()
+        except OSError:
+            continue
+        key = (st.st_dev, st.st_ino)
+        if key in visited:
+            continue
+        visited.add(key)
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            candidate = Path(entry.path)
+            if entry.is_symlink():
+                if not candidate.exists():
+                    broken.append(candidate)
+                elif candidate.is_dir():
+                    stack.append(candidate)
+            elif entry.is_dir(follow_symlinks=False):
+                stack.append(candidate)
     return broken
 
 

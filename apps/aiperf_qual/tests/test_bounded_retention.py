@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import time
 
 import pytest
 
-from trtmc_aiperf_qual import campaign, retention
+from trtmc_aiperf_qual import bundles, campaign, retention
 from trtmc_aiperf_qual.config import ConfigError, Environment
 
 
@@ -666,3 +668,178 @@ def test_new_failure_ttl_uses_recorded_failure_time_not_old_file_mtime(tmp_path)
     expire_b = retention.prune_failed_bundles(bundles_root, [], ttl_seconds=3600, now=13700.0)
     assert expire_b["evicted"] == ["old-b"]
     assert not bfile.exists()
+
+
+def test_pr_t2_sol_relocated_symlinked_ref_env_protects_checkpoint_and_detects_broken(tmp_path):
+    """PR-T2 Sol P1-1: Directory symlinks under reference_env_root (relocated venvs) protect HF targets and cycle-check safely."""
+    from trtmc_perf_serving import environments
+
+    hub = tmp_path / "hub"
+    ckpt = hub / "models--nvidia--personaplex-7b-v1" / "snapshots" / "rev1"
+    ckpt.mkdir(parents=True)
+    weights = ckpt / "model.safetensors"
+    weights.write_bytes(b"W" * 4096)
+
+    # Relocated venv living outside reference_env_root, symlinked into reference_env_root, with a cycle symlink too.
+    real_venv = tmp_path / "relocated_venvs" / "personaplex-abc"
+    overlay = real_venv / "trtmc-reference" / "personaplex-model"
+    overlay.mkdir(parents=True)
+    (overlay / "model.safetensors").symlink_to(weights)
+    (overlay / "loop").symlink_to(real_venv)
+
+    ref_root = tmp_path / "ref_envs"
+    ref_root.mkdir()
+    (ref_root / "personaplex-abc").symlink_to(real_venv)
+
+    protected, errors = retention.scan_symlink_targets([ref_root])
+    assert errors == []
+    assert (hub / "models--nvidia--personaplex-7b-v1").resolve() in protected
+
+    res = retention.prune_failed_checkpoints(
+        hub,
+        ["nvidia/personaplex-7b-v1"],
+        budget_bytes=0,
+        protected_roots=[ref_root],
+    )
+    assert res["evicted"] == []
+    assert "nvidia/personaplex-7b-v1" in res["protected_skipped"]
+    assert weights.is_file()
+
+    # And _broken_symlinks also descends into directory symlinks safely (even with cycles).
+    assert environments._broken_symlinks(ref_root / "personaplex-abc" / "trtmc-reference") == []
+    weights.unlink()
+    broken = environments._broken_symlinks(ref_root / "personaplex-abc" / "trtmc-reference")
+    assert any(p.name == "model.safetensors" for p in broken)
+
+
+def test_pr_t2_sol_failed_attempt_never_evicts_preexisting_weights_in_unbundled_dir(tmp_path, monkeypatch):
+    """PR-T2 Sol P1-2: delete_built_unless_error + 0 budget never deletes pre-existing converted weights when build prep fails."""
+    bundles_root = tmp_path / "bundles"
+    bdir = bundles_root / "demo"
+    bdir.mkdir(parents=True)
+    preexisting_weights = bdir / "preexisting.safetensors"
+    preexisting_weights.write_bytes(b"P" * 4096)
+
+    env = Environment({
+        "repo": str(tmp_path),
+        "serve_python": sys.executable,
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(tmp_path / "hub"),
+        "retention": {
+            "bundle": "delete_built_unless_error",
+            "hf_cache": "retain",
+            "failed_bundle_budget_bytes": 0,
+        },
+    })
+    (tmp_path / "hub").mkdir()
+    model = {
+        "model": "demo",
+        "catalog_profile": "demo",
+        "family": "demo",
+        "task": "text_generation",
+        "operation": "generate",
+        "candidate": {"bundle": "demo/demo.bundle", "checkpoint": "org/demo", "precision": "fp16"},
+        "reference": {"backend": "reference", "precision": "fp16"},
+    }
+    monkeypatch.setattr(campaign, "reference_python", lambda e, m: sys.executable)
+    monkeypatch.setattr(campaign, "prefetch", lambda e, m: None)
+    monkeypatch.setattr(campaign, "warm_selections", lambda e, m: None)
+    monkeypatch.setattr(campaign, "run_key", lambda e, m: "key-preexisting")
+    monkeypatch.setattr(
+        bundles,
+        "ensure_bundle",
+        lambda e, m, o, p: {"status": "failed", "build_phase": "support_resolution", "reason": "prep failed", "preexisting": False},
+    )
+
+    out_root = tmp_path / "out"
+    recs = campaign.run_all(env, [model], out_root, prefetch_next=False, keep_order=True)
+    assert recs[0]["category"] == "build-failed"
+    assert recs[0]["bundle_built"] is False
+    assert preexisting_weights.is_file()
+
+    # Now if a second attempt creates a NEW partial file alongside the preexisting weights, only the new file is evicted.
+    new_partial = bdir / "partial.onnx"
+
+    def _fail_after_writing_partial(e, m, o, p):
+        new_partial.write_bytes(b"N" * 4096)
+        return {"status": "failed", "build_phase": "engine_build", "reason": "oom", "preexisting": False}
+
+    monkeypatch.setattr(bundles, "ensure_bundle", _fail_after_writing_partial)
+    recs2 = campaign.run_all(env, [model], tmp_path / "out2", prefetch_next=False, keep_order=True)
+    assert recs2[0]["bundle_built"] is True
+    assert not new_partial.exists()
+    assert preexisting_weights.is_file()
+
+
+def test_pr_t2_sol_resume_restores_failure_age_and_bundle_ownership_when_bounds_enabled_later(tmp_path, monkeypatch):
+    """PR-T2 Sol P1-3: Fail with retention disabled, then enable TTL + bundle budget and resume:
+    checkpoint keeps failure age (not old file mtime), and failed bundle IS evicted."""
+    hub = tmp_path / "hub"
+    ckpt = hub / "models--org--aged" / "weights.bin"
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_bytes(b"C" * 4096)
+    old_ts = time.time() - 7 * 86400  # 7 days old on disk
+    os.utime(ckpt, (old_ts, old_ts))
+    os.utime(ckpt.parent, (old_ts, old_ts))
+
+    bundles_root = tmp_path / "bundles"
+    bdir = bundles_root / "aged"
+    bdir.mkdir(parents=True)
+
+    model = {
+        "model": "aged",
+        "catalog_profile": "aged",
+        "family": "demo",
+        "task": "text_generation",
+        "operation": "generate",
+        "candidate": {"bundle": "aged/aged.bundle", "checkpoint": "org/aged", "precision": "fp16"},
+        "reference": {"backend": "reference", "precision": "fp16"},
+    }
+    monkeypatch.setattr(campaign, "reference_python", lambda e, m: sys.executable)
+    monkeypatch.setattr(campaign, "prefetch", lambda e, m: None)
+    monkeypatch.setattr(campaign, "warm_selections", lambda e, m: None)
+    monkeypatch.setattr(campaign, "run_key", lambda e, m: "key-resume-age")
+
+    def _build_and_fail(e, m, o, p):
+        (bdir / "aged.bundle").write_bytes(b"B" * 4096)
+        return {"status": "failed", "build_phase": "engine_build", "reason": "build failed", "preexisting": False}
+
+    monkeypatch.setattr(bundles, "ensure_bundle", _build_and_fail)
+
+    out_root = tmp_path / "out"
+    # Run 1: retention completely disabled -> no ledgers written yet, failure happens NOW.
+    env_disabled = Environment({
+        "repo": str(tmp_path),
+        "serve_python": sys.executable,
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(hub),
+        "retention": {"bundle": "retain", "hf_cache": "retain"},
+    })
+    recs1 = campaign.run_all(env_disabled, [model], out_root, prefetch_next=False, keep_order=True)
+    assert recs1[0]["category"] == "build-failed"
+    assert (bdir / "aged.bundle").is_file()
+    assert ckpt.is_file()
+
+    # Run 2: enable 24h HF TTL + 0-byte bundle budget and resume the same out_root.
+    env_bounded = Environment({
+        "repo": str(tmp_path),
+        "serve_python": sys.executable,
+        "bundle_root": str(bundles_root),
+        "hf_hub_cache": str(hub),
+        "retention": {
+            "bundle": "delete_built_unless_error",
+            "hf_cache": "delete_unused",
+            "failed_bundle_budget_bytes": 0,
+            "failed_hf_ttl_seconds": 86400,
+        },
+    })
+    recs2 = campaign.run_all(env_bounded, [model], out_root, prefetch_next=False, keep_order=True)
+    assert recs2[0]["status"] == "skipped"
+    assert recs2[0]["category"] == "build-failed"
+    # Failed bundle MUST be reclaimed on resume!
+    assert not (bdir / "aged.bundle").exists()
+    # Checkpoint failed seconds ago (even though file mtime is 7 days old), so 24h TTL MUST NOT evict it!
+    assert ckpt.is_file()
+    ledger = retention._read_failure_ledger(hub, retention.FAILED_CHECKPOINTS_LEDGER)
+    assert "org/aged" in ledger
+    assert abs(time.time() - float(ledger["org/aged"]["failed_at"])) < 60.0

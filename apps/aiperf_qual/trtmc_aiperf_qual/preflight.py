@@ -223,6 +223,26 @@ if needs_generic_check:
         except Exception as error:
             _fail("auto_config", error)
 
+    def _verify_chat_template(key, renderer, *, vision=False):
+        tpl = getattr(renderer, "chat_template", None)
+        if not tpl:
+            _fail(key, ValueError("chat_template is not configured"))
+            return
+        if callable(getattr(renderer, "apply_chat_template", None)):
+            sample = (
+                [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Describe."}]}]
+                if vision
+                else [{"role": "user", "content": "Hello"}]
+            )
+            try:
+                rendered = renderer.apply_chat_template(sample, tokenize=False, add_generation_prompt=True)
+                if not isinstance(rendered, str) or not rendered.strip():
+                    raise ValueError("apply_chat_template returned empty output")
+            except Exception as error:
+                _fail(key, error)
+                return
+        result["checks"][key] = "ok"
+
     if operation == "generate":
         if cfg is not None and hasattr(cfg, "vision_config"):
             try:
@@ -237,16 +257,11 @@ if needs_generic_check:
                     if require_text_chat_template:
                         # Text-only chat on a VLM calls self.tokenizer.apply_chat_template directly;
                         # processor.chat_template alone does not satisfy tokenizer chat rendering.
-                        if getattr(tok, "chat_template", None):
-                            result["checks"]["chat_template"] = "ok"
-                        else:
-                            _fail("chat_template", ValueError("tokenizer has no chat_template configured for text chat"))
+                        _verify_chat_template("chat_template", tok, vision=False)
                     if require_vision_chat_template:
                         vkey = "vision_chat_template" if require_text_chat_template else "chat_template"
-                        if getattr(proc, "chat_template", None) or getattr(tok, "chat_template", None):
-                            result["checks"][vkey] = "ok"
-                        else:
-                            _fail(vkey, ValueError("processor/tokenizer has no chat_template configured"))
+                        v_renderer = proc if getattr(proc, "chat_template", None) else tok
+                        _verify_chat_template(vkey, v_renderer, vision=True)
             except Exception as error:
                 _fail("processor", error)
         else:
@@ -255,22 +270,23 @@ if needs_generic_check:
                 tok = AutoTokenizer.from_pretrained(ref_model, **kwargs)
                 result["checks"]["tokenizer"] = f"ok ({type(tok).__name__})"
                 if require_text_chat_template or require_vision_chat_template:
-                    if getattr(tok, "chat_template", None):
-                        result["checks"]["chat_template"] = "ok"
-                    else:
-                        _fail("chat_template", ValueError("tokenizer has no chat_template configured"))
+                    _verify_chat_template("chat_template", tok, vision=False)
             except Exception as error:
                 _fail("tokenizer", error)
-    elif operation in ("translate", "encode", "embed", "rerank"):
+    elif operation == "rerank":
+        try:
+            from transformers import AutoProcessor
+            proc = AutoProcessor.from_pretrained(ref_model, **kwargs, **processor_kwargs)
+            result["checks"]["processor"] = f"ok ({type(proc).__name__})"
+        except Exception as error:
+            _fail("processor", error)
+    elif operation in ("translate", "encode", "embed"):
         try:
             from transformers import AutoTokenizer
             tok = AutoTokenizer.from_pretrained(ref_model, **kwargs)
             result["checks"]["tokenizer"] = f"ok ({type(tok).__name__})"
             if require_text_chat_template or require_vision_chat_template:
-                if getattr(tok, "chat_template", None):
-                    result["checks"]["chat_template"] = "ok"
-                else:
-                    _fail("chat_template", ValueError("tokenizer has no chat_template configured"))
+                _verify_chat_template("chat_template", tok, vision=False)
         except Exception as error:
             _fail("tokenizer", error)
     elif operation == "segment_prompted":
@@ -307,10 +323,18 @@ if require_text_chat_template and candidate_model and (
     try:
         from transformers import AutoTokenizer
         ctok = AutoTokenizer.from_pretrained(candidate_model, **cand_kwargs)
-        if getattr(ctok, "chat_template", None):
-            result["checks"][cand_key] = "ok"
-        else:
+        if not getattr(ctok, "chat_template", None):
             _fail(cand_key, ValueError("candidate tokenizer has no chat_template configured"))
+        elif callable(getattr(ctok, "apply_chat_template", None)):
+            rendered = ctok.apply_chat_template(
+                [{"role": "user", "content": "Hello"}], tokenize=False, add_generation_prompt=True
+            )
+            if not isinstance(rendered, str) or not rendered.strip():
+                _fail(cand_key, ValueError("candidate apply_chat_template returned empty output"))
+            else:
+                result["checks"][cand_key] = "ok"
+        else:
+            result["checks"][cand_key] = "ok"
     except Exception as error:
         _fail(cand_key, error)
 
@@ -345,23 +369,57 @@ def check_family_dso(environment: Environment, model: Mapping[str, Any]) -> dict
     return {"status": "pass", "expected": expected, "missing": []}
 
 
+def _catalog_manifest_testcase(model: Mapping[str, Any]) -> dict[str, Any]:
+    """Read the first testcase from ``candidate.manifest`` when available so catalog-inherited request flags
+    (such as ``use_chat_template: true`` on ``gemma-3-1b.json``) are visible to preflight."""
+    manifest_raw = (model.get("candidate") or {}).get("manifest")
+    if not isinstance(manifest_raw, (str, Path)) or not str(manifest_raw):
+        return {}
+    manifest_path = Path(str(manifest_raw))
+    if not manifest_path.is_file():
+        return {}
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    testcases = data.get("testcases") if isinstance(data, Mapping) else None
+    if isinstance(testcases, list) and testcases and isinstance(testcases[0], Mapping):
+        return dict(testcases[0])
+    return {}
+
+
+def _uses_catalog_request(suite_def: Mapping[str, Any]) -> bool:
+    source = suite_def.get("source")
+    return bool(
+        suite_def.get("base_profile")
+        or (isinstance(source, Mapping) and source.get("kind") == "catalog_testcase")
+    )
+
+
 def _chat_template_requirements(model: Mapping[str, Any]) -> tuple[bool, bool]:
     """Return ``(require_text_chat_template, require_vision_chat_template)`` from all resolved requests."""
     text = False
     vision = False
     operation = str(model.get("operation") or "")
-    catalog_request = model.get("catalog_request")
-    if isinstance(catalog_request, Mapping):
-        if catalog_request.get("image_path"):
-            if operation == "generate" or catalog_request.get("use_chat_template"):
+    manifest_tc = _catalog_manifest_testcase(model)
+    catalog_override = model.get("catalog_request")
+    effective_catalog = {
+        **manifest_tc,
+        **(dict(catalog_override) if isinstance(catalog_override, Mapping) else {}),
+    }
+    if isinstance(catalog_override, Mapping):
+        if effective_catalog.get("image_path"):
+            if operation == "generate" or effective_catalog.get("use_chat_template"):
                 vision = True
-        elif "messages" in catalog_request or catalog_request.get("use_chat_template"):
+        elif "messages" in effective_catalog or effective_catalog.get("use_chat_template"):
             text = True
     for item in model.get("absolute") or ():
         if not isinstance(item, Mapping):
             continue
         suite_def = item.get("suite_definition") if isinstance(item.get("suite_definition"), Mapping) else {}
-        suite_req = suite_def.get("request") if isinstance(suite_def.get("request"), Mapping) else {}
+        suite_req = dict(suite_def.get("request") or {}) if isinstance(suite_def.get("request"), Mapping) else {}
+        if _uses_catalog_request(suite_def):
+            suite_req = {**effective_catalog, **suite_req}
         fields = suite_def.get("fields") if isinstance(suite_def.get("fields"), Mapping) else {}
         has_image = bool(suite_req.get("image_path") or "image" in fields or "images" in fields)
         effective_chat = item.get("use_chat_template") if "use_chat_template" in item else suite_req.get("use_chat_template")
@@ -375,7 +433,9 @@ def _chat_template_requirements(model: Mapping[str, Any]) -> tuple[bool, bool]:
     perf = model.get("performance")
     perf_suite = perf.get("suite") if isinstance(perf, Mapping) else None
     if isinstance(perf_suite, Mapping):
-        perf_req = perf_suite.get("request") if isinstance(perf_suite.get("request"), Mapping) else {}
+        perf_req = dict(perf_suite.get("request") or {}) if isinstance(perf_suite.get("request"), Mapping) else {}
+        if _uses_catalog_request(perf_suite):
+            perf_req = {**effective_catalog, **perf_req}
         perf_fields = perf_suite.get("fields") if isinstance(perf_suite.get("fields"), Mapping) else {}
         has_image = bool(perf_req.get("image_path") or "image" in perf_fields or "images" in perf_fields)
         if perf_req.get("use_chat_template") or "messages" in perf_req:
@@ -383,10 +443,21 @@ def _chat_template_requirements(model: Mapping[str, Any]) -> tuple[bool, bool]:
                 vision = True
             else:
                 text = True
+        elif has_image and perf_req.get("use_chat_template") is not False and operation == "generate":
+            vision = True
+    elif manifest_tc and not (model.get("absolute") or model.get("supplementary")):
+        if effective_catalog.get("image_path"):
+            if operation == "generate" or effective_catalog.get("use_chat_template"):
+                vision = True
+        elif "messages" in effective_catalog or effective_catalog.get("use_chat_template"):
+            text = True
     for item in model.get("supplementary") or ():
         if not isinstance(item, Mapping):
             continue
-        req = item.get("request") if isinstance(item.get("request"), Mapping) else {}
+        req = dict(item.get("request") or {}) if isinstance(item.get("request"), Mapping) else {}
+        if item.get("suite_definition") and isinstance(item.get("suite_definition"), Mapping):
+            if _uses_catalog_request(item["suite_definition"]):
+                req = {**effective_catalog, **req}
         if req.get("use_chat_template") or "messages" in req:
             if req.get("image_path"):
                 vision = True
@@ -400,6 +471,87 @@ def _uses_chat_template(model: Mapping[str, Any]) -> bool:
     return text or vision
 
 
+def _check_prepared_paths(env_root: Path, model: Mapping[str, Any]) -> tuple[dict[str, str], list[str]]:
+    """Validate both candidate and reference prepared model directories and declared required assets."""
+    from .services import _required_prepared_paths
+
+    checks: dict[str, str] = {}
+    errors: list[str] = []
+    candidate = model.get("candidate") or {}
+    reference = model.get("reference") or {}
+
+    def _has_broken_symlinks(root: Path) -> list[Path]:
+        broken: list[Path] = []
+        visited: set[tuple[int, int]] = set()
+        stack: list[Path] = [root]
+        while stack:
+            current = stack.pop()
+            try:
+                st = current.stat()
+            except OSError:
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in visited:
+                continue
+            visited.add(key)
+            try:
+                with os.scandir(current) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for entry in entries:
+                p = Path(entry.path)
+                if entry.is_symlink():
+                    if not p.exists():
+                        broken.append(p)
+                    elif p.is_dir():
+                        stack.append(p)
+                elif entry.is_dir(follow_symlinks=False):
+                    stack.append(p)
+        return broken
+
+    for label, section in (("candidate_model_directory", candidate), ("model_directory", reference)):
+        rel = section.get("model_directory")
+        if not rel:
+            continue
+        prepared_dir = (env_root / str(rel)).resolve()
+        if not prepared_dir.is_dir():
+            msg = f"prepared {label} is missing: {prepared_dir}"
+            checks[label] = f"fail: {msg}"
+            errors.append(msg)
+            continue
+        try:
+            entries = list(prepared_dir.iterdir())
+        except OSError as error:
+            msg = f"prepared {label} is unreadable ({prepared_dir}): {error}"
+            checks[label] = f"fail: {msg}"
+            errors.append(msg)
+            continue
+        if not entries:
+            msg = f"prepared {label} is empty: {prepared_dir}"
+            checks[label] = f"fail: {msg}"
+            errors.append(msg)
+            continue
+        broken = _has_broken_symlinks(prepared_dir)
+        if broken:
+            msg = f"prepared {label} has dangling symlink(s): {', '.join(str(p) for p in broken[:3])}"
+            checks[label] = f"fail: {msg}"
+            errors.append(msg)
+            continue
+        checks[label] = f"ok ({prepared_dir})"
+
+    missing_assets: list[str] = []
+    for rel in _required_prepared_paths(model):
+        target = env_root / rel
+        if not target.exists():
+            missing_assets.append(rel)
+    if missing_assets:
+        msg = f"missing required prepared asset(s) in {env_root}: {', '.join(missing_assets)}"
+        checks["prepared_assets"] = f"fail: {msg}"
+        errors.append(msg)
+    return checks, errors
+
+
 def check_reference_env_compat(
     environment: Environment,
     model: Mapping[str, Any],
@@ -411,7 +563,7 @@ def check_reference_env_compat(
     """Probe AutoConfig/tokenizer/processor/chat_template and family reference adapter/inputs imports
     inside the model's actual reference Python interpreter."""
     from . import bundles
-    from .services import _serve_env, reference_python
+    from .services import _serve_env, cached_reference_python, reference_python
 
     reference = model.get("reference") or {}
     needs_ref_env = bool(reference.get("requirements") or reference.get("prepare"))
@@ -420,30 +572,36 @@ def check_reference_env_compat(
     if interpreter is None:
         if needs_ref_env:
             if not prepare_env:
-                return {
-                    "status": "blocked",
-                    "phase": "ref_env_install",
-                    "interpreter": None,
-                    "interpreter_kind": "unprepared_ref_env",
-                    "checks": {},
-                    "errors": [
-                        "model declares reference requirements/prepare but ref-env was not prepared "
-                        "(pass prepare_env=True / --prepare-env to validate inside the actual ref-env)"
-                    ],
-                }
-            try:
-                interpreter = reference_python(environment, model)
-                interpreter_kind = "ref_env"
-            except Exception as error:  # noqa: BLE001
-                msg = f"{type(error).__name__}: {error}"[:400]
-                return {
-                    "status": "fail",
-                    "phase": bundles.classify_build_phase(msg, default="ref_env_install"),
-                    "interpreter": None,
-                    "interpreter_kind": "ref_env",
-                    "checks": {},
-                    "errors": [msg],
-                }
+                cached = cached_reference_python(environment, model)
+                if cached:
+                    interpreter = cached
+                    interpreter_kind = "cached_ref_env"
+                else:
+                    return {
+                        "status": "blocked",
+                        "phase": "ref_env_install",
+                        "interpreter": None,
+                        "interpreter_kind": "unprepared_ref_env",
+                        "checks": {},
+                        "errors": [
+                            "model declares reference requirements/prepare and no valid cached ref-env exists "
+                            "(pass prepare_env=True / --prepare-env to create and validate the ref-env)"
+                        ],
+                    }
+            else:
+                try:
+                    interpreter = reference_python(environment, model)
+                    interpreter_kind = "ref_env"
+                except Exception as error:  # noqa: BLE001
+                    msg = f"{type(error).__name__}: {error}"[:400]
+                    return {
+                        "status": "fail",
+                        "phase": bundles.classify_build_phase(msg, default="ref_env_install"),
+                        "interpreter": None,
+                        "interpreter_kind": "ref_env",
+                        "checks": {},
+                        "errors": [msg],
+                    }
         else:
             interpreter = str(environment.values.get("serve_python") or "")
             if not interpreter or not Path(interpreter).is_file():
@@ -464,21 +622,24 @@ def check_reference_env_compat(
     inputs_candidate = (repo / "families" / family / "reference" / "inputs.py") if (repo and family) else None
     inputs_path = str(inputs_candidate) if (inputs_candidate and inputs_candidate.is_file()) else None
 
+    env_root = Path(str(interpreter)).parent.parent
+    prepared_checks, prepared_errors = _check_prepared_paths(env_root, model)
+    if prepared_errors:
+        return {
+            "status": "fail",
+            "phase": "reference_prepare",
+            "interpreter": str(interpreter),
+            "interpreter_kind": interpreter_kind,
+            "checks": prepared_checks,
+            "errors": prepared_errors,
+        }
+
     candidate = model.get("candidate") or {}
     candidate_checkpoint = candidate.get("checkpoint")
     candidate_revision = candidate.get("revision")
     ref_model_dir = reference.get("model_directory")
     if ref_model_dir:
-        prepared_dir = (Path(str(interpreter)).parent.parent / str(ref_model_dir)).resolve()
-        if not prepared_dir.is_dir():
-            return {
-                "status": "fail",
-                "phase": "reference_prepare",
-                "interpreter": str(interpreter),
-                "interpreter_kind": interpreter_kind,
-                "checks": {"model_directory": f"fail: missing {prepared_dir}"},
-                "errors": [f"prepared reference model_directory is missing: {prepared_dir}"],
-            }
+        prepared_dir = (env_root / str(ref_model_dir)).resolve()
         ref_model: str | None = str(prepared_dir)
         ref_revision: str | None = None
     elif reference.get("model"):
@@ -541,6 +702,7 @@ def check_reference_env_compat(
     if isinstance(parsed, dict) and parsed.get("status") in ("pass", "fail"):
         return {
             **parsed,
+            "checks": {**prepared_checks, **dict(parsed.get("checks") or {})},
             "interpreter": str(interpreter),
             "interpreter_kind": interpreter_kind,
         }

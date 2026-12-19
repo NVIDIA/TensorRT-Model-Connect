@@ -624,3 +624,203 @@ def test_preflight_cli_emits_explicit_exclusion_record_and_nonzero_exit(tmp_path
     assert payload["profile"] == "mpt-tiny-random-fp32"
     assert payload["status"] == "excluded"
     assert payload["category"] == "excluded"
+
+
+def test_pr_t2_sol_personaplex_missing_candidate_overlay_fails_preflight_and_env_reuse_and_descriptor(tmp_path):
+    """PR-T2 Sol P1-4: Missing candidate.model_directory or required overlay files fail preflight, env reuse, and descriptor."""
+    from trtmc_perf_serving import environments
+
+    env_dir = tmp_path / "venv"
+    py = env_dir / "bin" / "python"
+    py.parent.mkdir(parents=True)
+    py.symlink_to(sys.executable)
+
+    manifest = tmp_path / "personaplex-7b.json"
+    manifest.write_text(json.dumps({"name": "personaplex-7b", "hf_id": "nvidia/personaplex-7b-v1", "testcases": []}))
+
+    model = {
+        "model": "personaplex-7b",
+        "catalog_profile": "personaplex-7b",
+        "family": "personaplex",
+        "task": "speech_to_speech",
+        "operation": "generate_audio",
+        "candidate": {
+            "manifest": str(manifest),
+            "model_directory": "trtmc-reference/personaplex-model",
+            "required_files": ["config.json", "system_prompt.npz", "NATM1.pt"],
+        },
+        "reference": {
+            "backend": "unsupported",
+            "options": {
+                "system_prompt": "trtmc-reference/personaplex-model/system_prompt.npz",
+                "voice_prompt": "trtmc-reference/personaplex-model/NATM1.pt",
+            },
+        },
+    }
+    env = Environment({"repo": str(tmp_path), "serve_python": sys.executable})
+
+    # Missing overlay directory -> preflight MUST fail with phase=reference_prepare (not pass!).
+    res = preflight.check_reference_env_compat(env, model, python=str(py))
+    assert res["status"] == "fail"
+    assert res["phase"] == "reference_prepare"
+    assert "candidate_model_directory" in res["checks"]
+
+    # Partial overlay missing system_prompt.npz -> preflight, descriptor, and cached env validation all reject it.
+    overlay = env_dir / "trtmc-reference" / "personaplex-model"
+    overlay.mkdir(parents=True)
+    (overlay / "config.json").write_text("{}\n")
+    (overlay / "NATM1.pt").write_bytes(b"v")
+    res_partial = preflight.check_reference_env_compat(env, model, python=str(py))
+    assert res_partial["status"] == "fail"
+    assert res_partial["phase"] == "reference_prepare"
+    assert "system_prompt.npz" in " ".join(res_partial["errors"])
+
+    with pytest.raises(RuntimeError, match=r"\[reference_prepare\].*system_prompt\.npz"):
+        bundles._descriptor(model, tmp_path / "work", str(py))
+
+    assert environments._missing_prepared_paths(env_dir, ["trtmc-reference/personaplex-model/system_prompt.npz"]) == [
+        "trtmc-reference/personaplex-model/system_prompt.npz"
+    ]
+
+    # Once all required files exist -> preflight and descriptor both succeed.
+    (overlay / "system_prompt.npz").write_bytes(b"p")
+    res_ok = preflight.check_reference_env_compat(env, model, python=str(py))
+    assert res_ok["status"] == "pass"
+    assert res_ok["checks"]["candidate_model_directory"].startswith("ok ")
+    desc = bundles._descriptor(model, tmp_path / "work2", str(py))
+    assert desc is not None and desc.is_file()
+
+
+def test_pr_t2_sol_default_preflight_reuses_valid_cached_ref_env_without_prepare_env(tmp_path, monkeypatch):
+    """PR-T2 Sol P2-5: Default preflight (prepare_env=False) reuses a valid cached ref-env instead of returning blocked."""
+    from trtmc_aiperf_qual import services
+
+    env = Environment({
+        "repo": str(tmp_path),
+        "serve_python": sys.executable,
+        "reference_env_root": str(tmp_path / "ref_envs"),
+    })
+    (tmp_path / "ref_envs").mkdir()
+    model = {
+        "model": "cached-model",
+        "catalog_profile": "cached-model",
+        "family": "custom",
+        "task": "text_generation",
+        "operation": "generate",
+        "candidate": {"checkpoint": None},
+        "reference": {"backend": "unsupported", "requirements": "families/custom/requirements.txt"},
+    }
+    monkeypatch.setattr(services, "cached_reference_python", lambda e, m: sys.executable)
+    res = preflight.check_reference_env_compat(env, model, prepare_env=False)
+    assert res["status"] == "pass"
+    assert res["interpreter"] == sys.executable
+    assert res["interpreter_kind"] == "cached_ref_env"
+
+
+def test_pr_t2_sol_reranker_probes_autoprocessor_and_gemma_catalog_chat_template_renders(tmp_path):
+    """PR-T2 Sol P2-6 & P2-7: Reranker probes AutoProcessor (matching serving) and catalog testcase chat_template is enforced & rendered."""
+    fake_pkg = tmp_path / "fake_site"
+    tf_dir = fake_pkg / "transformers"
+    tf_dir.mkdir(parents=True)
+    (tf_dir / "__init__.py").write_text(
+        """
+class AutoConfig:
+    @staticmethod
+    def from_pretrained(model, **kwargs):
+        class Cfg:
+            model_type = "demo"
+        return Cfg()
+
+class AutoProcessor:
+    @staticmethod
+    def from_pretrained(model, **kwargs):
+        if "broken-rerank" in str(model):
+            raise RuntimeError("AutoProcessor failed for reranker")
+        return object()
+
+class AutoTokenizer:
+    @staticmethod
+    def from_pretrained(model, **kwargs):
+        class Tok:
+            chat_template = None if "no-template" in str(model) else "{{ messages }}"
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                if "bad-render" in str(model):
+                    raise ValueError("broken jinja template")
+                return "User: " + str(messages[0]["content"])
+        return Tok()
+"""
+    )
+
+    env = Environment({
+        "repo": str(tmp_path),
+        "serve_python": sys.executable,
+        "serve_env": {"PYTHONPATH": str(fake_pkg)},
+    })
+    # P2-6: Reranker with working AutoTokenizer but broken AutoProcessor MUST fail preflight.
+    rerank_model = {
+        "model": "nemotron-rerank-vl-1b-v2",
+        "catalog_profile": "nemotron-rerank-vl-1b-v2",
+        "family": "rerank",
+        "task": "reranking",
+        "operation": "rerank",
+        "candidate": {"checkpoint": "nvidia/broken-rerank"},
+        "reference": {"backend": "reference", "model": "nvidia/broken-rerank"},
+    }
+    rr = preflight.check_reference_env_compat(env, rerank_model, python=sys.executable)
+    assert rr["status"] == "fail"
+    assert "processor" in rr["checks"]
+    assert "AutoProcessor failed" in rr["checks"]["processor"]
+
+    # P2-7: Gemma-3-1B manifest testcase sets use_chat_template: true; perf suite references catalog_testcase.
+    gemma_manifest = tmp_path / "gemma-3-1b.json"
+    gemma_manifest.write_text(json.dumps({
+        "name": "gemma-3-1b",
+        "hf_id": "google/gemma-no-template",
+        "testcases": [{"name": "gemma-3-1b", "prompt": "Hi", "use_chat_template": True}],
+    }))
+    gemma_model = {
+        "model": "gemma-3-1b",
+        "catalog_profile": "gemma-3-1b",
+        "family": "gemma",
+        "task": "text_continuation",
+        "operation": "generate",
+        "candidate": {"checkpoint": "google/gemma-no-template", "manifest": str(gemma_manifest)},
+        "reference": {"backend": "reference", "model": "google/gemma-no-template"},
+        "performance": {
+            "suite": {"suite": "gemma-3-1b-catalog", "source": {"kind": "catalog_testcase", "profile": "gemma-3-1b"}}
+        },
+    }
+    assert preflight._chat_template_requirements(gemma_model) == (True, False)
+    gr = preflight.check_reference_env_compat(env, gemma_model, python=sys.executable)
+    assert gr["status"] == "fail"
+    assert "chat_template" in gr["checks"]
+
+    # Broken Jinja template render MUST also fail even when chat_template attribute is truthy.
+    gemma_bad_render = {
+        **gemma_model,
+        "candidate": {"checkpoint": "google/gemma-bad-render", "manifest": str(gemma_manifest)},
+        "reference": {"backend": "reference", "model": "google/gemma-bad-render"},
+    }
+    gr_bad = preflight.check_reference_env_compat(env, gemma_bad_render, python=sys.executable)
+    assert gr_bad["status"] == "fail"
+    assert "broken jinja template" in gr_bad["checks"]["chat_template"]
+
+
+def test_pr_t2_sol_explicit_asset_fetch_and_support_resolution_markers_override_log_heuristics():
+    """PR-T2 Sol P2-8: Explicit [asset_fetch] and [support_resolution] markers from builder/model_support win over log noise."""
+    noisy_log = "checking libtrtmc_model_demo.so before download\n"
+    assert bundles.classify_build_phase(
+        "[asset_fetch] cannot download external file tokenizer.json from https://example.com: timed out",
+        noisy_log,
+    ) == "asset_fetch"
+    assert bundles.classify_build_phase(
+        "[support_resolution] family 'wrong' does not support this model; omit --family to discover compatible families",
+        noisy_log,
+    ) == "support_resolution"
+    # Even without brackets, both failure patterns map cleanly instead of falling back to engine_build.
+    assert bundles.classify_build_phase(
+        "cannot download external file tokenizer.json from https://example.com: boom"
+    ) == "asset_fetch"
+    assert bundles.classify_build_phase(
+        "family 'wrong' does not support this model; omit --family to discover compatible families"
+    ) == "support_resolution"
