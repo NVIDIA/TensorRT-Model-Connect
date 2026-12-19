@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from .config import MEL_BINS, SAMPLE_RATE, check_values, checkpoint_config, read_json, required_weights
+from .quantization import FORMATS, quantize_speech_to_text, reject_quantized_checkpoint
 
 
 def _load_weights(root, config):
@@ -123,11 +124,17 @@ def build(request, writer):
     ):
         if value != default:
             raise ValueError(f"Speech2Text does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise ValueError("Speech2Text does not support quantization")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise NotImplementedError(
+            f"Speech2Text quantization must be one of {('none', *FORMATS)}, got {quantization!r}"
+        )
 
     root = Path(request.model_dir)
-    config = checkpoint_config(read_json(root / "config.json"))
+    raw_config = read_json(root / "config.json")
+    if quantization is not None:
+        reject_quantized_checkpoint(raw_config, root)
+    config = checkpoint_config(raw_config)
     generation = _generation(root)
     _preprocessor(root)
     capacity = request.max_sequence_length
@@ -137,11 +144,14 @@ def build(request, writer):
         raise ValueError("Speech2Text generation capacity must be in [1, 1024]")
     pieces = _token_pieces(root, config["vocab_size"])
     weights = _load_weights(root, config)
+    quant_ctx = None
+    if quantization is not None:
+        quant_ctx = quantize_speech_to_text(config, weights, quantization)
 
     from .graph import compile_engine
 
     writer.set_header(family="speech_to_text", task=request.task, backend=request.backend)
     for component in ("encoder", "decoder"):
-        plan = compile_engine(config, weights, capacity, component, request.verbose)
+        plan = compile_engine(config, weights, capacity, component, request.verbose, quant_ctx)
         writer.add_bytes(component + ".plan", plan)
     writer.add_json("runtime.json", {"version": 1, "max_new_tokens": capacity, "pieces": pieces})

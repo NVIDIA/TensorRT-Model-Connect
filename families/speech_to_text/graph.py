@@ -8,8 +8,9 @@ from .config import ENCODER_FRAMES, MAX_FRAMES, MEL_BINS, positions
 
 
 class Graph:
-    def __init__(self, network, config, weights, capacity):
+    def __init__(self, network, config, weights, capacity, quant_ctx=None):
         self.net = network
+        self.quant_ctx = quant_ctx
         self.config = config
         self.weights = list(weights.values())
         self.tensors = weights
@@ -46,7 +47,11 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, tensor, prefix):
-        value = self.matmul(tensor, self.constant(self.tensors[prefix + ".weight"]), transpose=True)
+        if self.quant_ctx is not None and self.quant_ctx.should_quantize(prefix):
+            value = self.quant_ctx.linear(trt, self.net, tensor, prefix)
+        else:
+            weight = self.constant(self.tensors[prefix + ".weight"])
+            value = self.matmul(tensor, weight, transpose=True)
         bias = self.tensors.get(prefix + ".bias")
         return self.binary(value, self.constant(bias[None, :])) if bias is not None else value
 
@@ -189,7 +194,7 @@ class Graph:
         self.emit(self.linear(self.norm(tensor, "model.decoder.layer_norm"), "lm_head"), "logits")
 
 
-def compile_engine(config, weights, capacity, component, verbose):
+def compile_engine(config, weights, capacity, component, verbose, quant_ctx=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -197,7 +202,9 @@ def compile_engine(config, weights, capacity, component, verbose):
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 30)
-    graph = Graph(network, config, weights, capacity)
+    if quant_ctx is not None:
+        quant_ctx.configure_build(trt, options)
+    graph = Graph(network, config, weights, capacity, quant_ctx)
     getattr(graph, component)()
     plan = builder.build_serialized_network(network, options)
     if plan is None:
