@@ -124,8 +124,18 @@ def run_key(environment: Environment, model: Mapping[str, Any]) -> str:
         except Exception:  # noqa: BLE001 - the run itself reports the environment failure
             pythons.add("reference-environment-unavailable")
     dependencies = {python: dependencies_digest(python) for python in sorted(pythons) if python and Path(python).exists()}
+    uses_compile = (reference.get("mode") == "compile"
+                    or "compile" in ((model.get("performance") or {}).get("reference_modes") or ()))
+    extra = {}
+    if uses_compile:
+        from . import absolute
+
+        extra["compile_budgets"] = {
+            "probe_timeout_s": absolute.compile_probe_budget(environment, model),
+            "request_timeout_s": absolute.compile_request_timeout(environment, model),
+        }
     text = json.dumps({"model": model, "harness": harness_digest(), "code": code_digests(environment, model), "mode": mode,
-                       "dependencies": dependencies}, sort_keys=True, default=str)
+                       "dependencies": dependencies, **extra}, sort_keys=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()
 
 

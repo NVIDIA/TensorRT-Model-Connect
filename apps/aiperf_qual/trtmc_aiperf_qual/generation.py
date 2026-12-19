@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
+from . import execution
 from .aiperf_runner import AiperfRun
 from .config import Environment
 from .services import serving
@@ -43,6 +44,14 @@ def generate(environment: Environment, model: dict[str, Any], backend: str, out:
     kwargs = ({"precision": precision, "python": python, "mode": mode, "compile_fallback": compile_fallback}
               if backend != "trtmc" else {})
     with serving(environment, model, backend, out, keep_artifacts=True, **kwargs) as service:
+        if backend != "trtmc" and mode == "compile":
+            from . import absolute
+
+            absolute._prepare_and_run_compile_probe(
+                environment, service, model,
+                lambda: absolute.select_suite_compile_probes(model, suite, service),
+                out=service.get("out") or out,
+            )
         _observations(environment, service, model, suite, out / "aiperf")
     outputs = _answered(out, suite)
     if outputs is None:
@@ -56,7 +65,13 @@ def _reusable(out: Path, suite: Any) -> Outputs | None:
     from . import execution
 
     for previous in [*sorted(out.glob("rerun-*"), reverse=True), out]:
-        if (earlier := _earlier(previous, suite)) is not None and execution.can_reuse(previous / "aiperf"):
+        if not execution.can_reuse(previous / "aiperf"):
+            continue
+        try:
+            earlier = _earlier(previous, suite)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if earlier is not None:
             return earlier
     return None
 
@@ -78,7 +93,7 @@ def _answered(out: Path, suite: Any) -> Outputs | None:
         identifier = row["metadata"].get("x_request_id")
         if identifier not in by_id or identifier in seen or row.get("status") != 200 or row.get("error"):
             return None
-        index = indices.get(row["metadata"].get("conversation_id"))
+        index = indices.get(execution.normalize_sample_id(row["metadata"].get("conversation_id")))
         if index is None or index in by_sample:
             return None
         if request_sha(row["payload"]["request"]) != request_sha(suite.samples[index]["request"]):

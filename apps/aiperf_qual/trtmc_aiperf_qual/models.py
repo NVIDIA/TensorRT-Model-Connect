@@ -357,6 +357,12 @@ def resolve_model(profile: str, environment: Environment, root: Path = CONFIG_RO
     policy["suite"] = _suite(policy["suite"], profile, config.get("request"))
     reference_model = reference.pop("model", None)
     reference_revision = reference.pop("revision", None) or (None if reference_model else revision)
+    for key in ("compile_probe_timeout_s", "compile_request_timeout_s"):
+        if key in reference and reference[key] is not None:
+            raw_budget = reference[key]
+            if isinstance(raw_budget, bool) or not isinstance(raw_budget, (int, float)) or not (raw_budget == raw_budget) or raw_budget in (float("inf"), float("-inf")) or float(raw_budget) <= 0:
+                raise ConfigError(f"{profile}: reference.{key} must be positive seconds, got {raw_budget!r}")
+            reference[key] = float(raw_budget)
     size = checkpoint_bytes(reference_model or catalog_model.hf_id, reference_revision)  # the native's checkpoint
     task_measurement = deep_merge(configuration(tasks["defaults"]),
                                   configuration(tasks["tasks"][catalog_model.task]))["performance"]["measurement"]

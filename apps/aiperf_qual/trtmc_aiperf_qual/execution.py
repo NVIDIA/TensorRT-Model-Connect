@@ -9,10 +9,18 @@ records. It contains no model topology, task scorer, or acceptance threshold.
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import inspect
 import json
 import math
+import os
+import select
+import stat
 import statistics
+import threading
+import time
+import uuid
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -21,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .artifacts import recorded_path, resolve_path
-from . import aiperf_metrics
+from . import aiperf_metrics, cancel
 from .judge import CPU_REFERENCE_TIMING, GPU_BUSY_PERCENT
 from .noninferiority import t_quantile
 
@@ -30,6 +38,7 @@ TIMING_CONTRACT = "task-call-wall/v1"
 _SESSION: ContextVar["Session | None"] = ContextVar("qualification_session", default=None)
 _SERVICE: ContextVar[dict[str, Any]] = ContextVar("qualification_service", default={})
 _WORKLOAD: ContextVar[dict[str, Any]] = ContextVar("qualification_workload", default={})
+_ATTEMPT_ID: ContextVar[str | None] = ContextVar("qualification_attempt_id", default=None)
 
 
 @contextmanager
@@ -38,7 +47,12 @@ def service(identity: Mapping[str, Any]) -> Iterator[None]:
     try:
         yield
     finally:
-        _SERVICE.reset(token)
+        try:
+            _SERVICE.reset(token)
+        except ValueError:
+            # Exiting from a different Context (for example a replica entered in a worker thread)
+            # must never mask an active failure or GpuStateError during teardown.
+            pass
 
 
 @contextmanager
@@ -110,10 +124,14 @@ def prepare(arguments: Sequence[str]) -> tuple[list[str], dict[str, Any] | None]
     return args, metadata
 
 
-def record(run: Any, metadata: Mapping[str, Any] | None) -> None:
+def record(run: Any, metadata: Mapping[str, Any] | None, *, deadline: float | None = None,
+           strict_deadline: bool = False) -> None:
     active = _SESSION.get()
     if active is not None and metadata is not None:
-        active.record(run, metadata)
+        if deadline is not None or strict_deadline:
+            active.record(run, metadata, deadline=deadline, strict_deadline=strict_deadline)
+        else:
+            active.record(run, metadata)
 
 
 def attempt(name: str, side: str) -> None:
@@ -130,20 +148,92 @@ def can_reuse(directory: Path) -> bool:
         for batch in active.batches if not batch.get("superseded") for row in batch["records"])
 
 
+def _quarantine_path(path: Path) -> Path:
+    return path.with_name(f"{path.name}.quarantined")
+
+
+def _quarantine_batches(path: Path, batch_ids: Sequence[int]) -> None:
+    """Persist fail-closed invalidation for ``batch_ids`` if appending to ``path`` failed.
+    First writes an atomic sidecar quarantine record; if even sidecar writes fail (e.g. ENOSPC or
+    global write fault), renames ``path`` out of the way so a reloaded session never trusts it."""
+    qpath = _quarantine_path(path)
+    existing: set[int] = set()
+    try:
+        if qpath.is_file():
+            data = json.loads(qpath.read_text(encoding="utf-8"))
+            if isinstance(data, Mapping) and isinstance(data.get("superseded_batch_ids"), list):
+                existing.update(int(x) for x in data["superseded_batch_ids"])
+    except (OSError, ValueError, TypeError):
+        pass
+    payload = (json.dumps({"superseded_batch_ids": sorted(existing | {int(x) for x in batch_ids})}) + "\n").encode("utf-8")
+    tmp = path.with_name(f".{qpath.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    fd: int | None = None
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        written = 0
+        view = memoryview(payload)
+        while written < len(payload):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short write on quarantine sidecar")
+            written += n
+        os.close(fd)
+        fd = None
+        os.replace(tmp, qpath)
+        return
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    try:
+        if path.exists():
+            os.rename(path, path.with_name(f"{path.name}.quarantined.{uuid.uuid4().hex[:8]}"))
+    except OSError:
+        pass
+
+
 def read_batches(path: Path) -> list[dict[str, Any]]:
-    batches, superseded = [], set()
+    batches: list[dict[str, Any]] = []
+    superseded: set[int] = set()
+    committed_attempts: set[str] = set()
+    qpath = _quarantine_path(path)
+    if qpath.is_file():
+        try:
+            qdata = json.loads(qpath.read_text(encoding="utf-8"))
+            if isinstance(qdata, Mapping) and isinstance(qdata.get("superseded_batch_ids"), list):
+                superseded.update(int(x) for x in qdata["superseded_batch_ids"])
+        except (OSError, ValueError, TypeError) as err:
+            raise LedgerIntegrityError(f"corrupt quarantine sidecar {qpath}: {err}") from err
+    if not path.exists():
+        if path.parent.is_dir() and any(path.parent.glob(f"{path.name}.quarantined.*")):
+            return []
     for line in path.read_text().split("\n"):
         if not line.strip():
             continue
         batch = json.loads(line)
-        if batch.get("event") == "supersede_failed_attempt":
+        event = batch.get("event")
+        if event == "supersede_failed_attempt":
             superseded.update(batch["batch_ids"])
+        elif event == "commit_attempt":
+            if batch.get("attempt_id"):
+                committed_attempts.add(str(batch["attempt_id"]))
         elif "records" in batch:
             batches.append(batch)
     for batch in batches:
-        if batch["batch_id"] in superseded:
+        attempt_id = batch.get("attempt_id")
+        if batch["batch_id"] in superseded or (attempt_id is not None and str(attempt_id) not in committed_attempts):
             batch["superseded"] = True
     return batches
+
+
+class LedgerIntegrityError(BaseException):
+    """Unrecoverable execution ledger corruption or supersede persistence failure."""
 
 
 def checkpoint() -> int:
@@ -151,17 +241,280 @@ def checkpoint() -> int:
     return len(active.batches) if active is not None else 0
 
 
+def begin_attempt() -> tuple[Any, str | None]:
+    """Start a speculative attempt whose batches remain pending until ``commit_attempt`` succeeds."""
+    if _SESSION.get() is None:
+        return None, None
+    attempt_id = uuid.uuid4().hex
+    return _ATTEMPT_ID.set(attempt_id), attempt_id
+
+
+def end_attempt(token: Any) -> None:
+    if token is not None:
+        try:
+            _ATTEMPT_ID.reset(token)
+        except ValueError:
+            pass
+
+
+def commit_attempt(attempt_id: str | None) -> None:
+    """Persist positive completion for an attempt so reloaded sessions accept its batches."""
+    cancel.check()
+    active = _SESSION.get()
+    if active is None or not attempt_id:
+        return
+    with active._lock:
+        cancel.check()
+        pending = [b for b in active.batches if b.get("attempt_id") == attempt_id and not b.get("superseded")]
+        if not pending:
+            return
+        payload = (json.dumps({"event": "commit_attempt", "attempt_id": attempt_id}) + "\n").encode("utf-8")
+        ledger_path = active.out / active.records_name
+        try:
+            status, _ = _append_line_bounded(
+                ledger_path,
+                payload,
+                deadline=time.monotonic() + 1.0,
+                strict_deadline=False,
+            )
+            if status != "written":
+                raise LedgerIntegrityError(
+                    f"failed to persist commit_attempt for attempt_id={attempt_id} (status={status})"
+                )
+        except BaseException as err:
+            for batch in pending:
+                batch["superseded"] = True
+            _quarantine_batches(ledger_path, [batch["batch_id"] for batch in pending])
+            if isinstance(err, LedgerIntegrityError):
+                raise
+            raise LedgerIntegrityError(
+                f"failed to persist commit_attempt for attempt_id={attempt_id}: {err}"
+            ) from err
+
+
 def supersede(start: int) -> None:
     """Keep failed-attempt evidence, but never mix it with a replacement attempt."""
     active = _SESSION.get()
     if active is not None:
-        batches = active.batches[start:]
-        for batch in batches:
-            batch["superseded"] = True
-        if batches:
-            with (active.out / active.records_name).open("a") as handle:
-                handle.write(json.dumps({"event": "supersede_failed_attempt", "batch_ids":
-                                         [batch["batch_id"] for batch in batches]}) + "\n")
+        with active._lock:
+            batches = active.batches[start:]
+            if batches:
+                batch_ids = [batch["batch_id"] for batch in batches]
+                payload = (json.dumps({"event": "supersede_failed_attempt", "batch_ids": batch_ids}) + "\n").encode("utf-8")
+                ledger_path = active.out / active.records_name
+                try:
+                    status, _ = _append_line_bounded(
+                        ledger_path,
+                        payload,
+                        deadline=time.monotonic() + 1.0,
+                        strict_deadline=False,
+                    )
+                    if status != "written":
+                        raise LedgerIntegrityError(
+                            f"failed to persist supersede_failed_attempt for batch_ids "
+                            f"{batch_ids} (status={status})"
+                        )
+                except BaseException as err:
+                    for batch in batches:
+                        batch["superseded"] = True
+                    _quarantine_batches(ledger_path, batch_ids)
+                    if isinstance(err, LedgerIntegrityError):
+                        raise
+                    raise LedgerIntegrityError(
+                        f"failed to persist supersede_failed_attempt for batch_ids {batch_ids}: {err}"
+                    ) from err
+                for batch in batches:
+                    batch["superseded"] = True
+
+
+_LONG_ID_HASH_THRESHOLD = 16384
+_HASH_ID_PREFIX = "__sha256__:"
+_LITERAL_ID_PREFIX = "__lit__:"
+
+
+class NormalizedSampleId(str):
+    """String subclass marking a sample/conversation ID that has already passed through
+    ``normalize_sample_id`` (or streaming hash decoding), preventing double-escaping."""
+
+
+def normalize_sample_id(value: Any) -> Any:
+    """Keep ordinary IDs verbatim while using disjoint encodings for oversized (>16 KiB) hashed IDs
+    and literal IDs starting with reserved prefixes so distinct inputs can never alias."""
+    if isinstance(value, NormalizedSampleId):
+        return value
+    if isinstance(value, str):
+        if len(value) > _LONG_ID_HASH_THRESHOLD:
+            return NormalizedSampleId(_HASH_ID_PREFIX + hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest())
+        if value.startswith((_HASH_ID_PREFIX, _LITERAL_ID_PREFIX)):
+            return NormalizedSampleId(_LITERAL_ID_PREFIX + value)
+        return NormalizedSampleId(value)
+    return value
+
+
+def _stream_canonical_json(hasher: Any, value: Any) -> None:
+    """Feed canonical ``json.dumps(..., sort_keys=True, separators=(",", ":"))`` bytes directly into
+    ``hasher`` without allocating multi-megabyte intermediate copies for large media strings."""
+    if isinstance(value, str):
+        if len(value) <= 65536:
+            hasher.update(json.dumps(value).encode("ascii"))
+            return
+        hasher.update(b'"')
+        for start in range(0, len(value), 65536):
+            hasher.update(json.dumps(value[start:start + 65536])[1:-1].encode("ascii"))
+        hasher.update(b'"')
+    elif isinstance(value, dict):
+        hasher.update(b"{")
+        first = True
+        for key in sorted(value.keys()):
+            if not first:
+                hasher.update(b",")
+            first = False
+            hasher.update(json.dumps(str(key)).encode("ascii"))
+            hasher.update(b":")
+            _stream_canonical_json(hasher, value[key])
+        hasher.update(b"}")
+    elif isinstance(value, (list, tuple)):
+        hasher.update(b"[")
+        for idx, item in enumerate(value):
+            if idx:
+                hasher.update(b",")
+            _stream_canonical_json(hasher, item)
+        hasher.update(b"]")
+    else:
+        hasher.update(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+
+def _canonical_json_sha256(value: Any) -> str:
+    hasher = hashlib.sha256()
+    _stream_canonical_json(hasher, value)
+    return hasher.hexdigest()
+
+
+def _append_line_bounded(path: Path, line_bytes: bytes, *, deadline: float | None = None,
+                         strict_deadline: bool = False,
+                         on_committed: Callable[[], None] | None = None) -> tuple[str, bool]:
+    """Append ``line_bytes`` to a regular file ``path`` honoring ``deadline`` and rolling back any
+    uncommitted or partial bytes even if interrupted between ``os.write`` and bookkeeping.
+
+    Rejects non-regular files (such as FIFOs with or without readers) with ``LedgerIntegrityError``.
+    Returns ``(status, timed_out)`` where ``status`` is:
+      - ``"written"``: the complete line was written and ``on_committed`` completed.
+      - ``"rolled_back"``: a partial or interrupted write was truncated back to its starting offset.
+      - ``"not_written"``: no bytes were written (e.g. deadline expired before opening or writing)."""
+    if strict_deadline:
+        cancel.check()
+    fd: int | None = None
+    while True:
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                if strict_deadline:
+                    cancel.check()
+                return "not_written", True
+        else:
+            rem = 0.05
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK, 0o666)
+            break
+        except OSError as err:
+            if err.errno == errno.ENXIO:
+                try:
+                    st_check = os.stat(path)
+                except OSError:
+                    st_check = None
+                if st_check is None or not stat.S_ISREG(st_check.st_mode):
+                    raise LedgerIntegrityError(f"refusing to append execution ledger to non-regular file {path}") from err
+            if err.errno in (errno.ENXIO, errno.EAGAIN, errno.EWOULDBLOCK):
+                if strict_deadline:
+                    cancel.check()
+                time.sleep(min(0.01, max(0.001, rem)))
+                continue
+            raise
+    committed = False
+    start_size = 0
+    total = len(line_bytes)
+
+    def _rollback_to_start() -> str:
+        deferred_interrupt: BaseException | None = None
+        while True:
+            try:
+                cur_size = os.fstat(fd).st_size
+                if cur_size > start_size:
+                    os.ftruncate(fd, start_size)
+                    result = "rolled_back"
+                else:
+                    result = "not_written"
+                if deferred_interrupt is not None:
+                    raise deferred_interrupt
+                return result
+            except KeyboardInterrupt as interrupt:
+                deferred_interrupt = interrupt
+                continue
+            except OSError as err:
+                raise LedgerIntegrityError(
+                    f"failed to roll back partial ledger write at {path}: {err}"
+                ) from err
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LedgerIntegrityError(f"refusing to append execution ledger to non-regular file {path}")
+        start_size = st.st_size
+        written = 0
+        view = memoryview(line_bytes)
+        while written < total:
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    rolled = _rollback_to_start()
+                    committed = True  # already rolled back cleanly
+                    if strict_deadline:
+                        cancel.check()
+                    return rolled, True
+            else:
+                rem = 0.05
+            try:
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    _rollback_to_start()
+                    committed = True
+                    raise TimeoutError("ledger write made no progress")
+                written += n
+            except BlockingIOError:
+                if hasattr(select, "poll"):
+                    poller = select.poll()
+                    poller.register(fd, select.POLLOUT | select.POLLERR | select.POLLHUP)
+                    ready = poller.poll(max(1, int(min(0.05, rem) * 1000)))
+                    if deadline is not None and not ready and time.monotonic() >= deadline:
+                        rolled = _rollback_to_start()
+                        committed = True
+                        if strict_deadline:
+                            cancel.check()
+                        return rolled, True
+                else:
+                    time.sleep(min(0.01, max(0.001, rem)))
+        if on_committed is not None:
+            on_committed()
+        committed = True
+        timed_out = bool(strict_deadline and deadline is not None and time.monotonic() >= deadline)
+        return "written", timed_out
+    finally:
+        try:
+            if not committed and fd is not None:
+                try:
+                    st_fin = os.fstat(fd)
+                    if stat.S_ISREG(st_fin.st_mode) and st_fin.st_size > start_size:
+                        _rollback_to_start()
+                except OSError as err:
+                    raise LedgerIntegrityError(
+                        f"failed to roll back interrupted ledger write at {path}: {err}"
+                    ) from err
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 @dataclass
@@ -176,20 +529,61 @@ class Session:
     batches: list[dict[str, Any]] = field(default_factory=list)
     records_name: str = "execution.jsonl"
     attempts: set[tuple[str, str]] = field(default_factory=set)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    _next_batch_id: int = field(default=0, init=False, repr=False, compare=False)
 
-    def record(self, run: Any, metadata: Mapping[str, Any]) -> None:
+    def _acquire_lock(self, *, deadline: float | None = None, strict_deadline: bool = False) -> None:
+        while True:
+            if strict_deadline:
+                cancel.check()
+            if deadline is None:
+                if self._lock.acquire(timeout=0.05):
+                    return
+                continue
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                if strict_deadline:
+                    cancel.check()
+                raise TimeoutError("ledger lock wait exceeded run deadline")
+            if self._lock.acquire(timeout=min(0.02, rem)):
+                return
+
+    def record(self, run: Any, metadata: Mapping[str, Any], *, deadline: float | None = None,
+               strict_deadline: bool = False) -> None:
         from .absolute import capacity_rejection, unanswered
 
+        if strict_deadline:
+            cancel.check()
+        if strict_deadline and deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("ledger recording exceeded run deadline")
         identity = dict(metadata["identity"])
         units = metadata.get("units")
         rows = []
-        indices = run.conversation_indices() if hasattr(run, "conversation_indices") else {}
-        for ordinal, raw in enumerate(run.raw_records()):
+        if hasattr(run, "conversation_indices"):
+            ci_params = inspect.signature(run.conversation_indices).parameters
+            ci_kw: dict[str, Any] = {}
+            if "deadline" in ci_params:
+                ci_kw["deadline"] = deadline
+            if "strict_deadline" in ci_params:
+                ci_kw["strict_deadline"] = strict_deadline
+            indices = run.conversation_indices(**ci_kw)
+        else:
+            indices = {}
+        if hasattr(run, "ledger_records"):
+            records = run.ledger_records(deadline=deadline, strict_deadline=strict_deadline)
+        else:
+            records = run.raw_records()
+        for ordinal, raw in enumerate(records):
+            if strict_deadline and deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("ledger recording exceeded run deadline")
+            overflowed = set(raw.get("_overflow_fields") or ())
             body = response_body(raw)
             payload = raw.get("payload") or {}
-            request_key = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            precomputed_sha = raw.get("_request_sha")
+            request_key = str(precomputed_sha) if isinstance(precomputed_sha, str) and precomputed_sha else _canonical_json_sha256(payload)
             record_metadata = raw.get("metadata") or {}
-            sample = record_metadata.get("conversation_id") or record_metadata.get("session_num", ordinal)
+            raw_sample = record_metadata.get("conversation_id")
+            sample = normalize_sample_id(raw_sample) if raw_sample not in (None, "") else record_metadata.get("session_num", ordinal)
             try:
                 position = indices[sample] if sample in indices else int(sample)
             except (TypeError, ValueError):
@@ -202,29 +596,68 @@ class Session:
             except (TypeError, ValueError):
                 ms = None
             valid_time = ms is not None and math.isfinite(ms) and ms > 0
-            valid = not unanswered(raw) and not (
+            valid = (not overflowed) and not unanswered(raw) and not (
                 raw.get("metadata") or {}).get("was_cancelled")
             try:
                 work = self.work_evidence(observation(body)) if valid else None
             except (KeyError, TypeError, ValueError):
                 work = None
+            req_probs = list(self.request_problems(payload))
+            if "payload" in overflowed:
+                req_probs.append("payload_overflow_unverified")
             rows.append({"sample_id": sample, "unit_id": str(unit), "request_sha": request_key,
                          "model_call_ms": ms if valid_time else None, "valid": bool(valid and valid_time),
                          "output_valid": bool(valid), "work": work,
                          **({"reference_device": timing["reference_device"]} if timing.get("reference_device") else {}),
                          "capacity_rejection": capacity_rejection(raw) if identity.get("side") == "candidate" else None,
-                         "request_problems": list(self.request_problems(payload)),
+                         "request_problems": req_probs,
                          "output_ref": {"aiperf_run": recorded_path(self.out, run.directory), "record_index": ordinal,
                                         "request_id": body.get("request_id") or body.get("id")}})
-        batch = {"schema_version": SCHEMA, "timing_contract": TIMING_CONTRACT, "batch_id": len(self.batches),
-                 "workload": metadata["name"], "role": metadata["role"],
-                 "identity": identity, "gpu_busy_percent": metadata["gpu_busy_percent"],
-                 "warmup": metadata["warmup"], "expected_requests": metadata.get("expected_requests"),
-                 "aiperf_exit": run.exit_code, "aiperf_metrics": aiperf_metrics.capture(run), "records": rows}
-        self.batches.append(batch)
-        self.out.mkdir(parents=True, exist_ok=True)
-        with (self.out / self.records_name).open("a") as handle:
-            handle.write(json.dumps(batch, default=str) + "\n")
+        if strict_deadline:
+            cancel.check()
+        if strict_deadline and deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("ledger recording exceeded run deadline")
+        captured_metrics = aiperf_metrics.capture(run, deadline=deadline, strict_deadline=strict_deadline)
+        if strict_deadline:
+            cancel.check()
+        if strict_deadline and deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("ledger recording exceeded run deadline")
+        attempt_id = _ATTEMPT_ID.get()
+        self._acquire_lock(deadline=deadline, strict_deadline=strict_deadline)
+        try:
+            if strict_deadline:
+                cancel.check()
+            if strict_deadline and deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("ledger recording exceeded run deadline")
+            if self.batches:
+                max_existing = max(int(b.get("batch_id", -1)) for b in self.batches)
+                if max_existing + 1 > self._next_batch_id:
+                    self._next_batch_id = max_existing + 1
+            batch_id = self._next_batch_id
+            self._next_batch_id += 1
+            batch = {"schema_version": SCHEMA, "timing_contract": TIMING_CONTRACT, "batch_id": batch_id,
+                     "workload": metadata["name"], "role": metadata["role"],
+                     "identity": identity, "gpu_busy_percent": metadata["gpu_busy_percent"],
+                     "warmup": metadata["warmup"], "expected_requests": metadata.get("expected_requests"),
+                     "aiperf_exit": run.exit_code, "aiperf_metrics": captured_metrics, "records": rows,
+                     **({"attempt_id": attempt_id} if attempt_id is not None else {})}
+            line_bytes = (json.dumps(batch, default=str) + "\n").encode("utf-8")
+            if strict_deadline:
+                cancel.check()
+            if strict_deadline and deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("ledger recording exceeded run deadline")
+            self.out.mkdir(parents=True, exist_ok=True)
+            _, write_timed_out = _append_line_bounded(
+                self.out / self.records_name, line_bytes,
+                deadline=deadline, strict_deadline=strict_deadline,
+                on_committed=lambda: self.batches.append(batch),
+            )
+            if strict_deadline:
+                cancel.check()
+            if write_timed_out and strict_deadline:
+                raise TimeoutError("ledger write exceeded run deadline")
+        finally:
+            self._lock.release()
 
     def natural_performance(self, accuracy: Sequence[Mapping[str, Any]] = ()) -> list[dict[str, Any]]:
         grouped: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))

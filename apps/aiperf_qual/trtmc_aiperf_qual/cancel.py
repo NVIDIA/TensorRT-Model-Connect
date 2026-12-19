@@ -6,6 +6,7 @@ other side's AIPerf runs and server starts stop promptly instead of running to c
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any, Callable, TypeVar
 
 T = TypeVar("T")
@@ -22,9 +23,14 @@ def check() -> None:
         raise Cancelled("the run was interrupted")
 
 
-def wait_for(call: Callable[[], T]) -> T:
-    """``call()`` in a helper thread, waited on in one-second steps that observe cancellation: a blocking request
-    no longer holds the run once it is cancelled (the helper ends when the server it waits on stops)."""
+def wait_for(call: Callable[[], T], *, timeout_s: float | None = None) -> T:
+    """``call()`` in a helper thread, waited on in one-second steps that observe cancellation (and an optional
+    wall-clock ``timeout_s`` deadline): a blocking request no longer holds the run once it is cancelled or
+    exceeds its budget (the helper ends when the server it waits on stops)."""
+    check()
+    deadline = None if timeout_s is None else time.monotonic() + max(0.0, float(timeout_s))
+    if deadline is not None and deadline <= time.monotonic():
+        raise TimeoutError(f"timed out after {timeout_s:g}s")
     outcome: dict[str, Any] = {}
 
     def run() -> None:
@@ -36,10 +42,20 @@ def wait_for(call: Callable[[], T]) -> T:
     helper = threading.Thread(target=run, daemon=True)
     helper.start()
     while helper.is_alive():
-        helper.join(1)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                check()
+                raise TimeoutError(f"timed out after {timeout_s:g}s")
+            helper.join(min(0.05, remaining))
+        else:
+            helper.join(0.2)
         check()
+    check()
     if "error" in outcome:
         raise outcome["error"]
+    if deadline is not None and time.monotonic() > deadline:
+        raise TimeoutError(f"timed out after {timeout_s:g}s")
     return outcome["value"]
 
 

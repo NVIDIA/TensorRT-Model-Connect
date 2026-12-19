@@ -70,7 +70,7 @@ async def regrade(run: AiperfRun, problems: list[dict]) -> list[dict]:
     corrected = []
     try:
         for record in run.accuracy_records():
-            identity = record.get("conversation_id")
+            identity = execution.normalize_sample_id(record.get("conversation_id"))
             if identity not in indices:
                 raise ValueError(f"accuracy conversation {identity!r} is absent from saved inputs")
             if "model_output" not in record:
@@ -91,16 +91,9 @@ async def regrade(run: AiperfRun, problems: list[dict]) -> list[dict]:
 
 def batches(out: Path) -> list[dict]:
     path = out / "execution.jsonl"
-    values, superseded = [], set()
-    for line in path.read_text().split("\n") if path.is_file() else []:
-        if not line.strip():
-            continue
-        item = json.loads(line)
-        if item.get("event") == "supersede_failed_attempt":
-            superseded.update(item["batch_ids"])
-        elif "records" in item:
-            values.append(item)
-    return [item for item in values if not item.get("superseded") and item["batch_id"] not in superseded]
+    if not path.is_file():
+        return []
+    return [item for item in execution.read_batches(path) if not item.get("superseded")]
 
 
 def aligned_batches(recorded: list[dict], out: Path | None = None) -> list[dict]:
@@ -124,7 +117,7 @@ def aligned_batches(recorded: list[dict], out: Path | None = None) -> list[dict]
             request_sha = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             if row["request_sha"] != request_sha:
                 raise ValueError("execution row does not match its saved raw request")
-            identity = source["metadata"].get("conversation_id")
+            identity = execution.normalize_sample_id(source["metadata"].get("conversation_id"))
             if identity not in indices:
                 raise ValueError(f"execution conversation {identity!r} is absent from saved inputs")
             unit = row["unit_id"] if str(row["sample_id"]) == identity else units.get(str(indices[identity]))
