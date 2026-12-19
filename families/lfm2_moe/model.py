@@ -129,12 +129,13 @@ def load_weights(directory, cfg, precision="fp32"):
     return weights
 
 
-def build_engine(weights, cfg, length, stream, verbose=False, *, precision="fp32"):
+def build_engine(weights, cfg, length, stream, verbose=False, quant=None, *, precision="fp32"):
     """Build the one-token decode engine.
 
     ``precision`` ``bf16`` runs the projections, the experts and ``lm_head`` as bf16 GEMMs
     (``weights`` from ``load_weights(..., "bf16")``); the residual stream, the norms, the
-    router, attention and the convolution/KV state stay fp32 in both precisions.
+    router, attention and the convolution/KV state stay fp32 in both precisions. ``quant`` is
+    the FP8 expert context of a quantized build (fp32 precision only).
     """
     import torch
     from transformers import Lfm2MoeConfig
@@ -142,12 +143,17 @@ def build_engine(weights, cfg, length, stream, verbose=False, *, precision="fp32
 
     if precision not in PRECISIONS:
         raise ValueError(f"LFM2 MoE precision must be one of {PRECISIONS}, not {precision!r}")
+    if quant is not None and precision != "fp32":
+        raise ValueError("LFM2 MoE FP8 quantization requires precision fp32")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        # Keeps per-layer tactic names in the plan so the FP8 GEMMs can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     width, heads, kv, dim = (
         cfg[k] for k in ("hidden_size", "num_attention_heads", "num_key_value_heads", "head_dim")
     )
@@ -372,12 +378,29 @@ def build_engine(weights, cfg, length, stream, verbose=False, *, precision="fp32
             (top, 1, 1),
         )
         starts = expert_starts(expert_ids)
-        up = selected(weight(prefix + ".feed_forward.experts.gate_up"), starts)
-        down = selected(weight(prefix + ".feed_forward.experts.down"), starts)
-        projected = matmul(reshape(normal, (1, 1, width)), up)
+        fp8 = None if quant is None else quant.experts.get(layer)
+        if fp8 is None:
+            up = selected(weight(prefix + ".feed_forward.experts.gate_up"), starts)
+        else:
+            up = quant.dequantize_weight(
+                net, selected(quant.weight_grid(net, fp8["gate_up"]), starts), fp8["gate_up"]
+            )
+        if fp8 is None or fp8["down"] is None:
+            down = selected(weight(prefix + ".feed_forward.experts.down"), starts)
+        else:
+            down = quant.dequantize_weight(
+                net, selected(quant.weight_grid(net, fp8["down"]), starts), fp8["down"]
+            )
+        inner_input = reshape(normal, (1, 1, width))
+        if fp8 is not None:
+            inner_input = quant.activation(net, inner_input, fp8["gate_up"].input_scale)
+        projected = matmul(inner_input, up)
         gate = net.add_slice(projected, (0, 0, 0), (top, 1, middle), (1, 1, 1)).get_output(0)
         value = net.add_slice(projected, (0, 0, middle), (top, 1, middle), (1, 1, 1)).get_output(0)
-        result = matmul(mul(silu(gate), value), down)
+        inner = mul(silu(gate), value)
+        if fp8 is not None and fp8["down"] is not None:
+            inner = quant.activation(net, inner, fp8["down"].input_scale)
+        result = matmul(inner, down)
         merged = net.add_reduce(mul(result, scores), trt.ReduceOperation.SUM, 1, False).get_output(
             0
         )
@@ -400,7 +423,6 @@ def build(request, writer):
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.image_height is not None
         or request.image_width is not None
@@ -412,6 +434,18 @@ def build(request, writer):
         )
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("lfm2_moe does not support max_prefill_tokens")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError(
+            f"Lfm2Moe supports quantization none or fp8, not {quantization!r}"
+        )
+    if quantization == "fp8" and request.precision != "fp32":
+        # The FP8 recipe was measured with fp32 for everything except the experts; the default
+        # bf16 build is not quantized.
+        raise ValueError(
+            "Lfm2Moe quantization=fp8 requires --precision fp32 (the default bf16 build is "
+            "not quantized)"
+        )
     directory = Path(request.model_dir)
     from transformers import Lfm2MoeConfig
 
@@ -455,13 +489,14 @@ def build(request, writer):
         raise ValueError("LFM2 MoE repetition penalty must be finite and positive")
     writer.set_header(family="lfm2_moe", task=request.task, backend=request.backend)
     with writer.open_section("model.plan") as section:
+        weights = load_weights(directory, cfg, request.precision)
+        quant = None
+        if quantization == "fp8":
+            from .quantization import calibrate_lfm2_moe_fp8
+
+            quant = calibrate_lfm2_moe_fp8(cfg, weights)
         build_engine(
-            load_weights(directory, cfg, request.precision),
-            cfg,
-            length,
-            section,
-            request.verbose,
-            precision=request.precision,
+            weights, cfg, length, section, request.verbose, quant, precision=request.precision
         )
     writer.add_bytes("tokenizer.json", tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
