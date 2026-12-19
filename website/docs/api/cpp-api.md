@@ -108,12 +108,22 @@ failure can prevent error-detail allocation. C++ wrappers turn failures into
 host tensors with FP32, INT32 or INT64 elements. Each feature supplies its name,
 shape and byte span. Core checks storage, unique names and overflow; the family
 owns tensor names, axes, valid shapes/values, batching and padding. One `run`
-performs one native scoring operation and returns an owned FP32 matrix indexed
-by input row and candidate, plus its score kind. Core preserves order and padding
-and validates finite scores (probabilities also lie in [0,1]). No sorting or
-candidate selection occurs in the shared contract.
+performs one native scoring operation. The returned `StructuredRankingResult`
+owns one or more named tensors. Iterate over `result.outputs()` to read each
+tensor's name, type, shape, data and byte size. Outputs can have different
+shapes. Each FP32 score tensor has its own score kind. Core checks for finite
+scores and validates probabilities in [0,1]. INT32 and INT64 outputs preserve
+exact values such as indices and layout decisions.
 
-C callers use `trtmc_structured_ranking_api_v1` from `trtmc/ranking.h`.
+C callers use `trtmc_structured_ranking_api_v1::result_view` to obtain a
+`trtmc_structured_ranking_result_view_v1`. Iterate over `outputs[0..output_count)`
+even for models with a single score tensor. The result layout changed in place.
+Rebuild and deploy the runtime, ranking family plugins and callers together.
+The Task version alone cannot distinguish the old and new layouts. If you
+serve rankings through Triton, update its Model Connect backend before
+deployment. The backend must validate each configured output and build the
+response from the matching named tensor in `result_view`.
+
 `configure_cache(bytes, memory_ratio)` and `cache_stats()` expose optional cache
 controls/statistics through the same Task table; unsupported families report
 `supported=0` and reject configuration. Exactly one cap is positive, or both are

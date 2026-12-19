@@ -23,6 +23,18 @@ void check(cudaError_t error) {
 double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
+// The prototype Triton bridge consumes byte buffers for both cold and cached requests.
+std::vector<FeatureTensor> prototype_scores(internal::RankingOutput output) {
+    const auto& values = std::get<internal::RankingScores>(output.data).values;
+    std::vector<FeatureTensor> tensors(1);
+    auto& tensor = tensors.front();
+    tensor.name = std::move(output.name);
+    tensor.shape = std::move(output.shape);
+    tensor.dtype = DType::kFloat32;
+    tensor.bytes.resize(values.size() * sizeof(float));
+    std::memcpy(tensor.bytes.data(), values.data(), tensor.bytes.size());
+    return tensors;
+}
 } // namespace
 StagedPipeline::StagedPipeline(std::unique_ptr<ITrtModule> prepare,
                                std::unique_ptr<ITrtModule> step, nlohmann::json config,
@@ -34,6 +46,11 @@ StagedPipeline::StagedPipeline(std::unique_ptr<ITrtModule> prepare,
         prepare_->stream() != step_->stream() || config_.at("decode_steps") != 1 ||
         config_.at("candidates") <= 0)
         throw std::invalid_argument("invalid staged ranking contract");
+    const auto& outputs = config_.at("outputs");
+    if (outputs.size() != 1 || outputs.at(0).at("name") != "scores" ||
+        outputs.at(0).at("dtype") != "float32" ||
+        outputs.at(0).at("shape") != nlohmann::json::array({-1, config_.at("candidates")}))
+        throw std::invalid_argument("invalid DLRMv3 score output");
     if (prepare_->input_info().size() != config_.at("stages").at(0).at("inputs").size())
         throw std::invalid_argument("staged feature input count mismatch");
     if (!request_ || !request_->ok() || request_->stream() != step_->stream() ||
@@ -113,6 +130,9 @@ void StagedPipeline::set_active(std::int64_t batch) {
     stats_.peak_bytes = std::max(stats_.peak_bytes, stats_.used_bytes);
 }
 std::vector<FeatureTensor> StagedPipeline::score(const std::vector<FeatureTensor>& inputs) {
+    return prototype_scores(score_candidates(inputs));
+}
+internal::RankingOutput StagedPipeline::score_candidates(const std::vector<FeatureTensor>& inputs) {
     std::lock_guard<std::mutex> execution(execute_mutex_);
     const auto bound = validate_inputs(inputs, config_);
     const auto batch = inputs.front().shape.front();
@@ -147,33 +167,19 @@ void StagedPipeline::bind_context(ITrtModule& module, const nlohmann::json& spec
         step_->bind_external(spec.at("name"), module.device_ptr(spec.at("name")), shape);
     }
 }
-std::vector<FeatureTensor> StagedPipeline::run_step(std::int64_t batch) {
+internal::RankingOutput StagedPipeline::run_step(std::int64_t batch) {
+    std::vector<std::int64_t> shape{batch, config_.at("candidates").get<std::int64_t>()};
+    const auto bytes = checked_bytes(shape, DType::kFloat32);
+    internal::RankingScores scores;
+    scores.kind = internal::ScoreKind::Probability;
+    scores.values.resize(bytes / sizeof(float));
     const auto stream = step_->stream();
     step_->forward_device_async({});
     increment("decode_step_calls_total");
-    std::vector<FeatureTensor> outputs;
-    outputs.reserve(config_.at("outputs").size());
-    for (const auto& spec : config_.at("outputs")) {
-        auto shape = spec.at("shape").get<std::vector<std::int64_t>>();
-        shape.at(0) = batch;
-        FeatureTensor output{spec.at("name"), parse_dtype(spec.at("dtype")), shape, {}};
-        output.bytes.resize(checked_bytes(shape, output.dtype));
-        outputs.push_back(std::move(output));
-    }
-    struct CopyFence {
-        cudaStream_t stream;
-        bool pending{true};
-        ~CopyFence() {
-            if (pending)
-                cudaStreamSynchronize(stream);
-        }
-    } fence{stream};
-    for (auto& output : outputs)
-        check(cudaMemcpyAsync(output.bytes.data(), step_->device_ptr(output.name),
-                              output.bytes.size(), cudaMemcpyDeviceToHost, stream));
+    check(cudaMemcpyAsync(scores.values.data(), step_->device_ptr("scores"), bytes,
+                          cudaMemcpyDeviceToHost, stream));
     check(cudaStreamSynchronize(stream));
-    fence.pending = false;
-    return outputs;
+    return {"scores", std::move(shape), std::move(scores)};
 }
 
 void StagedPipeline::increment(const char* key, std::uint64_t amount) {
@@ -490,7 +496,7 @@ StagedPipeline::score_with_history(const std::vector<std::string>& handles,
     request_->forward_async(bound);
     increment("request_prepare_calls_total");
     bind_context(*request_, config_.at("stages").at(1).at("outputs"), batch);
-    auto outputs = run_step(batch);
+    auto outputs = prototype_scores(run_step(batch));
     const auto now = HistoryClock::now();
     for (auto* entry : selected) {
         entry->touched = now;
