@@ -30,3 +30,25 @@ segmentation (`EdgeTamModel`, checkpoint `onnx-community/EdgeTAM-ONNX`).
 
 Test image provenance and license terms are listed in `ASSET_LICENSES.md`.
 Adapted image-resampling notices are in `families/edgetam/NOTICE`.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family. The fp16 build is the fastest option.
+
+- EdgeTAM is small: about 14M weights in total. The weights come from the
+  ONNX files of `onnx-community/EdgeTAM-ONNX`; no FP8 or NVFP4 checkpoint of
+  EdgeTAM exists, so FP8 would need self-quantization with calibration.
+- The image encoder is a RepViT-M1 backbone with an FPN neck on a 1024 x 1024
+  image. Its convolutions are depthwise 3 x 3 convolutions and narrow 1 x 1
+  convolutions (48 to 384 channels). For this kind of network FP8 was slower
+  than fp16 in this repository: 0.89x to 0.94x for MobileNetV3 and 0.94x to
+  0.99x for EfficientNet-B0, with 0.9 and 1.6 ImageNet top-1 points lost
+  (`timm_mobilenetv3`, `timm_efficientnet`, TensorRT 11.4).
+- The prompt encoder and mask decoder are a two-layer transformer of width
+  256 over 4096 image tokens and a few prompt tokens; their GEMMs are small.
+- For the larger SAM2 Hiera encoder, FP8 gave only 1.02x over bf16 on B200,
+  was close to or slower than fp16, and made the masks clearly worse
+  (`sam2`).
+- NVFP4: TensorRT has no FP4 convolution, and the linears are too small for
+  4-bit weights to save time.
