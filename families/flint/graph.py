@@ -6,10 +6,30 @@ import numpy as np
 import tensorrt as trt
 
 
+# Routed expert stacks are engine inputs, one [experts, out, in] BF16 stack
+# per projection, so the decode and prefill engines of a layer share one copy.
+EXPERT_INPUTS = (
+    ("experts_gate", "gate_proj"),
+    ("experts_up", "up_proj"),
+    ("experts_down", "down_proj"),
+)
+
+
+def expert_shape(config, projection):
+    c = config
+    if projection == "down_proj":
+        return (c.num_experts, c.hidden_size, c.moe_intermediate_size)
+    return (c.num_experts, c.moe_intermediate_size, c.hidden_size)
+
+
 class Graph:
-    def __init__(self, network, weights):
+    """``prefill=False`` builds the one-row decode step; ``prefill=True`` takes
+    ``rows`` prompt positions at once (attention rows are the second axis)."""
+
+    def __init__(self, network, weights, prefill=False):
         self.n = network
         self.weights = weights
+        self.prefill = prefill
         self.storage = []
 
     def cast(self, x, dtype):
@@ -40,6 +60,32 @@ class Graph:
     def reshape(self, x, shape):
         layer = self.n.add_shuffle(x)
         layer.reshape_dims = shape
+        return layer.get_output(0)
+
+    def heads(self, x, count, dim):
+        """[rows, count * dim] -> [count, rows, dim]."""
+        if not self.prefill:
+            return self.reshape(x, (count, 1, dim))
+        layer = self.n.add_shuffle(x)
+        layer.reshape_dims = (-1, count, dim)
+        layer.second_transpose = (1, 0, 2)
+        return layer.get_output(0)
+
+    def int_constant(self, values):
+        values = np.asarray(values, dtype=np.int32)
+        self.storage.append(values)
+        return self.n.add_constant(values.shape, trt.Weights(values)).get_output(0)
+
+    def broadcast_rows(self, x, like):
+        """Repeat [a, 1, b] along the rows axis of ``like`` ([a, rows, c])."""
+        shape = self.cast(self.n.add_shape(like).get_output(0), trt.int32)
+        rows = self.n.add_gather(shape, self.int_constant([1]), 0).get_output(0)
+        size = self.n.add_concatenation(
+            [self.int_constant([x.shape[0]]), rows, self.int_constant([x.shape[2]])]
+        )
+        size.axis = 0
+        layer = self.n.add_slice(x, (0, 0, 0), tuple(x.shape), (1, 0, 1))
+        layer.set_input(2, size.get_output(0))
         return layer.get_output(0)
 
     def op(self, a, b, op):
@@ -83,8 +129,9 @@ class Graph:
         shape = (1,) * (len(x.shape) - 1) + (dim,)
         inv = theta ** (-np.arange(0, dim, 2, dtype=np.float32) / dim)
         frequencies = np.concatenate((inv, inv)).reshape(shape)
+        rows = (1, -1, 1) if self.prefill else (1,) * len(shape)
         angle = self.mul(
-            self.reshape(self.cast(position, trt.float32), (1,) * len(shape)),
+            self.reshape(self.cast(position, trt.float32), rows),
             self.constant(frequencies),
         )
         cos = self.n.add_unary(angle, trt.UnaryOperation.COS).get_output(0)
@@ -104,12 +151,12 @@ class Graph:
     def attention(self, x, prefix, config, layer):
         c = config
         h, kv, d = c.num_attention_heads, c.num_key_value_heads, c.head_dim
-        q = self.reshape(self.linear(x, prefix + ".q_proj.weight"), (h, 1, d))
-        k = self.reshape(self.linear(x, prefix + ".k_proj.weight"), (kv, 1, d))
-        v = self.reshape(self.linear(x, prefix + ".v_proj.weight"), (kv, 1, d))
+        q = self.heads(self.linear(x, prefix + ".q_proj.weight"), h, d)
+        k = self.heads(self.linear(x, prefix + ".k_proj.weight"), kv, d)
+        v = self.heads(self.linear(x, prefix + ".v_proj.weight"), kv, d)
         q = self.norm(q, prefix + ".q_norm.weight", c.rms_norm_eps)
         k = self.norm(k, prefix + ".k_norm.weight", c.rms_norm_eps)
-        position = self.n.add_input("position", trt.int32, (1,))
+        position = self.n.add_input("position", trt.int32, (-1,) if self.prefill else (1,))
         if layer not in c.no_rope_layer_indices:
             q = self.rope(q, position, c.rope_theta, d)
             k = self.rope(k, position, c.rope_theta, d)
@@ -134,9 +181,12 @@ class Graph:
         v = self.n.add_gather(v, ids, 0).get_output(0)
         scores = self.mm(self.cast(q, trt.float32), self.cast(k, trt.float32))
         scores = self.mul(scores, self.constant(np.full((1, 1, 1), d**-0.5)))
-        mask = self.n.add_input("mask", trt.float32, (1, 1, -1))
+        # mask[0, row, column]: 0 where the row may attend the cache column.
+        mask = self.n.add_input("mask", trt.float32, (1, -1 if self.prefill else 1, -1))
         scores = self.add(scores, mask)
         sinks = self.weight(prefix + ".softmax_offset", trt.float32, (h, 1, 1))
+        if self.prefill:
+            sinks = self.broadcast_rows(sinks, q)
         logits = self.n.add_concatenation([sinks, scores])
         logits.axis = 2
         probs = self.n.add_softmax(logits.get_output(0))
@@ -151,9 +201,17 @@ class Graph:
             values.get_output(0),
             trt.MatrixOperation.NONE,
         ).get_output(0)
-        return self.linear(self.reshape(context, (1, h * d)), prefix + ".o_proj.weight")
+        if self.prefill:
+            layer = self.n.add_shuffle(context)
+            layer.first_transpose = (1, 0, 2)
+            layer.reshape_dims = (-1, h * d)
+            context = layer.get_output(0)
+        else:
+            context = self.reshape(context, (1, h * d))
+        return self.linear(context, prefix + ".o_proj.weight")
 
     def moe(self, x, prefix, c):
+        k = c.num_experts_per_tok
         scores = self.cast(self.linear(x, prefix + ".gate.weight"), trt.float32)
         scores = self.n.add_activation(scores, trt.ActivationType.SIGMOID).get_output(0)
         bias_name = prefix + ".gate.expert_bias"
@@ -162,37 +220,58 @@ class Graph:
             if bias_name in self.weights.files
             else scores
         )
-        top = self.n.add_topk(choices, trt.TopKOperation.MAX, c.num_experts_per_tok, 1 << 1)
-        ids = self.reshape(top.get_output(1), (c.num_experts_per_tok,))
-        selected = self.n.add_gather(scores, ids, 1).get_output(0)
+        top = self.n.add_topk(choices, trt.TopKOperation.MAX, k, 1 << 1)
+        ids = top.get_output(1)
+        if self.prefill:
+            gather = self.n.add_gather(scores, ids, 1)
+            gather.num_elementwise_dims = 1  # row n takes its own top-k scores
+            selected = gather.get_output(0)
+        else:
+            ids = self.reshape(ids, (k,))
+            selected = self.n.add_gather(scores, ids, 1).get_output(0)
         total = self.n.add_reduce(selected, trt.ReduceOperation.SUM, 1 << 1, True).get_output(0)
         total = self.add(total, self.constant(np.full((1, 1), 1e-20)))
         probabilities = self.op(selected, total, trt.ElementWiseOperation.DIV)
-        packed = []
-        for projection in ("gate_proj", "up_proj", "down_proj"):
-            matrices = np.stack(
-                [
-                    self.array(f"{prefix}.experts.{e}.{projection}.weight")
-                    for e in range(c.num_experts)
-                ]
-            )
-            weights = self.constant(matrices, trt.bfloat16)
-            packed.append(self.n.add_gather(weights, ids, 0).get_output(0))
-        expanded = self.reshape(x, (1, 1, c.hidden_size))
+        stacks = [
+            self.n.add_input(name, trt.bfloat16, expert_shape(c, projection))
+            for name, projection in EXPERT_INPUTS
+        ]
+        if self.prefill:
+            # [1, rows, in] x [E, out, in]^T -> [E, rows, out]: one batched GEMM
+            # per projection reads each expert once whatever the row count.
+            expanded = self.reshape(x, (1, -1, c.hidden_size))
+            packed = stacks
+        else:
+            # One row reads only its k selected experts.
+            expanded = self.reshape(x, (1, 1, c.hidden_size))
+            packed = [self.n.add_gather(stack, ids, 0).get_output(0) for stack in stacks]
         gate = self.cast(self.mm(expanded, packed[0]), trt.float32)
         up = self.cast(self.mm(expanded, packed[1]), trt.float32)
         silu = self.mul(gate, self.n.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0))
         activation = self.cast(self.mul(silu, up), trt.bfloat16)
-        outputs = self.cast(self.mm(activation, packed[2]), trt.float32)
-        weighted = self.mul(outputs, self.reshape(probabilities, (c.num_experts_per_tok, 1, 1)))
-        result = self.n.add_reduce(weighted, trt.ReduceOperation.SUM, 1 << 0, False).get_output(0)
+        outputs = self.mm(activation, packed[2])
+        if self.prefill:
+            layer = self.n.add_shuffle(outputs)
+            layer.first_transpose = (1, 0, 2)  # [rows, E, hidden]
+            picked = self.n.add_gather(layer.get_output(0), ids, 1)
+            picked.num_elementwise_dims = 1  # row n takes its own top-k outputs
+            outputs = self.cast(picked.get_output(0), trt.float32)
+            weighted = self.mul(outputs, self.reshape(probabilities, (0, k, 1)))
+            axis = 1
+        else:
+            outputs = self.cast(outputs, trt.float32)
+            weighted = self.mul(outputs, self.reshape(probabilities, (k, 1, 1)))
+            axis = 0
+        result = self.n.add_reduce(weighted, trt.ReduceOperation.SUM, 1 << axis, False).get_output(
+            0
+        )
         shared = self.swiglu(x, prefix + ".shared_expert")
         return self.add(self.cast(result, trt.bfloat16), shared)
 
 
-def layer_network(network, weights, c, index):
-    g = Graph(network, weights)
-    x = network.add_input("hidden", trt.bfloat16, (1, c.hidden_size))
+def layer_network(network, weights, c, index, prefill=False):
+    g = Graph(network, weights, prefill)
+    x = network.add_input("hidden", trt.bfloat16, (-1 if prefill else 1, c.hidden_size))
     prefix = f"model.layers.{index}"
     norm = g.norm(x, prefix + ".input_layernorm.weight", c.rms_norm_eps)
     residual = g.add(x, g.attention(norm, prefix + ".self_attn", c, index))

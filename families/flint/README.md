@@ -1,15 +1,24 @@
 # Flint
 
 This family builds Recursive Flint (`RecursiveSI/flint`, 39.8B parameters, about
-2.5B active per token) for `text_continuation` in bf16 on one GPU. The bundle has
-one TensorRT engine per decoder layer and one head engine; the family runtime
-runs them one token at a time and keeps the KV cache. 49 layers: layers 0 and 1
-have a dense SwiGLU MLP, layers 2 to 48 have 256 routed experts (top 6, sigmoid
-router) plus a shared expert. 14 layers use full attention without RoPE and 35
-use sliding-window attention (513 tokens) with RoPE; attention is explicit
-(fp32 scores, learned per-head sinks, 32 query and 4 KV heads). The routed
-experts of a layer are one stacked constant that the engine gathers by the
-router indices. `max_sequence_length` (default 1024) sets the cache profile.
+2.5B active per token) for `text_continuation` in bf16 on one GPU. 49 layers:
+layers 0 and 1 have a dense SwiGLU MLP, layers 2 to 48 have 256 routed experts
+(top 6, sigmoid router) plus a shared expert. 14 layers use full attention
+without RoPE and 35 use sliding-window attention (513 tokens) with RoPE;
+attention is explicit (fp32 scores, learned per-head sinks, 32 query and 4 KV
+heads). `max_sequence_length` (default 1024) sets the cache profile.
+
+The bundle has, per decoder layer, a one-row decode engine
+(`decode/<layer>.plan`), a prefill engine for 2 to 256 prompt rows
+(`prefill/<layer>.plan`) and, for MoE layers, the gate, up and down expert
+stacks once (`experts/<layer>.bin`), plus one head engine. Both engines of a
+layer bind the same device copy of the expert stacks: the decode engine gathers
+the row's 6 experts, the prefill engine runs all 256 experts on the chunk as one
+batched GEMM per projection (each expert read once) and takes each row's 6
+outputs. The runtime keeps the KV cache on the GPU, runs the prompt in chunks of
+up to 256 rows that write the same cache the decode engines read, and runs
+generated tokens one at a time. No chunk has one row (a one-token prompt uses
+the decode engine).
 
 ```bash
 trtmc build RecursiveSI/flint -o flint.bundle --max-sequence-length 1024
@@ -32,9 +41,47 @@ the sampler. A negative `eos_token_id` uses all four end tokens from the pinned
 checkpoint. As with the native interface, a nonnegative override outside the
 vocabulary never matches, so generation can run to the requested budget. The public result owns the generated IDs, decoded suffix and timing.
 
+## Prompt prefill
+
+Before the prefill engines, the prompt ran one token at a time through the
+decode engines, so time to first token grew by about 6.5 ms per prompt token.
+Family runtime (`ITextGeneration::generate`, greedy, 64 new tokens), TensorRT
+11.4, `max_sequence_length` 1024, 3 interleaved rounds x 3 requests, median:
+
+| Prompt tokens | First token B200 (before -> after) | First token B300 | Request B200 | Request B300 |
+|---|---|---|---|---|
+| 5 | 31 -> 20 ms | 31 -> 20 ms | 440 -> 422 ms | 441 -> 427 ms |
+| 300 | 1823 -> 49 ms | 1874 -> 47 ms | 2258 -> 499 ms | 2319 -> 494 ms |
+| 960 | 6474 -> 145 ms | 6578 -> 135 ms | 6970 -> 663 ms | 6946 -> 635 ms |
+
+The decode engines give bit-equal outputs and the same step time (experts as
+inputs instead of constants). Right after a long prefill, decode is 1 to 6 %
+slower per token for a few seconds (same tokens forced: 7.95 -> 8.09 ms on
+B200 and 7.60 -> 7.68 ms on B300 after 960 prompt tokens; with 2 s idle after
+the prefill, 7.98 and 7.62 ms), most likely GPU clock recovery after the GEMM
+burst. TensorRT 11.1 (B200): 300 tokens 1946 -> 50 ms, 960 tokens 6572 -> 148
+ms to the first token.
+
+Cost: device memory after load 76.8 -> 100.6 GiB (each MoE prefill engine has
+0.44 GiB of activation memory for its 256-row profile; 512 rows would double
+that for the same throughput) and the bundle 74.7 -> 77.2 GiB (the
+non-expert weights are in both engines). Quality: teacher-forced KL against
+PyTorch bf16 on the held-out texts below is 0.037 through the prefill engines
+and 0.043 through one-token steps; no non-finite logit on the stress prompts.
+Greedy text can differ from the one-token path after a few tokens, at routing
+near-ties.
+
+Bundles built before this layout (`layers/<layer>.plan`) still load and run
+the prompt one token at a time. A bundle with this layout fails to load on an
+older runtime (`missing Flint engine layers/0.plan`); rebuild or update both
+together.
+
 ## Quantization
 
 FP8 and NVFP4 were measured and are not shipped: the family builds bf16 only.
+The study below was measured before the prefill engines (prompts ran one token
+at a time); its decisions rest on decode speed and loss, which the prefill
+engines do not change, so it was not re-measured.
 
 No ModelOpt FP8 or NVFP4 checkpoint of Flint exists on the Hub (the publisher
 has GGUF and INT4 exports; the other FP8 / NVFP4 repositories are community
