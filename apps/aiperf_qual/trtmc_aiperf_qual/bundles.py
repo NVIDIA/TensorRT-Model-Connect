@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Sequence
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -31,6 +32,7 @@ BUILD_TIMEOUT_S = 3 * 3600
 _PREFETCH_LOCK = threading.Lock()
 _ACTIVE_PREFETCH_PROCS: set[subprocess.Popen[bytes]] = set()
 _PREFETCH_GENERATION = 0
+_PREFETCH_TOUCHED: ContextVar[set[str] | None] = ContextVar("_PREFETCH_TOUCHED", default=None)
 
 # Diagnostic sub-phases of build-failed so operators can immediately separate asset downloads,
 # reference-env setup, C++ family DSO builds, model support resolution, TensorRT compilation,
@@ -506,10 +508,23 @@ def abort_prefetch() -> None:
         _kill_process_group(proc)
 
 
+def _terminate_prefetch_proc(proc: subprocess.Popen[Any]) -> None:
+    _kill_process_group(proc)
+    deadline = time.monotonic() + 5.0
+    while proc.poll() is None and time.monotonic() < deadline:
+        try:
+            proc.wait(timeout=min(0.2, max(0.01, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            break
+        except KeyboardInterrupt:
+            _kill_process_group(proc)
+
+
 def prefetch(environment: Environment, model: Mapping[str, Any]) -> None:
     """Download the model's checkpoints outside the GPU lock, the way the build resolves them."""
     with _PREFETCH_LOCK:
         gen = _PREFETCH_GENERATION
+    touched_sink = _PREFETCH_TOUCHED.get()
     for repo in _downloads(model):
         with _PREFETCH_LOCK:
             if _PREFETCH_GENERATION != gen:
@@ -522,13 +537,11 @@ def prefetch(environment: Environment, model: Mapping[str, Any]) -> None:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        if touched_sink is not None:
+            touched_sink.add(repo)
         with _PREFETCH_LOCK:
             if _PREFETCH_GENERATION != gen:
-                _kill_process_group(proc)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
+                _terminate_prefetch_proc(proc)
                 return
             _ACTIVE_PREFETCH_PROCS.add(proc)
         deadline = time.monotonic() + BUILD_TIMEOUT_S
@@ -537,11 +550,7 @@ def prefetch(environment: Environment, model: Mapping[str, Any]) -> None:
                 with _PREFETCH_LOCK:
                     aborted = _PREFETCH_GENERATION != gen
                 if aborted or time.monotonic() >= deadline:
-                    _kill_process_group(proc)
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        pass
+                    _terminate_prefetch_proc(proc)
                     if aborted:
                         return
                     break
@@ -550,7 +559,12 @@ def prefetch(environment: Environment, model: Mapping[str, Any]) -> None:
                     break
                 except subprocess.TimeoutExpired:
                     continue
+        except BaseException:
+            _terminate_prefetch_proc(proc)
+            raise
         finally:
+            if proc.poll() is None:
+                _terminate_prefetch_proc(proc)
             with _PREFETCH_LOCK:
                 _ACTIVE_PREFETCH_PROCS.discard(proc)
 

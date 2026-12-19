@@ -1462,3 +1462,200 @@ def test_pr_t2_sol_r3_p2_resume_clears_pass_tolerates_torn_json_and_sigint_abort
     elapsed = time.monotonic() - t0
     release.set()
     assert elapsed < 1.0
+
+
+def test_pr_t2_sol_r4_p1_hf_prune_race_and_bundle_unrecorded_heavy_and_legacy_ttl(tmp_path, monkeypatch):
+    """PR-T2 Sol R4 P1-1, P1-2, P1-4, P1-7, P2-2:
+    - P1-1: HF pruning carries expected fingerprint + ledger CAS into locked verified deletion so a
+      revision downloaded after screening is never deleted.
+    - P1-2: Bundle pruning never unlinks heavy files absent from allowed_identities.
+    - P1-4: Advancing refs/main for a second revision preserves an earlier profile's unresolved failure.
+    - P1-7: Legacy TTL guard has zero positive slack (mtime 100.5 > failed_at 100.0 is NOT evicted).
+    - P2-2: Nested failed bundles do not double-count heavy bytes toward budget."""
+    # P1-1: Inject a brand-new revision right after screening before delete_checkpoint executes.
+    from unittest.mock import patch
+    hub = tmp_path / "hub_race"
+    old_snap = hub / "models--org--race" / "snapshots" / "rev1" / "weights.bin"
+    old_snap.parent.mkdir(parents=True)
+    old_snap.write_bytes(b"1" * 4096)
+    retention.record_failed_checkpoint(hub, "org/race", profile="p1", now=100.0)
+
+    real_del = retention.delete_checkpoint
+    injected = {"done": False}
+
+    def inject_before_delete(hub_cache, repo_id, **kwargs):
+        if not injected["done"] and repo_id == "org/race":
+            injected["done"] = True
+            new_snap = hub / "models--org--race" / "snapshots" / "rev2" / "weights.bin"
+            new_snap.parent.mkdir(parents=True)
+            new_snap.write_bytes(b"2" * 4096)
+        return real_del(hub_cache, repo_id, **kwargs)
+
+    with patch.object(retention, "delete_checkpoint", side_effect=inject_before_delete):
+        res = retention.prune_failed_checkpoints(hub, ["org/race"], budget_bytes=0)
+    assert res["evicted"] == []
+    assert (hub / "models--org--race" / "snapshots" / "rev2" / "weights.bin").is_file()
+    assert old_snap.is_file()
+
+    # P1-2: Bundle pruning never unlinks a heavy file absent from allowed_identities.
+    broot = tmp_path / "bundles_unrecorded"
+    bdir = broot / "model-a"
+    bdir.mkdir(parents=True)
+    old_eng = bdir / "old.engine"
+    old_eng.write_bytes(b"O" * 1024)
+    retention.record_failed_bundle(broot, "model-a", profile="p1", now=100.0)
+    new_eng = bdir / "added_after_screen.engine"
+
+    real_evict = retention._evict_heavy_bundle_files
+
+    def add_new_engine_before_evict(directory, *args, **kwargs):
+        new_eng.write_bytes(b"N" * 1024)
+        return real_evict(directory, *args, **kwargs)
+
+    with patch.object(retention, "_evict_heavy_bundle_files", side_effect=add_new_engine_before_evict):
+        res_b = retention.prune_failed_bundles(broot, ["model-a"], budget_bytes=0)
+    assert res_b["evicted"] == ["model-a"]
+    assert not old_eng.exists()
+    assert new_eng.is_file()
+
+    # P1-4: Advancing refs/main for rev2 must NOT drop prof-a's unresolved failure on rev1.
+    hub_ref = tmp_path / "hub_refs"
+    repo_dir = hub_ref / "models--org--refs"
+    (repo_dir / "snapshots" / "rev1").mkdir(parents=True)
+    (repo_dir / "refs").mkdir(parents=True)
+    (repo_dir / "snapshots" / "rev1" / "weights.bin").write_bytes(b"A" * 2048)
+    (repo_dir / "refs" / "main").write_text("rev1\n")
+    retention.record_failed_checkpoint(hub_ref, "org/refs", profile="prof-a", now=100.0)
+    # Second profile downloads rev2 and updates refs/main.
+    (repo_dir / "snapshots" / "rev2").mkdir(parents=True)
+    (repo_dir / "snapshots" / "rev2" / "weights.bin").write_bytes(b"B" * 2048)
+    (repo_dir / "refs" / "main").write_text("rev2-updated\n")
+    retention.record_failed_checkpoint(hub_ref, "org/refs", profile="prof-b", now=200.0)
+    # Clearing prof-b must retain prof-a's pin on the repo.
+    retention.clear_failed_checkpoint(hub_ref, "org/refs", profile="prof-b")
+    assert retention.is_failed_checkpoint(hub_ref, "org/refs")
+
+    # P1-7: Legacy TTL guard rejects mtime 100.5 under fingerprintless failure at 100.0 (zero slack).
+    hub_ttl = tmp_path / "hub_legacy_ttl"
+    w = hub_ttl / "models--org--ttl" / "snapshots" / "s1" / "weights.bin"
+    w.parent.mkdir(parents=True)
+    w.write_bytes(b"X" * 1024)
+    os.utime(w, (100.5, 100.5))
+    os.utime(w.parent, (100.5, 100.5))
+    os.utime(hub_ttl / "models--org--ttl", (100.5, 100.5))
+    (hub_ttl / retention.FAILED_CHECKPOINTS_LEDGER).write_text(
+        json.dumps({"org/ttl": {"failed_at": 100.0, "profile": "old", "profiles": ["old"]}})
+    )
+    res_ttl = retention.prune_failed_checkpoints(hub_ttl, [], ttl_seconds=10.0, now=1000.0)
+    assert res_ttl["evicted"] == []
+    assert w.is_file()
+
+    # P2-2: Nested failed bundles (parent: 1B + nested child: 5B = 6B total) stay within 6B budget.
+    broot_nest = tmp_path / "bundles_nested"
+    (broot_nest / "parent" / "child").mkdir(parents=True)
+    (broot_nest / "parent" / "a.engine").write_bytes(b"x")
+    (broot_nest / "parent" / "child" / "b.engine").write_bytes(b"y" * 5)
+    res_nest = retention.prune_failed_bundles(broot_nest, ["parent", "parent/child"], budget_bytes=6)
+    assert res_nest["evicted"] == []
+    assert (broot_nest / "parent" / "a.engine").is_file()
+    assert (broot_nest / "parent" / "child" / "b.engine").is_file()
+
+
+def test_pr_t2_sol_r4_p1_older_pass_prefetch_launch_interrupted_qual_and_sigint_prefetch(tmp_path, monkeypatch):
+    """PR-T2 Sol R4 P1-3, P1-5, P1-6, P2-1:
+    - P1-3: An older skipped pass never clears a newer failure in the ledger.
+    - P1-5: Failed prefetch subprocess launch leaves checkpoints untouched (not evicted).
+    - P1-6: Interrupted qualification after build.json(checkpoint_touched=False) does not claim HF repos.
+    - P2-1: SIGINT during foreground bundles.prefetch kills the separate-session child process."""
+    import signal
+    import subprocess
+    import sys
+    import threading
+    from trtmc_aiperf_qual import bundles
+
+    # P1-3: Older skipped pass (mtime 100) must NOT clear newer failure (failed_at 200).
+    hub = tmp_path / "hub_p1_3"
+    ckpt = hub / "models--org--shared" / "snapshots" / "rev1" / "weights.bin"
+    ckpt.parent.mkdir(parents=True)
+    ckpt.write_bytes(b"W" * 1024)
+    retention.record_failed_checkpoint(hub, "org/shared", profile="prof-x", now=200.0)
+
+    out_root = tmp_path / "out_p1_3"
+    (out_root / "prof-x").mkdir(parents=True)
+    (out_root / "prof-x" / campaign.RUN_KEY).write_text("key-prof-x\n")
+    rep = out_root / "prof-x" / "report.json"
+    rep.write_text(json.dumps({"verdict": {"category": "pass"}}))
+    os.utime(rep, (100.0, 100.0))
+
+    models = [{"model": "prof-x", "candidate": {"checkpoint": "org/shared"}, "reference": {"model": "org/shared"}}]
+    monkeypatch.setattr(campaign, "_probe_capacity", lambda env, m: (None, None))
+    monkeypatch.setattr(campaign, "_missing_family_dsos", lambda env, m: [])
+    monkeypatch.setattr(campaign, "run_key", lambda env, m: f"key-{m['model']}")
+    env = Environment({"hf_hub_cache": str(hub), "retention": {"hf_cache": "delete_unused"}})
+    recs = campaign.run_all(env, models, out_root, prefetch_next=False, keep_order=True)
+    assert recs[0]["status"] == "skipped"
+    assert retention.is_failed_checkpoint(hub, "org/shared")
+    assert ckpt.is_file()
+
+    # P1-5: Invalid serve_python causes prefetch Popen to fail before launching -> untouched!
+    hub5 = tmp_path / "hub_p1_5"
+    ckpt5 = hub5 / "models--org--untouched" / "snapshots" / "rev1" / "weights.bin"
+    ckpt5.parent.mkdir(parents=True)
+    ckpt5.write_bytes(b"U" * 1024)
+    env5 = Environment({
+        "repo": str(tmp_path),
+        "serve_python": str(tmp_path / "no-such-python"),
+        "hf_hub_cache": str(hub5),
+        "retention": {"bundle": "retain", "hf_cache": "delete_unused", "failed_hf_budget_bytes": 0},
+    })
+    model5 = {
+        "model": "m5",
+        "candidate": {"checkpoint": "org/untouched"},
+        "reference": {"model": "org/untouched"},
+    }
+    monkeypatch.setattr(campaign, "reference_python", lambda e, m: str(tmp_path / "no-such-python"))
+    monkeypatch.setattr(campaign, "warm_selections", lambda e, m: None)
+    rec5 = campaign.run_one(env5, model5, tmp_path / "out_p1_5")
+    assert rec5["category"] == "build-failed"
+    assert rec5["checkpoint_touched"] is False
+    assert rec5["touched_checkpoints"] == []
+    assert ckpt5.is_file()
+    assert not retention.is_failed_checkpoint(hub5, "org/untouched")
+
+    # P1-6: Interrupted qualification after build.json(status="built", checkpoint_touched=False) + report.json
+    # (no retention.json) must preserve checkpoint_touched=False on resume.
+    out6 = tmp_path / "out_p1_6"
+    out6.mkdir()
+    (out6 / "build.json").write_text(json.dumps({
+        "status": "built", "checkpoint_touched": False, "touched_checkpoints": [],
+    }))
+    (out6 / "report.json").write_text(json.dumps({"verdict": {"category": "smoke-fail"}}))
+    ev6 = campaign._finished_failure_evidence(out6, "smoke-fail")
+    assert ev6["owns_checkpoint"] is False
+    assert ev6["touched_checkpoints"] == []
+
+    # P2-1: Real SIGINT during foreground bundles.prefetch kills the spawned child process.
+    spawned: list[subprocess.Popen] = []
+    real_popen = bundles.subprocess.Popen
+
+    def sleeping_popen(cmd, *args, **kwargs):
+        p = real_popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        spawned.append(p)
+        return p
+
+    monkeypatch.setattr(bundles.subprocess, "Popen", sleeping_popen)
+    prev_handler = signal.getsignal(signal.SIGINT)
+    timer = threading.Timer(0.15, lambda: os.kill(os.getpid(), signal.SIGINT))
+    timer.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            bundles.prefetch(
+                Environment({"repo": str(tmp_path), "serve_python": sys.executable}),
+                {"model": "m-sigint", "candidate": {"checkpoint": "org/sigint"}, "reference": {"model": "org/sigint"}},
+            )
+    finally:
+        timer.cancel()
+        signal.signal(signal.SIGINT, prev_handler)
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None, "foreground prefetch child leaked after SIGINT"

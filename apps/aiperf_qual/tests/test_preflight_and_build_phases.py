@@ -1018,3 +1018,88 @@ def test_pr_t2_sol_r3_p2_short_http_response_vlm_tokenized_probe_and_prepared_di
     (env_dir / environments.PREPARED_FILES_MANIFEST).write_text(json.dumps(recorded))
     assert "trtmc-reference/prepared-model/" in recorded
     assert environments._missing_prepared_paths(env_dir) == []
+
+
+def test_pr_t2_sol_r4_p2_vision_preflight_output_and_text_only_and_symlink_required_files(tmp_path):
+    """PR-T2 Sol R4 P2-3 & P2-4:
+    - P2-3a: Vision preflight rejects empty dict / missing .to() / missing input_ids from apply_chat_template(tokenize=True).
+    - P2-3b: Vision request against text-only reference (no vision_config) fails preflight instead of falling back to text template.
+    - P2-4: Regular required file inside a valid prepared-directory symlink passes _missing_prepared_paths."""
+    # P2-3a: VLM processor returning empty {} on tokenize=True must fail.
+    fake_empty = tmp_path / "fake_vlm_empty"
+    fake_empty.mkdir()
+    (fake_empty / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llava'\n"
+        "    vision_config = {}\n"
+        "class _Tok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, **kw): return 'ok'\n"
+        "class _Proc:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    tokenizer = _Tok()\n"
+        "    def apply_chat_template(self, msgs, tokenize=False, **kw):\n"
+        "        return 'rendered' if not tokenize else {}\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoProcessor:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Proc()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Tok()\n"
+    )
+    vlm_model = {
+        "model": "vlm-empty-tok",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/vlm"},
+        "reference": {"backend": "reference", "model": "org/vlm"},
+        "absolute": [{"suite": "vision", "metric": "exact", "suite_definition": {"fields": {"prompt": "prompt", "image": "image_path"}}}],
+    }
+    res_empty = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(fake_empty)}}),
+        vlm_model,
+        python=sys.executable,
+    )
+    assert res_empty["status"] == "fail"
+    assert ".to()" in str(res_empty["checks"].get("chat_template", "")) or "input_ids" in str(res_empty["checks"].get("chat_template", ""))
+
+    # P2-3b: Text-only reference (no vision_config) receiving vision request must fail preflight.
+    fake_text = tmp_path / "fake_text_only"
+    fake_text.mkdir()
+    (fake_text / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llama'\n"
+        "class _Tok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, **kw): return 'rendered'\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Tok()\n"
+    )
+    res_text = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(fake_text)}}),
+        vlm_model,
+        python=sys.executable,
+    )
+    assert res_text["status"] == "fail"
+    assert "vision_config" in str(res_text["checks"].get("chat_template", ""))
+
+    # P2-4: Explicit required regular file inside a symlinked prepared directory must pass.
+    from trtmc_perf_serving import environments
+    env_dir = tmp_path / "ref_env_req_link"
+    shared = tmp_path / "shared_prepared"
+    shared.mkdir()
+    (shared / "weights.safetensors").write_bytes(b"W" * 32)
+    (env_dir / "trtmc-reference").mkdir(parents=True)
+    (env_dir / "trtmc-reference" / "prepared").symlink_to(shared)
+    assert environments._missing_prepared_paths(
+        env_dir, required_paths=("trtmc-reference/prepared/weights.safetensors",)
+    ) == []
+    assert environments._missing_prepared_paths(
+        env_dir, required_paths=("trtmc-reference/prepared/missing.safetensors",)
+    ) == ["trtmc-reference/prepared/missing.safetensors"]

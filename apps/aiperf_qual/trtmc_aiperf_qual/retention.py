@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import time
 from collections.abc import Sequence
@@ -297,20 +298,31 @@ def checkpoint_artifact_fingerprint(hub_cache: Path, repo_id: str) -> dict[str, 
     return fp if (fp["files"] or fp["links"] or fp["dirs"]) else None
 
 
+def _is_hf_mutable_ref(rel: str) -> bool:
+    return rel == "refs" or rel.startswith("refs/")
+
+
 def _checkpoint_fp_subset(older: Any, current: Mapping[str, Any]) -> bool:
-    """True when every file and link recorded in ``older`` is still present unchanged in ``current``."""
+    """True when every immutable revision file and link recorded in ``older`` is still present
+    unchanged in ``current``. Mutable ``refs/*`` branch pointers are excluded when snapshot/blob
+    entries exist so advancing ``refs/main`` for a new revision never drops another profile's
+    unresolved failure on an intact older snapshot."""
     if not isinstance(older, Mapping):
         return False
     old_files = older.get("files") if isinstance(older.get("files"), Mapping) else {}
     old_links = older.get("links") if isinstance(older.get("links"), Mapping) else {}
     cur_files = current.get("files") if isinstance(current.get("files"), Mapping) else {}
     cur_links = current.get("links") if isinstance(current.get("links"), Mapping) else {}
-    if not old_files and not old_links:
+    immut_files = {rel: meta for rel, meta in old_files.items() if not _is_hf_mutable_ref(str(rel))}
+    immut_links = {rel: target for rel, target in old_links.items() if not _is_hf_mutable_ref(str(rel))}
+    check_files = immut_files if (immut_files or immut_links) else old_files
+    check_links = immut_links if (immut_files or immut_links) else old_links
+    if not check_files and not check_links:
         return False
-    for rel, meta in old_files.items():
+    for rel, meta in check_files.items():
         if cur_files.get(rel) != meta:
             return False
-    for rel, target in old_links.items():
+    for rel, target in check_links.items():
         if cur_links.get(rel) != target:
             return False
     return True
@@ -330,6 +342,20 @@ def checkpoint_fingerprint_matches(hub_cache: Path, repo_id: str, recorded: Any)
     }
 
 
+_LINUX_CLOCK_REALTIME_COARSE = 5
+
+
+def _now_ts() -> float:
+    """Wall-clock timestamp aligned with Linux filesystem mtime granularity (CLOCK_REALTIME_COARSE)
+    so files created immediately after a ledger write never appear slightly older than the ledger."""
+    if sys.platform.startswith("linux") and hasattr(time, "clock_gettime"):
+        try:
+            return float(time.clock_gettime(_LINUX_CLOCK_REALTIME_COARSE))
+        except OSError:
+            pass
+    return time.time()
+
+
 def _record_ledger_entry(
     root: Path,
     filename: str,
@@ -347,7 +373,7 @@ def _record_ledger_entry(
             profiles.append(str(existing["profile"]))
         if profile and profile not in profiles:
             profiles.append(profile)
-        ts = time.time() if now is None else float(now)
+        ts = _now_ts() if now is None else float(now)
         existing_ts = existing.get("failed_at")
         if preserve_existing and isinstance(existing_ts, (int, float)):
             ts = min(float(existing_ts), ts)
@@ -364,11 +390,33 @@ def _record_ledger_entry(
     _mutate_ledger(root, filename, _apply)
 
 
-def _clear_ledger_entry(root: Path, filename: str, key: str, *, profile: str = "") -> None:
+def _clear_ledger_entry(
+    root: Path,
+    filename: str,
+    key: str,
+    *,
+    profile: str = "",
+    cleared_at: float | None = None,
+) -> bool:
+    """Remove ``key`` (or one ``profile``) from ``filename``. When ``cleared_at`` is given, refuse to
+    clear any failure whose recorded ``failed_at`` is missing or newer than ``cleared_at``.
+    Returns ``True`` when the profile/key has no newer surviving failure in the ledger."""
+    cleared = True
+
     def _apply(entries: dict[str, dict[str, Any]]) -> bool:
+        nonlocal cleared
         existing = entries.get(key)
         if existing is None:
             return False
+        raw_pfa = existing.get("profile_failed_at")
+        if cleared_at is not None:
+            if profile and isinstance(raw_pfa, Mapping) and profile in raw_pfa:
+                target_ts = raw_pfa.get(profile)
+            else:
+                target_ts = existing.get("failed_at")
+            if not isinstance(target_ts, (int, float)) or float(target_ts) > float(cleared_at):
+                cleared = False
+                return False
         if profile:
             profiles = [p for p in (existing.get("profiles") or []) if isinstance(p, str) and p]
             if existing.get("profile") and existing["profile"] not in profiles:
@@ -378,12 +426,21 @@ def _clear_ledger_entry(root: Path, filename: str, key: str, *, profile: str = "
                 if remaining:
                     existing["profiles"] = remaining
                     existing["profile"] = remaining[-1]
+                    if isinstance(raw_pfa, Mapping):
+                        new_pfa = {str(k): float(v) for k, v in raw_pfa.items()
+                                   if isinstance(k, str) and k in remaining and isinstance(v, (int, float))}
+                        if new_pfa:
+                            existing["profile_failed_at"] = new_pfa
+                            existing["failed_at"] = max(new_pfa.values())
+                        else:
+                            existing.pop("profile_failed_at", None)
                     entries[key] = existing
                     return True
         entries.pop(key, None)
         return True
 
     _mutate_ledger(root, filename, _apply)
+    return cleared
 
 
 def record_failed_bundle(
@@ -431,8 +488,25 @@ def record_failed_bundle(
             profiles.append(str(existing["profile"]))
         if profile and profile not in profiles:
             profiles.append(profile)
-        ts = time.time() if now is None else float(now)
+        ts = _now_ts() if now is None else float(now)
         existing_ts = existing.get("failed_at")
+        profile_failed_at: dict[str, float] = {}
+        if existing_matches_cur:
+            raw_pfa = existing.get("profile_failed_at")
+            if isinstance(raw_pfa, Mapping):
+                for pk, pv in raw_pfa.items():
+                    if isinstance(pk, str) and pk and isinstance(pv, (int, float)):
+                        profile_failed_at[pk] = float(pv)
+            elif isinstance(existing_ts, (int, float)):
+                for old_p in profiles:
+                    if old_p != profile:
+                        profile_failed_at[old_p] = float(existing_ts)
+        if profile:
+            prev_p_ts = profile_failed_at.get(profile)
+            if preserve_existing and prev_p_ts is not None:
+                profile_failed_at[profile] = min(prev_p_ts, ts)
+            else:
+                profile_failed_at[profile] = ts
         if preserve_existing and existing_matches_cur and isinstance(existing_ts, (int, float)):
             ts = min(float(existing_ts), ts)
         entry: dict[str, Any] = {
@@ -440,6 +514,7 @@ def record_failed_bundle(
             "profile": profile or (profiles[-1] if profiles else ""),
             "profiles": profiles,
             "artifact_fingerprint": fingerprint,
+            **({"profile_failed_at": profile_failed_at} if profile_failed_at else {}),
         }
         rec_heavy = artifact_fingerprint.get("heavy") if isinstance(artifact_fingerprint, Mapping) else None
         existing_owned = existing.get("owned_files") if isinstance(existing.get("owned_files"), list) else None
@@ -502,16 +577,29 @@ def record_failed_bundle(
     _mutate_ledger(root, FAILED_BUNDLES_LEDGER, _apply)
 
 
-def clear_failed_bundle(bundle_root: Path, bundle_rel: str, *, profile: str = "") -> None:
-    """Remove a bundle directory (or one profile's failure) from the failed ledger after a passing run."""
+def clear_failed_bundle(
+    bundle_root: Path,
+    bundle_rel: str,
+    *,
+    profile: str = "",
+    cleared_at: float | None = None,
+) -> bool:
+    """Remove a bundle directory (or one profile's failure) from the failed ledger after a passing run.
+    When ``cleared_at`` is given, newer failures are preserved and ``False`` is returned."""
     if not bundle_rel or not bundle_root.is_dir():
-        return
+        return True
     root = bundle_root.resolve()
     resolved = _resolve_bundle_dir(root, bundle_rel)
     canonical_rel = str(resolved.relative_to(root)) if resolved is not None else bundle_rel
-    _clear_ledger_entry(root, FAILED_BUNDLES_LEDGER, canonical_rel, profile=profile)
+    ok_canon = _clear_ledger_entry(
+        root, FAILED_BUNDLES_LEDGER, canonical_rel, profile=profile, cleared_at=cleared_at
+    )
+    ok_raw = True
     if canonical_rel != bundle_rel:
-        _clear_ledger_entry(root, FAILED_BUNDLES_LEDGER, bundle_rel, profile=profile)
+        ok_raw = _clear_ledger_entry(
+            root, FAILED_BUNDLES_LEDGER, bundle_rel, profile=profile, cleared_at=cleared_at
+        )
+    return ok_canon and ok_raw
 
 
 def record_failed_checkpoint(
@@ -549,7 +637,7 @@ def record_failed_checkpoint(
         # Legacy resumed failure without a saved fingerprint: never apply an older failure timestamp
         # to a checkpoint directory whose files were updated after that failure.
         _, latest_mtime = _dir_size_and_mtime(directory)
-        if latest_mtime > float(now) + 1.0:
+        if latest_mtime > float(now):
             return
 
     def _apply(entries: dict[str, dict[str, Any]]) -> bool:
@@ -557,7 +645,7 @@ def record_failed_checkpoint(
         existing_fp = existing.get("artifact_fingerprint")
         same_artifact = bool(isinstance(existing_fp, Mapping) and existing_fp == cur_fp)
         still_present = same_artifact or _checkpoint_fp_subset(existing_fp, cur_fp)
-        ts = time.time() if now is None else float(now)
+        ts = _now_ts() if now is None else float(now)
         # Preserve per-profile failure entries whose failed files are still present on disk so adding a
         # second HF revision in the same repo directory never erases another profile's unresolved failure.
         profile_failures: dict[str, dict[str, Any]] = {}
@@ -612,20 +700,37 @@ def record_failed_checkpoint(
     _mutate_ledger(root, FAILED_CHECKPOINTS_LEDGER, _apply)
 
 
-def clear_failed_checkpoint(hub_cache: Path, repo_id: str, *, profile: str = "") -> None:
-    """Remove a checkpoint repo (or one profile's failure) from the failed ledger after a passing run."""
+def clear_failed_checkpoint(
+    hub_cache: Path,
+    repo_id: str,
+    *,
+    profile: str = "",
+    cleared_at: float | None = None,
+) -> bool:
+    """Remove a checkpoint repo (or one profile's failure) from the failed ledger after a passing run.
+    When ``cleared_at`` is given, refuse to erase a failure recorded after ``cleared_at`` and return ``False``."""
     if not repo_id or not hub_cache.is_dir():
-        return
+        return True
     if not profile:
-        _clear_ledger_entry(hub_cache, FAILED_CHECKPOINTS_LEDGER, repo_id, profile="")
-        return
+        return _clear_ledger_entry(
+            hub_cache, FAILED_CHECKPOINTS_LEDGER, repo_id, profile="", cleared_at=cleared_at
+        )
+
+    cleared = True
 
     def _apply(entries: dict[str, dict[str, Any]]) -> bool:
+        nonlocal cleared
         existing = entries.get(repo_id)
         if existing is None:
             return False
         raw_pf = existing.get("profile_failures")
         if isinstance(raw_pf, Mapping):
+            if cleared_at is not None and profile in raw_pf:
+                pf_meta = raw_pf.get(profile)
+                pf_ts = pf_meta.get("failed_at") if isinstance(pf_meta, Mapping) else None
+                if not isinstance(pf_ts, (int, float)) or float(pf_ts) > float(cleared_at):
+                    cleared = False
+                    return False
             remaining_pf = {
                 str(k): dict(v) for k, v in raw_pf.items()
                 if isinstance(k, str) and k and k != profile and isinstance(v, Mapping)
@@ -650,6 +755,11 @@ def clear_failed_checkpoint(hub_cache: Path, repo_id: str, *, profile: str = "")
                 updated["failed_at"] = float(latest_pf["failed_at"])
             entries[repo_id] = updated
             return True
+        if cleared_at is not None:
+            entry_ts = existing.get("failed_at")
+            if not isinstance(entry_ts, (int, float)) or float(entry_ts) > float(cleared_at):
+                cleared = False
+                return False
         profiles = [p for p in (existing.get("profiles") or []) if isinstance(p, str) and p]
         if existing.get("profile") and existing["profile"] not in profiles:
             profiles.append(str(existing["profile"]))
@@ -664,6 +774,7 @@ def clear_failed_checkpoint(hub_cache: Path, repo_id: str, *, profile: str = "")
         return True
 
     _mutate_ledger(hub_cache, FAILED_CHECKPOINTS_LEDGER, _apply)
+    return cleared
 
 
 def is_failed_checkpoint(hub_cache: Path, repo_id: str) -> bool:
@@ -1046,7 +1157,7 @@ def _evict_heavy_bundle_files(
                 continue
             if allowed_identities is not None:
                 expected = allowed_identities.get(rel_str)
-                if expected is not None and (
+                if expected is None or (
                     int(expected.get("size", -1)) != st.st_size
                     or int(expected.get("mtime_ns", -1)) != st.st_mtime_ns
                     or int(expected.get("ino", -1)) != st.st_ino
@@ -1114,6 +1225,117 @@ def delete_bundle(environment: Environment, model: Mapping[str, Any]) -> dict[st
     return {"status": "deleted", "path": str(directory), "bytes": size}
 
 
+def _delete_verified_checkpoint(root: Path, folder: str, expected_fp: Mapping[str, Any]) -> tuple[str, int]:
+    """Delete only the exact files, links, and empty directories proven by ``expected_fp`` using
+    ``O_NOFOLLOW`` + ``dir_fd`` verification so a fresh revision downloaded concurrently or after
+    screening is never unlinked."""
+    exp_files = dict(expected_fp.get("files") or {})
+    exp_links = dict(expected_fp.get("links") or {})
+    exp_dirs = list(expected_fp.get("dirs") or [])
+    normalized_exp = {"files": exp_files, "links": exp_links, "dirs": exp_dirs}
+    directory = root / folder
+    cur_fp = _checkpoint_artifact_fingerprint(directory)
+    if cur_fp != normalized_exp:
+        return "changed", 0
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        root_fd = os.open(str(root), dir_flags)
+    except OSError:
+        return "changed", 0
+    freed = 0
+    try:
+        repo_fd = _open_rel_nofollow_from_fd(root_fd, (folder,))
+        if repo_fd is None:
+            return "absent", 0
+        try:
+            for rel, meta in exp_files.items():
+                if not isinstance(rel, str) or not isinstance(meta, Mapping):
+                    continue
+                parts = Path(rel).parts
+                if not parts:
+                    continue
+                parent_fd = repo_fd if len(parts) == 1 else _open_rel_nofollow_from_fd(repo_fd, parts[:-1])
+                if parent_fd is None:
+                    continue
+                try:
+                    name = parts[-1]
+                    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                    if (
+                        not stat.S_ISREG(st.st_mode)
+                        or st.st_size != int(meta.get("size", -1))
+                        or st.st_mtime_ns != int(meta.get("mtime_ns", -1))
+                        or st.st_ino != int(meta.get("ino", -1))
+                    ):
+                        continue
+                    os.unlink(name, dir_fd=parent_fd)
+                    freed += st.st_size
+                except OSError:
+                    continue
+                finally:
+                    if parent_fd != repo_fd:
+                        try:
+                            os.close(parent_fd)
+                        except OSError:
+                            pass
+            for rel, target in exp_links.items():
+                if not isinstance(rel, str) or not isinstance(target, str):
+                    continue
+                parts = Path(rel).parts
+                if not parts:
+                    continue
+                parent_fd = repo_fd if len(parts) == 1 else _open_rel_nofollow_from_fd(repo_fd, parts[:-1])
+                if parent_fd is None:
+                    continue
+                try:
+                    name = parts[-1]
+                    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                    if not stat.S_ISLNK(st.st_mode) or os.readlink(name, dir_fd=parent_fd) != target:
+                        continue
+                    os.unlink(name, dir_fd=parent_fd)
+                except OSError:
+                    continue
+                finally:
+                    if parent_fd != repo_fd:
+                        try:
+                            os.close(parent_fd)
+                        except OSError:
+                            pass
+            for rel_dir in sorted(exp_dirs, key=lambda p: len(Path(p).parts), reverse=True):
+                parts = Path(rel_dir).parts
+                if not parts:
+                    continue
+                parent_fd = repo_fd if len(parts) == 1 else _open_rel_nofollow_from_fd(repo_fd, parts[:-1])
+                if parent_fd is None:
+                    continue
+                try:
+                    os.rmdir(parts[-1], dir_fd=parent_fd)
+                except OSError:
+                    continue
+                finally:
+                    if parent_fd != repo_fd:
+                        try:
+                            os.close(parent_fd)
+                        except OSError:
+                            pass
+        finally:
+            try:
+                os.close(repo_fd)
+            except OSError:
+                pass
+        try:
+            os.rmdir(folder, dir_fd=root_fd)
+            return "deleted", freed
+        except FileNotFoundError:
+            return "deleted", freed
+        except OSError:
+            return "partial", freed
+    finally:
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
+
+
 def delete_checkpoint(
     hub_cache: Path,
     repo_id: str,
@@ -1122,9 +1344,11 @@ def delete_checkpoint(
     _protected_targets: set[Path] | None = None,
     _direct_targets: set[Path] | None = None,
     _scan_errors: Sequence[str] | None = None,
+    expected_fingerprint: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Remove one model repository (all revisions) from a Hugging Face hub cache unless a live symlink under
-    ``protected_roots`` references files inside it or the protection scan was incomplete."""
+    ``protected_roots`` references files inside it, the protection scan was incomplete, or
+    ``expected_fingerprint`` no longer matches the on-disk cache state."""
     if not _REPO_ID.match(repo_id) or ".." in repo_id:
         raise ConfigError(f"not a Hugging Face model id: {repo_id!r}")
     folder = "models--" + repo_id.replace("/", "--")
@@ -1157,6 +1381,19 @@ def delete_checkpoint(
             "status": "protected",
             "repo": repo_id,
             "reason": "referenced by live symlink under protected roots",
+        }
+    if expected_fingerprint is not None:
+        status, freed = _delete_verified_checkpoint(root, folder, expected_fingerprint)
+        if status == "deleted":
+            shutil.rmtree(locks, ignore_errors=True)
+            return {"status": "deleted", "repo": repo_id, "bytes": freed}
+        if status == "absent":
+            return {"status": "absent", "repo": repo_id}
+        return {
+            "status": status,
+            "repo": repo_id,
+            "bytes": freed,
+            "reason": "checkpoint modified after screening",
         }
     size = _size(directory)
     shutil.rmtree(directory)
@@ -1322,7 +1559,7 @@ def prune_failed_bundles(
 
         candidates: list[tuple[
             float, int, str, Path, set[str] | None, dict[str, Mapping[str, int]] | None,
-            set[Path], set[Path], list[tuple[str, dict[str, Any]]],
+            set[Path], set[Path], list[tuple[str, dict[str, Any]]], set[Path],
         ]] = []
         protected_skipped: list[str] = []
         for entry, label in sorted(candidate_dirs.items(), key=lambda item: item[1]):
@@ -1386,25 +1623,37 @@ def prune_failed_bundles(
                     for rk, rm in fp_heavy.items():
                         if isinstance(rk, str) and isinstance(rm, Mapping):
                             id_map[rk] = rm
+            heavy = _bundle_artifact_fingerprint(entry)["heavy"]
+            nested_candidates = {
+                other for other in candidate_dirs if other != entry and other.is_relative_to(entry)
+            }
             if id_map:
                 allowed_identities = id_map
+            else:
+                # Even for explicit in-memory failed bundles without ledger entries, pin the
+                # screened heavy-file identities so files written after screening are never unlinked.
+                allowed_identities = {
+                    rel_h: dict(meta_h) for rel_h, meta_h in heavy.items()
+                    if allowed is None or rel_h in allowed
+                }
             _, mtime = _dir_size_and_mtime(entry)
-            # Count only evictable heavy bytes toward the budget so kept small diagnostics never force
-            # eviction of newer heavy artifacts.
-            heavy = _bundle_artifact_fingerprint(entry)["heavy"]
+            # Count only evictable heavy bytes directly owned by this candidate (excluding active paths
+            # and nested candidate subdirectories so nested bundles never double-count heavy bytes).
             size = 0
             for rel_h, meta_h in heavy.items():
                 if allowed is not None and rel_h not in allowed:
                     continue
                 if allowed_identities is not None:
                     exp_h = allowed_identities.get(rel_h)
-                    if exp_h is not None and (
+                    if exp_h is None or (
                         int(exp_h.get("size", -1)) != int(meta_h["size"])
                         or int(exp_h.get("mtime_ns", -1)) != int(meta_h["mtime_ns"])
                         or int(exp_h.get("ino", -1)) != int(meta_h["ino"])
                     ):
                         continue
                 child_h = entry / rel_h
+                if any(child_h.is_relative_to(excl) for excl in active_paths | nested_candidates):
+                    continue
                 if _is_protected(child_h, entry_protected, entry_direct):
                     continue
                 size += int(meta_h["size"])
@@ -1415,14 +1664,17 @@ def prune_failed_bundles(
             effective_ts = min(recorded_times) if recorded_times else mtime
             candidates.append((
                 effective_ts, size, label, entry, allowed, allowed_identities,
-                entry_protected, entry_direct, matched_entries,
+                entry_protected, entry_direct, matched_entries, nested_candidates,
             ))
 
         candidates.sort(key=lambda row: (row[0], row[2]))
-        total_bytes = sum(size for _, size, _, _, _, _, _, _, _ in candidates)
+        total_bytes = sum(size for _, size, _, _, _, _, _, _, _, _ in candidates)
         reclaimed = 0
         evicted: list[str] = []
-        for mtime, size, label, entry, allowed, allowed_identities, entry_protected, entry_direct, matched_entries in candidates:
+        for (
+            mtime, size, label, entry, allowed, allowed_identities,
+            entry_protected, entry_direct, matched_entries, nested_candidates,
+        ) in candidates:
             expired = ttl_seconds is not None and (now_ts - mtime) >= float(ttl_seconds)
             over_budget = budget_bytes is not None and total_bytes > int(budget_bytes)
             if not expired and not over_budget:
@@ -1433,7 +1685,7 @@ def prune_failed_bundles(
                 allowed_rels=allowed,
                 allowed_identities=allowed_identities,
                 bundle_root=root,
-                excluded_dirs=active_paths,
+                excluded_dirs=active_paths | nested_candidates,
                 direct_targets=entry_direct,
                 root_fd=pinned_root_fd,
             )
@@ -1480,8 +1732,7 @@ def prune_failed_checkpoints(
 
     ledger = _read_failure_ledger(root, FAILED_CHECKPOINTS_LEDGER)
     stale_snapshots: dict[str, dict[str, Any]] = {}
-    evicted_snapshots: dict[str, dict[str, Any]] = {}
-    candidates: list[tuple[float, int, str, Path, dict[str, Any] | None]] = []
+    candidates: list[tuple[float, int, str, Path, dict[str, Any] | None, dict[str, Any]]] = []
     protected_skipped: list[str] = []
     for repo in sorted(explicit_repos | set(ledger.keys())):
         if not _REPO_ID.match(repo) or ".." in repo:
@@ -1502,9 +1753,10 @@ def prune_failed_checkpoints(
             continue
         entry_meta = ledger.get(repo)
         size, mtime = _dir_size_and_mtime(directory)
+        cur_fp = _checkpoint_artifact_fingerprint(directory)
+        screened_fp = cur_fp
         if entry_meta is not None:
             entry_fp = entry_meta.get("artifact_fingerprint")
-            cur_fp = _checkpoint_artifact_fingerprint(directory)
             if isinstance(entry_fp, Mapping):
                 expected_fp = {
                     "files": dict(entry_fp.get("files") or {}),
@@ -1518,11 +1770,12 @@ def prune_failed_checkpoints(
                     if not _checkpoint_fp_subset(expected_fp, cur_fp):
                         stale_snapshots[repo] = dict(entry_meta)
                     continue
+                screened_fp = expected_fp
             else:
                 # Legacy/round-two ledger entry without artifact_fingerprint: reject if on-disk files are
                 # newer than the recorded failure timestamp so an old entry cannot TTL-evict a fresh revision.
                 recorded_ts = entry_meta.get("failed_at")
-                if isinstance(recorded_ts, (int, float)) and mtime > float(recorded_ts) + 1.0:
+                if isinstance(recorded_ts, (int, float)) and mtime > float(recorded_ts):
                     stale_snapshots[repo] = dict(entry_meta)
                     continue
                 if not isinstance(recorded_ts, (int, float)):
@@ -1533,7 +1786,11 @@ def prune_failed_checkpoints(
             continue
         recorded_ts = entry_meta.get("failed_at") if isinstance(entry_meta, Mapping) else None
         effective_ts = float(recorded_ts) if isinstance(recorded_ts, (int, float)) else mtime
-        candidates.append((effective_ts, size, repo, directory, dict(entry_meta) if entry_meta is not None else None))
+        candidates.append((
+            effective_ts, size, repo, directory,
+            dict(entry_meta) if entry_meta is not None else None,
+            screened_fp,
+        ))
 
     def _pop_ledger_snapshots(expected: Mapping[str, dict[str, Any]]) -> None:
         if not expected:
@@ -1557,32 +1814,46 @@ def prune_failed_checkpoints(
         }
 
     candidates.sort(key=lambda row: (row[0], row[2]))
-    total_bytes = sum(size for _, size, _, _, _ in candidates)
+    total_bytes = sum(size for _, size, _, _, _, _ in candidates)
     reclaimed = 0
     evicted: list[str] = []
-    for mtime, size, repo, _, snap in candidates:
+    for mtime, size, repo, _, snap, screened_fp in candidates:
         expired = ttl_seconds is not None and (now_ts - mtime) >= float(ttl_seconds)
         over_budget = budget_bytes is not None and total_bytes > int(budget_bytes)
         if not expired and not over_budget:
             continue
-        receipt = delete_checkpoint(
-            hub_cache,
-            repo,
-            protected_roots=protected_roots,
-            _protected_targets=protected,
-            _direct_targets=direct_targets,
-            _scan_errors=scan_errors,
-        )
-        if receipt.get("status") == "deleted":
-            freed = int(receipt.get("bytes") or 0)
-            reclaimed += freed
-            total_bytes = max(0, total_bytes - freed)
-            evicted.append(repo)
+        # Hold the failure-ledger lock across the ledger CAS check, verified deletion, and ledger pop so
+        # a concurrent download or fresh failure recorded after screening can never be deleted.
+        with _ledger_lock(root, FAILED_CHECKPOINTS_LEDGER) as locked:
+            if not locked:
+                protected_skipped.append(repo)
+                continue
+            live_entries = _read_failure_ledger(root, FAILED_CHECKPOINTS_LEDGER)
             if snap is not None:
-                evicted_snapshots[repo] = snap
-        elif receipt.get("status") == "protected":
-            protected_skipped.append(repo)
-    _pop_ledger_snapshots({**stale_snapshots, **evicted_snapshots})
+                if live_entries.get(repo) != snap:
+                    continue
+            elif repo in live_entries:
+                continue
+            receipt = delete_checkpoint(
+                hub_cache,
+                repo,
+                protected_roots=protected_roots,
+                _protected_targets=protected,
+                _direct_targets=direct_targets,
+                _scan_errors=scan_errors,
+                expected_fingerprint=screened_fp,
+            )
+            if receipt.get("status") == "deleted":
+                freed = int(receipt.get("bytes") or 0)
+                reclaimed += freed
+                total_bytes = max(0, total_bytes - freed)
+                evicted.append(repo)
+                if snap is not None and live_entries.get(repo) == snap:
+                    live_entries.pop(repo, None)
+                    _write_failure_ledger(root, FAILED_CHECKPOINTS_LEDGER, live_entries)
+            elif receipt.get("status") == "protected":
+                protected_skipped.append(repo)
+    _pop_ledger_snapshots(stale_snapshots)
     return {"evicted": evicted, "protected_skipped": protected_skipped, "reclaimed_bytes": reclaimed}
 
 

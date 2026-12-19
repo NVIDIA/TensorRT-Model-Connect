@@ -275,7 +275,14 @@ def _missing_prepared_paths(environment: Path, required_paths: Sequence[str] = (
             missing.append(rel)
             continue
         try:
-            if not target.is_symlink() and not target.resolve().is_relative_to(env_root):
+            has_symlink_component = False
+            walk_p = environment
+            for part in rel_path.parts:
+                walk_p = walk_p / part
+                if walk_p.is_symlink():
+                    has_symlink_component = True
+                    break
+            if not has_symlink_component and not target.resolve().is_relative_to(env_root):
                 missing.append(rel)
                 continue
         except (OSError, RuntimeError):

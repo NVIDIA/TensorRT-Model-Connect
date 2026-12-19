@@ -257,7 +257,21 @@ if needs_generic_check:
                         tok_kwargs["return_tensors"] = "pt"
                     except Exception:
                         pass
-                    renderer.apply_chat_template([{"role": "user", "content": tok_content}], **tok_kwargs)
+                    tokenized = renderer.apply_chat_template([{"role": "user", "content": tok_content}], **tok_kwargs)
+                    if not isinstance(tokenized, dict) and not hasattr(tokenized, "get"):
+                        raise ValueError("apply_chat_template(tokenize=True) did not return a mapping")
+                    if not callable(getattr(tokenized, "to", None)):
+                        raise ValueError("apply_chat_template(tokenize=True) result has no .to() method required by serving")
+                    input_ids = tokenized.get("input_ids") if hasattr(tokenized, "get") else None
+                    if input_ids is None:
+                        raise ValueError("apply_chat_template(tokenize=True) returned no input_ids")
+                    ids_shape = getattr(input_ids, "shape", None)
+                    if ids_shape is not None:
+                        if len(ids_shape) == 0 or any(int(dim) <= 0 for dim in ids_shape):
+                            raise ValueError(f"apply_chat_template(tokenize=True) returned empty input_ids shape {ids_shape}")
+                    else:
+                        if len(input_ids) == 0 or (isinstance(input_ids[0], (list, tuple)) and len(input_ids[0]) == 0):
+                            raise ValueError("apply_chat_template(tokenize=True) returned empty input_ids")
             except Exception as error:
                 _fail(key, error)
                 return
@@ -290,8 +304,12 @@ if needs_generic_check:
                 from transformers import AutoTokenizer
                 tok = AutoTokenizer.from_pretrained(ref_model, **kwargs)
                 result["checks"]["tokenizer"] = f"ok ({type(tok).__name__})"
-                if require_text_chat_template or require_vision_chat_template:
+                if require_text_chat_template:
                     _verify_chat_template("chat_template", tok, vision=False)
+                if require_vision_chat_template:
+                    # Serving rejects image_path on models without vision_config/processor.
+                    vkey = "vision_chat_template" if require_text_chat_template else "chat_template"
+                    _fail(vkey, ValueError("vision request requires an image-text-to-text model with vision_config"))
             except Exception as error:
                 _fail("tokenizer", error)
     elif operation == "rerank":
