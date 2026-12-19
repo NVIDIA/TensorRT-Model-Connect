@@ -12,6 +12,9 @@ consumers) and checks the generated tokens against the official Transformers mod
   is 2^-6 = 0.015625, about 23 times the largest departure of the official model run in FP16 from its own FP32
   argmax on 25 image / prompt pairs (0.00069, once in 2,638 tokens); a native token further below the
   FP32 argmax fails.
+* ``teacher_forced_agreement`` (FP8 bundles): fed the prompt plus the native tokens, the FP32 reference must pick at
+  least ``min_top1_agreement`` of the native tokens as its own argmax, and rank every native token within
+  ``max_teacher_forced_gap`` logits of its top logit.
 
 In both cases the native text must equal the official processor's decoding of the native tokens.
 """
@@ -36,7 +39,7 @@ from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
 _TEST_DIR = Path(__file__).resolve().parent
 _FAMILY = _TEST_DIR.parent.name
 _DATA = _TEST_DIR / "data"
-_ORACLES = {"token_exact", "teacher_forced_near_tie"}
+_ORACLES = {"token_exact", "teacher_forced_near_tie", "teacher_forced_agreement"}
 _SECTIONS = {"vision.plan", "decoder.plan", "runtime.json", "tokenizer.json"}
 
 
@@ -47,6 +50,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
         assert manifest["family"] == _FAMILY, path
         assert manifest["task"] == "images_text_to_text", path
         assert manifest["precision"] in {"fp16", "fp32"}, path
+        assert manifest.get("quantization") in {None, "fp8"}, path
         assert isinstance(manifest["hf_id"], str) and isinstance(manifest["hf_revision"], str), path
         assert isinstance(manifest["bundle"], str), path
         assert isinstance(manifest["max_sequence_length"], int), path
@@ -131,6 +135,7 @@ def _bundle(manifest: dict, model_dir: Path, request) -> Path:
                 precision=manifest["precision"],
                 max_sequence_length=manifest["max_sequence_length"],
                 tensor_parallel_size=manifest["tensor_parallel_size"],
+                quantization=manifest.get("quantization"),
             )
         )
         assert bundle.is_file() and bundle.stat().st_size > 0, bundle
@@ -336,11 +341,19 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
             assert native_ids == reference_ids
             assert payload["text"] == reference_text
             return
-        tolerance = float(_thresholds(case_name)["near_tie_logit_tolerance"])
-        record_evidence("thresholds", {"near_tie_logit_tolerance": tolerance})
+        thresholds = _thresholds(case_name)
+        record_evidence("thresholds", thresholds)
         gaps = _teacher_forced_gaps(model, inputs, native_ids, torch)
+        agreement = sum(gap == 0 for gap in gaps) / len(gaps)
         record_evidence("diagnostics", {"max_teacher_forced_gap": max(gaps),
-                                        "near_tie_positions": sum(gap > 0 for gap in gaps)})
+                                        "near_tie_positions": sum(gap > 0 for gap in gaps),
+                                        "top1_agreement": agreement})
+        if case["oracle"] == "teacher_forced_agreement":
+            assert agreement >= float(thresholds["min_top1_agreement"]), \
+                f"the FP32 reference picks only {agreement:.3f} of the native tokens"
+            tolerance = float(thresholds["max_teacher_forced_gap"])
+        else:
+            tolerance = float(thresholds["near_tie_logit_tolerance"])
         assert max(gaps) <= tolerance, f"a native token is {max(gaps):.4f} logits below the FP32 argmax"
         eos = set(json.loads((model_dir / "generation_config.json").read_text())["eos_token_id"])
         assert not eos.intersection(native_ids[:-1]), "the native run continued after an EOS token"
