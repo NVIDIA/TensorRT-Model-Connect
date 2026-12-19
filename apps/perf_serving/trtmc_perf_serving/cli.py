@@ -114,14 +114,19 @@ def _chat_renderer(profile: Any, revision: str | None):
     """Chat-template renderer from the profile checkpoint's tokenizer, or None if it has no template."""
     from transformers import AutoTokenizer
 
-    kwargs = {"revision": revision} if revision else {}
+    from .backends.reference.text import render_chat_prompt
+
+    kwargs: dict[str, Any] = {}
+    if revision:
+        kwargs["revision"] = revision
+    if getattr(profile.model, "trust_remote_code", False):
+        kwargs["trust_remote_code"] = True
     tokenizer = AutoTokenizer.from_pretrained(profile.model.hf_id, **kwargs)
     if not getattr(tokenizer, "chat_template", None):
         return None
 
     def render(messages: list[dict[str, str]], enable_thinking: bool) -> str:
-        return tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False,
-                                             enable_thinking=enable_thinking)
+        return render_chat_prompt(tokenizer, messages, enable_thinking=enable_thinking)
 
     return render
 

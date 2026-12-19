@@ -150,7 +150,30 @@ python3 -m tools.e2e_report "$run/results" -o "$run/report.html"
 git diff --check
 ```
 
+## Verify qualification readiness
+
+Before claiming a ready catalog profile is complete, check its qualification
+configuration under `apps/aiperf_qual/config/` and validate the native + TRTMC
+serving path:
+
+- Confirm the profile's Task is declared in `apps/aiperf_qual/config/tasks.yaml`.
+  If the generic reference adapter (`trtmc_perf_serving.backends.reference`)
+  does not cover the Task or the family requires isolated dependencies (or
+  `build_isolation: false` for native extensions like `detectron2`/`flash-attn`/
+  `mamba-ssm`), add `apps/aiperf_qual/config/models/<profile>.yaml`. If
+  `torch.compile` is known to be unsuitable for the native model, pin
+  `reference.mode: eager` with a brief reason.
+- Run qualification preflight (family DSO, real reference-environment
+  compatibility, and filtered dataset plan) and a local catalog-testcase smoke
+  run when an environment file is available:
+
+```bash
+trtmc-aiperf-qual preflight --environment <env.yaml> --profile <profile>
+trtmc-aiperf-qual run --environment <env.yaml> --model <profile> --smoke
+```
+
 Return the resolved model and revision, family, Task, actual commands,
 runtime directory, report and a copyable invocation. State what was
-verified, what failed, and what could not run. Keep the user's next step
-limited to a genuine missing decision or resource.
+verified, what failed, and what could not run (including any qualification
+exclusions or coverage limits). Keep the user's next step limited to a
+genuine missing decision or resource.

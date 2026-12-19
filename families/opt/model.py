@@ -271,6 +271,49 @@ def _runtime_config(model_dir: Path, config: ModelConfig, **updates) -> dict:
     return runtime
 
 
+def _validate_tokenizer_json(payload: bytes, source: str) -> bytes:
+    try:
+        parsed = json.loads(payload)
+    except Exception as error:
+        raise ValueError(f"OPT tokenizer.json from {source} is not valid JSON: {error}") from error
+    model = parsed.get("model") if isinstance(parsed, dict) else None
+    if not isinstance(model, dict) or not isinstance(model.get("vocab"), dict) or not isinstance(model.get("merges"), list):
+        raise ValueError(
+            f"OPT tokenizer.json from {source} must contain model.vocab (object) and model.merges (array)"
+        )
+    return payload
+
+
+def _resolve_tokenizer_json(model_dir: Path) -> bytes:
+    """Return tokenizer.json bytes for the OPT bundle.
+
+    Checkpoints such as ``facebook/opt-125m`` ship ``vocab.json`` and ``merges.txt``
+    without ``tokenizer.json``. The C++ OPT runtime requires a ``tokenizer.json``
+    bundle section, so synthesize it from the fast Hugging Face tokenizer when absent
+    and fail fast at build time if no valid BPE tokenizer can be exported.
+    """
+    direct = model_dir / "tokenizer.json"
+    if direct.is_file():
+        return _validate_tokenizer_json(direct.read_bytes(), str(direct))
+    try:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            str(model_dir),
+            local_files_only=True,
+            use_fast=True,
+        )
+        backend_tokenizer = getattr(tokenizer, "backend_tokenizer", None)
+        if backend_tokenizer is None or not hasattr(backend_tokenizer, "to_str"):
+            raise RuntimeError("no fast backend_tokenizer available to export tokenizer.json")
+        payload = str(backend_tokenizer.to_str()).encode("utf-8")
+    except Exception as error:
+        raise ValueError(
+            f"OPT bundle requires tokenizer.json (missing in {model_dir} and fast tokenizer synthesis failed: {error})"
+        ) from error
+    return _validate_tokenizer_json(payload, f"synthesized({model_dir})")
+
+
 def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one OPT bundle."""
     if request.dynamic_kv_cache:
@@ -333,6 +376,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         from .quantization import calibrate_opt_fp8
 
         quant_ctx = calibrate_opt_fp8(config, weights, graph_ops)
+    # Validate or synthesize tokenizer.json before building TensorRT engines so missing
+    # tokenizer assets fail fast instead of producing a bundle that crashes at worker load.
+    tokenizer_override = _resolve_tokenizer_json(model_dir)
     writer.set_header(family="opt", task=request.task, backend=request.backend)
     if parallel.enabled:
         for rank in range(parallel.tp_size):
@@ -387,10 +433,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             tensor_parallel_mode="tensor_parallel" if parallel.enabled else "single",
         ),
     )
-    tokenizer_override = None
     for filename in _BUNDLE_FILES:
         path = model_dir / filename
-        if filename == "tokenizer.json" and tokenizer_override is not None:
+        if filename == "tokenizer.json":
             writer.add_bytes(filename, tokenizer_override)
         elif path.is_file():
             writer.add_bytes(filename, path.read_bytes())

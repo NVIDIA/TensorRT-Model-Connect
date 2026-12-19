@@ -14,6 +14,78 @@ from ..base import BackendError, Invocation
 from .common import ReferenceSpec, invocation, load_image, maybe_compile, required, tensor_observation, timed
 
 
+def _plain_chat_text(messages: list[Mapping[str, Any]]) -> str:
+    """Deterministic plain-text fallback when a tokenizer has no ``chat_template``."""
+    parts: list[str] = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            parts.append("".join(str(item.get("text", "")) for item in content if isinstance(item, Mapping) and item.get("type") == "text"))
+    return "\n\n".join(part for part in parts if part)
+
+
+def render_chat_prompt(tokenizer: Any, messages: list[dict[str, Any]], *, enable_thinking: bool = False) -> str:
+    """Render ``messages`` to a string with ``tokenizer.apply_chat_template``, handling custom tokenizers
+    that do not accept ``enable_thinking`` and falling back to plain text when no ``chat_template`` is set."""
+    if not getattr(tokenizer, "chat_template", None):
+        return _plain_chat_text(messages)
+    kwargs: dict[str, Any] = {"add_generation_prompt": True, "tokenize": False, "enable_thinking": enable_thinking}
+    try:
+        return str(tokenizer.apply_chat_template(messages, **kwargs))
+    except TypeError:
+        kwargs.pop("enable_thinking", None)
+        return str(tokenizer.apply_chat_template(messages, **kwargs))
+    except ValueError as error:
+        if "chat_template" in str(error).lower() or "chat template" in str(error).lower():
+            return _plain_chat_text(messages)
+        raise
+
+
+def _tokenize_chat_prompt(
+    tokenizer: Any,
+    prompt: str,
+    *,
+    enable_thinking: bool = False,
+    encoder_decoder: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Apply the tokenizer's chat template when present, falling back to plain-text tokenization."""
+    messages = [{"role": "user", "content": prompt}]
+    if not getattr(tokenizer, "chat_template", None):
+        inputs = tokenizer(prompt, return_tensors="pt")
+        return inputs if encoder_decoder else _without_appended_eos(inputs, tokenizer, prompt)
+    kwargs: dict[str, Any] = {
+        "add_generation_prompt": True,
+        "return_tensors": "pt",
+        "return_dict": True,
+        "enable_thinking": enable_thinking,
+    }
+    try:
+        rendered = tokenizer.apply_chat_template(messages, **kwargs)
+    except TypeError:
+        kwargs.pop("enable_thinking", None)
+        try:
+            rendered = tokenizer.apply_chat_template(messages, **kwargs)
+        except TypeError:
+            text = render_chat_prompt(tokenizer, messages, enable_thinking=enable_thinking)
+            return tokenizer(text, return_tensors="pt", add_special_tokens=False)
+    except ValueError as error:
+        if "chat_template" in str(error).lower() or "chat template" in str(error).lower():
+            inputs = tokenizer(prompt, return_tensors="pt")
+            return inputs if encoder_decoder else _without_appended_eos(inputs, tokenizer, prompt)
+        raise
+    if isinstance(rendered, str):
+        return tokenizer(rendered, return_tensors="pt", add_special_tokens=False)
+    if isinstance(rendered, list):
+        ids = torch.tensor(rendered if (rendered and isinstance(rendered[0], list)) else [rendered], dtype=torch.long)
+        return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+    if isinstance(rendered, torch.Tensor):
+        ids = rendered.unsqueeze(0) if rendered.ndim == 1 else rendered
+        return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+    return rendered
+
+
 def _generation_kwargs(request: Mapping[str, Any]) -> dict[str, Any]:
     # One beam unless the request asks for more: a checkpoint's generation config may default to beam
     # search (Marian: four), while TRTMC decodes greedily.
@@ -121,18 +193,32 @@ class TextGeneration:
         # the chat template applies only with an image or when the request asks for it.
         if self.processor is not None and image_path:
             # An empty prompt is the image alone (OCR models that read a page without an instruction).
-            content: list[dict[str, Any]] = [{"type": "image", "image": load_image(image_path)}]
+            image = load_image(image_path)
+            content: list[dict[str, Any]] = [{"type": "image", "image": image}]
             if prompt:
                 content.append({"type": "text", "text": prompt})
             messages = [{"role": "user", "content": content}]
-            return self.processor.apply_chat_template(
-                messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt")
+            has_template = bool(
+                getattr(self.processor, "chat_template", None)
+                or getattr(self.tokenizer, "chat_template", None)
+            )
+            if has_template and hasattr(self.processor, "apply_chat_template"):
+                try:
+                    return self.processor.apply_chat_template(
+                        messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt")
+                except (ValueError, AttributeError) as error:
+                    if "chat_template" not in str(error).lower() and "chat template" not in str(error).lower():
+                        raise
+            return self.processor(text=prompt, images=image, return_tensors="pt")
         if image_path:
             raise BackendError("image_path requires an image-text-to-text model")
         if request.get("use_chat_template"):
-            return self.tokenizer.apply_chat_template(
-                [{"role": "user", "content": prompt}], add_generation_prompt=True, return_tensors="pt",
-                return_dict=True, enable_thinking=bool(request.get("enable_thinking", False)))
+            return _tokenize_chat_prompt(
+                self.tokenizer,
+                prompt,
+                enable_thinking=bool(request.get("enable_thinking", False)),
+                encoder_decoder=self.encoder_decoder,
+            )
         inputs = self.tokenizer(prompt, return_tensors="pt")
         return inputs if self.encoder_decoder else _without_appended_eos(inputs, self.tokenizer, prompt)
 
@@ -141,7 +227,11 @@ class TextGeneration:
                                    else ({}, None))
         inputs = self._inputs(request)
         _place_source_language(inputs, manual_source, self.tokenizer)
-        inputs = inputs.to(self.spec.device)
+        inputs = (
+            inputs.to(self.spec.device)
+            if hasattr(inputs, "to")
+            else {k: v.to(self.spec.device) if hasattr(v, "to") else v for k, v in inputs.items()}
+        )
         # max_new_tokens excludes the decoder start token, as TRTMC's budget does: the same work.
         kwargs = {**_generation_kwargs(request), **language}
         if self.static_cache:
@@ -223,8 +313,19 @@ class TextEncoder:
         self.max_length = encoder_input_limit(self.tokenizer, config)
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Invocation:
-        batch = self.tokenizer(str(required(request, "prompt")), return_tensors="pt", truncation=self.max_length is not None,
-                               max_length=self.max_length).to(self.spec.device)
+        if request.get("prompt") is not None and request.get("token_ids") is not None:
+            raise BackendError("specify either prompt or token_ids, not both")
+        if request.get("token_ids") is not None:
+            raw_ids = request["token_ids"]
+            if not isinstance(raw_ids, list) or not raw_ids or not all(isinstance(t, int) and not isinstance(t, bool) for t in raw_ids):
+                raise BackendError("token_ids must be a non-empty list of integers")
+            if self.max_length is not None:
+                raw_ids = raw_ids[: self.max_length]
+            input_ids = torch.tensor([raw_ids], dtype=torch.long, device=self.spec.device)
+            batch = {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
+        else:
+            batch = self.tokenizer(str(required(request, "prompt")), return_tensors="pt", truncation=self.max_length is not None,
+                                   max_length=self.max_length).to(self.spec.device)
         pooled = self.spec.operation == "embed"
         all_tokens = not pooled and bool(self.spec.options.get("all_tokens"))
 

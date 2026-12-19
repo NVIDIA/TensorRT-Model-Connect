@@ -17,6 +17,25 @@ from .files import FILE_KEY
 
 # Sent by aiperf/OpenAI clients but irrelevant to the operation request.
 _TRANSPORT_FIELDS = {"model", "stream", "stream_options", "user", "n", "response_format", "encoding_format"}
+# Operations accepting mutually exclusive text sources (``prompt`` or ``token_ids``).
+_TEXT_SOURCE_OPERATIONS = frozenset({"token_scores", "encode", "embed", "generate"})
+
+
+def merge_task_request(operation: str, base_request: Mapping[str, Any], overrides: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge per-request overrides over the catalog base request without leaking suppressed or conflicting fields.
+
+    - Any key explicitly set to ``None`` in ``overrides`` removes that inherited base field (allowing
+      model/suite configs to suppress controls the Task does not declare instead of triggering HTTP 422).
+    - For text-source operations (``token_scores``, ``encode``, ``embed``, ``generate``), providing exactly
+      one of ``prompt`` or ``token_ids`` replaces the catalog default rather than sending both.
+    """
+    inputs = {**base_request, **overrides}
+    for key, value in overrides.items():
+        if value is None:
+            inputs.pop(key, None)
+    if operation in _TEXT_SOURCE_OPERATIONS and (overrides.get("prompt") is None) != (overrides.get("token_ids") is None):
+        inputs.pop("token_ids" if overrides.get("prompt") is not None else "prompt", None)
+    return inputs
 
 
 class RequestError(ValueError):
@@ -32,15 +51,16 @@ def _check_fields(body: Mapping[str, Any], allowed: set[str]) -> None:
 
 
 def _sampling(body: Mapping[str, Any], request: dict[str, Any]) -> None:
-    for source, target in (("max_tokens", "max_new_tokens"), ("max_completion_tokens", "max_new_tokens"),
+    for source, target in (("max_output_tokens", "max_new_tokens"), ("max_tokens", "max_new_tokens"),
+                           ("max_completion_tokens", "max_new_tokens"),
                            ("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
                            ("min_p", "min_p"), ("seed", "seed")):
         if body.get(source) is not None:
             request[target] = body[source]
 
 
-_SAMPLING_FIELDS = {"max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "min_p", "seed",
-                    "stop"}
+_SAMPLING_FIELDS = {"max_output_tokens", "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k",
+                    "min_p", "seed", "stop"}
 # Renders a text-only conversation with the model's chat template: (messages, enable_thinking) -> prompt.
 ChatRenderer = Callable[[list[dict[str, str]], bool], str]
 
@@ -67,6 +87,7 @@ def completion(body: Mapping[str, Any], base: Mapping[str, Any]) -> dict[str, An
         raise RequestError("prompt must be one string")
     request = {**base, "prompt": body["prompt"], "use_chat_template": False}
     request.pop("image_path", None)
+    request.pop("token_ids", None)
     _sampling(body, request)
     return request
 
@@ -100,6 +121,7 @@ def chat(body: Mapping[str, Any], base: Mapping[str, Any], renderer: ChatRendere
     thinking = body.get("enable_thinking")
     request = {**base}
     request.pop("image_path", None)
+    request.pop("token_ids", None)
     if len(messages) == 1:
         text, images = _parts(messages[0])
         if len(images) > 1:
@@ -134,7 +156,9 @@ def embeddings(body: Mapping[str, Any], base: Mapping[str, Any]) -> dict[str, An
         value = value[0]
     if not isinstance(value, str):
         raise RequestError("input must be one string")
-    return {**base, "prompt": value}
+    request = {**base, "prompt": value}
+    request.pop("token_ids", None)
+    return request
 
 
 def ranking(body: Mapping[str, Any], base: Mapping[str, Any]) -> dict[str, Any]:
