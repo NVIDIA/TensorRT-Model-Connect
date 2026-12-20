@@ -52,6 +52,28 @@ def client_for(tmp_path, backend, **config):
     return TestClient(create_app(backend, config)), config
 
 
+@pytest.mark.parametrize("count", [True, False, 1.0, 1.5, "1.5", None, [], {}, "invalid", 2])
+def test_completion_rejects_invalid_choice_counts_before_dispatch(tmp_path, count):
+    backend = FakeBackend("generate")
+    client, _ = client_for(tmp_path, backend)
+
+    response = client.post("/v1/completions", json={"prompt": "hello", "n": count})
+
+    assert response.status_code == 400
+    assert backend.requests == []
+
+
+@pytest.mark.parametrize("count", [1, "1"])
+def test_completion_accepts_one_choice(tmp_path, count):
+    backend = FakeBackend("generate")
+    client, _ = client_for(tmp_path, backend)
+
+    response = client.post("/v1/completions", json={"prompt": "hello", "n": count})
+
+    assert response.status_code == 200
+    assert len(backend.requests) == 1
+
+
 def test_task_route_merges_base_request_materializes_files_and_records_request_id(tmp_path):
     backend = FakeBackend()
     client, config = client_for(tmp_path, backend)

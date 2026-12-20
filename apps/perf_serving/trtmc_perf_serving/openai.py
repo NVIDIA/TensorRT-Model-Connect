@@ -66,7 +66,8 @@ def _check_fields(body: Mapping[str, Any], allowed: set[str]) -> None:
     unknown = sorted(set(body) - allowed - _TRANSPORT_FIELDS)
     if unknown:
         raise RequestError(f"unsupported fields: {', '.join(unknown)}")
-    if int(body.get("n", 1)) != 1:
+    count = body.get("n", 1)
+    if not (type(count) is int and count == 1 or isinstance(count, str) and count == "1"):
         raise RequestError("only n=1 is supported")
 
 
