@@ -483,23 +483,45 @@ def check_family_dso(environment: Environment, model: Mapping[str, Any]) -> dict
     return {"status": "pass", "expected": expected, "missing": []}
 
 
-def _catalog_manifest_testcase(model: Mapping[str, Any]) -> dict[str, Any]:
-    """Read the first testcase from ``candidate.manifest`` when available so catalog-inherited request flags
-    (such as ``use_chat_template: true`` on ``gemma-3-1b.json``) are visible to preflight."""
+def _catalog_manifest_testcases(
+    model: Mapping[str, Any],
+    source: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Read catalog testcase(s) from ``candidate.manifest`` matching ``source`` (named ``testcase``,
+    ``all_testcases``, or the default first testcase) so catalog-inherited flags such as
+    ``use_chat_template: true`` are visible to preflight."""
     manifest_raw = (model.get("candidate") or {}).get("manifest")
     if not isinstance(manifest_raw, (str, Path)) or not str(manifest_raw):
-        return {}
+        return []
     manifest_path = Path(str(manifest_raw))
     if not manifest_path.is_file():
-        return {}
+        return []
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
+        return []
     testcases = data.get("testcases") if isinstance(data, Mapping) else None
-    if isinstance(testcases, list) and testcases and isinstance(testcases[0], Mapping):
-        return dict(testcases[0])
-    return {}
+    if not isinstance(testcases, list):
+        return []
+    valid = [dict(case) for case in testcases if isinstance(case, Mapping)]
+    if not valid:
+        return []
+    if isinstance(source, Mapping):
+        if source.get("all_testcases"):
+            return valid
+        wanted = source.get("testcase")
+        if isinstance(wanted, str) and wanted:
+            matched = [case for case in valid if case.get("name") == wanted]
+            if matched:
+                return matched
+    return [valid[0]]
+
+
+def _catalog_manifest_testcase(model: Mapping[str, Any]) -> dict[str, Any]:
+    """Read the first testcase from ``candidate.manifest`` when available so catalog-inherited request flags
+    (such as ``use_chat_template: true`` on ``gemma-3-1b.json``) are visible to preflight."""
+    cases = _catalog_manifest_testcases(model)
+    return cases[0] if cases else {}
 
 
 def _uses_catalog_request(suite_def: Mapping[str, Any]) -> bool:
@@ -636,7 +658,14 @@ def _chat_template_requirements(
             return None
 
     def _suite_requests(suite_def: Mapping[str, Any], extra_override: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
-        base_req = dict(effective_catalog) if _uses_catalog_request(suite_def) else {}
+        source = suite_def.get("source")
+        if _uses_catalog_request(suite_def):
+            tc_list = _catalog_manifest_testcases(model, source if isinstance(source, Mapping) else None)
+            override_dict = dict(catalog_override) if isinstance(catalog_override, Mapping) else {}
+            base_reqs = [{**tc, **override_dict} for tc in tc_list] if tc_list else [dict(effective_catalog)]
+        else:
+            base_reqs = [{}]
+        base_req = base_reqs[0]
         def_req = suite_def.get("request") if isinstance(suite_def.get("request"), Mapping) else {}
 
         fields_map = suite_def.get("fields") if isinstance(suite_def.get("fields"), Mapping) else {}
@@ -657,9 +686,9 @@ def _chat_template_requirements(
                     return False, None
             return True, value
 
-        def _merge(rec: Mapping[str, Any] | None) -> dict[str, Any]:
+        def _merge(rec: Mapping[str, Any] | None, req_base: Mapping[str, Any] | None = None) -> dict[str, Any]:
             rec_req = rec.get("request") if isinstance(rec, Mapping) else None
-            merged = {**base_req, **(dict(rec_req) if isinstance(rec_req, Mapping) else {})}
+            merged = {**(base_req if req_base is None else req_base), **(dict(rec_req) if isinstance(rec_req, Mapping) else {})}
             for k, v in def_req.items():
                 if v is None:
                     merged.pop(k, None)
@@ -679,7 +708,6 @@ def _chat_template_requirements(
                         merged[k] = v
             return merged
 
-        source = suite_def.get("source")
         if isinstance(source, Mapping) and source.get("kind") == "inline" and isinstance(source.get("records"), list):
             inline_recs = [rec for rec in source["records"] if isinstance(rec, Mapping)]
             selection = suite_def.get("selection")
@@ -698,14 +726,15 @@ def _chat_template_requirements(
             manifest_recs = _local_manifest_records(source, suite_def)
             if manifest_recs:
                 return [_merge(rec) for rec in manifest_recs]
-        fallback = _merge(None)
+        fallbacks = [_merge(None, req_base) for req_base in base_reqs]
         mapped_targets = {v for v in fields_map.values() if isinstance(v, str)}
-        if "messages" in mapped_targets:
-            fallback.setdefault("messages", [])
-        if "use_chat_template" in mapped_targets:
-            if not (isinstance(extra_override, Mapping) and extra_override.get("use_chat_template") is False):
-                fallback["use_chat_template"] = True
-        return [fallback]
+        for fallback in fallbacks:
+            if "messages" in mapped_targets:
+                fallback.setdefault("messages", [])
+            if "use_chat_template" in mapped_targets:
+                if not (isinstance(extra_override, Mapping) and extra_override.get("use_chat_template") is False):
+                    fallback["use_chat_template"] = True
+        return fallbacks
 
     for item in model.get("absolute") or ():
         if not isinstance(item, Mapping):

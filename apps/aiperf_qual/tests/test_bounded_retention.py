@@ -1659,3 +1659,64 @@ def test_pr_t2_sol_r4_p1_older_pass_prefetch_launch_interrupted_qual_and_sigint_
         signal.signal(signal.SIGINT, prev_handler)
     assert len(spawned) == 1
     assert spawned[0].poll() is not None, "foreground prefetch child leaked after SIGINT"
+
+
+def test_pr_3986_review_fixes_checkpoint_tracking_dso_receipt_and_no_backdate(tmp_path):
+    """CodeRabbit review fixes: note_checkpoint_repo_touched exists & records repos,
+    early DSO failure build.json persists bundle_built/bundle_touched=False, and
+    replaying an older saved failure never backdates a newer failure timestamp."""
+    # 1. note_checkpoint_repo_touched works both outside and inside tracking context.
+    retention.note_checkpoint_repo_touched("org/outside-noop")
+    touched: set[str] = set()
+    with retention.track_touched_checkpoint_repos(touched):
+        retention.note_checkpoint_repo_touched("org/tokenizer-repo", revision="abc")
+        retention.note_checkpoint_repo_touched(str(tmp_path))
+    assert touched == {"org/tokenizer-repo"}
+
+    # 2. Replaying an older saved failure (now=100) must not backdate a newer failure (now=300).
+    bundles_root = tmp_path / "bundles"
+    bdir = bundles_root / "m-ts"
+    bdir.mkdir(parents=True)
+    (bdir / "model.engine").write_bytes(b"E" * 4096)
+    retention.record_failed_bundle(bundles_root, "m-ts", profile="p1", now=300.0, built=True)
+    retention.record_failed_bundle(
+        bundles_root, "m-ts", profile="p1", now=100.0, built=True, preserve_existing=True
+    )
+    # A saved pass at t=200 must NOT clear the newer t=300 failure.
+    assert retention.clear_failed_bundle(bundles_root, "m-ts", profile="p1", cleared_at=200.0) is False
+
+    hf_cache = tmp_path / "hf"
+    snap = hf_cache / "models--org--m-ts" / "snapshots" / "rev1"
+    snap.mkdir(parents=True)
+    (snap / "weights.safetensors").write_bytes(b"W" * 4096)
+    retention.record_failed_checkpoint(hf_cache, "org/m-ts", profile="p1", now=300.0)
+    retention.record_failed_checkpoint(
+        hf_cache, "org/m-ts", profile="p1", now=100.0, preserve_existing=True
+    )
+    assert retention.clear_failed_checkpoint(hf_cache, "org/m-ts", profile="p1", cleared_at=200.0) is False
+
+    # 3. Early missing-DSO build.json carries bundle_built=False and bundle_touched=False.
+    repo = tmp_path / "repo"
+    (repo / "families" / "opt").mkdir(parents=True)
+    (repo / "families" / "opt" / "CMakeLists.txt").write_text("add_library(trtmc_family_opt SHARED foo.cpp)\n")
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    out = tmp_path / "run-dso"
+    out.mkdir()
+    env = Environment({"repo": str(repo), "runtime_root": str(runtime_root), "bundle_root": str(bundles_root)})
+    model = {
+        "model": "opt-dso",
+        "family": "opt",
+        "task": "text_continuation",
+        "operation": "generate",
+        "candidate": {"bundle": "m-ts/model.bundle", "checkpoint": "org/m-ts"},
+        "reference": {"backend": "reference", "model": "org/m-ts"},
+    }
+    res = campaign.run_one(env, model, out)
+    assert res["category"] == "build-failed"
+    saved = json.loads((out / "build.json").read_text())
+    assert saved["bundle_built"] is False
+    assert saved["bundle_touched"] is False
+    ev = campaign._finished_failure_evidence(out, "build-failed")
+    assert ev["bundle_built"] is False
+    assert ev["bundle_touched"] is False

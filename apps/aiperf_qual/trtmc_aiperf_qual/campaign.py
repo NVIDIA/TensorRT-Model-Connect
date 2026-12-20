@@ -423,6 +423,8 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
                 f"{', '.join(missing_dsos)} under {runtime_raw}"
             ),
             "preexisting": True,
+            "bundle_built": False,
+            "bundle_touched": False,
             "checkpoint_touched": False,
         }
         (out / "build.json").write_text(json.dumps({**record, **build}, indent=2))
@@ -550,7 +552,11 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
                 record["touched_checkpoints"] = sorted(touched_checkpoints)
                 (out / "build.json").write_text(json.dumps({**record, **build}, indent=2))
         try:
-            report = qualify(model, environment, out)
+            with retention.track_touched_checkpoint_repos(touched_checkpoints):
+                report = qualify(model, environment, out)
+            if touched_checkpoints:
+                record["checkpoint_touched"] = True
+                record["touched_checkpoints"] = sorted(touched_checkpoints)
             verdict = report["verdict"]
             record.update(verdict)
             failure_phase = _classify_report_failure_phase(report)
@@ -559,6 +565,9 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
         except gold_metrics.SandboxUnavailable as error:
             return _sandbox_blocked_result(environment, configured_model, out, started, error)
         except Exception as error:  # noqa: BLE001
+            if touched_checkpoints:
+                record["checkpoint_touched"] = True
+                record["touched_checkpoints"] = sorted(touched_checkpoints)
             reason = _error(error)
             tb = traceback.format_exc()
             failure_phase = bundles.classify_build_phase(reason, tb, default=None)

@@ -18,6 +18,7 @@ are kept: re-judging needs only the reports.
 
 from __future__ import annotations
 
+import contextvars
 import errno
 import fcntl
 import hashlib
@@ -54,6 +55,30 @@ _HEAVY_SUFFIXES = frozenset({
 _REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)?$")
 FAILED_BUNDLES_LEDGER = ".trtmc-failed-bundles.json"
 FAILED_CHECKPOINTS_LEDGER = ".trtmc-failed-checkpoints.json"
+_TOUCHED_CHECKPOINT_REPOS: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+    "_TOUCHED_CHECKPOINT_REPOS", default=None
+)
+
+
+@contextmanager
+def track_touched_checkpoint_repos(target: set[str]) -> Iterator[set[str]]:
+    """Collect Hugging Face checkpoint repositories touched within this execution context."""
+    token = _TOUCHED_CHECKPOINT_REPOS.set(target)
+    try:
+        yield target
+    finally:
+        _TOUCHED_CHECKPOINT_REPOS.reset(token)
+
+
+def note_checkpoint_repo_touched(repo: str | None, *, revision: str | None = None) -> None:
+    """Record a Hugging Face repository ID as touched during the active qualification attempt."""
+    del revision
+    target = _TOUCHED_CHECKPOINT_REPOS.get()
+    if target is None or not isinstance(repo, str):
+        return
+    cleaned = repo.strip()
+    if cleaned and _REPO_ID.match(cleaned) and not Path(cleaned).exists():
+        target.add(cleaned)
 
 
 @contextmanager
@@ -504,11 +529,11 @@ def record_failed_bundle(
         if profile:
             prev_p_ts = profile_failed_at.get(profile)
             if preserve_existing and prev_p_ts is not None:
-                profile_failed_at[profile] = min(prev_p_ts, ts)
+                profile_failed_at[profile] = max(prev_p_ts, ts) if now is not None else min(prev_p_ts, ts)
             else:
                 profile_failed_at[profile] = ts
         if preserve_existing and existing_matches_cur and isinstance(existing_ts, (int, float)):
-            ts = min(float(existing_ts), ts)
+            ts = max(float(existing_ts), ts) if now is not None else min(float(existing_ts), ts)
         entry: dict[str, Any] = {
             "failed_at": ts,
             "profile": profile or (profiles[-1] if profiles else ""),
@@ -672,7 +697,8 @@ def record_failed_checkpoint(
             if (preserve_existing and isinstance(prev_self, Mapping)
                     and prev_self.get("artifact_fingerprint") == cur_fp
                     and isinstance(prev_self.get("failed_at"), (int, float))):
-                self_ts = min(float(prev_self["failed_at"]), ts)
+                prev_val = float(prev_self["failed_at"])
+                self_ts = max(prev_val, ts) if now is not None else min(prev_val, ts)
             profile_failures[profile] = {"failed_at": self_ts, "artifact_fingerprint": cur_fp}
         profiles = list(profile_failures.keys())
         if not profiles and still_present:
@@ -683,7 +709,7 @@ def record_failed_checkpoint(
             profiles.append(profile)
         existing_ts = existing.get("failed_at")
         if preserve_existing and same_artifact and isinstance(existing_ts, (int, float)):
-            ts = min(float(existing_ts), ts)
+            ts = max(float(existing_ts), ts) if now is not None else min(float(existing_ts), ts)
         elif not same_artifact:
             # A newly added revision gets its own failure timestamp so an older profile's failure cannot
             # immediately TTL-evict the freshly populated revision.

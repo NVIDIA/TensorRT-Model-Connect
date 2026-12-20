@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -388,7 +389,16 @@ def test_preflight_catches_missing_adapter_class_and_chat_endpoint_and_online_en
     adapter.write_text("VALUE = 1\n")  # imports cleanly, but defines no Adapter class
 
     real_serving = str(Path(__file__).resolve().parents[3] / "apps" / "perf_serving")
-    env = Environment({"repo": str(repo), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": real_serving}})
+    fake_torch = tmp_path / "fake_torch"
+    fake_torch.mkdir()
+    (fake_torch / "torch.py").write_text(
+        "__version__ = '2.0'\nfloat16 = 'fp16'\nbfloat16 = 'bf16'\nfloat32 = 'fp32'\n"
+    )
+    env = Environment({
+        "repo": str(repo),
+        "serve_python": sys.executable,
+        "serve_env": {"PYTHONPATH": f"{real_serving}{os.pathsep}{fake_torch}"},
+    })
     model = {
         "model": "no-adapter-cls",
         "family": "no_cls",
@@ -500,6 +510,7 @@ def test_preflight_chat_template_checks_vlm_text_chat_and_nested_suite_request(t
     # VLM running text-only chat requires tokenizer.chat_template; processor.chat_template alone must fail.
     fake_site = tmp_path / "fake_site"
     fake_site.mkdir()
+    (fake_site / "torch.py").write_text("__version__ = '2.0'\n")
     (fake_site / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'gemma3'\n"
@@ -722,6 +733,7 @@ def test_pr_t2_sol_reranker_probes_autoprocessor_and_gemma_catalog_chat_template
     fake_pkg = tmp_path / "fake_site"
     tf_dir = fake_pkg / "transformers"
     tf_dir.mkdir(parents=True)
+    (fake_pkg / "torch.py").write_text("__version__ = '2.0'\n")
     (tf_dir / "__init__.py").write_text(
         """
 class AutoConfig:
@@ -867,6 +879,7 @@ def test_pr_t2_sol_r2_p2_directory_in_place_of_required_file_and_vlm_processor_t
     # P2-5: LLaVA-NeXT style VLM with tokenizer.chat_template set but processor.chat_template=None MUST fail vision preflight.
     fake_pkg = tmp_path / "fake_vlm_pkg"
     fake_pkg.mkdir()
+    (fake_pkg / "torch.py").write_text("__version__ = '2.0'\n")
     (fake_pkg / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'llava_next'\n"
@@ -980,6 +993,7 @@ def test_pr_t2_sol_r3_p2_short_http_response_vlm_tokenized_probe_and_prepared_di
     # P2-7: VLM processor passes tokenize=False but fails tokenize=True image request -> preflight must fail.
     fake_pkg = tmp_path / "fake_vlm_tok"
     (fake_pkg / "transformers").mkdir(parents=True)
+    (fake_pkg / "torch.py").write_text("__version__ = '2.0'\n")
     (fake_pkg / "transformers" / "__init__.py").write_text(
         "class AutoConfig:\n"
         "    @classmethod\n"
@@ -1030,6 +1044,7 @@ def test_pr_t2_sol_r4_p2_vision_preflight_output_and_text_only_and_symlink_requi
     # P2-3a: VLM processor returning empty {} on tokenize=True must fail.
     fake_empty = tmp_path / "fake_vlm_empty"
     fake_empty.mkdir()
+    (fake_empty / "torch.py").write_text("__version__ = '2.0'\n")
     (fake_empty / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'llava'\n"
@@ -1070,6 +1085,7 @@ def test_pr_t2_sol_r4_p2_vision_preflight_output_and_text_only_and_symlink_requi
     # P2-3b: Text-only reference (no vision_config) receiving vision request must fail preflight.
     fake_text = tmp_path / "fake_text_only"
     fake_text.mkdir()
+    (fake_text / "torch.py").write_text("__version__ = '2.0'\n")
     (fake_text / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'llama'\n"
@@ -1135,6 +1151,7 @@ def test_pr_t2_sol_r5_p2_mapped_vision_fields_and_unusable_chat_template_outputs
     # P2-4a: Renderer with apply_chat_template = None must fail preflight.
     fake_noncallable = tmp_path / "fake_noncallable"
     fake_noncallable.mkdir()
+    (fake_noncallable / "torch.py").write_text("__version__ = '2.0'\n")
     (fake_noncallable / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'llama'\n"
@@ -1166,6 +1183,7 @@ def test_pr_t2_sol_r5_p2_mapped_vision_fields_and_unusable_chat_template_outputs
     # P2-4b: Vision processor returning 1D input_ids must fail preflight (serving indexes input_ids.shape[1]).
     fake_1d = tmp_path / "fake_1d_vision"
     fake_1d.mkdir()
+    (fake_1d / "torch.py").write_text("__version__ = '2.0'\n")
     (fake_1d / "transformers.py").write_text(
         "class _Arr:\n"
         "    shape = (8,)\n"
@@ -1229,6 +1247,7 @@ def test_pr_t2_sol_r6_p2_1_and_p2_2_inline_chat_template_and_candidate_noncallab
 
     fake_pkg = tmp_path / "fake_cand_noncallable"
     fake_pkg.mkdir()
+    (fake_pkg / "torch.py").write_text("__version__ = '2.0'\n")
     (fake_pkg / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'llama'\n"
@@ -1290,6 +1309,7 @@ def test_pr_t2_sol_r7_p2_2_dotted_inline_fields_and_p2_3_candidate_serve_python_
     # P2-3a: apply_chat_template rejecting enable_thinking kwarg must fail preflight.
     fake_no_think = tmp_path / "fake_no_think"
     fake_no_think.mkdir()
+    (fake_no_think / "torch.py").write_text("__version__ = '2.0'\n")
     (fake_no_think / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'llama'\n"
@@ -1327,6 +1347,8 @@ def test_pr_t2_sol_r7_p2_2_dotted_inline_fields_and_p2_3_candidate_serve_python_
     serve_pkg = tmp_path / "serve_pkg"
     ref_pkg.mkdir()
     serve_pkg.mkdir()
+    (ref_pkg / "torch.py").write_text("__version__ = '2.0'\n")
+    (serve_pkg / "torch.py").write_text("__version__ = '2.0'\n")
     (ref_pkg / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'llama'\n"
@@ -1405,6 +1427,7 @@ def test_pr_t2_sol_r8_p2_4_5_6_manifest_chat_and_serving_parity(tmp_path):
     # P2-5a: Candidate tokenizer requiring trust_remote_code fails preflight even with reference.trust_remote_code=True.
     pkg_trc = tmp_path / "pkg_trc"
     pkg_trc.mkdir()
+    (pkg_trc / "torch.py").write_text("__version__ = '2.0'\n")
     (pkg_trc / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'llama'\n"
@@ -1448,6 +1471,8 @@ def test_pr_t2_sol_r8_p2_4_5_6_manifest_chat_and_serving_parity(tmp_path):
     serve_pkg_5b = tmp_path / "serve_pkg_5b"
     ref_pkg_5b.mkdir()
     serve_pkg_5b.mkdir()
+    (ref_pkg_5b / "torch.py").write_text("__version__ = '2.0'\n")
+    (serve_pkg_5b / "torch.py").write_text("__version__ = '2.0'\n")
     (ref_pkg_5b / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'llama'\n"
@@ -1503,6 +1528,7 @@ def test_pr_t2_sol_r8_p2_4_5_6_manifest_chat_and_serving_parity(tmp_path):
     # P2-6: String-only reference tokenizer rejecting return_tensors must FAIL preflight.
     pkg_str_only = tmp_path / "pkg_str_only"
     pkg_str_only.mkdir()
+    (pkg_str_only / "torch.py").write_text("__version__ = '2.0'\n")
     (pkg_str_only / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'llama'\n"
@@ -1542,6 +1568,7 @@ def test_pr_t2_sol_r9_p1_4_and_p2_6_7_8_ref_rev_manifest_sha_vlm_cand_and_broken
     # preflight must probe reference with revision=None (matching perf_serving CLI), not candidate.revision.
     pkg_rev = tmp_path / "pkg_ref_rev"
     pkg_rev.mkdir()
+    (pkg_rev / "torch.py").write_text("__version__ = '2.0'\n")
     (pkg_rev / "transformers.py").write_text(
         "class _Cfg:\n"
         "    model_type = 'llama'\n"
@@ -1806,3 +1833,42 @@ def test_pr_t2_sol_r10_p2_e_f_g_h(tmp_path, monkeypatch):
     py_h = environments.reference_python(None, ref_root_e, prepare=prep_e)
     assert py_h.parent.parent != env_dir_h
     assert (py_h.parent.parent / "trtmc-reference" / "asset.bin").is_file()
+
+
+def test_preflight_resolves_named_and_all_catalog_testcases(tmp_path):
+    """Named catalog_testcase and all_testcases must inspect the selected testcase(s), not just testcases[0]."""
+    manifest = tmp_path / "multi-tc.json"
+    manifest.write_text(json.dumps({
+        "name": "multi-tc",
+        "hf_id": "org/multi-tc",
+        "testcases": [
+            {"name": "plain", "prompt": "Hello"},
+            {"name": "chat", "prompt": "Hello", "use_chat_template": True},
+        ],
+    }))
+    model_named = {
+        "model": "multi-tc",
+        "catalog_profile": "multi-tc",
+        "family": "gemma",
+        "task": "text_continuation",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/multi-tc", "manifest": str(manifest)},
+        "reference": {"backend": "reference", "model": "org/multi-tc"},
+        "performance": {
+            "suite": {
+                "suite": "named-chat",
+                "source": {"kind": "catalog_testcase", "profile": "multi-tc", "testcase": "chat"},
+            }
+        },
+    }
+    assert preflight._chat_template_requirements(model_named) == (True, False)
+    model_all = {
+        **model_named,
+        "performance": {
+            "suite": {
+                "suite": "all-tc",
+                "source": {"kind": "catalog_testcase", "profile": "multi-tc", "all_testcases": True},
+            }
+        },
+    }
+    assert preflight._chat_template_requirements(model_all) == (True, False)
