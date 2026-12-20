@@ -17,6 +17,7 @@ A precision variant without a configuration of its own takes its highest-precisi
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -27,13 +28,29 @@ import yaml
 from .config import CONFIG_ROOT, ConfigError, Environment, load_suite
 from .compat import configuration
 
-# Operations the generic Hugging Face reference adapters serve (trtmc_perf_serving.backends.reference).
-HF_OPERATIONS = {"generate", "translate", "encode", "embed", "rerank", "classify", "detect", "segment",
-                 "segment_prompted", "extract_features", "transcribe", "generate_audio", "generate_image",
-                 "solve", "regress"}
-# Tasks whose inputs the generic adapters would silently ignore (a world-model context, a text prompt for
-# masks): only a family's own native adapter (``reference.adapter``) serves them.
-NO_GENERIC_TASKS = {"world_model_generation", "text_prompted_segmentation", "initial_image_text_to_video"}
+def _load_generic_adapter_registry() -> tuple[set[str], set[str]]:
+    """Consume the single authoritative generic reference registry from ``trtmc_perf_serving``.
+
+    Prefer the checkout's own ``registry.py`` directly (without importing the parent serving
+    package or PyTorch) so an older installed ``trtmc_perf_serving`` on ``sys.path`` cannot
+    shadow it or pull in optional runtime dependencies.
+    """
+    registry_file = Path(__file__).resolve().parents[2] / "perf_serving" / "trtmc_perf_serving" / "backends" / "reference" / "registry.py"
+    if registry_file.is_file():
+        spec = importlib.util.spec_from_file_location("_trtmc_checkout_reference_registry", registry_file)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"failed to load generic reference registry from {registry_file}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return set(module.supported_operations()), set(module.NO_GENERIC_TASKS)
+    from trtmc_perf_serving.backends.reference.registry import NO_GENERIC_TASKS as _SERVE_NO_GENERIC
+    from trtmc_perf_serving.backends.reference.registry import supported_operations
+
+    return set(supported_operations()), set(_SERVE_NO_GENERIC)
+
+
+# Operations and task exclusions consumed from trtmc_perf_serving.backends.reference.
+HF_OPERATIONS, NO_GENERIC_TASKS = _load_generic_adapter_registry()
 PRECISIONS = ("fp16", "bf16", "fp32")
 # A configuration's numeric precision (its quantization, else its precision): a quantized checkpoint ranks below
 # every unquantized one, and bf16, the usual checkpoint dtype, above fp16.

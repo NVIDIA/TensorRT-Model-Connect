@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +15,8 @@ from typing import Any, Callable, Mapping
 import numpy as np
 import torch
 
-from ..base import BackendError, Invocation
+from ..base import BackendError, BackendUnavailable, Invocation
+from .registry import supports_generic_reference
 
 DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}
 MODES = ("eager", "compile")
@@ -38,6 +40,8 @@ class ReferenceSpec:
     # A family's own native pipeline: a Python file defining ``Adapter(spec, host)`` with
     # ``invoke(request, artifact_base)`` (families/<family>/reference/adapter.py); see ``NativeHost``.
     adapter: str | None = None
+    # The resolved TRTMC Task name (e.g. ``text_continuation``, ``video_text_to_text``), when known.
+    task: str | None = None
 
     @property
     def dtype(self) -> torch.dtype:
@@ -114,10 +118,67 @@ def compile_counts() -> dict[str, int]:
             "graph_breaks": int(sum(counters["graph_break"].values()))}
 
 
+_MIN_INT64 = -(1 << 63)
+_MAX_INT64 = (1 << 63) - 1
+_MAX_UINT64 = (1 << 64) - 1
+
+
+def require_generic_support(spec: ReferenceSpec) -> None:
+    if not supports_generic_reference(spec.operation, spec.task):
+        raise BackendUnavailable(
+            f"task {spec.task!r} requires a family reference adapter (--reference-adapter); "
+            f"the generic {spec.operation!r} adapter cannot serve it"
+        )
+
+
 def required(request: Mapping[str, Any], name: str) -> Any:
     if name not in request:
         raise BackendError(f"{name} is required")
     return request[name]
+
+
+def parse_int(
+    name: str,
+    value: Any,
+    *,
+    minimum: int | None = _MIN_INT64,
+    maximum: int | None = _MAX_INT64,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise BackendError(f"{name} must be an integer")
+    if minimum is not None and value < minimum:
+        raise BackendError(f"{name} must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise BackendError(f"{name} must be <= {maximum}")
+    return value
+
+
+def parse_seed(name: str, value: Any) -> int:
+    return parse_int(name, value, minimum=_MIN_INT64, maximum=_MAX_UINT64)
+
+
+def parse_float(
+    name: str,
+    value: Any,
+    *,
+    minimum: float | None = None,
+    exclusive_min: bool = False,
+    maximum: float | None = None,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise BackendError(f"{name} must be a finite number")
+    try:
+        result = float(value)
+    except OverflowError:
+        raise BackendError(f"{name} must be a finite number") from None
+    if not math.isfinite(result):
+        raise BackendError(f"{name} must be a finite number")
+    if minimum is not None and (result <= minimum if exclusive_min else result < minimum):
+        op = ">" if exclusive_min else ">="
+        raise BackendError(f"{name} must be {op} {minimum}")
+    if maximum is not None and result > maximum:
+        raise BackendError(f"{name} must be <= {maximum}")
+    return result
 
 
 # Output evidence is written after the timed call (the TRTMC worker also stops timing before it

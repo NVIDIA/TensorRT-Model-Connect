@@ -110,18 +110,24 @@ def _reference_precision(profile_precision: str, requested: str | None) -> str:
     return profile_precision if profile_precision in ("fp16", "bf16", "fp32") else "fp16"
 
 
-def _chat_renderer(profile: Any, revision: str | None):
+def _chat_renderer(profile: Any, revision: str | None, *, trust_remote_code: bool = False):
     """Chat-template renderer from the profile checkpoint's tokenizer, or None if it has no template."""
     from transformers import AutoTokenizer
 
-    kwargs = {"revision": revision} if revision else {}
+    from .backends.reference.text import render_chat_prompt
+
+    kwargs: dict[str, Any] = {}
+    if revision:
+        kwargs["revision"] = revision
+    if trust_remote_code:
+        kwargs["trust_remote_code"] = True
     tokenizer = AutoTokenizer.from_pretrained(profile.model.hf_id, **kwargs)
-    if not getattr(tokenizer, "chat_template", None):
+    template = getattr(tokenizer, "chat_template", None)
+    if template is None or (isinstance(template, str) and not template.strip()):
         return None
 
     def render(messages: list[dict[str, str]], enable_thinking: bool) -> str:
-        return tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False,
-                                             enable_thinking=enable_thinking)
+        return render_chat_prompt(tokenizer, messages, enable_thinking=enable_thinking)
 
     return render
 
@@ -166,7 +172,8 @@ def serve(arguments: argparse.Namespace) -> int:
             trust_remote_code=arguments.trust_remote_code,
             deterministic=arguments.deterministic,
             options=_json_object(arguments.reference_options, "--reference-options"),
-            adapter=arguments.reference_adapter))
+            adapter=arguments.reference_adapter,
+            task=profile.task))
     latent_replay = None
     if profile.operation == "generate_image":
         from .latents import Replay, read_checkpoint, snapshot
@@ -183,7 +190,7 @@ def serve(arguments: argparse.Namespace) -> int:
     chat_renderer = None
     if profile.operation == "generate":
         try:
-            chat_renderer = _chat_renderer(profile, revision)
+            chat_renderer = _chat_renderer(profile, revision, trust_remote_code=arguments.trust_remote_code)
         except Exception as error:  # noqa: BLE001 - only the OpenAI chat route needs it
             print(f"trtmc-perf-serve: chat template unavailable ({type(error).__name__}: {error}); "
                   "/v1/chat/completions will reject multi-message requests", file=sys.stderr)
@@ -192,8 +199,10 @@ def serve(arguments: argparse.Namespace) -> int:
         base_request=profile.base_request, records=arguments.records, scratch=arguments.scratch,
         model_name=arguments.model_name or profile.model.name, max_queue=arguments.max_queue,
         keep_artifacts=arguments.keep_artifacts, full_observations=arguments.full_observations,
-        memory_probe=memory_probe, latent_replay=latent_replay, media_root=arguments.media_root, info={"profile": profile.model.name, "testcase": profile.testcase, "family": profile.model.family,
-              "platform": platform.fingerprint(), "host": platform.host_details()})
+        memory_probe=memory_probe, latent_replay=latent_replay, media_root=arguments.media_root,
+        task=profile.task,
+        info={"profile": profile.model.name, "testcase": profile.testcase, "family": profile.model.family,
+              "task": profile.task, "platform": platform.fingerprint(), "host": platform.host_details()})
     try:
         uvicorn.run(create_app(backend, config), host=arguments.host, port=arguments.port, log_level="warning")
     finally:

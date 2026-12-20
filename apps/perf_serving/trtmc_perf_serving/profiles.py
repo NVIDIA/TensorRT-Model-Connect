@@ -26,6 +26,7 @@ class ServingProfile:
     testcase: str
     operation: str
     worker_request: Mapping[str, Any]
+    task: str | None = None
 
     @property
     def base_request(self) -> Mapping[str, Any]:
@@ -55,4 +56,4 @@ def resolve_profile(
     if runtime_root is None:
         request.pop("runtime_root")
     return ServingProfile(model=model, testcase=case.testcase_name, operation=case.operation,
-                          worker_request=request)
+                          worker_request=request, task=case.selected_task or model.task)

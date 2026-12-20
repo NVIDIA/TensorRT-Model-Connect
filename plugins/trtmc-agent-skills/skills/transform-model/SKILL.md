@@ -150,7 +150,35 @@ python3 -m tools.e2e_report "$run/results" -o "$run/report.html"
 git diff --check
 ```
 
+## Verify qualification readiness
+
+Before claiming a ready catalog profile is complete, check its qualification
+configuration under `apps/aiperf_qual/config/` and validate the native + TRTMC
+serving path:
+
+- Confirm the profile's Task is declared in `apps/aiperf_qual/config/tasks.yaml`.
+  If the generic reference adapter (`trtmc_perf_serving.backends.reference`)
+  does not cover the Task or the family requires isolated dependencies (or
+  `build_isolation: false` for native extensions like `detectron2`/`flash-attn`/
+  `mamba-ssm`), add `apps/aiperf_qual/config/models/<profile>.yaml`. If
+  `torch.compile` is known to be unsuitable for the native model, pin
+  `reference.mode: eager` with a brief reason.
+- Verify the qualification environment, inspect the derived profile plan, and
+  run a local smoke qualification when an environment file is available. Run
+  these commands with the qualification orchestrator Python environment created
+  by `apps/aiperf_qual/setup.sh` (not the TensorRT build interpreter):
+
+```bash
+# Activate the qualification environment created by apps/aiperf_qual/setup.sh,
+# or point QUAL_PYTHON directly at its interpreter (e.g. "$QUAL_VENV/bin/python").
+QUAL_PYTHON="${QUAL_PYTHON:-python3}"
+PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. "$QUAL_PYTHON" -m trtmc_aiperf_qual doctor --environment "$ENV"
+PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. "$QUAL_PYTHON" -m trtmc_aiperf_qual plan --environment "$ENV" --profile "$PROFILE"
+PYTHONPATH=apps/aiperf_qual:apps/perf_serving:apps/aiperf_qual/plugins:core/builder:apps/benchmark:. "$QUAL_PYTHON" -m trtmc_aiperf_qual run --environment "$ENV" --profile "$PROFILE" --out "out/$PROFILE" --smoke
+```
+
 Return the resolved model and revision, family, Task, actual commands,
 runtime directory, report and a copyable invocation. State what was
-verified, what failed, and what could not run. Keep the user's next step
-limited to a genuine missing decision or resource.
+verified, what failed, and what could not run (including any qualification
+exclusions or coverage limits). Keep the user's next step limited to a
+genuine missing decision or resource.
