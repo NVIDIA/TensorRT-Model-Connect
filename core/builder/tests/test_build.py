@@ -74,6 +74,58 @@ def test_build_request_rejects_invalid_direct_inputs(
         BuildRequest(**kwargs)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        "max_sequence_length",
+        "image_height",
+        "image_width",
+        "video_num_frames",
+        "max_batch_size",
+        "tensor_parallel_size",
+        "context_parallel_size",
+        "mtp_seq_len",
+    ],
+)
+@pytest.mark.parametrize("value", [True, 2.0, 2.5, float("nan"), "2"])
+def test_build_request_rejects_noninteger_dimensions(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    with pytest.raises(ValueError, match=field):
+        replace(_request(tmp_path), **{field: value})
+
+
+@pytest.mark.parametrize("layers", [(True,), (1.5,), (float("nan"),), ("1",), None])
+def test_build_request_rejects_noninteger_layer_indices(tmp_path: Path, layers: object) -> None:
+    with pytest.raises(ValueError, match="fp32_layers"):
+        replace(_request(tmp_path), fp32_layers=layers)
+
+
+@pytest.mark.parametrize(
+    "field", ["max_batch_size", "tensor_parallel_size", "context_parallel_size"]
+)
+def test_build_request_rejects_missing_required_dimensions(tmp_path: Path, field: str) -> None:
+    with pytest.raises(ValueError, match=field):
+        replace(_request(tmp_path), **{field: None})
+
+
+def test_build_request_accepts_integer_boundaries(tmp_path: Path) -> None:
+    request = replace(
+        _request(tmp_path),
+        max_sequence_length=1,
+        image_height=1,
+        image_width=1,
+        video_num_frames=1,
+        max_batch_size=1,
+        tensor_parallel_size=1,
+        context_parallel_size=1,
+        mtp_seq_len=2,
+        fp32_layers=(0,),
+    )
+    assert request.mtp_seq_len == 2
+    assert request.fp32_layers == (0,)
+
+
 def test_resolver_returns_only_the_explicit_family(tmp_path: Path) -> None:
     assert build_core._resolve_family(_request(tmp_path, family="exact_family")) == "exact_family"
 

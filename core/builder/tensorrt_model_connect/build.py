@@ -61,22 +61,33 @@ class BuildRequest:
         _validate_id("task", self.task)
         if self.backend not in {"trt", "trt_rtx"}:
             raise ValueError("backend must be 'trt' or 'trt_rtx'")
-        if self.max_sequence_length is not None and self.max_sequence_length < 1:
-            raise ValueError("max_sequence_length must be positive")
-        for field in ("image_height", "image_width", "video_num_frames"):
+        optional_sizes = (
+            "max_sequence_length",
+            "image_height",
+            "image_width",
+            "video_num_frames",
+            "mtp_seq_len",
+        )
+        for field in (
+            *optional_sizes,
+            "max_batch_size",
+            "tensor_parallel_size",
+            "context_parallel_size",
+        ):
             value = getattr(self, field)
-            if value is not None and value < 1:
+            if value is None and field in optional_sizes:
+                continue
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ValueError(f"{field} must be an integer")
+            if field != "mtp_seq_len" and value < 1:
                 raise ValueError(f"{field} must be positive")
-        if self.max_batch_size < 1:
-            raise ValueError("max_batch_size must be positive")
-        if self.tensor_parallel_size < 1:
-            raise ValueError("tensor_parallel_size must be positive")
-        if self.context_parallel_size < 1:
-            raise ValueError("context_parallel_size must be positive")
         if self.quantization is not None and not self.quantization:
             raise ValueError("quantization must be non-empty when provided")
-        if any(layer < 0 for layer in self.fp32_layers):
-            raise ValueError("fp32_layers must contain non-negative indices")
+        if not isinstance(self.fp32_layers, (tuple, list)) or any(
+            not isinstance(layer, int) or isinstance(layer, bool) or layer < 0
+            for layer in self.fp32_layers
+        ):
+            raise ValueError("fp32_layers must contain non-negative integer indices")
         if not isinstance(self.dynamic_kv_cache, bool):
             raise ValueError("dynamic_kv_cache must be a bool")
         if self.graph_transform is not None and not callable(self.graph_transform):
