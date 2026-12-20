@@ -83,10 +83,26 @@ def response_body(record: Mapping[str, Any]) -> dict[str, Any]:
     return found
 
 
+def _valid_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
 def observation(body: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(body.get("trtmc_observation"), Mapping):
-        return dict(body["trtmc_observation"])
-    if body.get("_observation_truncated"):
+        obs = dict(body["trtmc_observation"])
+        if body.get("_observation_truncated") is True and "text" not in obs and _valid_sha256_hex(body.get("_observation_text_sha256")):
+            obs["text"] = NormalizedSampleId(_HASH_ID_PREFIX + body["_observation_text_sha256"])
+        return obs
+    if body.get("_observation_truncated") is True:
+        if isinstance(body.get("_choices_text"), str) or _valid_sha256_hex(body.get("_choices_text_sha256")):
+            result = dict(body.get("usage") or {})
+            if result.get("completion_tokens") is not None:
+                result["output_tokens"] = result["completion_tokens"]
+            if isinstance(body.get("_choices_text"), str):
+                result["text"] = body["_choices_text"]
+            elif _valid_sha256_hex(body.get("_choices_text_sha256")):
+                result["text"] = NormalizedSampleId(_HASH_ID_PREFIX + body["_choices_text_sha256"])
+            return result
         return {}
     result = dict(body.get("usage") or {})
     if result.get("completion_tokens") is not None:
@@ -376,7 +392,7 @@ def normalize_sample_id(value: Any) -> Any:
         return value
     if isinstance(value, str):
         if len(value) > _LONG_ID_HASH_THRESHOLD:
-            return NormalizedSampleId(_HASH_ID_PREFIX + hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest())
+            return NormalizedSampleId(_HASH_ID_PREFIX + hashlib.sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest())
         if value.startswith((_HASH_ID_PREFIX, _LITERAL_ID_PREFIX)):
             return NormalizedSampleId(_LITERAL_ID_PREFIX + value)
         return NormalizedSampleId(value)
@@ -726,14 +742,21 @@ class Session:
             req_probs = list(self.request_problems(payload))
             if "payload" in overflowed:
                 req_probs.append("payload_overflow_unverified")
+            out_ref: dict[str, Any] = {
+                "aiperf_run": recorded_path(self.out, run.directory),
+                "record_index": ordinal,
+                "request_id": body.get("request_id") or body.get("id"),
+            }
+            if raw.get("_source_file") is not None and raw.get("_source_record_index") is not None:
+                out_ref["source_file"] = str(raw["_source_file"])
+                out_ref["source_record_index"] = int(raw["_source_record_index"])
             rows.append({"sample_id": sample, "unit_id": str(unit), "request_sha": request_key,
                          "model_call_ms": ms if valid_time else None, "valid": bool(valid and valid_time),
                          "output_valid": bool(valid), "work": work,
                          **({"reference_device": timing["reference_device"]} if timing.get("reference_device") else {}),
                          "capacity_rejection": capacity_rejection(raw) if identity.get("side") == "candidate" else None,
                          "request_problems": req_probs,
-                         "output_ref": {"aiperf_run": recorded_path(self.out, run.directory), "record_index": ordinal,
-                                        "request_id": body.get("request_id") or body.get("id")}})
+                         "output_ref": out_ref})
         if strict_deadline:
             cancel.check()
         if strict_deadline and deadline is not None and time.monotonic() >= deadline:
