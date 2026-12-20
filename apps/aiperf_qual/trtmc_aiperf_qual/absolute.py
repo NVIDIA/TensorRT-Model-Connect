@@ -19,29 +19,47 @@ is judged on the per-problem seed means.
 
 from __future__ import annotations
 
+import contextvars
+import copy
 import functools
 import hashlib
 import json
+import math
 import re
 import shutil
+import socket
 import statistics
+import subprocess
 import tempfile
 import threading
+import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from . import cancel, execution, gold_metrics, noninferiority
-from .aiperf_runner import run_aiperf
+from . import cancel, execution, gold_metrics, noninferiority, services
+from .aiperf_runner import RAW_EXPORT, READY_MARKER, FailFastError, run_aiperf
 from .config import ConfigError, Environment
 from .judge import CPU_REFERENCE_TIMING, light
-from .services import serving_replicas
+from .services import _alive, serving_replicas
 from .suites import SELECTION_SEED, build_suite, request_sha
 
 WORKLOAD_MARGIN_PERCENT = 5.0
 # A request answers within seconds; whole-benchmark runs of large native models take hours.
 RUN_TIMEOUT_S = 12 * 3600
+# Hard budgets for torch.compile references: bounded 2-sample probe, shorter per-request timeout,
+# and bounded settle() calls so dynamic-shape recompiles fall back to eager instead of stalling hours.
+COMPILE_PROBE_BUDGET_S = 600.0
+COMPILE_REQUEST_TIMEOUT_S = 300.0
+SETTLE_REQUEST_TIMEOUT_S = 1800.0
+COMPILE_HIGH_GRAPH_BREAKS = 10
+COMPILE_PROBE_MAX_TOKENS = 16
+COMPILE_POLL_INTERVAL_S = 5.0
+
+
+class CompileBudgetError(RuntimeError):
+    """A torch.compile reference exceeded its compile budget or failed fast."""
 
 
 def run_timeout(environment: Environment, model: Mapping[str, Any]) -> float:
@@ -55,6 +73,50 @@ def run_timeout(environment: Environment, model: Mapping[str, Any]) -> float:
     if deadline:
         return float(deadline)
     return RUN_TIMEOUT_S
+
+
+def _validate_positive_seconds(raw: Any, key: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)) or float(raw) <= 0:
+        raise ConfigError(f"{key} must be positive seconds, got {raw!r}")
+    return float(raw)
+
+
+def _positive_budget_seconds(environment: Environment | None, model: Mapping[str, Any] | None,
+                             key: str, default: float) -> float:
+    """Resolve a compile budget with explicit precedence: model ``reference.<key>`` overrides
+    environment ``<key>``, which overrides ``default``. Both sources are validated strictly."""
+    ref = (model or {}).get("reference")
+    model_raw = ref.get(key) if isinstance(ref, Mapping) else None
+    env_raw = environment.values.get(key) if environment is not None else None
+    if model_raw is not None:
+        return _validate_positive_seconds(model_raw, f"reference.{key}")
+    if env_raw is not None:
+        return _validate_positive_seconds(env_raw, key)
+    return default
+
+
+def compile_probe_budget(environment: Environment | None, model: Mapping[str, Any]) -> float:
+    """Total wall-clock budget for the torch.compile probe before forcing fallback to eager."""
+    budget = _positive_budget_seconds(environment, model, "compile_probe_timeout_s", COMPILE_PROBE_BUDGET_S)
+    return min(budget, run_timeout(environment, model)) if environment is not None else budget
+
+
+def compile_request_timeout(environment: Environment | None, model: Mapping[str, Any]) -> float:
+    """Per-request timeout for AIPerf runs against a torch.compile reference."""
+    timeout = _positive_budget_seconds(environment, model, "compile_request_timeout_s", COMPILE_REQUEST_TIMEOUT_S)
+    return min(timeout, run_timeout(environment, model)) if environment is not None else timeout
+
+
+def settle_timeout(environment: Environment | None, model: Mapping[str, Any], *, mode: str = "eager") -> float:
+    """Per-request timeout for settle() calls.
+
+    For torch.compile references, cap at ``compile_request_timeout`` (bounded by ``run_timeout``).
+    For candidate and eager references, preserve ``run_timeout`` (identical to main).
+    """
+    total = run_timeout(environment, model)
+    if mode == "compile":
+        return min(total, compile_request_timeout(environment, model))
+    return total
 
 
 @functools.lru_cache(maxsize=None)
@@ -199,7 +261,27 @@ def plan(environment: Environment, model: Mapping[str, Any], item: Mapping[str, 
 
     chosen = problems(item["plugin"], item.get("tasks"), int(item.get("n_shots", 0)),
                       selection_environment(environment, model, item))
-    return [{"task": problem.task, "gold": problem.ground_truth} for problem in chosen]
+    def _problem_generation_size(problem: Any) -> int | None:
+        raw = getattr(problem, "generation_size", None)
+        if raw is None:
+            meta = getattr(problem, "metadata", None)
+            if isinstance(meta, Mapping):
+                raw = meta.get("generation_size")
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    return [{
+        "task": problem.task,
+        "gold": problem.ground_truth,
+        **({"probe_prompt": problem.prompt} if isinstance(getattr(problem, "prompt", None), str) else {}),
+        **({"probe_messages": problem.raw_messages} if getattr(problem, "raw_messages", None) else {}),
+        **({"generation_size": size} if (size := _problem_generation_size(problem)) is not None else {}),
+    } for problem in chosen]
 
 
 def _audio_fitted(environment: Environment, samples: Sequence[Mapping[str, Any]],
@@ -364,10 +446,18 @@ def _suite_side(environment: Environment, service: Mapping[str, Any], model: Map
     with open(inputs, "w") as handle:
         for problem in problems:
             handle.write(json.dumps({"text": json.dumps({"request": problem["request"]})}) + "\n")
-    run = run_aiperf(environment, out, ["--endpoint-type", "trtmc_task",
-                                        *_targets(service, f"/v1/tasks/{model['operation']}"), "--input-file", str(inputs), "--custom-dataset-type", "single_turn",
-                                        "--dataset-sampling-strategy", "sequential",
-                                        "--request-count", str(len(problems))], timeout_s=run_timeout(environment, model))
+    compile_kwargs = compile_aiperf_kwargs(environment, service, model, out)
+    try:
+        run = run_aiperf(environment, out, ["--endpoint-type", "trtmc_task",
+                                            *_targets(service, f"/v1/tasks/{model['operation']}"), "--input-file", str(inputs), "--custom-dataset-type", "single_turn",
+                                            "--dataset-sampling-strategy", "sequential",
+                                            "--request-count", str(len(problems))], timeout_s=run_timeout(environment, model),
+                         **compile_kwargs)
+    except (FailFastError, subprocess.TimeoutExpired) as error:
+        if service.get("mode") == "compile":
+            _force_stop_service(service)
+            raise CompileBudgetError(f"torch.compile aborted during {item['suite']}: {error}") from error
+        raise
     by_request, timing_by_request, rejected, failing = {}, {}, {}, []
     for record in run.raw_records():
         if record.get("status") != 200 or not record.get("responses"):
@@ -446,8 +536,17 @@ def _run_side(environment: Environment, service: Mapping[str, Any], model: Mappi
     runs: dict[str, Any] = {"records": {}, "exit": {}, "timings": {}}
     for seed in item.get("seeds") or [None]:  # smoke too: the seed-mean scorer of a sampled model runs
         name = "greedy" if seed is None else f"seed{seed}"
-        run = run_aiperf(environment, out / f"{item['suite']}-{name}", _arguments(model, item, service, count, seed),
-                         env=selection_environment(environment, model, item), timeout_s=run_timeout(environment, model))
+        run_out = out / f"{item['suite']}-{name}"
+        compile_kwargs = compile_aiperf_kwargs(environment, service, model, run_out)
+        try:
+            run = run_aiperf(environment, run_out, _arguments(model, item, service, count, seed),
+                             env=selection_environment(environment, model, item), timeout_s=run_timeout(environment, model),
+                             **compile_kwargs)
+        except (FailFastError, subprocess.TimeoutExpired) as error:
+            if service.get("mode") == "compile":
+                _force_stop_service(service)
+                raise CompileBudgetError(f"torch.compile aborted during {item['suite']}: {error}") from error
+            raise
         side = plugin_side(run, problems, capacity=capacity)
         for key in ("records", "exit", "timings", "rejected", "failed"):
             if key in side:
@@ -463,7 +562,7 @@ def plugin_side(run, problems: Sequence[Mapping[str, Any]], *, capacity: bool = 
         raise ValueError(f"accuracy inputs contain {len(indices)} questions, expected {len(problems)}")
 
     def index(metadata):
-        identity = metadata.get("conversation_id")
+        identity = execution.normalize_sample_id(metadata.get("conversation_id"))
         if identity not in indices:
             raise ValueError(f"accuracy conversation {identity!r} is absent from saved inputs")
         return indices[identity]
@@ -510,6 +609,9 @@ def plugin_side(run, problems: Sequence[Mapping[str, Any]], *, capacity: bool = 
 def unanswered(record: Mapping[str, Any]) -> bool:
     """A request without an answer (an HTTP or transport failure). An HTTP 200 with empty content (AIPerf's
     InvalidInferenceResultError) is an answer: AIPerf grades it, as a wrong one."""
+    overflowed = record.get("_overflow_fields") or ()
+    if "status" in overflowed or "error" in overflowed:
+        return True
     if record.get("status") != 200:
         return True
     error = record.get("error")
@@ -521,8 +623,37 @@ CAPACITY_WORDS = ("exceed", "capacity", "exhaust")
 # TRTMC's rejection of an input beyond the bundle's shipped capacity: exceeding its prompt or cache length or an
 # input limit ("prompt exceeds the prefill profile", "exceeds the model's fixed KV cache capacity", "exceeded its
 # fixed cache length", "exceeds the bundle's single-segment limit"), not any other rejected request.
-CAPACITY_LIMIT = re.compile(r"\b(exceed|exhaust)\w*\b.*\b(prefill profile|kv ?cache|cache length|max_length|max_seq_len"
-                            r"|max_input_duration|segment limit|engine capacity)", re.IGNORECASE)
+CAPACITY_VERB_RE = re.compile(r"\b(?:exceed|exhaust)\w*\b", re.IGNORECASE)
+CAPACITY_NOUN_RE = re.compile(
+    r"\b(?:prefill profile|kv ?cache|cache length|max_length|max_seq_len"
+    r"|max_input_duration|segment limit|engine capacity)",
+    re.IGNORECASE,
+)
+
+
+class _CapacityLimitMatcher:
+    """Linear-time two-phase matcher equivalent to ``\\b(exceed|exhaust)\\w*\\b.*\\b(<limit>)``
+    (matching within a single line without DOTALL and without trailing word boundary on ``<limit>``)
+    without quadratic regex backtracking on repeated ``exceed`` tokens."""
+
+    def search(self, text: str) -> re.Match[str] | None:
+        pos = 0
+        n = len(text)
+        while pos < n:
+            nl = text.find("\n", pos)
+            line_end = n if nl < 0 else nl
+            verb = CAPACITY_VERB_RE.search(text, pos, line_end)
+            if verb is not None:
+                noun = CAPACITY_NOUN_RE.search(text, verb.end(), line_end)
+                if noun is not None:
+                    return noun
+            if nl < 0:
+                break
+            pos = nl + 1
+        return None
+
+
+CAPACITY_LIMIT = _CapacityLimitMatcher()
 
 
 def capacity_rejection(record: Mapping[str, Any]) -> str | None:
@@ -562,7 +693,8 @@ def timings(raw_records: Sequence[Mapping[str, Any]], indices: Mapping[str, int]
             timing, usage = body.get("trtmc_timing") or {}, body.get("usage") or {}
             if timing.get("model_call_ms") is not None:
                 metadata = record["metadata"]
-                position = indices[metadata["conversation_id"]] if indices is not None else int(metadata["session_num"])
+                position = (indices[execution.normalize_sample_id(metadata["conversation_id"])]
+                            if indices is not None else int(metadata["session_num"]))
                 found[position] = {"model_call_ms": float(timing["model_call_ms"]),
                                    "prompt_tokens": usage.get("prompt_tokens"),
                                    "completion_tokens": usage.get("completion_tokens"),
@@ -923,20 +1055,1536 @@ def error_entry(item: Mapping[str, Any], expected: int, error: str) -> dict[str,
             "error": error[:800]}
 
 
-def _probe(service: Mapping[str, Any], operation: str, request: Mapping[str, Any], timeout_s: float = 3600) -> None:
+def _force_stop_service(service: Mapping[str, Any]) -> None:
+    trigger = service.get("_force_stop")
+    if callable(trigger):
+        trigger()
+
+
+_ACTIVE_PROBE = threading.local()
+_HTTP_GUARD_LOCK = threading.Lock()
+_HTTP_GUARD_INSTALLED = False
+_INSTANCE_GUARDS: dict[str, dict[str, Any]] = {}
+
+
+def _install_http_probe_guards() -> None:
+    """Install idempotent connection-bound + thread-local deadline/cancellation guards on ``urllib``
+    and ``http.client`` boundaries so every probe path (including cross-thread wrapped ``urlopen``
+    implementations) aborts cleanly before connecting or writing any bytes after timeout or cancellation."""
+    global _HTTP_GUARD_INSTALLED
+    if _HTTP_GUARD_INSTALLED:
+        return
+    with _HTTP_GUARD_LOCK:
+        if _HTTP_GUARD_INSTALLED:
+            return
+        import http.client
+        import urllib.request
+
+        orig_do_open = urllib.request.AbstractHTTPHandler.do_open
+        orig_http_connect = http.client.HTTPConnection.connect
+        orig_https_connect = http.client.HTTPSConnection.connect
+        orig_putrequest = http.client.HTTPConnection.putrequest
+        orig_putheader = http.client.HTTPConnection.putheader
+        orig_endheaders = http.client.HTTPConnection.endheaders
+        orig_send = http.client.HTTPConnection.send
+
+        def _guard_check(guard: dict[str, Any]) -> float:
+            with guard["gate"]:
+                if guard["aborted"].is_set() or cancel.EVENT.is_set():
+                    raise TimeoutError(f"probe timed out after {guard['timeout_s']:g}s")
+                left = guard["deadline"] - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError(f"probe timed out after {guard['timeout_s']:g}s")
+                return left
+
+        def _lookup_instance_guard(token: Any) -> dict[str, Any] | None:
+            if not token:
+                return None
+            with _HTTP_GUARD_LOCK:
+                return _INSTANCE_GUARDS.get(str(token))
+
+        def _conn_guard(conn: Any) -> dict[str, Any] | None:
+            guard = getattr(conn, "_trtmc_probe_guard", None)
+            if guard is not None:
+                return guard
+            guard = getattr(_ACTIVE_PROBE, "state", None)
+            if guard is not None:
+                conn._trtmc_probe_guard = guard
+            return guard
+
+        def _guarded_do_open(self: Any, http_class: Any, req: Any, **http_conn_args: Any) -> Any:
+            guard = getattr(req, "_trtmc_probe_guard", None) or getattr(_ACTIVE_PROBE, "state", None)
+            if guard is None and hasattr(req, "get_header"):
+                guard = _lookup_instance_guard(req.get_header("X-trtmc-server-instance"))
+            if guard is None:
+                return orig_do_open(self, http_class, req, **http_conn_args)
+            _guard_check(guard)
+
+            def _bound_http_class(*args: Any, **kwargs: Any) -> Any:
+                _guard_check(guard)
+                conn = http_class(*args, **kwargs)
+                conn._trtmc_probe_guard = guard
+                with guard["gate"]:
+                    if conn not in guard["conns"]:
+                        guard["conns"].append(conn)
+                return conn
+
+            return orig_do_open(self, _bound_http_class, req, **http_conn_args)
+
+        def _guarded_connect(orig_fn: Any) -> Any:
+            def _wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+                guard = _conn_guard(self)
+                if guard is None:
+                    return orig_fn(self, *args, **kwargs)
+                left = _guard_check(guard)
+                self.timeout = left
+                with guard["gate"]:
+                    if self not in guard["conns"]:
+                        guard["conns"].append(self)
+                orig_fn(self, *args, **kwargs)
+                with guard["gate"]:
+                    if self.sock is not None and self.sock not in guard["socks"]:
+                        guard["socks"].append(self.sock)
+                    if guard["aborted"].is_set() or cancel.EVENT.is_set() or time.monotonic() >= guard["deadline"]:
+                        services._close_socket(self.sock)
+                        self.sock = None
+                        raise TimeoutError(f"probe timed out after {guard['timeout_s']:g}s")
+                return None
+
+            return _wrapper
+
+        def _guarded_putrequest(self: Any, *args: Any, **kwargs: Any) -> Any:
+            guard = _conn_guard(self)
+            if guard is not None:
+                _guard_check(guard)
+            return orig_putrequest(self, *args, **kwargs)
+
+        def _guarded_putheader(self: Any, header: Any, *values: Any) -> Any:
+            guard = _conn_guard(self)
+            if guard is None and isinstance(header, str) and header.lower() == "x-trtmc-server-instance" and values:
+                guard = _lookup_instance_guard(values[0])
+                if guard is not None:
+                    self._trtmc_probe_guard = guard
+                    with guard["gate"]:
+                        if self not in guard["conns"]:
+                            guard["conns"].append(self)
+            if guard is not None:
+                _guard_check(guard)
+            return orig_putheader(self, header, *values)
+
+        def _guarded_endheaders(self: Any, *args: Any, **kwargs: Any) -> Any:
+            guard = _conn_guard(self)
+            if guard is not None:
+                _guard_check(guard)
+            return orig_endheaders(self, *args, **kwargs)
+
+        def _guarded_send(self: Any, data: Any) -> Any:
+            guard = _conn_guard(self)
+            if guard is None:
+                return orig_send(self, data)
+            left = _guard_check(guard)
+            if self.sock is None:
+                self.connect()
+                left = _guard_check(guard)
+            if self.sock is not None:
+                self.sock.settimeout(left)
+            return orig_send(self, data)
+
+        urllib.request.AbstractHTTPHandler.do_open = _guarded_do_open  # type: ignore[method-assign]
+        http.client.HTTPConnection.connect = _guarded_connect(orig_http_connect)  # type: ignore[method-assign]
+        http.client.HTTPSConnection.connect = _guarded_connect(orig_https_connect)  # type: ignore[method-assign]
+        http.client.HTTPConnection.putrequest = _guarded_putrequest  # type: ignore[method-assign]
+        http.client.HTTPConnection.putheader = _guarded_putheader  # type: ignore[method-assign]
+        http.client.HTTPConnection.endheaders = _guarded_endheaders  # type: ignore[method-assign]
+        http.client.HTTPConnection.send = _guarded_send  # type: ignore[method-assign]
+        _HTTP_GUARD_INSTALLED = True
+
+
+def _is_small_json(value: Any, *, max_bytes: int = 65536, max_nodes: int = 256) -> bool:
+    """Return True only when the entire JSON structure is traversed within ``max_nodes`` AND
+    its estimated serialized size is within ``max_bytes``. Exhausting ``max_nodes`` returns False
+    so callers take the deadline-checked chunked encoder."""
+    rem = [max_nodes]
+    total = [0]
+
+    def _walk(obj: Any) -> bool:
+        if rem[0] <= 0:
+            return False
+        rem[0] -= 1
+        if isinstance(obj, (str, bytes, bytearray)):
+            total[0] += len(obj) + 2
+            return total[0] <= max_bytes
+        if obj is None or isinstance(obj, (bool, int, float)):
+            total[0] += 16
+            return total[0] <= max_bytes
+        if isinstance(obj, Mapping):
+            total[0] += 2
+            if total[0] > max_bytes:
+                return False
+            for k, v in obj.items():
+                if not isinstance(k, str):
+                    return False
+                total[0] += len(k) + 4
+                if total[0] > max_bytes or not _walk(v):
+                    return False
+            return True
+        if isinstance(obj, Sequence):
+            total[0] += 2
+            if total[0] > max_bytes:
+                return False
+            for item in obj:
+                if not _walk(item):
+                    return False
+            return True
+        return False
+
+    return _walk(value)
+
+
+def _encode_json_bounded(value: Any, check_active: Callable[[], float]) -> bytes:
+    """Serialize ``value`` to UTF-8 JSON bytes while checking ``check_active()`` every 64 KiB on
+    large strings so multi-megabyte payloads never overrun short probe deadlines under the GIL."""
+    check_active()
+    if _is_small_json(value, max_bytes=65536, max_nodes=256):
+        data = json.dumps(value).encode("utf-8")
+        check_active()
+        return data
+    buf = bytearray()
+
+    def _emit(obj: Any) -> None:
+        if isinstance(obj, str):
+            if len(obj) <= 65536:
+                buf.extend(json.dumps(obj).encode("ascii"))
+                return
+            buf.append(34)
+            for start in range(0, len(obj), 65536):
+                check_active()
+                buf.extend(json.dumps(obj[start:start + 65536])[1:-1].encode("ascii"))
+            buf.append(34)
+        elif isinstance(obj, Mapping):
+            buf.append(123)
+            first = True
+            for k, v in obj.items():
+                check_active()
+                if not first:
+                    buf.append(44)
+                first = False
+                _emit(k if isinstance(k, str) else str(k))
+                buf.append(58)
+                _emit(v)
+            buf.append(125)
+        elif isinstance(obj, (list, tuple)):
+            buf.append(91)
+            for idx, item in enumerate(obj):
+                if idx:
+                    buf.append(44)
+                if (idx & 31) == 0:
+                    check_active()
+                _emit(item)
+            buf.append(93)
+        else:
+            buf.extend(json.dumps(obj).encode("utf-8"))
+
+    _emit(value)
+    check_active()
+    return bytes(buf)
+
+
+def _probe_http(url: str, payload: Mapping[str, Any], timeout_s: float = 3600, *,
+                headers: Mapping[str, str] | None = None) -> dict[str, Any]:
     import urllib.error
     import urllib.request
 
-    call = urllib.request.Request(f"{service['url']}/v1/tasks/{operation}", data=json.dumps({"request": request}).encode(),
-                                  headers={"Content-Type": "application/json"})
+    _install_http_probe_guards()
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    aborted = threading.Event()
+    gate = threading.Lock()
+    req_headers = {"Content-Type": "application/json", "Connection": "close", **(headers or {})}
+    sock_holder: list[Any] = []
+    conn_holder: list[Any] = []
+    guard: dict[str, Any] = {
+        "deadline": deadline,
+        "aborted": aborted,
+        "gate": gate,
+        "socks": sock_holder,
+        "conns": conn_holder,
+        "timeout_s": timeout_s,
+    }
+    instance_token = req_headers.get("X-TRTMC-Server-Instance")
+    if instance_token:
+        with _HTTP_GUARD_LOCK:
+            if len(_INSTANCE_GUARDS) >= 256:
+                _INSTANCE_GUARDS.pop(next(iter(_INSTANCE_GUARDS)))
+            _INSTANCE_GUARDS[str(instance_token)] = guard
 
-    def send() -> None:  # the whole exchange, an error body included, inside the cancellable wait
+    def _check_active() -> float:
+        with gate:
+            if aborted.is_set() or cancel.EVENT.is_set():
+                raise TimeoutError(f"probe timed out after {timeout_s:g}s")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f"probe timed out after {timeout_s:g}s")
+            return left
+
+    def _send() -> dict[str, Any]:
+        _ACTIVE_PROBE.state = guard
         try:
-            urllib.request.urlopen(call, timeout=timeout_s).read()
-        except urllib.error.HTTPError as error:
-            raise RuntimeError(f"probe rejected: {error.read().decode(errors='replace')[-400:]}") from error
+            data = _encode_json_bounded(payload, _check_active)
+            left = _check_active()
+            call = urllib.request.Request(url, data=data, headers=req_headers)
+            call._trtmc_probe_guard = guard  # type: ignore[attr-defined]
+            _check_active()
+            try:
+                response = urllib.request.urlopen(call, timeout=left)
+                try:
+                    resp_sock = services._response_socket(None, response)
+                    if resp_sock is not None:
+                        with gate:
+                            if resp_sock not in sock_holder:
+                                sock_holder.append(resp_sock)
+                    import http.client
 
-    cancel.wait_for(send)
+                    declared_len: int | None = None
+                    resp_headers = getattr(response, "headers", None)
+                    if resp_headers is not None and not resp_headers.get("Transfer-Encoding"):
+                        cl_raw = resp_headers.get("Content-Length")
+                        if cl_raw is not None:
+                            try:
+                                declared_len = int(str(cl_raw).strip())
+                            except ValueError:
+                                declared_len = None
+                    total_read = 0
+
+                    def _verify_complete_eof() -> None:
+                        rem_len = getattr(response, "length", None)
+                        if isinstance(rem_len, int) and rem_len > 0:
+                            raise http.client.IncompleteRead(bytes(small_buf[:256]), rem_len)
+                        if declared_len is not None and total_read < declared_len:
+                            raise http.client.IncompleteRead(bytes(small_buf[:256]), declared_len - total_read)
+
+                    small_buf = bytearray()
+                    stream_first_chunk: bytes | None = None
+                    while True:
+                        left = _check_active()
+                        active_sock = services._response_socket(None, response)
+                        if active_sock is not None:
+                            active_sock.settimeout(left)
+                        chunk = response.read(65536)
+                        if not chunk:
+                            _verify_complete_eof()
+                            break
+                        total_read += len(chunk)
+                        if len(small_buf) + len(chunk) <= 65536:
+                            small_buf.extend(chunk)
+                        else:
+                            stream_first_chunk = chunk
+                            break
+                    if stream_first_chunk is not None:
+                        from . import aiperf_runner
+
+                        def _resp_chunks() -> Iterator[tuple[bytes | None, bool]]:
+                            nonlocal total_read
+                            if small_buf:
+                                yield bytes(small_buf), False
+                            yield stream_first_chunk, False
+                            while True:
+                                rem_s = _check_active()
+                                s_now = services._response_socket(None, response)
+                                if s_now is not None:
+                                    s_now.settimeout(rem_s)
+                                nxt = response.read(65536)
+                                if not nxt:
+                                    _verify_complete_eof()
+                                    break
+                                total_read += len(nxt)
+                                yield nxt, False
+
+                        extracted, _, timed_out = aiperf_runner._stream_extract_object_from_chunks(
+                            _resp_chunks(),
+                            frozenset({"trtmc_timing", "id", "request_id", "error"}),
+                            deadline=deadline,
+                        )
+                        if timed_out:
+                            raise TimeoutError(f"probe timed out after {timeout_s:g}s")
+                        _check_active()
+                        return extracted if isinstance(extracted, dict) else {}
+                    raw = bytes(small_buf)
+                finally:
+                    close = getattr(response, "close", None)
+                    if close is not None:
+                        close()
+            except urllib.error.HTTPError as error:
+                err_buf = bytearray()
+                try:
+                    err_sock = services._response_socket(None, getattr(error, "fp", error))
+                    if err_sock is not None:
+                        with gate:
+                            if err_sock not in sock_holder:
+                                sock_holder.append(err_sock)
+                    while len(err_buf) < 4096:
+                        rem_err = deadline - time.monotonic()
+                        if rem_err <= 0 or aborted.is_set():
+                            break
+                        if err_sock is not None:
+                            err_sock.settimeout(rem_err)
+                        try:
+                            part = error.read(4096 - len(err_buf))
+                        except TypeError:
+                            part = error.read()
+                        if not part:
+                            break
+                        err_buf.extend(part[:4096 - len(err_buf)])
+                except Exception:  # noqa: BLE001 - keep HTTP status error even if body read aborts
+                    pass
+                finally:
+                    close = getattr(error, "close", None)
+                    if close is not None:
+                        try:
+                            close()
+                        except OSError:
+                            pass
+                cancel.check()
+                if aborted.is_set():
+                    raise TimeoutError(f"probe timed out after {timeout_s:g}s") from error
+                err_body = bytes(err_buf).decode("utf-8", errors="replace")[:400]
+                raise RuntimeError(f"probe rejected: {err_body}") from error
+            except urllib.error.URLError as error:
+                if isinstance(error.reason, (TimeoutError, socket.timeout)):
+                    raise TimeoutError(f"probe timed out after {timeout_s:g}s") from error
+                raise
+            except (TimeoutError, socket.timeout) as error:
+                raise TimeoutError(f"probe timed out after {timeout_s:g}s") from error
+        finally:
+            _ACTIVE_PROBE.state = None
+        if not raw:
+            return {}
+        _check_active()
+        try:
+            decoded = json.loads(raw.decode(errors="replace"))
+            _check_active()
+            return decoded if isinstance(decoded, dict) else {}
+        except ValueError:
+            return {}
+
+    try:
+        return cancel.wait_for(_send, timeout_s=max(0.0, deadline - time.monotonic()))
+    finally:
+        with gate:
+            aborted.set()
+            socks = list(sock_holder)
+            conns = list(conn_holder)
+        for sock in socks:
+            services._close_socket(sock)
+        for conn in conns:
+            services._close_socket(getattr(conn, "sock", None))
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def _probe(service: Mapping[str, Any], operation: str, request: Mapping[str, Any],
+           timeout_s: float = 3600) -> dict[str, Any]:
+    instance = service.get("instance")
+    headers = {"X-TRTMC-Server-Instance": str(instance)} if instance else None
+    return _probe_http(f"{service['url']}/v1/tasks/{operation}", {"request": request},
+                       timeout_s=timeout_s, headers=headers)
+
+
+def _approx_size(value: Any, *, budget: list[int] | None = None) -> int:
+    """Fast recursive size estimator that avoids serializing multi-megabyte strings under the GIL."""
+    rem = budget if budget is not None else [256]
+    if rem[0] <= 0:
+        return 0
+    rem[0] -= 1
+    if isinstance(value, (str, bytes, bytearray)):
+        return len(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return 8
+    if isinstance(value, Mapping):
+        total = 0
+        for k, v in value.items():
+            total += (len(k) if isinstance(k, str) else 8) + _approx_size(v, budget=rem)
+            if rem[0] <= 0:
+                break
+        return total
+    if isinstance(value, Sequence):
+        total = 0
+        for item in value:
+            total += _approx_size(item, budget=rem)
+            if rem[0] <= 0:
+                break
+        return total
+    return 16
+
+
+def _request_size(request: Mapping[str, Any]) -> int:
+    if isinstance(request.get("documents"), Sequence) and not isinstance(request.get("documents"), (str, bytes)):
+        doc_len = sum(_approx_size(doc) for doc in request["documents"][:64])
+        query_len = len(request["query"]) if isinstance(request.get("query"), str) else 0
+        return query_len + doc_len
+    for key in ("prompt", "source_text", "text", "query"):
+        if isinstance(request.get(key), str):
+            return len(request[key])
+    return _approx_size(request)
+
+
+def _copy_mapping_bounded(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy a mapping while checking the active probe-selection deadline periodically."""
+    out: dict[str, Any] = {}
+    for idx, (key, value) in enumerate(mapping.items()):
+        if (idx & 1023) == 0:
+            _check_probe_select_deadline()
+        out[key] = value
+    return out
+
+
+def _as_probe_dict(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    _check_probe_select_deadline()
+    return mapping if isinstance(mapping, dict) else _copy_mapping_bounded(mapping)
+
+
+def _capped_probe_request(request: Mapping[str, Any]) -> dict[str, Any]:
+    copied = _copy_mapping_bounded(request)
+    raw = copied.get("max_new_tokens")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > COMPILE_PROBE_MAX_TOKENS:
+        copied["max_new_tokens"] = COMPILE_PROBE_MAX_TOKENS
+    return copied
+
+
+def _is_server_path_value(key: str, value: Any) -> bool:
+    if not (key.endswith("_path") or key.endswith("_paths")):
+        return False
+    if isinstance(value, str):
+        return True
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return any(isinstance(item, str) for item in value)
+    return False
+
+
+def _safe_base_overrides(base: Mapping[str, Any]) -> dict[str, Any]:
+    """Overrides safe to send to /v1/tasks/{op} when falling back to the server's own base_request:
+    the server already merges config.base_request and rejects echoed server-local paths with HTTP 400."""
+    overrides: dict[str, Any] = {}
+    if isinstance(base.get("max_new_tokens"), int) and base["max_new_tokens"] > COMPILE_PROBE_MAX_TOKENS:
+        overrides["max_new_tokens"] = COMPILE_PROBE_MAX_TOKENS
+    return overrides
+
+
+def _strip_server_paths(request: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for idx, (key, value) in enumerate(request.items()):
+        if (idx & 1023) == 0:
+            _check_probe_select_deadline()
+        if not _is_server_path_value(key, value):
+            out[key] = value
+    return out
+
+
+_TEMPLATE_MARKERS = ("<|", "|>", "[INST]", "[/INST]", "<s>", "</s>", "###")
+_TEMPLATE_MARKER_RE = re.compile("|".join(re.escape(marker) for marker in _TEMPLATE_MARKERS))
+_PROBE_SELECT_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "trtmc_probe_select_deadline", default=None,
+)
+
+
+def _check_probe_select_deadline(deadline: float | None = None) -> None:
+    eff = deadline if deadline is not None else _PROBE_SELECT_DEADLINE.get()
+    if eff is not None and time.monotonic() >= eff:
+        raise TimeoutError("compile probe selection exceeded budget")
+
+
+def _has_template_marker_bounded(prompt: str, *, deadline: float | None = None) -> bool:
+    if len(prompt) <= 65536:
+        return _TEMPLATE_MARKER_RE.search(prompt) is not None
+    step = 65536
+    overlap = 16
+    pos = 0
+    total = len(prompt)
+    while pos < total:
+        _check_probe_select_deadline(deadline)
+        if _TEMPLATE_MARKER_RE.search(prompt, pos, min(total, pos + step + overlap)) is not None:
+            return True
+        pos += step
+    return False
+
+
+def _distinct_text_variant(request: Mapping[str, Any], model: Mapping[str, Any], *,
+                           base_override_only: bool = False,
+                           deadline: float | None = None) -> dict[str, Any] | None:
+    """Create a strictly shorter text variant for a second compile probe without exceeding token limits or
+    corrupting prompt frames / chat templates. Returns None when no safe strictly shorter variant exists."""
+    _check_probe_select_deadline(deadline)
+    prompt = request.get("prompt")
+    if not isinstance(prompt, str):
+        return None
+    if (model.get("prompt_frame") or (model.get("candidate") or {}).get("prompt_frame")
+            or request.get("prompt_frame")
+            or _has_template_marker_bounded(prompt, deadline=deadline)):
+        return None
+    if len(prompt) > 65536:
+        # Avoid allocating multi-megabyte token lists or stripped copies on huge prompts.
+        _check_probe_select_deadline(deadline)
+        head_words = prompt[:8192].split()
+        if len(head_words) < 4:
+            count = 0
+            prev_word = False
+            for start in range(0, len(prompt), 65536):
+                _check_probe_select_deadline(deadline)
+                chunk = prompt[start:start + 65536]
+                words = chunk.split(None, 4)
+                if words:
+                    if prev_word and not chunk[0].isspace():
+                        count += max(0, len(words) - 1)
+                    else:
+                        count += len(words)
+                    if count >= 4:
+                        break
+                prev_word = bool(chunk) and not chunk[-1].isspace()
+            if count < 4:
+                return None
+        cut_pos = max(1, (len(prompt) * 3) // 4)
+        # Snap backward to a whitespace boundary so we do not bisect a word.
+        ws_pos = -1
+        for back in range(cut_pos, max(0, cut_pos - 4096), -1):
+            if prompt[back].isspace():
+                ws_pos = back
+                break
+        if ws_pos <= 0:
+            return None
+        # Find trimmed slice bounds [lo, hi) in 64 KiB chunks so 96 MiB padding never overruns budget.
+        lo = 0
+        while lo < ws_pos:
+            _check_probe_select_deadline(deadline)
+            seg = prompt[lo:min(ws_pos, lo + 65536)]
+            stripped = seg.lstrip()
+            if stripped:
+                lo += len(seg) - len(stripped)
+                break
+            lo += len(seg)
+        else:
+            return None
+        hi = ws_pos
+        while hi > lo:
+            _check_probe_select_deadline(deadline)
+            chunk_lo = max(lo, hi - 65536)
+            seg = prompt[chunk_lo:hi]
+            stripped = seg.rstrip()
+            if stripped:
+                hi = chunk_lo + len(stripped)
+                break
+            hi = chunk_lo
+        if hi <= lo:
+            return None
+        _check_probe_select_deadline(deadline)
+        alt = prompt[lo:hi]
+    else:
+        words = prompt.split()
+        if len(words) < 4:
+            return None
+        cut = max(1, len(words) - max(1, len(words) // 4))
+        alt = " ".join(words[:cut]).strip()
+    if not alt or alt == prompt or len(alt) >= len(prompt):
+        return None
+    if base_override_only:
+        return {**_safe_base_overrides(request), "prompt": alt}
+    return {**_capped_probe_request(_strip_server_paths(request)), "prompt": alt}
+
+
+def _pick_two_requests(requests: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    if not requests:
+        return []
+    _check_probe_select_deadline()
+    first = requests[0]
+    chosen: list[Mapping[str, Any]] = [first]
+    if len(requests) >= 2:
+        first_size = _request_size(first)
+        first_payload = {"request": first}
+        first_key = _probe_payload_key("/v1/tasks/probe", first_payload)
+        best_second: Mapping[str, Any] | None = None
+        best_delta = -1
+        for req in requests[1:]:
+            _check_probe_select_deadline()
+            if _probes_distinct("/v1/tasks/probe", first_payload, first_key, "/v1/tasks/probe", {"request": req}):
+                delta = abs(_request_size(req) - first_size)
+                if best_second is None or delta > best_delta:
+                    best_second = req
+                    best_delta = delta
+        if best_second is not None:
+            chosen.append(best_second)
+    return [_capped_probe_request(req) for req in chosen]
+
+
+def _extract_message_text(content: Any, *, max_chars: int = 65536, deadline: float | None = None) -> str:
+    """Extract only textual content from a chat message without stringifying multi-megabyte media payloads."""
+    _check_probe_select_deadline(deadline)
+    if isinstance(content, str):
+        return content if len(content) <= max_chars else content[:max_chars]
+    if isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray)):
+        parts: list[str] = []
+        total = 0
+        for item in content:
+            _check_probe_select_deadline(deadline)
+            if isinstance(item, str):
+                piece = item
+            elif isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                piece = item["text"]
+            else:
+                continue
+            if not piece:
+                continue
+            remaining = max_chars - total
+            if remaining <= 0:
+                break
+            if len(piece) > remaining:
+                parts.append(piece[:remaining])
+                total += remaining
+                break
+            parts.append(piece)
+            total += len(piece)
+        return "\n".join(parts)
+    if content is None or isinstance(content, (int, float, bool)):
+        return "" if content is None else str(content)
+    return ""
+
+
+def _plugin_probe_payload(endpoint: Any, problem: Mapping[str, Any], *,
+                          deadline: float | None = None) -> tuple[str, dict[str, Any]]:
+    _check_probe_select_deadline(deadline)
+    raw_gen = problem.get("generation_size")
+    max_tokens = (max(1, min(int(raw_gen), COMPILE_PROBE_MAX_TOKENS))
+                  if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen > 0
+                  else COMPILE_PROBE_MAX_TOKENS)
+    if endpoint == "chat":
+        messages = problem.get("probe_messages") or [{"role": "user", "content": str(problem.get("probe_prompt") or "")}]
+        return ("/v1/chat/completions", {"model": "trtmc", "messages": messages, "max_tokens": max_tokens})
+    raw_prompt = problem.get("probe_prompt")
+    if isinstance(raw_prompt, str) and raw_prompt:
+        prompt = raw_prompt
+    else:
+        pieces: list[str] = []
+        total = 0
+        max_chars = 65536
+        for m in (problem.get("probe_messages") or ()):
+            _check_probe_select_deadline(deadline)
+            if not isinstance(m, Mapping):
+                continue
+            piece = _extract_message_text(m.get("content"), max_chars=max(0, max_chars - total), deadline=deadline)
+            if piece:
+                pieces.append(piece)
+                total += len(piece)
+                if total >= max_chars:
+                    break
+        prompt = "\n".join(pieces)
+    return ("/v1/completions", {"model": "trtmc", "prompt": prompt, "max_tokens": max_tokens})
+
+
+def _hash_bounded_str(hasher: Any, text: str) -> None:
+    hasher.update(f"s:{len(text)}:".encode())
+    if len(text) <= 4096:
+        hasher.update(text.encode("utf-8", errors="surrogatepass"))
+    else:
+        hasher.update(text[:2048].encode("utf-8", errors="surrogatepass"))
+        mid = len(text) // 2
+        hasher.update(text[mid - 512:mid + 512].encode("utf-8", errors="surrogatepass"))
+        hasher.update(text[-2048:].encode("utf-8", errors="surrogatepass"))
+
+
+def _hash_value(hasher: Any, value: Any, *, budget: list[int] | None = None) -> None:
+    _check_probe_select_deadline()
+    rem = budget if budget is not None else [256]
+    if rem[0] <= 0:
+        hasher.update(b"...")
+        return
+    rem[0] -= 1
+    if isinstance(value, str):
+        _hash_bounded_str(hasher, value)
+    elif isinstance(value, (bytes, bytearray)):
+        hasher.update(f"b:{len(value)}:".encode())
+        hasher.update(bytes(value[:2048]))
+        if len(value) > 4096:
+            hasher.update(bytes(value[-2048:]))
+    elif isinstance(value, Mapping):
+        hasher.update(f"{{{len(value)}:".encode())
+        # Keep hashing strictly key-insertion-order independent so semantically identical mappings
+        # never produce different keys and bypass _exact_values_equal().
+        if len(value) <= 4096:
+            keys_sorted = sorted(
+                value.keys(),
+                key=lambda k: k if isinstance(k, str) else (
+                    repr(int(k)) if isinstance(k, float) and math.isfinite(k) and k.is_integer() else str(k)
+                ),
+            )
+            for key in keys_sorted[:64]:
+                if rem[0] <= 0:
+                    break
+                _check_probe_select_deadline()
+                _hash_bounded_str(hasher, key if isinstance(key, str) else str(key))
+                hasher.update(b":")
+                _hash_value(hasher, value[key], budget=rem)
+                hasher.update(b",")
+        hasher.update(b"}")
+    elif isinstance(value, Sequence):
+        hasher.update(f"[{len(value)}:".encode())
+        for item in value[:64]:
+            if rem[0] <= 0:
+                break
+            _hash_value(hasher, item, budget=rem)
+            hasher.update(b",")
+        if len(value) > 64 and rem[0] > 0:
+            _hash_value(hasher, value[-1], budget=rem)
+        hasher.update(b"]")
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        norm = f"n:{int(fval)}" if (math.isfinite(fval) and fval.is_integer()) else f"n:{fval!r}"
+        hasher.update(norm.encode("utf-8"))
+    else:
+        hasher.update(repr(value)[:256].encode("utf-8", errors="surrogatepass"))
+
+
+def _probe_target(route: str, payload: Mapping[str, Any]) -> Any:
+    return payload["request"] if (route.startswith("/v1/tasks/") and isinstance(payload.get("request"), Mapping)) else payload
+
+
+def _probe_payload_key(route: str, payload: Mapping[str, Any]) -> str:
+    target = _probe_target(route, payload)
+    hasher = hashlib.sha256()
+    hasher.update(route.encode("utf-8"))
+    hasher.update(b":")
+    _hash_value(hasher, target)
+    return f"{route}:{hasher.hexdigest()}"
+
+
+def _exact_values_equal(a: Any, b: Any, *, deadline: float | None = None) -> bool:
+    """Deadline-checked exact structural comparison used to resolve sampled-key collisions."""
+    _check_probe_select_deadline(deadline)
+    if a is b:
+        return True
+    if isinstance(a, str) and isinstance(b, str):
+        if len(a) != len(b):
+            return False
+        step = 65536
+        for start in range(0, len(a), step):
+            _check_probe_select_deadline(deadline)
+            if a[start:start + step] != b[start:start + step]:
+                return False
+        return True
+    if isinstance(a, (bytes, bytearray)) and isinstance(b, (bytes, bytearray)):
+        if len(a) != len(b):
+            return False
+        step = 65536
+        for start in range(0, len(a), step):
+            _check_probe_select_deadline(deadline)
+            if a[start:start + step] != b[start:start + step]:
+                return False
+        return True
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        if len(a) != len(b):
+            return False
+        for key, val in a.items():
+            _check_probe_select_deadline(deadline)
+            if key not in b or not _exact_values_equal(val, b[key], deadline=deadline):
+                return False
+        return True
+    if (isinstance(a, Sequence) and not isinstance(a, (str, bytes, bytearray))
+            and isinstance(b, Sequence) and not isinstance(b, (str, bytes, bytearray))):
+        if len(a) != len(b):
+            return False
+        for left, right in zip(a, b):
+            _check_probe_select_deadline(deadline)
+            if not _exact_values_equal(left, right, deadline=deadline):
+                return False
+        return True
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    return bool(a == b)
+
+
+def _probes_distinct(route_a: str, payload_a: Mapping[str, Any], key_a: str,
+                     route_b: str, payload_b: Mapping[str, Any]) -> bool:
+    if route_a != route_b:
+        return True
+    if _probe_payload_key(route_b, payload_b) != key_a:
+        return True
+    return not _exact_values_equal(_probe_target(route_a, payload_a), _probe_target(route_b, payload_b))
+
+
+def _probe_payload_size(route: str, payload: Mapping[str, Any]) -> int:
+    if route.startswith("/v1/tasks/") and isinstance(payload.get("request"), Mapping):
+        return _request_size(payload["request"])
+    if route == "/v1/chat/completions" and isinstance(payload.get("messages"), Sequence):
+        return sum(_approx_size(m.get("content", "")) for m in payload["messages"][:64] if isinstance(m, Mapping))
+    if isinstance(payload.get("prompt"), str):
+        return len(payload["prompt"])
+    return _approx_size(payload)
+
+
+def _pick_two_probes(candidates: Sequence[tuple[str, dict[str, Any]]], *,
+                     prefer_shortest_first: bool = False) -> list[tuple[str, dict[str, Any]]]:
+    if not candidates:
+        return []
+    if prefer_shortest_first:
+        ordered = sorted(candidates, key=lambda pair: _probe_payload_size(pair[0], pair[1]))
+        first = ordered[0]
+        chosen = [first]
+        if len(ordered) >= 2:
+            first_size = _probe_payload_size(first[0], first[1])
+            first_key = _probe_payload_key(first[0], first[1])
+            distinct_key = [
+                pair for pair in ordered[1:]
+                if _probes_distinct(first[0], first[1], first_key, pair[0], pair[1])
+            ]
+            distinct_len = [pair for pair in distinct_key if _probe_payload_size(pair[0], pair[1]) != first_size]
+            if distinct_len:
+                pick = distinct_len[min(len(distinct_len) - 1, max(0, len(distinct_len) // 4))]
+                chosen.append(pick)
+            elif distinct_key:
+                chosen.append(distinct_key[0])
+        return chosen
+    first = candidates[0]
+    chosen = [first]
+    if len(candidates) >= 2:
+        first_size = _probe_payload_size(first[0], first[1])
+        first_key = _probe_payload_key(first[0], first[1])
+        distinct = [
+            pair for pair in candidates[1:]
+            if _probes_distinct(first[0], first[1], first_key, pair[0], pair[1])
+        ]
+        if distinct:
+            second = max(distinct, key=lambda pair: abs(_probe_payload_size(pair[0], pair[1]) - first_size))
+            chosen.append(second)
+    return chosen
+
+
+def _ensure_two_probes(probes: Sequence[tuple[str, dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
+    """Ensure every non-empty compile probe selection executes two probes (distinct inputs preferred;
+    replaying the sole input when no safe distinct variant exists)."""
+    items = list(probes)
+    if len(items) == 1:
+        route, payload = items[0]
+        items.append((route, copy.deepcopy(payload)))
+    return items[:2]
+
+
+def select_compile_probes(model: Mapping[str, Any], plans: Mapping[str, Sequence[Mapping[str, Any]]],
+                          service: Mapping[str, Any],
+                          probe_request: Mapping[str, Any] | None = None) -> list[tuple[str, dict[str, Any]]]:
+    """Select up to 2 distinct-shape probe requests for torch.compile validation (triggering both initial
+    static compilation and dynamic-shape recompilation), covering quality_only metric suites, plugin benchmarks,
+    and fixed-request/catalog fallbacks."""
+    if not service.get("url"):
+        return []
+    operation = model.get("operation")
+    metric_requests: list[Mapping[str, Any]] = []
+    plugin_entries: list[tuple[Any, Mapping[str, Any]]] = []
+    for item in model.get("absolute", []):
+        _check_probe_select_deadline()
+        problems = plans.get(item["suite"]) or ()
+        for problem in problems:
+            _check_probe_select_deadline()
+            if not isinstance(problem, Mapping):
+                continue
+            if isinstance(problem.get("request"), Mapping):
+                metric_requests.append(problem["request"])
+            elif isinstance(problem.get("probe_prompt"), str) or problem.get("probe_messages"):
+                plugin_entries.append((item.get("endpoint"), problem))
+    metric_candidates: list[tuple[str, dict[str, Any]]] = (
+        [(f"/v1/tasks/{operation}", {"request": req}) for req in metric_requests]
+        if metric_requests and operation else []
+    )
+    plugin_candidates = [_plugin_probe_payload(endpoint, problem) for endpoint, problem in plugin_entries]
+    if metric_candidates:
+        chosen = _pick_two_probes(metric_candidates)
+        if len(chosen) < 2 and plugin_candidates:
+            chosen_keys = {_probe_payload_key(r, p) for r, p in chosen}
+            extras = [pair for pair in sorted(plugin_candidates, key=lambda pair: _probe_payload_size(pair[0], pair[1]))
+                      if _probe_payload_key(pair[0], pair[1]) not in chosen_keys]
+            if extras:
+                chosen.append(extras[0])
+        selected = [(route, {"request": _capped_probe_request(payload["request"])}
+                     if route.startswith("/v1/tasks/") and isinstance(payload.get("request"), Mapping)
+                     else payload)
+                    for route, payload in chosen]
+        if len(selected) == 1 and operation in ("generate", "translate") and selected[0][0].startswith("/v1/tasks/"):
+            if variant := _distinct_text_variant(selected[0][1]["request"], model):
+                selected.append((selected[0][0], {"request": variant}))
+        return _ensure_two_probes(selected)
+    if plugin_candidates:
+        return _ensure_two_probes(_pick_two_probes(plugin_candidates, prefer_shortest_first=True))
+    if operation and probe_request is not None:
+        clean = _capped_probe_request(_strip_server_paths(probe_request))
+        probes = [(f"/v1/tasks/{operation}", {"request": clean})]
+        if operation in ("generate", "translate") and (second_req := _distinct_text_variant(probe_request, model)):
+            probes.append((f"/v1/tasks/{operation}", {"request": second_req}))
+        return _ensure_two_probes(probes)
+    base = (service.get("info") or {}).get("base_request") or model.get("catalog_request") or {}
+    if operation and isinstance(base, Mapping) and base:
+        # Send empty/scalar overrides so the server merges its own base_request without rejecting local paths.
+        probes = [(f"/v1/tasks/{operation}", {"request": _safe_base_overrides(base)})]
+        if operation in ("generate", "translate") and (
+            second_req := _distinct_text_variant(base, model, base_override_only=True)
+        ):
+            probes.append((f"/v1/tasks/{operation}", {"request": second_req}))
+        return _ensure_two_probes(probes)
+    return []
+
+
+def select_suite_compile_probes(model: Mapping[str, Any], suite: Any,
+                                service: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Select 2 probe requests from a single Suite (preferring distinct shapes, replaying when singleton)."""
+    if not service.get("url") or not model.get("operation") or not getattr(suite, "samples", None):
+        return []
+    _check_probe_select_deadline()
+    operation = str(model["operation"])
+    requests: list[Mapping[str, Any]] = []
+    for sample in suite.samples:
+        _check_probe_select_deadline()
+        if isinstance(sample, Mapping) and isinstance(sample.get("request"), Mapping):
+            requests.append(sample["request"])
+    if not requests:
+        return []
+    chosen = _pick_two_requests(requests)
+    if len(chosen) == 1 and operation in ("generate", "translate"):
+        if variant := _distinct_text_variant(chosen[0], model):
+            chosen.append(variant)
+    return _ensure_two_probes([(f"/v1/tasks/{operation}", {"request": req}) for req in chosen])
+
+
+def select_perf_compile_probes(model: Mapping[str, Any], suites: Sequence[Any],
+                               service: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Select 2 probe requests for fixed-request perf timing under torch.compile (preferring distinct shapes)."""
+    if not service.get("url") or not suites or not model.get("operation"):
+        return []
+    _check_probe_select_deadline()
+    operation = str(model["operation"])
+    requests: list[Mapping[str, Any]] = []
+    for suite in suites:
+        for sample in (getattr(suite, "samples", None) or ()):
+            _check_probe_select_deadline()
+            if isinstance(sample, Mapping) and isinstance(sample.get("request"), Mapping):
+                requests.append(sample["request"])
+    if not requests:
+        return []
+    chosen = _pick_two_requests(requests)
+    if len(chosen) == 1 and operation in ("generate", "translate"):
+        if variant := _distinct_text_variant(chosen[0], model):
+            chosen.append(variant)
+    return _ensure_two_probes([(f"/v1/tasks/{operation}", {"request": req}) for req in chosen])
+
+
+def _write_compile_probe_record(out: Path | None, record: Mapping[str, Any]) -> None:
+    if out is None:
+        return
+    services._atomic_write_text(out / "compile-probe.json", json.dumps(record, indent=2, default=str) + "\n")
+
+
+def run_compile_probe(environment: Environment | None, service: Mapping[str, Any], model: Mapping[str, Any],
+                      probes: Sequence[tuple[str, dict[str, Any]]], *, out: Path | None = None,
+                      task_probe: Callable[..., Any] | None = None,
+                      started: float | None = None) -> dict[str, Any]:
+    """Run the bounded 2-sample compile probe, writing compile-probe.json and forcing server teardown on
+    timeout or compile failure so first_native() falls back to eager immediately."""
+    budget_s = compile_probe_budget(environment, model)
+    started = time.monotonic() if started is None else float(started)
+    deadline = started + budget_s
+    probes = _ensure_two_probes(probes)
+    if not probes:
+        elapsed = time.monotonic() - started
+        reason = "compile probe selection produced no executable probe requests"
+        _force_stop_service(service)
+        _write_compile_probe_record(out, {
+            "budget_s": budget_s, "samples_planned": 0, "samples_completed": 0, "samples": [],
+            "status": "error", "elapsed_s": round(elapsed, 3), "reason": reason,
+            "compiled_graphs": 0, "graph_breaks": 0,
+        })
+        raise CompileBudgetError(reason)
+    operation = str(model.get("operation") or "")
+    task_route = f"/v1/tasks/{operation}" if operation else None
+    instance = service.get("instance")
+    instance_headers = {"X-TRTMC-Server-Instance": str(instance)} if instance else None
+    samples: list[dict[str, Any]] = []
+    compiled_graphs = 0
+    graph_breaks = 0
+    summary: dict[str, Any] = {
+        "budget_s": budget_s,
+        "samples_planned": len(probes),
+        "samples_completed": 0,
+        "samples": samples,
+        "status": "running",
+    }
+
+    def _fail_timeout(reason: str, cause: BaseException | None = None) -> None:
+        elapsed = time.monotonic() - started
+        summary.update(status="timeout", elapsed_s=round(elapsed, 3), reason=reason,
+                       compiled_graphs=compiled_graphs, graph_breaks=graph_breaks)
+        _force_stop_service(service)
+        _write_compile_probe_record(out, summary)
+        if cause is not None:
+            raise CompileBudgetError(reason) from cause
+        raise CompileBudgetError(reason)
+
+    for index, (route, payload) in enumerate(probes, start=1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _fail_timeout(f"compile probe exceeded budget ({budget_s:g}s) before sample {index}/{len(probes)}")
+        sample_start = time.monotonic()
+        try:
+            if route == task_route and isinstance(payload.get("request"), Mapping):
+                caller = task_probe or _probe
+                response = caller(service, operation, payload["request"], remaining)
+            else:
+                response = _probe_http(f"{service['url']}{route}", payload, timeout_s=remaining,
+                                       headers=instance_headers)
+        except TimeoutError as error:
+            elapsed = time.monotonic() - started
+            samples.append({"index": index, "route": route, "elapsed_s": round(time.monotonic() - sample_start, 3),
+                            "status": "timeout", "error": str(error)[:300]})
+            _fail_timeout(
+                f"compile probe timed out after {elapsed:.1f}s (budget {budget_s:g}s) on sample {index}/{len(probes)}",
+                cause=error,
+            )
+        except Exception as error:
+            elapsed = time.monotonic() - started
+            reason = f"{type(error).__name__}: {str(error)[:400]}"
+            summary.update(status="error", elapsed_s=round(elapsed, 3), reason=reason,
+                           compiled_graphs=compiled_graphs, graph_breaks=graph_breaks)
+            samples.append({"index": index, "route": route, "elapsed_s": round(time.monotonic() - sample_start, 3),
+                            "status": "error", "error": reason})
+            _force_stop_service(service)
+            _write_compile_probe_record(out, summary)
+            raise
+        now = time.monotonic()
+        sample_elapsed = now - sample_start
+        timing = (response or {}).get("trtmc_timing") if isinstance(response, Mapping) else {}
+        timing = timing if isinstance(timing, Mapping) else {}
+        if timing.get("compiled_graphs") is not None:
+            compiled_graphs = int(timing["compiled_graphs"])
+        if timing.get("graph_breaks") is not None:
+            graph_breaks = int(timing["graph_breaks"])
+        if now > deadline:
+            elapsed = now - started
+            samples.append({"index": index, "route": route, "elapsed_s": round(sample_elapsed, 3),
+                            "status": "timeout", "error": f"exceeded budget {budget_s:g}s"})
+            _fail_timeout(
+                f"compile probe exceeded budget ({elapsed:.3f}s > {budget_s:g}s) after sample {index}/{len(probes)}"
+            )
+        samples.append({
+            "index": index,
+            "route": route,
+            "elapsed_s": round(sample_elapsed, 3),
+            "status": "ok",
+            **({"model_call_ms": float(timing["model_call_ms"])} if timing.get("model_call_ms") is not None else {}),
+            **({"compiled_graphs": int(timing["compiled_graphs"])} if timing.get("compiled_graphs") is not None else {}),
+            **({"graph_breaks": int(timing["graph_breaks"])} if timing.get("graph_breaks") is not None else {}),
+        })
+        summary["samples_completed"] = index
+    total_elapsed = time.monotonic() - started
+    high_breaks = graph_breaks >= COMPILE_HIGH_GRAPH_BREAKS
+    summary.update(
+        status="ok",
+        elapsed_s=round(total_elapsed, 3),
+        compiled_graphs=compiled_graphs,
+        graph_breaks=graph_breaks,
+        high_graph_breaks=high_breaks,
+        **({"warning": f"high torch.compile graph fragmentation ({graph_breaks} graph breaks across "
+                       f"{compiled_graphs} compiled graphs)"} if high_breaks else {}),
+    )
+    _write_compile_probe_record(out, summary)
+    return summary
+
+
+def _prepare_and_run_compile_probe(environment: Environment | None, service: Mapping[str, Any],
+                                   model: Mapping[str, Any],
+                                   select_probes: Callable[[], list[tuple[str, dict[str, Any]]]], *,
+                                   out: Path | None = None,
+                                   task_probe: Callable[..., Any] | None = None) -> dict[str, Any] | None:
+    """Bound both probe selection and execution under the single compile probe budget."""
+    import inspect
+
+    budget_s = compile_probe_budget(environment, model)
+    started = time.monotonic()
+    token = _PROBE_SELECT_DEADLINE.set(started + budget_s)
+    ctx = contextvars.copy_context()
+    try:
+        probes = cancel.wait_for(lambda: ctx.run(select_probes), timeout_s=budget_s)
+    except TimeoutError as error:
+        elapsed = time.monotonic() - started
+        reason = f"compile probe selection timed out after {elapsed:.1f}s (budget {budget_s:g}s)"
+        _force_stop_service(service)
+        _write_compile_probe_record(out, {
+            "budget_s": budget_s, "samples_planned": 0, "samples_completed": 0, "samples": [],
+            "status": "timeout", "elapsed_s": round(elapsed, 3), "reason": reason,
+            "compiled_graphs": 0, "graph_breaks": 0,
+        })
+        raise CompileBudgetError(reason) from error
+    finally:
+        _PROBE_SELECT_DEADLINE.reset(token)
+    probes = _ensure_two_probes(probes or ())
+    if not probes:
+        if not service.get("url"):
+            return None
+        elapsed = time.monotonic() - started
+        reason = "compile probe selection produced no executable probe requests"
+        _force_stop_service(service)
+        _write_compile_probe_record(out, {
+            "budget_s": budget_s, "samples_planned": 0, "samples_completed": 0, "samples": [],
+            "status": "error", "elapsed_s": round(elapsed, 3), "reason": reason,
+            "compiled_graphs": 0, "graph_breaks": 0,
+        })
+        raise CompileBudgetError(reason)
+    params = inspect.signature(run_compile_probe).parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    extra: dict[str, Any] = {}
+    if task_probe is not None:
+        extra["task_probe"] = task_probe
+    if accepts_var_kw or "started" in params:
+        extra["started"] = started
+    return run_compile_probe(environment, service, model, probes, out=out, **extra)
+
+
+_probe_health_ready = services._probe_health_ready
+
+
+def _file_edge_digests(path: Path, offset: int) -> tuple[bytes, bytes]:
+    """Digest the first 512 bytes and the 512 bytes ending at ``offset`` to cheaply detect prefix rewrites."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(512)
+            tail = b""
+            if offset > 0:
+                tail_start = max(0, offset - 512)
+                handle.seek(tail_start)
+                tail = handle.read(offset - tail_start)
+        return hashlib.sha256(head).digest(), hashlib.sha256(tail).digest()
+    except OSError:
+        return b"", b""
+
+
+def _verify_file_prefix_digest(path: Path, offset: int, expected: bytes, *,
+                               deadline: float | None = None) -> tuple[bool, bool, bool]:
+    """Stream-verify ``sha256(file[0:offset]) == expected``. Returns ``(matches, timed_out, io_ok)``."""
+    hasher = hashlib.sha256()
+    rem = offset
+    try:
+        with open(path, "rb") as handle:
+            while rem > 0:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return False, True, True
+                chunk = handle.read(min(262144, rem))
+                if not chunk:
+                    return False, False, True
+                hasher.update(chunk)
+                rem -= len(chunk)
+    except OSError:
+        return False, False, False
+    return hasher.digest() == expected, False, True
+
+
+def make_compile_fail_fast(service: Mapping[str, Any], out: Path, *,
+                           request_timeout_s: float) -> Callable[..., str | None]:
+    """Build a lightweight poll callback for AIPerf runs against a torch.compile reference.
+
+    Triggers immediate abort on: (1) server process exit, (2) /health/ready returning 503
+    (BackendUnavailable) or connection refused, (3) an unresponsive /health/ready (timeouts,
+    resets, unexpected disconnects, or non-200) or an in-flight request exceeding
+    request_timeout_s + grace, (4) any raw AIPerf record violating the unanswered contract
+    (excluding valid HTTP 200 InvalidInferenceResultError wrong answers and capacity 422s)
+    across all line sizes using streaming top-level field extraction with resumable intra-line
+    progress and prefix verification, or (5) per-replica records.jsonl stalling after active
+    traffic started (ignoring client dataset loading and post-READY_MARKER export finalization).
+
+    Pass ``final=True, deadline=<monotonic>`` after CLI exit and export settlement to require
+    reading every stable raw file to EOF (raising ``TimeoutError`` if scanning cannot finish)."""
+    from .aiperf_runner import _iter_jsonl_summaries_resumable, _walk_matching
+
+    urls = list(service.get("urls") or ([service["url"]] if service.get("url") else []))
+    raw_records = service.get("records_paths")
+    if raw_records:
+        records_paths = [Path(p) for p in raw_records if p is not None]
+    elif service.get("records") is not None:
+        records_paths = [Path(service["records"])]
+    else:
+        records_paths = []
+    pids = list(service.get("pids") or ([service["pid"]] if service.get("pid") is not None else []))
+
+    def _file_size(path: Path) -> int:
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+
+    now0 = time.monotonic()
+    state: dict[str, Any] = {
+        "replicas": {path: {"last_bytes": _file_size(path), "last_advance": now0, "saw_progress": False, "advances": 0}
+                     for path in records_paths},
+        "first_traffic_at": None,
+        "offsets": {},
+        "cursors": {},
+        "prefix_hash": {},
+        "file_ident": {},  # path -> (st_dev, st_ino, st_size, st_mtime_ns, head_digest, tail_digest)
+        "unresponsive_since": {},
+        "saw_in_flight_metric": False,
+    }
+    steady_limit = request_timeout_s + min(30.0, request_timeout_s * 0.25)
+    health_timeout = min(2.0, max(0.05, request_timeout_s / 2.0))
+    want_fields = frozenset({"status", "error", "metadata"})
+
+    def _record_error_reason(record: Mapping[str, Any]) -> str | None:
+        if not unanswered(record):
+            return None
+        if capacity_rejection(record) is not None:
+            return None
+        status = record.get("status")
+        error = record.get("error")
+        if status == 503:
+            return f"compile reference returned HTTP 503 ({str(error or '')[:200]})"
+        return f"compile request failed fast (status={status}, error={str(error or '')[:200]})"
+
+    def _scan_raw_errors(*, final: bool = False, deadline: float | None = None) -> str | None:
+        if not out.is_dir():
+            return None
+        try:
+            walked = _walk_matching(out)
+        except OSError as err:
+            if final:
+                raise TimeoutError(f"final raw export error scan failed to enumerate {out}: {err}") from err
+            return None
+        paths = walked["shards"] + walked["merged"]
+        if not paths:
+            return None
+        now = time.monotonic()
+        if final:
+            scan_deadline = deadline
+            ordered_paths = paths
+        else:
+            cap = now + min(0.05, max(0.01, health_timeout))
+            scan_deadline = min(deadline, cap) if deadline is not None else cap
+            start_idx = int(state.get("shard_cursor", 0)) % len(paths)
+            ordered_paths = paths[start_idx:] + paths[:start_idx]
+            state["shard_cursor"] = (start_idx + 1) % len(paths)
+        total_shards = len(ordered_paths)
+        for shard_idx, path in enumerate(ordered_paths):
+            now_iter = time.monotonic()
+            if scan_deadline is not None and now_iter >= scan_deadline:
+                if final:
+                    raise TimeoutError("final raw export error scan timed out before reaching EOF")
+                return None
+            if final or scan_deadline is None:
+                shard_deadline = scan_deadline
+            else:
+                remaining_shards = max(1, total_shards - shard_idx)
+                remaining_budget = max(0.0, scan_deadline - now_iter)
+                slice_s = max(0.005, remaining_budget / remaining_shards)
+                shard_deadline = min(scan_deadline, now_iter + slice_s)
+            try:
+                st = path.stat()
+            except OSError:
+                if final:
+                    raise TimeoutError(f"final raw export error scan could not stat {path.name}")
+                continue
+            prev = state["file_ident"].get(path)
+            offset = state["offsets"].get(path, 0)
+            cursor = state["cursors"].get(path)
+            prefix_h = state["prefix_hash"].get(path)
+            size = st.st_size
+            reset = False
+            head_digest: bytes | None = None
+            tail_digest: bytes | None = None
+            if prev is None:
+                reset = True
+            else:
+                prev_dev, prev_ino, prev_size, prev_mtime, prev_head, prev_tail = prev
+                if st.st_dev != prev_dev or st.st_ino != prev_ino or size < offset:
+                    reset = True
+                elif cursor is not None and size < cursor.file_pos:
+                    reset = True
+                elif offset > 0 or cursor is not None:
+                    check_pos = cursor.file_pos if cursor is not None else offset
+                    head_digest, tail_digest = _file_edge_digests(path, check_pos)
+                    if head_digest != prev_head or (check_pos > 0 and tail_digest != prev_tail):
+                        reset = True
+                    elif final and cursor is not None:
+                        # Authoritative final check: cover the entire scanned prefix through cursor.file_pos.
+                        if cursor.prefix_hasher is not None:
+                            matches, ver_to, io_ok = _verify_file_prefix_digest(
+                                path, cursor.file_pos, cursor.prefix_hasher.digest(), deadline=scan_deadline,
+                            )
+                            if ver_to:
+                                raise TimeoutError(f"final raw export prefix verification timed out on {path.name}")
+                            if not io_ok:
+                                raise TimeoutError(f"final raw export prefix verification failed to read {path.name}")
+                            if not matches:
+                                reset = True
+                        else:
+                            reset = True
+                    elif final and offset > 0:
+                        if prefix_h is not None:
+                            matches, ver_to, io_ok = _verify_file_prefix_digest(
+                                path, offset, prefix_h.digest(), deadline=scan_deadline,
+                            )
+                            if ver_to:
+                                raise TimeoutError(f"final raw export prefix verification timed out on {path.name}")
+                            if not io_ok:
+                                raise TimeoutError(f"final raw export prefix verification failed to read {path.name}")
+                            if not matches:
+                                reset = True
+                        else:
+                            reset = True
+                elif size == offset and cursor is None and st.st_mtime_ns != prev_mtime:
+                    reset = True
+            malformed_paths: set[Path] = state.setdefault("malformed", set())
+            if reset:
+                offset = 0
+                cursor = None
+                prefix_h = hashlib.sha256()
+                state["offsets"][path] = 0
+                state["cursors"].pop(path, None)
+                state["prefix_hash"][path] = prefix_h
+                malformed_paths.discard(path)
+            elif prefix_h is None:
+                prefix_h = hashlib.sha256()
+                state["prefix_hash"][path] = prefix_h
+            if size <= offset and cursor is None:
+                if final and path in malformed_paths:
+                    return f"compile raw export {path.name} contained unreadable or truncated JSONL record"
+                continue
+            bad_lines: list[int] = []
+            entries, new_offset, reached_eof, ok, next_cursor, new_prefix_h = _iter_jsonl_summaries_resumable(
+                path, start_offset=offset, want_fields=want_fields, deadline=shard_deadline,
+                cursor=cursor, prefix_hasher=prefix_h, strict_malformed=final,
+                malformed_out=bad_lines,
+            )
+            if bad_lines:
+                malformed_paths.add(path)
+            state["offsets"][path] = new_offset
+            state["prefix_hash"][path] = new_prefix_h
+            if next_cursor is not None:
+                state["cursors"][path] = next_cursor
+            else:
+                state["cursors"].pop(path, None)
+            next_check_pos = next_cursor.file_pos if next_cursor is not None else new_offset
+            new_head, new_tail = _file_edge_digests(path, next_check_pos)
+            state["file_ident"][path] = (st.st_dev, st.st_ino, size, st.st_mtime_ns, new_head, new_tail)
+            for fields, _, _ in entries:
+                if reason := _record_error_reason(fields):
+                    return reason
+            if not ok or (final and path in malformed_paths):
+                if final:
+                    return f"compile raw export {path.name} contained unreadable or truncated JSONL record"
+                continue
+            if not reached_eof:
+                if final:
+                    raise TimeoutError(f"final raw export error scan timed out before EOF on {path.name}")
+                continue
+        return None
+
+    def check(*, final: bool = False, deadline: float | None = None) -> str | None:
+        for pid in pids:
+            if not _alive(int(pid)):
+                return f"compile reference server process {pid} exited unexpectedly"
+        now = time.monotonic()
+        for url in urls:
+            probe_timeout = health_timeout
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    if final:
+                        raise TimeoutError("final health verification timed out")
+                    break
+                probe_timeout = min(probe_timeout, rem)
+            try:
+                status, raw = _probe_health_ready(url, probe_timeout)
+            except ConnectionRefusedError:
+                return f"compile reference unreachable at {url}: connection refused"
+            except Exception as error:  # noqa: BLE001 - TimeoutError, ConnectionResetError, RemoteDisconnected, OSError
+                if isinstance(getattr(error, "reason", None), ConnectionRefusedError):
+                    return f"compile reference unreachable at {url}: connection refused"
+                since = state["unresponsive_since"].setdefault(url, now)
+                elapsed = time.monotonic() - since
+                if elapsed > steady_limit:
+                    return (f"compile reference at {url} unresponsive for {elapsed:.1f}s "
+                            f"(limit {steady_limit:.1f}s, {type(error).__name__})")
+                continue
+            if status == 503:
+                state["unresponsive_since"].pop(url, None)
+                try:
+                    reason = str(json.loads(raw.decode("utf-8", errors="replace") or "{}").get("reason") or "unavailable")
+                except ValueError:
+                    reason = "unavailable"
+                return f"compile reference stopped serving: {reason[:300]}"
+            if status != 200:
+                since = state["unresponsive_since"].setdefault(url, now)
+                elapsed = time.monotonic() - since
+                if elapsed > steady_limit:
+                    return (f"compile reference at {url} returned HTTP {status} for {elapsed:.1f}s "
+                            f"(limit {steady_limit:.1f}s)")
+                continue
+            try:
+                health = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+            except ValueError:
+                since = state["unresponsive_since"].setdefault(url, now)
+                elapsed = time.monotonic() - since
+                if elapsed > steady_limit:
+                    return (f"compile reference at {url} returned malformed health JSON for {elapsed:.1f}s "
+                            f"(limit {steady_limit:.1f}s)")
+                continue
+            state["unresponsive_since"].pop(url, None)
+            if isinstance(health, Mapping) and "in_flight" in health:
+                state["saw_in_flight_metric"] = True
+                if int(health.get("in_flight") or 0) > 0:
+                    oldest = max(0.0, float(health.get("oldest_in_flight_s") or 0.0))
+                    if oldest > steady_limit:
+                        return (f"compile request on {url} stalled in flight for {oldest:.1f}s "
+                                f"(limit {steady_limit:.1f}s)")
+        if raw_reason := _scan_raw_errors(final=final, deadline=deadline):
+            return raw_reason
+        # Only fall back to per-replica records.jsonl stall tracking for servers without /health/ready
+        # in_flight telemetry, and only after traffic has reached the server (never during dataset loading
+        # or post-profile export finalization).
+        exporting = out.is_dir() and (
+            any(out.glob(f"**/{READY_MARKER}"))
+            or any(out.glob(f"**/{RAW_EXPORT}"))
+            or any(out.glob("**/profile_export.jsonl"))
+        )
+        if not state["saw_in_flight_metric"] and state["replicas"] and not exporting:
+            now = time.monotonic()
+            for path, rstate in state["replicas"].items():
+                current = _file_size(path)
+                if current > rstate["last_bytes"]:
+                    rstate["last_bytes"] = current
+                    rstate["last_advance"] = now
+                    rstate["saw_progress"] = True
+                    rstate["advances"] += 1
+                    if state["first_traffic_at"] is None:
+                        state["first_traffic_at"] = now
+            total_advances = sum(r["advances"] for r in state["replicas"].values())
+            for path, rstate in state["replicas"].items():
+                if rstate["saw_progress"]:
+                    stalled = now - rstate["last_advance"]
+                    if stalled > steady_limit:
+                        return (f"compile reference ({path.name}) stalled without completing a request "
+                                f"for {stalled:.1f}s (limit {steady_limit:.1f}s)")
+                elif len(state["replicas"]) > 1 and total_advances >= 2 and state["first_traffic_at"] is not None:
+                    stalled = now - state["first_traffic_at"]
+                    if stalled > steady_limit:
+                        return (f"compile reference ({path.name}) stalled on initial request while peers advanced "
+                                f"({stalled:.1f}s > {steady_limit:.1f}s)")
+        return None
+
+    return check
+
+
+def compile_aiperf_kwargs(environment: Environment | None, service: Mapping[str, Any],
+                          model: Mapping[str, Any], out: Path) -> dict[str, Any]:
+    """Extra run_aiperf kwargs for torch.compile references; empty for non-compile runs."""
+    if service.get("mode") != "compile":
+        return {}
+    req_timeout = compile_request_timeout(environment, model)
+    return {
+        "request_timeout_s": req_timeout,
+        "fail_fast": make_compile_fail_fast(service, out, request_timeout_s=req_timeout),
+        "poll_interval_s": min(COMPILE_POLL_INTERVAL_S, max(0.05, req_timeout / 4.0)),
+    }
 
 
 def keeps_artifacts(model: Mapping[str, Any]) -> bool:
@@ -972,7 +2620,13 @@ def run_native(environment: Environment, model: Mapping[str, Any], python: str, 
                     started(service)
                 while go is not None and not go.wait(1):  # the other side's copies are starting
                     cancel.check()
-                if probe_request is not None:
+                if attempt.mode == "compile":
+                    _prepare_and_run_compile_probe(
+                        environment, service, model,
+                        lambda: select_compile_probes(model, plans, service, probe_request),
+                        out=service.get("out") or (out / f"absolute-native-server-{tag}"),
+                    )
+                elif probe_request is not None:
                     _probe(service, model["operation"], probe_request)
                 runs = {item["suite"]: run_side(environment, service, model, item, plans[item["suite"]],
                                                 out / f"absolute-native-{tag}")

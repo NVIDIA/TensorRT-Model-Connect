@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from pathlib import Path
 
@@ -30,7 +28,7 @@ def refresh(out: Path, report: dict) -> dict:
                 if item.get("out_of_capacity") and item.get("status") != "error"}
     # Recover older classifications only from the matching original response.
     # Empty HTTP 200 answers remain wrong for accuracy, but have valid timings.
-    raw, recovered, classified = {}, 0, 0
+    raw, raw_by_file, recovered, classified = {}, {}, 0, 0
     for batch in batches:
         for row in batch["records"]:
             capacity = (batch["workload"] in excluded and batch["identity"].get("side") == "candidate"
@@ -40,14 +38,55 @@ def refresh(out: Path, report: dict) -> dict:
                 continue
             ref = row["output_ref"]
             directory = ref["aiperf_run"]
-            if directory not in raw:
-                raw[directory] = AiperfRun(resolve_path(out, directory), batch["aiperf_exit"], []).raw_records()
-            source = raw[directory][ref["record_index"]]
+            if ref.get("source_file") and ref.get("source_record_index") is not None:
+                fkey = (directory, str(ref["source_file"]))
+                if fkey not in raw_by_file:
+                    import json as _json
+                    run_root = resolve_path(out, directory).resolve()
+                    src_path = (run_root / str(ref["source_file"])).resolve()
+                    if not src_path.is_relative_to(run_root):
+                        raise ValueError("saved source_file escapes run directory")
+                    errs = "replace" if batch["aiperf_exit"] != 0 else "strict"
+                    loaded = []
+                    with open(src_path, "rb") as fh:
+                        for raw_line in fh:
+                            stripped = raw_line.strip()
+                            if not stripped:
+                                continue
+                            try:
+                                item = _json.loads(stripped.decode("utf-8", errors=errs))
+                            except ValueError:
+                                if batch["aiperf_exit"] != 0:
+                                    continue
+                                raise
+                            if isinstance(item, dict) and (item.get("metadata") or {}).get("benchmark_phase") == "profiling":
+                                loaded.append(item)
+                    raw_by_file[fkey] = loaded
+                source = raw_by_file[fkey][int(ref["source_record_index"])]
+            else:
+                if directory not in raw:
+                    raw[directory] = AiperfRun(resolve_path(out, directory), batch["aiperf_exit"], []).raw_records()
+                source = raw[directory][ref["record_index"]]
             payload = source.get("payload") or {}
-            sha = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            sha = execution._canonical_json_sha256(payload)
             metadata = source.get("metadata") or {}
-            sample = metadata.get("conversation_id") or metadata.get("session_num", ref["record_index"])
-            if row["request_sha"] != sha or str(row["sample_id"]) != str(sample):
+            raw_sample = metadata.get("conversation_id")
+            sample = (
+                execution.normalize_sample_id(raw_sample)
+                if raw_sample not in (None, "")
+                else metadata.get("session_num", ref["record_index"])
+            )
+            legacy_sample = (
+                metadata.get("session_num", ref["record_index"])
+                if (raw_sample not in (None, "") and not raw_sample)
+                else None
+            )
+            sample_matches = (
+                str(row["sample_id"]) == str(sample)
+                or (raw_sample not in (None, "") and str(row["sample_id"]) == str(raw_sample))
+                or (legacy_sample is not None and str(row["sample_id"]) == str(legacy_sample))
+            )
+            if row["request_sha"] != sha or not sample_matches:
                 raise ValueError("saved response does not match its execution identity")
             if capacity:
                 row["capacity_rejection"] = absolute.capacity_rejection(source)
@@ -70,7 +109,7 @@ def refresh(out: Path, report: dict) -> dict:
     updated = {**report, "performance": [*performance, *evidence.natural_performance(report.get("accuracy", []))]}
     if recovered or classified:
         path = out / "execution.timing-recovered.jsonl"
-        path.write_text("".join(json.dumps(batch) + "\n" for batch in batches))
+        execution.write_batches_snapshot(path, batches)
         updated["execution"] = {**report["execution"], "records": recorded_path(out, path),
                                 "timing_recovered_records": recovered}
     return updated

@@ -183,7 +183,7 @@ def recheck_reports(outs: Sequence[Path], environment, only: Sequence[str] = (),
         result["performance"] = [item for item in result.get("performance", [])
                                  if item.get("kind") != "natural_dataset" or item.get("request") not in names] + measured
         result["aiperf_metrics"] = aiperf_metrics.entries(evidence.batches)
-        temporary.write_text("".join(json.dumps(batch, default=str) + "\n" for batch in evidence.batches))
+        execution.write_batches_snapshot(temporary, evidence.batches)
         preserve_original(out)
         recorded = out / "execution.rechecked.jsonl"
         temporary.replace(recorded)

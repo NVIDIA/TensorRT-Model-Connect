@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from collections import defaultdict
 from statistics import median
@@ -38,12 +39,33 @@ def extract(summary: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     return metrics
 
 
-def capture(run: Any) -> dict[str, Any]:
+def capture(run: Any, *, deadline: float | None = None, strict_deadline: bool = False) -> dict[str, Any]:
     """A missing or unreadable optional summary cannot change qualification execution."""
-    try:
-        summary = getattr(run, "summary", {}) or {}
-    except (OSError, ValueError):
-        summary = {}
+    summary: Any = {}
+    json_fn = getattr(run, "json", None)
+    if callable(json_fn) and deadline is not None:
+        try:
+            params = inspect.signature(json_fn).parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kw: dict[str, Any] = {}
+            if accepts_var_kw or "deadline" in params:
+                kw["deadline"] = deadline
+            if accepts_var_kw or "strict_deadline" in params:
+                kw["strict_deadline"] = strict_deadline
+            if accepts_var_kw or "want_fields" in params:
+                kw["want_fields"] = frozenset(METRICS)
+            summary = json_fn("profile_export_aiperf.json", **kw)
+        except TimeoutError:
+            if strict_deadline:
+                raise
+            summary = {}
+        except (OSError, ValueError):
+            summary = {}
+    else:
+        try:
+            summary = getattr(run, "summary", {}) or {}
+        except (OSError, ValueError):
+            summary = {}
     if not isinstance(summary, Mapping):
         summary = {}
     return {"source": str(run.directory / "profile_export_aiperf.json"), "metrics": extract(summary)}

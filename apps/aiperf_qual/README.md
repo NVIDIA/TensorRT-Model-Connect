@@ -195,12 +195,20 @@ fixed-workload reports keep their original statistics. Timing and generation pha
 
 The native model runs under `torch.compile` with PyTorch's defaults (`reference.mode: compile` in
 `config/tasks.yaml`); family pipelines compile their main network through `host.maybe_compile`. One run
-supplies both its quality answers and its task-call timings, so Acc and Perf share one native mode. A
-compile run that fails (an error, a function recompiling past Dynamo's limit, or no compiled graph running)
-stops serving and runs again in eager mode in its place; the failed attempt's evidence is superseded, never
-mixed in. Reports name the mode that answered (`reference_mode`, each Acc entry's native `mode`, the AIPerf
-tables' `Native mode`) and keep why compile was replaced (`compile_fallback`). A profile whose native model
-cannot compile sets `reference.mode: eager`. The order check and the opt-in service sweeps time eager.
+supplies both its quality answers and its task-call timings, so Acc and Perf share one native mode. Before
+the full benchmark starts, every `compile` attempt (including `quality_only` workloads) runs a bounded
+two-sample compile probe (preferring distinct inputs and replaying when only one safe input exists,
+recording timing and `compiled_graphs`/`graph_breaks` to `compile-probe.json`)
+and runs AIPerf with a fail-fast health/error monitor. Default budgets are `compile_probe_timeout_s: 600`
+(total probe selection + execution budget shared across the two compile probes) and `compile_request_timeout_s: 300`
+(per-request timeout for AIPerf and settling requests during compiled runs); both can be configured in the environment or overridden per model in `reference` (model
+`reference` takes precedence over environment, both must be positive finite seconds, and both are capped by
+the profile's `deadlines.<profile>` budget). A compile run that fails (an error, a probe or request
+timeout, a function recompiling past Dynamo's limit, or no compiled graph running) stops its server and
+client process trees and runs again in eager mode in its place; the failed attempt's evidence is superseded,
+never mixed in. Reports name the mode that answered (`reference_mode`, each Acc entry's native `mode`, the
+AIPerf tables' `Native mode`) and keep why compile was replaced (`compile_fallback`). A profile whose native
+model cannot compile sets `reference.mode: eager`. The order check and the opt-in service sweeps time eager.
 
 Configuration now uses a flat `performance` policy and opt-in `service_metrics`; reports use `performance`
 and `service_metrics` under schema `trtmc.qualification/v2`. Earlier tiered configurations and reports

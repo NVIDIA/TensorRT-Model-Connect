@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
@@ -118,13 +119,17 @@ def create_app(backend: Backend, config: ServingConfig) -> FastAPI:
     app = FastAPI(title="TRTMC performance serving")
     lane = Lane(config.max_queue)
     records = Records(config.records)
-    state = {"available": True, "reason": None, "jobs": {}}
+    state = {"available": True, "reason": None, "jobs": {}, "in_flight": {}}
     identity = dict(backend.describe())
     operation = backend.operation
 
     async def execute(request_id: str, route: str, operation_request: Mapping[str, Any], *,
                       image_output: bool = False) -> dict[str, Any]:
-        workdir = config.scratch / request_id
+        flight_token = uuid.uuid4().hex
+        # Keep retained artifact directories at scratch/<request_id> so scoring and reuse find them,
+        # while isolating transient scratch workdirs and keeping the in-flight timer token private.
+        workdir = (config.scratch / request_id) if config.keep_artifacts else (config.scratch / f"{request_id}-{flight_token[:8]}")
+        state["in_flight"][flight_token] = time.monotonic()
         try:
             # Backends write output artifacts below the request directory even without inputs.
             workdir.mkdir(parents=True, exist_ok=True)
@@ -162,6 +167,7 @@ def create_app(backend: Backend, config: ServingConfig) -> FastAPI:
             state["available"], state["reason"] = False, str(error)
             raise
         finally:
+            state["in_flight"].pop(flight_token, None)
             if not config.keep_artifacts:
                 shutil.rmtree(workdir, ignore_errors=True)
         timing = {"queue_ms": queue_ms, "model_call_ms": invocation.model_call_ms, "handler_ms": handler_ms,
@@ -185,6 +191,10 @@ def create_app(backend: Backend, config: ServingConfig) -> FastAPI:
     async def guarded(request: Request, route: str, operations: tuple[str, ...],
                       handler: Callable[[str], Awaitable[Any]]) -> Any:
         request_id = request_id_of(request)
+        expected_instance = os.environ.get("TRTMC_SERVER_INSTANCE")
+        target_instance = request.headers.get("x-trtmc-server-instance")
+        if expected_instance and target_instance and target_instance != expected_instance:
+            return _error(409, "server_instance_mismatch", "request targeted an earlier server instance", request_id)
         if operation not in operations:
             return _error(404, "route_not_served", f"{route} is not served for operation {operation!r}", request_id)
         if not state["available"]:
@@ -326,7 +336,9 @@ def create_app(backend: Backend, config: ServingConfig) -> FastAPI:
     async def ready():
         if not state["available"]:  # the reason: why the backend stopped serving
             return JSONResponse({"status": "unavailable", "reason": state["reason"]}, status_code=503)
-        return {"status": "ready", "operation": operation}
+        in_flight = state["in_flight"]
+        oldest = round(max(0.0, time.monotonic() - min(in_flight.values())), 3) if in_flight else 0.0
+        return {"status": "ready", "operation": operation, "in_flight": len(in_flight), "oldest_in_flight_s": oldest}
 
     @app.get("/v1/models")
     async def models():
