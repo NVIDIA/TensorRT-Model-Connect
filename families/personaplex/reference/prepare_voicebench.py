@@ -54,7 +54,7 @@ def _overlay_lock_roots(source: Path, target: Path) -> list[Path]:
 
 @contextmanager
 def _shared_root_locks(roots: list[Path]) -> Iterator[None]:
-    """Acquire the shared advisory coordination lock matching ``trtmc_aiperf_qual.retention`` so overlay
+    """Acquire the shared advisory retention coordination lock so overlay
     symlink creation serializes against concurrent cache eviction without cross-root lock cycles."""
     if not roots or os.environ.get("TRTMCREF_COORD_LOCK_HELD") == str(os.getppid()):
         yield

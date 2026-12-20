@@ -221,7 +221,7 @@ def reference_python(requirements: Path | None, root: Path, *, build_isolation: 
 
 @contextmanager
 def _shared_root_lock(root: Path) -> Iterator[bool]:
-    """Acquire the shared advisory coordination lock matching ``trtmc_aiperf_qual.retention`` so
+    """Acquire the shared advisory retention coordination lock so
     reference preparation scripts publishing symlinks serialize against concurrent cache eviction
     without cross-root lock-ordering deadlocks."""
     del root
