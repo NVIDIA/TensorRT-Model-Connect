@@ -1077,12 +1077,43 @@ def gpu_exclusive(environment: Environment) -> Iterator[None]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def reference_python(environment: Environment, model: Mapping[str, Any]) -> str:
-    """The native reference's interpreter: the serving one, or an environment that layers the model's
-    ``reference.requirements`` (a file relative to the repository) on it, created once and cached."""
+def _required_prepared_paths(model: Mapping[str, Any]) -> list[str]:
+    """Relative paths inside a model's reference environment that must exist for reuse/preflight/build.
+
+    Directory requirements end with ``/``; all other entries must be regular files (or symlinks to files).
+    """
+    paths: list[str] = []
+    candidate = model.get("candidate") or {}
     reference = model.get("reference") or {}
-    if not reference.get("requirements") and not reference.get("prepare"):
-        return str(environment["serve_python"])
+    cand_dir = candidate.get("model_directory")
+    if isinstance(cand_dir, str) and cand_dir:
+        paths.append(cand_dir.rstrip("/") + "/")
+        for rel in candidate.get("required_files") or ():
+            if isinstance(rel, str) and rel:
+                paths.append(str(Path(cand_dir) / rel))
+    ref_dir = reference.get("model_directory")
+    if isinstance(ref_dir, str) and ref_dir:
+        paths.append(ref_dir.rstrip("/") + "/")
+        for rel in reference.get("required_files") or ():
+            if isinstance(rel, str) and rel:
+                paths.append(str(Path(ref_dir) / rel))
+    for rel in reference.get("prepare_outputs") or ():
+        if isinstance(rel, str) and rel:
+            paths.append(rel)
+    options = reference.get("options") or {}
+    if isinstance(options, Mapping):
+        for val in options.values():
+            if isinstance(val, str) and val.startswith("trtmc-reference/"):
+                paths.append(val)
+    seen: list[str] = []
+    for p in paths:
+        if p not in seen:
+            seen.append(p)
+    return seen
+
+
+def _reference_env_command(environment: Environment, model: Mapping[str, Any], *, check_only: bool = False) -> list[str]:
+    reference = model.get("reference") or {}
     command = [str(environment["serve_python"]), "-m", "trtmc_perf_serving", "reference-env",
                "--root", str(environment.path("reference_env_root"))]
     if reference.get("requirements"):
@@ -1093,6 +1124,51 @@ def reference_python(environment: Environment, model: Mapping[str, Any]) -> str:
         command += ["--prepare", str(environment.path("repo") / reference["prepare"])]
     for path in reference.get("prepare_inputs") or ():  # what the preparation reads besides itself
         command += ["--prepare-input", str(environment.path("repo") / path)]
+    for rel in _required_prepared_paths(model):
+        command += ["--require-path", rel]
+    if check_only:
+        command.append("--check-only")
+    return command
+
+
+def cached_reference_python(environment: Environment, model: Mapping[str, Any]) -> str | None:
+    """Return an existing validated cached reference interpreter without creating or modifying anything."""
+    reference = model.get("reference") or {}
+    if not reference.get("requirements") and not reference.get("prepare"):
+        serve = str(environment.values.get("serve_python") or "")
+        return serve if serve and Path(serve).is_file() else None
+    if not environment.values.get("reference_env_root") or not environment.values.get("serve_python"):
+        return None
+    if not environment.values.get("repo"):
+        return None
+    ref_root = environment.path("reference_env_root")
+    if not ref_root.is_dir():
+        return None
+    completed = subprocess.run(
+        _reference_env_command(environment, model, check_only=True),
+        capture_output=True, text=True, env=build_env(environment),
+        cwd=environment.path("repo"), timeout=300,
+    )
+    if completed.returncode != 0:
+        return None
+    lines = completed.stdout.strip().splitlines()
+    if not lines:
+        return None
+    try:
+        parsed = json.loads(lines[-1])
+    except ValueError:
+        return None
+    py = parsed.get("python") if isinstance(parsed, dict) else None
+    return str(py) if isinstance(py, str) and py else None
+
+
+def reference_python(environment: Environment, model: Mapping[str, Any]) -> str:
+    """The native reference's interpreter: the serving one, or an environment that layers the model's
+    ``reference.requirements`` (a file relative to the repository) on it, created once and cached."""
+    reference = model.get("reference") or {}
+    if not reference.get("requirements") and not reference.get("prepare"):
+        return str(environment["serve_python"])
+    command = _reference_env_command(environment, model, check_only=False)
     completed = subprocess.run(command, capture_output=True, text=True, env=build_env(environment),
                                cwd=environment.path("repo"), timeout=10800)
     if completed.returncode != 0:

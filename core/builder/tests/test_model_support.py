@@ -387,3 +387,8 @@ def test_variant_rejects_invalid_declarations(arguments: dict) -> None:
 def test_family_support_rejects_duplicate_variants() -> None:
     with pytest.raises(ValueError, match="unique"):
         FamilySupport(("generation",), "generation", variants=(Variant("fp16"), Variant("fp16")))
+
+
+def test_ambiguous_family_error_carries_support_resolution_phase() -> None:
+    err = AmbiguousFamilyError((("fam_a", object()), ("fam_b", object())))
+    assert "[support_resolution]" in str(err)

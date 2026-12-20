@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import hashlib
+import http.client
 import importlib
 import importlib.util
 import json
@@ -524,7 +525,6 @@ def _with_external_files(manifest_path: Path, model_dir: Path, destination: Path
     for example a gated tokenizer's identical public copy), as catalog CI stages them. Without a missing file
     the checkpoint is used as is; otherwise ``destination`` links every checkpoint entry and holds the
     downloaded files, kept for the next build."""
-    import shutil
     import urllib.request
 
     try:
@@ -553,10 +553,28 @@ def _with_external_files(manifest_path: Path, model_dir: Path, destination: Path
         partial = target.with_name(target.name + ".partial")
         try:
             with urllib.request.urlopen(url, timeout=600) as response, open(partial, "wb") as handle:
-                shutil.copyfileobj(response, handle)
-        except OSError as error:
+                content_length_hdr = response.headers.get("Content-Length") if getattr(response, "headers", None) else None
+                expected_length: int | None = None
+                if isinstance(content_length_hdr, str) and content_length_hdr.strip().isdigit():
+                    expected_length = int(content_length_hdr.strip())
+                written = 0
+                while True:
+                    chunk = response.read(65536)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    written += len(chunk)
+                remaining = getattr(response, "length", None)
+                if expected_length is not None and written != expected_length:
+                    raise http.client.IncompleteRead(b"", expected_length - written)
+                if isinstance(remaining, int) and remaining > 0:
+                    raise http.client.IncompleteRead(b"", remaining)
+        except (OSError, http.client.HTTPException) as error:
             partial.unlink(missing_ok=True)
-            raise BenchmarkError(f"cannot download external file {relative} from {url}: {error}") from error
+            raise BenchmarkError(f"[asset_fetch] cannot download external file {relative} from {url}: {error}") from error
+        except BaseException:
+            partial.unlink(missing_ok=True)
+            raise
         partial.rename(target)
     return destination
 

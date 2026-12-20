@@ -44,6 +44,8 @@ def test_build_uses_the_catalog_manifest_or_a_descriptor_with_build_overrides(tm
     # its own FP8 manifest from its base's prepared directory.
     prepared = tmp_path / "env/trtmc-reference/personaplex-model"
     prepared.mkdir(parents=True)
+    for required_file in ("config.json", "system_prompt.npz", "NATM1.pt", "benchmark-capacity.json"):
+        (prepared / required_file).write_text("{}\n")
     fp8 = resolve_model("personaplex-7b-fp8", environment)
     command = bundles.build_command(environment, fp8, tmp_path / "fp8", str(tmp_path / "env/bin/python"))
     descriptor = json.loads(Path(command[command.index("--model") + 1]).read_text())

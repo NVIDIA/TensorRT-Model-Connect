@@ -4,6 +4,7 @@
 # The protocol, its scoring and its limits: apps/aiperf_qual/docs/personaplex-7b.md.
 candidate:
   model_directory: trtmc-reference/personaplex-model
+  required_files: [config.json, system_prompt.npz, NATM1.pt, benchmark-capacity.json]
   build: {fp32_layers: []}
 reference:
   adapter: families/personaplex/reference/adapter.py  # the pinned official moshi source (no generic adapter)
