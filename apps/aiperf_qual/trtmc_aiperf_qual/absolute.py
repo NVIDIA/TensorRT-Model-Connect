@@ -198,7 +198,10 @@ def plan(environment: Environment, model: Mapping[str, Any], item: Mapping[str, 
                  "request": sample["request"], "request_sha": sample["request_sha"],
                  **{key: sample[key] for key in ("cluster", "series") if key in sample}} for sample in samples]
     from trtmc_aiperf_plugins.benchmarks import problems
+    from . import retention
 
+    tok_name, tok_rev = tokenizer_source(model)
+    retention.note_checkpoint_repo_touched(tok_name, revision=tok_rev)
     chosen = problems(item["plugin"], item.get("tasks"), int(item.get("n_shots", 0)),
                       selection_environment(environment, model, item))
     return [{"task": problem.task, "gold": problem.ground_truth} for problem in chosen]
@@ -235,11 +238,13 @@ def _fitted(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], min_
     """Samples whose prompt leaves at least ``min_new`` tokens to generate on the bundle, each generating at
     most what is left (the same requests on both sides); the others are dropped (the shipped length decides)."""
     from transformers import AutoTokenizer
+    from . import retention
 
     length = int(model["candidate"].get("max_sequence_length") or 0)
     if not length:
         return list(samples)
     name, revision = tokenizer_source(model)
+    retention.note_checkpoint_repo_touched(name, revision=revision)
     tokenizer = AutoTokenizer.from_pretrained(name, revision=revision,
                                               trust_remote_code=bool(model["reference"].get("trust_remote_code")))
     kept = []
@@ -261,8 +266,10 @@ PAIR_MARGIN_TOKENS = 4
 
 def _candidate_tokenizer(model: Mapping[str, Any]) -> Any:
     from transformers import AutoTokenizer
+    from . import retention
 
     name, revision = tokenizer_source(model)
+    retention.note_checkpoint_repo_touched(name, revision=revision)
     options = ({"subfolder": model["candidate"]["tokenizer_subfolder"]}
                if model["candidate"].get("tokenizer_subfolder") else {})
     return AutoTokenizer.from_pretrained(name, revision=revision, **options,
@@ -1050,6 +1057,7 @@ def overlapped_acc(environment: Environment, model: Mapping[str, Any], python: s
     with its copies or its error (an incomplete side is an error): the caller lets that side answer alone. No copy
     of either side stops before both sides have answered (a client leaving the shared MPS server stalled the other
     side's copies on GB300). An interrupt cancels the native side's work before the daemon stops."""
+    import contextvars
     from .runner import timing_precisions
     from .services import REPLICA_GROWTH, mps
 
@@ -1065,7 +1073,8 @@ def overlapped_acc(environment: Environment, model: Mapping[str, Any], python: s
         pool = ThreadPoolExecutor(max_workers=1)
         try:
             # The native side's servers and runs in a directory of the overlap's own: a fallback run keeps them.
-            native = pool.submit(run_native, environment, model, python, plans, out / "acc-overlap", probe_request,
+            native_ctx = contextvars.copy_context()
+            native = pool.submit(native_ctx.run, run_native, environment, model, python, plans, out / "acc-overlap", probe_request,
                                  mps_env=shared, precisions=timing_precisions(model["reference"])[:1], started=up, go=go,
                                  finished=native_finished, release=release)
 

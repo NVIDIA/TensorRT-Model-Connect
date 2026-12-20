@@ -179,6 +179,7 @@ operation = str(payload.get("operation") or "")
 require_chat_template = bool(payload.get("require_chat_template"))
 require_text_chat_template = bool(payload.get("require_text_chat_template", require_chat_template))
 require_vision_chat_template = bool(payload.get("require_vision_chat_template", False))
+check_candidate_chat = bool(payload.get("check_candidate_chat", True))
 processor_kwargs = dict(payload.get("processor_kwargs") or {})
 is_diffusion = operation in ("generate_image", "generate_video", "edit_image")
 has_custom_adapter = bool(adapter_path)
@@ -201,6 +202,11 @@ if is_timm and payload.get("backend") == "reference" and not has_custom_adapter:
         _fail("timm", error)
 
 if needs_generic_check:
+    try:
+        import torch  # noqa: F401
+        result["checks"]["torch"] = f"ok ({getattr(torch, '__version__', 'installed')})"
+    except Exception as error:
+        _fail("torch", error)
     kwargs = {"trust_remote_code": trust_remote_code, "local_files_only": local_only}
     if revision:
         kwargs["revision"] = revision
@@ -228,53 +234,87 @@ if needs_generic_check:
         if not tpl:
             _fail(key, ValueError("chat_template is not configured"))
             return
-        if callable(getattr(renderer, "apply_chat_template", None)):
-            sample = (
-                [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Describe."}]}]
-                if vision
-                else [{"role": "user", "content": "Hello"}]
-            )
-            try:
-                rendered = renderer.apply_chat_template(sample, tokenize=False, add_generation_prompt=True)
-                if not isinstance(rendered, str) or not rendered.strip():
-                    raise ValueError("apply_chat_template returned empty output")
-                if vision:
-                    # Serving invokes processor.apply_chat_template(..., tokenize=True, return_dict=True,
-                    # return_tensors="pt") with a real PIL image; verify the tokenized image path as well.
+        if not callable(getattr(renderer, "apply_chat_template", None)):
+            _fail(key, AttributeError(f"{type(renderer).__name__} has no callable apply_chat_template"))
+            return
+        sample = (
+            [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Describe."}]}]
+            if vision
+            else [{"role": "user", "content": "Hello"}]
+        )
+        try:
+            render_kwargs = {"tokenize": False, "add_generation_prompt": True}
+            if not vision:
+                render_kwargs["enable_thinking"] = False
+            rendered = renderer.apply_chat_template(sample, **render_kwargs)
+            if not isinstance(rendered, str) or not rendered.strip():
+                raise ValueError("apply_chat_template returned empty output")
+            if vision:
+                # Serving invokes processor.apply_chat_template(..., tokenize=True, return_dict=True,
+                # return_tensors="pt") with a real PIL image and indexes inputs["input_ids"].shape[1].
+                dummy_image = None
+                try:
+                    from PIL import Image
+                    dummy_image = Image.new("RGB", (32, 32), color=(128, 128, 128))
+                except Exception:
                     dummy_image = None
-                    try:
-                        from PIL import Image
-                        dummy_image = Image.new("RGB", (32, 32), color=(128, 128, 128))
-                    except Exception:
-                        dummy_image = None
-                    tok_content = [
-                        {"type": "image", **({"image": dummy_image} if dummy_image is not None else {})},
-                        {"type": "text", "text": "Describe."},
-                    ]
-                    tok_kwargs = {"add_generation_prompt": True, "tokenize": True, "return_dict": True}
-                    try:
-                        import torch  # noqa: F401
-                        tok_kwargs["return_tensors"] = "pt"
-                    except Exception:
-                        pass
-                    tokenized = renderer.apply_chat_template([{"role": "user", "content": tok_content}], **tok_kwargs)
-                    if not isinstance(tokenized, dict) and not hasattr(tokenized, "get"):
-                        raise ValueError("apply_chat_template(tokenize=True) did not return a mapping")
-                    if not callable(getattr(tokenized, "to", None)):
-                        raise ValueError("apply_chat_template(tokenize=True) result has no .to() method required by serving")
-                    input_ids = tokenized.get("input_ids") if hasattr(tokenized, "get") else None
-                    if input_ids is None:
-                        raise ValueError("apply_chat_template(tokenize=True) returned no input_ids")
-                    ids_shape = getattr(input_ids, "shape", None)
-                    if ids_shape is not None:
-                        if len(ids_shape) == 0 or any(int(dim) <= 0 for dim in ids_shape):
-                            raise ValueError(f"apply_chat_template(tokenize=True) returned empty input_ids shape {ids_shape}")
-                    else:
-                        if len(input_ids) == 0 or (isinstance(input_ids[0], (list, tuple)) and len(input_ids[0]) == 0):
-                            raise ValueError("apply_chat_template(tokenize=True) returned empty input_ids")
-            except Exception as error:
-                _fail(key, error)
-                return
+                tok_content = [
+                    {"type": "image", **({"image": dummy_image} if dummy_image is not None else {})},
+                    {"type": "text", "text": "Describe."},
+                ]
+                import torch  # noqa: F401
+                tok_kwargs = {
+                    "add_generation_prompt": True,
+                    "tokenize": True,
+                    "return_dict": True,
+                    "return_tensors": "pt",
+                }
+                tokenized = renderer.apply_chat_template([{"role": "user", "content": tok_content}], **tok_kwargs)
+                if not isinstance(tokenized, dict) and not hasattr(tokenized, "get"):
+                    raise ValueError("apply_chat_template(tokenize=True) did not return a mapping")
+                if not callable(getattr(tokenized, "to", None)):
+                    raise ValueError("apply_chat_template(tokenize=True) result has no .to() method required by serving")
+                input_ids = tokenized.get("input_ids") if hasattr(tokenized, "get") else None
+                if input_ids is None:
+                    raise ValueError("apply_chat_template(tokenize=True) returned no input_ids")
+                ids_shape = getattr(input_ids, "shape", None)
+                if ids_shape is None:
+                    raise ValueError("apply_chat_template(tokenize=True) input_ids has no .shape required by serving")
+                if len(ids_shape) < 2 or any(int(dim) <= 0 for dim in ids_shape):
+                    raise ValueError(
+                        f"apply_chat_template(tokenize=True) returned unusable input_ids shape {ids_shape} "
+                        "(serving requires 2D+ non-empty input_ids)"
+                    )
+            else:
+                # Reference text serving invokes tokenizer.apply_chat_template(..., tokenize=True,
+                # return_dict=True, return_tensors="pt", enable_thinking=False) and calls .to(device).
+                import torch  # noqa: F401
+                tok_kwargs = {
+                    "add_generation_prompt": True,
+                    "tokenize": True,
+                    "return_dict": True,
+                    "return_tensors": "pt",
+                    "enable_thinking": False,
+                }
+                tokenized = renderer.apply_chat_template(sample, **tok_kwargs)
+                if not isinstance(tokenized, dict) and not hasattr(tokenized, "get"):
+                    raise ValueError("apply_chat_template(tokenize=True) did not return a mapping")
+                if not callable(getattr(tokenized, "to", None)):
+                    raise ValueError("apply_chat_template(tokenize=True) result has no .to() method required by serving")
+                input_ids = tokenized.get("input_ids") if hasattr(tokenized, "get") else None
+                if input_ids is None:
+                    raise ValueError("apply_chat_template(tokenize=True) returned no input_ids")
+                ids_shape = getattr(input_ids, "shape", None)
+                if ids_shape is None:
+                    raise ValueError("apply_chat_template(tokenize=True) input_ids has no .shape required by serving")
+                if len(ids_shape) < 2 or any(int(dim) <= 0 for dim in ids_shape):
+                    raise ValueError(
+                        f"apply_chat_template(tokenize=True) returned unusable input_ids shape {ids_shape} "
+                        "(serving requires 2D+ non-empty input_ids)"
+                    )
+        except Exception as error:
+            _fail(key, error)
+            return
         result["checks"][key] = "ok"
 
     if operation == "generate":
@@ -350,12 +390,10 @@ if needs_generic_check:
         except Exception as error:
             _fail("processor", error)
 
-if require_text_chat_template and candidate_model and (
-    "chat_template" not in result["checks"]
-    or candidate_model != ref_model
-    or candidate_revision != revision
-):
-    cand_kwargs = {"trust_remote_code": trust_remote_code, "local_files_only": local_only}
+if check_candidate_chat and require_text_chat_template and candidate_model:
+    # Candidate TRTMC serving always loads AutoTokenizer without trust_remote_code (perf_serving/cli.py),
+    # even for VLMs whose reference side uses AutoProcessor.from_pretrained(...).tokenizer.
+    cand_kwargs = {"local_files_only": local_only}
     if candidate_revision:
         cand_kwargs["revision"] = candidate_revision
     cand_key = "candidate_chat_template" if "chat_template" in result["checks"] else "chat_template"
@@ -364,19 +402,56 @@ if require_text_chat_template and candidate_model and (
         ctok = AutoTokenizer.from_pretrained(candidate_model, **cand_kwargs)
         if not getattr(ctok, "chat_template", None):
             _fail(cand_key, ValueError("candidate tokenizer has no chat_template configured"))
-        elif callable(getattr(ctok, "apply_chat_template", None)):
+        elif not callable(getattr(ctok, "apply_chat_template", None)):
+            _fail(cand_key, AttributeError(f"candidate tokenizer {type(ctok).__name__} has no callable apply_chat_template"))
+        else:
             rendered = ctok.apply_chat_template(
-                [{"role": "user", "content": "Hello"}], tokenize=False, add_generation_prompt=True
+                [{"role": "user", "content": "Hello"}],
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
             )
             if not isinstance(rendered, str) or not rendered.strip():
                 _fail(cand_key, ValueError("candidate apply_chat_template returned empty output"))
             else:
                 result["checks"][cand_key] = "ok"
-        else:
-            result["checks"][cand_key] = "ok"
     except Exception as error:
         _fail(cand_key, error)
 
+print(json.dumps(result))
+"""
+
+CANDIDATE_CHAT_PROBE = r"""
+import json, sys
+
+spec = json.loads(sys.argv[1])
+result = {"status": "pass", "checks": {}, "errors": []}
+cand_kwargs = {
+    "local_files_only": bool(spec.get("offline")),
+}
+if spec.get("candidate_revision"):
+    cand_kwargs["revision"] = spec["candidate_revision"]
+try:
+    from transformers import AutoTokenizer
+    ctok = AutoTokenizer.from_pretrained(spec["candidate_model"], **cand_kwargs)
+    if not getattr(ctok, "chat_template", None):
+        raise ValueError("candidate tokenizer has no chat_template configured")
+    if not callable(getattr(ctok, "apply_chat_template", None)):
+        raise AttributeError(f"candidate tokenizer {type(ctok).__name__} has no callable apply_chat_template")
+    rendered = ctok.apply_chat_template(
+        [{"role": "user", "content": "Hello"}],
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    if not isinstance(rendered, str) or not rendered.strip():
+        raise ValueError("candidate apply_chat_template returned empty output")
+    result["checks"]["candidate_chat_template"] = "ok"
+except Exception as error:
+    msg = f"{type(error).__name__}: {error}"[:400]
+    result["status"] = "fail"
+    result["checks"]["candidate_chat_template"] = f"FAIL: {msg}"
+    result["errors"].append(f"candidate_chat_template: {msg}")
 print(json.dumps(result))
 """
 
@@ -435,7 +510,10 @@ def _uses_catalog_request(suite_def: Mapping[str, Any]) -> bool:
     )
 
 
-def _chat_template_requirements(model: Mapping[str, Any]) -> tuple[bool, bool]:
+def _chat_template_requirements(
+    model: Mapping[str, Any],
+    environment: Environment | None = None,
+) -> tuple[bool, bool]:
     """Return ``(require_text_chat_template, require_vision_chat_template)`` from all resolved requests."""
     text = False
     vision = False
@@ -452,38 +530,211 @@ def _chat_template_requirements(model: Mapping[str, Any]) -> tuple[bool, bool]:
                 vision = True
         elif "messages" in effective_catalog or effective_catalog.get("use_chat_template"):
             text = True
+    def _fields_has_image(fields_map: Mapping[str, Any]) -> bool:
+        image_keys = {"image", "images", "image_path"}
+        return any(
+            (isinstance(k, str) and k in image_keys) or (isinstance(v, str) and v in image_keys)
+            for k, v in fields_map.items()
+        )
+
+    def _local_manifest_records(
+        source: Mapping[str, Any], suite_def: Mapping[str, Any]
+    ) -> list[Mapping[str, Any]] | None:
+        kind = source.get("kind")
+        if kind not in ("json_manifest", "hf_file") or environment is None:
+            return None
+        try:
+            from . import suites as _suites
+            records: Any
+            if kind == "hf_file":
+                repo = source.get("repo")
+                filename = source.get("filename")
+                rev = source.get("revision")
+                if not (isinstance(repo, str) and repo and isinstance(filename, str) and filename and isinstance(rev, str) and rev):
+                    return None
+                path: Path | None = None
+                hf_cache = environment.values.get("hf_hub_cache")
+                if hf_cache:
+                    direct = Path(str(hf_cache)) / ("datasets--" + repo.replace("/", "--")) / "snapshots" / rev / filename
+                    if direct.is_file():
+                        path = direct
+                if path is None:
+                    try:
+                        from huggingface_hub import hf_hub_download
+                        dl_kw: dict[str, Any] = {
+                            "revision": rev,
+                            "repo_type": "dataset",
+                            "local_files_only": True,
+                        }
+                        if hf_cache:
+                            dl_kw["cache_dir"] = str(hf_cache)
+                        cand = Path(hf_hub_download(repo, filename, **dl_kw))
+                        if cand.is_file():
+                            path = cand
+                    except Exception:  # noqa: BLE001
+                        path = None
+                if path is None or not path.is_file():
+                    return None
+                raw = _suites._read_records(path)
+                if isinstance(raw, Mapping) and source.get("records"):
+                    raw = raw.get(source["records"], [])
+                if not isinstance(raw, list):
+                    return None
+                id_field = source.get("id_field", "id")
+                records = [
+                    {**r, "id": str(r[id_field]) if id_field in r else str(idx)}
+                    for idx, r in enumerate(raw)
+                    if isinstance(r, Mapping)
+                ]
+                explode = source.get("explode")
+                if explode:
+                    records = [
+                        {**r, "id": f"{r['id']}:{field}", "text": r[field]}
+                        for r in records for field in explode
+                        if field in r
+                    ]
+            else:
+                data_root_raw = environment.values.get("data_root")
+                rel_path = source.get("path")
+                if not data_root_raw or not isinstance(rel_path, str) or not rel_path:
+                    return None
+                path = Path(str(data_root_raw)) / rel_path
+                if not path.is_file():
+                    return None
+                if source.get("sha256"):
+                    records = _suites._json_manifest_records(source, environment)
+                else:
+                    raw = _suites._read_records(path)
+                    if isinstance(raw, Mapping) and source.get("records"):
+                        raw = raw.get(source["records"], [])
+                    if not isinstance(raw, list):
+                        return None
+                    id_field = source.get("id_field", "id")
+                    records = [
+                        {**r, "id": str(r[id_field]) if id_field in r else str(idx)}
+                        for idx, r in enumerate(raw)
+                        if isinstance(r, Mapping)
+                    ]
+                    explode = source.get("explode")
+                    if explode:
+                        records = [
+                            {**r, "id": f"{r['id']}:{field}", "text": r[field]}
+                            for r in records for field in explode
+                            if field in r
+                        ]
+            selected = [r for r in records if isinstance(r, Mapping)]
+            selection = suite_def.get("selection")
+            if selected and isinstance(selection, Mapping):
+                try:
+                    selected = _suites.select(selected, selection)
+                except Exception:  # noqa: BLE001
+                    pass
+            if selected and environment.values.get("smoke"):
+                selected = selected[:int(suite_def.get("smoke_samples", 1))]
+            return selected
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _suite_requests(suite_def: Mapping[str, Any], extra_override: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+        base_req = dict(effective_catalog) if _uses_catalog_request(suite_def) else {}
+        def_req = suite_def.get("request") if isinstance(suite_def.get("request"), Mapping) else {}
+
+        fields_map = suite_def.get("fields") if isinstance(suite_def.get("fields"), Mapping) else {}
+
+        def _lookup_dotted_field(rec: Mapping[str, Any], name: str) -> tuple[bool, Any]:
+            if name in rec:
+                return True, rec[name]
+            value: Any = rec
+            for part in name.split("."):
+                if isinstance(value, list):
+                    try:
+                        value = value[int(part)]
+                    except (ValueError, IndexError):
+                        return False, None
+                elif isinstance(value, Mapping) and part in value:
+                    value = value[part]
+                else:
+                    return False, None
+            return True, value
+
+        def _merge(rec: Mapping[str, Any] | None) -> dict[str, Any]:
+            rec_req = rec.get("request") if isinstance(rec, Mapping) else None
+            merged = {**base_req, **(dict(rec_req) if isinstance(rec_req, Mapping) else {})}
+            for k, v in def_req.items():
+                if v is None:
+                    merged.pop(k, None)
+                else:
+                    merged[k] = v
+            if isinstance(rec, Mapping):
+                for src_field, req_field in fields_map.items():
+                    if isinstance(src_field, str) and isinstance(req_field, str):
+                        found, val = _lookup_dotted_field(rec, src_field)
+                        if found:
+                            merged[req_field] = val
+            if isinstance(extra_override, Mapping):
+                for k, v in extra_override.items():
+                    if v is None:
+                        merged.pop(k, None)
+                    else:
+                        merged[k] = v
+            return merged
+
+        source = suite_def.get("source")
+        if isinstance(source, Mapping) and source.get("kind") == "inline" and isinstance(source.get("records"), list):
+            inline_recs = [rec for rec in source["records"] if isinstance(rec, Mapping)]
+            selection = suite_def.get("selection")
+            if inline_recs and isinstance(selection, Mapping):
+                try:
+                    from . import suites as _suites
+                    inline_recs = _suites.select(inline_recs, selection)
+                except Exception:  # noqa: BLE001
+                    pass
+            if inline_recs and environment is not None and environment.values.get("smoke"):
+                inline_recs = inline_recs[:int(suite_def.get("smoke_samples", 1))]
+            reqs = [_merge(rec) for rec in inline_recs]
+            if reqs:
+                return reqs
+        if isinstance(source, Mapping):
+            manifest_recs = _local_manifest_records(source, suite_def)
+            if manifest_recs:
+                return [_merge(rec) for rec in manifest_recs]
+        fallback = _merge(None)
+        mapped_targets = {v for v in fields_map.values() if isinstance(v, str)}
+        if "messages" in mapped_targets:
+            fallback.setdefault("messages", [])
+        if "use_chat_template" in mapped_targets:
+            if not (isinstance(extra_override, Mapping) and extra_override.get("use_chat_template") is False):
+                fallback["use_chat_template"] = True
+        return [fallback]
+
     for item in model.get("absolute") or ():
         if not isinstance(item, Mapping):
             continue
         suite_def = item.get("suite_definition") if isinstance(item.get("suite_definition"), Mapping) else {}
-        suite_req = dict(suite_def.get("request") or {}) if isinstance(suite_def.get("request"), Mapping) else {}
-        if _uses_catalog_request(suite_def):
-            suite_req = {**effective_catalog, **suite_req}
         fields = suite_def.get("fields") if isinstance(suite_def.get("fields"), Mapping) else {}
-        has_image = bool(suite_req.get("image_path") or "image" in fields or "images" in fields)
-        effective_chat = item.get("use_chat_template") if "use_chat_template" in item else suite_req.get("use_chat_template")
-        if item.get("endpoint") == "chat" or effective_chat:
-            if has_image:
+        for suite_req in _suite_requests(suite_def):
+            has_image = bool(suite_req.get("image_path") or _fields_has_image(fields))
+            effective_chat = item.get("use_chat_template") if "use_chat_template" in item else suite_req.get("use_chat_template")
+            if item.get("endpoint") == "chat" or effective_chat or "messages" in suite_req:
+                if has_image:
+                    vision = True
+                else:
+                    text = True
+            elif has_image and operation == "generate":
                 vision = True
-            else:
-                text = True
-        elif has_image and operation == "generate":
-            vision = True
     perf = model.get("performance")
     perf_suite = perf.get("suite") if isinstance(perf, Mapping) else None
     if isinstance(perf_suite, Mapping):
-        perf_req = dict(perf_suite.get("request") or {}) if isinstance(perf_suite.get("request"), Mapping) else {}
-        if _uses_catalog_request(perf_suite):
-            perf_req = {**effective_catalog, **perf_req}
         perf_fields = perf_suite.get("fields") if isinstance(perf_suite.get("fields"), Mapping) else {}
-        has_image = bool(perf_req.get("image_path") or "image" in perf_fields or "images" in perf_fields)
-        if perf_req.get("use_chat_template") or "messages" in perf_req:
-            if has_image:
+        for perf_req in _suite_requests(perf_suite):
+            has_image = bool(perf_req.get("image_path") or _fields_has_image(perf_fields))
+            if perf_req.get("use_chat_template") or "messages" in perf_req:
+                if has_image:
+                    vision = True
+                else:
+                    text = True
+            elif has_image and operation == "generate":
                 vision = True
-            else:
-                text = True
-        elif has_image and operation == "generate":
-            vision = True
     elif manifest_tc and not (model.get("absolute") or model.get("supplementary")):
         if effective_catalog.get("image_path"):
             if operation == "generate" or effective_catalog.get("use_chat_template"):
@@ -493,18 +744,19 @@ def _chat_template_requirements(model: Mapping[str, Any]) -> tuple[bool, bool]:
     for item in model.get("supplementary") or ():
         if not isinstance(item, Mapping):
             continue
-        req = dict(item.get("request") or {}) if isinstance(item.get("request"), Mapping) else {}
-        if item.get("suite_definition") and isinstance(item.get("suite_definition"), Mapping):
-            if _uses_catalog_request(item["suite_definition"]):
-                req = {**effective_catalog, **req}
-        has_image = bool(req.get("image_path"))
-        if req.get("use_chat_template") or "messages" in req:
-            if has_image:
+        item_req = dict(item.get("request") or {}) if isinstance(item.get("request"), Mapping) else {}
+        supp_suite = item.get("suite_definition") if isinstance(item.get("suite_definition"), Mapping) else {}
+        supp_fields = supp_suite.get("fields") if isinstance(supp_suite.get("fields"), Mapping) else {}
+        supp_reqs = _suite_requests(supp_suite, extra_override=item_req) if supp_suite else [item_req]
+        for req in supp_reqs:
+            has_image = bool(req.get("image_path") or _fields_has_image(supp_fields))
+            if req.get("use_chat_template") or "messages" in req:
+                if has_image:
+                    vision = True
+                else:
+                    text = True
+            elif has_image and operation == "generate":
                 vision = True
-            else:
-                text = True
-        elif has_image and operation == "generate":
-            vision = True
     return text, vision
 
 
@@ -705,16 +957,18 @@ def check_reference_env_compat(
         ref_revision: str | None = None
     elif reference.get("model"):
         ref_model = str(reference["model"])
-        ref_revision = (
-            reference.get("revision")
-            if ref_model != candidate_checkpoint
-            else (reference.get("revision") or candidate_revision)
-        )
+        ref_revision = reference.get("revision")
     else:
         ref_model = candidate_checkpoint
         ref_revision = reference.get("revision") or candidate_revision
 
-    require_text_chat, require_vision_chat = _chat_template_requirements(model)
+    require_text_chat, require_vision_chat = _chat_template_requirements(model, environment=environment)
+    serve_py_raw = environment.values.get("serve_python")
+    serve_py_path = Path(str(serve_py_raw)) if serve_py_raw else None
+    different_serve = (
+        serve_py_path is not None
+        and os.path.abspath(str(serve_py_path)) != os.path.abspath(str(interpreter))
+    )
     probe_payload = {
         "backend": reference.get("backend") or "reference",
         "operation": model.get("operation") or "",
@@ -726,6 +980,7 @@ def check_reference_env_compat(
         "require_chat_template": require_text_chat or require_vision_chat,
         "require_text_chat_template": require_text_chat,
         "require_vision_chat_template": require_vision_chat,
+        "check_candidate_chat": not different_serve,
         "processor_kwargs": dict((reference.get("options") or {}).get("processor_kwargs") or {}),
         "adapter": adapter,
         "inputs": inputs_path,
@@ -761,9 +1016,71 @@ def check_reference_env_compat(
     except ValueError:
         parsed = None
     if isinstance(parsed, dict) and parsed.get("status") in ("pass", "fail"):
+        checks_out = {**prepared_checks, **dict(parsed.get("checks") or {})}
+        errors_out = list(parsed.get("errors") or [])
+        status_out = str(parsed["status"])
+        phase_out = parsed.get("phase")
+        if (
+            require_text_chat
+            and candidate_checkpoint
+            and different_serve
+            and serve_py_path is not None
+        ):
+            if not serve_py_path.exists():
+                status_out = "fail"
+                msg = f"serve_python is missing or not executable: {serve_py_path!r}"
+                checks_out["candidate_chat_template"] = f"FAIL: {msg}"
+                errors_out.append(f"candidate_chat_template: {msg}")
+                if not phase_out:
+                    phase_out = "ref_env_install"
+            else:
+                cand_payload = {
+                    "candidate_model": candidate_checkpoint,
+                    "candidate_revision": candidate_revision,
+                    "offline": offline,
+                }
+                cand_env = _serve_env(environment)
+                if offline:
+                    cand_env["HF_HUB_OFFLINE"] = "1"
+                else:
+                    cand_env.pop("HF_HUB_OFFLINE", None)
+                try:
+                    cand_done = subprocess.run(
+                        [str(serve_py_path), "-c", CANDIDATE_CHAT_PROBE, json.dumps(cand_payload)],
+                        capture_output=True,
+                        text=True,
+                        env=cand_env,
+                        cwd=repo if (repo and repo.is_dir()) else None,
+                        timeout=300,
+                    )
+                    cand_lines = cand_done.stdout.strip().splitlines()
+                    cand_parsed = json.loads(cand_lines[-1]) if cand_done.returncode == 0 and cand_lines else None
+                except (subprocess.TimeoutExpired, OSError, ValueError) as error:
+                    cand_parsed = None
+                    cand_err = f"{type(error).__name__}: {error}"[:400]
+                else:
+                    cand_err = (
+                        cand_done.stderr.strip() or cand_done.stdout.strip() or f"exit {cand_done.returncode}"
+                    )[-400:]
+                if isinstance(cand_parsed, dict) and cand_parsed.get("status") in ("pass", "fail"):
+                    checks_out.update(dict(cand_parsed.get("checks") or {}))
+                    if cand_parsed["status"] == "fail":
+                        status_out = "fail"
+                        errors_out.extend(list(cand_parsed.get("errors") or []))
+                        if not phase_out:
+                            phase_out = "ref_env_install"
+                else:
+                    status_out = "fail"
+                    checks_out["candidate_chat_template"] = f"FAIL: serve_python probe crashed: {cand_err}"
+                    errors_out.append(f"candidate_chat_template: serve_python probe crashed: {cand_err}")
+                    if not phase_out:
+                        phase_out = bundles.classify_build_phase(cand_err, default="ref_env_install")
         return {
             **parsed,
-            "checks": {**prepared_checks, **dict(parsed.get("checks") or {})},
+            "status": status_out,
+            **({"phase": phase_out} if phase_out else {}),
+            "checks": checks_out,
+            "errors": errors_out,
             "interpreter": str(interpreter),
             "interpreter_kind": interpreter_kind,
         }

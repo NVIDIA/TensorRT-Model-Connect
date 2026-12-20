@@ -235,3 +235,42 @@ def test_prepared_environment_with_broken_symlink_is_not_reused_and_rebuilds_cle
     assert len(prepared_dirs) == 2
     assert not environments._broken_symlinks(rebuilt.parent.parent / "trtmc-reference")
     assert (rebuilt.parent.parent / "trtmc-reference/model-overlay/weights.safetensors").read_bytes() == b"restored-weights"
+
+
+def test_pr_t2_sol_r9_p2_9_malformed_prepared_manifest_rejects_reuse(tmp_path, monkeypatch):
+    """PR-T2 Sol R9 P2-9: A malformed .trtmc-prepared-files.json (non-list JSON, null/empty/escape entries,
+    or symlinked manifest) must reject cached environment reuse and force a clean rebuild."""
+    prepare = tmp_path / "fam" / "prepare_overlay.py"
+    prepare.parent.mkdir()
+    prepare.write_text("pass\n")
+    built: list[Path] = []
+
+    def run(command, log, timeout):
+        if command[1:3] == ["-m", "venv"]:
+            environment = Path(command[-1])
+            (environment / "bin").mkdir(parents=True)
+            (environment / "bin/python").write_text("")
+            (environment / "lib/python3/site-packages").mkdir(parents=True)
+        elif command[1] == str(prepare.resolve()):
+            env_dir = Path(command[2])
+            overlay = env_dir / "trtmc-reference" / "model-overlay"
+            overlay.mkdir(parents=True, exist_ok=True)
+            (overlay / "weights.bin").write_bytes(b"ok")
+            built.append(env_dir)
+
+    monkeypatch.setattr(environments, "_run", run)
+    monkeypatch.setattr(environments, "_freeze", lambda python: "numpy==1\n")
+
+    first = environments.reference_python(None, tmp_path / "envs", prepare=prepare)
+    env_dir = first.parent.parent
+    manifest = env_dir / environments.PREPARED_FILES_MANIFEST
+    assert manifest.is_file()
+
+    for bad_payload in ("{}", "[null]", '[""]', '["../escape"]'):
+        manifest.write_text(bad_payload, encoding="utf-8")
+        assert environments._missing_prepared_paths(env_dir) == [environments.PREPARED_FILES_MANIFEST]
+        assert environments.find_cached_reference_python(None, tmp_path / "envs", prepare=prepare) is None
+
+    # Normal setup must rebuild rather than reusing the environment with malformed manifest.
+    rebuilt = environments.reference_python(None, tmp_path / "envs", prepare=prepare)
+    assert rebuilt != first and len(built) == 2

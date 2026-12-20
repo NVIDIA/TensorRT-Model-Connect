@@ -8,12 +8,19 @@ one modified config, the selected voice and a derived prompt artifact only.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import io
 import json
 import math
+import os
 from pathlib import Path
+import stat
 import sys
 import tarfile
+import tempfile
+import threading
+from typing import Iterator
 
 MODEL_REVISION = "fdaf4090a61cb315c138a1faee287ffd6c716309"
 DATASET_REVISION = "b02edcef1330480be3a11bd6f7434ac32f05ad08"
@@ -21,17 +28,102 @@ TEXT_PROMPT = ("You are a wise and friendly teacher. Answer questions or provide
                "For multiple-choice questions, say the option letter and its answer. Keep your answer brief.")
 
 
+def _overlay_lock_roots(source: Path, target: Path) -> list[Path]:
+    """Identify the shared HF cache root and reference-env root to lock against concurrent eviction."""
+    roots: list[Path] = []
+    try:
+        src = source.resolve()
+    except OSError:
+        src = source
+    for ancestor in (src, *src.parents):
+        if ancestor.name.startswith("models--"):
+            roots.append(ancestor.parent)
+            break
+    try:
+        tgt = target.resolve()
+    except OSError:
+        tgt = target
+    for ancestor in (tgt, *tgt.parents):
+        if ancestor.name == "trtmc-reference" and ancestor.parent.parent != ancestor.parent:
+            roots.append(ancestor.parent.parent)
+            break
+    else:
+        roots.append(tgt.parent)
+    return roots
+
+
+@contextmanager
+def _shared_root_locks(roots: list[Path]) -> Iterator[None]:
+    """Acquire the shared advisory coordination lock matching ``trtmc_aiperf_qual.retention`` so overlay
+    symlink creation serializes against concurrent cache eviction without cross-root lock cycles."""
+    if not roots or os.environ.get("TRTMCREF_COORD_LOCK_HELD") == str(os.getppid()):
+        yield
+        return
+    lock_dir = Path(tempfile.gettempdir()) / f"trtmc-retention-locks-{os.getuid()}"
+    try:
+        lock_dir.mkdir(mode=0o700, exist_ok=True)
+        st = os.lstat(lock_dir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            yield
+            return
+    except OSError:
+        yield
+        return
+    thread = threading.current_thread()
+    held: set[str] = getattr(thread, "_trtmc_coord_locks", None)
+    if held is None:
+        held = set()
+        setattr(thread, "_trtmc_coord_locks", held)
+    key = "__trtmc_coord__"
+    if key in held:
+        yield
+        return
+    lock_path = lock_dir / "coord.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    held.add(key)
+    try:
+        yield
+    finally:
+        held.discard(key)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def sync_source_overlay(source: Path, target: Path) -> None:
     """Populate ``target`` with symlinks to ``source`` files (except ``config.json``), replacing dangling symlinks."""
-    target.mkdir(parents=True, exist_ok=True)
-    for p in source.iterdir():
-        if p.name == "config.json":
-            continue
-        dest = target / p.name
-        if dest.is_symlink() and not dest.exists():
-            dest.unlink()
-        if not dest.exists():
-            dest.symlink_to(p)
+    with _shared_root_locks(_overlay_lock_roots(source, target)):
+        if not source.is_dir():
+            raise FileNotFoundError(f"overlay source snapshot is absent: {source}")
+        target.mkdir(parents=True, exist_ok=True)
+        for p in source.iterdir():
+            if p.name == "config.json":
+                continue
+            if not p.exists():
+                raise FileNotFoundError(f"overlay source entry disappeared before linking: {p}")
+            dest = target / p.name
+            if dest.is_symlink() and not dest.exists():
+                dest.unlink()
+            if not dest.exists():
+                dest.symlink_to(p)
 
 
 def main() -> None:

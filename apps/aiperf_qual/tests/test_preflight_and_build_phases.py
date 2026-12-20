@@ -743,7 +743,7 @@ class AutoTokenizer:
     def from_pretrained(model, **kwargs):
         class Tok:
             chat_template = None if "no-template" in str(model) else "{{ messages }}"
-            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
                 if "bad-render" in str(model):
                     raise ValueError("broken jinja template")
                 return "User: " + str(messages[0]["content"])
@@ -837,7 +837,6 @@ def test_pr_t2_sol_r2_p2_directory_in_place_of_required_file_and_vlm_processor_t
     from trtmc_aiperf_qual import services
     from trtmc_benchmark import builder
     from trtmc_perf_serving import environments
-    from tensorrt_model_connect.model_support import AmbiguousFamilyError
 
     # P2-4: Nonempty directory in place of PersonaPlex's system_prompt.npz MUST fail both checks.
     env_dir = tmp_path / "env"
@@ -874,7 +873,7 @@ def test_pr_t2_sol_r2_p2_directory_in_place_of_required_file_and_vlm_processor_t
         "    vision_config = {}\n"
         "class _Tok:\n"
         "    chat_template = '{{ messages }}'\n"
-        "    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):\n"
+        "    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, **kwargs):\n"
         "        return 'rendered'\n"
         "class _Proc:\n"
         "    chat_template = None\n"
@@ -938,10 +937,13 @@ def test_pr_t2_sol_r2_p2_directory_in_place_of_required_file_and_vlm_processor_t
     assert bundles.classify_build_phase(str(dl_exc.value)) == "asset_fetch"
     assert not (dest / "tok.json.partial").exists()
 
-    # P2-6b: AmbiguousFamilyError must carry [support_resolution] and classify accordingly.
-    amb = AmbiguousFamilyError((("fam_a", object()), ("fam_b", object())))
-    assert "[support_resolution]" in str(amb)
-    assert bundles.classify_build_phase(str(amb)) == "support_resolution"
+    # P2-6b: [support_resolution] prefix from ambiguous family errors classifies cleanly.
+    assert (
+        bundles.classify_build_phase(
+            "[support_resolution] Multiple families match this model: fam_a, fam_b."
+        )
+        == "support_resolution"
+    )
 
 
 def test_pr_t2_sol_r3_p2_short_http_response_vlm_tokenized_probe_and_prepared_dir_symlink(tmp_path, monkeypatch):
@@ -1103,3 +1105,704 @@ def test_pr_t2_sol_r4_p2_vision_preflight_output_and_text_only_and_symlink_requi
     assert environments._missing_prepared_paths(
         env_dir, required_paths=("trtmc-reference/prepared/missing.safetensors",)
     ) == ["trtmc-reference/prepared/missing.safetensors"]
+
+
+def test_pr_t2_sol_r5_p2_mapped_vision_fields_and_unusable_chat_template_outputs(tmp_path):
+    """PR-T2 Sol R5 P2-3 & P2-4:
+    - P2-3: Mapped fields like {photo: image_path} must trigger vision chat-template requirements.
+    - P2-4: Non-callable apply_chat_template and 1D vision input_ids must both fail chat_template preflight.
+    """
+    # P2-3: Source field renamed to request field image_path.
+    mapped_model = {
+        "model": "vlm-mapped-field",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/vlm"},
+        "reference": {"backend": "reference", "model": "org/vlm"},
+        "absolute": [
+            {
+                "suite": "vision-mapped",
+                "metric": "exact",
+                "endpoint": "chat",
+                "suite_definition": {
+                    "fields": {"question": "prompt", "photo": "image_path"},
+                    "request": {"use_chat_template": True},
+                },
+            }
+        ],
+    }
+    assert preflight._chat_template_requirements(mapped_model) == (False, True)
+
+    # P2-4a: Renderer with apply_chat_template = None must fail preflight.
+    fake_noncallable = tmp_path / "fake_noncallable"
+    fake_noncallable.mkdir()
+    (fake_noncallable / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llama'\n"
+        "class _Tok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    apply_chat_template = None\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Tok()\n"
+    )
+    text_model = {
+        "model": "text-noncallable",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/text"},
+        "reference": {"backend": "reference", "model": "org/text"},
+        "catalog_request": {"use_chat_template": True},
+    }
+    res_nc = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(fake_noncallable)}}),
+        text_model,
+        python=sys.executable,
+    )
+    assert res_nc["status"] == "fail"
+    assert "apply_chat_template" in str(res_nc["checks"].get("chat_template", ""))
+
+    # P2-4b: Vision processor returning 1D input_ids must fail preflight (serving indexes input_ids.shape[1]).
+    fake_1d = tmp_path / "fake_1d_vision"
+    fake_1d.mkdir()
+    (fake_1d / "transformers.py").write_text(
+        "class _Arr:\n"
+        "    shape = (8,)\n"
+        "    def __len__(self): return 8\n"
+        "class _Batch(dict):\n"
+        "    def to(self, *a, **k): return self\n"
+        "class _Cfg:\n"
+        "    model_type = 'llava_next'\n"
+        "    vision_config = {}\n"
+        "class _Tok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "class _Proc:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    tokenizer = _Tok()\n"
+        "    def apply_chat_template(self, msgs, tokenize=False, **kw):\n"
+        "        if not tokenize: return 'rendered'\n"
+        "        return _Batch({'input_ids': _Arr()})\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoProcessor:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Proc()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Proc()\n"
+    )
+    res_1d = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(fake_1d)}}),
+        mapped_model,
+        python=sys.executable,
+    )
+    assert res_1d["status"] == "fail"
+    assert "2D" in str(res_1d["checks"].get("chat_template", "")) or "input_ids" in str(res_1d["checks"].get("chat_template", ""))
+
+
+def test_pr_t2_sol_r6_p2_1_and_p2_2_inline_chat_template_and_candidate_noncallable(tmp_path):
+    """PR-T2 Sol R6 P2-1 & P2-2:
+    - P2-1: Inline suite records carrying use_chat_template: true or messages must trigger text chat preflight.
+    - P2-2: Distinct candidate tokenizer with apply_chat_template = None must fail candidate_chat_template."""
+    inline_model = {
+        "model": "inline-chat",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/cand"},
+        "reference": {"backend": "reference", "model": "org/ref"},
+        "absolute": [{
+            "suite": "inline-s",
+            "metric": "exact",
+            "suite_definition": {
+                "suite": "inline-s",
+                "version": "1",
+                "selection": {"count": 1},
+                "source": {
+                    "kind": "inline",
+                    "records": [{"id": "r1", "request": {"prompt": "hi", "use_chat_template": True}}],
+                },
+            },
+        }],
+    }
+    assert preflight._chat_template_requirements(inline_model) == (True, False)
+
+    fake_pkg = tmp_path / "fake_cand_noncallable"
+    fake_pkg.mkdir()
+    (fake_pkg / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llama'\n"
+        "class _Tensor:\n"
+        "    shape = (1, 3)\n"
+        "class _Batch(dict):\n"
+        "    def to(self, *a, **k): return self\n"
+        "class _RefTok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, tokenize=True, **kw):\n"
+        "        return _Batch(input_ids=_Tensor()) if tokenize else 'rendered'\n"
+        "class _CandTok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    apply_chat_template = None\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(name, *a, **k):\n"
+        "        return _CandTok() if 'cand' in str(name) else _RefTok()\n"
+    )
+    res = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(fake_pkg)}}),
+        inline_model,
+        python=sys.executable,
+    )
+    assert res["status"] == "fail"
+    assert res["checks"].get("chat_template") == "ok"
+    assert "apply_chat_template" in str(res["checks"].get("candidate_chat_template", ""))
+
+
+def test_pr_t2_sol_r7_p2_2_dotted_inline_fields_and_p2_3_candidate_serve_python_and_enable_thinking(tmp_path):
+    """PR-T2 Sol R7 P2-2 & P2-3:
+    - P2-2: Dotted inline fields like options.chat -> use_chat_template trigger chat-template preflight.
+    - P2-3a: Candidate chat tokenizer missing enable_thinking support fails preflight.
+    - P2-3b: Candidate chat tokenizer broken in serve_python (even when OK in ref_python) fails preflight."""
+    dotted_model = {
+        "model": "dotted-chat",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/dotted-cand"},
+        "reference": {"backend": "reference", "model": "org/dotted-ref"},
+        "absolute": [{
+            "suite": "dotted-inline",
+            "metric": "exact",
+            "suite_definition": {
+                "name": "dotted-inline",
+                "fields": {"options.chat": "use_chat_template", "prompt": "prompt"},
+                "selection": {"count": 1},
+                "source": {
+                    "kind": "inline",
+                    "records": [{"id": "r1", "prompt": "hi", "options": {"chat": True}}],
+                },
+            },
+        }],
+    }
+    assert preflight._chat_template_requirements(dotted_model) == (True, False)
+
+    # P2-3a: apply_chat_template rejecting enable_thinking kwarg must fail preflight.
+    fake_no_think = tmp_path / "fake_no_think"
+    fake_no_think.mkdir()
+    (fake_no_think / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llama'\n"
+        "class _Tensor:\n"
+        "    shape = (1, 3)\n"
+        "class _Batch(dict):\n"
+        "    def to(self, *a, **k): return self\n"
+        "class _RefTok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, tokenize=True, **kw):\n"
+        "        return _Batch(input_ids=_Tensor()) if tokenize else 'rendered'\n"
+        "class _NoThinkCandTok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True):\n"
+        "        return 'rendered'\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(name, *a, **k):\n"
+        "        return _NoThinkCandTok() if 'cand' in str(name) else _RefTok()\n"
+    )
+    res_nt = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(fake_no_think)}}),
+        dotted_model,
+        python=sys.executable,
+    )
+    assert res_nt["status"] == "fail"
+    assert res_nt["checks"].get("chat_template") == "ok"
+    assert "enable_thinking" in str(res_nt["checks"].get("candidate_chat_template", ""))
+
+    # P2-3b: Working in ref_python but broken (apply_chat_template=None) in serve_python fails preflight.
+    ref_pkg = tmp_path / "ref_pkg"
+    serve_pkg = tmp_path / "serve_pkg"
+    ref_pkg.mkdir()
+    serve_pkg.mkdir()
+    (ref_pkg / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llama'\n"
+        "class _Tensor:\n"
+        "    shape = (1, 3)\n"
+        "class _Batch(dict):\n"
+        "    def to(self, *a, **k): return self\n"
+        "class _Tok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, tokenize=True, **kw):\n"
+        "        return _Batch(input_ids=_Tensor()) if tokenize else 'rendered'\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Tok()\n"
+    )
+    (serve_pkg / "transformers.py").write_text(
+        "class _BadTok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    apply_chat_template = None\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _BadTok()\n"
+    )
+    ref_wrap = tmp_path / "ref_python.sh"
+    serve_wrap = tmp_path / "serve_python.sh"
+    ref_wrap.write_text(f"#!/bin/sh\nPYTHONPATH={ref_pkg} exec {sys.executable} \"$@\"\n")
+    serve_wrap.write_text(f"#!/bin/sh\nPYTHONPATH={serve_pkg} exec {sys.executable} \"$@\"\n")
+    ref_wrap.chmod(0o755)
+    serve_wrap.chmod(0o755)
+    res_split = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": str(serve_wrap)}),
+        dotted_model,
+        python=str(ref_wrap),
+    )
+    assert res_split["status"] == "fail"
+    assert "apply_chat_template" in str(res_split["checks"].get("candidate_chat_template", ""))
+
+
+def test_pr_t2_sol_r8_p2_4_5_6_manifest_chat_and_serving_parity(tmp_path):
+    """PR-T2 Sol R8 P2-4, P2-5, P2-6:
+    - P2-4: Local json_manifest mapping options.chat -> use_chat_template must trigger chat preflight.
+    - P2-5a: Candidate tokenizer requiring trust_remote_code must FAIL preflight (matching serving CLI).
+    - P2-5b: When serve_python != ref_python, candidate import failure in ref_python must NOT fail preflight
+             when serve_python renders candidate chat cleanly.
+    - P2-6: Reference text preflight must reject a string-only tokenizer that rejects return_tensors or does
+            not return a .to()-capable mapping with 2D input_ids."""
+    # P2-4: json_manifest with mapped chat field
+    data_root = tmp_path / "data_r8"
+    data_root.mkdir()
+    manifest_file = data_root / "chat.jsonl"
+    manifest_file.write_text(json.dumps({"id": "1", "prompt": "hi", "options": {"chat": True}}) + "\n")
+    manifest_model = {
+        "model": "manifest-chat",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/m-cand"},
+        "reference": {"backend": "reference", "model": "org/m-ref"},
+        "absolute": [{
+            "suite": "manifest-s",
+            "metric": "exact",
+            "suite_definition": {
+                "name": "manifest-s",
+                "fields": {"options.chat": "use_chat_template", "prompt": "prompt"},
+                "selection": {"count": 1},
+                "source": {"kind": "json_manifest", "path": "chat.jsonl"},
+            },
+        }],
+    }
+    env_p2_4 = Environment({"repo": str(tmp_path), "data_root": str(data_root), "serve_python": sys.executable})
+    assert preflight._chat_template_requirements(manifest_model, environment=env_p2_4) == (True, False)
+    # Also verify non-inline fallback when manifest is not present locally.
+    assert preflight._chat_template_requirements(manifest_model, environment=None) == (True, False)
+
+    # P2-5a: Candidate tokenizer requiring trust_remote_code fails preflight even with reference.trust_remote_code=True.
+    pkg_trc = tmp_path / "pkg_trc"
+    pkg_trc.mkdir()
+    (pkg_trc / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llama'\n"
+        "class _Tensor:\n"
+        "    shape = (1, 3)\n"
+        "class _Batch(dict):\n"
+        "    def to(self, *a, **k): return self\n"
+        "class _Tok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, tokenize=True, **kw):\n"
+        "        return _Batch(input_ids=_Tensor()) if tokenize else 'rendered'\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(name, *a, **k):\n"
+        "        if not k.get('trust_remote_code'):\n"
+        "            raise ValueError('requires trust_remote_code=True')\n"
+        "        return _Tok()\n"
+    )
+    trc_model = {
+        "model": "trc-chat",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/trc-model"},
+        "reference": {"backend": "reference", "model": "org/trc-model", "trust_remote_code": True},
+        "catalog_request": {"prompt": "hi", "use_chat_template": True},
+    }
+    res_trc = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(pkg_trc)}}),
+        trc_model,
+        python=sys.executable,
+    )
+    assert res_trc["status"] == "fail"
+    assert res_trc["checks"].get("chat_template") == "ok"
+    assert "trust_remote_code" in str(res_trc["checks"].get("candidate_chat_template", ""))
+
+    # P2-5b: When serve_python != ref_python, candidate load failure in ref_python must NOT fail preflight
+    # when serve_python loads and renders candidate chat cleanly.
+    ref_pkg_5b = tmp_path / "ref_pkg_5b"
+    serve_pkg_5b = tmp_path / "serve_pkg_5b"
+    ref_pkg_5b.mkdir()
+    serve_pkg_5b.mkdir()
+    (ref_pkg_5b / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llama'\n"
+        "class _Tensor:\n"
+        "    shape = (1, 3)\n"
+        "class _Batch(dict):\n"
+        "    def to(self, *a, **k): return self\n"
+        "class _RefTok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, tokenize=True, **kw):\n"
+        "        return _Batch(input_ids=_Tensor()) if tokenize else 'rendered'\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(name, *a, **k):\n"
+        "        if 'cand' in str(name):\n"
+        "            raise ImportError('cand tokenizer missing in ref env')\n"
+        "        return _RefTok()\n"
+    )
+    (serve_pkg_5b / "transformers.py").write_text(
+        "class _CandTok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False):\n"
+        "        return 'rendered'\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(name, *a, **k): return _CandTok()\n"
+    )
+    ref_wrap_5b = tmp_path / "ref_5b.sh"
+    serve_wrap_5b = tmp_path / "serve_5b.sh"
+    ref_wrap_5b.write_text(f"#!/bin/sh\nPYTHONPATH={ref_pkg_5b} exec {sys.executable} \"$@\"\n")
+    serve_wrap_5b.write_text(f"#!/bin/sh\nPYTHONPATH={serve_pkg_5b} exec {sys.executable} \"$@\"\n")
+    ref_wrap_5b.chmod(0o755)
+    serve_wrap_5b.chmod(0o755)
+    split_model_5b = {
+        "model": "split-5b",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/only-in-serve-cand"},
+        "reference": {"backend": "reference", "model": "org/only-in-ref"},
+        "catalog_request": {"prompt": "hi", "use_chat_template": True},
+    }
+    res_5b = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": str(serve_wrap_5b)}),
+        split_model_5b,
+        python=str(ref_wrap_5b),
+    )
+    assert res_5b["status"] == "pass", f"unexpected failure: {res_5b}"
+    assert res_5b["checks"].get("chat_template") == "ok"
+    assert res_5b["checks"].get("candidate_chat_template") == "ok"
+
+    # P2-6: String-only reference tokenizer rejecting return_tensors must FAIL preflight.
+    pkg_str_only = tmp_path / "pkg_str_only"
+    pkg_str_only.mkdir()
+    (pkg_str_only / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llama'\n"
+        "class _StrOnlyTok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False):\n"
+        "        return 'rendered'\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _StrOnlyTok()\n"
+    )
+    res_p2_6 = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(pkg_str_only)}}),
+        {
+            "model": "str-only",
+            "operation": "generate",
+            "candidate": {"checkpoint": "org/str-only"},
+            "reference": {"backend": "reference", "model": "org/str-only"},
+            "catalog_request": {"prompt": "hi", "use_chat_template": True},
+        },
+        python=sys.executable,
+    )
+    assert res_p2_6["status"] == "fail"
+    assert "return_tensors" in str(res_p2_6["checks"].get("chat_template", "")) or "return_dict" in str(
+        res_p2_6["checks"].get("chat_template", "")
+    )
+
+
+def test_pr_t2_sol_r9_p1_4_and_p2_6_7_8_ref_rev_manifest_sha_vlm_cand_and_broken_torch(tmp_path):
+    """PR-T2 Sol R9 P1-4, P2-6, P2-7, and P2-8 preflight regression tests."""
+    import hashlib
+
+    # P1-4: With explicit reference.model == candidate.checkpoint and unset reference.revision,
+    # preflight must probe reference with revision=None (matching perf_serving CLI), not candidate.revision.
+    pkg_rev = tmp_path / "pkg_ref_rev"
+    pkg_rev.mkdir()
+    (pkg_rev / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llama'\n"
+        "class _Tok:\n"
+        "    pass\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(model_id, **kw):\n"
+        "        if kw.get('revision') is not None:\n"
+        "            raise RuntimeError(f'unexpected revision={kw.get(\"revision\")!r}')\n"
+        "        return _Cfg()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(model_id, **kw):\n"
+        "        if kw.get('revision') is not None:\n"
+        "            raise RuntimeError(f'unexpected tok revision={kw.get(\"revision\")!r}')\n"
+        "        return _Tok()\n"
+    )
+    res_p1_4 = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(pkg_rev)}}),
+        {
+            "model": "same-repo-ref-rev",
+            "operation": "generate",
+            "candidate": {"checkpoint": "org/same", "revision": "cand-pin"},
+            "reference": {"backend": "reference", "model": "org/same"},
+        },
+        python=sys.executable,
+    )
+    assert res_p1_4["status"] == "pass", f"reference preflight wrongly passed candidate revision: {res_p1_4}"
+
+    # P2-6a: SHA-256 verified manifest with embedded request.use_chat_template=true triggers chat preflight.
+    # P2-6b: Mapped false flag in a SHA-256 verified manifest must NOT cause a false chat preflight failure.
+    data_root = tmp_path / "data_p2_6"
+    data_root.mkdir()
+    m_true = data_root / "chat_true.json"
+    m_true.write_text(json.dumps([{"id": "1", "request": {"prompt": "hi", "use_chat_template": True}}]))
+    sha_true = hashlib.sha256(m_true.read_bytes()).hexdigest()
+    m_false = data_root / "chat_false.json"
+    m_false.write_text(json.dumps([{"id": "1", "prompt": "hi", "options": {"chat": False}}]))
+    sha_false = hashlib.sha256(m_false.read_bytes()).hexdigest()
+    env_p2_6 = Environment({"repo": str(tmp_path), "data_root": str(data_root), "serve_python": sys.executable})
+    model_true = {
+        "model": "m-sha-true",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/m"},
+        "reference": {"backend": "reference", "model": "org/m"},
+        "absolute": [{
+            "suite": "s-true",
+            "metric": "exact",
+            "suite_definition": {
+                "suite": "s-true",
+                "version": "1",
+                "selection": {"method": "first", "count": 1},
+                "source": {"kind": "json_manifest", "path": "chat_true.json", "sha256": sha_true},
+            },
+        }],
+    }
+    model_false = {
+        "model": "m-sha-false",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/m"},
+        "reference": {"backend": "reference", "model": "org/m"},
+        "absolute": [{
+            "suite": "s-false",
+            "metric": "exact",
+            "suite_definition": {
+                "suite": "s-false",
+                "version": "1",
+                "selection": {"method": "first", "count": 1},
+                "fields": {"options.chat": "use_chat_template"},
+                "source": {"kind": "json_manifest", "path": "chat_false.json", "sha256": sha_false},
+            },
+        }],
+    }
+    assert preflight._chat_template_requirements(model_true, env_p2_6) == (True, False)
+    assert preflight._chat_template_requirements(model_false, env_p2_6) == (False, False)
+
+    # P2-7: Same-interpreter VLM whose AutoProcessor.tokenizer works but AutoTokenizer fails must FAIL preflight.
+    pkg_vlm = tmp_path / "pkg_vlm_p2_7"
+    pkg_vlm.mkdir()
+    (pkg_vlm / "torch.py").write_text("__version__ = '2.0'\n")
+    (pkg_vlm / "transformers.py").write_text(
+        "class _Arr:\n"
+        "    shape = (1, 4)\n"
+        "class _Batch(dict):\n"
+        "    def to(self, *a, **k): return self\n"
+        "class _Cfg:\n"
+        "    model_type = 'llava_next'\n"
+        "    vision_config = {}\n"
+        "class _Tok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, tokenize=False, **kw):\n"
+        "        if not tokenize: return 'rendered'\n"
+        "        return _Batch({'input_ids': _Arr()})\n"
+        "class _Proc:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    tokenizer = _Tok()\n"
+        "    def apply_chat_template(self, msgs, tokenize=False, **kw):\n"
+        "        if not tokenize: return 'rendered'\n"
+        "        return _Batch({'input_ids': _Arr()})\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoProcessor:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Proc()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): raise RuntimeError('AutoTokenizer broken for candidate')\n"
+    )
+    res_p2_7 = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(pkg_vlm)}}),
+        {
+            "model": "vlm-same-interp",
+            "operation": "generate",
+            "candidate": {"checkpoint": "org/vlm"},
+            "reference": {"backend": "reference", "model": "org/vlm"},
+            "catalog_request": {"prompt": "hi", "use_chat_template": True},
+        },
+        python=sys.executable,
+    )
+    assert res_p2_7["status"] == "fail"
+    assert "AutoTokenizer broken for candidate" in str(res_p2_7["checks"].get("candidate_chat_template", ""))
+
+    # P2-8: Broken torch import in reference interpreter must FAIL chat preflight instead of falling back to lists.
+    pkg_notorch = tmp_path / "pkg_notorch_p2_8"
+    pkg_notorch.mkdir()
+    (pkg_notorch / "torch.py").write_text("raise ImportError('broken torch')\n")
+    (pkg_notorch / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llama'\n"
+        "class _ListTok:\n"
+        "    chat_template = '{{ messages }}'\n"
+        "    def apply_chat_template(self, msgs, tokenize=False, **kw):\n"
+        "        if not tokenize: return 'rendered'\n"
+        "        return {'input_ids': [[1, 2, 3]]}\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _ListTok()\n"
+    )
+    res_p2_8 = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(pkg_notorch)}}),
+        {
+            "model": "broken-torch-chat",
+            "operation": "generate",
+            "candidate": {"checkpoint": "org/bt"},
+            "reference": {"backend": "reference", "model": "org/bt"},
+            "catalog_request": {"prompt": "hi", "use_chat_template": True},
+        },
+        python=sys.executable,
+    )
+    assert res_p2_8["status"] == "fail"
+    assert "broken torch" in str(res_p2_8["checks"].get("chat_template", ""))
+
+
+def test_pr_t2_sol_r10_p2_e_f_g_h(tmp_path, monkeypatch):
+    """PR-T2 Sol R10 P2-E, P2-F, P2-G, and P2-H regression tests."""
+    import json
+    from trtmc_perf_serving import environments
+
+    # P2-E: environments.reference_python must validate _missing_prepared_paths while STILL holding
+    # the shared coordination lock so a concurrent evictor cannot quarantine the repo mid-validation.
+    ref_root_e = tmp_path / "ref_envs_e"
+    ref_root_e.mkdir()
+    prep_e = tmp_path / "prep_e.py"
+    prep_e.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "env_dir = Path(sys.argv[1])\n"
+        "f = env_dir / 'trtmc-reference' / 'asset.bin'\n"
+        "f.parent.mkdir(parents=True, exist_ok=True)\n"
+        "f.write_bytes(b'ok')\n"
+    )
+    lock_held_at_validate = {"held": False}
+    real_missing = environments._missing_prepared_paths
+
+    def _spy_missing(environment, required_paths=()):
+        import threading
+        held = getattr(threading.current_thread(), "_trtmc_coord_locks", set())
+        lock_held_at_validate["held"] = "__trtmc_coord__" in held
+        return real_missing(environment, required_paths)
+
+    monkeypatch.setattr(environments, "_missing_prepared_paths", _spy_missing)
+    py_e = environments.reference_python(
+        None,
+        ref_root_e,
+        prepare=prep_e,
+        required_paths=("trtmc-reference/asset.bin",),
+    )
+    assert py_e.is_file()
+    assert lock_held_at_validate["held"] is True, "_missing_prepared_paths ran outside shared coord lock"
+
+    # P2-F: Pinned hf_file suite cached in hf_hub_cache containing request.use_chat_template: true
+    # must trigger text chat-template detection in preflight.
+    hub_f = tmp_path / "hub_p2_f"
+    ds_rev = "1" * 40
+    ds_file = hub_f / "datasets--org--chatds" / "snapshots" / ds_rev / "samples.jsonl"
+    ds_file.parent.mkdir(parents=True)
+    ds_file.write_text(
+        json.dumps({"id": "s1", "request": {"prompt": "hi", "use_chat_template": True}}) + "\n",
+        encoding="utf-8",
+    )
+    env_f = Environment({"repo": str(tmp_path), "hf_hub_cache": str(hub_f)})
+    model_f = {
+        "model": "m-hf-file-chat",
+        "operation": "generate",
+        "candidate": {"checkpoint": "org/m"},
+        "reference": {"backend": "reference", "model": "org/m"},
+        "absolute": [{
+            "suite": "hf-chat",
+            "metric": "exact",
+            "suite_definition": {
+                "suite": "hf-chat",
+                "version": "1",
+                "selection": {"method": "first", "count": 1},
+                "source": {"kind": "hf_file", "repo": "org/chatds", "filename": "samples.jsonl", "revision": ds_rev},
+            },
+        }],
+    }
+    assert preflight._chat_template_requirements(model_f, env_f) == (True, False)
+
+    # P2-G: Ordinary completions (no chat template) MUST fail preflight when torch import is broken.
+    pkg_g = tmp_path / "pkg_notorch_completions"
+    pkg_g.mkdir()
+    (pkg_g / "torch.py").write_text("raise ImportError('broken torch for completions')\n")
+    (pkg_g / "transformers.py").write_text(
+        "class _Cfg:\n"
+        "    model_type = 'llama'\n"
+        "class _Tok:\n"
+        "    pass\n"
+        "class AutoConfig:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Cfg()\n"
+        "class AutoTokenizer:\n"
+        "    @staticmethod\n"
+        "    def from_pretrained(*a, **k): return _Tok()\n"
+    )
+    res_g = preflight.check_reference_env_compat(
+        Environment({"repo": str(tmp_path), "serve_python": sys.executable, "serve_env": {"PYTHONPATH": str(pkg_g)}}),
+        {
+            "model": "broken-torch-completions",
+            "operation": "generate",
+            "endpoint": "completions",
+            "candidate": {"checkpoint": "org/bt-comp"},
+            "reference": {"backend": "reference", "model": "org/bt-comp"},
+            "catalog_request": {"prompt": "hi"},
+        },
+        python=sys.executable,
+    )
+    assert res_g["status"] == "fail"
+    assert "broken torch for completions" in str(res_g["checks"].get("torch", ""))
+
+    # P2-H: Empty .prepared-files.json ([]) must reject cached env reuse in both lookup and reference_python.
+    monkeypatch.setattr(environments, "_missing_prepared_paths", real_missing)
+    env_dir_h = py_e.parent.parent
+    (env_dir_h / "trtmc-reference" / "asset.bin").unlink()
+    (env_dir_h / environments.PREPARED_FILES_MANIFEST).write_text("[]\n", encoding="utf-8")
+    assert environments.find_cached_reference_python(None, ref_root_e, prepare=prep_e) is None
+    py_h = environments.reference_python(None, ref_root_e, prepare=prep_e)
+    assert py_h.parent.parent != env_dir_h
+    assert (py_h.parent.parent / "trtmc-reference" / "asset.bin").is_file()

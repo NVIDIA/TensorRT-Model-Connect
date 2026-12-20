@@ -12,14 +12,20 @@ and is reused only while that is unchanged; a changed one is left in place and a
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
+import inspect
 import itertools
 import json
 import os
 import site
+import stat
 import subprocess
 import sys
-from collections.abc import Sequence
+import tempfile
+import threading
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 PIP_TIMEOUT_S = 7200  # native extensions (for example FlashAttention) build for a long time on aarch64
@@ -52,8 +58,10 @@ def _inherit_site_packages(environment: Path) -> None:
     (children[0] / "trtmc-serving-environment.pth").write_text("\n".join(parents) + "\n")
 
 
-def _run(command: list[str], log: Path, timeout: int) -> None:
+def _run(command: list[str], log: Path, timeout: int, *, extra_env: dict[str, str] | None = None) -> None:
     env = {**os.environ, "MAX_JOBS": os.environ.get("MAX_JOBS", "4")}  # bounded extension builds
+    if extra_env:
+        env.update(extra_env)
     with open(log, "a") as handle:
         handle.write(f"+ {' '.join(command)}\n")
         handle.flush()
@@ -134,7 +142,8 @@ def find_cached_reference_python(
         environment = resolved_root / (f"{name}-{expected[:12]}" + (f"-r{attempt}" if attempt else ""))
         if not environment.exists() and not environment.is_symlink():
             return None
-        found = _is_valid_cached_env(environment, expected, required_paths=required_paths)
+        with _shared_root_lock(resolved_root):
+            found = _is_valid_cached_env(environment, expected, required_paths=required_paths)
         if found is not None:
             return found
 
@@ -150,21 +159,28 @@ def reference_python(requirements: Path | None, root: Path, *, build_isolation: 
     requirements, prepare, prepare_inputs, expected, name = _resolve_env_inputs(
         requirements, build_isolation, prepare, prepare_inputs
     )
+    resolved_root = root.resolve()
     for attempt in itertools.count():
-        environment = root.resolve() / (f"{name}-{expected[:12]}" + (f"-r{attempt}" if attempt else ""))
+        environment = resolved_root / (f"{name}-{expected[:12]}" + (f"-r{attempt}" if attempt else ""))
         python, stamp, frozen = environment / "bin/python", environment / ".requirements.sha256", environment / ".freeze"
         if not environment.exists() and not environment.is_symlink():
             break  # created here
-        found = _is_valid_cached_env(environment, expected, required_paths=required_paths)
+        with _shared_root_lock(resolved_root):
+            found = _is_valid_cached_env(environment, expected, required_paths=required_paths)
         if found is not None:
             return found
         # Unfinished, changed since its creation, missing prepared assets, or without its freeze record:
         # left as it is, and the next directory is created afresh.
     environment.parent.mkdir(parents=True, exist_ok=True)
     log = environment.parent / f"{environment.name}.setup.log"
-    def _run_phase(command: list[str], timeout: int, phase: str) -> None:
+    def _run_phase(
+        command: list[str], timeout: int, phase: str, *, extra_env: dict[str, str] | None = None
+    ) -> None:
         try:
-            _run(command, log, timeout)
+            if extra_env is not None and "extra_env" in inspect.signature(_run).parameters:
+                _run(command, log, timeout, extra_env=extra_env)
+            else:
+                _run(command, log, timeout)
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(f"[{phase}] {' '.join(command[:4])} timed out after {timeout}s; see {log}") from error
         except OSError as error:
@@ -185,15 +201,77 @@ def reference_python(requirements: Path | None, root: Path, *, build_isolation: 
     if requirements is not None:
         _run_phase([*install, "-r", str(requirements)], PIP_TIMEOUT_S, "ref_env_install")
     if prepare is not None:
-        _run_phase([str(python), str(prepare), str(environment)], PIP_TIMEOUT_S, "reference_prepare")
-        prepared = _snapshot_prepared_files(environment)
-        (environment / PREPARED_FILES_MANIFEST).write_text(json.dumps(prepared, indent=2) + "\n")
-    missing = _missing_prepared_paths(environment, required_paths)
+        with _shared_root_lock(resolved_root) as coord_locked:
+            prep_env = {"TRTMCREF_COORD_LOCK_HELD": str(os.getpid())} if coord_locked else None
+            _run_phase([str(python), str(prepare), str(environment)], PIP_TIMEOUT_S, "reference_prepare",
+                       extra_env=prep_env)
+            prepared = _snapshot_prepared_files(environment)
+            if prepared:
+                (environment / PREPARED_FILES_MANIFEST).write_text(json.dumps(prepared, indent=2) + "\n")
+            missing = _missing_prepared_paths(environment, required_paths)
+    else:
+        with _shared_root_lock(resolved_root):
+            missing = _missing_prepared_paths(environment, required_paths)
     if missing:
         raise RuntimeError(f"[reference_prepare] missing required prepared asset(s) after setup: {', '.join(missing)}")
     frozen.write_text(_freeze(python))
     stamp.write_text(expected + "\n")
     return python
+
+
+@contextmanager
+def _shared_root_lock(root: Path) -> Iterator[bool]:
+    """Acquire the shared advisory coordination lock matching ``trtmc_aiperf_qual.retention`` so
+    reference preparation scripts publishing symlinks serialize against concurrent cache eviction
+    without cross-root lock-ordering deadlocks."""
+    del root
+    lock_dir = Path(tempfile.gettempdir()) / f"trtmc-retention-locks-{os.getuid()}"
+    try:
+        lock_dir.mkdir(mode=0o700, exist_ok=True)
+        st = os.lstat(lock_dir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            yield False
+            return
+    except OSError:
+        yield False
+        return
+    thread = threading.current_thread()
+    held: set[str] = getattr(thread, "_trtmc_coord_locks", None)
+    if held is None:
+        held = set()
+        setattr(thread, "_trtmc_coord_locks", held)
+    key = "__trtmc_coord__"
+    if key in held:
+        yield True
+        return
+    lock_path = lock_dir / "coord.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError:
+        yield False
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    held.add(key)
+    try:
+        yield True
+    finally:
+        held.discard(key)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _snapshot_prepared_files(environment: Path) -> list[str]:
@@ -238,24 +316,32 @@ def _missing_prepared_paths(environment: Path, required_paths: Sequence[str] = (
     missing: list[str] = []
     env_root = environment.resolve()
     manifest = environment / PREPARED_FILES_MANIFEST
-    if manifest.is_file():
+    if manifest.is_symlink() or (manifest.exists() and not manifest.is_file()):
+        missing.append(PREPARED_FILES_MANIFEST)
+    elif manifest.is_file():
         try:
             recorded = json.loads(manifest.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             missing.append(PREPARED_FILES_MANIFEST)
         else:
-            if isinstance(recorded, list):
+            if not isinstance(recorded, list) or not recorded:
+                missing.append(PREPARED_FILES_MANIFEST)
+            else:
                 for rel in recorded:
                     if not isinstance(rel, str) or not rel:
-                        continue
-                    if rel.endswith("/"):
-                        clean_rel = rel.rstrip("/")
-                        target = environment / clean_rel
-                        if not clean_rel or not target.is_dir():
+                        missing.append(PREPARED_FILES_MANIFEST)
+                        break
+                    is_dir_entry = rel.endswith("/")
+                    clean_rel = rel.rstrip("/") if is_dir_entry else rel
+                    rel_path = Path(clean_rel)
+                    if not clean_rel or rel_path.is_absolute() or ".." in rel_path.parts:
+                        missing.append(PREPARED_FILES_MANIFEST)
+                        break
+                    target = environment / clean_rel
+                    if is_dir_entry:
+                        if not target.is_dir():
                             missing.append(rel)
-                        continue
-                    target = environment / rel
-                    if not target.is_file():
+                    elif not target.is_file():
                         missing.append(rel)
     for rel in required_paths:
         if not rel:
