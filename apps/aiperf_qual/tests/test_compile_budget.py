@@ -4564,3 +4564,53 @@ def test_sol_r4_p2_eager_cold_probe_and_default_settle_preserve_main_timeouts(tm
         )
     assert "one" in res
     assert seen_timeouts == [3600]
+
+
+def test_pr_3985_review_fixes_probe_cap_unterminated_jsonl_and_streamed_key_seek(tmp_path):
+    """CodeRabbit review fixes: suite probe caps max_new_tokens, live poll leaves unterminated JSONL pending,
+    and interleaved large JSON key chunk readers seek back to their own file offset."""
+    from types import SimpleNamespace
+    import io
+
+    # 1. Suite probe caps max_new_tokens on a copy without mutating the suite request.
+    orig_req = {"prompt": "Hello world", "max_new_tokens": 256}
+    suite = SimpleNamespace(name="gen", samples=[{"request": orig_req}])
+    probes = absolute.select_suite_compile_probes({"operation": "generate"}, suite, {"url": "http://127.0.0.1:1"})
+    assert probes[0][1]["request"]["max_new_tokens"] == absolute.COMPILE_PROBE_MAX_TOKENS
+    assert orig_req["max_new_tokens"] == 256
+
+    # 2. Live poll (strict_malformed=False) does not advance past an unterminated JSONL line;
+    # if a second JSON object is appended without a newline, final strict scan rejects the malformed line.
+    export = tmp_path / "profile_export_aiperf.jsonl"
+    export.write_bytes(b'{"status": 200}')
+    entries, new_offset, reached_eof, ok, _, _ = aiperf_runner._iter_jsonl_summaries_resumable(
+        export, start_offset=0, want_fields=("status",), strict_malformed=False
+    )
+    assert entries == [] and new_offset == 0 and reached_eof and ok
+    with export.open("ab") as f:
+        f.write(b'{"status": 200}\n')
+    _, _, _, ok_final, _, _ = aiperf_runner._iter_jsonl_summaries_resumable(
+        export, start_offset=new_offset, want_fields=("status",), strict_malformed=True
+    )
+    assert ok_final is False
+
+    # 3. Interleaved _iter_unescaped_json_string_chunks readers sharing one file handle preserve independent positions.
+    prefix = b"a" * 70000
+    payload = b'"' + prefix + b'1" "' + prefix + b'2"'
+    s1, e1 = 0, len(prefix) + 3
+    s2, e2 = e1 + 1, len(payload)
+    buf = io.BytesIO(payload)
+    g1 = aiperf_runner._iter_unescaped_json_string_chunks(buf, s1, e1)
+    g2 = aiperf_runner._iter_unescaped_json_string_chunks(buf, s2, e2)
+    out1, out2 = bytearray(), bytearray()
+    while True:
+        c1 = next(g1, None)
+        c2 = next(g2, None)
+        if c1 is None and c2 is None:
+            break
+        if c1 is not None:
+            out1.extend(c1[0])
+        if c2 is not None:
+            out2.extend(c2[0])
+    assert bytes(out1) == prefix + b"1"
+    assert bytes(out2) == prefix + b"2"

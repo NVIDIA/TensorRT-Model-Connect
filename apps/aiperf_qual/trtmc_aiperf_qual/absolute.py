@@ -1546,7 +1546,8 @@ def _as_probe_dict(mapping: Mapping[str, Any]) -> dict[str, Any]:
 
 def _capped_probe_request(request: Mapping[str, Any]) -> dict[str, Any]:
     copied = _copy_mapping_bounded(request)
-    if isinstance(copied.get("max_new_tokens"), int) and copied["max_new_tokens"] > COMPILE_PROBE_MAX_TOKENS:
+    raw = copied.get("max_new_tokens")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > COMPILE_PROBE_MAX_TOKENS:
         copied["max_new_tokens"] = COMPILE_PROBE_MAX_TOKENS
     return copied
 
@@ -1711,7 +1712,7 @@ def _pick_two_requests(requests: Sequence[Mapping[str, Any]]) -> list[dict[str, 
                     best_delta = delta
         if best_second is not None:
             chosen.append(best_second)
-    return [_as_probe_dict(req) for req in chosen]
+    return [_capped_probe_request(req) for req in chosen]
 
 
 def _extract_message_text(content: Any, *, max_chars: int = 65536, deadline: float | None = None) -> str:
@@ -2000,7 +2001,7 @@ def select_compile_probes(model: Mapping[str, Any], plans: Mapping[str, Sequence
                       if _probe_payload_key(pair[0], pair[1]) not in chosen_keys]
             if extras:
                 chosen.append(extras[0])
-        selected = [(route, {"request": _as_probe_dict(payload["request"])}
+        selected = [(route, {"request": _capped_probe_request(payload["request"])}
                      if route.startswith("/v1/tasks/") and isinstance(payload.get("request"), Mapping)
                      else payload)
                     for route, payload in chosen]
@@ -2626,7 +2627,7 @@ def run_native(environment: Environment, model: Mapping[str, Any], python: str, 
                         out=service.get("out") or (out / f"absolute-native-server-{tag}"),
                     )
                 elif probe_request is not None:
-                    _probe(service, model["operation"], probe_request, timeout_s=min(3600.0, run_timeout(environment, model)))
+                    _probe(service, model["operation"], probe_request)
                 runs = {item["suite"]: run_side(environment, service, model, item, plans[item["suite"]],
                                                 out / f"absolute-native-{tag}")
                         for item in model["absolute"]}

@@ -265,7 +265,11 @@ def _iter_unescaped_json_string_chunks(handle: Any, str_start: int, str_end: int
         if deadline is not None and time.monotonic() >= deadline:
             yield None, True
             return
-        raw = handle.read(min(chunk_sz, inner_end - cur)) if cur < inner_end else b""
+        if cur < inner_end:
+            handle.seek(cur)
+            raw = handle.read(min(chunk_sz, inner_end - cur))
+        else:
+            raw = b""
         cur += len(raw)
         at_end = cur >= inner_end
         seg = carry + raw
@@ -2896,6 +2900,8 @@ def _iter_jsonl_summaries_resumable(
                                     cur_prefix_hash.update(probe)
                                 offset = handle.tell()
                                 continue
+                            return entries, offset, True, True, None, cur_prefix_hash
+                        if not strict_malformed and not probe.endswith(b"\n"):
                             return entries, offset, True, True, None, cur_prefix_hash
                         try:
                             parsed = json.loads(stripped.decode("utf-8", errors="replace"))

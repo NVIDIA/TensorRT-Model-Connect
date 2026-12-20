@@ -295,8 +295,15 @@ def _run_supervised(cmd, cwd, hard_s, ctrl_r, send, term_flag, in_startup, activ
         if child_exited[0]:
             _reap_zombies(child, on_child_exit)
         if hard_deadline is not None and not hard_killed and time.monotonic() >= hard_deadline:
-            hard_killed = True
             _kill_descendants(me, signal.SIGKILL, child, on_child_exit)
+            if not child_exited[0]:
+                rc = child.poll()
+                if rc is not None:
+                    on_child_exit(rc)
+            if child_exited[0]:
+                rem, verified, echild = _descendants_raw(me, child, on_child_exit)
+                if echild and verified and not rem:
+                    hard_killed = True
         if term_flag[0]:
             _kill_descendants(me, signal.SIGKILL, child, on_child_exit)
             closing = True
