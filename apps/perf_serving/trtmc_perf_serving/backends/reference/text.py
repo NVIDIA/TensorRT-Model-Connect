@@ -348,6 +348,12 @@ class TextGeneration:
         inputs = self._inputs(request)
         prompt_len = int(inputs["input_ids"].shape[1])
         if prompt_len > 0:
+            if manual_source is not None:
+                bound_vocab = _embedding_vocab_size(getattr(self, "model", None), getattr(self, "vocab_size", None))
+                if bound_vocab is not None and (manual_source < 0 or manual_source >= bound_vocab):
+                    raise BackendError(
+                        f"source_language_token_id {manual_source} out of range for model embeddings ([0, {bound_vocab}))"
+                    )
             _place_source_language(inputs, manual_source, self.tokenizer)
         max_new = gen_kwargs["max_new_tokens"]
         if self.encoder_decoder:

@@ -74,6 +74,10 @@ def test_resolve_tokenizer_json_rejects_malformed_or_empty_file(tmp_path):
         ({"model": base_model, "added_tokens": [{"content": "</s>", "id": "0"}]}, "added_tokens"),
         ({"model": base_model, "added_tokens": [{"content": "</s>", "id": 0, "special": "yes"}]}, "special"),
         ({"model": base_model, "pre_tokenizer": {"type": "Whitespace"}}, "unsupported pre_tokenizer"),
+        (
+            {"model": base_model, "pre_tokenizer": {"type": "Sequence", "pretokenizers": [{"type": "Whitespace"}]}},
+            "unsupported pre_tokenizer",
+        ),
         ({"model": base_model, "post_processor": {"type": "RobertaProcessing", "cls": ["<s>", "0"]}}, "RobertaProcessing"),
         ({"model": base_model, "decoder": {"type": "Sequence", "decoders": [{"type": "Strip", "start": "1"}]}}, "Strip start"),
     ):

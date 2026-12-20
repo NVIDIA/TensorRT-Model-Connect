@@ -321,6 +321,8 @@ def _validate_pre_tokenizer_json(pt: object, source: str) -> None:
                 sub_type = sub.get("type", "")
                 if not isinstance(sub_type, str):
                     raise ValueError(f"OPT tokenizer.json from {source} has non-string sub pre_tokenizer.type")
+                if sub_type not in ("Split", "ByteLevel", "Digits"):
+                    raise ValueError(f"OPT tokenizer.json from {source} has unsupported pre_tokenizer type: {sub_type}")
                 if sub_type == "Split":
                     pat = sub.get("pattern")
                     if isinstance(pat, dict) and "Regex" in pat:
