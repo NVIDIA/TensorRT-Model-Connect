@@ -12,7 +12,7 @@
       "name": "pvt-tiny-asymmetric-images",
       "premerge": true,
       "reference_precision": "fp32",
-      "test_image": "data/asymmetric.ppm",
+      "test_image": "data/asymmetric.png",
       "fixture_seed": 2026,
       "image_shapes": [[37, 83], [67, 45]],
       "max_preprocess_abs_error": 0.000001,

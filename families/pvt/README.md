@@ -28,7 +28,7 @@ first RGB image from the seeded reference test (37 rows by 83 columns).
 
 ```bash
 "$TRTMC_RUNTIME_ROOT/trtmc" classify "$BUNDLE" --runtime-root "$TRTMC_RUNTIME_ROOT" \
-  --image families/pvt/tests/data/asymmetric.ppm --task image_to_class_scores
+  --image families/pvt/tests/data/asymmetric.png --task image_to_class_scores
 
 python3 apps/benchmark/trtmc-bench run --manifest-root families \
   --model pvt-tiny --case pvt-tiny-asymmetric-images --bundle "$BUNDLE" --no-build \
