@@ -21,12 +21,16 @@ class Graph:
     statistics, the Softmax, the final logit soft-cap and the engine inputs and outputs stay
     FP32."""
 
-    def __init__(self, network, weights, precision="fp32"):
+    def __init__(self, network, weights, precision="fp32", fp8_scales=None):
         self.network = network
         self.weights = weights
         # TensorRT borrows NumPy constant buffers until serialization returns.
         self.constants = []
         self.work = WORK_TYPES[precision]
+        # Projection stem (``model.encoder.layers.N.self_attn.q_proj``, ...) -> static FP8
+        # input scale of the projections that run as FP8 W8A8 (see ``quantization.py``).
+        self.fp8_scales = fp8_scales or {}
+        self.quantized_inputs = {}
 
     def constant(self, value, dtype=np.float32):
         """A constant; FP32 values become work-type constants unless ``dtype`` is ``None``
@@ -81,7 +85,64 @@ class Graph:
         return self.weights[name].get_tensor(name).float().numpy()
 
     def linear(self, value, stem):
-        return self.matmul(value, self.constant(self.weight(f"{stem}.weight")), transpose=True)
+        return self.linear_group(value, [stem])[0]
+
+    def linear_group(self, value, stems):
+        """Projections of one input. FP8 projections with the same input scale run as one
+        per-row FP8 MatMul followed by slices: TensorRT 11.5 fails to build sibling FP8
+        MatMuls that share one Quantize/Dequantize input and have per-row weight scales."""
+        outputs = {}
+        fp8_groups = {}
+        for stem in stems:
+            scale = self.fp8_scales.get(stem)
+            if scale is None:
+                weight = self.constant(self.weight(f"{stem}.weight"))
+                outputs[stem] = self.matmul(value, weight, transpose=True)
+            else:
+                fp8_groups.setdefault(scale, []).append(stem)
+        for scale, group in fp8_groups.items():
+            matrices = [self.weight(f"{stem}.weight") for stem in group]
+            merged = self.matmul(
+                self.fp8_input(value, scale),
+                self.fp8_weight(np.concatenate(matrices, axis=0)),
+                transpose=True,
+            )
+            if len(group) == 1:
+                outputs[group[0]] = merged
+                continue
+            rows, offset = merged.shape[0], 0
+            for stem, matrix in zip(group, matrices):
+                width = matrix.shape[0]
+                outputs[stem] = self.network.add_slice(
+                    merged, (0, offset), (rows, width), (1, 1)
+                ).get_output(0)
+                offset += width
+        return [outputs[stem] for stem in stems]
+
+    def fp8_input(self, value, scale):
+        """Quantize -> Dequantize of a GEMM input with its static per-tensor scale."""
+        key = (value.name, scale)
+        if key not in self.quantized_inputs:
+            factor = self.constant(np.array([scale]), None)
+            quantized = self.network.add_quantize(value, factor, trt.DataType.FP8).get_output(0)
+            self.quantized_inputs[key] = self.network.add_dequantize(
+                quantized, factor, self.work
+            ).get_output(0)
+        return self.quantized_inputs[key]
+
+    def fp8_weight(self, matrix):
+        """FP8 weight ``[out, in]`` with one scale per output row, dequantized to the work
+        type."""
+        from .quantization import quantize_fp8_weight
+
+        packed, row_scale = quantize_fp8_weight(matrix)
+        self.constants.append(packed)
+        stored = self.network.add_constant(
+            packed.shape, trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
+        ).get_output(0)
+        dequantize = self.network.add_dequantize(stored, self.constant(row_scale, None), self.work)
+        dequantize.axis = 0
+        return dequantize.get_output(0)
 
     def output(self, value, name):
         value = self.cast(value, trt.float32)
@@ -120,9 +181,8 @@ class Graph:
         )
 
     def feed_forward(self, value, prefix):
-        gate = self.gelu(self.linear(value, f"{prefix}.gate_proj"))
-        up = self.linear(value, f"{prefix}.up_proj")
-        return self.linear(self.multiply(gate, up), f"{prefix}.down_proj")
+        gate, up = self.linear_group(value, [f"{prefix}.gate_proj", f"{prefix}.up_proj"])
+        return self.linear(self.multiply(self.gelu(gate), up), f"{prefix}.down_proj")
 
     def rotate(self, value, head_dim, position_embeddings):
         cos, sin = position_embeddings
@@ -167,7 +227,7 @@ class Graph:
         )
 
 
-def network_builder(verbose):
+def network_builder(verbose, *, quantized=False):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -175,4 +235,7 @@ def network_builder(verbose):
     options.builder_optimization_level = 1
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
+    if quantized:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     return logger, builder, network, options
