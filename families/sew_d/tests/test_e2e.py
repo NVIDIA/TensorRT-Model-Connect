@@ -6,6 +6,7 @@
 import json
 from fnmatch import fnmatchcase
 import os
+import struct
 import subprocess
 import wave
 from pathlib import Path
@@ -18,10 +19,11 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "sew_d"
 ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads(
-    (ROOT / "manifests" / "sew-d-tiny-100k-ft-ls100h.json").read_text(encoding="utf-8")
-)
-CASE = MANIFEST["testcases"][0]
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def _filters(config, option):
@@ -34,6 +36,7 @@ def _filters(config, option):
 
 
 def _select(request, case_name):
+    manifest = CASES[case_name][0]
     models = _filters(request.config, "--e2e-model")
     models_file = request.config.getoption("--e2e-models-file")
     if models_file:
@@ -45,7 +48,7 @@ def _select(request, case_name):
     testcases = _filters(request.config, "--e2e-testcase")
     if not models and not testcases:
         pytest.skip("select an E2E model or testcase explicitly")
-    if models and not models.intersection({FAMILY, MANIFEST["name"], case_name}):
+    if models and not models.intersection({FAMILY, manifest["name"], case_name}):
         pytest.skip("another family was selected")
     if testcases and case_name not in testcases:
         if models:
@@ -61,13 +64,13 @@ def _select(request, case_name):
         pytest.skip("another testcase was selected")
 
 
-def _checkpoint():
+def _checkpoint(manifest):
     from huggingface_hub import snapshot_download
 
     return Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"],
-            revision=MANIFEST["hf_revision"],
+            repo_id=manifest["hf_id"],
+            revision=manifest["hf_revision"],
             local_files_only=True,
         )
     )
@@ -96,9 +99,8 @@ def _native(bundle, audio):
     return payloads[0]
 
 
-def official_reference(model_dir, audio):
-    import torch
-    from transformers import AutoProcessor, SEWDForCTC
+def _input_values(model_dir, audio):
+    from transformers import AutoProcessor
 
     with wave.open(str(audio)) as source:
         assert source.getnchannels() == 1 and source.getsampwidth() == 2
@@ -106,10 +108,18 @@ def official_reference(model_dir, audio):
         samples = np.frombuffer(source.readframes(source.getnframes()), dtype="<i2")
     waveform = samples.astype(np.float32) / 32768
     processor = AutoProcessor.from_pretrained(model_dir, local_files_only=True)
+    return processor, processor(waveform, sampling_rate=rate, return_tensors="pt").input_values
+
+
+def official_reference(model_dir, audio):
+    import torch
+    from transformers import SEWDForCTC
+
+    processor, values = _input_values(model_dir, audio)
     model = SEWDForCTC.from_pretrained(model_dir, local_files_only=True).eval()
-    values = processor(waveform, sampling_rate=rate, return_tensors="pt").input_values
     with torch.inference_mode():
-        predicted = model(values).logits[0].argmax(-1).tolist()
+        logits = model(values).logits[0].double()
+    predicted = logits.argmax(-1).tolist()
 
     blank = model.config.pad_token_id
     collapsed = [
@@ -117,7 +127,51 @@ def official_reference(model_dir, audio):
         for index, token in enumerate(predicted)
         if token != blank and (index == 0 or token != predicted[index - 1])
     ]
-    return processor.decode(predicted), collapsed
+    return processor.decode(predicted), collapsed, logits.numpy()
+
+
+def _bundle_plan(bundle):
+    data = Path(bundle).read_bytes()
+    (header_length,) = struct.unpack("<Q", data[8:16])
+    header = json.loads(data[16 : 16 + header_length])
+    item = header["sections"]["model.plan"]
+    start = 16 + header_length + item["offset"]
+    return data[start : start + item["length"]]
+
+
+def engine_logits(bundle, model_dir, audio):
+    """Run the bundle's engine from Python on the Transformers input values."""
+    import tensorrt as trt
+    import torch
+
+    _, values = _input_values(model_dir, audio)
+    engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(_bundle_plan(bundle))
+    context = engine.create_execution_context()
+    audio_values = values.reshape(1, 1, 1, -1).float().contiguous().cuda()
+    context.set_input_shape("audio", tuple(audio_values.shape))
+    logits = torch.empty(tuple(context.get_tensor_shape("logits")), device="cuda")
+    context.set_tensor_address("audio", audio_values.data_ptr())
+    context.set_tensor_address("logits", logits.data_ptr())
+    stream = torch.cuda.current_stream()
+    context.execute_async_v3(stream.cuda_stream)
+    stream.synchronize()
+    return logits.double().cpu().numpy()
+
+
+def frame_kl(actual, expected):
+    """Mean over frames of KL(reference || engine) of the CTC distributions."""
+    reference = expected - np.logaddexp.reduce(expected, -1, keepdims=True)
+    engine = actual - np.logaddexp.reduce(actual, -1, keepdims=True)
+    return float((np.exp(reference) * (reference - engine)).sum(-1).mean())
+
+
+def _edit_distance(left, right):
+    row = list(range(len(right) + 1))
+    for i, item in enumerate(left, 1):
+        diagonal, row[0] = row[0], i
+        for j, other in enumerate(right, 1):
+            diagonal, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, diagonal + (item != other))
+    return row[-1]
 
 
 def _record_comparison(tmp_path, native, reference):
@@ -152,28 +206,85 @@ def _record_comparison(tmp_path, native, reference):
     )
 
 
-@pytest.mark.parametrize("case_name", [CASE["name"]])
+def _assert_bounded(tmp_path, bundle, checkpoint, audio, case, native, reference):
+    """Bounds for builds that do not promise the exact fp32 transcript (fp16).
+
+    The word error rate against the Transformers transcript and the mean per-frame KL of
+    the engine's CTC distributions against the Transformers logits stay under the case's
+    bounds.
+    """
+    reference_text, reference_logits = reference
+    words = reference_text.split()
+    rate = _edit_distance(native["text"].split(), words) / len(words)
+    logits = engine_logits(bundle, checkpoint, audio)
+    assert logits.shape == reference_logits.shape and np.isfinite(logits).all()
+    kl = frame_kl(logits, reference_logits)
+    checks = []
+    for name, actual, limit in (
+        ("word_error_rate", rate, case["max_word_error_rate"]),
+        ("frame_kl", kl, case["max_frame_kl"]),
+    ):
+        checks.append(
+            {
+                "name": name,
+                "label": name.replace("_", " "),
+                "scope": "independent_reference",
+                "actual": actual,
+                "operator": "<=",
+                "expected": limit,
+                "passed": actual <= limit,
+            }
+        )
+    native_path = tmp_path / "native.json"
+    native_path.write_text(json.dumps({"transcript": native["text"]}), encoding="utf-8")
+    reference_path = tmp_path / "reference.json"
+    reference_path.write_text(json.dumps({"transcript": reference_text}), encoding="utf-8")
+    record_evidence("thresholds", {check["name"]: check["expected"] for check in checks})
+    record_evidence(
+        "reference_comparison",
+        {
+            "label": "Unpadded waveform transcription (bounded)",
+            "scope": "independent_reference",
+            "enforced": True,
+            "native": native_path,
+            "reference": reference_path,
+            "checks": checks,
+        },
+    )
+    print(f"sew_d word error rate {rate:.4f}, frame KL {kl:.5f}: {native['text']!r}")
+    assert rate <= case["max_word_error_rate"], f"word error rate {rate:.4f}"
+    assert kl <= case["max_frame_kl"], f"frame KL {kl:.5f}"
+
+
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_e2e(request, tmp_path, case_name):
     _select(request, case_name)
-    checkpoint = _checkpoint()
-    audio = ROOT / CASE["test_input_audio"]
-    bundle = tmp_path / MANIFEST["bundle"]
+    manifest, case = CASES[case_name]
+    checkpoint = _checkpoint(manifest)
+    audio = ROOT / case["test_input_audio"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=checkpoint,
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            quantization=manifest.get("quantization"),
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
     native = _native(bundle, audio)
-    reference_text, reference_ids = official_reference(checkpoint, audio)
+    reference_text, reference_ids, reference_logits = official_reference(checkpoint, audio)
     native_text, native_ids = native["text"], native["token_ids"]
     record_evidence("inputs", {"audio": audio})
     record_evidence("native", {"transcript": native_text, "token_ids": native_ids})
     record_evidence("reference", {"reference_text": reference_text, "reference_ids": reference_ids})
+    assert reference_text and reference_ids
+    if "max_frame_kl" in case:
+        reference = (reference_text, reference_logits)
+        _assert_bounded(tmp_path, bundle, checkpoint, audio, case, native, reference)
+        return
     _record_comparison(
         tmp_path,
         {"transcript": native_text, "token_ids": native_ids},

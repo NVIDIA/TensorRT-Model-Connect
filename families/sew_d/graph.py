@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 SEW-D inference graph for one unpadded utterance."""
+"""Strongly typed SEW-D inference graph for one unpadded utterance.
+
+The graph computes in fp16 (default) or fp32. Constants follow the type of the
+tensor they meet, so the fp32 graph is the same as before fp16 existed. In fp16
+every normalization takes its statistics and affine term in fp32, and the engine
+still reads fp32 audio and writes fp32 logits.
+"""
 
 import numpy as np
 import tensorrt as trt
@@ -9,9 +15,27 @@ import tensorrt as trt
 from . import config as c
 
 
+_TYPES = {"fp32": trt.float32, "fp16": trt.float16}
+
+
+def _numpy_type(tensor):
+    return np.float16 if tensor.dtype == trt.float16 else np.float32
+
+
 def _constant(net, values, dtype=np.float32):
     data = np.ascontiguousarray(values, dtype=dtype)
     return net.add_constant(data.shape, data).get_output(0)
+
+
+def _like(net, values, tensor):
+    """Constant in the type of ``tensor``: fp16 next to fp16, fp32 otherwise."""
+    return _constant(net, values, _numpy_type(tensor))
+
+
+def _cast(net, tensor, dtype):
+    if tensor.dtype == dtype:
+        return tensor
+    return net.add_cast(tensor, dtype).get_output(0)
 
 
 def _binary(net, left, right, operation):
@@ -23,7 +47,7 @@ def _sum(net, left, right):
 
 
 def _scale(net, value, scale):
-    operand = _constant(net, np.full((1,) * len(value.shape), scale))
+    operand = _like(net, np.full((1,) * len(value.shape), scale), value)
     return _binary(net, value, operand, trt.ElementWiseOperation.PROD)
 
 
@@ -33,12 +57,16 @@ def _matmul(net, left, right, *, transpose=False):
 
 
 def _linear(net, tensor, weights, name):
-    weight = _constant(net, weights[name + ".weight"])
-    bias = _constant(net, weights[name + ".bias"][None, :])
-    return _sum(net, _matmul(net, tensor, weight, transpose=True), bias)
+    weight = _like(net, weights[name + ".weight"], tensor)
+    product = _matmul(net, tensor, weight, transpose=True)
+    return _sum(net, product, _like(net, weights[name + ".bias"][None, :], tensor))
 
 
 def _norm(net, value, weights, name, eps, axis, affine_axis):
+    # fp16 inputs take their statistics in fp32: the first feature norm averages
+    # over every waveform frame of the clip.
+    source = value.dtype
+    value = _cast(net, value, trt.float32)
     rank = len(value.shape)
     mean = net.add_reduce(value, trt.ReduceOperation.AVG, 1 << axis, True).get_output(0)
     centered = _binary(net, value, mean, trt.ElementWiseOperation.SUB)
@@ -51,17 +79,21 @@ def _norm(net, value, weights, name, eps, axis, affine_axis):
     shape[affine_axis] = -1
     gamma = _constant(net, weights[name + ".weight"].reshape(shape))
     beta = _constant(net, weights[name + ".bias"].reshape(shape))
-    return _sum(net, _binary(net, normalized, gamma, trt.ElementWiseOperation.PROD), beta)
+    output = _sum(net, _binary(net, normalized, gamma, trt.ElementWiseOperation.PROD), beta)
+    return _cast(net, output, source)
 
 
 def _conv(net, tensor, weight, stride, *, padding=0, groups=1, bias=None):
     out_channels, _, kernel = weight.shape
+    dtype = _numpy_type(tensor)
+    kernel_values = np.ascontiguousarray(weight[:, :, None, :], dtype=dtype)
+    bias_values = None if bias is None else np.ascontiguousarray(bias, dtype=dtype)
     layer = net.add_convolution_nd(
         tensor,
         out_channels,
         (1, kernel),
-        trt.Weights(np.ascontiguousarray(weight[:, :, None, :])),
-        trt.Weights(bias) if bias is not None else trt.Weights(),
+        trt.Weights(kernel_values),
+        trt.Weights(bias_values) if bias_values is not None else trt.Weights(),
     )
     layer.stride_nd = (1, stride)
     layer.padding_nd = (0, padding)
@@ -157,6 +189,7 @@ def _attention(net, hidden, relative, indices, weights, stem):
     query = projection(hidden, "query")
     key = projection(hidden, "key")
     value = projection(hidden, "value")
+    # The relative embeddings are a constant: these projections fold at build time.
     position_key = projection(relative, "key")
     position_query = projection(relative, "query")
     scores = _matmul(net, query, _scale(net, key, scale), transpose=True)
@@ -175,6 +208,7 @@ def _encoder(net, hidden, weights, eps, max_samples):
     indices = _index_windows(net, hidden, max_samples)
     relative = _constant(net, weights[c.ENCODER + "rel_embeddings.weight"])
     relative = _norm(net, relative, weights, c.ENCODER + "LayerNorm", eps, 1, 1)
+    relative = _cast(net, relative, hidden.dtype)
     for index in range(c.LAYERS):
         stem = f"{c.ENCODER}layer.{index}."
         attended = _attention(net, hidden, relative, indices, weights, stem + "attention.self.")
@@ -203,11 +237,13 @@ def _upsample(net, hidden, projected, weights):
     pad = net.add_slice(expanded, (0, 0), (1, c.WIDTH), (1, 1))
     pad.mode = trt.SampleMode.FILL
     pad.set_input(2, net.add_shape(projected).get_output(0))
-    pad.set_input(4, net.add_constant((), np.asarray(0.0, dtype=np.float32)).get_output(0))
+    pad.set_input(4, _constant(net, np.asarray(0.0), _numpy_type(expanded)))
     return _linear(net, pad.get_output(0), weights, "lm_head")
 
 
-def build_engine(weights, eps, feature_eps, max_samples, *, verbose):
+def build_engine(weights, eps, feature_eps, max_samples, *, verbose, precision="fp16"):
+    if precision not in _TYPES:
+        raise NotImplementedError(f"SEW-D builds fp16 or fp32, not {precision}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -217,9 +253,10 @@ def build_engine(weights, eps, feature_eps, max_samples, *, verbose):
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
 
     audio = network.add_input("audio", trt.float32, (1, 1, 1, -1))
-    projected = _features(network, audio, weights, feature_eps)
+    compute = _cast(network, audio, _TYPES[precision])
+    projected = _features(network, compute, weights, feature_eps)
     hidden = _encoder(network, _squeeze(network, projected, weights), weights, eps, max_samples)
-    output = _upsample(network, hidden, projected, weights)
+    output = _cast(network, _upsample(network, hidden, projected, weights), trt.float32)
     output.name = "logits"
     network.mark_output(output)
 
