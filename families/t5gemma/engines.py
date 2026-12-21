@@ -23,9 +23,11 @@ def _normalized(graph, hidden, module, prefix, action, operation):
 
 
 def _self_attention(graph, hidden, module, stem, positions, visible, cache=None):
-    query = graph.rotate(graph.linear(hidden, f"{stem}.q_proj"), module.head_dim, positions)
-    key = graph.rotate(graph.linear(hidden, f"{stem}.k_proj"), module.head_dim, positions)
-    value = graph.linear(hidden, f"{stem}.v_proj")
+    query, key, value = graph.linear_group(
+        hidden, [f"{stem}.{role}_proj" for role in ("q", "k", "v")]
+    )
+    query = graph.rotate(query, module.head_dim, positions)
+    key = graph.rotate(key, module.head_dim, positions)
     if cache is not None:
         key = cache("k", key)
         value = cache("v", value)
@@ -53,10 +55,10 @@ def _encoder(graph, config):
             graph, hidden, module, index, positions, local if layer == "sliding_attention" else full
         )
     hidden = graph.rms_norm(hidden, "model.encoder.norm", module.epsilon)
-    for index in range(len(config.decoder.layers)):
-        for role in ("k", "v"):
-            stem = f"model.decoder.layers.{index}.cross_attn.{role}_proj"
-            graph.output(graph.linear(hidden, stem), f"cross_{role}_{index}")
+    names = [(index, role) for index in range(len(config.decoder.layers)) for role in ("k", "v")]
+    stems = [f"model.decoder.layers.{index}.cross_attn.{role}_proj" for index, role in names]
+    for (index, role), value in zip(names, graph.linear_group(hidden, stems)):
+        graph.output(value, f"cross_{role}_{index}")
 
 
 def _encoder_layer(graph, hidden, module, index, positions, visible):
@@ -165,9 +167,11 @@ def _decoder(graph, config):
     graph.output(graph.softcap(logits, config.logit_cap), "logits")
 
 
-def write_engine(writer, section, config, weights, *, verbose, encoder, precision="fp32"):
-    logger, builder, network, options = network_builder(verbose)
-    graph = Graph(network, weights, precision)
+def write_engine(
+    writer, section, config, weights, *, verbose, encoder, precision="fp32", fp8_scales=None
+):
+    logger, builder, network, options = network_builder(verbose, quantized=bool(fp8_scales))
+    graph = Graph(network, weights, precision, fp8_scales)
     make_graph = _encoder if encoder else _decoder
     make_graph(graph, config)
     plan = builder.build_serialized_network(network, options)

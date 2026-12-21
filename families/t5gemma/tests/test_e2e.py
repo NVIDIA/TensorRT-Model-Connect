@@ -4,7 +4,7 @@
 """Offline T5Gemma E2E against the pinned Transformers implementation.
 
 Oracles: a case without ``logit_margin`` (FP32 bundle) must generate exactly the FP32
-Transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16
+Transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16 and FP8
 bundles, whose rounding can flip a near tie) passes when every generated token is within that
 margin of the FP32 model's largest logit given the same source and the bundle's own earlier
 tokens.
@@ -242,7 +242,7 @@ def _comparison(tmp_path, native, ids, text):
 
 
 def _near_greedy(tmp_path, native, gaps, margin, *, count, eos, decoded):
-    """A bf16 bundle: every token near the FP32 reference's greedy choice."""
+    """A bf16 or FP8 bundle: every token near the FP32 reference's greedy choice."""
     ids, text = native["token_ids"], native["text"]
     actual_path = tmp_path / "native.json"
     actual_path.write_text(
@@ -294,6 +294,12 @@ def test_t5gemma_e2e(case_name, request, tmp_path):
 @pytest.mark.gpu
 @covers_variant(precision="bf16")
 def test_t5gemma_bf16_e2e(case_name, request, tmp_path):
+    _check_case(case_name, request, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="bf16", quantization="fp8")
+def test_t5gemma_fp8_e2e(case_name, request, tmp_path):
     _check_case(case_name, request, tmp_path)
 
 
