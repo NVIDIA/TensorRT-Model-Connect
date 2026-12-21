@@ -8,6 +8,8 @@ from pathlib import Path
 from .builders import build_decoder, build_encoder
 
 MAX_SAMPLES = 384000
+# fp16 (the default) runs the transformer layers in float16; fp32 runs every layer in float32.
+_PRECISIONS = ("fp16", "fp32")
 
 
 def build(request, writer):
@@ -15,9 +17,11 @@ def build(request, writer):
         raise ValueError("Moonshine Streaming requires speech_transcription with backend=trt")
     if request.dynamic_kv_cache:
         raise NotImplementedError("moonshine_streaming does not support dynamic_kv_cache")
+    precision = str(request.precision).lower()
+    if precision not in _PRECISIONS:
+        raise NotImplementedError(f"moonshine_streaming builds fp16 or fp32, not {precision}")
     if (
-        request.precision != "fp32"
-        or request.tensor_parallel_size != 1
+        request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
         or request.quantization not in (None, "none")
@@ -28,7 +32,7 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("Moonshine Streaming supports one fp32 mono transcription")
+        raise NotImplementedError("Moonshine Streaming supports one unquantized mono transcription")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("moonshine_streaming does not support max_prefill_tokens")
     directory = Path(request.model_dir)
@@ -67,9 +71,13 @@ def build(request, writer):
     if "proj_out.weight" not in weights and cfg["tie_word_embeddings"]:
         weights["proj_out.weight"] = weights["model.decoder.embed_tokens.weight"]
     writer.set_header(family="moonshine_streaming", task=request.task, backend=request.backend)
-    writer.add_bytes("encoder.plan", build_encoder(weights, cfg, MAX_SAMPLES, request.verbose))
     writer.add_bytes(
-        "decoder.plan", build_decoder(weights, cfg, MAX_SAMPLES, length, request.verbose)
+        "encoder.plan",
+        build_encoder(weights, cfg, MAX_SAMPLES, request.verbose, precision),
+    )
+    writer.add_bytes(
+        "decoder.plan",
+        build_decoder(weights, cfg, MAX_SAMPLES, length, request.verbose, precision),
     )
     writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
     generation = json.loads((directory / "generation_config.json").read_text())
