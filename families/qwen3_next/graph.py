@@ -106,9 +106,8 @@ class Graph:
         ).get_output(0)
 
     def linear(self, value, name):
-        # Accumulate dense projections in FP32, then round once to BF16.
-        # BF16 GEMV rounding differences perturb the recurrent mixer and can
-        # change which experts are selected at tied router cutoffs.
+        # Accumulate dense projections in FP32 and preserve the requested
+        # activation dtype. Router cutoffs are sensitive to projection rounding.
         kernel = self.weight(name, trt.float32)
         width = value.shape[-1]
         products = self.mul(
@@ -331,12 +330,12 @@ class Graph:
         )
         return selected, probabilities
 
-    def moe(self, value, router_input, prefix, c):
-        scores = self.n.add_softmax(self.linear(router_input, prefix + ".gate.weight"))
+    def moe(self, value, prefix, c):
+        scores = self.n.add_softmax(self.linear(value, prefix + ".gate.weight"))
         scores.axes = 1 << 1
         selected, probabilities = self.routing(scores.get_output(0), c)
-        # The full upstream model uses grouped expert execution. Preserve the
-        # router slot order through FP32 weighting and reduction.
+        # Keep the full expert bank in checkpoint precision and widen only
+        # the selected weights. Expert rounding propagates to later routers.
         ids = self.reshape(selected, (c.num_experts_per_tok,))
         projections = []
         for projection in ("gate_proj", "up_proj", "down_proj"):
@@ -347,16 +346,17 @@ class Graph:
                     raise ValueError("Qwen3-Next routed experts must use BF16 checkpoint storage")
                 values.append(array)
             packed = self.bf16_constant(np.stack(values))
-            projections.append(self.n.add_gather(packed, ids, 0).get_output(0))
+            gathered = self.n.add_gather(packed, ids, 0).get_output(0)
+            projections.append(self.cast(gathered, value.dtype))
         expanded = self.reshape(value, (1, 1, c.hidden_size))
         gate = self.silu(self.mm(expanded, projections[0]))
         up = self.mm(expanded, projections[1])
         outputs = self.mm(self.mul(gate, up), projections[2])
         weighted = self.mul(
-            self.cast(outputs, trt.float32),
+            outputs,
             self.reshape(probabilities, (c.num_experts_per_tok, 1, 1)),
         )
-        total = self.cast(self.reduce(weighted, trt.ReduceOperation.SUM, 0, False), trt.bfloat16)
+        total = self.reduce(weighted, trt.ReduceOperation.SUM, 0, False)
         shared = self.swiglu(value, prefix + ".shared_expert")
         shared = self.mul(
             shared, self.sigmoid(self.linear(value, prefix + ".shared_expert_gate.weight"))
@@ -366,8 +366,7 @@ class Graph:
 
 def layer_network(network, weights, config, index):
     g = Graph(network, weights)
-    # Preserve residual precision and use the unrounded normalized activation
-    # for expert selection. The expert network still consumes BF16 activations.
+    # Preserve the residual stream across both the token mixer and experts.
     value = network.add_input("hidden", trt.float32, (1, config.hidden_size))
     prefix = f"model.layers.{index}"
     normalized = g.norm(value, prefix + ".input_layernorm.weight", config.rms_norm_eps)
@@ -378,8 +377,8 @@ def layer_network(network, weights, config, index):
     )
     residual = g.add(value, mixer)
     normalized = g.norm(residual, prefix + ".post_attention_layernorm.weight", config.rms_norm_eps)
-    expert_output = g.moe(g.cast(normalized, trt.bfloat16), normalized, prefix + ".mlp", config)
-    output = g.add(residual, g.cast(expert_output, trt.float32))
+    expert_output = g.moe(normalized, prefix + ".mlp", config)
+    output = g.add(residual, expert_output)
     output.name = "hidden_out"
     network.mark_output(output)
     return g

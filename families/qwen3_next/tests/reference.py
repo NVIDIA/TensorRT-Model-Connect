@@ -71,23 +71,10 @@ class OfficialReference:
 
     @torch.inference_mode()
     def run_layer(self, index, hidden, inputs, position):
-        layer = self.layer(index)
+        layer = self.layer(index).to(hidden.dtype)
         cache = Qwen3NextDynamicCache(self.config)
         x = hidden.reshape(1, 1, -1)
         linear = self.config.layer_types[index] == "linear_attention"
-        if x.dtype == torch.float32:
-            mixer = layer.linear_attn if linear else layer.self_attn
-            mixer.float()
-            layer.input_layernorm.float()
-            layer.post_attention_layernorm.float()
-            layer.mlp.gate.float()
-
-            def bf16_input(_module, args):
-                return (args[0].bfloat16(), *args[1:])
-
-            layer.mlp.experts.register_forward_pre_hook(bf16_input)
-            layer.mlp.shared_expert.register_forward_pre_hook(bf16_input)
-            layer.mlp.shared_expert_gate.register_forward_pre_hook(bf16_input)
         cache_position = torch.tensor([position], dtype=torch.int64)
         if linear:
             history = inputs["conv_state"]

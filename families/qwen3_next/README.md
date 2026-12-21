@@ -5,11 +5,11 @@
 
 **Status: experimental native execution.**
 The complete pinned BF16 checkpoint builds and generates the expected coding
-completion through the native Task, including repeated-request replay. The
-local comparison against the FP32 oracle measured 3.46% maximum relative
-logit error, 0.99941 minimum cosine similarity, and agreement on all four
-top tokens. The premerge limits are 5% relative L2, 0.999 cosine similarity,
-and 75% top-token agreement.
+completion through the native Task, including repeated-request replay. A
+fresh local build on SM100 measured 7.26e-7 maximum relative L2 error,
+0.99999988 minimum cosine similarity, and agreement on all four top tokens
+against the FP32 oracle. The premerge limits are 5% relative L2, 0.999 cosine
+similarity, and 75% top-token agreement.
 
 This family owns `Qwen/Qwen3-Coder-Next`, revision
 `a7fbcb5c0e12d62a448eaa0e260346bf5dcc0feb`, through the
@@ -21,11 +21,11 @@ TensorRT lowers all graph operations, including routed experts, gated attention,
 and the Gated DeltaNet recurrence. The native Task owns tokenization, request
 state, sampling, and the upstream single-user chat template.
 
-The checkpoint and expert activations use BF16. The residual stream, token
-mixers, router projection, and vocabulary head use FP32. Routed experts preserve
-the upstream grouped execution's FP32 weighted sum and single BF16 output
-rounding. The runtime resolves ordered TopK ties using the reference CPU
-selection policy. If GPU selection differs, it repeats the layer with forced
+The packed routed expert weights retain their BF16 checkpoint format. The graph
+casts the selected weights to FP32 after gathering them. Routed and shared
+expert activations, the weighted expert reduction, and the residual update use
+FP32, as do the token mixers, router projection, and vocabulary head. The
+runtime resolves ordered TopK ties using the reference CPU selection policy. If GPU selection differs, it repeats the layer with forced
 expert IDs and commits the accepted forward's state.
 Bundles built before this routing contract must be rebuilt.
 
@@ -59,8 +59,8 @@ libraries but no test executables. Without `TRTMC_NATIVE_BUILD_DIR`, pytest
 uses the prebuilt test executables in `TRTMC_RUNTIME_ROOT`.
 
 The family tests use the official Transformers 5.2.0 implementation as the
-independent reference. The layer tests compare the mixed-precision DeltaNet and
-attention/MoE layers. The end-to-end test uses the FP32 oracle to compare
+independent reference. The layer tests compare the DeltaNet/MoE and gated
+attention/MoE layers against the upstream FP32 calculations. The end-to-end test uses the FP32 oracle to compare
 full-vocabulary logits under teacher forcing and verifies native Task request
 replay and tokenizer parity. The reference runs upstream decoder layers one
 at a time on CPU to bound memory, using the same full-prompt prefill and
