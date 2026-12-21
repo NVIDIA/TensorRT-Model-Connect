@@ -1,0 +1,25 @@
+{
+  "name": "unlimited-ocr-fp8",
+  "family": "unlimited_ocr",
+  "hf_id": "baidu/Unlimited-OCR",
+  "hf_revision": "17613a82366d5139300f00cf8984aef90dbfe57f",
+  "bundle": "unlimited-ocr-fp8.bundle",
+  "task": "images_text_to_text",
+  "precision": "fp32",
+  "quantization": "fp8",
+  "max_sequence_length": 4096,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "unlimited-ocr-fp8-printed",
+      "premerge": true,
+      "prompt": "document parsing.",
+      "max_new_tokens": 96,
+      "fixtures": {
+        "printed_total.png": "TOTAL AMOUNT: RM 25.80",
+        "printed_receipt.png": "2X ICED LATTE 12.50 SST 6% 0.75 CASH 20.00 CHANGE 6.75",
+        "printed_tall.png": "RM 12.50"
+      }
+    }
+  ]
+}
