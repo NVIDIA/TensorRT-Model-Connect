@@ -31,3 +31,30 @@ Against Transformers FP32 on 300 ImageNet validation images, the fp16 maps have 
 relative L2 error of 0.97% / 0.84% / 0.89% (stage2 / stage3 / stage4; largest 3.1%) and
 a cosine of at least 0.9995; no non-finite value. Most of the fp16 request is the copy
 of the FP32 maps to the host.
+
+## FP8 study (not shipped)
+
+FP8 was measured against the fp16 plan with TensorRT 11.5 and is not offered.
+Recipe tried (no official FP8 config exists for HGNet-V2): dense (one-group)
+convolutions as e4m3 with a per-output-channel weight scale and a static
+per-tensor input scale (largest input over 256 ImageNet images / 448), fp16
+Dequantize; the stem, the depthwise downsample and light-block convolutions stay
+fp16. Same request and images as in Precision:
+
+| GPU | Variant | Engine ms | Request ms | vs fp16 request | Plan MiB | Mean relative L2 stage2 / 3 / 4 | Lowest cosine stage4 |
+|---|---|---|---|---|---|---|---|
+| B200 | fp16 | 0.79 | 3.40 | 1.00x | 65.2 | 0.97% / 0.84% / 0.89% | 0.9998 |
+| B200 | FP8, all 80 dense convolutions | 0.97 | 3.09 (other job: fp16 2.88) | 0.93x | 35.6 | 27% / 23% / 28% | 0.785 |
+| B200 | FP8, stages 3 and 4 (56) | 0.94 | 3.72 | 0.91x | 38.1 | 1.3% / 8.4% / 11% | 0.984 |
+| B300 | fp16 | 0.77 | 3.82 | 1.00x | 65.3 | 1.0% / 0.85% / 0.90% | 0.9998 |
+| B300 | FP8, all 80 dense convolutions | 1.07 | 4.14 | 0.92x | 35.6 | 27% / 23% / 28% | 0.787 |
+| B300 | FP8, stages 3 and 4 (56) | 0.98 | 4.01 | 0.95x | 38.2 | 1.0% / 8.4% / 11% | 0.984 |
+
+
+Why it is not shipped: every FP8 variant is slower than the fp16 engine on both
+GPUs (the 1x1 aggregation convolutions read a concatenation of six or seven maps
+and the e4m3 kernels with 64 to 512 channels at batch 1 do not beat the fp16
+ones; FP8 of only the stage 1 and 2 convolutions or of only the aggregation
+convolutions was also slower on B200), and the feature error grows 10x to 30x
+over fp16. The network already amplifies rounding: fp16 alone gives about 1%
+relative L2. NVFP4 was not tried: TensorRT has no FP4 convolution.
