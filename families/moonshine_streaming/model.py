@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from .builders import build_decoder, build_encoder
+from .quantization import make_quant_context
 
 MAX_SAMPLES = 384000
 # fp16 (the default) runs the transformer layers in float16; fp32 runs every layer in float32.
@@ -20,11 +21,14 @@ def build(request, writer):
     precision = str(request.precision).lower()
     if precision not in _PRECISIONS:
         raise NotImplementedError(f"moonshine_streaming builds fp16 or fp32, not {precision}")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"moonshine_streaming supports quantization fp8 or none; got {request.quantization!r}"
+        )
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.dynamic_kv_cache
         or request.image_height is not None
@@ -32,7 +36,7 @@ def build(request, writer):
         or request.video_num_frames is not None
         or request.mtp_seq_len is not None
     ):
-        raise NotImplementedError("Moonshine Streaming supports one unquantized mono transcription")
+        raise NotImplementedError("Moonshine Streaming supports one mono transcription")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("moonshine_streaming does not support max_prefill_tokens")
     directory = Path(request.model_dir)
@@ -70,14 +74,17 @@ def build(request, writer):
         weights = {key: handle.get_tensor(key).float().numpy() for key in handle.keys()}
     if "proj_out.weight" not in weights and cfg["tie_word_embeddings"]:
         weights["proj_out.weight"] = weights["model.decoder.embed_tokens.weight"]
+    # fp8: the transformer projections are quantized from the original checkpoint while the
+    # graph is built, with the stored activation scales. FP8 weights are never stored.
+    quant = make_quant_context(weights, cfg, "fp8") if request.quantization == "fp8" else None
     writer.set_header(family="moonshine_streaming", task=request.task, backend=request.backend)
     writer.add_bytes(
         "encoder.plan",
-        build_encoder(weights, cfg, MAX_SAMPLES, request.verbose, precision),
+        build_encoder(weights, cfg, MAX_SAMPLES, request.verbose, precision, quant),
     )
     writer.add_bytes(
         "decoder.plan",
-        build_decoder(weights, cfg, MAX_SAMPLES, length, request.verbose, precision),
+        build_decoder(weights, cfg, MAX_SAMPLES, length, request.verbose, precision, quant),
     )
     writer.add_bytes("tokenizer.json", (directory / "tokenizer.json").read_bytes())
     generation = json.loads((directory / "generation_config.json").read_text())
