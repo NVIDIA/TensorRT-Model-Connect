@@ -12,8 +12,11 @@ from pathlib import Path
 def build(request, writer):
     if request.task != "text_to_speech":
         raise ValueError("fastspeech2_conformer supports text_to_speech")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("fastspeech2_conformer builds backend=trt with precision=fp32")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in ("fp16", "fp32"):
+        raise NotImplementedError(
+            "fastspeech2_conformer builds backend=trt with precision fp16 or fp32"
+        )
     if request.dynamic_kv_cache:
         raise NotImplementedError("fastspeech2_conformer does not support dynamic_kv_cache")
     if (
@@ -103,6 +106,12 @@ def build(request, writer):
         raise ValueError("fastspeech2_conformer vocoder checkpoint is incomplete")
     model = model.float().eval()
     vocoder = vocoder.float().eval()
+    # The acoustic model (durations) stays fp32; fp16 covers the decoder and vocoder.
+    decoder_graph = graph.DecoderGraph(model)
+    device = "cpu"
+    if precision == "fp16":
+        decoder_graph, vocoder = graph.Fp16Graph(decoder_graph), graph.Fp16Graph(vocoder)
+        device = "cuda"
     writer.set_header(family="fastspeech2_conformer", task=request.task, backend=request.backend)
     with tempfile.TemporaryDirectory(prefix="fastspeech2-conformer-") as temporary:
         root = Path(temporary)
@@ -121,13 +130,14 @@ def build(request, writer):
         writer.add_bytes(
             "decoder.plan",
             graph.export_plan(
-                graph.DecoderGraph(model),
+                decoder_graph,
                 (torch.zeros((1, 192, 384)),),
                 ("hidden",),
                 ("spectrogram",),
                 root / "decoder",
                 4096,
                 verbose=bool(request.verbose),
+                device=device,
             ),
         )
         writer.add_bytes(
@@ -140,6 +150,7 @@ def build(request, writer):
                 root / "vocoder",
                 4096,
                 verbose=bool(request.verbose),
+                device=device,
             ),
         )
     writer.add_json(

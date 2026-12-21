@@ -15,11 +15,15 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/fastspeech2-conformer-fp32.json").read_text())
+MANIFESTS = [json.loads(path.read_text()) for path in sorted((ROOT / "manifests").glob("*.json"))]
+MANIFEST = next(item for item in MANIFESTS if item["precision"] == "fp32")
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+# Waveform bounds against the PyTorch fp32 model; fp16 cases state looser ones.
+STRICT = {"max_abs_error": 0.001, "max_mean_abs_error": 0.0001, "min_snr_db": 50.0}
 
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 
 def selected(config, case_name):
+    manifest = CASES[case_name][0]
     models = {
         name.strip()
         for raw in config.getoption("--e2e-model") or []
@@ -41,7 +45,7 @@ def selected(config, case_name):
         )
     if not models and not cases:
         return os.environ.get("TRTMC_E2E") == "1"
-    return (not models or bool(models & {MANIFEST["family"], MANIFEST["name"]})) and (
+    return (not models or bool(models & {manifest["family"], manifest["name"]})) and (
         not cases or case_name in cases
     )
 
@@ -56,14 +60,18 @@ def checkpoint(tmp_path_factory):
 
     from huggingface_hub import snapshot_download
 
-    acoustic = Path(snapshot_download(
-        MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
-    ))
+    acoustic = Path(
+        snapshot_download(
+            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+        )
+    )
     if provisioned is None:
         if (acoustic / "vocoder/config.json").is_file():
             yield acoustic
             return
-        raise FileNotFoundError("FastSpeech2 E2E requires the staged companion vocoder and NLTK data")
+        raise FileNotFoundError(
+            "FastSpeech2 E2E requires the staged companion vocoder and NLTK data"
+        )
 
     import nltk
 
@@ -94,20 +102,27 @@ def checkpoint(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def bundle(checkpoint, tmp_path_factory):
-    target = tmp_path_factory.mktemp("fastspeech2_conformer") / MANIFEST["bundle"]
-    with evidence_stage("build"):
-        build(
-            BuildRequest(
-                model_dir=checkpoint,
-                output_path=target,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            )
-        )
-    return target
+def bundles(checkpoint, tmp_path_factory):
+    built = {}
+
+    def get(manifest):
+        if manifest["name"] not in built:
+            target = tmp_path_factory.mktemp("fastspeech2_conformer") / manifest["bundle"]
+            with evidence_stage("build"):
+                build(
+                    BuildRequest(
+                        model_dir=checkpoint,
+                        output_path=target,
+                        family=manifest["family"],
+                        task=manifest["task"],
+                        precision=manifest["precision"],
+                        tensor_parallel_size=manifest["tensor_parallel_size"],
+                    )
+                )
+            built[manifest["name"]] = target
+        return built[manifest["name"]]
+
+    return get
 
 
 @pytest.fixture(scope="module")
@@ -133,24 +148,25 @@ def reference(checkpoint):
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
     if not selected(request.config, case_name):
         pytest.skip("real E2E requires an explicit selection")
-    case = CASES[case_name]
+    manifest, case = CASES[case_name]
+    bounds = {name: case.get(name, value) for name, value in STRICT.items()}
     checkpoint = request.getfixturevalue("checkpoint")
-    target = request.getfixturevalue("bundle")
+    target = request.getfixturevalue("bundles")(manifest)
     tokenizer, model, vocoder = request.getfixturevalue("reference")
     source, destination = tmp_path / "input.json", tmp_path / "output.json"
     source.write_text(json.dumps({"text": case["text"]}))
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     consumer = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_fastspeech2_conformer_sdk_cpp"
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
+    record_evidence("inputs", {"manifest": manifest, "case": case})
     record_evidence(
         "checkpoint",
         {
             "model_dir": str(checkpoint),
-            "hf_id": MANIFEST["hf_id"],
-            "hf_revision": MANIFEST["hf_revision"],
-            "vocoder_hf_id": MANIFEST["vocoder_hf_id"],
-            "vocoder_hf_revision": MANIFEST["vocoder_hf_revision"],
-            "external_files": MANIFEST["external_files"],
+            "hf_id": manifest["hf_id"],
+            "hf_revision": manifest["hf_revision"],
+            "vocoder_hf_id": manifest["vocoder_hf_id"],
+            "vocoder_hf_revision": manifest["vocoder_hf_revision"],
+            "external_files": manifest["external_files"],
         },
     )
     with evidence_stage("native"):
@@ -176,7 +192,11 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         expected = vocoder(model(ids, return_dict=True).spectrogram).numpy().reshape(-1)
     record_evidence(
         "thresholds",
-        {"absolute_sample_error": 0.001, "mean_absolute_error": 0.0001, "snr_db": 50.0},
+        {
+            "absolute_sample_error": bounds["max_abs_error"],
+            "mean_absolute_error": bounds["max_mean_abs_error"],
+            "snr_db": bounds["min_snr_db"],
+        },
     )
     with evidence_stage("compare"):
         assert metadata == {"sample_rate": 22050, "channels": 1, "frames": len(expected)}
@@ -185,14 +205,14 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             and np.isfinite(actual).all()
             and np.isfinite(expected).all()
         )
-        np.testing.assert_allclose(actual, expected, atol=0.001, rtol=0)
+        np.testing.assert_allclose(actual, expected, atol=bounds["max_abs_error"], rtol=0)
         error = actual.astype(np.float64) - expected.astype(np.float64)
-        assert np.abs(error).mean() <= 0.0001
+        assert np.abs(error).mean() <= bounds["max_mean_abs_error"]
         snr = 10 * np.log10(
             max(np.square(expected.astype(np.float64)).mean(), 1e-30)
             / max(np.square(error).mean(), 1e-30)
         )
-        assert snr >= 50
+        assert snr >= bounds["min_snr_db"]
     record_evidence("native", metadata)
     record_evidence(
         "reference", {"frames": len(expected), "input_ids": ids.tolist(), "snr_db": float(snr)}
