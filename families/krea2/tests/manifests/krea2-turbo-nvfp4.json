@@ -1,0 +1,25 @@
+{
+  "name": "krea2-turbo-nvfp4",
+  "family": "krea2",
+  "hf_id": "unsloth/Krea-2-Turbo",
+  "hf_revision": "2489d0f4cb200616c0b5410f96f64d8fdc611b06",
+  "bundle": "krea2-turbo-nvfp4.bundle",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "quantization": "nvfp4",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "testcases": [
+    {
+      "name": "krea2-turbo-nvfp4-1024",
+      "premerge": true,
+      "prompt": "A portrait of a young man with curly hair and round glasses, studio light",
+      "height": 1024,
+      "width": 1024,
+      "seed": 7010,
+      "num_steps": 8,
+      "minimum_psnr_db": 22,
+      "maximum_mean_absolute_error": 0.035
+    }
+  ]
+}

@@ -17,8 +17,9 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/krea2-turbo-bf16.json").read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = [json.loads(path.read_text(encoding="utf-8")) for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
+assert len(CASES) == sum(len(manifest["testcases"]) for manifest in MANIFESTS)
 FILES = [
     "model_index.json", "scheduler/scheduler_config.json", "tokenizer/tokenizer.json",
     "tokenizer/tokenizer_config.json", "tokenizer/chat_template.jinja", "text_encoder/config.json",
@@ -29,7 +30,7 @@ FILES = [
 ]
 
 
-def _select(config, case):
+def _select(config, manifest, case):
     def options(name):
         return {item.strip() for option in config.getoption(name, default=[]) or ()
                 for item in option.split(",") if item.strip()}
@@ -39,7 +40,7 @@ def _select(config, case):
     if file := config.getoption("--e2e-models-file", default=None):
         models.update(line.strip() for line in Path(file).read_text(encoding="utf-8").splitlines()
                       if line.strip() and not line.lstrip().startswith("#"))
-    if models and not models.intersection((MANIFEST["family"], MANIFEST["name"], MANIFEST["hf_id"], case)):
+    if models and not models.intersection((manifest["family"], manifest["name"], manifest["hf_id"], case)):
         pytest.skip("Krea 2 is outside the requested model selection")
     if cases and case not in cases:
         pytest.skip("Krea 2 is outside the requested case selection")
@@ -52,21 +53,21 @@ def _select(config, case):
 @pytest.mark.e2e
 @pytest.mark.parametrize("case_name", sorted(CASES))
 def test_checkpoint_e2e(request, tmp_path, case_name):
-    _select(request.config, case_name)
+    manifest, case = CASES[case_name]
+    _select(request.config, manifest, case_name)
     from huggingface_hub import constants, snapshot_download
 
-    case = CASES[case_name]
     path = Path(
         snapshot_download(
-            MANIFEST["hf_id"],
-            revision=MANIFEST["hf_revision"],
+            manifest["hf_id"],
+            revision=manifest["hf_revision"],
             allow_patterns=FILES,
             local_files_only=constants.HF_HUB_OFFLINE,
         )
     )
-    assert path.name == MANIFEST["hf_revision"]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case, "seed": case["seed"]})
-    record_evidence("checkpoint", {"revision": path.name, "hf_id": MANIFEST["hf_id"]})
+    assert path.name == manifest["hf_revision"]
+    record_evidence("inputs", {"manifest": manifest, "case": case, "seed": case["seed"]})
+    record_evidence("checkpoint", {"revision": path.name, "hf_id": manifest["hf_id"]})
     record_evidence("thresholds", {key: case[key] for key in ("minimum_psnr_db", "maximum_mean_absolute_error")})
     case_file = tmp_path / "case.json"
     case_file.write_text(json.dumps(case), encoding="utf-8")
@@ -74,12 +75,13 @@ def test_checkpoint_e2e(request, tmp_path, case_name):
     with evidence_stage("reference"):
         subprocess.run(reference, check=True, timeout=1200)
     initial = tmp_path / "initial.f32"
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     record_evidence("reference", {"image": tmp_path / "reference.png", "initial_latents": initial})
     with evidence_stage("build"):
-        build(BuildRequest(path, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"],
-                           tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-                           max_sequence_length=MANIFEST["max_sequence_length"]))
+        build(BuildRequest(path, bundle, manifest["family"], manifest["task"], manifest["precision"],
+                           tensor_parallel_size=manifest["tensor_parallel_size"],
+                           max_sequence_length=manifest["max_sequence_length"],
+                           quantization=manifest.get("quantization")))
     image = tmp_path / "native.png"
     native = [os.environ["TRTMC_BINARY"], "generate-image", str(bundle), "--runtime-root",
               os.environ["TRTMC_RUNTIME_ROOT"], "--prompt", case["prompt"],
