@@ -84,6 +84,7 @@ def _encoder_layer(graph, hidden, module, index, positions, visible):
 def _splice_cache(graph, module, capacity, position, index, role, current):
     graph.output(current, f"present_{role}_{index}")
     old = graph.network.add_input(f"cache_{role}_{index}", trt.float32, (capacity, module.kv_width))
+    old = graph.cast(old, graph.work)
     slots = graph.constant(np.arange(capacity, dtype=np.int32)[:, None], np.int32)
     same = graph.binary(slots, graph.reshape(position, (1, 1)), EW.EQUAL)
     return graph.network.add_select(same, current, old).get_output(0)
@@ -92,6 +93,7 @@ def _splice_cache(graph, module, capacity, position, index, role, current):
 def _cross_attention(graph, module, prefix, index, slots, hidden, visible):
     key = graph.network.add_input(f"cross_k_{index}", trt.float32, (slots, module.kv_width))
     value = graph.network.add_input(f"cross_v_{index}", trt.float32, (slots, module.kv_width))
+    key, value = graph.cast(key, graph.work), graph.cast(value, graph.work)
     query = graph.linear(hidden, f"{prefix}.q_proj")
     context = graph.attention(module, query, key, value, visible)
     return graph.linear(context, f"{prefix}.o_proj")
@@ -159,13 +161,13 @@ def _decoder(graph, config):
             source,
         )
     hidden = graph.rms_norm(hidden, "model.decoder.norm", module.epsilon)
-    logits = graph.matmul(hidden, table, transpose=True)
+    logits = graph.cast(graph.matmul(hidden, table, transpose=True), trt.float32)
     graph.output(graph.softcap(logits, config.logit_cap), "logits")
 
 
-def write_engine(writer, section, config, weights, *, verbose, encoder):
+def write_engine(writer, section, config, weights, *, verbose, encoder, precision="fp32"):
     logger, builder, network, options = network_builder(verbose)
-    graph = Graph(network, weights)
+    graph = Graph(network, weights, precision)
     make_graph = _encoder if encoder else _decoder
     make_graph(graph, config)
     plan = builder.build_serialized_network(network, options)

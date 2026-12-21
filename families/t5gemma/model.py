@@ -11,8 +11,8 @@ from .weights import open_weights
 def build(request, writer):
     if request.task != "conditional_text_generation" or request.backend != "trt":
         raise ValueError("T5Gemma requires conditional_text_generation and the trt backend")
-    if request.precision != "fp32":
-        raise ValueError("T5Gemma supports FP32 only")
+    if request.precision not in ("bf16", "fp32"):
+        raise ValueError("T5Gemma supports bf16 and fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("t5gemma does not support dynamic_kv_cache")
     if (
@@ -45,8 +45,16 @@ def build(request, writer):
 
     writer.set_header(family="t5gemma", task=request.task, backend=request.backend)
     with open_weights(directory, cfg, framework="pt") as weights:
-        write_engine(writer, "encoder.plan", cfg, weights, verbose=request.verbose, encoder=True)
-        write_engine(writer, "engine.plan", cfg, weights, verbose=request.verbose, encoder=False)
+        for section, encoder in (("encoder.plan", True), ("engine.plan", False)):
+            write_engine(
+                writer,
+                section,
+                cfg,
+                weights,
+                verbose=request.verbose,
+                encoder=encoder,
+                precision=request.precision,
+            )
     writer.add_json(
         "runtime.json",
         {
