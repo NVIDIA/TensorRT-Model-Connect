@@ -25,10 +25,12 @@ Five strongly typed TensorRT engines execute without Python inference:
 | `video_decode.plan` | Packed normalized video latents | RGB frames in CTHW `[0,1]` |
 | `audio_decode.plan` | Packed normalized audio latents | Stereo PCM in channel-major layout |
 
-Public floating engine bindings are FP32. Text, connectors and denoiser weights
-and hidden activations are BF16, with explicit FP32 normalization, attention
-probability arithmetic and fused activation interiors where the original
-operators require them. The codecs
+Public floating engine bindings are FP32. Text, connector and denoiser
+parameters and hidden activations use BF16. Text and connector projections sum
+short FP32 partial dot products and apply any bias before rounding to BF16.
+TensorRT may store the promoted weights in these plans. Normalization,
+attention probability arithmetic and fused activation interiors use FP32 where
+the original operators require it. The codecs
 load their original parameters and latent statistics directly in FP32. As in
 the official pipeline, denormalized video latents round through BF16 before
 the FP32 video decoder. Audio has no equivalent intermediate BF16 rounding.

@@ -53,6 +53,38 @@ class ExportProjectedGELU(nn.Module):
         )
 
 
+class ConditioningLinear(nn.Module):
+    """Accumulate short partial dot products in FP32 before rounding to BF16."""
+
+    def __init__(self, linear):
+        super().__init__()
+        self.weight = linear.weight
+        self.bias = linear.bias
+        self.in_features = linear.in_features
+        self.out_features = linear.out_features
+
+    def forward(self, x):
+        rows = x.reshape(-1, self.in_features).float()
+        weight = self.weight.float()
+        block_width = 256
+        if self.in_features <= block_width:
+            bias = self.bias.float() if self.bias is not None else None
+            result = nn.functional.linear(rows, weight, bias)
+        else:
+            padding = -self.in_features % block_width
+            if padding:
+                rows = nn.functional.pad(rows, (0, padding))
+                weight = nn.functional.pad(weight, (0, padding))
+            blocks = (self.in_features + padding) // block_width
+            partials = rows.reshape(-1, blocks, block_width).permute(1, 0, 2) @ weight.reshape(
+                self.out_features, blocks, block_width
+            ).permute(1, 2, 0)
+            result = partials.sum(0)
+            if self.bias is not None:
+                result = result + self.bias.float()
+        return result.to(x.dtype).reshape(*x.shape[:-1], self.out_features)
+
+
 class FixedRoPE(nn.Module):
     """Evaluate static position geometry in its original precision at build time."""
 
@@ -211,10 +243,19 @@ def prepare_export(module):
     return module.eval()
 
 
+def prepare_conditioning_export(module):
+    module = prepare_export(module)
+    for parent in list(module.modules()):
+        for name, child in list(parent.named_children()):
+            if isinstance(child, nn.Linear) and child.weight.dtype == torch.bfloat16:
+                setattr(parent, name, ConditioningLinear(child))
+    return module
+
+
 class TextGraph(nn.Module):
     def __init__(self, model):
         super().__init__()
-        self.model = prepare_export(model)
+        self.model = prepare_conditioning_export(model)
 
     def forward(self, input_ids, attention_mask):
         positions = torch.arange(input_ids.shape[-1], device=input_ids.device)
@@ -252,7 +293,7 @@ class TextGraph(nn.Module):
 class ConnectorsGraph(nn.Module):
     def __init__(self, model, length, batch_size=1):
         super().__init__()
-        self.model = prepare_export(model)
+        self.model = prepare_conditioning_export(model)
         self.length = length
         for branch in (model.video_connector, model.audio_connector):
             branch.rope = FixedRoPE(branch.rope(batch_size, length, device=torch.device("cpu")))

@@ -6,7 +6,23 @@ import torch
 from diffusers.models.transformers.transformer_ltx2 import LTX2AdaLayerNormSingle
 from onnx import TensorProto, helper
 
-from families.ltx2.export import FixedTimestepEmbedding, preserve_bf16_elementwise_rounding
+from families.ltx2.export import (
+    ConditioningLinear,
+    FixedTimestepEmbedding,
+    preserve_bf16_elementwise_rounding,
+)
+
+
+def test_conditioning_projection_rounds_after_accumulating_partial_products():
+    generator = torch.Generator().manual_seed(42)
+    x = torch.randint(-32, 33, (2, 3, 513), generator=generator).bfloat16()
+    layer = torch.nn.Linear(513, 7, dtype=torch.bfloat16)
+    with torch.no_grad():
+        layer.weight.copy_(torch.randint(-32, 33, layer.weight.shape, generator=generator))
+        layer.bias.copy_(torch.arange(1, 8) / 4)
+        expected = torch.nn.functional.linear(x.double(), layer.weight.double(), layer.bias.double())
+        actual = ConditioningLinear(layer)(x)
+    torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
 
 
 def test_fixed_timestep_embedding_preserves_bf16_conditioning():
