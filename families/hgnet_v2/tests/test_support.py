@@ -15,7 +15,7 @@ def test_resolves_standalone_hgnet_backbone():
     assert family == "hgnet_v2"
     assert support.tasks == ("image_to_spatial_features",)
     assert support.default_task == "image_to_spatial_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_does_not_claim_classification():

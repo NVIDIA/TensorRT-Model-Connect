@@ -15,17 +15,20 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/hgnet-v2-b4-fp32.json").read_text(encoding="utf-8"))
-CASE = MANIFEST["testcases"][0]["name"]
-ALIASES = {CASE, MANIFEST["name"], MANIFEST["family"]}
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 HEIGHT = WIDTH = 640
 SOURCE_HEIGHT, SOURCE_WIDTH = 743, 517
 STRIDES = (8, 16, 32)
 CHANNELS = (512, 1024, 2048)
-# One asymmetric RGB image, three stages, two healthy builds on GB300 with
-# TensorRT 11.5.0.63: max abs 0.001519 and max relative L2 6.36e-6.
+# FP32 bounds. One asymmetric RGB image, three stages, two healthy builds on
+# GB300 with TensorRT 11.5.0.63: max abs 0.001519 and max relative L2 6.36e-6.
 # Nearest instead of bilinear gave at least 6.27 abs / 0.125 rel L2. A batch
 # normalization epsilon of 1e-4 gave at least 0.497 abs / 0.021 rel L2.
+# A manifest testcase may set its own "max_abs_error" and "max_relative_l2".
 MAX_ABS = 0.006
 MAX_REL_L2 = 3e-5
 
@@ -51,17 +54,23 @@ def pytest_generate_tests(metafunc):
             if line and not line.startswith("#")
         )
     cases = selected("--e2e-testcase")
-    if unknown := {case for case in cases if case.startswith("hgnet-v2-")} - {CASE}:
+    if unknown := {case for case in cases if case.startswith("hgnet-v2-")} - set(CASES):
         raise pytest.UsageError(f"Unknown HGNetV2 testcase: {', '.join(sorted(unknown))}")
-    matches = (not models or bool(models & ALIASES)) and (not cases or CASE in cases)
-    if not matches and (models & ALIASES or CASE in cases):
+    params = []
+    owned = False
+    for name, (manifest, _case) in CASES.items():
+        aliases = {name, manifest["name"], manifest["family"]}
+        owned |= bool(models & aliases) or name in cases
+        matches = (not models or bool(models & aliases)) and (not cases or name in cases)
+        marks = (
+            ()
+            if matches and (models or cases)
+            else pytest.mark.skip(reason="select HGNetV2 E2E explicitly")
+        )
+        params.append(pytest.param(name, marks=marks))
+    if owned and all(param.marks for param in params):
         raise pytest.UsageError("The HGNetV2 selectors matched no E2E case")
-    marks = (
-        ()
-        if matches and (models or cases)
-        else pytest.mark.skip(reason="select HGNetV2 E2E explicitly")
-    )
-    metafunc.parametrize("case_name", [pytest.param(CASE, marks=marks)])
+    metafunc.parametrize("case_name", params)
 
 
 def reference_features(root, image_path):
@@ -97,14 +106,16 @@ def save_preview(path, array, low, high):
 
 
 @pytest.mark.gpu
-@covers_variant(precision="fp32")
+@covers_variant(precision="fp16")
 def test_e2e(case_name, tmp_path):
     from huggingface_hub import snapshot_download
 
-    assert case_name == CASE
+    manifest, case = CASES[case_name]
+    max_abs = case.get("max_abs_error", MAX_ABS)
+    max_rel_l2 = case.get("max_relative_l2", MAX_REL_L2)
     root = Path(
         snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
     image_path = tmp_path / "asymmetric-shapes.png"
@@ -115,20 +126,20 @@ def test_e2e(case_name, tmp_path):
     draw.polygon(((128, 363), (32, 679), (373, 608)), fill=(34, 152, 82))
     image.save(image_path)
     record_evidence("inputs", {"image": image_path})
-    record_evidence("manifest", MANIFEST)
+    record_evidence("manifest", manifest)
 
     with evidence_stage("reference"):
         reference = reference_features(root, image_path)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 model_dir=root,
                 output_path=bundle,
-                family=MANIFEST["family"],
-                task=MANIFEST["task"],
-                precision=MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                family=manifest["family"],
+                task=manifest["task"],
+                precision=manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
                 image_height=HEIGHT,
                 image_width=WIDTH,
             )
@@ -141,7 +152,7 @@ def test_e2e(case_name, tmp_path):
             "--runtime-root",
             os.environ["TRTMC_RUNTIME_ROOT"],
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             "--image",
             str(image_path),
         ]
@@ -149,7 +160,7 @@ def test_e2e(case_name, tmp_path):
         run = subprocess.run(command, capture_output=True, text=True, timeout=180, check=True)
         native = json.loads(run.stdout)
 
-    assert native["task"] == MANIFEST["task"]
+    assert native["task"] == manifest["task"]
     assert (native["processed_image_height"], native["processed_image_width"]) == (HEIGHT, WIDTH)
     transform = native["source_to_processed"]
     assert transform["scale_x"] == pytest.approx(WIDTH / SOURCE_WIDTH)
@@ -190,8 +201,8 @@ def test_e2e(case_name, tmp_path):
                     "passed": value <= maximum,
                 }
                 for metric, label, value, maximum in (
-                    ("max_abs_error", "Maximum absolute error", abs_error, MAX_ABS),
-                    ("relative_l2", "Relative L2", rel_l2, MAX_REL_L2),
+                    ("max_abs_error", "Maximum absolute error", abs_error, max_abs),
+                    ("relative_l2", "Relative L2", rel_l2, max_rel_l2),
                 )
             ]
             record_evidence(
@@ -205,8 +216,8 @@ def test_e2e(case_name, tmp_path):
                     "checks": checks,
                 },
             )
-            assert abs_error <= MAX_ABS, (name, abs_error)
-            assert rel_l2 <= MAX_REL_L2, (name, rel_l2)
+            assert abs_error <= max_abs, (name, abs_error)
+            assert rel_l2 <= max_rel_l2, (name, rel_l2)
 
             native_energy = np.mean(np.abs(actual), axis=0)
             reference_energy = np.mean(np.abs(expected), axis=0)
