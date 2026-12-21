@@ -46,7 +46,9 @@ def _norm(network, tensor, weights, prefix):
 
 def _attention(network, query, key, value, weights, prefix):
     query = _linear(network, query, weights, f"{prefix}.q_proj")
-    query = g.mul(network, query, g.scalar_like(network, (HIDDEN_SIZE // DECODER_HEADS) ** -0.5, 3))
+    query = g.mul(
+        network, query, g.scalar_like(network, (HIDDEN_SIZE // DECODER_HEADS) ** -0.5, query)
+    )
     query = g.split_heads(network, query, DECODER_HEADS)
     key = g.split_heads(network, _linear(network, key, weights, f"{prefix}.k_proj"), DECODER_HEADS)
     value = g.split_heads(
@@ -66,9 +68,13 @@ def _decode(network, image, weights):
         weights[f"{PREFIX}.input_projection.bias"],
     )
     memory = g.tokens_from_nchw(network, image)
-    positioned_memory = g.add(network, memory, g.constant(network, sine_position(height, width)))
-    query_position = g.constant(network, weights[f"{PREFIX}.queries_embedder.weight"][None])
-    hidden = g.constant(network, np.zeros((1, QUERIES, HIDDEN_SIZE), dtype=np.float32))
+    positioned_memory = g.add(
+        network, memory, g.constant_like(network, sine_position(height, width), memory)
+    )
+    query_position = g.constant_like(
+        network, weights[f"{PREFIX}.queries_embedder.weight"][None], memory
+    )
+    hidden = g.constant_like(network, np.zeros((1, QUERIES, HIDDEN_SIZE)), memory)
     for index in range(DECODER_LAYERS):
         prefix = f"{PREFIX}.decoder.layers.{index}"
         posed = g.add(network, hidden, query_position)

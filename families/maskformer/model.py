@@ -1,30 +1,37 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build an FP32 TensorRT bundle for MaskFormer semantic segmentation."""
+"""Build a float16 or float32 TensorRT bundle for MaskFormer semantic segmentation."""
 
 from pathlib import Path
 
 import tensorrt as trt
 
 from . import config, weights
+from . import graph as g
 from .pixel_decoder import build_mask_features
 from .swin import build_backbone
 from .transformer_decoder import build_semantic_scores
 
 _TASK = "image_to_semantic_segmentation"
+_WORK_TYPES = {"fp16": trt.float16, "fp32": trt.float32}
 
 
-def _engine(weight_map, profile: config.MaskFormerConfig, *, verbose: bool) -> bytes:
+def _engine(
+    weight_map, profile: config.MaskFormerConfig, *, precision: str, verbose: bool
+) -> bytes:
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     pixels = network.add_input(
         "pixel_values", trt.float32, (1, 3, profile.image_height, profile.image_width)
     )
-    pyramid = build_backbone(network, pixels, weight_map, profile)
+    # The engine I/O stays float32; the graph runs in the work type.
+    work = g.cast(network, pixels, _WORK_TYPES[precision])
+    pyramid = build_backbone(network, work, weight_map, profile)
     masks = build_mask_features(network, pyramid, weight_map)
     scores = build_semantic_scores(network, pyramid[-1], masks, weight_map)
+    scores = g.cast(network, scores, trt.float32)
     scores.name = "semantic_scores"
     network.mark_output(scores)
     options = builder.create_builder_config()
@@ -41,8 +48,9 @@ def build(request, writer) -> None:
 
     if request.task != _TASK or request.backend != "trt":
         raise ValueError(f"MaskFormer requires task={_TASK} and backend=trt")
-    if str(request.precision).lower() != "fp32":
-        raise ValueError("MaskFormer supports FP32 precision")
+    precision = str(request.precision).lower()
+    if precision not in _WORK_TYPES:
+        raise ValueError("MaskFormer supports FP16 and FP32 precision")
     if request.quantization not in (None, "none") or request.fp32_layers:
         raise ValueError("MaskFormer does not support quantization or mixed precision")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
@@ -65,7 +73,9 @@ def build(request, writer) -> None:
         raise ValueError("MaskFormer only accepts image inference options")
     model_dir = Path(request.model_dir)
     profile = config.load(model_dir, request.image_height, request.image_width)
-    engine = _engine(weights.load(model_dir), profile, verbose=bool(request.verbose))
+    engine = _engine(
+        weights.load(model_dir), profile, precision=precision, verbose=bool(request.verbose)
+    )
     writer.set_header(family="maskformer", task=request.task, backend=request.backend)
     writer.add_bytes("engine.plan", engine)
     writer.add_json(

@@ -3,8 +3,8 @@
 
 """TensorRT graph vocabulary owned by the MaskFormer family.
 
-The network is strongly typed and every activation is float32; shapes are static, so every helper works on
-concrete dimensions.
+The network is strongly typed. Activations run in the build's work type (float16 or float32) and every weight or
+constant takes the type of the activation it meets; shapes are static, so every helper works on concrete dimensions.
 """
 
 from __future__ import annotations
@@ -23,14 +23,39 @@ def shape(tensor) -> tuple[int, ...]:
     return tuple(int(value) for value in tensor.shape)
 
 
+_NUMPY_TYPES = {trt.float32: np.float32, trt.float16: np.float16}
+
+
+def numpy_type(tensor):
+    """The numpy type of a float32 or float16 activation."""
+
+    if tensor.dtype not in _NUMPY_TYPES:
+        raise ValueError(f"MaskFormer activations are float32 or float16, got {tensor.dtype}")
+    return _NUMPY_TYPES[tensor.dtype]
+
+
 def constant(network, values, dtype=np.float32):
     array = np.ascontiguousarray(np.asarray(values, dtype=dtype))
     layer = _check(network.add_constant(array.shape, trt.Weights(array)), "constant")
     return layer.get_output(0)
 
 
-def scalar_like(network, value: float, rank: int):
-    return constant(network, np.full((1,) * rank, value, dtype=np.float32))
+def constant_like(network, values, tensor):
+    """A constant in the type of ``tensor``, the activation it is combined with."""
+
+    return constant(network, values, numpy_type(tensor))
+
+
+def scalar_like(network, value: float, tensor):
+    """A broadcastable scalar with the rank and type of ``tensor``."""
+
+    return constant_like(network, np.full((1,) * len(shape(tensor)), value), tensor)
+
+
+def cast(network, tensor, dtype):
+    if tensor.dtype == dtype:
+        return tensor
+    return _check(network.add_cast(tensor, dtype), "cast").get_output(0)
 
 
 def elementwise(network, left, right, operation):
@@ -70,11 +95,10 @@ def sigmoid(network, tensor):
 def gelu(network, tensor):
     """Exact GELU, as torch writes it: 0.5 * x * (1 + erf(x / sqrt(2)))."""
 
-    rank = len(shape(tensor))
-    scaled = mul(network, tensor, scalar_like(network, float(1.0 / np.sqrt(2.0)), rank))
+    scaled = mul(network, tensor, scalar_like(network, float(1.0 / np.sqrt(2.0)), tensor))
     error = _check(network.add_unary(scaled, trt.UnaryOperation.ERF), "GELU erf").get_output(0)
-    shifted = add(network, error, scalar_like(network, 1.0, rank))
-    half = mul(network, tensor, scalar_like(network, 0.5, rank))
+    shifted = add(network, error, scalar_like(network, 1.0, error))
+    half = mul(network, tensor, scalar_like(network, 0.5, tensor))
     return mul(network, half, shifted)
 
 
@@ -140,32 +164,40 @@ def linear(network, tensor, weight, bias=None):
             f"linear input width {shape(tensor)[-1]} does not match weight {matrix.shape}"
         )
     output = matmul(
-        network, tensor, constant(network, matrix.reshape((1,) * (rank - 2) + matrix.shape))
+        network,
+        tensor,
+        constant_like(network, matrix.reshape((1,) * (rank - 2) + matrix.shape), tensor),
     )
     if bias is None:
         return output
     return add(
         network,
         output,
-        constant(network, np.asarray(bias, dtype=np.float32).reshape((1,) * (rank - 1) + (-1,))),
+        constant_like(network, np.asarray(bias).reshape((1,) * (rank - 1) + (-1,)), tensor),
     )
 
 
 def layer_norm(network, tensor, gamma, beta, eps: float):
-    """torch.nn.LayerNorm over the last axis."""
+    """torch.nn.LayerNorm over the last axis (TensorRT computes the statistics in float32)."""
 
     rank = len(shape(tensor))
     dims = (1,) * (rank - 1) + (shape(tensor)[-1],)
-    scale = constant(network, np.asarray(gamma, dtype=np.float32).reshape(dims))
-    bias = constant(network, np.asarray(beta, dtype=np.float32).reshape(dims))
+    scale = constant_like(network, np.asarray(gamma).reshape(dims), tensor)
+    bias = constant_like(network, np.asarray(beta).reshape(dims), tensor)
     layer = _check(network.add_normalization_v2(tensor, scale, bias, 1 << (rank - 1)), "layer norm")
     layer.epsilon = float(eps)
     return layer.get_output(0)
 
 
 def group_norm(network, tensor, gamma, beta, groups: int, eps: float):
-    """torch.nn.GroupNorm on an NCHW tensor: statistics per group, affine per channel."""
+    """torch.nn.GroupNorm on an NCHW tensor: statistics per group, affine per channel.
 
+    The statistics and the affine step run in float32 and the result returns to the input type: a float16 sum of
+    squares over a stride-4 map would overflow.
+    """
+
+    work = tensor.dtype
+    tensor = cast(network, tensor, trt.float32)
     batch, channels, height, width = shape(tensor)
     grouped = reshape(network, tensor, (batch, groups, (channels // groups) * height * width))
     axis = 1 << 2
@@ -179,18 +211,19 @@ def group_norm(network, tensor, gamma, beta, groups: int, eps: float):
     ).get_output(0)
     deviation = _check(
         network.add_unary(
-            add(network, variance, scalar_like(network, eps, 3)), trt.UnaryOperation.SQRT
+            add(network, variance, scalar_like(network, eps, variance)), trt.UnaryOperation.SQRT
         ),
         "group deviation",
     ).get_output(0)
     normed = reshape(network, div(network, centred, deviation), (batch, channels, height, width))
     scale = constant(network, np.asarray(gamma, dtype=np.float32).reshape(1, channels, 1, 1))
     bias = constant(network, np.asarray(beta, dtype=np.float32).reshape(1, channels, 1, 1))
-    return add(network, mul(network, normed, scale), bias)
+    return cast(network, add(network, mul(network, normed, scale), bias), work)
 
 
 def conv2d(network, tensor, weight, bias=None, *, stride=1, padding=0):
-    weight = np.ascontiguousarray(np.asarray(weight, dtype=np.float32))
+    dtype = numpy_type(tensor)
+    weight = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
     out_channels, _, kernel_h, kernel_w = weight.shape
     layer = _check(
         network.add_convolution_nd(
@@ -198,7 +231,7 @@ def conv2d(network, tensor, weight, bias=None, *, stride=1, padding=0):
             int(out_channels),
             (int(kernel_h), int(kernel_w)),
             trt.Weights(weight),
-            trt.Weights(np.ascontiguousarray(np.asarray(bias, dtype=np.float32)))
+            trt.Weights(np.ascontiguousarray(np.asarray(bias, dtype=dtype)))
             if bias is not None
             else trt.Weights(),
         ),
