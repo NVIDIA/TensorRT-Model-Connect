@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 TensorRT operations for the T5Gemma equations."""
+"""Strongly typed TensorRT operations for the T5Gemma equations (FP32 or BF16 work tensors)."""
 
 import numpy as np
 import tensorrt as trt
@@ -12,21 +12,45 @@ from .geometry import rotary_tables
 EW = trt.ElementWiseOperation
 MM = trt.MatrixOperation
 
+# Graph precision -> TensorRT type of the work tensors.
+WORK_TYPES = {"fp32": trt.float32, "bf16": trt.bfloat16}
+
 
 class Graph:
-    def __init__(self, network, weights):
+    """Graph helpers. Floating-point constants use the work type of ``precision``; the RMS-norm
+    statistics, the Softmax, the final logit soft-cap and the engine inputs and outputs stay
+    FP32."""
+
+    def __init__(self, network, weights, precision="fp32"):
         self.network = network
         self.weights = weights
         # TensorRT borrows NumPy constant buffers until serialization returns.
         self.constants = []
+        self.work = WORK_TYPES[precision]
 
     def constant(self, value, dtype=np.float32):
+        """A constant; FP32 values become work-type constants unless ``dtype`` is ``None``
+        (always FP32)."""
+        if dtype is None:
+            dtype = np.float32
+        elif dtype is np.float32 and self.work == trt.bfloat16:
+            import ml_dtypes
+
+            array = np.ascontiguousarray(value, dtype=ml_dtypes.bfloat16)
+            self.constants.append(array)
+            weights = trt.Weights(trt.bfloat16, array.ctypes.data, array.size)
+            return self.network.add_constant(array.shape, weights).get_output(0)
         array = np.ascontiguousarray(value, dtype=dtype)
         self.constants.append(array)
         return self.network.add_constant(array.shape, array).get_output(0)
 
     def scalar(self, value, rank=2, dtype=np.float32):
         return self.constant(np.full((1,) * rank, value, dtype=dtype), dtype=dtype)
+
+    def cast(self, value, dtype):
+        if value.dtype == dtype:
+            return value
+        return self.network.add_cast(value, dtype).get_output(0)
 
     def binary(self, left, right, op):
         return self.network.add_elementwise(left, right, op).get_output(0)
@@ -60,6 +84,7 @@ class Graph:
         return self.matmul(value, self.constant(self.weight(f"{stem}.weight")), transpose=True)
 
     def output(self, value, name):
+        value = self.cast(value, trt.float32)
         value.name = name
         self.network.mark_output(value)
 
@@ -70,18 +95,21 @@ class Graph:
         if cap is None:
             return value
         rank = len(value.shape)
-        divisor = self.scalar(cap, rank)
+        dtype = np.float32 if value.dtype == self.work else None
+        divisor = self.scalar(cap, rank, dtype)
         scaled = self.binary(value, divisor, EW.DIV)
         return self.multiply(self.tanh(scaled), divisor)
 
     def rms_norm(self, value, prefix, epsilon):
+        # Statistics and the (1 + weight) product in FP32, as in the reference.
+        value = self.cast(value, trt.float32)
         square = self.multiply(value, value)
         mean = self.network.add_reduce(square, trt.ReduceOperation.AVG, 1 << 1, True).get_output(0)
-        variance = self.add(mean, self.scalar(epsilon))
+        variance = self.add(mean, self.scalar(epsilon, dtype=None))
         root = self.network.add_unary(variance, trt.UnaryOperation.SQRT).get_output(0)
         unit = self.binary(value, root, EW.DIV)
-        weight = self.constant(1.0 + self.weight(f"{prefix}.weight")[None, :])
-        return self.multiply(unit, weight)
+        weight = self.constant(1.0 + self.weight(f"{prefix}.weight")[None, :], None)
+        return self.cast(self.multiply(unit, weight), self.work)
 
     def gelu(self, value):
         cubic_factor = self.multiply(self.multiply(value, self.scalar(0.044715)), value)
@@ -127,13 +155,13 @@ class Graph:
         scores = self.multiply(
             self.matmul(query, key, transpose=True), self.scalar(module.scale, 4)
         )
-        scores = self.softcap(scores, module.attention_cap)
+        scores = self.cast(self.softcap(scores, module.attention_cap), trt.float32)
         scores = self.network.add_select(
-            visible, scores, self.scalar(np.finfo(np.float32).min, 4)
+            visible, scores, self.scalar(np.finfo(np.float32).min, 4, None)
         ).get_output(0)
         softmax = self.network.add_softmax(scores)
         softmax.axes = 1 << 3
-        context = self.matmul(softmax.get_output(0), value)
+        context = self.matmul(self.cast(softmax.get_output(0), self.work), value)
         return self.reshape(
             context, (query_len, module.heads * module.head_dim), before=(2, 0, 1, 3)
         )

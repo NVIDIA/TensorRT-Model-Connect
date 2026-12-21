@@ -17,7 +17,7 @@ def test_conditional_generation_checkpoint():
     assert support is not None
     assert support.tasks == ("conditional_text_generation",)
     assert support.default_task == "conditional_text_generation"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
 
 
 @pytest.mark.parametrize(
