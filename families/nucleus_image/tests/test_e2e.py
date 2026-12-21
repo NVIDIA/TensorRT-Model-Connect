@@ -181,11 +181,11 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         expected = np.load(reference_path, allow_pickle=False)
     thresholds = {"absolute_pixel_error": 0.002, "mean_absolute_error": 0.001, "psnr_db": 45.0}
     if case_name == "nucleus-image-cup-replay":
-        # FP32 rounding near expert-choice TopK cutoffs can change routing
-        # during guided replay. In the official B300 pipeline, moving the
-        # first-step latents by one ULP produced up to 0.1784 pixel error.
-        # The native B300 replay measured 0.2912 max error, 0.01184 MAE, and
-        # 34.52 dB PSNR. Allow margin on each image metric for this replay.
+        # Rounding near expert-choice TopK cutoffs can change the guided replay.
+        # On B300, a one-ULP FP32 perturbation of the reference latents after
+        # the first Euler update changed decoded RGB values by up to 0.1784.
+        # Compared with the unperturbed reference, native replay measured a
+        # maximum absolute error of 0.2912, an MAE of 0.01184, and 34.52 dB PSNR.
         thresholds = {"absolute_pixel_error": 0.32, "mean_absolute_error": 0.013, "psnr_db": 33.0}
     record_evidence("thresholds", thresholds)
     with evidence_stage("compare"):
