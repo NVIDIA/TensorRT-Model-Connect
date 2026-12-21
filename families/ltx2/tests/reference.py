@@ -9,6 +9,7 @@ family's documented NumPy MT19937 seed convention makes the workload replayable.
 """
 
 import argparse
+import os
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -24,6 +25,13 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 def run(args):
     if diffusers.__version__ != "0.37.0":
         raise RuntimeError("LTX-2 reference requires the pinned diffusers==0.37.0")
+    # Use CUDA for the BF16 model so host-specific CPU kernels do not change
+    # the denoising trajectory. Configure cuBLAS before it creates a handle.
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+    torch.use_deterministic_algorithms(True)
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    torch.backends.cudnn.allow_tf32 = False
     torch.set_num_threads(8)
     torch.manual_seed(args.seed)
     root = args.model_dir
@@ -53,6 +61,8 @@ def run(args):
         text_encoder=text_encoder,
         local_files_only=True,
     )
+    # Keep model components on the host until the official pipeline uses them.
+    pipeline.enable_model_cpu_offload(device="cuda")
     pipeline.text_encoder.eval()
     pipeline.transformer.eval()
     pipeline.connectors.eval()
@@ -125,9 +135,8 @@ def run(args):
         raise AssertionError("official preparation changed the normalized initial video noise")
     if not torch.equal(prepared_audio, normalized_audio):
         raise AssertionError("official preparation changed the normalized initial audio noise")
-    # Select PyTorch's official FP32-accumulating math SDPA backend. This
-    # preserves the model equations without CPU Flash SDPA's different BF16
-    # rounding, and keeps the oracle independent of the export adapters.
+    # Select PyTorch's official FP32-accumulating math SDPA backend so the
+    # attention arithmetic stays explicit and independent of the export adapters.
     tracing = nullcontext()
     if args.trace_dir is not None:
         from trace_capture import ReferenceTrace
