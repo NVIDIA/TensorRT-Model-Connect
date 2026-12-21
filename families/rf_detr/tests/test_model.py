@@ -95,7 +95,7 @@ def test_processor_semantics_are_preserved(tmp_path, changes):
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
         {"task": "object_detection"},
-        {"quantization": "fp8"},
+        {"quantization": "int8"},
         {"max_sequence_length": 64},
     ],
 )

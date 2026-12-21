@@ -88,10 +88,11 @@ def resolve(root):
     )
 
 
-def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
+def build_engine(weights, cfg, *, verbose=False, precision="fp32", quant=None):
     """Serialize the backbone engine; ``precision`` is the work precision of the encoder.
 
-    The input pixels and the four output maps stay float32 in every precision.
+    The input pixels and the four output maps stay float32 in every precision. ``quant``
+    (a ``quantization.QuantContext``) routes its projections through FP8 Q/DQ.
     """
     import torch
 
@@ -105,6 +106,8 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        settings.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     width, heads, size, patch, windows = (
         cfg[k]
         for k in ("hidden_size", "num_attention_heads", "input_size", "patch_size", "num_windows")
@@ -134,8 +137,14 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
         return network.add_elementwise(a, b, trt.ElementWiseOperation.PROD).get_output(0)
 
     def linear(source, prefix):
+        matmul = quant.matmul(prefix) if quant is not None else None
         return g.add_linear(
-            network, source, weights[prefix + ".weight"], weights[prefix + ".bias"], dtype=work
+            network,
+            source,
+            weights[prefix + ".weight"],
+            weights[prefix + ".bias"],
+            dtype=work,
+            matmul=matmul,
         )
 
     def norm(source, prefix):
@@ -238,8 +247,9 @@ def build_engine(weights, cfg, *, verbose=False, precision="fp32"):
 def build(request, writer):
     if request.task != "image_to_spatial_features" or request.backend != "trt":
         raise ValueError("rf_detr supports image_to_spatial_features on TensorRT")
-    if request.precision not in ("fp16", "fp32") or request.quantization not in (None, "none"):
-        raise NotImplementedError("rf_detr supports unquantized fp16 or fp32")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if request.precision not in ("fp16", "fp32") or quantization not in (None, "fp8"):
+        raise NotImplementedError("rf_detr supports fp16 or fp32, unquantized or fp8")
     if request.dynamic_kv_cache:
         raise NotImplementedError("rf_detr does not support dynamic_kv_cache")
     if (
@@ -270,9 +280,16 @@ def build(request, writer):
     }
     if not weights:
         raise ValueError("rf_detr checkpoint has no DINOv2 backbone weights")
+    quant = None
+    if quantization is not None:
+        from .quantization import quant_context
+
+        quant = quant_context(weights, cfg, quantization)
     writer.set_header(family="rf_detr", task=request.task, backend=request.backend)
     writer.add_bytes(
         "model.plan",
-        build_engine(weights, cfg, verbose=request.verbose, precision=request.precision),
+        build_engine(
+            weights, cfg, verbose=request.verbose, precision=request.precision, quant=quant
+        ),
     )
     writer.add_json("runtime.json", runtime)
