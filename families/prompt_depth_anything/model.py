@@ -67,6 +67,9 @@ def _backbone(network, image, tensors, cfg, work_np):
     eps = cfg["layer_norm_eps"]
     tokens = 1 + grid * grid
 
+    # The patch embedding, class token and position add stay float32 at every precision and
+    # the hidden state is rounded once, at the first layer's input (the dinov2 family measured
+    # fp16 embeddings as a large share of the fp16 error).
     conv = network.add_convolution_nd(
         image,
         hidden,
@@ -74,13 +77,13 @@ def _backbone(network, image, tensors, cfg, work_np):
         trt.Weights(
             np.ascontiguousarray(
                 _require(tensors, "backbone.embeddings.patch_embeddings.projection.weight"),
-                dtype=work_np,
+                dtype=np.float32,
             )
         ),
         trt.Weights(
             np.ascontiguousarray(
                 _require(tensors, "backbone.embeddings.patch_embeddings.projection.bias"),
-                dtype=work_np,
+                dtype=np.float32,
             )
         ),
     )
@@ -93,7 +96,7 @@ def _backbone(network, image, tensors, cfg, work_np):
         network,
         (1, 1, hidden),
         _require(tensors, "backbone.embeddings.cls_token").reshape(1, 1, hidden),
-        dtype=work_np,
+        dtype=np.float32,
     )
     sequence = network.add_concatenation([cls_token, flat.get_output(0)])
     sequence.axis = 1
@@ -126,8 +129,10 @@ def _backbone(network, image, tensors, cfg, work_np):
     states = graph_ops.add_sum(
         network,
         states,
-        graph_ops.add_constant(network, (1, tokens, hidden), position, dtype=work_np),
+        graph_ops.add_constant(network, (1, tokens, hidden), position, dtype=np.float32),
     )
+    if work_np != np.float32:
+        states = network.add_cast(states, trt.float16).get_output(0)
 
     scale = 1.0 / math.sqrt(head_dim)
     taps: dict[int, object] = {}
@@ -377,11 +382,7 @@ def _build_network(network, tensors: dict, cfg: dict, work_np, work_trt):
     pixel_values = network.add_input(
         "pixel_values", trt.float32, (1, 3, cfg["image_size"], cfg["image_size"])
     )
-    image = pixel_values
-    if image.dtype != work_trt:
-        image = network.add_cast(image, work_trt).get_output(0)
-
-    taps = _backbone(network, image, tensors, cfg, work_np)
+    taps = _backbone(network, pixel_values, tensors, cfg, work_np)
     features = _reassemble(network, taps, tensors, cfg, work_np)
 
     # Spatial size of each tap after its reassemble factor, needed because the
@@ -499,14 +500,20 @@ def resolve(root):
     return cfg, runtime
 
 
-def build_engine(tensors, cfg, *, verbose=False):
+# Work type per build precision. fp16 (the default) keeps float32 engine I/O, embeddings and
+# layer-norm statistics.
+_WORK_TYPES = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float32)}
+
+
+def build_engine(tensors, cfg, *, precision="fp16", verbose=False):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
-    _build_network(network, tensors, cfg, np.float32, trt.float32)
+    work_np, work_trt = _WORK_TYPES[precision]
+    _build_network(network, tensors, cfg, work_np, work_trt)
     plan = builder.build_serialized_network(network, settings)
     if plan is None:
         raise RuntimeError("prompt_depth_anything engine build failed")
@@ -516,8 +523,11 @@ def build_engine(tensors, cfg, *, verbose=False):
 def build(request, writer):
     if request.task != "monocular_depth" or request.backend != "trt":
         raise ValueError("prompt_depth_anything supports monocular_depth on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("prompt_depth_anything supports unquantized fp32")
+    precision = str(request.precision).lower()
+    if precision not in _WORK_TYPES:
+        raise NotImplementedError(f"prompt_depth_anything builds fp16 or fp32, got {precision}")
+    if request.quantization not in (None, "none"):
+        raise NotImplementedError("prompt_depth_anything does not support quantization")
     if request.dynamic_kv_cache:
         raise NotImplementedError("prompt_depth_anything does not support dynamic_kv_cache")
     if (
@@ -543,5 +553,7 @@ def build(request, writer):
     if _count_encoder_layers(tensors) != cfg["num_hidden_layers"]:
         raise ValueError("prompt_depth_anything checkpoint encoder depth disagrees with metadata")
     writer.set_header(family="prompt_depth_anything", task=request.task, backend=request.backend)
-    writer.add_bytes("engine.plan", build_engine(tensors, cfg, verbose=request.verbose))
+    writer.add_bytes(
+        "engine.plan", build_engine(tensors, cfg, precision=precision, verbose=request.verbose)
+    )
     writer.add_json("runtime.json", runtime)

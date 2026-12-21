@@ -16,5 +16,5 @@ def test_exact_checkpoint_architecture_has_one_depth_owner():
     family, support = resolve_family(metadata)
     assert family == "prompt_depth_anything"
     assert support.default_task == "monocular_depth"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert describe(ModelMetadata(dict(metadata.config, model_type="depth_anything"), {})) is None
