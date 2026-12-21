@@ -212,6 +212,31 @@ def preserve_normalization(module):
     return module
 
 
+class DenoiserBlock(nn.Module):
+    """Preserve the publisher's BF16 rounding before each residual addition."""
+
+    def __init__(self, module):
+        super().__init__()
+        self.module = module
+
+    def forward(self, x, segment_ids, cos, sin, adaln_input):
+        module = self.module
+        modulation = module.adaln_modulation(adaln_input)
+        scale_msa, gate_msa, scale_mlp, gate_mlp = modulation.chunk(4, dim=-1)
+        attention = module.attention(
+            module.attention_norm1(x) * (1.0 + scale_msa),
+            segment_ids=segment_ids,
+            cos=cos,
+            sin=sin,
+        )
+        attention_update = gate_msa.tanh() * module.attention_norm2(attention)
+        # The FP32 addition retains the BF16 product before TensorRT fusion.
+        x = (x.float() + attention_update.float()).to(x.dtype)
+        feed_forward = module.feed_forward(module.ffn_norm1(x) * (1.0 + scale_mlp))
+        feed_forward_update = gate_mlp.tanh() * module.ffn_norm2(feed_forward)
+        return (x.float() + feed_forward_update.float()).to(x.dtype)
+
+
 def denoiser(directory: Path, component: str):
     from ideogram4.modeling_ideogram4 import Ideogram4Config
     from ideogram4.pipeline_ideogram4 import _build_transformer
@@ -236,7 +261,10 @@ def denoiser(directory: Path, component: str):
         torch.device("cpu"),
         torch.bfloat16,
     )
-    return Denoiser(preserve_attention(preserve_normalization(materialize_fp8(model))).eval())
+    preserve_attention(preserve_normalization(materialize_fp8(model)))
+    for index, layer in enumerate(model.layers):
+        model.layers[index] = DenoiserBlock(layer)
+    return Denoiser(model.eval())
 
 
 class Decoder(nn.Module):
