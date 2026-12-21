@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 VidEoMT graph for a single frame."""
+"""Strongly typed VidEoMT graph for a single frame, in fp16 or fp32.
+
+The work precision (fp16 by default, or fp32) covers the transformer layers and the mask
+and class heads. The patch embedding, the position add and the class and register tokens
+are float32, and the hidden state is rounded once at the first layer's input. Layer norms
+take their statistics in float32, and the semantic score composition (class softmax, mask
+sigmoid and their product) is float32 at every precision.
+"""
 
 from __future__ import annotations
 
@@ -16,8 +23,10 @@ from .config import LAYERNORM2D_EPS, VideomtConfig
 class GraphBuilder:
     """Thin TensorRT helper that retains every numpy buffer referenced by `trt.Weights`."""
 
-    def __init__(self, network: trt.INetworkDefinition) -> None:
+    def __init__(self, network: trt.INetworkDefinition, work=np.float32) -> None:
         self.network = network
+        self.work = np.dtype(work).type
+        self.work_trt = {np.float16: trt.float16, np.float32: trt.float32}[self.work]
         self._buffers: list[np.ndarray] = []
 
     def _keep(self, array: np.ndarray) -> trt.Weights:
@@ -35,13 +44,23 @@ class GraphBuilder:
     def shape(tensor: trt.ITensor) -> tuple[int, ...]:
         return tuple(int(value) for value in tensor.shape)
 
+    @staticmethod
+    def dtype(tensor: trt.ITensor):
+        """The numpy type of ``tensor``, for constants that combine with it."""
+        return np.dtype(trt.nptype(tensor.dtype)).type
+
+    def cast(self, tensor: trt.ITensor, dtype: trt.DataType) -> trt.ITensor:
+        if tensor.dtype == dtype:
+            return tensor
+        return self._check(self.network.add_cast(tensor, dtype), "cast").get_output(0)
+
     def constant(self, values, dtype=np.float32) -> trt.ITensor:
         array = np.ascontiguousarray(np.asarray(values, dtype=dtype))
         layer = self._check(self.network.add_constant(array.shape, self._keep(array)), "constant")
         return layer.get_output(0)
 
-    def scalar(self, value: float, rank: int) -> trt.ITensor:
-        return self.constant(np.full((1,) * rank, value, dtype=np.float32))
+    def scalar(self, value: float, rank: int, dtype=np.float32) -> trt.ITensor:
+        return self.constant(np.full((1,) * rank, value, dtype=dtype), dtype=dtype)
 
     def elementwise(
         self, left: trt.ITensor, right: trt.ITensor, op: trt.ElementWiseOperation
@@ -65,12 +84,13 @@ class GraphBuilder:
         """Exact GELU matching torch.nn.GELU(approximate='none'): 0.5 * x * (1 + erf(x / sqrt(2)))."""
 
         rank = len(self.shape(tensor))
-        scaled = self.mul(tensor, self.scalar(float(1.0 / math.sqrt(2.0)), rank))
+        dtype = self.dtype(tensor)
+        scaled = self.mul(tensor, self.scalar(float(1.0 / math.sqrt(2.0)), rank, dtype))
         erf_out = self._check(
             self.network.add_unary(scaled, trt.UnaryOperation.ERF), "GELU erf"
         ).get_output(0)
-        shifted = self.add(erf_out, self.scalar(1.0, rank))
-        half = self.mul(tensor, self.scalar(0.5, rank))
+        shifted = self.add(erf_out, self.scalar(1.0, rank, dtype))
+        half = self.mul(tensor, self.scalar(0.5, rank, dtype))
         return self.mul(half, shifted)
 
     def shuffle(
@@ -132,32 +152,39 @@ class GraphBuilder:
     def linear(
         self, tensor: trt.ITensor, weight: np.ndarray, bias: np.ndarray | None = None
     ) -> trt.ITensor:
+        """``tensor @ weight.T + bias`` in the type of ``tensor``."""
         rank = len(self.shape(tensor))
+        dtype = self.dtype(tensor)
         matrix = np.ascontiguousarray(np.asarray(weight, dtype=np.float32).T)
         if self.shape(tensor)[-1] != matrix.shape[0]:
             raise ValueError(
                 f"linear input width {self.shape(tensor)[-1]} does not match weight {matrix.shape}"
             )
         output = self.matmul(
-            tensor, self.constant(matrix.reshape((1,) * (rank - 2) + matrix.shape))
+            tensor,
+            self.constant(matrix.reshape((1,) * (rank - 2) + matrix.shape), dtype=dtype),
         )
         if bias is None:
             return output
         bias_arr = np.asarray(bias, dtype=np.float32).reshape((1,) * (rank - 1) + (-1,))
-        return self.add(output, self.constant(bias_arr))
+        return self.add(output, self.constant(bias_arr, dtype=dtype))
 
     def layer_norm(
         self, tensor: trt.ITensor, gamma: np.ndarray, beta: np.ndarray, eps: float
     ) -> trt.ITensor:
+        """Layer norm over the last axis; the statistics are float32 at every precision."""
         rank = len(self.shape(tensor))
         dims = (1,) * (rank - 1) + (self.shape(tensor)[-1],)
         scale = self.constant(np.asarray(gamma, dtype=np.float32).reshape(dims))
         bias = self.constant(np.asarray(beta, dtype=np.float32).reshape(dims))
         layer = self._check(
-            self.network.add_normalization_v2(tensor, scale, bias, 1 << (rank - 1)), "layer norm"
+            self.network.add_normalization_v2(
+                self.cast(tensor, trt.float32), scale, bias, 1 << (rank - 1)
+            ),
+            "layer norm",
         )
         layer.epsilon = float(eps)
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), tensor.dtype)
 
     def layer_norm_2d(
         self, tensor: trt.ITensor, gamma: np.ndarray, beta: np.ndarray, eps: float
@@ -168,10 +195,11 @@ class GraphBuilder:
         scale = self.constant(np.asarray(gamma, dtype=np.float32).reshape(1, channels, 1, 1))
         bias = self.constant(np.asarray(beta, dtype=np.float32).reshape(1, channels, 1, 1))
         layer = self._check(
-            self.network.add_normalization_v2(tensor, scale, bias, 1 << 1), "layer norm 2d"
+            self.network.add_normalization_v2(self.cast(tensor, trt.float32), scale, bias, 1 << 1),
+            "layer norm 2d",
         )
         layer.epsilon = float(eps)
-        return layer.get_output(0)
+        return self.cast(layer.get_output(0), tensor.dtype)
 
     def conv2d(
         self,
@@ -183,10 +211,11 @@ class GraphBuilder:
         padding: int = 0,
         groups: int = 1,
     ) -> trt.ITensor:
-        weight_arr = np.ascontiguousarray(np.asarray(weight, dtype=np.float32))
+        dtype = self.dtype(tensor)
+        weight_arr = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
         out_channels, _, kernel_h, kernel_w = weight_arr.shape
         bias_weights = (
-            self._keep(np.asarray(bias, dtype=np.float32)) if bias is not None else trt.Weights()
+            self._keep(np.asarray(bias, dtype=dtype)) if bias is not None else trt.Weights()
         )
         layer = self._check(
             self.network.add_convolution_nd(
@@ -211,10 +240,11 @@ class GraphBuilder:
         *,
         stride: int = 2,
     ) -> trt.ITensor:
-        weight_arr = np.ascontiguousarray(np.asarray(weight, dtype=np.float32))
+        dtype = self.dtype(tensor)
+        weight_arr = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
         _, out_channels, kernel_h, kernel_w = weight_arr.shape
         bias_weights = (
-            self._keep(np.asarray(bias, dtype=np.float32)) if bias is not None else trt.Weights()
+            self._keep(np.asarray(bias, dtype=dtype)) if bias is not None else trt.Weights()
         )
         layer = self._check(
             self.network.add_deconvolution_nd(
@@ -262,7 +292,7 @@ def _attention(
             hidden_states, weights[f"{prefix}.v_proj.weight"], weights[f"{prefix}.v_proj.bias"]
         )
     )
-    scaled_q = g.mul(q, g.scalar(scale, 4))
+    scaled_q = g.mul(q, g.scalar(scale, 4, g.dtype(q)))
     scores = g.matmul(scaled_q, k, transpose_right=True)
     probs = g.softmax(scores, axis=3)
     context = g.matmul(probs, v)
@@ -287,7 +317,9 @@ def _layer(
         config.layer_norm_eps,
     )
     attn = _attention(g, normed, weights, f"{prefix}.attention", config)
-    ls1 = g.constant(weights[f"{prefix}.layer_scale1.lambda1"].reshape(1, 1, config.hidden_size))
+    ls1 = g.constant(
+        weights[f"{prefix}.layer_scale1.lambda1"].reshape(1, 1, config.hidden_size), g.work
+    )
     hidden_states = g.add(g.mul(attn, ls1), hidden_states)
 
     normed2 = g.layer_norm(
@@ -299,7 +331,9 @@ def _layer(
     mlp = g.linear(normed2, weights[f"{prefix}.mlp.fc1.weight"], weights[f"{prefix}.mlp.fc1.bias"])
     mlp = g.gelu(mlp)
     mlp = g.linear(mlp, weights[f"{prefix}.mlp.fc2.weight"], weights[f"{prefix}.mlp.fc2.bias"])
-    ls2 = g.constant(weights[f"{prefix}.layer_scale2.lambda1"].reshape(1, 1, config.hidden_size))
+    ls2 = g.constant(
+        weights[f"{prefix}.layer_scale2.lambda1"].reshape(1, 1, config.hidden_size), g.work
+    )
     return g.add(g.mul(mlp, ls2), hidden_states)
 
 
@@ -357,7 +391,7 @@ def _predict(
     spatial_flat = g.shuffle(spatial, reshape=(1, hidden, mask_size * mask_size))
     mask_logits = g.matmul(mask_embed, spatial_flat)
     mask_logits = g.shuffle(mask_logits, reshape=(1, queries, mask_size, mask_size))
-    return mask_logits, class_logits
+    return g.cast(mask_logits, trt.float32), g.cast(class_logits, trt.float32)
 
 
 def build_network(
@@ -365,10 +399,14 @@ def build_network(
     pixels: trt.ITensor,
     weights: dict[str, np.ndarray],
     config: VideomtConfig,
+    work=np.float32,
 ) -> tuple[GraphBuilder, trt.ITensor]:
-    """Build the full VidEoMT graph and return `(GraphBuilder, semantic_scores)`."""
+    """Build the full VidEoMT graph and return `(GraphBuilder, semantic_scores)`.
 
-    g = GraphBuilder(network)
+    ``work`` is the numpy type of the transformer and heads (``np.float16`` or ``np.float32``).
+    """
+
+    g = GraphBuilder(network, work)
     hidden = config.hidden_size
     num_patches = config.num_patches
     patch_projection = "embeddings.patch_embeddings.projection"
@@ -391,13 +429,15 @@ def build_network(
     if config.num_register_tokens > 0:
         prefix_parts.append(g.constant(weights["embeddings.register_tokens"]))
     prefix_parts.append(patch_tokens)
-    hidden_states = g.concat(prefix_parts, axis=1)
+    hidden_states = g.cast(g.concat(prefix_parts, axis=1), g.work_trt)
 
     query_start_layer = config.num_hidden_layers - config.num_blocks
 
     for idx in range(config.num_hidden_layers):
         if idx == query_start_layer:
-            queries = g.constant(weights["query.weight"].reshape(1, config.num_queries, hidden))
+            queries = g.constant(
+                weights["query.weight"].reshape(1, config.num_queries, hidden), g.work
+            )
             hidden_states = g.concat([queries, hidden_states], axis=1)
         hidden_states = _layer(g, hidden_states, weights, idx, config)
 

@@ -1,0 +1,17 @@
+{
+  "name": "videomt-dinov2-small-ytvis2019-fp16",
+  "hf_id": "tue-mps/videomt-dinov2-small-ytvis2019",
+  "hf_revision": "a8c9855154c4825bbdc738e5496840cbfa48987c",
+  "bundle": "videomt-dinov2-small-ytvis2019-fp16.bundle",
+  "family": "videomt",
+  "task": "image_to_semantic_segmentation",
+  "precision": "fp16",
+  "testcases": [
+    {
+      "name": "videomt-dinov2-small-ytvis2019-fp16",
+      "premerge": true,
+      "test_image": "data/beagle.png"
+    }
+  ],
+  "tensor_parallel_size": 1
+}
