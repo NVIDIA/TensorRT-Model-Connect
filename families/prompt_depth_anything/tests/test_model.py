@@ -92,7 +92,7 @@ def test_processor_semantics_cannot_be_overridden(tmp_path, changes):
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
         {"task": "image_to_spatial_features"},
-        {"quantization": "fp8"},
+        {"quantization": "nvfp4"},
         {"max_sequence_length": 64},
     ],
 )
