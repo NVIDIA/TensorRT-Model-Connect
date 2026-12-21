@@ -6,6 +6,7 @@
 import json
 from fnmatch import fnmatchcase
 import os
+import struct
 import subprocess
 import wave
 from pathlib import Path
@@ -18,10 +19,11 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "speech_to_text"
 ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads(
-    (ROOT / "manifests" / "s2t-small-librispeech-asr.json").read_text(encoding="utf-8")
-)
-CASE = MANIFEST["testcases"][0]
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
 def _filters(config, option):
@@ -45,7 +47,7 @@ def _select(request, case_name):
     testcases = _filters(request.config, "--e2e-testcase")
     if not models and not testcases:
         pytest.skip("select an E2E model or testcase explicitly")
-    if models and not models.intersection({FAMILY, MANIFEST["name"], case_name}):
+    if models and not models.intersection({FAMILY, CASES[case_name][0]["name"], case_name}):
         pytest.skip("another family was selected")
     if testcases and case_name not in testcases:
         if models:
@@ -61,7 +63,7 @@ def _select(request, case_name):
         pytest.skip("another testcase was selected")
 
 
-def _checkpoint():
+def _checkpoint(manifest):
     from huggingface_hub import hf_hub_download
 
     needed = (
@@ -70,7 +72,7 @@ def _checkpoint():
     )
     files = [
         Path(hf_hub_download(
-            repo_id=MANIFEST["hf_id"], filename=name, revision=MANIFEST["hf_revision"],
+            repo_id=manifest["hf_id"], filename=name, revision=manifest["hf_revision"],
             local_files_only=True,
         ))
         for name in needed
@@ -114,6 +116,99 @@ def _reference(checkpoint, waveform):
     }
 
 
+def _bundle_sections(bundle):
+    data = Path(bundle).read_bytes()
+    (header_length,) = struct.unpack("<Q", data[8:16])
+    header = json.loads(data[16 : 16 + header_length])
+    base = 16 + header_length
+    return {
+        name: data[base + item["offset"] : base + item["offset"] + item["length"]]
+        for name, item in header["sections"].items()
+    }
+
+
+def teacher_forced_kl(bundle, checkpoint, waveform, reference_ids):
+    """Mean KL(Transformers || engine) of the next-token distributions along ``reference_ids``.
+
+    The bundle's encoder and decoder engines run from Python on the Transformers features
+    (zero-padded to the engine's 3000 frames), the decoder one token at a time with its
+    present caches fed back as the past caches, as the runtime does. Transformers scores
+    the same tokens in one teacher-forced pass. Returns the mean KL and the share of steps
+    with the same top token.
+    """
+    import tensorrt as trt
+    import torch
+    from transformers import Speech2TextForConditionalGeneration, Speech2TextProcessor
+
+    from ..config import MAX_FRAMES
+
+    processor = Speech2TextProcessor.from_pretrained(checkpoint, local_files_only=True)
+    model = Speech2TextForConditionalGeneration.from_pretrained(
+        checkpoint, local_files_only=True, attn_implementation="eager"
+    ).eval()
+    features = processor(waveform, sampling_rate=16000, return_tensors="pt")
+    tokens = [model.config.decoder_start_token_id, *reference_ids[:-1]]
+    with torch.inference_mode():
+        expected = model(
+            input_features=features.input_features,
+            attention_mask=features.attention_mask,
+            decoder_input_ids=torch.tensor([tokens]),
+        ).logits[0].float()
+
+    sections = _bundle_sections(bundle)
+    runtime = trt.Runtime(trt.Logger(trt.Logger.ERROR))
+    encoder = runtime.deserialize_cuda_engine(sections["encoder.plan"])
+    decoder = runtime.deserialize_cuda_engine(sections["decoder.plan"])
+    frames = features.input_features.shape[1]
+    mel = torch.zeros((1, MAX_FRAMES, features.input_features.shape[2]))
+    mel[:, :frames] = features.input_features
+    buffers = {
+        "input_features": mel.transpose(1, 2).unsqueeze(-1).contiguous().cuda(),
+        "frame_count": torch.tensor([frames], dtype=torch.int32).cuda(),
+    }
+    encoder_context = encoder.create_execution_context()
+    hidden = torch.empty(tuple(encoder.get_tensor_shape("encoder_hidden_states"))).cuda()
+    for name, tensor in (*buffers.items(), ("encoder_hidden_states", hidden)):
+        encoder_context.set_tensor_address(name, tensor.data_ptr())
+    stream = torch.cuda.current_stream()
+    encoder_context.execute_async_v3(stream.cuda_stream)
+    valid = ((frames + 1) // 2 + 1) // 2
+    encoder_mask = (torch.arange(hidden.shape[0]) < valid).int().reshape(1, 1, -1).cuda()
+
+    decoder_context = decoder.create_execution_context()
+    caches = {}
+    for index in range(decoder.num_io_tensors):
+        name = decoder.get_tensor_name(index)
+        if name.startswith("past_"):
+            caches[name] = torch.zeros(tuple(decoder.get_tensor_shape(name))).cuda()
+    presents = {name.replace("past_", "present_"): torch.empty_like(v) for name, v in caches.items()}
+    logits = torch.empty(tuple(decoder.get_tensor_shape("logits"))).cuda()
+    actual = []
+    for position, token in enumerate(tokens):
+        step = {
+            "input_ids": torch.tensor([token], dtype=torch.int32).cuda(),
+            "position": torch.tensor([position], dtype=torch.int32).cuda(),
+            "encoder_hidden_states": hidden,
+            "encoder_mask": encoder_mask,
+            "logits": logits,
+            **caches,
+            **presents,
+        }
+        for name, tensor in step.items():
+            decoder_context.set_tensor_address(name, tensor.data_ptr())
+        decoder_context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        actual.append(logits.reshape(-1).cpu().clone())
+        for name in caches:
+            caches[name].copy_(presents[name.replace("past_", "present_")])
+    actual = torch.stack(actual)
+    assert torch.isfinite(actual).all()
+    reference_log = torch.log_softmax(expected, -1)
+    kl = (reference_log.exp() * (reference_log - torch.log_softmax(actual, -1))).sum(-1)
+    agreement = (expected.argmax(-1) == actual.argmax(-1)).float().mean()
+    return float(kl.mean()), float(agreement)
+
+
 def _record_comparison(tmp_path, native, reference):
     scope = "independent_reference"
     native_path = tmp_path / "native.json"
@@ -133,12 +228,13 @@ def _record_comparison(tmp_path, native, reference):
     })
 
 
-@pytest.mark.parametrize("case_name", [CASE["name"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_e2e(request, tmp_path, case_name):
     _select(request, case_name)
-    checkpoint = _checkpoint()
-    audio = ROOT / CASE["test_input_audio"]
-    bundle = tmp_path / MANIFEST["bundle"]
+    manifest, case = CASES[case_name]
+    checkpoint = _checkpoint(manifest)
+    audio = ROOT / case["test_input_audio"]
+    bundle = tmp_path / manifest["bundle"]
     waveform = _read_audio(audio)
     pcm_path = tmp_path / "input.pcm"
     waveform.tofile(pcm_path)
@@ -146,8 +242,9 @@ def test_e2e(request, tmp_path, case_name):
     assert reference["text"].strip() and reference["token_ids"][-1] == 2
     build(BuildRequest(
         model_dir=checkpoint, output_path=bundle, family=FAMILY,
-        task=MANIFEST["task"], precision=MANIFEST["precision"],
-        tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+        task=manifest["task"], precision=manifest["precision"],
+        tensor_parallel_size=manifest["tensor_parallel_size"],
+        quantization=manifest.get("quantization"),
     ))
 
     binary = Path(os.environ["TRTMC_BINARY"]).resolve(strict=True)
@@ -162,6 +259,12 @@ def test_e2e(request, tmp_path, case_name):
     _record_comparison(tmp_path, native, reference)
     assert native_text == reference_text
     assert native_ids == reference_ids
+    if "max_teacher_forced_kl" in case:
+        # The transcript of one clip cannot tell a coarser FP8 build from a good one, so a
+        # quantized case also bounds the per-token KL against Transformers.
+        kl, agreement = teacher_forced_kl(bundle, checkpoint, waveform, reference_ids)
+        record_evidence("teacher_forced", {"kl": kl, "top_token_agreement": agreement})
+        assert kl <= case["max_teacher_forced_kl"], f"teacher-forced KL {kl:.4g}"
 
     build_dir = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]).resolve(strict=True)
     for language in ("c", "cpp"):
