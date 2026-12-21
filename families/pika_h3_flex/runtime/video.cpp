@@ -27,41 +27,38 @@ Tiles tiles(int size) {
         result.starts.push_back(result.starts.back() + 256 - result.overlaps[i]);
     return result;
 }
-class Decoder {
-  public:
-    Decoder(const Loader& loader)
-        : input_(loader.load("video.input")), head_(loader.load("video.head")) {
-        for (int i = 0; i < 36; ++i)
-            layers_.push_back(loader.load("video.layer." + std::to_string(i)));
-    }
-    F32 tile(F32& latents) {
-        auto hidden = copy_f32(
-            input_->forward({{"latents", tensor(latents.data(), {1792, 24}, DType::kFloat32)}}),
-            "result", 1797 * 2048);
-        for (auto& layer : layers_)
-            hidden = copy_f32(
-                layer->forward({{"hidden", tensor(hidden.data(), {1797, 2048}, DType::kFloat32)}}),
-                "result", 1797 * 2048);
-        const auto projected = copy_f32(
-            head_->forward({{"hidden", tensor(hidden.data(), {1797, 2048}, DType::kFloat32)}}),
-            "result", 1797 * 3072);
-        F32 result(28 * 256 * 256 * 3);
-        for (int frame = 0; frame < 28; ++frame)
-            for (int y = 0; y < 256; ++y)
-                for (int x = 0; x < 256; ++x)
-                    for (int c = 0; c < 3; ++c) {
-                        const int row = ((frame / 4) * 16 + y / 16) * 16 + x / 16;
-                        const int component = c * 1024 + (frame % 4) * 256 + (y % 16) * 16 + x % 16;
-                        result[((frame * 256 + y) * 256 + x) * 3 + c] =
-                            projected[row * 3072 + component];
-                    }
-        return result;
-    }
+F32 unpack_tile(const F32& projected) {
+    F32 result(28 * 256 * 256 * 3);
+    for (int frame = 0; frame < 28; ++frame)
+        for (int y = 0; y < 256; ++y)
+            for (int x = 0; x < 256; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    const int row = ((frame / 4) * 16 + y / 16) * 16 + x / 16;
+                    const int component = c * 1024 + (frame % 4) * 256 + (y % 16) * 16 + x % 16;
+                    result[((frame * 256 + y) * 256 + x) * 3 + c] =
+                        projected[row * 3072 + component];
+                }
+    return result;
+}
 
-  private:
-    std::unique_ptr<ITrtModule> input_, head_;
-    std::vector<std::unique_ptr<ITrtModule>> layers_;
-};
+void decode_tiles(const Loader& loader, std::vector<F32>& tiles) {
+    // Each tile is independent. Reuse a stage across this chunk, then release
+    // its weights and execution workspace before loading the next stage.
+    auto apply_stage = [&](const std::string& name, const char* input, int rows, int columns,
+                           std::size_t output_size) {
+        auto stage = loader.load(name);
+        for (auto& tile : tiles)
+            tile = copy_f32(
+                stage->forward({{input, tensor(tile.data(), {rows, columns}, DType::kFloat32)}}),
+                "result", output_size);
+    };
+    apply_stage("video.input", "latents", 1792, 24, 1797 * 2048);
+    for (int i = 0; i < 36; ++i)
+        apply_stage("video.layer." + std::to_string(i), "hidden", 1797, 2048, 1797 * 2048);
+    apply_stage("video.head", "hidden", 1797, 2048, 1797 * 3072);
+    for (auto& tile : tiles)
+        tile = unpack_tile(tile);
+}
 } // namespace
 
 internal::VideoResult decode_video(const Loader& loader, const nlohmann::json& cfg,
@@ -69,7 +66,6 @@ internal::VideoResult decode_video(const Loader& loader, const nlohmann::json& c
     const int height = cfg.at("height"), width = cfg.at("width");
     const auto plane = static_cast<std::size_t>(height) * width * 3;
     const auto ys = tiles(height), xs = tiles(width);
-    Decoder decoder(loader);
     internal::VideoResult result;
     result.frames.height = height;
     result.frames.width = width;
@@ -79,11 +75,12 @@ internal::VideoResult decode_video(const Loader& loader, const nlohmann::json& c
     result.timestamps_seconds.resize(124);
     F32 tail;
     std::size_t output_frame = 0;
+    const auto tile_columns = xs.starts.size();
     for (int chunk = 0; chunk < 7; ++chunk) {
-        std::vector<std::vector<F32>> decoded(ys.starts.size(), std::vector<F32>(xs.starts.size()));
-        F32 input(7 * 16 * 16 * 24);
+        std::vector<F32> decoded(ys.starts.size() * tile_columns, F32(7 * 16 * 16 * 24));
         for (std::size_t i = 0; i < ys.starts.size(); ++i)
-            for (std::size_t j = 0; j < xs.starts.size(); ++j) {
+            for (std::size_t j = 0; j < tile_columns; ++j) {
+                auto& input = decoded[i * tile_columns + j];
                 for (int f = 0; f < 7; ++f)
                     for (int y = 0; y < 16; ++y)
                         for (int x = 0; x < 16; ++x) {
@@ -95,14 +92,15 @@ internal::VideoResult decode_video(const Loader& loader, const nlohmann::json& c
                             std::copy_n(latents.data() + source, 24,
                                         input.data() + ((f * 16 + y) * 16 + x) * 24);
                         }
-                decoded[i][j] = decoder.tile(input);
             }
+        decode_tiles(loader, decoded);
         F32 clip(28 * plane);
         for (std::size_t i = 0; i < ys.starts.size(); ++i)
-            for (std::size_t j = 0; j < xs.starts.size(); ++j) {
-                auto tile = decoded[i][j];
+            for (std::size_t j = 0; j < tile_columns; ++j) {
+                auto tile = decoded[i * tile_columns + j];
                 if (i) {
                     const int overlap = ys.overlaps[i - 1];
+                    const auto& upper = decoded[(i - 1) * tile_columns + j];
                     for (int f = 0; f < 28; ++f)
                         for (int y = 0; y < overlap; ++y)
                             for (int x = 0; x < 256; ++x)
@@ -111,12 +109,13 @@ internal::VideoResult decode_video(const Loader& loader, const nlohmann::json& c
                                     const auto index = ((f * 256 + y) * 256 + x) * 3 + c;
                                     const auto prior =
                                         ((f * 256 + 256 - overlap + y) * 256 + x) * 3 + c;
-                                    tile[index] = decoded[i - 1][j][prior] * (1 - weight) +
-                                                  tile[index] * weight;
+                                    tile[index] =
+                                        upper[prior] * (1 - weight) + tile[index] * weight;
                                 }
                 }
                 if (j) {
                     const int overlap = xs.overlaps[j - 1];
+                    const auto& left = decoded[i * tile_columns + j - 1];
                     for (int f = 0; f < 28; ++f)
                         for (int y = 0; y < 256; ++y)
                             for (int x = 0; x < overlap; ++x)
@@ -125,8 +124,7 @@ internal::VideoResult decode_video(const Loader& loader, const nlohmann::json& c
                                     const auto index = ((f * 256 + y) * 256 + x) * 3 + c;
                                     const auto prior =
                                         ((f * 256 + y) * 256 + 256 - overlap + x) * 3 + c;
-                                    tile[index] = decoded[i][j - 1][prior] * (1 - weight) +
-                                                  tile[index] * weight;
+                                    tile[index] = left[prior] * (1 - weight) + tile[index] * weight;
                                 }
                 }
                 const int keep_h = i + 1 < ys.starts.size() ? 256 - ys.overlaps[i] : 256;

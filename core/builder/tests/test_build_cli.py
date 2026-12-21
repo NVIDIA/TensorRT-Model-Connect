@@ -10,11 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from tensorrt_model_connect import build_cli
+from tensorrt_model_connect import build_cli, model_support
 from tensorrt_model_connect.model_support import (
     AmbiguousFamilyError,
     FamilyResolutionError,
     FamilySupport,
+    family_support,
 )
 
 
@@ -107,25 +108,32 @@ def test_build_command_uses_the_family_owned_default_task(monkeypatch, tmp_path:
 
 def test_build_command_uses_an_explicit_compatible_family(monkeypatch, tmp_path: Path) -> None:
     captured_requests = []
-    captured_resolution = []
     monkeypatch.setattr(build_cli, "build", captured_requests.append)
-
-    def resolve(metadata, requested_family=None):
-        captured_resolution.append(requested_family)
-        return requested_family, FamilySupport(("generation",), "generation")
-
-    monkeypatch.setattr(build_cli, "resolve_family", resolve)
+    monkeypatch.setattr(model_support, "_family_directories", lambda: [Path("general"), Path("specialized")])
+    declarations = {
+        "general": family_support(
+            model_types=("shared",), tasks=("generation",), default_task="generation",
+        ),
+        "specialized": family_support(
+            pipeline_classes=("SpecializedModularPipeline",),
+            tasks=("generation",), default_task="generation",
+        ),
+    }
+    monkeypatch.setattr(
+        model_support, "_describe_family", lambda family, metadata: declarations[family.name](metadata)
+    )
     model = tmp_path / "model"
     model.mkdir()
     (model / "config.json").write_text('{"model_type":"shared"}', encoding="utf-8")
 
-    assert build_cli.main([
-        "build", str(model), "--output", str(tmp_path / "out.bundle"),
-        "--family", "specialized",
-    ]) == 0
+    (model / "modular_model_index.json").write_text(
+        '{"_class_name":"SpecializedModularPipeline"}', encoding="utf-8"
+    )
 
-    assert captured_resolution == ["specialized"]
-    assert captured_requests[0].family == "specialized"
+    arguments = ["build", str(model), "--output", str(tmp_path / "out.bundle")]
+    assert build_cli.main(arguments) == 0
+    assert build_cli.main([*arguments, "--family", "specialized"]) == 0
+    assert [request.family for request in captured_requests] == ["general", "specialized"]
 
 
 def test_build_command_reports_ambiguous_family_choices(
