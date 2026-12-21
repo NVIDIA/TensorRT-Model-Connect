@@ -15,14 +15,19 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 from tools.variant_coverage import covers_variant
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/glpn-kitti-fp32.json").read_text(encoding="utf-8"))
-CASE = MANIFEST["testcases"][0]["name"]
-ALIASES = {CASE, MANIFEST["name"], MANIFEST["family"]}
+MANIFESTS = {
+    manifest["testcases"][0]["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((ROOT / "manifests").glob("*.json"))
+    )
+}
 HEIGHT, WIDTH = 96, 160
 STRIDES = (4, 8, 16, 32)
 CHANNELS = (64, 128, 320, 512)
 # One test image, four maps on GB300: max absolute error 1.34e-5, max relative L2 1.55e-6.
 # Substituting the JSON epsilon in the reference moves every map by >1.58e-3 / >1.03e-4.
+# These are the FP32 bounds; a case may set its own ("max_abs_error", "max_relative_l2").
 MAX_ABS = 2e-4
 MAX_REL_L2 = 3e-5
 
@@ -43,13 +48,20 @@ def pytest_generate_tests(metafunc):
             if line and not line.startswith("#")
         )
     cases = selected("--e2e-testcase")
-    if unknown := {case for case in cases if case.startswith("glpn-")} - {CASE}:
+    if unknown := {case for case in cases if case.startswith("glpn-")} - set(MANIFESTS):
         raise pytest.UsageError(f"Unknown GLPN testcase: {', '.join(sorted(unknown))}")
-    matches = (not models or bool(models & ALIASES)) and (not cases or CASE in cases)
-    if not matches and (models & ALIASES or CASE in cases):
-        raise pytest.UsageError("The GLPN selectors matched no E2E case")
-    marks = () if matches and (models or cases) else pytest.mark.skip(reason="select GLPN E2E explicitly")
-    metafunc.parametrize("case_name", [pytest.param(CASE, marks=marks)])
+    precision = metafunc.function.trtmc_variant[0]
+    params = []
+    for case, manifest in MANIFESTS.items():
+        if manifest["precision"] != precision:
+            continue
+        aliases = {case, manifest["name"], manifest["family"]}
+        matches = (not models or bool(models & aliases)) and (not cases or case in cases)
+        if not matches and (models & aliases and not cases):
+            raise pytest.UsageError("The GLPN selectors matched no E2E case")
+        marks = () if matches and (models or cases) else pytest.mark.skip(reason="select GLPN E2E explicitly")
+        params.append(pytest.param(case, marks=marks))
+    metafunc.parametrize("case_name", params)
 
 
 def reference_features(root, image_path):
@@ -83,35 +95,48 @@ def save_preview(path, array, low, high):
 @pytest.mark.gpu
 @covers_variant(precision="fp32")
 def test_e2e(case_name, tmp_path):
+    run_case(case_name, tmp_path)
+
+
+@pytest.mark.gpu
+@covers_variant(precision="fp16")
+def test_fp16_e2e(case_name, tmp_path):
+    run_case(case_name, tmp_path)
+
+
+def run_case(case_name, tmp_path):
     from huggingface_hub import snapshot_download
 
-    assert case_name == CASE
-    root = Path(snapshot_download(MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True))
+    manifest = MANIFESTS[case_name]
+    case = manifest["testcases"][0]
+    max_abs = case.get("max_abs_error", MAX_ABS)
+    max_rel_l2 = case.get("max_relative_l2", MAX_REL_L2)
+    root = Path(snapshot_download(manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True))
     image_path = tmp_path / "vehicle.png"
     with Image.open(ROOT / "data/vehicle.jpg") as image:
         image.convert("RGB").resize((WIDTH + 7, HEIGHT + 3), Image.Resampling.BILINEAR).save(image_path)
     record_evidence("inputs", {"image": image_path})
-    record_evidence("manifest", MANIFEST)
+    record_evidence("manifest", manifest)
 
     with evidence_stage("reference"):
         reference = reference_features(root, image_path)
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(
-            model_dir=root, output_path=bundle, family="glpn", task=MANIFEST["task"],
-            precision=MANIFEST["precision"], tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            model_dir=root, output_path=bundle, family="glpn", task=manifest["task"],
+            precision=manifest["precision"], tensor_parallel_size=manifest["tensor_parallel_size"],
             image_height=HEIGHT, image_width=WIDTH,
         ))
     with evidence_stage("native"):
         command = [
             os.environ["TRTMC_BINARY"], "extract-features", str(bundle), "--runtime-root",
-            os.environ["TRTMC_RUNTIME_ROOT"], "--task", MANIFEST["task"], "--image", str(image_path),
+            os.environ["TRTMC_RUNTIME_ROOT"], "--task", manifest["task"], "--image", str(image_path),
         ]
         record_evidence("commands", {"argv": command})
         run = subprocess.run(command, capture_output=True, text=True, timeout=180, check=True)
         native = json.loads(run.stdout)
 
-    assert native["task"] == MANIFEST["task"]
+    assert native["task"] == manifest["task"]
     assert (native["processed_image_height"], native["processed_image_width"]) == (HEIGHT, WIDTH)
     transform = native["source_to_processed"]
     assert transform["scale_x"] == pytest.approx(WIDTH / (WIDTH + 7))
@@ -145,8 +170,8 @@ def test_e2e(case_name, tmp_path):
                 {"name": metric, "label": label, "scope": "independent_reference",
                  "actual": value, "operator": "<=", "expected": maximum, "passed": value <= maximum}
                 for metric, label, value, maximum in (
-                    ("max_abs_error", "Maximum absolute error", abs_error, MAX_ABS),
-                    ("relative_l2", "Relative L2", rel_l2, MAX_REL_L2),
+                    ("max_abs_error", "Maximum absolute error", abs_error, max_abs),
+                    ("relative_l2", "Relative L2", rel_l2, max_rel_l2),
                 )
             ]
             record_evidence("reference_comparison", {
@@ -157,8 +182,9 @@ def test_e2e(case_name, tmp_path):
                 "reference": expected_path,
                 "checks": checks,
             })
-            assert abs_error <= MAX_ABS, (name, abs_error)
-            assert rel_l2 <= MAX_REL_L2, (name, rel_l2)
+            print(f"GLPN {case_name} {name}: max absolute error {abs_error:.3g}, relative L2 {rel_l2:.3g}")
+            assert abs_error <= max_abs, (name, abs_error)
+            assert rel_l2 <= max_rel_l2, (name, rel_l2)
 
             low, high = np.quantile(expected[0], (0.02, 0.98))
             assert high > low

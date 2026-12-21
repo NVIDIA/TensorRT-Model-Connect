@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""FP32 TensorRT encoder for the pretrained GLPN-KITTI checkpoint."""
+"""fp16 (default) or FP32 TensorRT encoder for the pretrained GLPN-KITTI checkpoint."""
 
 import json
 from pathlib import Path
@@ -152,8 +152,9 @@ def load_weights(path):
 
 
 def build(request, writer):
-    if (request.task, request.backend, request.precision) != (TASK, "trt", "fp32"):
-        raise ValueError("GLPN requires the FP32 TensorRT spatial-feature task")
+    precision = request.precision.lower()
+    if (request.task, request.backend) != (TASK, "trt") or precision not in ("fp16", "fp32"):
+        raise ValueError("GLPN requires the fp16 or FP32 TensorRT spatial-feature task")
     if request.dynamic_kv_cache:
         raise NotImplementedError("glpn does not support dynamic_kv_cache")
     if (
@@ -176,6 +177,6 @@ def build(request, writer):
     weights = load_weights(root / "pytorch_model.bin")
     from .network import build_plan
 
-    plan = build_plan(weights, height, width, shapes, verbose=request.verbose)
+    plan = build_plan(weights, height, width, shapes, verbose=request.verbose, precision=precision)
     writer.set_header(family="glpn", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)

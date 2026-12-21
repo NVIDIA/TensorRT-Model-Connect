@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Strongly typed GLPN encoder network."""
+"""Strongly typed GLPN encoder network.
+
+The encoder computes in fp16 (the default) or fp32. The input pixels and the four output
+maps are fp32 in both cases; the fp16 network casts at both ends.
+"""
 
 import numpy as np
 import tensorrt as trt
@@ -8,14 +12,20 @@ import tensorrt as trt
 from .model import DEPTHS, HEADS, LAYER_NORM_EPSILON, PATCHES, REDUCTIONS, STRIDES
 
 
+_TYPES = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
+
+
 class EncoderGraph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, precision="fp32"):
+        if precision not in _TYPES:
+            raise ValueError(f"GLPN builds in fp16 or fp32, not {precision!r}")
         self.network = network
         self.weights = weights
         self.constants = []
+        self.dtype, self.np_dtype = _TYPES[precision]
 
     def constant(self, values):
-        array = np.ascontiguousarray(values, dtype=np.float32)
+        array = np.ascontiguousarray(values, dtype=self.np_dtype)
         self.constants.append(array)
         return self.network.add_constant(array.shape, trt.Weights(array)).get_output(0)
 
@@ -50,8 +60,9 @@ class EncoderGraph:
         return layer.get_output(0)
 
     def convolution(self, source, name, stride=1, padding=0, groups=1):
-        weight = self.weights[name + ".weight"]
-        bias = self.weights[name + ".bias"]
+        weight = np.ascontiguousarray(self.weights[name + ".weight"], dtype=self.np_dtype)
+        bias = np.ascontiguousarray(self.weights[name + ".bias"], dtype=self.np_dtype)
+        self.constants += [weight, bias]
         layer = self.network.add_convolution_nd(
             source, weight.shape[0], weight.shape[2:], trt.Weights(weight), trt.Weights(bias)
         )
@@ -100,9 +111,14 @@ class EncoderGraph:
         return self.affine(rows, prefix + ".output.dense")
 
     def attention_context(self, query, key, value, head_size):
-        # The network and both matrix products are FP32, including the softmax reduction.
-        logits = self.matmul(query, key, transpose_right=True)
-        scaled = self.multiply(logits, self.scalar(head_size ** -0.5, 4))
+        if self.dtype == trt.float16:
+            # Scale the query first so the fp16 dot products stay small.
+            query = self.multiply(query, self.scalar(head_size ** -0.5, 4))
+            scaled = self.matmul(query, key, transpose_right=True)
+        else:
+            # The FP32 network keeps both matrix products and the softmax reduction in FP32.
+            logits = self.matmul(query, key, transpose_right=True)
+            scaled = self.multiply(logits, self.scalar(head_size ** -0.5, 4))
         softmax = self.network.add_softmax(scaled)
         softmax.axes = 1 << 3
         return self.matmul(softmax.get_output(0), value)
@@ -140,7 +156,7 @@ class EncoderGraph:
         return self.to_grid(tokens, height, width)
 
 
-def build_plan(weights, height, width, shapes, *, verbose=False):
+def build_plan(weights, height, width, shapes, *, verbose=False, precision="fp16"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
@@ -148,14 +164,20 @@ def build_plan(weights, height, width, shapes, *, verbose=False):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 * 1024 ** 3)
-    graph = EncoderGraph(network, weights)
-    source = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
+    graph = EncoderGraph(network, weights, precision)
+    pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
+    source = pixels
+    if graph.dtype != trt.float32:
+        source = network.add_cast(pixels, graph.dtype).get_output(0)
     for index, expected in enumerate(shapes):
         source = graph.stage(source, index, expected[2], expected[3])
-        if tuple(source.shape) != expected or source.dtype != trt.float32:
+        if tuple(source.shape) != expected or source.dtype != graph.dtype:
             raise RuntimeError(f"GLPN stage {index + 1} has invalid TensorRT output geometry or dtype")
-        source.name = f"stage_{index + 1}"
-        network.mark_output(source)
+        output = source
+        if graph.dtype != trt.float32:
+            output = network.add_cast(source, trt.float32).get_output(0)
+        output.name = f"stage_{index + 1}"
+        network.mark_output(output)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("GLPN TensorRT engine build failed")
