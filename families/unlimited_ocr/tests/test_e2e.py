@@ -16,14 +16,15 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/unlimited-ocr-fp32.json").read_text(encoding="utf-8"))
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = [json.loads(path.read_text(encoding="utf-8"))
+             for path in sorted((ROOT / "manifests").glob("*.json"))]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 REGION = re.compile(
     r"\s*([a-z_]+)\s+\[(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\]\s*(.*?)\s*", re.DOTALL,
 )
 
 
-def _selection(config, case):
+def _selection(config, manifest, case):
     def names(option):
         return {name.strip() for group in config.getoption(option, default=[]) or ()
                 for name in group.split(",") if name.strip()}
@@ -33,7 +34,7 @@ def _selection(config, case):
     if file := config.getoption("--e2e-models-file", default=None):
         models.update(line.strip() for line in Path(file).read_text(encoding="utf-8").splitlines()
                       if line.strip() and not line.lstrip().startswith("#"))
-    if models and not models.intersection((MANIFEST["family"], MANIFEST["name"], MANIFEST["hf_id"], case)):
+    if models and not models.intersection((manifest["family"], manifest["name"], manifest["hf_id"], case)):
         pytest.skip("Unlimited-OCR is outside the requested model selection")
     if selected and case not in selected:
         pytest.skip("Unlimited-OCR is outside the requested case selection")
@@ -63,28 +64,29 @@ def _iou(a, b):
 @pytest.mark.e2e
 @pytest.mark.parametrize("case_name", sorted(CASES))
 def test_official_checkpoint_e2e(request, tmp_path, case_name):
-    _selection(request.config, case_name)
+    manifest, case = CASES[case_name]
+    _selection(request.config, manifest, case_name)
     import torch
     from huggingface_hub import snapshot_download
     from PIL import Image
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
-    case = CASES[case_name]
     checkpoint = Path(snapshot_download(
-        MANIFEST["hf_id"], revision=MANIFEST["hf_revision"],
+        manifest["hf_id"], revision=manifest["hf_revision"],
         allow_patterns=["*.json", "chat_template.jinja", "model-*-of-*.safetensors"],
     ))
-    assert checkpoint.name == MANIFEST["hf_revision"]
-    record_evidence("inputs", {"manifest": MANIFEST, "case": case})
-    record_evidence("checkpoint", {"hf_id": MANIFEST["hf_id"], "revision": checkpoint.name})
+    assert checkpoint.name == manifest["hf_revision"]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("checkpoint", {"hf_id": manifest["hf_id"], "revision": checkpoint.name})
     record_evidence("thresholds", {"exact_text": True, "exact_region_class": True,
                                    "minimum_box_iou": 0.98, "requires_eos": True})
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(
-            checkpoint, bundle, MANIFEST["family"], MANIFEST["task"], MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
+            checkpoint, bundle, manifest["family"], manifest["task"], manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
+            max_sequence_length=manifest["max_sequence_length"],
+            quantization=manifest.get("quantization"),
         ))
     settings = {"local_files_only": True, "trust_remote_code": False}
     processor = AutoProcessor.from_pretrained(checkpoint, **settings)
