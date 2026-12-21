@@ -5,7 +5,8 @@
 The transformer layers run in the work precision of the build (float16 by default, or
 float32); the encoder front end, the masks, the attention scores and softmax, the
 layer-norm statistics, the encoder output, the final projection to the vocabulary and the
-engine I/O stay float32.
+engine I/O stay float32. ``quant`` (a ``MoonshineQuantContext``) routes the projections it
+names through FP8 Q/DQ.
 """
 
 import numpy as np
@@ -21,10 +22,11 @@ def local_mask(length, left, right):
 
 
 _WORK = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
+_DUAL_GEMM_KNOB = "peep:match_dual_gemm"
 
 
 class Graph:
-    def __init__(self, weights, verbose, precision="fp32"):
+    def __init__(self, weights, verbose, precision="fp32", quant=None):
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -35,6 +37,15 @@ class Graph:
         self.options.clear_flag(trt.BuilderFlag.TF32)
         self.weights = weights
         self.work, self.work_np = _WORK[precision]
+        self.quant = quant
+        if quant is not None:
+            # Keep layer names so the plan inspector shows which kernels run.
+            self.options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+            if quant.has_fp8_weights and _DUAL_GEMM_KNOB in getattr(
+                self.options, "all_build_routes", ""
+            ):
+                # TensorRT's fused dual-GEMM kernel fails to compile with scalar-scale FP8.
+                self.options.build_route = f"-{_DUAL_GEMM_KNOB}=off"
 
     def cast(self, x, dtype):
         if x.dtype == dtype:
@@ -60,14 +71,17 @@ class Graph:
         return self.op(a, b, trt.ElementWiseOperation.PROD)
 
     def linear(self, x, name):
-        """``name`` in the type of ``x``."""
+        """``name`` in the type of ``x``; an FP8 Q/DQ matmul when the quant context names it."""
         dtype = np.float16 if x.dtype == trt.float16 else np.float32
+        weight = self.weights[name + ".weight"]
+        matmul = None
+        if self.quant is not None and self.quant.should_quantize(name):
+
+            def matmul(net, rows):
+                return self.quant.matmul(net, rows, name, weight)
+
         return g.add_linear(
-            self.net,
-            x,
-            self.weights[name + ".weight"],
-            self.weights.get(name + ".bias"),
-            dtype=dtype,
+            self.net, x, weight, self.weights.get(name + ".bias"), dtype=dtype, matmul=matmul
         )
 
     def norm(self, x, name, encoder=False):
@@ -121,8 +135,8 @@ class Graph:
         return bytes(plan)
 
 
-def build_encoder(weights, cfg, samples, verbose=False, precision="fp32"):
-    graph = Graph(weights, verbose, precision)
+def build_encoder(weights, cfg, samples, verbose=False, precision="fp32", quant=None):
+    graph = Graph(weights, verbose, precision, quant)
     net = graph.net
     enc = cfg["encoder_config"]
     width = enc["hidden_size"]
@@ -215,14 +229,14 @@ def build_encoder(weights, cfg, samples, verbose=False, precision="fp32"):
     return graph.finish()
 
 
-def build_decoder(weights, cfg, samples, length, verbose=False, precision="fp32"):
+def build_decoder(weights, cfg, samples, length, verbose=False, precision="fp32", quant=None):
     import torch
     from transformers import MoonshineStreamingConfig
     from transformers.models.moonshine_streaming.modeling_moonshine_streaming import (
         MoonshineStreamingRotaryEmbedding,
     )
 
-    graph = Graph(weights, verbose, precision)
+    graph = Graph(weights, verbose, precision, quant)
     net = graph.net
     heads = cfg["num_attention_heads"]
     dim = cfg["head_dim"]
