@@ -15,8 +15,8 @@
       "name": "p-h3-image-literal-prompt",
       "premerge": true,
       "prompts": [
-        "A watercolor painting of a small red cabin beside a quiet lake, pine trees and mountains.",
-        "A studio photograph of a blue ceramic teapot on a wooden table, soft morning light."
+        "An abstract watercolor wash with a deep red center fading gently into pale coral across the paper.",
+        "A studio photograph of a pastel pink backdrop with a broad soft shadow fading diagonally across it."
       ],
       "seed": 42,
       "num_inference_steps": 8,
