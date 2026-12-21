@@ -334,6 +334,15 @@ class FixedModulation(torch.nn.Module):
         return self.projected[index], self.embedded[index]
 
 
+def _single_batch_modulation(scale_shift_table, temb, _batch_size):
+    from diffusers.models.transformers.transformer_ltx2 import LTX2VideoTransformerBlock
+
+    # The denoiser takes a single sample. A batch size traced from a preceding
+    # plugin output obscures the modulation width and exports a conditional
+    # squeeze on the feature axis.
+    return LTX2VideoTransformerBlock.get_mod_params(scale_shift_table, temb, 1)
+
+
 class DenoisingGraph(torch.nn.Module):
     def __init__(self, model, *, publisher_precision=False):
         super().__init__()
@@ -357,6 +366,8 @@ class DenoisingGraph(torch.nn.Module):
         if publisher_precision:
             from diffusers.models.transformers.transformer_ltx2 import LTX2AdaLayerNormSingle
 
+            for block in model.transformer_blocks:
+                block.get_mod_params = _single_batch_modulation
             times = torch.tensor(DMD_SIGMAS[:-1], device="cuda", dtype=torch.float32) * 1000
             gate_scale = (
                 model.config.cross_attn_timestep_scale_multiplier

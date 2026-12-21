@@ -89,10 +89,8 @@ def test_left_padding_shift_preserves_source_stable_register_placement():
         assert torch.equal(actual_mask, expected_mask)
 
 
-@pytest.mark.gpu
-def test_frozen_rotary_and_time_graph_preserves_complete_joint_block():
-    torch.manual_seed(626)
-    original = LTX2VideoTransformer3DModel(
+def _joint_transformer(num_layers):
+    return LTX2VideoTransformer3DModel(
         in_channels=128,
         out_channels=128,
         audio_in_channels=128,
@@ -101,7 +99,7 @@ def test_frozen_rotary_and_time_graph_preserves_complete_joint_block():
         attention_head_dim=128,
         audio_num_attention_heads=2,
         audio_attention_head_dim=64,
-        num_layers=1,
+        num_layers=num_layers,
         cross_attention_dim=256,
         audio_cross_attention_dim=128,
         gated_attn=True,
@@ -112,6 +110,12 @@ def test_frozen_rotary_and_time_graph_preserves_complete_joint_block():
         rope_double_precision=True,
         use_prompt_embeddings=False,
     ).eval()
+
+
+@pytest.mark.gpu
+def test_frozen_rotary_and_time_graph_preserves_complete_joint_block():
+    torch.manual_seed(626)
+    original = _joint_transformer(num_layers=1)
     graph = DenoisingGraph(copy.deepcopy(original)).cuda().eval()
     original.cuda()
     video = torch.randn(1, 2, 128, 8, 8, device="cuda")
@@ -147,6 +151,29 @@ def test_frozen_rotary_and_time_graph_preserves_complete_joint_block():
         assert len(actual) == len(expected) == 2
         for observed, gold in zip(actual, expected, strict=True):
             torch.testing.assert_close(observed, gold, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.gpu
+def test_publisher_precision_denoiser_exports_two_joint_blocks(tmp_path):
+    torch.manual_seed(626)
+    # The second block receives a hidden state produced by the native plugins.
+    graph = DenoisingGraph(_joint_transformer(num_layers=2), publisher_precision=True)
+    plan = export_plan(
+        graph,
+        (
+            torch.zeros(1, 2, 128, 8, 8),
+            torch.zeros(1, 9, 128),
+            torch.zeros(1, 1024, 256),
+            torch.zeros(1, 1024, 128),
+            torch.ones(1, 1024, dtype=torch.int32),
+            torch.ones(1),
+        ),
+        ("video", "audio", "video_context", "audio_context", "attention_mask", "sigma"),
+        ("velocity", "audio_velocity"),
+        tmp_path,
+        publisher_precision=True,
+    )
+    assert plan
 
 
 @pytest.mark.gpu
