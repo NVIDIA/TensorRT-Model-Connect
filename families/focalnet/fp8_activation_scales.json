@@ -1,0 +1,28 @@
+{
+  "focalnet-c96x192x384x768-d2x2x6x2-s224-w1.5578e+02-9.1531e+02": {
+    "focalnet.encoder.stages.0.layers.0.mlp.fc1": 0.02896934747695923,
+    "focalnet.encoder.stages.0.layers.0.mlp.fc2": 0.03085175795214517,
+    "focalnet.encoder.stages.0.layers.1.mlp.fc1": 0.0320391229220799,
+    "focalnet.encoder.stages.0.layers.1.mlp.fc2": 0.011496989854744502,
+    "focalnet.encoder.stages.1.layers.0.mlp.fc1": 0.015261370156492506,
+    "focalnet.encoder.stages.1.layers.0.mlp.fc2": 0.013718669967991965,
+    "focalnet.encoder.stages.1.layers.1.mlp.fc1": 0.019504036222185408,
+    "focalnet.encoder.stages.1.layers.1.mlp.fc2": 0.014276707811014993,
+    "focalnet.encoder.stages.2.layers.0.mlp.fc1": 0.020348829882485524,
+    "focalnet.encoder.stages.2.layers.0.mlp.fc2": 0.011448781405176436,
+    "focalnet.encoder.stages.2.layers.1.mlp.fc1": 0.02430727013519832,
+    "focalnet.encoder.stages.2.layers.1.mlp.fc2": 0.011245773306914739,
+    "focalnet.encoder.stages.2.layers.2.mlp.fc1": 0.028952268617493764,
+    "focalnet.encoder.stages.2.layers.2.mlp.fc2": 0.012891997184072222,
+    "focalnet.encoder.stages.2.layers.3.mlp.fc1": 0.029717255915914263,
+    "focalnet.encoder.stages.2.layers.3.mlp.fc2": 0.017979430300848826,
+    "focalnet.encoder.stages.2.layers.4.mlp.fc1": 0.029483343873705183,
+    "focalnet.encoder.stages.2.layers.4.mlp.fc2": 0.018827793853623525,
+    "focalnet.encoder.stages.2.layers.5.mlp.fc1": 0.030240118503570557,
+    "focalnet.encoder.stages.2.layers.5.mlp.fc2": 0.028660071747643606,
+    "focalnet.encoder.stages.3.layers.0.mlp.fc1": 0.033589578100613186,
+    "focalnet.encoder.stages.3.layers.0.mlp.fc2": 0.0255995797259467,
+    "focalnet.encoder.stages.3.layers.1.mlp.fc1": 0.041974050658089776,
+    "focalnet.encoder.stages.3.layers.1.mlp.fc2": 0.040236869028636386
+  }
+}

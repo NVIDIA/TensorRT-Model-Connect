@@ -4,7 +4,8 @@
 """Strongly typed FocalNet dataflow in NCHW layout.
 
 The engine computes in fp16 (the default) or fp32. Its input pixels and output logits
-are fp32 in both cases; the fp16 engine casts at both ends.
+are fp32 in both cases; the fp16 engine casts at both ends. An fp16 engine can run the
+MLP projections in FP8 (see ``quantization``).
 """
 
 import numpy as np
@@ -36,7 +37,7 @@ def _output(layer, name, dtype=trt.float32):
     return tensor
 
 
-def build_engine(weights, verbose, precision="fp16"):
+def build_engine(weights, verbose, precision="fp16", quant_ctx=None):
     if precision not in _TYPES:
         raise ValueError(f"FocalNet builds in fp16 or fp32, not {precision!r}")
     dtype, np_dtype = _TYPES[precision]
@@ -55,6 +56,10 @@ def build_engine(weights, verbose, precision="fp16"):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
+    if quant_ctx is not None:
+        from .quantization import configure_fp8_build
+
+        configure_fp8_build(config, quant_ctx)
 
     def constant(values, name):
         values = cast_array(values)
@@ -71,9 +76,16 @@ def build_engine(weights, verbose, precision="fp16"):
             bias = trt.Weights(cast_array(weights[f"{name}.bias"]))
         else:
             bias = trt.Weights(dtype)
-        layer = network.add_convolution_nd(
-            value, kernel.shape[0], kernel.shape[2:], trt.Weights(cast_array(kernel)), bias
-        )
+        if quant_ctx is not None and quant_ctx.should_quantize(name):
+            value = quant_ctx.quantize_input(network, value, name)
+            layer = network.add_convolution_nd(
+                value, kernel.shape[0], kernel.shape[2:], trt.Weights(dtype), bias
+            )
+            layer.set_input(1, quant_ctx.kernel(network, name))
+        else:
+            layer = network.add_convolution_nd(
+                value, kernel.shape[0], kernel.shape[2:], trt.Weights(cast_array(kernel)), bias
+            )
         result = _output(layer, name, dtype)
         layer.stride_nd = (stride, stride)
         layer.padding_nd = (padding, padding)

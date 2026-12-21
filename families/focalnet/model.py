@@ -27,7 +27,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.quantization not in (None, "none")
+        or request.quantization not in (None, "none", "fp8")
         or request.fp32_layers
         or request.mtp_seq_len is not None
         or request.graph_transform is not None
@@ -42,7 +42,12 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     weights = load_weights(request.model_dir)
     from .graph import build_engine
 
-    plan = build_engine(weights, request.verbose, precision)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import calibrate_focalnet
+
+        quant_ctx = calibrate_focalnet(weights, request.quantization, precision=precision)
+    plan = build_engine(weights, request.verbose, precision, quant_ctx)
     writer.set_header(family="focalnet", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", metadata)
