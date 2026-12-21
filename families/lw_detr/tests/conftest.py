@@ -9,10 +9,12 @@ import pytest
 from .selection import selection
 
 _TEST_ROOT = Path(__file__).resolve().parent
-_MANIFEST = json.loads((_TEST_ROOT / "manifests/lwdetr-small-60e-coco.json").read_text())
-_FAMILY = _MANIFEST["family"]
-_CASE_NAME = _MANIFEST["testcases"][0]["name"]
-_OWN_NAMES = {_FAMILY, _MANIFEST["name"], _CASE_NAME}
+_MANIFESTS = [
+    json.loads(path.read_text()) for path in sorted((_TEST_ROOT / "manifests").glob("*.json"))
+]
+_FAMILY = "lw_detr"
+_CASE_NAMES = {case["name"] for manifest in _MANIFESTS for case in manifest["testcases"]}
+_OWN_NAMES = {_FAMILY} | {manifest["name"] for manifest in _MANIFESTS} | _CASE_NAMES
 
 
 def _is_own_item(item) -> bool:
@@ -29,8 +31,10 @@ def _is_own_item(item) -> bool:
 def pytest_collection_modifyitems(config, items):
     """Validate explicit LW-DETR selectors without altering other families' collection."""
     models, requested = selection(config)
-    if models and requested and (_OWN_NAMES & models) and _CASE_NAME not in requested:
-        raise pytest.UsageError(f"Selection for {_FAMILY} must include testcase {_CASE_NAME}")
+    if models and requested and (_OWN_NAMES & models) and not (_CASE_NAMES & requested):
+        raise pytest.UsageError(
+            f"Selection for {_FAMILY} must include a testcase of {sorted(_CASE_NAMES)}"
+        )
     if models or not requested:
         return
     if any(not _is_own_item(item) for item in items):

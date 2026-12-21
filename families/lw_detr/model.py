@@ -11,8 +11,8 @@ from .checkpoint import SCORE_THRESHOLD, TOP_K, read_config
 def build(request, writer):
     if request.task != "image_to_boxes" or request.backend != "trt":
         raise ValueError("LW-DETR requires task=image_to_boxes and backend=trt")
-    if request.precision != "fp32":
-        raise ValueError("LW-DETR requires fp32 precision")
+    if request.precision not in ("fp16", "fp32"):
+        raise ValueError("LW-DETR requires fp16 or fp32 precision")
     if request.dynamic_kv_cache:
         raise NotImplementedError("lw_detr does not support dynamic_kv_cache")
     if (
@@ -38,6 +38,7 @@ def build(request, writer):
             f"LW-DETR requires fixed input dimensions {config.input_height}x{config.input_width}"
         )
 
+    import numpy as np
     import tensorrt as trt
 
     from .graph import Graph
@@ -49,14 +50,15 @@ def build(request, writer):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
-    options.builder_optimization_level = 1
+    options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
 
     pixels = network.add_input(
         "pixel_values", trt.float32, (1, 3, config.input_height, config.input_width)
     )
-    logits, pred_boxes = Graph(network, weights).outputs(pixels, config)
+    work_dtype = np.float16 if request.precision == "fp16" else np.float32
+    logits, pred_boxes = Graph(network, weights, work_dtype).outputs(pixels, config)
     if (
         logits.dtype != trt.float32
         or tuple(logits.shape) != (1, config.num_queries, config.num_classes)

@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strongly typed FP32 TensorRT graph for LW-DETR object detection."""
+"""Strongly typed TensorRT graph for LW-DETR object detection.
+
+The ViT backbone and the multi-scale projector run in the work precision (fp16 or
+fp32). The two-stage proposal selection, the deformable decoder and the heads always
+run in float32, so top-k selection and box refinement keep the reference precision.
+The engine input and outputs are float32 in both precisions.
+"""
 
 import numpy as np
 import tensorrt as trt
@@ -33,13 +39,29 @@ def build_encoder_proposals(spatial_shapes: tuple[tuple[int, int], ...]):
 
 
 class Graph:
-    def __init__(self, network: trt.INetworkDefinition, weights: dict[str, np.ndarray]):
+    def __init__(
+        self,
+        network: trt.INetworkDefinition,
+        weights: dict[str, np.ndarray],
+        work_dtype=np.float32,
+    ):
         self.network = network
         self.weights = weights
+        self.work_dtype = np.dtype(work_dtype)
+        if self.work_dtype not in (np.dtype(np.float16), np.dtype(np.float32)):
+            raise ValueError(f"LW-DETR work dtype must be float16 or float32, got {work_dtype}")
+        # Float constants and weights take this dtype; outputs() switches it per region.
+        self.dtype = np.dtype(np.float32)
 
-    def constant(self, data, dtype=np.float32):
-        array = np.ascontiguousarray(np.asarray(data, dtype=dtype))
+    def constant(self, data, dtype=None):
+        array = np.ascontiguousarray(np.asarray(data, dtype=self.dtype if dtype is None else dtype))
         return self.network.add_constant(array.shape, array).get_output(0)
+
+    def cast(self, tensor, dtype):
+        target = trt.float16 if np.dtype(dtype) == np.float16 else trt.float32
+        if tensor.dtype == target:
+            return tensor
+        return self.network.add_cast(tensor, target).get_output(0)
 
     def elt(self, left, right, op):
         return self.network.add_elementwise(left, right, op).get_output(0)
@@ -107,8 +129,8 @@ class Graph:
 
     def conv_norm(self, tensor, prefix: str, out_ch: int, kernel: int, stride: int, eps: float, act):
         in_ch = int(tensor.shape[1])
-        w = self.weight(f"{prefix}.conv.weight", (out_ch, in_ch, kernel, kernel))
-        zero_bias = np.zeros(out_ch, dtype=np.float32)
+        w = self.weight(f"{prefix}.conv.weight", (out_ch, in_ch, kernel, kernel)).astype(self.dtype)
+        zero_bias = np.zeros(out_ch, dtype=self.dtype)
         layer = self.network.add_convolution_nd(tensor, out_ch, (kernel, kernel), w, zero_bias)
         layer.stride_nd = (stride, stride)
         pad = kernel // 2
@@ -125,8 +147,8 @@ class Graph:
 
     def deconv_2x(self, tensor, prefix: str, out_ch: int):
         in_ch = int(tensor.shape[1])
-        w = self.weight(f"{prefix}.weight", (in_ch, out_ch, 2, 2))
-        b = self.weight(f"{prefix}.bias", (out_ch,))
+        w = self.weight(f"{prefix}.weight", (in_ch, out_ch, 2, 2)).astype(self.dtype)
+        b = self.weight(f"{prefix}.bias", (out_ch,)).astype(self.dtype)
         layer = self.network.add_deconvolution_nd(tensor, out_ch, (2, 2), w, b)
         layer.stride_nd = (2, 2)
         layer.padding_nd = (0, 0)
@@ -187,7 +209,11 @@ class Graph:
             "model.backbone.backbone.embeddings.projection.bias", (bb.hidden_size,)
         )
         conv = self.network.add_convolution_nd(
-            pixels, bb.hidden_size, (bb.patch_size, bb.patch_size), proj_w, proj_b
+            self.cast(pixels, self.dtype),
+            bb.hidden_size,
+            (bb.patch_size, bb.patch_size),
+            proj_w.astype(self.dtype),
+            proj_b.astype(self.dtype),
         )
         conv.stride_nd = (bb.patch_size, bb.patch_size)
         emb = conv.get_output(0)
@@ -413,8 +439,11 @@ class Graph:
         return self.linear(out, f"{prefix}.output_proj", d_model)
 
     def outputs(self, pixels, config: ModelConfig):
+        self.dtype = self.work_dtype
         features = self.vit_backbone(pixels, config)
         projected = self.projector(features, config)
+        projected = [self.cast(feat, np.float32) for feat in projected]
+        self.dtype = np.dtype(np.float32)
 
         flat_levels = []
         for feat, (h_l, w_l) in zip(projected, config.spatial_shapes, strict=True):
