@@ -7,7 +7,6 @@ set_source_files_properties(native_visual.cpp PROPERTIES COMPILE_OPTIONS -ffp-co
 
 add_library(trtmc_model_qwen4_moe SHARED
   chat_encoder.cpp
-  experts.cpp
   gdn_kernels_init.cpp
   lexical_table.cpp
   native_decoder.cpp
