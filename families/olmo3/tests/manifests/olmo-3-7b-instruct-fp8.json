@@ -1,0 +1,34 @@
+{
+  "name": "olmo-3-7b-instruct-fp8",
+  "hf_id": "allenai/Olmo-3-7B-Instruct",
+  "hf_revision": "6e5971d9eba42665f5bd5a0fcf047f299ce1dccc",
+  "bundle": "olmo-3-7b-instruct-fp8.bundle",
+  "family": "olmo3",
+  "task": "text_continuation",
+  "precision": "bf16",
+  "quantization": "fp8",
+  "max_sequence_length": 512,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "olmo-3-7b-instruct-fp8-months",
+      "premerge": true,
+      "prompt_file": "months.txt",
+      "max_new_tokens": 1,
+      "use_chat_template": false,
+      "expected": "March",
+      "teacher_forced_tokens": 96,
+      "teacher_forced_prompt": "Write a detailed paragraph about the history of astronomy."
+    },
+    {
+      "name": "olmo-3-7b-instruct-fp8-sequence",
+      "premerge": true,
+      "prompt_file": "sequence.txt",
+      "max_new_tokens": 8,
+      "use_chat_template": true,
+      "expected": "10, 12",
+      "teacher_forced_tokens": 96,
+      "teacher_forced_prompt": "Explain step by step how a refrigerator keeps food cold."
+    }
+  ]
+}

@@ -80,3 +80,17 @@ def load_weights(
             name: readers[index[name]].get_tensor(name).astype(storage, copy=False)
             for name in expected
         }
+
+
+def quantized_tensors(model_dir: Path) -> list[str]:
+    """Tensor names or config entries that only a quantized checkpoint has."""
+    config = read_json(model_dir / "config.json")
+    found = ["config.json: quantization_config"] if "quantization_config" in config else []
+    index_path = model_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        names = read_json(index_path).get("weight_map", {})
+    else:
+        with safe_open(model_dir / "model.safetensors", framework="numpy") as reader:
+            names = list(reader.keys())
+    suffixes = ("weight_scale", "input_scale", "weight_scale_2", "_amax")
+    return found + sorted(name for name in names if name.endswith(suffixes))
