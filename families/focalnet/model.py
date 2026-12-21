@@ -19,8 +19,9 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
         raise NotImplementedError("focalnet does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("focalnet does not support max_prefill_tokens")
-    if request.task != "image_to_class_scores" or request.precision.lower() != "fp32":
-        raise ValueError("FocalNet Tiny requires image_to_class_scores at FP32 precision")
+    precision = request.precision.lower()
+    if request.task != "image_to_class_scores" or precision not in ("fp16", "fp32"):
+        raise ValueError("FocalNet Tiny requires image_to_class_scores at FP16 or FP32 precision")
     if (
         request.backend != "trt"
         or request.max_batch_size != 1
@@ -41,7 +42,7 @@ def build(request: BuildRequest, writer: BundleWriter) -> None:
     weights = load_weights(request.model_dir)
     from .graph import build_engine
 
-    plan = build_engine(weights, request.verbose)
+    plan = build_engine(weights, request.verbose, precision)
     writer.set_header(family="focalnet", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json("runtime.json", metadata)
