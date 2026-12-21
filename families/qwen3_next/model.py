@@ -62,6 +62,7 @@ def build(request, writer):
             "conv_dim": config.conv_dim,
             "max_sequence_length": limit,
             "precision": request.precision,
+            "mixer_precision": "fp32",
             "routing_contract": "reference_topk_retry_v1",
         },
     )

@@ -43,10 +43,10 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
     import torch
     from tensorrt_model_connect import BuildRequest, build
     from tensorrt_model_connect.model_support import load_model_metadata, resolve_family
-    from families.qwen3_next.tests.reference import load_full_model
+    from families.qwen3_next.tests.reference import OfficialReference
 
     assert manifest["trust_remote_code"] is False
-    assert case["reference_precision"] == manifest["precision"]
+    assert case["reference_precision"] == "fp32"
     thresholds = json.loads((directory / "thresholds" / (case["name"] + ".json")).read_text())[
         "threshold_overrides"
     ]
@@ -115,20 +115,18 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         ids = tokenizer.encode(case["prompt"], add_special_tokens=False).ids
         assert ids == metadata["prompt_ids"], "native tokenization must match upstream exactly"
         assert np.isfinite(actual).all()
-    torch.set_num_threads(8)
     with evidence_stage("reference"):
-        reference = load_full_model(checkpoint)
-        rows = []
-        prefix_ids = torch.tensor([ids], dtype=torch.long)
-        cache = None
-        with torch.inference_mode():
-            for token in metadata["generated_ids"]:
-                output = reference(input_ids=prefix_ids, past_key_values=cache, use_cache=True)
-                rows.append(output.logits[0, -1].float().numpy().copy())
-                cache = output.past_key_values
-                prefix_ids = torch.tensor([[token]], dtype=torch.long)
-        expected = np.stack(rows)
-        record_evidence("reference", {"logits": expected})
+        threads = torch.get_num_threads()
+        precision = torch.get_float32_matmul_precision()
+        try:
+            torch.set_num_threads(8)
+            torch.set_float32_matmul_precision("highest")
+            expected = OfficialReference(checkpoint).replay_fp32(ids, metadata["generated_ids"])
+        finally:
+            torch.set_float32_matmul_precision(precision)
+            torch.set_num_threads(threads)
+        assert np.isfinite(expected).all()
+        record_evidence("reference", {"precision": case["reference_precision"], "logits": expected})
     assert tokenizer.decode(metadata["generated_ids"], skip_special_tokens=True) == metadata["text"]
     assert actual.shape == expected.shape
     relative = np.linalg.norm(actual - expected, axis=1) / np.maximum(
@@ -144,6 +142,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
         "relative_l2": relative.tolist(),
         "cosine_similarity": cosine.tolist(),
         "top1_agreement": top1,
+        "reference_precision": case["reference_precision"],
         "reference_top1_ids": expected.argmax(-1).tolist(),
         "prompt": case["prompt"],
         "native": metadata,

@@ -27,7 +27,7 @@ double elapsed(Clock::time_point start) {
 }
 
 struct Cache {
-    std::vector<std::uint16_t> k, v, conv;
+    std::vector<char> k, v, conv;
     std::vector<float> recurrent;
     std::int64_t length{1};
     bool dummy{true};
@@ -40,6 +40,11 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
         config_ = nlohmann::json::parse(raw.begin(), raw.end());
         if (config_.value("routing_contract", "") != "reference_topk_retry_v1")
             throw std::runtime_error("Qwen3Next bundle has an incompatible routing contract");
+        const auto mixer_precision = config_.value("mixer_precision", "bf16");
+        if (mixer_precision == "fp32")
+            mixer_dtype_ = DType::kFloat32;
+        else if (mixer_precision != "bf16")
+            throw std::runtime_error("unsupported Qwen3Next mixer precision");
         experts_ = config_.at("num_experts");
         experts_per_token_ = config_.at("num_experts_per_tok");
         hidden_ = config_.at("hidden_size");
@@ -59,7 +64,7 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
             linear_heads_ <= 0 || key_dim_ <= 0 || value_dim_ <= 0)
             throw std::runtime_error("invalid Qwen3Next runtime dimensions");
         embedding_ = context.reader.read_section("embedding.bf16");
-        if (embedding_.size() != static_cast<std::size_t>(hidden_) * vocab_ * 2)
+        if (embedding_.size() != static_cast<std::size_t>(hidden_) * vocab_ * sizeof(std::uint16_t))
             throw std::runtime_error("invalid Qwen3Next embedding section");
         const auto tokenizer = context.reader.read_section("tokenizer.json");
         tokenizer_ = CreateBpeTokenizer(tokenizer.data(), tokenizer.size(), false);
@@ -157,15 +162,16 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
         position_ = 0;
         routing_retries_ = 0;
         caches_.assign(layers_.size(), {});
+        const auto mixer_bytes = dtype_size(mixer_dtype_);
         for (std::size_t i = 0; i < caches_.size(); ++i) {
             auto& cache = caches_[i];
             if (types_[i] == "linear_attention") {
-                cache.conv.assign(static_cast<std::size_t>(conv_dim_) * history_, 0);
+                cache.conv.assign(static_cast<std::size_t>(conv_dim_) * history_ * mixer_bytes, 0);
                 cache.recurrent.assign(
                     static_cast<std::size_t>(linear_heads_) * key_dim_ * value_dim_, 0.0F);
             } else {
-                cache.k.assign(static_cast<std::size_t>(heads_) * dim_, 0);
-                cache.v.assign(static_cast<std::size_t>(heads_) * dim_, 0);
+                cache.k.assign(static_cast<std::size_t>(heads_) * dim_ * mixer_bytes, 0);
+                cache.v.assign(static_cast<std::size_t>(heads_) * dim_ * mixer_bytes, 0);
             }
         }
     }
@@ -200,21 +206,32 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
     std::vector<float> step(std::int32_t token) {
         if (token < 0 || token >= vocab_ || position_ >= limit_)
             throw std::out_of_range("Qwen3Next token or position outside model capacity");
-        std::vector<std::uint16_t> hidden(hidden_);
-        std::memcpy(hidden.data(),
-                    embedding_.data() + static_cast<std::size_t>(token) * hidden_ * 2, hidden_ * 2);
+        const auto mixer_bytes = dtype_size(mixer_dtype_);
+        std::vector<char> hidden(static_cast<std::size_t>(hidden_) * mixer_bytes);
+        const auto* token_embedding =
+            embedding_.data() + static_cast<std::size_t>(token) * hidden_ * sizeof(std::uint16_t);
+        if (mixer_dtype_ == DType::kBFloat16) {
+            std::memcpy(hidden.data(), token_embedding, hidden.size());
+        } else {
+            for (std::size_t i = 0; i < static_cast<std::size_t>(hidden_); ++i) {
+                std::uint16_t bits;
+                std::memcpy(&bits, token_embedding + i * sizeof(bits), sizeof(bits));
+                // BF16 stores the upper 16 bits of the FP32 representation.
+                const auto widened = static_cast<std::uint32_t>(bits) << 16;
+                std::memcpy(hidden.data() + i * sizeof(widened), &widened, sizeof(widened));
+            }
+        }
         for (std::size_t i = 0; i < layers_.size(); ++i) {
             auto& cache = caches_[i];
             TensorMap inputs;
-            inputs["hidden"] = {hidden.data(), {1, hidden_}, DType::kBFloat16};
+            inputs["hidden"] = {hidden.data(), {1, hidden_}, mixer_dtype_};
             if (types_[i] == "linear_attention") {
-                inputs["conv_state"] = {cache.conv.data(), {conv_dim_, history_}, DType::kBFloat16};
+                inputs["conv_state"] = {cache.conv.data(), {conv_dim_, history_}, mixer_dtype_};
                 inputs["recurrent_state"] = {
                     cache.recurrent.data(), {linear_heads_, key_dim_, value_dim_}, DType::kFloat32};
                 const auto outputs = route_layer(*layers_[i], inputs);
-                std::memcpy(hidden.data(), outputs.at("hidden_out").data, hidden_ * 2);
-                std::memcpy(cache.conv.data(), outputs.at("present_conv").data,
-                            cache.conv.size() * 2);
+                std::memcpy(hidden.data(), outputs.at("hidden_out").data, hidden.size());
+                std::memcpy(cache.conv.data(), outputs.at("present_conv").data, cache.conv.size());
                 std::memcpy(cache.recurrent.data(), outputs.at("present_recurrent").data,
                             cache.recurrent.size() * sizeof(float));
             } else {
@@ -222,27 +239,29 @@ class Pipeline final : public ITextGeneration, public Diagnostics {
                 if (cache.dummy)
                     mask.front() = -1e30F;
                 inputs["position"] = {&position_, {1}, DType::kInt32};
-                inputs["past_k"] = {cache.k.data(), {heads_, cache.length, dim_}, DType::kBFloat16};
-                inputs["past_v"] = {cache.v.data(), {heads_, cache.length, dim_}, DType::kBFloat16};
+                inputs["past_k"] = {cache.k.data(), {heads_, cache.length, dim_}, mixer_dtype_};
+                inputs["past_v"] = {cache.v.data(), {heads_, cache.length, dim_}, mixer_dtype_};
                 inputs["mask"] = {mask.data(), {1, 1, cache.length + 1}, DType::kFloat32};
                 const auto outputs = route_layer(*layers_[i], inputs);
-                std::memcpy(hidden.data(), outputs.at("hidden_out").data, hidden_ * 2);
+                std::memcpy(hidden.data(), outputs.at("hidden_out").data, hidden.size());
                 ++cache.length;
-                cache.k.resize(static_cast<std::size_t>(heads_) * cache.length * dim_);
+                cache.k.resize(static_cast<std::size_t>(heads_) * cache.length * dim_ *
+                               mixer_bytes);
                 cache.v.resize(cache.k.size());
-                std::memcpy(cache.k.data(), outputs.at("present_k").data, cache.k.size() * 2);
-                std::memcpy(cache.v.data(), outputs.at("present_v").data, cache.v.size() * 2);
+                std::memcpy(cache.k.data(), outputs.at("present_k").data, cache.k.size());
+                std::memcpy(cache.v.data(), outputs.at("present_v").data, cache.v.size());
             }
         }
         ++position_;
         TensorMap inputs;
-        inputs["hidden"] = {hidden.data(), {1, hidden_}, DType::kBFloat16};
+        inputs["hidden"] = {hidden.data(), {1, hidden_}, mixer_dtype_};
         const auto output = head_->forward(inputs).at("logits");
         const auto* data = static_cast<const float*>(output.data);
         return {data, data + vocab_};
     }
 
     nlohmann::json config_;
+    DType mixer_dtype_{DType::kBFloat16};
     std::uint64_t routing_retries_{0};
     std::int32_t experts_, experts_per_token_;
     std::int32_t hidden_, heads_, dim_, vocab_, limit_, position_{0};

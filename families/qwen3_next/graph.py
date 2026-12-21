@@ -63,6 +63,15 @@ class Graph:
         return self.n.add_elementwise(a, b, operation).get_output(0)
 
     def add(self, a, b):
+        if a.dtype == b.dtype == trt.bfloat16:
+            # A BF16 multiply followed by an add can fuse in TensorRT.
+            # Widen the already-rounded operands before adding them.
+            result = self.binary(
+                self.cast(a, trt.float32),
+                self.cast(b, trt.float32),
+                trt.ElementWiseOperation.SUM,
+            )
+            return self.cast(result, trt.bfloat16)
         return self.binary(a, b, trt.ElementWiseOperation.SUM)
 
     def sub(self, a, b):
@@ -132,7 +141,7 @@ class Graph:
         return self.linear(self.mul(gate, up), prefix + ".down_proj.weight")
 
     def l2norm(self, value):
-        # Match the official torch fallback's BF16 product/reduction boundary.
+        # Match the fallback's product and reduction precision.
         square = self.mul(value, value)
         total = self.reduce(square, trt.ReduceOperation.SUM, len(value.shape) - 1)
         epsilon = self.constant(np.full((1,) * len(value.shape), 1e-6), value.dtype)
@@ -175,7 +184,7 @@ class Graph:
         position = self.n.add_input("position", trt.int32, (1,))
         query, key = self.partial_rope(query, position, c), self.partial_rope(key, position, c)
         for name, current in (("k", key), ("v", val)):
-            past = self.n.add_input("past_" + name, trt.bfloat16, (kv, -1, d))
+            past = self.n.add_input("past_" + name, value.dtype, (kv, -1, d))
             joined = self.concat([past, current], 1)
             joined.name = "present_" + name
             self.n.mark_output(joined)
@@ -228,7 +237,7 @@ class Graph:
             (channels, 1),
         )
         history = self.n.add_input(
-            "conv_state", trt.bfloat16, (channels, c.linear_conv_kernel_dim - 1)
+            "conv_state", value.dtype, (channels, c.linear_conv_kernel_dim - 1)
         )
         window = self.concat([history, current], 1)
         present = self.slice(window, (0, 1), (channels, c.linear_conv_kernel_dim - 1))
@@ -243,7 +252,7 @@ class Graph:
             1,
             False,
         )
-        convolved = self.silu(self.cast(convolved, trt.bfloat16))
+        convolved = self.silu(self.cast(convolved, value.dtype))
         query = self.reshape(self.slice(convolved, (0,), (kh * kd,)), (kh, kd))
         key = self.reshape(self.slice(convolved, (kh * kd,), (kh * kd,)), (kh, kd))
         val = self.reshape(self.slice(convolved, (kh * kd * 2,), (vh * vd,)), (vh, vd))
@@ -282,17 +291,16 @@ class Graph:
             self.reduce(
                 self.mul(state, self.reshape(query, (vh, kd, 1))), trt.ReduceOperation.SUM, 1, False
             ),
-            trt.bfloat16,
+            value.dtype,
         )
-        # The gated norm deliberately rounds normalization and affine scaling
-        # to BF16 before the FP32 SiLU gate, as in the official torch fallback.
-        normalized = self.cast(self.normalize(output, c.rms_norm_eps), trt.bfloat16)
+        # The gated norm and its SiLU gate use the mixer precision.
+        normalized = self.cast(self.normalize(output, c.rms_norm_eps), value.dtype)
         normalized = self.mul(
-            normalized, self.weight(prefix + ".norm.weight", trt.bfloat16, (1, vd))
+            normalized, self.weight(prefix + ".norm.weight", value.dtype, (1, vd))
         )
         normalized = self.cast(
             self.mul(self.cast(normalized, trt.float32), self.silu(self.cast(z, trt.float32))),
-            trt.bfloat16,
+            value.dtype,
         )
         return self.linear(self.reshape(normalized, (1, vh * vd)), prefix + ".out_proj.weight")
 
@@ -323,10 +331,8 @@ class Graph:
         )
         return selected, probabilities
 
-    def moe(self, value, prefix, c):
-        scores = self.n.add_softmax(
-            self.cast(self.linear(value, prefix + ".gate.weight"), trt.float32)
-        )
+    def moe(self, value, router_input, prefix, c):
+        scores = self.n.add_softmax(self.linear(router_input, prefix + ".gate.weight"))
         scores.axes = 1 << 1
         selected, probabilities = self.routing(scores.get_output(0), c)
         # The full upstream model uses grouped expert execution. Preserve the
@@ -360,7 +366,9 @@ class Graph:
 
 def layer_network(network, weights, config, index):
     g = Graph(network, weights)
-    value = network.add_input("hidden", trt.bfloat16, (1, config.hidden_size))
+    # Preserve residual precision and use the unrounded normalized activation
+    # for expert selection. The expert network still consumes BF16 activations.
+    value = network.add_input("hidden", trt.float32, (1, config.hidden_size))
     prefix = f"model.layers.{index}"
     normalized = g.norm(value, prefix + ".input_layernorm.weight", config.rms_norm_eps)
     mixer = (
@@ -370,7 +378,8 @@ def layer_network(network, weights, config, index):
     )
     residual = g.add(value, mixer)
     normalized = g.norm(residual, prefix + ".post_attention_layernorm.weight", config.rms_norm_eps)
-    output = g.add(residual, g.moe(normalized, prefix + ".mlp", config))
+    expert_output = g.moe(g.cast(normalized, trt.bfloat16), normalized, prefix + ".mlp", config)
+    output = g.add(residual, g.cast(expert_output, trt.float32))
     output.name = "hidden_out"
     network.mark_output(output)
     return g
@@ -378,9 +387,9 @@ def layer_network(network, weights, config, index):
 
 def head_network(network, weights, config):
     g = Graph(network, weights)
-    value = network.add_input("hidden", trt.bfloat16, (1, config.hidden_size))
+    value = network.add_input("hidden", trt.float32, (1, config.hidden_size))
     normalized = g.norm(value, "model.norm.weight", config.rms_norm_eps)
-    output = g.cast(g.linear(normalized, "lm_head.weight"), trt.float32)
+    output = g.linear(normalized, "lm_head.weight")
     output.name = "logits"
     network.mark_output(output)
     return g

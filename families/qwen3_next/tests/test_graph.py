@@ -28,16 +28,20 @@ def test_checkpoint_layer(index):
     config = Config.load(root)
     plan = engine(Weights(root), config, index, 1024)
     random = np.random.default_rng(20261111)
-    hidden = random.normal(0, 0.2, (1, config.hidden_size)).astype(ml_dtypes.bfloat16)
+    hidden = (
+        random.normal(0, 0.2, (1, config.hidden_size)).astype(ml_dtypes.bfloat16).astype(np.float32)
+    )
     inputs = {
         "hidden": hidden,
         "force_routing": np.array([0], dtype=np.int32),
         "forced_experts": np.zeros(config.num_experts_per_tok, dtype=np.int32),
     }
     if config.layer_types[index] == "linear_attention":
-        inputs["conv_state"] = random.normal(
-            0, 0.1, (config.conv_dim, config.linear_conv_kernel_dim - 1)
-        ).astype(ml_dtypes.bfloat16)
+        inputs["conv_state"] = (
+            random.normal(0, 0.1, (config.conv_dim, config.linear_conv_kernel_dim - 1))
+            .astype(ml_dtypes.bfloat16)
+            .astype(np.float32)
+        )
         inputs["recurrent_state"] = random.normal(
             0,
             0.001,
@@ -49,8 +53,12 @@ def test_checkpoint_layer(index):
         ).astype(np.float32)
     else:
         shape = (config.num_key_value_heads, 4, config.head_dim)
-        inputs["past_k"] = random.normal(0, 0.2, shape).astype(ml_dtypes.bfloat16)
-        inputs["past_v"] = random.normal(0, 0.2, shape).astype(ml_dtypes.bfloat16)
+        inputs["past_k"] = (
+            random.normal(0, 0.2, shape).astype(ml_dtypes.bfloat16).astype(np.float32)
+        )
+        inputs["past_v"] = (
+            random.normal(0, 0.2, shape).astype(ml_dtypes.bfloat16).astype(np.float32)
+        )
         inputs["mask"] = np.zeros((1, 1, 5), dtype=np.float32)
         inputs["mask"][..., 0] = -1e30
         inputs["position"] = np.array([3], dtype=np.int32)
@@ -69,15 +77,11 @@ def test_checkpoint_layer(index):
         actual = run(plan, inputs)
     assert np.array_equal(actual["selected_experts"].reshape(-1), selected)
 
-    def tensor(value):
-        t = torch.from_numpy(value.astype(np.float32))
-        return t.to(torch.bfloat16) if value.dtype == ml_dtypes.bfloat16 else t
-
     reference = OfficialReference(root).run_layer(
         index,
-        tensor(hidden),
+        torch.from_numpy(hidden),
         {
-            key: tensor(value)
+            key: torch.from_numpy(value)
             for key, value in inputs.items()
             if key not in {"hidden", "position", "force_routing", "forced_experts"}
         },

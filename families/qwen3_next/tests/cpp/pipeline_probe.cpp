@@ -13,6 +13,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 using namespace trtmc;
@@ -24,6 +25,7 @@ void check(bool value, const char* message) {
 
 struct Probe {
     int mode;
+    DType mixer_dtype;
     int forwards{0};
     int completed{0};
     int forced{0};
@@ -34,15 +36,23 @@ class Module final : public ITrtModule {
   public:
     Module(bool head, Probe& probe) : head_(head), probe_(probe) {}
     TensorMap forward(const TensorMap& inputs) override {
+        const bool fp32 = probe_.mixer_dtype == DType::kFloat32;
+        const auto& hidden = inputs.at("hidden");
+        check(hidden.dtype == probe_.mixer_dtype, "hidden input has the declared mixer dtype");
         if (head_) {
-            check(*static_cast<const uint16_t*>(inputs.at("hidden").data) == 0x4000,
+            check(fp32 ? *static_cast<const float*>(hidden.data) == 2.0F
+                       : *static_cast<const uint16_t*>(hidden.data) == 0x4000,
                   "head must receive only the accepted hidden output");
             return {{"logits", {logits_.data(), {1, 2}, DType::kFloat32}}};
         }
         ++probe_.forwards;
-        check(*static_cast<const uint16_t*>(inputs.at("hidden").data) == 0x3f80,
+        check(fp32 ? *static_cast<const float*>(hidden.data) == 1.0F
+                   : *static_cast<const uint16_t*>(hidden.data) == 0x3f80,
               "retry must retain the original hidden input");
-        check(*static_cast<const uint16_t*>(inputs.at("conv_state").data) == probe_.completed,
+        const auto& conv = inputs.at("conv_state");
+        check(conv.dtype == probe_.mixer_dtype, "convolution cache has the declared mixer dtype");
+        check(fp32 ? *static_cast<const float*>(conv.data) == probe_.completed
+                   : *static_cast<const uint16_t*>(conv.data) == probe_.completed,
               "only the final forward may commit convolution state");
         check(*static_cast<const float*>(inputs.at("recurrent_state").data) == probe_.completed,
               "only the final forward may commit recurrent state");
@@ -59,11 +69,15 @@ class Module final : public ITrtModule {
             ++probe_.completed;
         hidden_[0] = accepted ? 0x4000 : 0x7777;
         conv_.fill(accepted ? static_cast<uint16_t>(probe_.completed) : 999);
+        hidden_fp32_[0] = accepted ? 2.0F : 999.0F;
         recurrent_[0] = accepted ? static_cast<float>(probe_.completed) : 999.0F;
+        conv_fp32_.fill(recurrent_[0]);
+        auto* hidden_out = fp32 ? static_cast<void*>(hidden_fp32_.data()) : hidden_.data();
+        auto* conv_out = fp32 ? static_cast<void*>(conv_fp32_.data()) : conv_.data();
         return {{"router_probabilities", {probabilities_.data(), {1, 4}, DType::kFloat32}},
                 {"selected_experts", {selected_.data(), {1, 2}, DType::kInt32}},
-                {"hidden_out", {hidden_.data(), {1, 1}, DType::kBFloat16}},
-                {"present_conv", {conv_.data(), {3, 1}, DType::kBFloat16}},
+                {"hidden_out", {hidden_out, {1, 1}, probe_.mixer_dtype}},
+                {"present_conv", {conv_out, {3, 1}, probe_.mixer_dtype}},
                 {"present_recurrent", {recurrent_.data(), {1, 1, 1}, DType::kFloat32}}};
     }
     DeviceTensorMap forward_device(const DeviceTensorMap&) override { return {}; }
@@ -79,7 +93,7 @@ class Module final : public ITrtModule {
     std::vector<TensorInfo> output_info() const override { return {}; }
     bool has_input(const std::string&) const override { return false; }
     bool has_output(const std::string&) const override { return false; }
-    DType tensor_dtype(const std::string&) const override { return DType::kBFloat16; }
+    DType tensor_dtype(const std::string&) const override { return probe_.mixer_dtype; }
     std::vector<int64_t> tensor_shape(const std::string&) const override { return {}; }
     std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
                                              ProfileShapeSelector) const override {
@@ -103,6 +117,8 @@ class Module final : public ITrtModule {
     std::array<int32_t, 2> selected_{};
     std::array<uint16_t, 1> hidden_{0x3f80};
     std::array<uint16_t, 3> conv_{};
+    std::array<float, 1> hidden_fp32_{};
+    std::array<float, 3> conv_fp32_{};
     std::array<float, 1> recurrent_{};
     std::array<float, 2> logits_{1.0F, 0.0F};
 };
@@ -134,10 +150,10 @@ class Backend final : public IBackend {
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 3)
-            throw std::invalid_argument("usage: qwen3_next_pipeline_probe BUNDLE MODE");
+        if (argc != 3 && (argc != 4 || std::string_view(argv[3]) != "fp32"))
+            throw std::invalid_argument("usage: qwen3_next_pipeline_probe BUNDLE MODE [fp32]");
         const int mode = std::stoi(argv[2]);
-        Probe probe{mode};
+        Probe probe{mode, argc == 4 ? DType::kFloat32 : DType::kBFloat16};
         Backend backend(probe);
         BundleReader reader(argv[1]);
         std::unique_ptr<ITask> pipeline(trtmc::qwen3_next::create_pipeline({reader, backend}));

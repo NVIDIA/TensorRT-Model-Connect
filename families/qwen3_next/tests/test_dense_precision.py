@@ -92,3 +92,39 @@ def test_dense_projection_accumulates_fp32_and_retains_bf16_boundary(tmp_path, f
     weights.finish()
     actual = run(bytes(plan), {"hidden": hidden})["result"]
     np.testing.assert_array_equal(actual.astype(np.float32), expected.astype(np.float32))
+
+
+@pytest.mark.gpu
+@pytest.mark.trt
+def test_bf16_add_preserves_product_rounding():
+    trt = pytest.importorskip("tensorrt")
+    bfloat16 = pytest.importorskip("ml_dtypes").bfloat16
+    cuda = pytest.importorskip("cuda.bindings.runtime")
+    status, count = cuda.cudaGetDeviceCount()
+    if int(status) or count == 0:
+        pytest.skip("requires a CUDA GPU for BF16 rounding")
+    from families.qwen3_next.graph import Graph
+    from families.qwen3_next.tests.gpu_runner import run
+
+    shape = (1, 2048)
+    inputs = {
+        "shared": np.full(shape, 129 / 128, dtype=bfloat16),
+        "gate": np.full(shape, 129 / 128, dtype=bfloat16),
+        "routed": np.full(shape, -65 / 64, dtype=bfloat16),
+    }
+    logger = trt.Logger(trt.Logger.WARNING)
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
+    graph = Graph(network, None)
+    shared, gate, routed = (network.add_input(name, trt.bfloat16, shape) for name in inputs)
+    output = graph.add(graph.mul(shared, gate), routed)
+    output.name = "output"
+    network.mark_output(output)
+    options = builder.create_builder_config()
+    plan = builder.build_serialized_network(network, options)
+    assert plan is not None
+
+    # The product rounds to 65/64 in BF16. Fusing the sum before that round
+    # leaves a nonzero result instead of cancelling the rounded product.
+    actual = run(bytes(plan), inputs)["output"]
+    np.testing.assert_array_equal(actual.astype(np.float32), np.zeros(shape, dtype=np.float32))

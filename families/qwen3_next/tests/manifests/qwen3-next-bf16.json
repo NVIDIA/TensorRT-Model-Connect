@@ -15,7 +15,7 @@
       "premerge": true,
       "prompt": "def add(a, b):\n    return",
       "max_new_tokens": 4,
-      "reference_precision": "bf16"
+      "reference_precision": "fp32"
     }
   ]
 }

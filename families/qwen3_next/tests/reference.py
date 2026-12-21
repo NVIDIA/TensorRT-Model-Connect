@@ -9,10 +9,13 @@ import json
 from pathlib import Path
 import torch
 from safetensors import safe_open
-from transformers import AutoConfig, AutoModelForCausalLM
+from torch.nn import functional as F
+from transformers import AutoConfig
+from transformers.masking_utils import create_causal_mask
 from transformers.models.qwen3_next.modeling_qwen3_next import (
     Qwen3NextDecoderLayer,
     Qwen3NextDynamicCache,
+    Qwen3NextRMSNorm,
     Qwen3NextRotaryEmbedding,
 )
 
@@ -22,8 +25,7 @@ class OfficialReference:
         self.root = Path(directory)
         self.config = AutoConfig.from_pretrained(self.root, trust_remote_code=False)
         self.config._attn_implementation = "eager"
-        # Match the active backend of the pinned full-model reference. Eager
-        # experts round and accumulate differently from grouped execution.
+        # Keep the same grouped expert implementation for both comparisons.
         self.config._experts_implementation = "grouped_mm"
         self.files = json.loads((self.root / "model.safetensors.index.json").read_text())[
             "weight_map"
@@ -34,7 +36,7 @@ class OfficialReference:
         filename = self.files[name]
         if filename not in self.readers:
             self.readers[filename] = safe_open(self.root / filename, framework="pt", device="cpu")
-        return self.readers[filename].get_tensor(name).to(torch.bfloat16)
+        return self.readers[filename].get_tensor(name)
 
     def layer(self, index):
         with torch.device("meta"):
@@ -72,8 +74,22 @@ class OfficialReference:
         layer = self.layer(index)
         cache = Qwen3NextDynamicCache(self.config)
         x = hidden.reshape(1, 1, -1)
+        linear = self.config.layer_types[index] == "linear_attention"
+        if x.dtype == torch.float32:
+            mixer = layer.linear_attn if linear else layer.self_attn
+            mixer.float()
+            layer.input_layernorm.float()
+            layer.post_attention_layernorm.float()
+            layer.mlp.gate.float()
+
+            def bf16_input(_module, args):
+                return (args[0].bfloat16(), *args[1:])
+
+            layer.mlp.experts.register_forward_pre_hook(bf16_input)
+            layer.mlp.shared_expert.register_forward_pre_hook(bf16_input)
+            layer.mlp.shared_expert_gate.register_forward_pre_hook(bf16_input)
         cache_position = torch.tensor([position], dtype=torch.int64)
-        if self.config.layer_types[index] == "linear_attention":
+        if linear:
             history = inputs["conv_state"]
             # The official update retains four entries; the oldest one is not
             # used by the next convolution. The native cache retains three.
@@ -100,7 +116,7 @@ class OfficialReference:
             position_embeddings=embeddings,
             past_key_values=cache,
             cache_position=cache_position,
-            attention_mask=inputs["mask"].to(torch.bfloat16).unsqueeze(0),
+            attention_mask=inputs["mask"].to(x.dtype).unsqueeze(0),
         )
         return {
             "hidden_out": output.reshape(1, -1),
@@ -108,20 +124,63 @@ class OfficialReference:
             "present_v": cache.value_cache[index][0],
         }
 
+    @torch.inference_mode()
+    def replay_fp32(self, prompt_ids, generated_ids):
+        """Run the upstream layers in FP32 with bounded weight residency."""
+        batches = [prompt_ids, *([token] for token in generated_ids[:-1])]
+        embedding = self.weight("model.embed_tokens.weight")
+        hidden = [F.embedding(torch.tensor([batch]), embedding).float() for batch in batches]
+        del embedding
 
-def load_full_model(directory):
-    """Load the actual upstream model on CPU without optional GPU kernels."""
-    model, loading = AutoModelForCausalLM.from_pretrained(
-        directory,
-        dtype=torch.bfloat16,
-        attn_implementation="eager",
-        trust_remote_code=False,
-        local_files_only=True,
-        output_loading_info=True,
-    )
-    for field in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
-        if loading.get(field):
-            raise RuntimeError(
-                f"incomplete official Qwen3-Next reference: {field}={loading[field]}"
-            )
-    return model.eval()
+        positions = []
+        start = 0
+        for batch in batches:
+            positions.append(torch.arange(start, start + len(batch)))
+            start += len(batch)
+
+        config = self.config
+        rotary = Qwen3NextRotaryEmbedding(config)
+        embeddings = [
+            rotary(values, position[None, :])
+            for values, position in zip(hidden, positions, strict=True)
+        ]
+
+        # Each decoder layer owns its cache. Replay all chunks for one layer
+        # before loading the next layer's weights. Keep the full-prompt prefill
+        # and one-token decode calls used by the upstream model.
+        for index, layer_type in enumerate(config.layer_types):
+            layer = self.layer(index).float()
+            cache = Qwen3NextDynamicCache(config)
+            linear = layer_type == "linear_attention"
+            if linear:
+                cache.last_linear_layer = index
+            else:
+                cache.transformer_layers = [index]
+            for step, (position, rope) in enumerate(zip(positions, embeddings, strict=True)):
+                values = hidden[step]
+                position_ids = position[None, :]
+                mask = None
+                if not linear:
+                    mask = create_causal_mask(
+                        config=config,
+                        inputs_embeds=values,
+                        attention_mask=None,
+                        cache_position=position,
+                        past_key_values=cache,
+                        position_ids=position_ids,
+                    )
+                hidden[step] = layer(
+                    values,
+                    position_embeddings=rope,
+                    attention_mask=mask,
+                    position_ids=position_ids,
+                    past_key_values=cache,
+                    cache_position=position,
+                    use_cache=True,
+                )
+            del layer
+
+        norm = Qwen3NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        norm.load_state_dict({"weight": self.weight("model.norm.weight").float()}, assign=True)
+        head = self.weight("lm_head.weight").float()
+        return torch.stack([F.linear(norm(values), head)[0, -1] for values in hidden]).numpy()
