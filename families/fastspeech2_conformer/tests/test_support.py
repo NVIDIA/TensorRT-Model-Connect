@@ -11,6 +11,11 @@ def test_real_english_speech_default():
     )
     assert support.tasks == ("text_to_speech",)
     assert support.default_task == "text_to_speech"
+    assert support.default_precision == "fp16"
+    assert {(item.precision, item.quantization) for item in support.variants} == {
+        ("fp16", None),
+        ("fp32", None),
+    }
 
 
 def test_vocoder_is_not_claimed_as_a_text_model():
