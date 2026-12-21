@@ -47,3 +47,36 @@ PyTorch speech; no non-finite sample. The fp16 premerge cases
 (`fastspeech2-conformer-fp16`) bound the waveform error per sample (0.1), its mean
 (0.003) and the SNR (25 dB); the two E2E sentences measure 32.7 to 35.3 dB, at most
 0.025 per sample and 0.0007 on average. The fp32 cases keep their bounds.
+
+## FP8 quantization study (not shipped)
+
+`--quantization fp8` is not offered. No FP8 or NVFP4 checkpoint of this model exists. A
+self-quantized FP8 vocoder was measured on top of the fp16 build: the dense residual-block
+convolutions of HiFi-GAN (kernels 3, 7, 11; the only large compute: 256 to 32 channels at
+8x to 256x the frame rate) got static per-tensor input scales (`max(abs(input)) / 448`
+over 64 LibriSpeech sentences through the PyTorch fp32 model) and per-tensor weight
+scales (`max(abs(weight)) / 448`), as Quantize / Dequantize(fp16) around TensorRT
+convolutions. The plan uses FP8 implicit-GEMM convolution kernels
+(`e4m3` `fprop`). Two layer sets: all 72 residual-block convolutions, and only the 36 of
+the 256- and 128-channel stages. The acoustic model and decoder stayed as in the fp16
+build.
+
+TensorRT 11.5, B200 / B300, same request measurement as above:
+
+| Item | fp16 | FP8, 256/128-channel stages | FP8, all 72 |
+|---|---|---|---|
+| Request, 150 frames (ms) | 4.25 / 4.34 | 4.23 / 4.39 | 4.25 / 4.40 |
+| Request, 407 frames (ms) | 4.78 / 4.97 | 4.74 / 4.94 | 4.78 / 4.97 |
+| Request, 980 frames (ms) | 5.78 / 6.05 | 5.68 / 5.93 | 5.77 / 6.02 |
+| Vocoder, 4096 frames (ms) | 6.06 / 5.89 | 5.48 / 5.29 | 5.67 / 5.47 |
+| Vocoder plan (MiB) | 42.0 / 42.1 | 34.8 / 34.8 | 34.5 / 34.4 |
+| Waveform SNR vs PyTorch fp32, median (dB) | 33.6 / 33.8 | 15.9 / 15.8 | 14.4 / 14.3 |
+| Log-mel L1 vs PyTorch fp32 | 0.046 | 0.170 | 0.733 |
+| ASR word error rate of the speech (PyTorch fp32: 6.01%) | 5.89% | 6.06% | 6.12% / 6.18% |
+
+Not shipped: FP8 runs at 0.99x to 1.02x of the fp16 request (the vocoder alone 1.07x to
+1.11x at the 4096-frame limit), the bundle shrinks by 7 MiB of 269 (3%), and the
+spectral error against the original model grows 3.7x (16x with all convolutions) while
+fp16 already gives 2.2x to 4.2x over the old fp32 default. No non-finite sample; under-scaled
+input scales (x0.3) drop the SNR to 0.4 dB and raise the log-mel L1 to 2.48, so an
+E2E bound on the waveform would catch a broken build.
