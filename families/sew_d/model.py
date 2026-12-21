@@ -38,8 +38,11 @@ def _load_weights(directory):
 def build(request, writer):
     if request.task != "speech_transcription" or request.backend != "trt":
         raise ValueError("SEW-D requires speech_transcription and backend=trt")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise ValueError("SEW-D requires unquantized FP32")
+    precision = str(request.precision).lower()
+    if precision not in ("fp16", "fp32"):
+        raise ValueError("SEW-D builds fp16 or fp32")
+    if request.quantization not in (None, "none"):
+        raise ValueError("SEW-D builds unquantized")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -73,7 +76,9 @@ def build(request, writer):
     weights = _load_weights(directory)
     from .graph import build_engine
 
-    plan = build_engine(weights, eps, feature_eps, max_samples, verbose=request.verbose)
+    plan = build_engine(
+        weights, eps, feature_eps, max_samples, verbose=request.verbose, precision=precision
+    )
     writer.set_header(family="sew_d", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
     writer.add_json(
