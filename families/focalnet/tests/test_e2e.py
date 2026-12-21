@@ -178,6 +178,7 @@ def test_e2e(case_name, request, tmp_path):
             family=manifest["family"],
             task=manifest["task"],
             precision=manifest["precision"],
+            quantization=manifest.get("quantization"),
             tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )

@@ -24,6 +24,7 @@ def test_transformers_classifier_owns_class_scores():
     assert [(variant.precision, variant.quantization) for variant in support.variants] == [
         ("fp16", None),
         ("fp32", None),
+        ("fp16", "fp8"),
     ]
 
 
