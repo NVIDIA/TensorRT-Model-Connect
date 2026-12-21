@@ -16,6 +16,10 @@ leave the FP32 output only at a near-tie: at its first departure, the FP32 logit
 token may exceed the FP32 logit of the bundle's token by at most ``bf16_departure_max_logit_gap``.
 Greedy continuations after a departure are not comparable token by token, so no bound is placed
 on them; the FP32 case checks the same requests token for token.
+
+An FP8 bundle (``quantization`` in its manifest) changes more logits than BF16 rounding, so no
+request has to be exact: each request must equal the FP32 output or leave it first at an FP32 logit
+gap of at most ``fp8_departure_max_logit_gap``, and the printed answers must still be stated.
 """
 
 from pathlib import Path
@@ -465,6 +469,48 @@ def _verdict(actual, reference, baseline, departure, limits):
     return verdict
 
 
+# Calibration of thresholds/hunyuanocr-fp8.json on B200 with the six E2E requests:
+# - fp8_departure_max_logit_gap = 3.0. The FP8 bundle equals the FP32 output on four requests and
+#   departs at FP32 logit gaps of 0.05 and 0.62. Builds with every activation scale multiplied by
+#   0.1 and 0.3 depart at gaps of up to 24.4 and 4.6 and fail.
+def _fp8_verdict(actual, reference, departure, limits):
+    """Judge one request of an FP8 bundle: equal to the FP32 output, or a first departure at an
+    FP32 logit gap of at most ``fp8_departure_max_logit_gap`` (module docstring)."""
+    bound = limits["fp8_departure_max_logit_gap"]
+    gap = None if departure is None else departure["logit_gap"]
+    if actual == reference:
+        checks = [
+            _check("output_tokens", "Output length in tokens", len(actual), "==", len(reference))
+        ]
+    elif gap is None:
+        checks = [
+            _check(
+                "departure_compared",
+                "A logit compares the first departure",
+                False,
+                "==",
+                True,
+                "contract",
+            )
+        ]
+    else:
+        checks = [
+            _check(
+                "first_departure_logit_gap",
+                "FP32 logit gap at the first departure from the FP32 reference",
+                gap,
+                "<=",
+                bound,
+            )
+        ]
+    verdict = {
+        "rule": f"exact, or the first departure at an FP32 logit gap <= {bound}",
+        "checks": checks,
+    }
+    verdict["passed"] = all(check["passed"] for check in checks)
+    return verdict
+
+
 def _enough_stable_requests(rows, limits):
     """Whether enough requests are BF16-stable, when the sidecar asks for a number of them."""
     required = limits.get("bf16_min_stable_requests")
@@ -661,6 +707,7 @@ def test_e2e(case_name, request, tmp_path):
                 family=FAMILY,
                 task=manifest["task"],
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 max_sequence_length=manifest["max_sequence_length"],
                 tensor_parallel_size=manifest["tensor_parallel_size"],
             )
@@ -685,7 +732,7 @@ def test_e2e(case_name, request, tmp_path):
             "reference", {"backend": "hf_transformers", "precision": "fp32", "results": expected}
         )
         baseline = None
-        if manifest["precision"] == "bf16":
+        if manifest["precision"] == "bf16" and not manifest.get("quantization"):
             baseline = _reference(checkpoint, requests, images, "bf16")
             record_evidence(
                 "reference_bf16",
@@ -739,7 +786,15 @@ def test_e2e(case_name, request, tmp_path):
         assert 0 < len(a["token_ids"]) <= item["max_new_tokens"]
         reference = b["token_ids"]
         official = None if baseline is None else baseline[index]["token_ids"]
-        verdict = _verdict(a["token_ids"], reference, official, b["departure"], limits)
+        if manifest.get("quantization"):
+            verdict = _fp8_verdict(a["token_ids"], reference, b["departure"], limits)
+            gap = None if b["departure"] is None else b["departure"]["logit_gap"]
+            print(
+                f"{FAMILY} {case_name} request {index + 1}: departure logit gap {gap}, "
+                f"{_common_prefix(a['token_ids'], reference)} of {len(reference)} tokens equal"
+            )
+        else:
+            verdict = _verdict(a["token_ids"], reference, official, b["departure"], limits)
         text = _check(
             "native_text_decodes_native_tokens",
             "Native text equals the reference tokenizer's decoding of the native tokens",

@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "rfd4_proteina"
 TASKS = frozenset({"molecular_document_to_structure"})
@@ -47,6 +48,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from safetensors.torch import load_file
     from diffusers import RFD4ProteinaAutoencoder
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_RFD4_PROTEINA_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -103,6 +105,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         "UNK",
     ]
     for case, length in enumerate((1, 7, 32, 64, 7)):
+        record_evidence("inputs", {"fixture_index": case, "fixture_length": length})
         latent = rng.normal(0, 0.5, (1, length, 32)).astype(np.float32)
         ca = rng.normal(0, 0.1, (1, length, 3)).astype(np.float32)
         ca[:, :, 0] += np.arange(length, dtype=np.float32)[None] * np.float32(0.38)
@@ -151,28 +154,53 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                     condition_sequence_1_residue=torch.from_numpy(sequence),
                 ),
             )
-        np.testing.assert_array_equal(
-            native_metadata["residue_type"], expected.residue_type.numpy()[0]
-        )
-        np.testing.assert_array_equal(native_metadata["atom_mask"], expected.atom_mask.numpy()[0])
-        assert native_metadata["emit_mask"] == [True] * length
-        expected_coords = expected.coordinates.numpy()[0]
         residues = expected.residue_type.numpy()[0]
+        atom_mask = expected.atom_mask.numpy()[0]
+        reference_structure = {
+            "residue_type": residues,
+            "atom_mask": atom_mask,
+            "emit_mask": [True] * length,
+        }
+        native_structure = {key: native_metadata.get(key) for key in reference_structure}
+        record_evidence("native", native_structure)
+        record_evidence("reference", reference_structure)
+        np.testing.assert_array_equal(native_metadata["residue_type"], residues)
+        np.testing.assert_array_equal(native_metadata["atom_mask"], atom_mask)
+        assert native_metadata["emit_mask"] == reference_structure["emit_mask"]
+        expected_coords = expected.coordinates.numpy()[0]
         actual = np.zeros_like(expected_coords)
         # The mmCIF rows preserve atom37 slot order for each residue.
         rows = [
             line.split() for line in output.read_text().splitlines() if line.startswith("ATOM ")
         ]
-        assert len(rows) == int(expected.atom_mask.sum())
+        assert len(rows) == int(atom_mask.sum())
         cursor = 0
         for residue in range(length):
-            for slot in np.flatnonzero(expected.atom_mask.numpy()[0, residue]):
+            for slot in np.flatnonzero(atom_mask[residue]):
                 row = rows[cursor]
                 cursor += 1
                 assert row[5] == names[residues[residue]] and int(row[8]) == residue + 1
                 if slot == 1:
                     assert row[3] == "CA"
                 actual[residue, slot] = np.asarray(row[9:12], np.float32) / np.float32(10)
+        record_evidence(
+            "native",
+            {
+                **native_structure,
+                "shape": actual.shape,
+                "atom_count": len(rows),
+                "coordinates_nm": actual,
+            },
+        )
+        record_evidence(
+            "reference",
+            {
+                **reference_structure,
+                "shape": expected_coords.shape,
+                "atom_count": int(atom_mask.sum()),
+                "coordinates_nm": expected_coords,
+            },
+        )
         np.testing.assert_allclose(actual, expected_coords, atol=0.001, rtol=0.0001)
     for case, changes in enumerate(
         (dict(condition_sequence=[22]), dict(z_latent=[[0] * 31]), dict(format="cif"))

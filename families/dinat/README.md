@@ -16,3 +16,26 @@ python3 -m venv /tmp/dinat-reference
 CUDA_VISIBLE_DEVICES= /tmp/dinat-reference/bin/pip install --no-build-isolation natten==0.15.1
 export TRTMC_DINAT_REFERENCE_PYTHON=/tmp/dinat-reference/bin/python
 ```
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family. The family builds fp32 only, and the FP8 recipes in this
+repository run on an fp16 graph, so an fp16 build would come first.
+
+- DiNAT tiny has about 28M weights (about 110 MB in fp32, about 0.015 ms to
+  read at about 8 TB/s). At batch 1 the engine is not bound by weight reads.
+- The GEMMs are small: 3136 tokens at width 64 (3 layers), 784 at width 128
+  (4 layers), 196 at width 256 (18 layers) and 49 at width 512 (5 layers),
+  about 4.3 GFLOPs per image. The only convolutions are the strided 3 x 3
+  convolutions of the patch embedding (two) and of the three downsampling
+  layers.
+- Neighborhood attention (7 x 7 window, dilations up to 8) is built from
+  gathers and reductions, not from matrix multiplies, so FP8 does not change
+  it. With the layer norms, GELU and relative-bias gathers it takes a large
+  part of the engine time.
+- The closest measured precedent is `timm_swin`: FP8 is 1.02x to 1.07x faster
+  than fp16 for Swin tiny, small and base (TensorRT 11.4, batch 1). DiNAT tiny
+  has the same size as Swin tiny but less of its time in GEMMs.
+- NVFP4: 4-bit linear weights could save at most the weight-read time, which
+  is already about 15 microseconds, and TensorRT has no FP4 convolution.

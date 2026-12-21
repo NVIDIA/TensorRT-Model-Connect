@@ -300,6 +300,8 @@ def compile_engine(weights, precision, verbose=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("pvt_v2 does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("pvt_v2 does not support max_prefill_tokens")
     if request.task != "image_to_class_scores" or request.backend != "trt":
         raise ValueError("PVTv2-B0 requires image_to_class_scores and backend=trt")
     if request.precision not in {"fp32", "fp16", "bf16"}:

@@ -137,6 +137,12 @@ curl http://127.0.0.1:8000/v1/responses \
   -d '{"model":"Qwen/Qwen3-0.6B","input":"Explain why the sky is blue.","max_output_tokens":32,"temperature":0,"enable_thinking":false,"store":false}'
 ```
 
+An `images_text_to_text` provider can declare a fixed input size with positive
+integer defaults for both `fixed_image_height` and `fixed_image_width`. The
+native server checks the file header against those dimensions before decoding
+the pixels. Request options cannot change the declared size. Providers that
+omit both fields keep their existing input handling.
+
 For single-image chat, see [Profile Image Understanding with AIPerf](./profile-vision-with-aiperf.md).
 Image requests require a vision-language bundle and accept one embedded RGB PNG/JPEG
 plus text. System prompts, streaming, and thinking controls are rejected for this workload.

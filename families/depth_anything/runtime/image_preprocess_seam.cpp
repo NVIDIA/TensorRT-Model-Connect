@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 
 namespace trtmc {
@@ -124,11 +125,14 @@ std::vector<uint8_t> resample_vertical(const std::vector<uint8_t>& source, int32
 
 } // namespace
 
-std::vector<float> preprocess_depth_anything_image(const float* image_pixels, int32_t image_height,
-                                                   int32_t image_width,
+std::vector<float> preprocess_depth_anything_image(const internal::ImageView& source,
                                                    const DepthAnythingPreprocessConfig& config) {
-    if (image_pixels == nullptr || image_height <= 0 || image_width <= 0)
-        throw std::invalid_argument("depth_anything source image must be non-empty");
+    if (!source.data || source.height == 0 || source.width == 0 || source.channels != 3 ||
+        source.height > std::numeric_limits<int32_t>::max() ||
+        source.width > std::numeric_limits<int32_t>::max())
+        throw std::invalid_argument("depth_anything requires a nonempty RGB image");
+    const auto image_height = static_cast<int32_t>(source.height);
+    const auto image_width = static_cast<int32_t>(source.width);
     validate(config);
 
     const int32_t out_h = config.input_image_h;
@@ -136,9 +140,15 @@ std::vector<float> preprocess_depth_anything_image(const float* image_pixels, in
     // The caller's pixels are 8-bit values scaled to [0, 1]; the reference resamples the 8-bit
     // image.
     std::vector<uint8_t> image(static_cast<std::size_t>(image_height) * image_width * 3U);
-    for (std::size_t index = 0; index < image.size(); ++index)
-        image[index] =
-            static_cast<uint8_t>(static_cast<int32_t>(image_pixels[index] * 255.0F + 0.5F));
+    if (source.format == internal::ImageFormat::UInt8) {
+        const auto* bytes = static_cast<const uint8_t*>(source.data);
+        std::copy_n(bytes, image.size(), image.begin());
+    } else {
+        const auto* pixels = static_cast<const float*>(source.data);
+        for (std::size_t index = 0; index < image.size(); ++index)
+            image[index] =
+                static_cast<uint8_t>(static_cast<int32_t>(pixels[index] * 255.0F + 0.5F));
+    }
     if (image_width != out_w)
         image = resample_horizontal(image, image_height, image_width, out_w);
     if (image_height != out_h)

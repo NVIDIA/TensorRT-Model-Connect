@@ -3,3 +3,5 @@
 
 reference:
   adapter: families/dpt/reference/adapter.py
+
+absolute: [depth_parity]

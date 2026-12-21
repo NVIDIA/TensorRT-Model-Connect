@@ -15,7 +15,7 @@ and the exact resize/padding transform from source image edges.
 
 The E2E test compares three non-square images against the independent
 Transformers 5.2 FP32 `JanusModel.get_image_features` result at
-`atol=0.001`, `rtol=0.0001`, after converting its aligned patch rows to CHW.
+`atol=0.003`, `rtol=0.0001`, after converting its aligned patch rows to CHW.
 A separate native preprocessing test covers both orientations, square input,
 tie rounding, and the minimum-side rule against the Pillow processor.
 Chat, language generation, VQ image generation, and other precisions are

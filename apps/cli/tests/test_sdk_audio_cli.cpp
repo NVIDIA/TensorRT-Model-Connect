@@ -176,6 +176,12 @@ void generated_and_batch(const std::filesystem::path& root, const std::filesyste
                   saved.samples.front() == -0.75F && saved.samples.back() == 0.25F,
               "speech response preserves actual input and output channel metadata");
     }
+    const auto unsupported_seed =
+        run({"trtmc", "speak", model.string(), "--runtime-root", root.string(), "--input",
+             input.string(), "--output", output.string(), "--seed", "123"});
+    check(unsupported_seed.status != 0 &&
+              unsupported_seed.error.find("does not declare config 'seed'") != std::string::npos,
+          "speech response rejects seed when its Task does not declare it");
     const auto batch = run({"trtmc", "transcribe-batch", model.string(), "--runtime-root",
                             root.string(), "--input", input.string(), "--input", second.string()});
     check(batch.status == 0, "independent WAV inputs use one native batch Task");

@@ -212,7 +212,32 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
     env["LD_LIBRARY_PATH"] = f"{runtime_root}{os.pathsep}{env.get('LD_LIBRARY_PATH', '')}"
 
     # 1. Text continuation (with QSA sparse top-k active over >8 tokens).
+    import re
+
+    def _parse_timing_launches(stderr: str) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for match in re.finditer(
+            r'\[trtmc\.engine_timing\] label="([^"]+)" execute_ms=[0-9.]+ launches=(\d+)',
+            stderr,
+        ):
+            counts[match.group(1)] = counts.get(match.group(1), 0) + int(match.group(2))
+        return counts
+
     prompt = "hello hello hello hello"
+    prefill_out = tmp_path / "prefill_only.json"
+    req_path.write_text(
+        json.dumps({"mode": "text", "prompt": prompt, "max_new_tokens": 1, "use_chat_template": False}),
+        encoding="utf-8",
+    )
+    res_prefill = subprocess.run(
+        [str(runner), str(bundle), runtime_root, str(req_path), str(prefill_out)],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert res_prefill.returncode == 0, res_prefill.stderr
+    prefill_launches = _parse_timing_launches(res_prefill.stderr)
+    for stage in ("embed", "layer.0", "combine"):
+        assert prefill_launches.get(f"{stage}.decode", 0) == 0, res_prefill.stderr
+
     req_path.write_text(
         json.dumps({"mode": "text", "prompt": prompt, "max_new_tokens": 6, "use_chat_template": False}),
         encoding="utf-8",
@@ -221,6 +246,21 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
                          capture_output=True, text=True, env=env, check=False)
     assert res.returncode == 0, res.stderr
     native_text = json.loads(out_path.read_text(encoding="utf-8"))
+    decode_steps = len(native_text["token_ids"]) - 1
+    assert decode_steps > 0, native_text
+    timing_launches = _parse_timing_launches(res.stderr)
+    assert timing_launches.get("embed.prefill") == 1, res.stderr
+    assert timing_launches.get("embed.decode") == decode_steps, res.stderr
+    assert timing_launches.get("layer.0.prefill") == 1, res.stderr
+    assert timing_launches.get("layer.0.decode") == decode_steps, res.stderr
+    assert timing_launches.get("combine.prefill") == 4, res.stderr
+    assert timing_launches.get("combine.decode") == decode_steps * 4, res.stderr
+    assert (
+        timing_launches.get("expert.decode", 0) - prefill_launches.get("expert.decode", 0)
+        == decode_steps * 4 * 2
+    ), res.stderr
+    assert timing_launches.get("layer.3") == 1 + decode_steps, res.stderr
+    assert "layer.3.decode" not in timing_launches, res.stderr
 
     # Tokenize "hello hello hello hello" -> [259, 32, 259, 32, 259, 32, 259] (exact BPE for tiny vocab)
     from tokenizers import Tokenizer as HfTokenizer

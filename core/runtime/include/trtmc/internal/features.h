@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "trtmc/internal/audio.h"
 #include "trtmc/internal/image.h"
 #include "trtmc/internal/matrix.h"
 #include "trtmc/internal/perception.h"
@@ -250,6 +251,9 @@ struct ImageToPooledFeaturesRequest {
 struct ImageToEmbeddingRequest {
     ImageView image;
 };
+struct AudioToSpeakerEmbeddingRequest {
+    AudioView audio;
+};
 struct ImageTextToEmbeddingRequest {
     ImageView image;
     std::string_view text;
@@ -403,6 +407,15 @@ class IImageToEmbedding {
     static constexpr std::string_view kTask = "image_to_embedding";
     virtual ~IImageToEmbedding() = default;
     virtual SemanticEmbeddingResult run(const ImageToEmbeddingRequest&, ConfigView) = 0;
+};
+class IAudioToSpeakerEmbedding {
+  public:
+    using TaskInterface = IAudioToSpeakerEmbedding;
+    static constexpr std::string_view kTask = "audio_to_speaker_embedding";
+    virtual ~IAudioToSpeakerEmbedding() = default;
+    // One utterance produces one speaker vector in the loaded checkpoint's space.
+    // The family owns rate, channel count, pooling and normalization.
+    virtual SemanticEmbeddingResult run(const AudioToSpeakerEmbeddingRequest&, ConfigView) = 0;
 };
 
 class IImageTextToEmbedding {
@@ -633,6 +646,25 @@ class ISpectrogramToFrameFeatures {
     virtual ~ISpectrogramToFrameFeatures() = default;
     virtual SpectrogramFrameFeaturesResult run(const SpectrogramToFrameFeaturesRequest&,
                                                ConfigView) = 0;
+};
+
+// Token-level page layout. Each input token gets one returned feature row.
+struct DocumentTokensToTokenAndPooledFeaturesRequest {
+    Span<const std::int32_t> token_ids;
+    FloatMatrixView boxes; // Normalized XYXY per token.
+    Span<const std::int32_t> attention_mask, token_type_ids;
+};
+struct DocumentTokenAndPooledFeaturesResult {
+    FloatMatrix token_features;
+    std::vector<float> pooled_features;
+};
+class IDocumentTokensToTokenAndPooledFeatures {
+  public:
+    using TaskInterface = IDocumentTokensToTokenAndPooledFeatures;
+    static constexpr std::string_view kTask = "document_tokens_to_token_and_pooled_features";
+    virtual ~IDocumentTokensToTokenAndPooledFeatures() = default;
+    virtual DocumentTokenAndPooledFeaturesResult
+    run(const DocumentTokensToTokenAndPooledFeaturesRequest&, ConfigView) = 0;
 };
 
 // Ordered caller-supplied document words and original-image pixel boxes.

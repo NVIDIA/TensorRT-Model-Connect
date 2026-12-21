@@ -1,0 +1,12 @@
+{
+  "state": null,
+  "images": ["shapes.png"],
+  "questions": {
+    "circle": {
+      "type": "choice",
+      "instructions": "What color is the circle?",
+      "criteria": {"red": "Red", "blue": "Blue", "green": "Green"}
+    },
+    "square": {"type": "noul", "instructions": "Is there a blue square in the picture?"}
+  }
+}

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// TVM-FFI kernel bridge plugin implementation (IPluginV2DynamicExt).
+// TVM-FFI kernel bridge plugin implementation (IPluginV3).
 
 #if TRTMC_HAS_TRT && TRTMC_HAS_TVM_FFI
 
@@ -39,39 +39,21 @@ namespace {} // namespace
 // Construction
 // ---------------------------------------------------------------------------
 
-TvmFfiKernelPlugin::TvmFfiKernelPlugin(const std::string& kernel_name,
-                                       const std::string& shape_spec)
+TvmFfiKernelPluginV3::TvmFfiKernelPluginV3(const std::string& kernel_name,
+                                           const std::string& shape_spec)
     : kernel_name_(kernel_name), shape_spec_(shape_spec) {
     parse_shape_spec();
+    serialized_fields_ = {{
+        {"kernel_name", kernel_name_.data(), nvinfer1::PluginFieldType::kCHAR,
+         static_cast<int32_t>(kernel_name_.size())},
+        {"shape_spec", shape_spec_.data(), nvinfer1::PluginFieldType::kCHAR,
+         static_cast<int32_t>(shape_spec_.size())},
+    }};
+    serialized_fields_collection_ = {static_cast<int32_t>(serialized_fields_.size()),
+                                     serialized_fields_.data()};
 }
 
-TvmFfiKernelPlugin::TvmFfiKernelPlugin(const void* data, size_t length) {
-    if (data == nullptr)
-        throw std::runtime_error("TvmFfiKernelPlugin serialization data is null");
-    auto* p = static_cast<const char*>(data);
-    std::size_t remaining = length;
-    auto read_str = [&]() -> std::string {
-        if (remaining < sizeof(uint32_t))
-            throw std::runtime_error("Truncated TvmFfiKernelPlugin serialization");
-        uint32_t len = 0;
-        std::memcpy(&len, p, sizeof(len));
-        p += sizeof(len);
-        remaining -= sizeof(len);
-        if (static_cast<std::size_t>(len) > remaining)
-            throw std::runtime_error("Truncated TvmFfiKernelPlugin string");
-        std::string s(p, len);
-        p += len;
-        remaining -= len;
-        return s;
-    };
-    kernel_name_ = read_str();
-    shape_spec_ = read_str();
-    if (remaining != 0)
-        throw std::runtime_error("Trailing bytes in TvmFfiKernelPlugin serialization");
-    parse_shape_spec();
-}
-
-TvmFfiKernelPlugin::~TvmFfiKernelPlugin() = default;
+TvmFfiKernelPluginV3::~TvmFfiKernelPluginV3() = default;
 
 namespace {
 
@@ -260,7 +242,7 @@ Value require_integer(const nlohmann::json& document, const char* field) {
 
 } // namespace
 
-void TvmFfiKernelPlugin::parse_shape_spec() {
+void TvmFfiKernelPluginV3::parse_shape_spec() {
     nlohmann::json j = nlohmann::json::parse(shape_spec_, nullptr, false);
     validate_shape_document(j);
     num_inputs_ = require_integer<int32_t>(j, "num_inputs");
@@ -273,136 +255,177 @@ void TvmFfiKernelPlugin::parse_shape_spec() {
     validate_parsed_specs(num_inputs_, num_outputs_, workspace_bytes_, output_specs_);
 }
 
-// ---------------------------------------------------------------------------
-// IPluginV2
-// ---------------------------------------------------------------------------
+namespace {
 
-char const* TvmFfiKernelPlugin::getPluginType() const noexcept {
-    return kPLUGIN_NAME;
-}
-char const* TvmFfiKernelPlugin::getPluginVersion() const noexcept {
-    return kPLUGIN_VERSION;
-}
-int32_t TvmFfiKernelPlugin::getNbOutputs() const noexcept {
-    return num_outputs_;
-}
-int32_t TvmFfiKernelPlugin::initialize() noexcept {
-    return 0;
-}
-void TvmFfiKernelPlugin::terminate() noexcept {}
-void TvmFfiKernelPlugin::destroy() noexcept {
-    delete this;
-}
-void TvmFfiKernelPlugin::setPluginNamespace(char const* ns) noexcept {
-    namespace_ = ns ? ns : "";
-}
-char const* TvmFfiKernelPlugin::getPluginNamespace() const noexcept {
-    return namespace_.c_str();
+constexpr std::size_t kWorkspaceAlignment = 256U;
+
+void* align_workspace(void* workspace) noexcept {
+    const auto raw = reinterpret_cast<std::uintptr_t>(workspace);
+    constexpr auto mask = static_cast<std::uintptr_t>(kWorkspaceAlignment - 1U);
+    return reinterpret_cast<void*>((raw + mask) & ~mask);
 }
 
-size_t TvmFfiKernelPlugin::getSerializationSize() const noexcept {
-    return 4 + kernel_name_.size() + 4 + shape_spec_.size();
-}
-
-void TvmFfiKernelPlugin::serialize(void* buffer) const noexcept {
-    auto* p = static_cast<char*>(buffer);
-    auto write_str = [&](const std::string& s) {
-        uint32_t len = static_cast<uint32_t>(s.size());
-        std::memcpy(p, &len, 4);
-        p += 4;
-        std::memcpy(p, s.data(), len);
-        p += len;
-    };
-    write_str(kernel_name_);
-    write_str(shape_spec_);
-}
-
-// ---------------------------------------------------------------------------
-// IPluginV2Ext
-// ---------------------------------------------------------------------------
-
-nvinfer1::DataType TvmFfiKernelPlugin::getOutputDataType(int32_t index, nvinfer1::DataType const*,
-                                                         int32_t) const noexcept {
-    if (index < static_cast<int32_t>(output_specs_.size())) {
-        const auto& spec = output_specs_[static_cast<std::size_t>(index)];
-        if (spec.dtype == 0)
-            return nvinfer1::DataType::kFLOAT;
-        if (spec.dtype == 2)
-            return nvinfer1::DataType::kBF16;
-        if (spec.dtype == 1)
-            return nvinfer1::DataType::kHALF;
-        if (spec.dtype == 3)
-            return nvinfer1::DataType::kINT32;
-    }
-    return nvinfer1::DataType::kFLOAT;
-}
-
-// ---------------------------------------------------------------------------
-// IPluginV2DynamicExt
-// ---------------------------------------------------------------------------
-
-TvmFfiKernelPlugin* TvmFfiKernelPlugin::clone() const noexcept {
-    try {
-        auto p = std::make_unique<TvmFfiKernelPlugin>(kernel_name_, shape_spec_);
-        p->namespace_ = namespace_;
-        p->bound_fn_ = bound_fn_;
-        return p.release();
-    } catch (...) {
-        return nullptr;
+nvinfer1::DataType spec_dtype_to_trt(int32_t dtype) noexcept {
+    switch (dtype) {
+    case 0:
+        return nvinfer1::DataType::kFLOAT;
+    case 1:
+        return nvinfer1::DataType::kHALF;
+    case 2:
+        return nvinfer1::DataType::kBF16;
+    case 3:
+        return nvinfer1::DataType::kINT32;
+    default:
+        return nvinfer1::DataType::kFLOAT;
     }
 }
 
-nvinfer1::DimsExprs
-TvmFfiKernelPlugin::getOutputDimensions(int32_t outputIndex, nvinfer1::DimsExprs const* inputs,
-                                        int32_t nbInputs,
-                                        nvinfer1::IExprBuilder& exprBuilder) noexcept {
-    nvinfer1::DimsExprs invalid{};
-    invalid.nbDims = -1;
-    if (outputIndex < 0 || outputIndex >= static_cast<int32_t>(output_specs_.size()) ||
-        nbInputs != num_inputs_ || inputs == nullptr) {
-        return invalid;
-    }
-    const auto& spec = output_specs_[static_cast<std::size_t>(outputIndex)];
+bool is_supported_dtype(nvinfer1::DataType dtype) noexcept {
+    return dtype == nvinfer1::DataType::kFLOAT || dtype == nvinfer1::DataType::kHALF ||
+           dtype == nvinfer1::DataType::kBF16 || dtype == nvinfer1::DataType::kINT32;
+}
+
+bool resolve_output_shape(const TvmFfiOutputSpec& spec, nvinfer1::DimsExprs const* inputs,
+                          int32_t nbInputs, nvinfer1::IExprBuilder& exprBuilder,
+                          nvinfer1::DimsExprs& out) noexcept {
     if (spec.same_as_input_index >= 0) {
-        return inputs[spec.same_as_input_index];
+        out = inputs[spec.same_as_input_index];
+        return true;
     }
-    nvinfer1::DimsExprs out;
     out.nbDims = static_cast<int32_t>(spec.dims.size());
     for (int32_t d = 0; d < out.nbDims; ++d) {
         const auto& dimension = spec.dims[static_cast<std::size_t>(d)];
         if (dimension.input >= 0) {
             if (dimension.input >= nbInputs || dimension.axis >= inputs[dimension.input].nbDims)
-                return invalid;
+                return false;
             out.d[d] = inputs[dimension.input].d[dimension.axis];
         } else {
             out.d[d] = exprBuilder.constant(dimension.value);
         }
     }
-    return out;
+    return true;
 }
 
-bool TvmFfiKernelPlugin::supportsFormatCombination(int32_t pos,
-                                                   nvinfer1::PluginTensorDesc const* inOut,
-                                                   int32_t nbInputs, int32_t nbOutputs) noexcept {
-    if (nbInputs != num_inputs_ || nbOutputs != num_outputs_ || pos < 0 ||
+} // namespace
+
+// ---------------------------------------------------------------------------
+// IPluginV3 / IPluginV3OneCore
+// ---------------------------------------------------------------------------
+
+nvinfer1::IPluginCapability*
+TvmFfiKernelPluginV3::getCapabilityInterface(nvinfer1::PluginCapabilityType type) noexcept {
+    switch (type) {
+    case nvinfer1::PluginCapabilityType::kCORE:
+        return static_cast<nvinfer1::IPluginV3OneCore*>(this);
+    case nvinfer1::PluginCapabilityType::kBUILD:
+        return static_cast<nvinfer1::IPluginV3OneBuild*>(this);
+    case nvinfer1::PluginCapabilityType::kRUNTIME:
+        return static_cast<nvinfer1::IPluginV3OneRuntime*>(this);
+    default:
+        return nullptr;
+    }
+}
+
+TvmFfiKernelPluginV3* TvmFfiKernelPluginV3::clone() noexcept {
+    try {
+        // Start clones unbound so concurrent enqueue and context attachment never race on
+        // bound_fn_, and each execution context resolves lazily on first enqueue.
+        return new TvmFfiKernelPluginV3(kernel_name_, shape_spec_);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+char const* TvmFfiKernelPluginV3::getPluginName() const noexcept {
+    return kPLUGIN_NAME;
+}
+
+char const* TvmFfiKernelPluginV3::getPluginVersion() const noexcept {
+    return kPLUGIN_VERSION;
+}
+
+char const* TvmFfiKernelPluginV3::getPluginNamespace() const noexcept {
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// IPluginV3OneBuild
+// ---------------------------------------------------------------------------
+
+int32_t TvmFfiKernelPluginV3::getNbOutputs() const noexcept {
+    return num_outputs_;
+}
+
+int32_t TvmFfiKernelPluginV3::getOutputDataTypes(nvinfer1::DataType* outputTypes, int32_t nbOutputs,
+                                                 nvinfer1::DataType const*,
+                                                 int32_t nbInputs) const noexcept {
+    if (outputTypes == nullptr || nbInputs != num_inputs_ || nbOutputs != num_outputs_) {
+        return -1;
+    }
+    for (int32_t i = 0; i < nbOutputs; ++i) {
+        outputTypes[i] = spec_dtype_to_trt(output_specs_[static_cast<std::size_t>(i)].dtype);
+    }
+    return 0;
+}
+
+int32_t TvmFfiKernelPluginV3::getOutputShapes(nvinfer1::DimsExprs const* inputs, int32_t nbInputs,
+                                              nvinfer1::DimsExprs const* /*shapeInputs*/,
+                                              int32_t nbShapeInputs, nvinfer1::DimsExprs* outputs,
+                                              int32_t nbOutputs,
+                                              nvinfer1::IExprBuilder& exprBuilder) noexcept {
+    if (inputs == nullptr || outputs == nullptr || nbInputs != num_inputs_ || nbShapeInputs != 0 ||
+        nbOutputs != num_outputs_) {
+        return -1;
+    }
+    for (int32_t i = 0; i < nbOutputs; ++i) {
+        if (!resolve_output_shape(output_specs_[static_cast<std::size_t>(i)], inputs, nbInputs,
+                                  exprBuilder, outputs[i])) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+bool TvmFfiKernelPluginV3::supportsFormatCombination(int32_t pos,
+                                                     nvinfer1::DynamicPluginTensorDesc const* inOut,
+                                                     int32_t nbInputs, int32_t nbOutputs) noexcept {
+    if (inOut == nullptr || nbInputs != num_inputs_ || nbOutputs != num_outputs_ || pos < 0 ||
         pos >= nbInputs + nbOutputs) {
         return false;
     }
-    return inOut[pos].format == nvinfer1::TensorFormat::kLINEAR &&
-           (inOut[pos].type == nvinfer1::DataType::kBF16 ||
-            inOut[pos].type == nvinfer1::DataType::kFLOAT ||
-            inOut[pos].type == nvinfer1::DataType::kHALF ||
-            inOut[pos].type == nvinfer1::DataType::kINT32);
+    const auto& desc = inOut[pos].desc;
+    return desc.format == nvinfer1::TensorFormat::kLINEAR && is_supported_dtype(desc.type);
 }
 
-void TvmFfiKernelPlugin::configurePlugin(nvinfer1::DynamicPluginTensorDesc const*, int32_t,
-                                         nvinfer1::DynamicPluginTensorDesc const*,
-                                         int32_t) noexcept {}
+int32_t TvmFfiKernelPluginV3::configurePlugin(nvinfer1::DynamicPluginTensorDesc const*, int32_t,
+                                              nvinfer1::DynamicPluginTensorDesc const*,
+                                              int32_t) noexcept {
+    return 0;
+}
 
-size_t TvmFfiKernelPlugin::getWorkspaceSize(nvinfer1::PluginTensorDesc const*, int32_t,
-                                            nvinfer1::PluginTensorDesc const*,
-                                            int32_t) const noexcept {
-    return static_cast<size_t>(workspace_bytes_);
+size_t TvmFfiKernelPluginV3::getWorkspaceSize(nvinfer1::DynamicPluginTensorDesc const*, int32_t,
+                                              nvinfer1::DynamicPluginTensorDesc const*,
+                                              int32_t) const noexcept {
+    return workspace_bytes_ > 0 ? static_cast<size_t>(workspace_bytes_) + (kWorkspaceAlignment - 1U)
+                                : 0U;
+}
+
+// ---------------------------------------------------------------------------
+// IPluginV3OneRuntime
+// ---------------------------------------------------------------------------
+
+int32_t TvmFfiKernelPluginV3::onShapeChange(nvinfer1::PluginTensorDesc const*, int32_t,
+                                            nvinfer1::PluginTensorDesc const*, int32_t) noexcept {
+    return 0;
+}
+
+nvinfer1::IPluginV3*
+TvmFfiKernelPluginV3::attachToContext(nvinfer1::IPluginResourceContext* /*context*/) noexcept {
+    return clone();
+}
+
+nvinfer1::PluginFieldCollection const* TvmFfiKernelPluginV3::getFieldsToSerialize() noexcept {
+    return &serialized_fields_collection_;
 }
 
 namespace {
@@ -479,7 +502,7 @@ int32_t bind_workspace_tensor(DLTensor* dl_tensors, TVMFFIAny* args, void* works
                               int device_id) {
     auto tidx = static_cast<std::size_t>(arg_idx);
     DLTensor& wt = dl_tensors[tidx];
-    wt.data = workspace;
+    wt.data = align_workspace(workspace);
     wt.device = {kDLCUDA, device_id};
     wt.ndim = 1;
     wt.shape = workspace_shape;
@@ -541,10 +564,10 @@ int32_t invoke_tvm_ffi_function(void* function, TVMFFIAny* args, int32_t num_arg
 
 } // namespace
 
-int32_t TvmFfiKernelPlugin::enqueue(nvinfer1::PluginTensorDesc const* inputDesc,
-                                    nvinfer1::PluginTensorDesc const* outputDesc,
-                                    void const* const* inputs, void* const* outputs,
-                                    void* workspace, cudaStream_t stream) noexcept {
+int32_t TvmFfiKernelPluginV3::enqueue(nvinfer1::PluginTensorDesc const* inputDesc,
+                                      nvinfer1::PluginTensorDesc const* outputDesc,
+                                      void const* const* inputs, void* const* outputs,
+                                      void* workspace, cudaStream_t stream) noexcept {
     if (!resolve_tvm_ffi_function(kernel_name_, &bound_fn_))
         return -1;
 

@@ -6,7 +6,7 @@
     {"repo_id": "ybelkada/fonts", "revision": "7f29c3755a0de4c552c4b474cef01d10eb3d5e8b"}
   ],
   "family": "deplot",
-  "task": "vision_language_generation",
+  "task": "images_text_to_text",
   "precision": "fp32",
   "tensor_parallel_size": 1,
   "max_sequence_length": 256,
@@ -15,6 +15,8 @@
     {
       "name": "deplot-fp32",
       "premerge": true,
+      "test_prompt": "Generate underlying data table of the figure below:",
+      "test_image": "data/sales.png",
       "reference_precision": "fp32",
       "max_new_tokens": 128,
       "patch_atol": 0.00002,

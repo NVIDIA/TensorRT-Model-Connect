@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "prompt_depth_anything"
 TASKS = frozenset({"monocular_depth"})
@@ -31,6 +32,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         PromptDepthAnythingImageProcessor,
     )
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_PROMPT_DEPTH_ANYTHING_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -66,6 +68,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         image = Image.fromarray(source)
         path = tmp_path / f"input-{side}.png"
         image.save(path)
+        record_evidence("inputs", {"image": path})
         result = subprocess.run(
             [
                 str(binary),
@@ -92,6 +95,8 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             expected = processor.post_process_depth_estimation(
                 outputs, target_sizes=[(side, side)]
             )[0]["predicted_depth"].numpy()
+        record_evidence("native", values)
+        record_evidence("reference", expected)
         np.testing.assert_allclose(values, expected, atol=0.001, rtol=0.0001)
 
 

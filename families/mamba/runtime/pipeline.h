@@ -11,6 +11,8 @@
 #include "families/mamba/runtime/inference_state.h"
 #include "families/mamba/runtime/sampler.h"
 #include "families/mamba/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
@@ -30,7 +32,7 @@ struct RecurrentGenConfig {
     std::string chat_template_format{};
 };
 
-class RecurrentPipeline final : public ITextGeneration {
+class RecurrentPipeline final : public internal::IModel, public internal::ITextContinuation {
   public:
     RecurrentPipeline(std::unique_ptr<ITrtModule> decoder,
                       std::unique_ptr<MambaInferenceState> state, RecurrentGenConfig config,
@@ -38,8 +40,10 @@ class RecurrentPipeline final : public ITextGeneration {
                       std::shared_ptr<ITokenizer> tokenizer = nullptr,
                       std::string model_id_str = "", std::unique_ptr<ITrtModule> prefill = nullptr);
 
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
-    int32_t default_max_new_tokens() const override { return 128; }
+    const char* task() const noexcept override { return internal::ITextContinuation::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest& request,
+                   internal::ConfigView config) override;
 
     // Token-ID-based generation (for unit tests and internal callers).
     struct GenerationResult {
@@ -76,8 +80,7 @@ class RecurrentPipeline final : public ITextGeneration {
                        int prefill_tokens, int decode_steps);
 
     // Cached logits output metadata (resolved once, reused every step)
-    void* logits_device_ptr_{nullptr};
-    std::size_t logits_numel_{0};
+    const void* logits_device_ptr_{nullptr};
 
     // Per-step profiling accumulators
     double prof_prepare_ms_{0};

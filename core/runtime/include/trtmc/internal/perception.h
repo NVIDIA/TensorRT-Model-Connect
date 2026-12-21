@@ -117,6 +117,9 @@ struct KeypointMatchesResult {
     std::uint64_t first_keypoint_count{0};
     std::uint64_t second_keypoint_count{0};
 };
+struct ImageToRelativeDepthRequest {
+    ImageView image;
+};
 struct ImageToMetricGeometryRequest {
     ImageView image;
 };
@@ -174,6 +177,11 @@ struct MasksResult {
 };
 struct DisparityResult {
     FloatMatrix disparity; // Left-image [H,W], d = x_left - x_right, in original-image pixels.
+};
+struct RelativeDepthResult {
+    // Original [H,W] pixel grid. Finite scores increase toward the camera.
+    // The scale and offset are uncalibrated.
+    FloatMatrix depth;
 };
 // OpenCV camera axes: x right, y down, z forward. Depth/points are meters.
 // Intrinsics operate on normalized image coordinates (u/W,v/H), matching MoGe.
@@ -299,6 +307,7 @@ TRTMC_PERCEPTION_INTERFACE(ImageBoxExemplarsToInstanceMasks,
 TRTMC_PERCEPTION_INTERFACE(StereoImagesToDisparity, "stereo_images_to_disparity", DisparityResult)
 TRTMC_PERCEPTION_INTERFACE(ImagesToKeypointMatches, "images_to_keypoint_matches",
                            KeypointMatchesResult)
+TRTMC_PERCEPTION_INTERFACE(ImageToRelativeDepth, "image_to_relative_depth", RelativeDepthResult)
 TRTMC_PERCEPTION_INTERFACE(ImageToMetricGeometry, "image_to_metric_geometry", MetricGeometryResult)
 TRTMC_PERCEPTION_INTERFACE(ImageToBoxes, "image_to_boxes", DetectedBoxesResult)
 TRTMC_PERCEPTION_INTERFACE(ImageTextToBoxes, "image_text_to_boxes", GroundedBoxesResult)

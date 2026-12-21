@@ -11,6 +11,10 @@
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("bros does not support --kv-cache-size");
+    if (context.reader.info().task !=
+        trtmc::internal::IDocumentTokensToTokenAndPooledFeatures::kTask)
+        throw std::invalid_argument(
+            "bros requires a document_tokens_to_token_and_pooled_features bundle");
     auto section = [&](const char* name) {
         const auto* value = context.reader.find_section(name);
         if (!value || value->length == 0)

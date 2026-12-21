@@ -277,10 +277,15 @@ std::vector<std::uint8_t> resize_bilinear_rgb8(const std::uint8_t* rgb, std::int
 
 std::vector<float> preprocess_image(const float* pixels, std::int32_t height, std::int32_t width,
                                     const PreprocessConfig& config) {
-    check_preprocess_config(config);
     const auto rgb = to_rgb8(pixels, height, width);
+    return preprocess_rgb8(rgb.data(), height, width, config);
+}
+
+std::vector<float> preprocess_rgb8(const std::uint8_t* pixels, std::int32_t height,
+                                   std::int32_t width, const PreprocessConfig& config) {
+    check_preprocess_config(config);
     const auto resized =
-        resize_bilinear_rgb8(rgb.data(), height, width, config.input_image_h, config.input_image_w);
+        resize_bilinear_rgb8(pixels, height, width, config.input_image_h, config.input_image_w);
 
     const auto plane = static_cast<std::size_t>(config.input_image_h) * config.input_image_w;
     std::vector<float> pixel_values(3U * plane);

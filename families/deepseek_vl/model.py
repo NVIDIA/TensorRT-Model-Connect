@@ -66,6 +66,8 @@ def build(request, writer):
         raise ValueError("DeepSeek-VL supports batch 1, TP1, and CP1")
     if request.dynamic_kv_cache:
         raise NotImplementedError("deepseek_vl does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("deepseek_vl does not support max_prefill_tokens")
     if request.fp32_layers or request.quantization not in {None, "none"}:
         raise ValueError("DeepSeek-VL requires its unquantized precision and cache policy")
     if any(value is not None for value in (

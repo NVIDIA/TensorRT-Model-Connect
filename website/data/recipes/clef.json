@@ -1,0 +1,36 @@
+{
+  "operations": [
+    {
+      "command": "decide",
+      "title": "Evaluate a record",
+      "args": "--record families/clef/tests/fixtures/invoice.json",
+      "note": "Run from the repository root or replace this path with your own JSON record."
+    }
+  ],
+  "controls": [
+    {
+      "name": "--max-sequence-length",
+      "type": "tokens",
+      "default": "16384",
+      "accepted": "512 to 16,384 inclusive, in multiples of 64.",
+      "source": "families/clef/cli.py#L24-L30",
+      "scope": "Build"
+    },
+    {
+      "name": "--max-questions",
+      "type": "integer",
+      "default": "64",
+      "accepted": "At least 3.",
+      "source": "families/clef/cli.py#L31-L32",
+      "scope": "Build"
+    },
+    {
+      "name": "--max-options",
+      "type": "integer",
+      "default": "512",
+      "accepted": "At least 8.",
+      "source": "families/clef/cli.py#L31-L32",
+      "scope": "Build"
+    }
+  ]
+}

@@ -11,7 +11,7 @@ from tensorrt_model_connect.model_support import ModelMetadata, resolve_family
 def test_exact_family_ownership():
     metadata = ModelMetadata(config={"model_type": "llava"}, model_index={})
     support = describe(metadata)
-    assert support.default_task == "vision_language_generation"
+    assert support.default_task == "images_text_to_text"
     assert support.default_precision == "fp16"
     assert resolve_family(metadata)[0] == "llava"
     assert describe(ModelMetadata(config={"model_type": "llava_next"}, model_index={})) is None
@@ -77,6 +77,6 @@ def test_native_tokenizer_is_required_before_config_or_engines(tmp_path, monkeyp
 
     monkeypatch.setattr(model.ModelConfig, "from_dir", config_must_not_be_loaded)
     request = BuildRequest(model_dir=tmp_path, output_path=tmp_path / "unused.bundle",
-                           family="llava", task="vision_language_generation", precision="fp16")
+                           family="llava", task="images_text_to_text", precision="fp16")
     with pytest.raises(ValueError, match="require tokenizer.json"):
         model.build(request, object())

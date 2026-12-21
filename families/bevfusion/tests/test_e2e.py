@@ -83,13 +83,13 @@ def test_bevfusion_e2e(case_name, request, tmp_path):
     import torch
 
     manifest = CASES[case_name]
-    for variable in (
-        "TRTMC_BEVFUSION_MODEL_DIR",
-        "TRTMC_RUNTIME_ROOT",
-        "TRTMC_NATIVE_BUILD_DIR",
-    ):
+    for variable in ("TRTMC_RUNTIME_ROOT", "TRTMC_NATIVE_BUILD_DIR"):
         assert os.environ.get(variable), f"selected BEVFusion E2E requires {variable}"
-    model_dir = Path(os.environ["TRTMC_BEVFUSION_MODEL_DIR"])
+    model_dir_value = os.environ.get("TRTMC_BEVFUSION_EXTERNAL_FILES_DIR") or os.environ.get(
+        "TRTMC_BEVFUSION_MODEL_DIR"
+    )
+    assert model_dir_value, "selected BEVFusion E2E requires staged external files"
+    model_dir = Path(model_dir_value)
     source = model_dir / "reference"
     runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     native = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"])

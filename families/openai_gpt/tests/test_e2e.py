@@ -194,6 +194,7 @@ def _bundle(bundles: dict, manifest: dict, model_dir: Path) -> Path:
             task=_TASK,
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
+            quantization=manifest.get("quantization"),
         )
     )
     assert bundle.is_file() and bundle.stat().st_size > 0, bundle

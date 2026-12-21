@@ -18,6 +18,8 @@ from .quantization import (
 
 
 def _validate_tokenizer(tokenizer):
+    if any(token.get("single_word", False) for token in tokenizer.get("added_tokens", [])):
+        raise ValueError("Nemotron embedding does not support single_word added tokens")
     pretokenizer = tokenizer.get("pre_tokenizer") or {}
     parts = pretokenizer.get("pretokenizers", [])
     if (
@@ -289,6 +291,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("Nemotron text embedding supports a single fp32 or bf16 sequence")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("nemotron_embed does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     raw = json.loads((directory / "config.json").read_text())
     cfg = raw["text_config"]
@@ -302,11 +306,18 @@ def build(request, writer):
     ):
         raise ValueError("Expected the bidirectional Nemotron embedding Ministral3 checkpoint")
     length = request.max_sequence_length or 256
-    if length <= 0 or length > cfg["rope_parameters"]["original_max_position_embeddings"]:
-        raise ValueError("Nemotron embedding profile must remain inside the original RoPE context")
+    max_length = min(16384, cfg["rope_parameters"]["original_max_position_embeddings"])
+    if not 0 < length <= max_length:
+        raise ValueError(f"Nemotron embedding profile must contain 1 to {max_length} tokens")
     pooling = json.loads((directory / "1_Pooling/config.json").read_text())
-    if not pooling.get("pooling_mode_mean_tokens") or not pooling.get("include_prompt"):
-        raise ValueError("Nemotron embedding requires mean pooling including prompt tokens")
+    enabled_modes = {key for key, value in pooling.items() if key.startswith("pooling_mode_") and value}
+    if enabled_modes != {"pooling_mode_mean_tokens"} or not pooling.get("include_prompt"):
+        raise ValueError("Nemotron embedding requires mean-only pooling including prompt tokens")
+    prompts = json.loads((directory / "config_sentence_transformers.json").read_text()).get("prompts")
+    if not isinstance(prompts, dict) or any(
+        not isinstance(prompts.get(role), str) for role in ("query", "document")
+    ):
+        raise ValueError("Nemotron embedding requires string query and document prompts")
     from safetensors import safe_open
 
     index = json.loads((directory / "model.safetensors.index.json").read_text())["weight_map"]
@@ -323,7 +334,6 @@ def build(request, writer):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(directory)
-    prompts = json.loads((directory / "config_sentence_transformers.json").read_text())["prompts"]
     writer.set_header(family="nemotron_embed", task=request.task, backend=request.backend)
     writer.add_bytes(
         "model.plan",

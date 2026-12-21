@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "trtmc/audio.hpp"
 #include "trtmc/core.hpp"
 #include "trtmc/features.h"
 #include "trtmc/image.hpp"
@@ -119,6 +120,9 @@ struct ImageToPooledFeaturesRequest {
 struct ImageToEmbeddingRequest {
     ImageInput image;
 };
+struct AudioToSpeakerEmbeddingRequest {
+    AudioView audio;
+};
 struct ImageTextToEmbeddingRequest {
     ImageInput image;
     std::string text;
@@ -173,6 +177,23 @@ inline FloatMatrixView feature_matrix(trtmc_f32_matrix_view_v1 matrix) noexcept 
     return {{matrix.data, static_cast<std::size_t>(matrix.count)}, matrix.rows, matrix.columns};
 }
 } // namespace detail
+
+struct DocumentTokensToTokenAndPooledFeaturesRequest {
+    Span<const std::int32_t> token_ids;
+    FloatMatrixView boxes;
+    Span<const std::int32_t> attention_mask{}, token_type_ids{};
+};
+class DocumentTokenAndPooledFeaturesResult
+    : public detail::FeatureResultOwner<trtmc_document_token_and_pooled_features_view_v1> {
+  public:
+    using FeatureResultOwner::FeatureResultOwner;
+    FloatMatrixView token_features() const noexcept {
+        return detail::feature_matrix(view_.token_features);
+    }
+    Span<const float> pooled_features() const noexcept {
+        return {view_.pooled_features.data, static_cast<std::size_t>(view_.pooled_features.size)};
+    }
+};
 
 class TokenFeaturesResult : public detail::FeatureResultOwner<trtmc_token_features_view_v1> {
   public:
@@ -607,6 +628,10 @@ feature_request(const ImageToPooledFeaturesRequest& input) {
 inline trtmc_image_to_embedding_request_v1 feature_request(const ImageToEmbeddingRequest& input) {
     return {input.image.wire};
 }
+inline trtmc_audio_to_speaker_embedding_request_v1
+feature_request(const AudioToSpeakerEmbeddingRequest& input) {
+    return {c_audio(input.audio)};
+}
 inline trtmc_image_text_to_embedding_request_v1
 feature_request(const ImageTextToEmbeddingRequest& input) {
     return {input.image.wire, c_string(input.text)};
@@ -643,6 +668,21 @@ inline auto feature_request(const TextEntityPairToRelationScoresRequest& input) 
     return trtmc_text_entity_pair_to_relation_scores_request_v1{c_string(input.text), input.subject,
                                                                 input.object};
 }
+inline trtmc_document_tokens_to_token_and_pooled_features_request_v1
+feature_request(const DocumentTokensToTokenAndPooledFeaturesRequest& input) noexcept {
+    return {{input.token_ids.data(), input.token_ids.size()},
+            input.boxes.c_view(),
+            {input.attention_mask.data(), input.attention_mask.size()},
+            {input.token_type_ids.data(), input.token_type_ids.size()}};
+}
+struct DocumentTokensToTokenAndPooledFeaturesTraits {
+    static constexpr std::string_view kTask =
+        TRTMC_TASK_DOCUMENT_TOKENS_TO_TOKEN_AND_POOLED_FEATURES;
+    using Request = DocumentTokensToTokenAndPooledFeaturesRequest;
+    using Result = DocumentTokenAndPooledFeaturesResult;
+    using Table = trtmc_document_tokens_to_token_and_pooled_features_api_v1;
+};
+
 template <class Traits>
 class FeatureTask {
   public:
@@ -777,6 +817,12 @@ struct ImageToEmbeddingTraits {
     using Result = SemanticEmbeddingResult;
     using Table = trtmc_image_to_embedding_api_v1;
 };
+struct AudioToSpeakerEmbeddingTraits {
+    static constexpr std::string_view kTask = TRTMC_TASK_AUDIO_TO_SPEAKER_EMBEDDING;
+    using Request = AudioToSpeakerEmbeddingRequest;
+    using Result = SemanticEmbeddingResult;
+    using Table = trtmc_audio_to_speaker_embedding_api_v1;
+};
 struct ImageTextToEmbeddingTraits {
     static constexpr std::string_view kTask = TRTMC_TASK_IMAGE_TEXT_TO_EMBEDDING;
     using Request = ImageTextToEmbeddingRequest;
@@ -841,7 +887,10 @@ using TextPredictionPositionsToTokenScores =
 using ImageToTokenFeatures = detail::FeatureTask<detail::ImageToTokenFeaturesTraits>;
 using ImageToSpatialFeatures = detail::FeatureTask<detail::ImageToSpatialFeaturesTraits>;
 using ImageToPooledFeatures = detail::FeatureTask<detail::ImageToPooledFeaturesTraits>;
+using DocumentTokensToTokenAndPooledFeatures =
+    detail::FeatureTask<detail::DocumentTokensToTokenAndPooledFeaturesTraits>;
 using ImageToEmbedding = detail::FeatureTask<detail::ImageToEmbeddingTraits>;
+using AudioToSpeakerEmbedding = detail::FeatureTask<detail::AudioToSpeakerEmbeddingTraits>;
 using ImageTextToEmbedding = detail::FeatureTask<detail::ImageTextToEmbeddingTraits>;
 using PointsToEmbedding = detail::FeatureTask<detail::PointsToEmbeddingTraits>;
 using TextPairToRelevance = detail::FeatureTask<detail::TextPairToRelevanceTraits>;

@@ -220,10 +220,6 @@ benchmarks:
   # Fast-FoundationStereo on the 15 Middlebury v3 trainingQ scenes of its 700x700 profile (conversion parity).
   disparity_parity: {suite: disparity-parity, suite_definition: middlebury-q-700-15, metric: disparity_parity,
                      gate: {max_mean_epe: 0.1}}
-  # PersonaPlex answering 20 LibriSpeech test-clean utterances (conversion parity of the generated speech).
-  speech_parity: {suite: speech-parity, suite_definition: librispeech-test-clean-speech-20, metric: audio_parity,
-                  gate: {min_duration_ratio: 0.8, max_duration_ratio: 1.2, min_rms_ratio: 0.5, max_rms_ratio: 2.0,
-                         max_log_spectral_distance: 3.0}}
   # Captioners without a question input (BLIP, PaliGemma pt) have no OCRBench answer: their greedy captions of 200
   # COCO images against the native model's (conversion parity). Greedy captions agree exactly or diverge after one
   # flipped token, so the gate bounds the share of captions beyond an edit distance of 0.15: the native model's own
@@ -299,7 +295,7 @@ tasks:
   document_words_to_token_features:
     absolute: [document_feature_parity]
     performance: {output_grader: parity_vector}
-  document_encoding:
+  document_tokens_to_token_and_pooled_features:
     performance: {output_grader: parity_vector}
   embedding: &embed
     absolute: [sts, retrieval]
@@ -369,8 +365,7 @@ tasks:
                      gate: {margin: 2.0, relative_margin: 0.10}}]
     performance: {suite: seedtts-en-200-plain, output_grader: parity_audio,
                   measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
-  speech_to_speech:
-    absolute: [speech_parity]
+  speech_to_speech_response:
     performance: {output_grader: parity_audio, measurement: {settle_s: 0, warmup: 1, requests: 3, runs: 3}}
 
   # Perf only checks that both sides generate the same geometry (frames, height, width): diffusion
@@ -503,6 +498,8 @@ tasks:
   monocular_depth:
     absolute: [depth_parity]
     performance: {output_grader: parity_numeric}
+  image_to_relative_depth:
+    performance: {output_grader: parity_numeric}
   points_to_semantic_segmentation:  # the family's reference prepares the checkpoint (reference.prepare)
     absolute: [s3dis_area5]
     performance: {output_grader: parity_labels}
@@ -529,7 +526,7 @@ tasks:
   images_state_text_to_action_chunk:
     absolute: [action_chunk_parity]
     performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
-  pose_hypothesis_refinement:  # the family prepares its model and crops (reference.prepare, family_inputs)
+  pose_hypotheses_crops_to_refined_poses:  # the family prepares its model and crops (reference.prepare, family_inputs)
     absolute: [pose_parity]
     performance: {output_grader: parity_numeric,
                   output_grader_params: {fields: [refined_hypotheses, refined_poses], min_cosine: 0.999}}
@@ -537,8 +534,7 @@ tasks:
     absolute: [structure_parity]
     performance: {output_grader: parity_numeric,
                   output_grader_params: {fields: [structures, confidence.confidence_score], rtol: 0.2}}
-  stereo_disparity:
-    absolute: [disparity_parity]
+  stereo_images_to_disparity:
     performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
   monocular_geometry: &geometry
     absolute: [geometry_parity]

@@ -278,6 +278,8 @@ def compile_engine(config, weights, capacity, verbose=False):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("jamba does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("jamba does not support max_prefill_tokens")
     if request.task != "text_continuation" or request.precision != "fp32" or request.backend != "trt":
         raise ValueError("jamba requires text_continuation, precision=fp32, backend=trt")
     for field, value, default in (
@@ -291,10 +293,12 @@ def build(request, writer):
             raise NotImplementedError(f"jamba does not support {field}")
     if request.quantization not in (None, "none"):
         raise NotImplementedError("jamba does not support quantization")
+    capacity = request.max_sequence_length or 256
+    if capacity < 2:
+        raise ValueError("jamba continuation requires at least two sequence slots")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     geometry(config)
-    capacity = request.max_sequence_length or 256
     if capacity > config["max_position_embeddings"]:
         raise ValueError("jamba sequence capacity exceeds checkpoint positions")
     weights = load_weights(root, config)

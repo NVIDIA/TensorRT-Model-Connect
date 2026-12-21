@@ -120,6 +120,44 @@ def test_newly_configured_family_environments_and_exclusions():
         assert excluded[name] == selection.EXCLUSIONS_SOURCE
 
 
+def test_family_examples_build_the_expected_requests_from_manifest_records(tmp_path):
+    import hashlib
+    import json
+    from trtmc_aiperf_qual.suites import build_suite
+    from trtmc_aiperf_qual.models import resolve_model
+
+    environment = Environment(
+        {"repo": str(REPOSITORY), "data_root": str(tmp_path), "media_root": str(tmp_path)}
+    )
+    for path in (REPOSITORY / "families").glob("*/tests/qualification_profiles.json"):
+        for case in json.loads(path.read_text()):
+            if "record_example" not in case:
+                continue
+            example = case["record_example"]
+            model = resolve_model(case["model"], environment)
+            suite = next(
+                item for item in model["absolute"] if item["suite"] == example["absolute_suite"]
+            )
+            definition = suite["suite_definition"]
+            source = definition["source"]
+            manifest = tmp_path / "record-example.json"
+            manifest.write_text(json.dumps({source["records"]: [example["row"]]}))
+            (sample,) = build_suite(
+                {
+                    **definition,
+                    "source": {
+                        **source,
+                        "path": manifest.name,
+                        "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                    },
+                    "selection": {"method": "first", "count": 1},
+                },
+                environment,
+            ).samples
+            assert sample["label"] == example["label"]
+            assert sample["request"] == {**definition["request"], **example["request"]}
+
+
 def test_keep_artifacts_attaches_artifact_directory_to_gold_observations(tmp_path, monkeypatch):
     import json
 
@@ -265,3 +303,28 @@ def test_batch4a_nonmlm_profiles_resolve_supported_reference_adapters():
         assert resolved["reference"]["backend"] == "reference"
         assert resolved["reference"]["adapter"] == adapter
         assert resolved["absolute"][0]["metric"] == metric
+
+
+def test_batch4b_mlm_profiles_resolve_supported_reference_adapters():
+    from trtmc_aiperf_qual import models, selection
+
+    env = Environment({"repo": str(REPOSITORY)})
+    catalog = {p.name: p for p in selection.catalog(REPOSITORY)}
+    cases = (
+        ("xlm-en-2048", "families/xlm/reference/adapter.py"),
+        ("language-perceiver", "families/perceiver/reference/adapter.py"),
+        ("yoso-4096", "families/yoso/reference/adapter.py"),
+        ("mra-base-512-4", "families/mra/reference/adapter.py"),
+        ("nystromformer-512", "families/nystromformer/reference/adapter.py"),
+        ("roc-bert-base-zh", "families/roc_bert/reference/adapter.py"),
+        ("neomme-260m-fp32", "families/neomme/reference/adapter.py"),
+        ("peptideclm-23m-all", "families/roformer/reference/adapter.py"),
+        ("peptideclm-23m-all-fp16", "families/roformer/reference/adapter.py"),
+        ("peptideclm-23m-all-bf16", "families/roformer/reference/adapter.py"),
+    )
+    for name, adapter in cases:
+        assert catalog[name].excluded is None, f"{name} unexpectedly excluded: {catalog[name].excluded}"
+        resolved = models.resolve_model(name, env)
+        assert resolved["reference"]["backend"] == "reference"
+        assert resolved["reference"]["adapter"] == adapter
+        assert resolved["absolute"][0]["metric"] == "vector_parity"

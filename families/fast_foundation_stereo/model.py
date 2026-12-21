@@ -20,14 +20,16 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one Fast Foundation Stereo bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("FastFoundationStereo does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("fast_foundation_stereo does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("fast_foundation_stereo does not support dynamic_kv_cache")
 
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "stereo_disparity":
-        raise ValueError("fast_foundation_stereo supports only task=stereo_disparity")
+    if request.task != "stereo_images_to_disparity":
+        raise ValueError("fast_foundation_stereo supports only task=stereo_images_to_disparity")
     if request.image_height is not None:
         raise NotImplementedError("fast_foundation_stereo does not support image_height")
     if request.image_width is not None:

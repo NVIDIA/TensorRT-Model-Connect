@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "sam-vit-base-tp4": {
+      "omit": [
+        "max_sequence_length"
+      ],
+      "note": "The manifest records a sequence length of 1, but the SAM builder rejects that field. This example omits it."
+    }
+  }
+}

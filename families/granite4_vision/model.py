@@ -278,6 +278,8 @@ def validate_tokenizer(description, vocab_size, image_token_id):
 def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("granite4_vision does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("granite4_vision does not support max_prefill_tokens")
     if (
         request.task not in {"images_text_to_text", "vision_language_generation"}
         or request.precision != "fp32"

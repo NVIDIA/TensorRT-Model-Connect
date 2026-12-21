@@ -6,6 +6,7 @@
 #include "families/minicpm_ocr/runtime/model.h"
 
 #include "families/minicpm_ocr/runtime/decoder.h"
+#include "families/minicpm_ocr/runtime/gdn_kernels.h"
 #include "families/minicpm_ocr/runtime/image_processor.h"
 #include "families/minicpm_ocr/runtime/prompt.h"
 #include "families/minicpm_ocr/runtime/tokenizer.h"
@@ -82,12 +83,40 @@ RuntimeConfig parse_runtime(const BundleReader& bundle) {
     } catch (const Json::exception& error) {
         throw std::runtime_error(std::string("MiniCPM-OCR invalid runtime.json: ") + error.what());
     }
-    expect_keys(json,
-                {"schema_version", "precision", "hidden_size", "vocab_size", "max_cache_length",
-                 "linear_layers", "attention_layers", "conv_dim", "conv_kernel", "linear_heads",
-                 "linear_key_dim", "linear_value_dim", "kv_dim", "eos_token_ids", "image_token_id",
-                 "default_max_new_tokens", "image", "tokens"},
-                "top-level");
+    const bool has_dual_fields = json.contains("decoder_mode");
+    if (has_dual_fields) {
+        expect_keys(json,
+                    {"schema_version",
+                     "precision",
+                     "hidden_size",
+                     "vocab_size",
+                     "max_cache_length",
+                     "linear_layers",
+                     "attention_layers",
+                     "conv_dim",
+                     "conv_kernel",
+                     "linear_heads",
+                     "linear_key_dim",
+                     "linear_value_dim",
+                     "kv_dim",
+                     "eos_token_ids",
+                     "image_token_id",
+                     "default_max_new_tokens",
+                     "image",
+                     "tokens",
+                     "decoder_mode",
+                     "num_kv_heads",
+                     "head_dim",
+                     "max_prefill_chunk"},
+                    "top-level");
+    } else {
+        expect_keys(json,
+                    {"schema_version", "precision", "hidden_size", "vocab_size", "max_cache_length",
+                     "linear_layers", "attention_layers", "conv_dim", "conv_kernel", "linear_heads",
+                     "linear_key_dim", "linear_value_dim", "kv_dim", "eos_token_ids",
+                     "image_token_id", "default_max_new_tokens", "image", "tokens"},
+                    "top-level");
+    }
     if (field<int>(json, "schema_version") != 1)
         throw std::runtime_error("Unsupported MiniCPM-OCR runtime.json schema");
     RuntimeConfig c;
@@ -107,6 +136,15 @@ RuntimeConfig parse_runtime(const BundleReader& bundle) {
     d.linear_key_dim = field<int32_t>(json, "linear_key_dim");
     d.linear_value_dim = field<int32_t>(json, "linear_value_dim");
     d.kv_dim = field<int32_t>(json, "kv_dim");
+    if (has_dual_fields) {
+        const auto mode = field<std::string>(json, "decoder_mode");
+        if (mode != "dual_profile")
+            throw std::runtime_error("MiniCPM-OCR runtime.json has an invalid decoder_mode");
+        d.dual_profile = true;
+        d.num_kv_heads = field<int32_t>(json, "num_kv_heads");
+        d.head_dim = field<int32_t>(json, "head_dim");
+        d.max_prefill_chunk = field<int32_t>(json, "max_prefill_chunk");
+    }
     c.eos_token_ids = field<std::vector<int32_t>>(json, "eos_token_ids");
     c.image_token_id = field<int32_t>(json, "image_token_id");
     c.default_max_new_tokens = field<int32_t>(json, "default_max_new_tokens");
@@ -171,6 +209,22 @@ std::unique_ptr<ITrtModule> load_engine(IBackend& backend, const BundleReader& b
     return engine;
 }
 
+Decoder load_decoder(IBackend& backend, const BundleReader& bundle, const DecoderGeometry& geometry,
+                     const std::vector<int32_t>& eos_token_ids) {
+    if (!geometry.dual_profile) {
+        return Decoder(load_engine(backend, bundle, "decoder.plan", "minicpm_ocr decoder"),
+                       geometry, eos_token_ids);
+    }
+    initialize_gdn_kernels();
+    const auto plan = require_section(bundle, "decoder.plan");
+    auto modules = backend.create_dual_profile_modules(plan.data(), plan.size(), {});
+    if (!modules.prefill || !modules.prefill->ok() || !modules.decode || !modules.decode->ok())
+        throw std::runtime_error("MiniCPM-OCR failed to load the dual-profile decoder");
+    modules.prefill->set_timing_label("minicpm_ocr prefill");
+    modules.decode->set_timing_label("minicpm_ocr decode");
+    return Decoder(std::move(modules.decode), geometry, eos_token_ids, std::move(modules.prefill));
+}
+
 Span<const api::ConfigField> config_fields() {
     static const std::vector<api::ConfigField> fields{
         {"max_new_tokens", api::ConfigKind::I64, std::nullopt,
@@ -194,9 +248,8 @@ class MiniCpmOcrModel final : public api::IModel, public trtmc::internal::IImage
                   config_.decoder.hidden_size, config_.decoder.dtype,
                   kChannels * config_.image.patch_size * config_.image.patch_size,
                   config_.image.max_piece_patches, config_.image.merge_size),
-          decoder_(
-              load_engine(context.backend, context.reader, "decoder.plan", "minicpm_ocr decoder"),
-              config_.decoder, config_.eos_token_ids) {
+          decoder_(load_decoder(context.backend, context.reader, config_.decoder,
+                                config_.eos_token_ids)) {
         if (context.reader.info().task != api::IImagesTextToText::kTask)
             throw std::runtime_error("MiniCPM-OCR bundle task must be images_text_to_text");
     }

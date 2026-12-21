@@ -2,7 +2,11 @@
 title: Cosmos3-Edge reasoning
 ---
 
+import Link from '@docusaurus/Link';
+
 # Cosmos3-Edge reasoning
+
+<Link to="/models-recipes/model-recipes/families/cosmos3-edge">Cosmos3-Edge model reference</Link>
 
 An installed Model Connect wheel uses its own native Edge SDK, not a
 different SDK on `CMAKE_PREFIX_PATH`. To switch releases, use a matching

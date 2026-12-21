@@ -5,9 +5,10 @@
 #pragma once
 
 #include "trtmc/internal/config.h"
-#include "trtmc/internal/matrix.h"
 #include "trtmc/internal/model.h"
 #include "trtmc/internal/scores.h"
+
+#include <variant>
 
 namespace trtmc::internal {
 
@@ -23,9 +24,19 @@ struct StructuredRankingRequest {
     // tensor axes, batch/profile constraints, padding and preprocessing.
     Span<const RankingFeatureView> features;
 };
-struct CandidateScoresResult {
-    FloatMatrix scores; // [request row,candidate], preserving input order and padding.
+struct RankingScores {
+    std::vector<float> values;
     ScoreKind kind{ScoreKind::Unbounded};
+};
+struct RankingOutput {
+    std::string name;
+    std::vector<std::int64_t> shape;
+    // Each score head has its own interpretation. Integer selections and layouts
+    // retain their exact type and can have different axes from the scores.
+    std::variant<RankingScores, std::vector<std::int32_t>, std::vector<std::int64_t>> data;
+};
+struct StructuredRankingResult {
+    std::vector<RankingOutput> outputs;
 };
 struct RankingCacheStats {
     bool supported{false};
@@ -37,7 +48,7 @@ class IStructuredRanking {
     using TaskInterface = IStructuredRanking;
     static constexpr std::string_view kTask = "structured_ranking";
     virtual ~IStructuredRanking() = default;
-    virtual CandidateScoresResult run(const StructuredRankingRequest&, ConfigView) = 0;
+    virtual StructuredRankingResult run(const StructuredRankingRequest&, ConfigView) = 0;
     virtual RankingCacheStats ranking_cache_stats() const { return {}; }
     // Exactly one nonzero cap, or both zero to use the family default. The
     // family owns ratio accounting, range checks, admission and lifecycle.

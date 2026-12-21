@@ -500,6 +500,10 @@ convert(const trtmc_image_to_pooled_features_request_v1& input) {
 internal::ImageToEmbeddingRequest convert(const trtmc_image_to_embedding_request_v1& input) {
     return {image_input(input.image)};
 }
+internal::AudioToSpeakerEmbeddingRequest
+convert(const trtmc_audio_to_speaker_embedding_request_v1& input) {
+    return {audio_view(input.audio)};
+}
 
 internal::ImageTextToEmbeddingRequest
 convert(const trtmc_image_text_to_embedding_request_v1& input) {
@@ -564,6 +568,77 @@ const trtmc_spectrogram_to_frame_features_api_v1 spectral_features_api{
     {1, 0, sizeof(spectral_features_api)},
     spectral_features_run,
     result_view<SpectrogramFrameFeaturesStorage, trtmc_spectrogram_frame_features_view_v1>};
+
+struct DocumentLayoutFeaturesStorage final : ResultStorage {
+    explicit DocumentLayoutFeaturesStorage(internal::DocumentTokenAndPooledFeaturesResult output)
+        : result(std::move(output)) {
+        result_require(!result.pooled_features.empty(), "missing pooled document features");
+        const auto finite = [](float value) { return std::isfinite(value); };
+        result_require(
+            std::all_of(result.token_features.values.begin(), result.token_features.values.end(),
+                        finite) &&
+                std::all_of(result.pooled_features.begin(), result.pooled_features.end(), finite),
+            "nonfinite document features");
+        view = {matrix_view(result.token_features),
+                {result.pooled_features.data(), result.pooled_features.size()}};
+    }
+    internal::DocumentTokenAndPooledFeaturesResult result;
+    trtmc_document_token_and_pooled_features_view_v1 view{};
+};
+
+internal::DocumentTokensToTokenAndPooledFeaturesRequest
+document_layout_input(const trtmc_document_tokens_to_token_and_pooled_features_request_v1& input) {
+    auto integers = [](trtmc_i32_view values) {
+        require(values.size == 0 ||
+                    reinterpret_cast<std::uintptr_t>(values.data) % alignof(std::int32_t) == 0,
+                "unaligned document token, mask or segment array");
+        return checked_span(values.data, values.size);
+    };
+    const auto ids = integers(input.token_ids);
+    const auto mask = integers(input.attention_mask);
+    const auto segments = integers(input.token_type_ids);
+    require(!ids.empty(), "document token IDs must be nonempty");
+    require((mask.empty() || mask.size() == ids.size()) &&
+                (segments.empty() || segments.size() == ids.size()),
+            "document mask and token types must match the token count");
+    require(std::all_of(mask.begin(), mask.end(), [](int32_t v) { return v == 0 || v == 1; }),
+            "document attention mask must be binary");
+    require(input.boxes.rows == ids.size() && input.boxes.columns == 4,
+            "expected one XYXY box per document token");
+    require(reinterpret_cast<std::uintptr_t>(input.boxes.data) % alignof(float) == 0,
+            "unaligned document box storage");
+    const auto boxes = matrix_input(input.boxes);
+    for (std::size_t i = 0; i < boxes.values.size(); i += 4) {
+        const float* b = boxes.values.data() + i;
+        require(b[0] >= 0 && b[1] >= 0 && b[0] <= b[2] && b[1] <= b[3] && b[2] <= 1 && b[3] <= 1,
+                "expected normalized XYXY document boxes");
+    }
+    return {ids, boxes, mask, segments};
+}
+
+trtmc_status TRTMC_CALL document_layout_run(
+    trtmc_model* model, const trtmc_document_tokens_to_token_and_pooled_features_request_v1* input,
+    const trtmc_config_view_v1* config, trtmc_result** output, trtmc_error** error) noexcept {
+    if (output)
+        *output = nullptr;
+    return guarded(error, [&] {
+        require(input && output, "document layout request and output are required");
+        const auto request = document_layout_input(*input);
+        const ConvertedConfig options(config);
+        std::lock_guard<std::mutex> lock(model_mutex(model));
+        using Task = internal::IDocumentTokensToTokenAndPooledFeatures;
+        auto& family = require_interface<Task>(model, Task::kTask);
+        validate_task_config(model_owner(model), internal::contract_key<Task>(), options.view());
+        auto result = family.run(request, options.view());
+        result_require(result.token_features.rows == request.token_ids.size(),
+                       "family must return one feature row per input token");
+        *output = make_result<DocumentLayoutFeaturesStorage>(std::move(result));
+    });
+}
+const trtmc_document_tokens_to_token_and_pooled_features_api_v1 document_layout_api{
+    {1, 0, sizeof(document_layout_api)},
+    document_layout_run,
+    result_view<DocumentLayoutFeaturesStorage, trtmc_document_token_and_pooled_features_view_v1>};
 
 trtmc_status TRTMC_CALL document_features_run(
     trtmc_model* model, const trtmc_document_words_to_token_features_request_v1* input,
@@ -794,6 +869,13 @@ const trtmc_image_to_embedding_api_v1 image_to_embedding_api = {
     run<internal::IImageToEmbedding, trtmc_image_to_embedding_request_v1, SemanticEmbeddingStorage>,
     result_view<SemanticEmbeddingStorage, trtmc_semantic_embedding_view_v1>};
 static_assert(offsetof(trtmc_image_to_embedding_api_v1, header) == 0);
+
+const trtmc_audio_to_speaker_embedding_api_v1 audio_to_speaker_embedding_api = {
+    {1, 0, sizeof(trtmc_audio_to_speaker_embedding_api_v1)},
+    run<internal::IAudioToSpeakerEmbedding, trtmc_audio_to_speaker_embedding_request_v1,
+        SemanticEmbeddingStorage>,
+    result_view<SemanticEmbeddingStorage, trtmc_semantic_embedding_view_v1>};
+static_assert(offsetof(trtmc_audio_to_speaker_embedding_api_v1, header) == 0);
 
 const trtmc_image_text_to_embedding_api_v1 image_text_to_embedding_api = {
     {1, 0, sizeof(trtmc_image_text_to_embedding_api_v1)},
@@ -1176,6 +1258,7 @@ const TaskBinding bindings[] = {
     {internal::ITextQueryDocumentsToRelevance::kTask, 1, 0, &query_documents_api.header},
     {internal::ISpectrogramToFrameFeatures::kTask, 1, 0, &spectral_features_api.header},
 
+    {internal::IDocumentTokensToTokenAndPooledFeatures::kTask, 1, 0, &document_layout_api.header},
     {internal::IDocumentWordsToTokenFeatures::kTask, 1, 0, &document_features_api.header},
     {internal::ITextToTokenFeatures::kTask, 1, 0, &text_to_token_features_api.header},
     {internal::ITextPairToTokenFeatures::kTask, 1, 0, &text_pair_to_token_features_api.header},
@@ -1196,6 +1279,7 @@ const TaskBinding bindings[] = {
     {internal::IImageToSpatialFeatures::kTask, 1, 0, &image_to_spatial_features_api.header},
     {internal::IImageToPooledFeatures::kTask, 1, 0, &image_to_pooled_features_api.header},
     {internal::IImageToEmbedding::kTask, 1, 0, &image_to_embedding_api.header},
+    {internal::IAudioToSpeakerEmbedding::kTask, 1, 0, &audio_to_speaker_embedding_api.header},
     {internal::IImageTextToEmbedding::kTask, 1, 0, &image_text_to_embedding_api.header},
     {internal::IPointsToEmbedding::kTask, 1, 0, &points_to_embedding_api.header},
     {internal::ITextPairToRelevance::kTask, 1, 0, &text_pair_to_relevance_api.header},

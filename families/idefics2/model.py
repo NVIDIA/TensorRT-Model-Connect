@@ -191,6 +191,8 @@ def build(request, writer):
         or request.video_num_frames is not None
     ):
         raise ValueError("idefics2 does not support quantization, mixed precision, MTP or video")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("idefics2 does not support max_prefill_tokens")
     if request.image_height not in {None, 378} or request.image_width not in {None, 378}:
         raise ValueError("idefics2 builds the published 378x378 crop profile")
     if request.max_sequence_length not in {None, 512}:

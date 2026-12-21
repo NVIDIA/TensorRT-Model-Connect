@@ -789,6 +789,7 @@ bool TrtModuleImpl::collect_timing_event(TimingEvent& event, bool wait) {
         if (cudaEventElapsedTime(&elapsed_ms, event.start, event.stop) == cudaSuccess) {
             timing_total_ms_ += static_cast<double>(elapsed_ms);
             ++timing_launches_;
+            record_engine_timing(timing_label_, static_cast<double>(elapsed_ms));
         }
     }
     if (event.start)

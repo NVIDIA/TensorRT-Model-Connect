@@ -131,6 +131,10 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
          {CommandKind::kGenerateAudio,
           {"--prompt", "--description", "--output", "--max-new-tokens", "--talker-max-new-tokens",
            "--seed", "--stream", "--chunk-frames", "--language"}}},
+        {"generate-audio-diffusion",
+         {CommandKind::kGenerateAudioDiffusion,
+          {"--prompt", "--negative-prompt", "--output", "--num-steps", "--guidance-scale",
+           "--duration-seconds", "--seed", "--initial-latents-raw"}}},
         {"transcribe",
          {CommandKind::kTranscribe,
           {"--input", "--max-output-tokens", "--source-language", "--target-language",
@@ -163,8 +167,9 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
            "--num-steps", "--guidance-scale", "--cfg-scale"}}},
         {"generate-video",
          {CommandKind::kGenerateVideo,
-          {"--prompt", "--image", "--output", "--negative-prompt", "--height", "--width",
-           "--num-steps", "--seed", "--guidance-scale", "--cfg-scale", "--initial-latents-raw"}}},
+          {"--prompt", "--image", "--audio", "--output", "--negative-prompt", "--height", "--width",
+           "--num-frames", "--num-steps", "--seed", "--guidance-scale", "--cfg-scale",
+           "--initial-latents-raw"}}},
         {"solve", {CommandKind::kSolve, {"--branch", "--trunk"}}},
         {"forecast", {CommandKind::kForecast, {"--input", "--mask", "--frequency"}}},
         {"forecast-conditioned", {CommandKind::kForecastConditioned, {"--input"}}},
@@ -188,7 +193,8 @@ void load_byok_extension(const Command& command) {
                             command.options.at("--byok-name"), command.runtime_root);
 }
 
-std::string take_value(int argc, char** argv, int& index, const std::string& option) {
+std::string take_value(int argc, char** argv, int& index, const std::string& option,
+                       bool allow_empty = false) {
     if (index + 1 >= argc)
         throw std::invalid_argument(option + " requires a value");
     ++index;
@@ -197,7 +203,7 @@ std::string take_value(int argc, char** argv, int& index, const std::string& opt
                             option == "--context" || option == "--text" || option == "--query" ||
                             option == "--document" || option == "--system-prompt" ||
                             option == "--text-pair" || option == "--title" || option == "--body";
-    if (value.empty() && !text_input)
+    if (value.empty() && !text_input && !allow_empty)
         throw std::invalid_argument(option + " requires a non-empty value");
     return value;
 }
@@ -302,7 +308,9 @@ std::int32_t checked_count(std::size_t count, const std::string& field) {
     return static_cast<std::int32_t>(count);
 }
 
-std::vector<float> read_float32_file(const std::string& path) {
+constexpr std::uint64_t kMaxRawLatentBytes = 256ULL * 1024ULL * 1024ULL;
+
+std::vector<float> read_float32_file(const std::string& path, std::uint64_t max_bytes) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input)
         throw std::runtime_error("unable to open float32 file: " + path);
@@ -310,6 +318,8 @@ std::vector<float> read_float32_file(const std::string& path) {
     if (end <= 0)
         throw std::runtime_error("float32 file is empty: " + path);
     const auto bytes = static_cast<std::uint64_t>(end);
+    if (max_bytes > 0 && bytes > max_bytes)
+        throw std::invalid_argument("float32 file exceeds the input size limit: " + path);
     if (bytes % sizeof(float) != 0)
         throw std::runtime_error("float32 file size is not a multiple of 4 bytes: " + path);
     if (bytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
@@ -566,8 +576,14 @@ ImageGenerationConfig image_config(const Command& command) {
     config.seed = int_option(command, "--seed", -1);
     config.guidance_scale = float_option(command, "--guidance-scale", -1.0F);
     config.cfg_scale = float_option(command, "--cfg-scale", -1.0F);
-    if (has_option(command, "--initial-latents-raw"))
-        config.initial_latents = read_float32_file(command.options.at("--initial-latents-raw"));
+    if (has_option(command, "--initial-latents-raw")) {
+        const std::uint64_t max_bytes = (command.kind == CommandKind::kGenerateVideo ||
+                                         command.kind == CommandKind::kGenerateWorld)
+                                            ? kMaxRawLatentBytes
+                                            : 0ULL;
+        config.initial_latents =
+            read_float32_file(command.options.at("--initial-latents-raw"), max_bytes);
+    }
     if (has_option(command, "--guidance-scale") && config.guidance_scale < 0.0F)
         throw std::invalid_argument("--guidance-scale must be non-negative");
     if (has_option(command, "--cfg-scale") && config.cfg_scale < 0.0F)
@@ -845,7 +861,10 @@ Command parse_args(int argc, char** argv) {
         }
         if (command.options.count(option) != 0)
             throw std::invalid_argument(option + " may be specified only once");
-        command.options.emplace(option, take_value(argc, argv, index, option));
+        const bool optional_negative_prompt =
+            command.kind == CommandKind::kGenerateAudioDiffusion && option == "--negative-prompt";
+        command.options.emplace(option,
+                                take_value(argc, argv, index, option, optional_negative_prompt));
     }
     const int byok_option_count = static_cast<int>(command.options.count("--byok-library") +
                                                    command.options.count("--byok-function") +
@@ -1574,6 +1593,30 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                             {"num_samples", result.samples.size()}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kGenerateAudioDiffusion: {
+        AudioDiffusionConfig config;
+        config.num_steps = int_option(command, "--num-steps", config.num_steps, 0);
+        config.duration_seconds =
+            float_option(command, "--duration-seconds", config.duration_seconds);
+        config.guidance_scale = float_option(command, "--guidance-scale", config.guidance_scale);
+        config.seed = int_option(command, "--seed", config.seed, -1);
+        if (has_option(command, "--negative-prompt"))
+            config.negative_prompt = command.options.at("--negative-prompt");
+        if (has_option(command, "--initial-latents-raw")) {
+            config.initial_latents =
+                read_float32_file(command.options.at("--initial-latents-raw"), kMaxRawLatentBytes);
+        }
+        const auto path = require_option(command, "--output");
+        const auto result = require_interface<IAudioDiffusionGeneration>(task).generate_audio(
+            require_option(command, "--prompt"), config);
+        require_finite(result.samples, "generated audio");
+        io::write_wav(result, path);
+        write_json(output, {{"output", path},
+                            {"sample_rate", result.sample_rate},
+                            {"num_channels", result.num_channels},
+                            {"num_samples", result.samples.size()}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kTranscribe: {
         const AudioResult audio = read_audio(require_option(command, "--input"));
         auto& transcription = require_interface<ITranscription>(task);
@@ -1744,6 +1787,14 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
         return EXIT_SUCCESS;
     }
     case CommandKind::kGenerateVideo: {
+        if (has_option(command, "--audio")) {
+            throw std::invalid_argument(
+                "--audio requires an audio_image_text_to_video Task bundle");
+        }
+        if (has_option(command, "--num-frames")) {
+            throw std::invalid_argument(
+                "--num-frames is not supported on the legacy generate-video route");
+        }
         const std::string directory = require_option(command, "--output");
         write_json(output, write_video(generate_image(command, task), directory));
         return EXIT_SUCCESS;
@@ -2063,7 +2114,8 @@ void print_usage(std::ostream& output) {
               "  classify-video, extract-audio-features, retrieve-embeddings, detect-keypoints,\n"
               "  embed-av, predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
-              "  segment-prompted, describe-video, video-segment, generate-audio, transcribe,\n"
+              "  segment-prompted, describe-video, video-segment, generate-audio,\n"
+              "  generate-audio-diffusion, transcribe,\n"
               "  encode-audio, decode-audio,\n"
               "  transcribe-batch, transcribe-streaming, speak, speech-session, generate-image,\n"
               "  generate-image-batch, generate-video,\n"

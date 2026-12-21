@@ -1,0 +1,8 @@
+{
+  "illustration": "ocr",
+  "run": [
+    "Read a text line",
+    "--image line.png --prompt \"\"",
+    "Pass a cropped image of one line of text. Keep the prompt empty."
+  ]
+}

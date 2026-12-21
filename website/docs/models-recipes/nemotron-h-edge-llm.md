@@ -2,6 +2,10 @@
 title: Nemotron-H with Edge-LLM
 ---
 
+import Link from '@docusaurus/Link';
+
+<Link to="/models-recipes/model-recipes/families/nemotron-h">Nemotron-H model reference</Link>
+
 Nemotron-H owns its optional Edge-LLM builder, tokenizer contract, and
 C++ runtime adapter. The ordinary family command selects Edge when a matching
 native SDK and supported configuration are available.

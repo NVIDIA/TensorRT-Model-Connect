@@ -1,0 +1,30 @@
+{
+  "name": "kandinsky5-t2i-lite-fp32",
+  "family": "kandinsky5",
+  "task": "text_to_image",
+  "hf_id": "kandinskylab/Kandinsky-5.0-T2I-Lite-sft-Diffusers",
+  "hf_revision": "c0158b5b20858d1fc02088db7ed4d805a296498b",
+  "bundle": "kandinsky5.bundle",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "kandinsky5-bowl",
+      "prompt": "A red ceramic bowl on a wooden table.",
+      "num_steps": 2,
+      "guidance_scale": 1.0,
+      "seed": 7,
+      "replay": false,
+      "premerge": true
+    },
+    {
+      "name": "kandinsky5-lake-replay",
+      "prompt": "A quiet mountain lake at sunrise.",
+      "num_steps": 3,
+      "guidance_scale": 3.5,
+      "seed": 13,
+      "replay": true,
+      "premerge": true
+    }
+  ]
+}

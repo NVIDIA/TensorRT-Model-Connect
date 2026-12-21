@@ -898,8 +898,8 @@ def build(request: "LFM3BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("lfm3 does not support max_batch_size")
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
-    if request.task != "text_generation":
-        raise ValueError("lfm3 supports only task=text_generation")
+    if request.task != "text_continuation":
+        raise ValueError("lfm3 supports only task=text_continuation")
     model_dir = Path(request.model_dir)
     config = _load_config(model_dir)
     resolved = validate_dense_lfm3_config(config)
@@ -926,6 +926,8 @@ def build(request: "LFM3BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("dense LFM3 does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("dense LFM3 does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("lfm3 does not support max_prefill_tokens")
     from .edge_llm.builder import try_build
 
     if try_build(request, writer, model_dir, max_cache_length):

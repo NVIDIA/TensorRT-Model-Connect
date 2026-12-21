@@ -1,0 +1,18 @@
+{
+  "operations": [
+    {
+      "command": "embed-av",
+      "shared": true,
+      "title": "Embed a description",
+      "args": "--text \"A car drives by.\"",
+      "note": "Embed a short description in the same space as the media."
+    },
+    {
+      "command": "embed-av",
+      "shared": true,
+      "title": "Embed audio and frames",
+      "args": "--audio clip.wav --frame first.png --frame second.png",
+      "note": "Pass two seconds of 48 kHz mono audio and two 336 × 336 frames from the same clip."
+    }
+  ]
+}

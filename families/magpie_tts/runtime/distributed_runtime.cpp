@@ -6,14 +6,18 @@
 #include "families/magpie_tts/runtime/distributed_runtime.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unistd.h>
+#include <vector>
 
 namespace trtmc::magpie_tts {
 
@@ -121,36 +125,44 @@ class NcclRuntime {
     NcclGetErrorStringFn get_error_string_{nullptr};
 };
 
-void write_unique_id(const std::filesystem::path& path, const NcclUniqueId& id) {
+struct Bootstrap {
+    NcclUniqueId communicator;
+    std::uint32_t sampling_seed;
+};
+
+void write_bootstrap(const std::filesystem::path& path, const Bootstrap& bootstrap) {
     if (!path.parent_path().empty())
         std::filesystem::create_directories(path.parent_path());
-    const auto tmp = path.string() + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out)
-            throw std::runtime_error("Failed to write NCCL rendezvous file: " + tmp);
-        out.write(id.internal, sizeof(id.internal));
+    auto pattern = path.string() + ".XXXXXX";
+    int fd = ::mkstemp(pattern.data());
+    if (fd < 0)
+        throw std::runtime_error("could not create a private Magpie rendezvous file");
+    auto* file = ::fdopen(fd, "wb");
+    if (!file) {
+        ::close(fd);
+        ::unlink(pattern.c_str());
+        throw std::runtime_error("could not open the Magpie rendezvous file");
     }
-    std::filesystem::rename(tmp, path);
+    const bool wrote = std::fwrite(&bootstrap, sizeof(bootstrap), 1, file) == 1;
+    const bool closed = std::fclose(file) == 0;
+    if (!wrote || !closed || std::rename(pattern.c_str(), path.c_str()) != 0) {
+        ::unlink(pattern.c_str());
+        throw std::runtime_error("could not publish the Magpie rendezvous record");
+    }
 }
 
-NcclUniqueId read_unique_id(const std::filesystem::path& path) {
+Bootstrap read_bootstrap(const std::filesystem::path& path) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (!std::filesystem::exists(path)) {
-        if (std::chrono::steady_clock::now() > deadline) {
-            throw std::runtime_error("Timed out waiting for NCCL rendezvous file: " +
-                                     path.string());
-        }
+        if (std::chrono::steady_clock::now() > deadline)
+            throw std::runtime_error("timed out waiting for the Magpie rendezvous file");
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    NcclUniqueId id{};
+    Bootstrap result{};
     std::ifstream in(path, std::ios::binary);
-    if (!in)
-        throw std::runtime_error("Failed to read NCCL rendezvous file: " + path.string());
-    in.read(id.internal, sizeof(id.internal));
-    if (in.gcount() != static_cast<std::streamsize>(sizeof(id.internal)))
-        throw std::runtime_error("Short NCCL rendezvous file: " + path.string());
-    return id;
+    if (!in.read(reinterpret_cast<char*>(&result), sizeof(result)) || in.peek() != EOF)
+        throw std::runtime_error("invalid Magpie rendezvous record");
+    return result;
 }
 
 void bind_cuda_device_for_local_rank() {
@@ -189,14 +201,16 @@ DistributedRuntimeGroup initialize_tensor_parallel_group(int tp_size) {
     bind_cuda_device_for_local_rank();
     auto runtime = std::make_shared<NcclRuntime>();
     const auto path = rendezvous_path();
-    NcclUniqueId id{};
+    Bootstrap bootstrap{};
     if (group.rank == 0) {
-        id = runtime->unique_id();
-        write_unique_id(path, id);
+        bootstrap.communicator = runtime->unique_id();
+        bootstrap.sampling_seed = std::random_device{}();
+        write_bootstrap(path, bootstrap);
     } else {
-        id = read_unique_id(path);
+        bootstrap = read_bootstrap(path);
     }
-    runtime->init(tp_size, group.rank, id);
+    runtime->init(tp_size, group.rank, bootstrap.communicator);
+    group.sampling_seed = bootstrap.sampling_seed;
     group.communicator = runtime->communicator();
     group.owner = std::move(runtime);
     return group;

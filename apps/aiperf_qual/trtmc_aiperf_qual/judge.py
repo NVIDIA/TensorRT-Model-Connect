@@ -161,8 +161,16 @@ def work_signature(operation: str, observation: Mapping[str, Any] | None) -> tup
         tokens, text = observation.get("output_tokens"), observation.get("text")
         if tokens is None and text is None:
             return None
+        if text is not None:
+            from . import execution
+
+            norm_text: str | None = str(execution.normalize_sample_id(
+                text if isinstance(text, execution.NormalizedSampleId) else str(text)
+            ))
+        else:
+            norm_text = None
         return (("output_tokens", None if tokens is None else int(tokens)),
-                ("text", None if text is None else str(text)))  # exact: whitespace is generated work too
+                ("text", norm_text))  # exact: whitespace is generated work too
     if operation in MEDIA_OPERATIONS:
         media = observation.get("media_digest") or {}
         geometry = tuple(media.get(key) for key in ("frames", "height", "width"))

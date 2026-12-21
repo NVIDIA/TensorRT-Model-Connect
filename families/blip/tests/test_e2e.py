@@ -32,11 +32,13 @@ def input_image():
     if reference:
         reference = Path(reference)
     else:
-        asset_dir = os.environ.get("TRTMC_BLIP_MODEL_DIR")
+        asset_dir = os.environ.get("TRTMC_BLIP_EXTERNAL_FILES_DIR") or os.environ.get(
+            "TRTMC_BLIP_MODEL_DIR"
+        )
         if not asset_dir:
             raise FileNotFoundError(
                 "BLIP E2E requires the pinned image: set TRTMC_BLIP_REFERENCE_IMAGE "
-                "or stage the manifest external_files in TRTMC_BLIP_MODEL_DIR"
+                "or stage the manifest external_files in TRTMC_BLIP_EXTERNAL_FILES_DIR"
             )
         reference = Path(asset_dir) / MANIFEST["external_files"][0]["path"]
     if not reference.is_file():
@@ -52,8 +54,7 @@ def checkpoint_dir():
         directory = Path(explicit)
         if (directory / "config.json").is_file():
             return directory
-        # CI uses MODEL_DIR for external_files, while Hub snapshots stay in
-        # the separately staged cache. An image-only directory is not a model.
+        # A combined local directory may hold both the image and checkpoint.
         if not (directory / MANIFEST["external_files"][0]["path"]).is_file():
             raise FileNotFoundError(
                 f"BLIP directory contains neither config.json nor the staged image: {directory}"

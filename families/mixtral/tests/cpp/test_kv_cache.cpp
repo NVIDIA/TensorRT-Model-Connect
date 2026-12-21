@@ -4,6 +4,7 @@
  */
 #include "families/mixtral/runtime/kv_cache.h"
 #include "trtmc/internal/config.h"
+#include "trtmc/runtime/trt_module.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -81,6 +82,102 @@ std::vector<float> rows_of(std::initializer_list<float> values) {
     return result;
 }
 
+class CacheModule final : public trtmc::ITrtModule {
+  public:
+    std::string wrong_dtype, short_output;
+    int width{kWidth}, binds{};
+    float storage{};
+    trtmc::TensorMap forward(const trtmc::TensorMap&) override { return {}; }
+    trtmc::DeviceTensorMap forward_device(const trtmc::DeviceTensorMap&) override { return {}; }
+    void forward_device_async(const trtmc::DeviceTensorMap&) override {}
+    void forward_async(const trtmc::TensorMap&) override {}
+    void sync() override {}
+    cudaStream_t stream() const override { return {}; }
+    void enable_cuda_graph() override {}
+    bool cuda_graph_active() const override { return false; }
+    bool cuda_graph_captured() const override { return false; }
+    int32_t profile_idx() const override { return 0; }
+    std::vector<trtmc::TensorInfo> input_info() const override { return {}; }
+    std::vector<trtmc::TensorInfo> output_info() const override { return {}; }
+    bool has_input(const std::string& n) const override {
+        return n == "attention_mask" || n.rfind("cache_", 0) == 0;
+    }
+    bool has_output(const std::string& n) const override { return n.rfind("present_", 0) == 0; }
+    trtmc::DType tensor_dtype(const std::string& n) const override {
+        return n == wrong_dtype ? trtmc::DType::kFloat16 : trtmc::DType::kFloat32;
+    }
+    std::vector<int64_t> tensor_shape(const std::string& n) const override {
+        if (n == "attention_mask")
+            return {1, kRows + 1};
+        if (n.rfind("cache_", 0) == 0)
+            return {kRows, kWidth};
+        return {n == short_output ? 1 : present_rows, width};
+    }
+    int present_rows{1};
+    std::vector<int64_t> input_profile_shape(const std::string&, int32_t,
+                                             trtmc::ProfileShapeSelector) const override {
+        return {};
+    }
+    int32_t optimization_profile_count() const override { return 1; }
+    void* device_ptr(const std::string&) const override { return const_cast<float*>(&storage); }
+    void bind_external(const std::string&, void*) override { ++binds; }
+    void bind_external(const std::string&, void*, const std::vector<int64_t>&) override { ++binds; }
+    int32_t input_rank(const std::string&) const override { return 2; }
+    bool input_is_dynamic(const std::string&) const override { return false; }
+    void reset_execution_context() override {}
+    void set_timing_label(std::string) override {}
+    bool ok() const override { return true; }
+    void keep_alive(std::shared_ptr<void>) override {}
+};
+void test_cache_bindings_match_allocation() {
+    trtmc::MixtralKvCache cache(1, kRows, kWidth, nullptr);
+    CacheModule module;
+    for (auto name : {"cache_k_0", "cache_v_0", "present_k_0", "present_v_0"}) {
+        module.wrong_dtype = name;
+        bool rejected = false;
+        try {
+            cache.bind_to(module);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected && module.binds == 0, "wrong cache dtype accepted/partly bound");
+        if (std::string(name).rfind("cache_", 0) == 0) {
+            rejected = false;
+            try {
+                cache.bind_cache_inputs(module);
+            } catch (const std::runtime_error&) {
+                rejected = true;
+            }
+            check(rejected && module.binds == 0, "prefill cache dtype mismatch accepted");
+        }
+    }
+    module.wrong_dtype.clear();
+    cache.bind_to(module);
+    check(module.binds == 4, "valid decoder bindings");
+    module.present_rows = kRows;
+    check(cache.prefill_output(module, "present_k_0", 3) == &module.storage,
+          "valid prefill output extent");
+    for (const auto& name : {"present_k_0", "present_v_0"}) {
+        for (int failure = 0; failure < 3; ++failure) {
+            module.wrong_dtype = failure == 0 ? name : "";
+            module.short_output = failure == 1 ? name : "";
+            module.width = failure == 2 ? kWidth - 1 : kWidth;
+            bool rejected = false;
+            try {
+                (void)cache.prefill_output(module, name, 3);
+            } catch (const std::runtime_error&) {
+                rejected = true;
+            }
+            check(rejected && cache.position() == 0,
+                  "invalid batched K/V extent or dtype accepted");
+        }
+    }
+    module.width = kWidth;
+    module.short_output.clear();
+    module.wrong_dtype.clear();
+    check(cache.prefill_output(module, "present_v_0", 2) == &module.storage,
+          "recovered output extent");
+}
 void test_advance_stops_at_a_full_cache() {
     allocations.clear();
     trtmc::MixtralKvCache cache(1, kRows, kWidth, nullptr);
@@ -173,6 +270,7 @@ int main() {
     try {
         test_advance_stops_at_a_full_cache();
         test_prompt_capacity();
+        test_cache_bindings_match_allocation();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

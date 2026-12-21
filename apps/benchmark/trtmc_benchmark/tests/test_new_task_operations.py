@@ -12,6 +12,7 @@ from trtmc_benchmark.types import BenchmarkError
     ("audio_to_class_scores", "classify_audio", "classified_clips"),
     ("text_image_to_relevance", "relevance", "scored_pairs"),
     ("masked_text_to_token_scores", "token_scores", "scored_sequences"),
+    ("image_to_relative_depth", "depth", "depth_images"),
     ("monocular_depth", "depth", "depth_images"),
     ("points_to_semantic_segmentation", "segment_points", "segmented_points"),
     ("images_state_text_to_action_chunk", "control_chunk", "action_values"),
@@ -45,6 +46,8 @@ def test_audio_tokens_and_depth_requests_name_their_one_input(tmp_path):
     assert audio.request == {"audio_path": str(tmp_path / "speech.wav")}
     depth = resolve_task_case("monocular_depth", {"test_image": "scene.jpeg"}, tmp_path)
     assert depth.request == {"image_path": str(tmp_path / "scene.jpeg")}
+    relative = resolve_task_case("image_to_relative_depth", {"test_image": "scene.jpeg"}, tmp_path)
+    assert (relative.operation, relative.request) == (depth.operation, depth.request)
     tokens = resolve_task_case("masked_text_to_token_scores", {"prompt": "MKT<mask>V"}, tmp_path)
     assert tokens.request == {"prompt": "MKT<mask>V"}
     text = resolve_task_case("masked_text_to_token_scores", {"text": "Paris is [MASK]."}, tmp_path)
@@ -118,3 +121,18 @@ def test_pose_refinement_requests_carry_the_catalog_controls(tmp_path):
     resolved = resolve_task_case("pose_hypothesis_refinement", case, tmp_path)
     assert resolved.operation == "refine_pose"
     assert resolved.request == {"hypothesis_count": 3, "refinement_iterations": 2, "mesh_diameter_meters": 0.18}
+
+
+def test_tokenized_layout_request_preserves_explicit_operands(tmp_path):
+    from trtmc_benchmark.types import BenchmarkError
+
+    task = "document_tokens_to_token_and_pooled_features"
+    fields = {"token_ids": [4], "boxes": [[0.0, 0.25, 0.5, 1.0]], "attention_mask": [1], "token_type_ids": [0]}
+    resolved = resolve_task_case(task, fields, tmp_path)
+    assert resolved.operation == "encode_document_tokens"
+    assert resolved.request == fields
+    empty = {**fields, "attention_mask": [], "token_type_ids": []}
+    assert resolve_task_case(task, empty, tmp_path).request == empty
+    for invalid in ({}, {**fields, "token_ids": [0.5]}, {**fields, "token_type_ids": [True]}):
+        with pytest.raises(BenchmarkError):
+            resolve_task_case(task, invalid, tmp_path)

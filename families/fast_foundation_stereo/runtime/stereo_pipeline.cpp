@@ -6,6 +6,7 @@
 #include "families/fast_foundation_stereo/runtime/stereo_pipeline.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cuda_runtime_api.h>
 #include <stdexcept>
@@ -27,6 +28,19 @@ void check_cuda(const char* operation, cudaError_t status) {
         throw std::runtime_error(std::string("FastFoundationStereoPipeline: ") + operation +
                                  " failed: " + cudaGetErrorString(status));
     }
+}
+
+const float* rgb_pixels(const internal::ImageView& view) {
+    constexpr std::size_t count = static_cast<std::size_t>(kInputHeight) * kInputWidth * 3;
+    if (!view.data || view.height != kInputHeight || view.width != kInputWidth ||
+        view.channels != 3 || view.format != internal::ImageFormat::Float32 ||
+        view.byte_size != count * sizeof(float))
+        throw std::invalid_argument("Fast Foundation Stereo requires a 700x700 Float32 RGB image");
+    const auto* pixels = static_cast<const float*>(view.data);
+    if (!std::all_of(pixels, pixels + count,
+                     [](float value) { return value >= 0.0F && value <= 1.0F; }))
+        throw std::invalid_argument("Fast Foundation Stereo requires RGB samples in [0,1]");
+    return pixels;
 }
 
 } // namespace
@@ -87,6 +101,13 @@ FastFoundationStereoPipeline::FastFoundationStereoPipeline(std::unique_ptr<ITrtM
     if (feature_->stream() != post_->stream())
         throw std::runtime_error(
             "FastFoundationStereoPipeline: engines must share one CUDA stream");
+    const std::vector<int64_t> image_shape{1, 3, kEngineHeight, kEngineWidth};
+    for (const char* name : {"left", "right"}) {
+        if (!feature_->has_input(name) || feature_->tensor_dtype(name) != DType::kFloat32 ||
+            feature_->tensor_shape(name) != image_shape)
+            throw std::runtime_error(
+                std::string("FastFoundationStereoPipeline: invalid feature input ") + name);
+    }
     const std::vector<int64_t> expected_shape{1, 1, kEngineHeight, kEngineWidth};
     if (!post_->has_output("disp") || post_->tensor_dtype("disp") != DType::kFloat32 ||
         post_->tensor_shape("disp") != expected_shape) {
@@ -149,14 +170,17 @@ void FastFoundationStereoPipeline::bind_post_inputs() {
     post_inputs_bound_ = true;
 }
 
-StereoDisparityResult FastFoundationStereoPipeline::estimate_disparity(const float* left_pixels,
-                                                                       const float* right_pixels,
-                                                                       int32_t height,
-                                                                       int32_t width) {
-    prepare_fast_foundation_stereo_image(left_pixels, height, width, left_input_);
+internal::DisparityResult
+FastFoundationStereoPipeline::run(const internal::StereoImagesToDisparityRequest& request,
+                                  internal::ConfigView config) {
+    if (!config.empty())
+        throw internal::ConfigError("Fast Foundation Stereo has no per-request configuration");
+    const auto* left_pixels = rgb_pixels(request.left);
+    const auto* right_pixels = rgb_pixels(request.right);
+    prepare_fast_foundation_stereo_image(left_pixels, kInputHeight, kInputWidth, left_input_);
+    prepare_fast_foundation_stereo_image(right_pixels, kInputHeight, kInputWidth, right_input_);
     pin_input(left_input_, left_input_pinned_, "left input pinning");
     upload_feature_input("left", left_input_);
-    prepare_fast_foundation_stereo_image(right_pixels, height, width, right_input_);
     pin_input(right_input_, right_input_pinned_, "right input pinning");
     upload_feature_input("right", right_input_);
     feature_->forward_async({});
@@ -173,18 +197,26 @@ StereoDisparityResult FastFoundationStereoPipeline::estimate_disparity(const flo
                                                      cudaMemcpyDeviceToHost, post_->stream()));
     post_->sync();
 
-    StereoDisparityResult result;
-    result.height = height;
-    result.width = width;
-    result.disparity.resize(static_cast<std::size_t>(height) * width);
-    for (int32_t y = 0; y < height; ++y) {
+    return crop_fast_foundation_stereo_output({padded_output_.data(), padded_output_.size()});
+}
+
+internal::DisparityResult crop_fast_foundation_stereo_output(Span<const float> padded) {
+    if (!padded.data() || padded.size() != static_cast<std::size_t>(kEngineHeight) * kEngineWidth)
+        throw std::runtime_error(
+            "Fast Foundation Stereo returned an incomplete padded disparity map");
+    internal::FloatMatrix result{{}, kInputHeight, kInputWidth};
+    result.values.resize(static_cast<std::size_t>(kInputHeight) * kInputWidth);
+    for (int32_t y = 0; y < kInputHeight; ++y) {
         const auto* source =
-            padded_output_.data() + static_cast<std::size_t>(y + kPadTop) * kEngineWidth + kPadLeft;
-        auto* destination = result.disparity.data() + static_cast<std::size_t>(y) * width;
-        std::transform(source, source + width, destination,
-                       [](float value) { return std::max(value, 0.0F); });
+            padded.data() + static_cast<std::size_t>(y + kPadTop) * kEngineWidth + kPadLeft;
+        auto* destination = result.values.data() + static_cast<std::size_t>(y) * kInputWidth;
+        std::transform(source, source + kInputWidth, destination, [](float value) {
+            if (!std::isfinite(value))
+                throw std::runtime_error("Fast Foundation Stereo returned nonfinite disparity");
+            return std::max(value, 0.0F);
+        });
     }
-    return result;
+    return {std::move(result)};
 }
 
 } // namespace trtmc

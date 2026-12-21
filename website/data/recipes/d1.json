@@ -1,0 +1,28 @@
+{
+  "controls": [
+    {
+      "name": "--max-sequence-length",
+      "scope": "Build",
+      "type": "tokens",
+      "default": "8192",
+      "accepted": "256 through 32768 inclusive, up to the checkpoint context length. The state, image tokens and one question share this limit.",
+      "source": "families/d1/cli.py#L8-L46"
+    },
+    {
+      "name": "--record",
+      "scope": "Inference",
+      "type": "JSON file",
+      "default": "Required",
+      "accepted": "Supply state and named questions. Use noul, choice or score. For score, supply 2 to 10 levels in ascending order. Optional PNG or JPEG files must be inside the record directory.",
+      "source": "families/d1/README.md#L37-L54"
+    }
+  ],
+  "operations": [
+    {
+      "command": "decide",
+      "title": "Evaluate a decision record",
+      "args": "--record families/d1/tests/fixtures/card-triage.json",
+      "note": "Use the sample record from the checkout or supply a local record with its associated images."
+    }
+  ]
+}

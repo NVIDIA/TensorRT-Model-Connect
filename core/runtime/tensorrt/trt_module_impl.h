@@ -9,6 +9,7 @@
 // Compiled inside backend DSOs only (libtrtmc_backend_trt.so / _rtx.so).
 
 #include "runtime/tensorrt/trt_logger.h"
+#include "trtmc/runtime/engine_timing.h"
 #include "trtmc/runtime/trt_backend.h"
 
 #include <NvInfer.h>
@@ -109,6 +110,8 @@ class TrtModuleImpl final : public ITrtModule {
     std::deque<TimingEvent> timing_events_;
     double timing_total_ms_{0};
     std::uint64_t timing_launches_{0};
+    // Lets trtmc::take_engine_timing() collect this module's finished launches.
+    EngineTimingSource timing_source_{[this] { collect_timing_events(true); }};
 
     void allocate_buffers(nvinfer1::ICudaEngine* engine);
     void discover_tensor_aliases(nvinfer1::ICudaEngine* engine);

@@ -6,3 +6,4 @@
 # bundle: the VoiceBench system prompt, listen-before-answer and the capacity the questions need.
 candidate:
   model_directory: trtmc-reference/personaplex-model
+  required_files: [config.json, system_prompt.npz, NATM1.pt, benchmark-capacity.json]

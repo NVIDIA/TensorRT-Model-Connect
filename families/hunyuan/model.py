@@ -99,6 +99,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Select family-owned Edge offload or the unchanged native request."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Hunyuan does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("hunyuan does not support max_prefill_tokens")
 
     from .edge_llm import dispatch
 
@@ -122,8 +124,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         if request.context_parallel_size != 1:
             raise ValueError("this family does not support context parallelism")
 
-        if request.task != "text_generation":
-            raise ValueError("hunyuan supports only task=text_generation")
+        if request.task not in {"text_continuation", "text_generation"}:
+            raise ValueError("Hunyuan requires text continuation or the legacy text_generation task")
 
         if request.graph_transform is not None:
             raise NotImplementedError("Hunyuan does not support graph transforms")

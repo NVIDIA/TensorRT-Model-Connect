@@ -28,6 +28,8 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("SpeechT5 HiFiGAN supports one fp32 spectrogram")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("speecht5_hifigan does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     if cfg["model_type"] != "hifigan" or cfg["architectures"] != ["SpeechT5HifiGan"]:

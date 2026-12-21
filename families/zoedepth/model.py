@@ -480,6 +480,8 @@ def build(request, writer):
         or request.quantization not in {None, "none"}
     ):
         raise ValueError("zoedepth does not support sequence, cache, video or quantization options")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("zoedepth does not support max_prefill_tokens")
     height, width = request.image_height or 384, request.image_width or 512
     if height != 384 or width != 512:
         raise ValueError("zoedepth builds the 384x512 processed-image profile")

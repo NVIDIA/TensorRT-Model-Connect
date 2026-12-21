@@ -93,7 +93,8 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 || config.vocab_size <= 0 ||
         config.max_cache_length <= 0 || config.tensor_parallel_size <= 0 ||
-        config.num_key_value_heads * config.head_dim > config.hidden_size) {
+        config.num_key_value_heads > config.hidden_size / config.head_dim ||
+        config.max_cache_length > INT32_MAX / 2) {
         throw std::runtime_error("glm runtime.json contains invalid dimensions");
     }
     if (config.num_key_value_heads % config.tensor_parallel_size != 0)
@@ -209,6 +210,8 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::glm
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("glm requires a text_continuation bundle");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("glm does not support --kv-cache-size");
     return trtmc::glm::create(context);

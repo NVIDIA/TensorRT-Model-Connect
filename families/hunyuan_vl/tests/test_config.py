@@ -265,7 +265,7 @@ def test_json_that_repeats_a_key_is_rejected(tmp_path):
         ("context_parallel_size", 2),
         ("video_num_frames", 4),
         ("dynamic_kv_cache", True),
-        ("quantization", "fp8"),
+        ("quantization", "nvfp4"),
         ("fp32_layers", (0,)),
         ("image_height", 1024),
         ("precision", "fp16"),
@@ -283,7 +283,9 @@ def test_unowned_build_options_are_rejected(field, value, tmp_path):
         precision="bf16",
     )
     arguments[field] = value
-    with pytest.raises(NotImplementedError if field == "dynamic_kv_cache" else ValueError):
+    with pytest.raises(
+        NotImplementedError if field in ("dynamic_kv_cache", "quantization") else ValueError
+    ):
         build(BuildRequest(**arguments), writer=None)
 
 

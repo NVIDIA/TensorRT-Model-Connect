@@ -4,6 +4,7 @@
 add_library(trtmc_model_qwen3_5_moe SHARED plugin.cpp
   bpe_tokenizer.cpp
   chat_templates.cpp
+  gdn_kernels_init.cpp
   hybrid_state.cpp
   kv_cache.cpp
   pipeline.cpp
@@ -15,11 +16,29 @@ add_library(trtmc_model_qwen3_5_moe SHARED plugin.cpp
   mtp_scheduler.cpp
   paired.cpp
 )
-target_include_directories(trtmc_model_qwen3_5_moe PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include ${TRTMC_CUDA_INCLUDE_DIR})
+target_include_directories(trtmc_model_qwen3_5_moe PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/core/runtime/include)
+target_include_directories(trtmc_model_qwen3_5_moe SYSTEM PRIVATE ${TRTMC_CUDA_INCLUDE_DIR})
 target_link_libraries(trtmc_model_qwen3_5_moe PRIVATE trtmc_core nlohmann_json::nlohmann_json ${TRTMC_CUDART_LIBRARY} ${CMAKE_DL_LIBS})
-target_compile_options(trtmc_model_qwen3_5_moe PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>")
+target_compile_options(trtmc_model_qwen3_5_moe PRIVATE
+  "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>"
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>"
+)
 set_target_properties(trtmc_model_qwen3_5_moe PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
+if(TARGET trtmc_byok_tvm_ffi)
+  target_sources(trtmc_model_qwen3_5_moe PRIVATE
+    gdn_kernels.cu
+    gdn_kernels_ffi.cpp
+  )
+  target_include_directories(trtmc_model_qwen3_5_moe SYSTEM PRIVATE ${TRTMC_TVM_FFI_INCLUDE_DIR})
+  add_dependencies(trtmc_model_qwen3_5_moe trtmc_byok_tvm_ffi)
+  target_compile_definitions(trtmc_model_qwen3_5_moe PRIVATE TRTMC_QWEN3_5_MOE_HAS_GDN_KERNELS=1)
+  target_compile_options(trtmc_model_qwen3_5_moe PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=true;--prec-div=true;--prec-sqrt=true;--ftz=false>"
+  )
+else()
+  target_compile_definitions(trtmc_model_qwen3_5_moe PRIVATE TRTMC_QWEN3_5_MOE_HAS_GDN_KERNELS=0)
+endif()
 install(TARGETS trtmc_model_qwen3_5_moe LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
 
 include(edge_llm/Adapter.cmake)

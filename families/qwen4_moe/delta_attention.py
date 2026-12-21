@@ -10,6 +10,7 @@ import tensorrt as trt
 
 from .checkpoint import SafetensorsCheckpoint
 from .config import Qwen4MoeTextConfig
+from .native_kernels import add_gdn_forward, gdn_kernels_available
 from .residual import gated_sublayer
 from .trt_ops import TrtGraph
 
@@ -48,6 +49,8 @@ def delta_attention(
     prefix: str,
     config: Qwen4MoeTextConfig,
     max_chunk_tokens: int,
+    *,
+    use_byok: bool | None = None,
 ) -> tuple[trt.ITensor, tuple[trt.ITensor, trt.ITensor]]:
     """Run Gated DeltaNet over ``[T, hidden]`` with exact per-token FP32 state recurrence."""
     h_size = config.hidden_size
@@ -74,12 +77,53 @@ def delta_attention(
 
     qkv_w = checkpoint.bf16(f"{prefix}.in_proj_qkv.weight", (channels, h_size))
     qkv = g.linear(hidden, qkv_w, out_dtype=trt.bfloat16, fp32_accum=True)
+
+    conv_w = checkpoint.bf16(f"{prefix}.conv1d.weight", (channels, 1, kernel_size), fp32=True)
+    b_w = checkpoint.bf16(f"{prefix}.in_proj_b.weight", (v_heads, h_size))
+    a_w = checkpoint.bf16(f"{prefix}.in_proj_a.weight", (v_heads, h_size))
+    dt_bias = checkpoint.bf16(f"{prefix}.dt_bias", (v_heads,), fp32=True)
+    a_log = checkpoint.bf16(f"{prefix}.A_log", (v_heads,), fp32=True)
+    norm_w = checkpoint.bf16(f"{prefix}.norm.weight", (v_dim,), fp32=True)
+    z_w = checkpoint.bf16(f"{prefix}.in_proj_z.weight", (val_total, h_size))
+    out_w = checkpoint.bf16(f"{prefix}.out_proj.weight", (h_size, val_total))
+
+    use_dynamic_byok = gdn_kernels_available() if use_byok is None else bool(use_byok)
+    if use_dynamic_byok:
+        a_log_f64 = np.asarray(a_log, dtype=np.float64)
+        if not np.isfinite(a_log_f64).all():
+            raise ValueError(f"Non-finite A_log values in {prefix}")
+        neg_exp_a = (-np.exp(np.clip(a_log_f64, -80.0, 80.0))).astype(np.float32)
+        b_raw = g.linear(hidden, b_w, out_dtype=trt.float32, fp32_accum=True)
+        a_proj = g.linear(hidden, a_w, out_dtype=trt.float32, fp32_accum=True)
+        z = g.linear(hidden, z_w, out_dtype=trt.float32, fp32_accum=True)
+        conv_w_2d = np.ascontiguousarray(conv_w.reshape(channels, kernel_size), dtype=np.float32)
+        gated, new_history, new_state = add_gdn_forward(
+            g.n,
+            qkv=qkv,
+            z=z,
+            a_proj=a_proj,
+            b_raw=b_raw,
+            history=history,
+            conv_w=g.const(conv_w_2d),
+            neg_exp_a=g.const(neg_exp_a),
+            dt_bias=g.const(np.ascontiguousarray(dt_bias, dtype=np.float32)),
+            norm_w=g.const(np.ascontiguousarray(norm_w, dtype=np.float32)),
+            state=state,
+            k_heads=k_heads,
+            v_heads=v_heads,
+            k_dim=k_dim,
+            v_dim=v_dim,
+            gate_type=config.output_gate_type,
+            eps=config.rms_norm_eps,
+        )
+        output = g.linear(gated, out_w, out_dtype=trt.bfloat16, fp32_accum=True)
+        return output, (new_history, new_state)
+
     size = g.n.add_shape(qkv).get_output(0)
     tokens = g.n.add_slice(size, (0,), (1,), (1,)).get_output(0)
     coord_dtype = np.int64 if size.dtype == trt.int64 else np.int32
 
     seq = g.concat([history, qkv], axis=0)
-    conv_w = checkpoint.bf16(f"{prefix}.conv1d.weight", (channels, 1, kernel_size), fp32=True)
     conv_kernel = g.retain(np.ascontiguousarray(conv_w[..., None]))
     layout = g.n.add_shuffle(g.cast(seq, trt.float32))
     layout.first_transpose = (1, 0)
@@ -116,11 +160,6 @@ def delta_attention(
     q = g.mul(_norm_and_repeat(q_part), g.scalar(k_dim**-0.5, 3, np.float32))
     k = _norm_and_repeat(k_part)
     v = g.reshape(g.cast(v_part, trt.float32), (0, v_heads, v_dim))
-
-    b_w = checkpoint.bf16(f"{prefix}.in_proj_b.weight", (v_heads, h_size))
-    a_w = checkpoint.bf16(f"{prefix}.in_proj_a.weight", (v_heads, h_size))
-    dt_bias = checkpoint.bf16(f"{prefix}.dt_bias", (v_heads,), fp32=True)
-    a_log = checkpoint.bf16(f"{prefix}.A_log", (v_heads,), fp32=True)
 
     beta = g.sigmoid(g.linear(hidden, b_w, out_dtype=trt.float32, fp32_accum=True))
     a_raw = g.add(
@@ -183,20 +222,17 @@ def delta_attention(
     ).get_output(0)
     scaled_eps = g.mul(g.mul(g.scalar(config.rms_norm_eps, 3), factor), factor)
     denom = g.unary(g.add(var, scaled_eps), trt.UnaryOperation.SQRT)
-    norm_w = checkpoint.bf16(f"{prefix}.norm.weight", (v_dim,), fp32=True)
     normed = g.mul(
         g.cast(g.div(scaled_y, denom), trt.float32),
         g.const(norm_w.reshape(1, 1, v_dim)),
     )
 
-    z_w = checkpoint.bf16(f"{prefix}.in_proj_z.weight", (val_total, h_size))
     z = g.reshape(
         g.linear(hidden, z_w, out_dtype=trt.float32, fp32_accum=True), (0, v_heads, v_dim)
     )
     gate_act = g.sigmoid(z) if config.output_gate_type == "sigmoid" else g.silu(z, trt.float32)
     gated = g.cast(g.mul(normed, gate_act), trt.bfloat16)
 
-    out_w = checkpoint.bf16(f"{prefix}.out_proj.weight", (h_size, val_total))
     output = g.linear(g.reshape(gated, (0, val_total)), out_w, out_dtype=trt.bfloat16, fp32_accum=True)
     return output, (new_history, cur_state)
 
@@ -210,6 +246,8 @@ def delta_attention_sublayer(
     layer_idx: int,
     config: Qwen4MoeTextConfig,
     max_chunk_tokens: int,
+    *,
+    use_byok: bool | None = None,
 ):
     prefix = f"model.language_model.layers.{layer_idx}"
 
@@ -223,6 +261,7 @@ def delta_attention_sublayer(
             prefix + ".linear_attn",
             config,
             max_chunk_tokens,
+            use_byok=use_byok,
         )
 
     return gated_sublayer(

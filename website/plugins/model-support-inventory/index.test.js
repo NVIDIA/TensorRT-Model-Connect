@@ -183,6 +183,7 @@ test('family-only semantic switches preserve identity and use implemented comman
     ['masked_image_text_to_image', 'generate-image'],
     ['batch_text_to_image', 'generate-image-batch'],
     ['initial_image_text_to_video', 'generate-video'],
+    ['audio_image_text_to_video', 'generate-video'],
     ['image_text_to_instance_masks', 'segment-prompted'],
     ['frames_text_to_mask_tracks', 'video-segment'],
     ['image_state_to_action_chunk', 'control'],
@@ -428,4 +429,13 @@ test('audio-video text embeddings expose their paired-media command', (context) 
   const recipe = collectModelSupportInventory(root).taskRecipes.find(row => row.task === 'audio_video_text_embedding');
   assert.equal(recipe.label, 'Audio, video, and text embeddings');
   assert.deepEqual(recipe.families[0].cliCommands, ['embed-av']);
+});
+
+test('audio diffusion recipes expose the diffusion audio command', (context) => {
+  const root = repository();
+  context.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  addTaskManifest(root, 'audio_diffusion_generation');
+  const recipe = collectModelSupportInventory(root).taskRecipes.find(row => row.task === 'audio_diffusion_generation');
+  assert.equal(recipe.label, 'Audio diffusion generation');
+  assert.deepEqual(recipe.families[0].cliCommands, ['generate-audio-diffusion']);
 });

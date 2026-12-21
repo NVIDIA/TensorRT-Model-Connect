@@ -2,11 +2,36 @@
 
 This family builds the FoundationPose refiner and scorer from the NGC
 `nvidia/isaac/foundationpose` 1.0.1 ONNX weights as two TensorRT engines for
-the `pose_hypothesis_refinement` task, in fp32 (family default) or fp16 (the
-manifests use fp16). Both networks are a convolutional encoder on 160x160
+the `pose_hypotheses_crops_to_refined_poses` Task, in fp32 (family default) or
+fp16 (the manifests use fp16). Both networks are a convolutional encoder on 160x160
 RGB-XYZ crops followed by a small transformer. The refiner engine takes up to 42
 pose hypotheses per call and the scorer up to 252; the native runtime refines
 the hypotheses and then scores them.
+
+## Pose refinement and tracking
+
+Load the bundle through the C11 or C++17 SDK to discover two version 1.0 Tasks.
+`pose_hypotheses_crops_to_refined_poses` takes rigid object-to-camera matrices
+in meters, the object's mesh diameter in meters and a synchronous crop callback.
+For each refinement iteration and optional scoring pass, the callback receives
+the current matrices, stage and zero-based iteration. Return paired float32
+`[N,160,160,6]` rendered and observed RGB-XYZ arrays in hypothesis order.
+The result owns the refined matrices, scorer logits, selected index and stage timings.
+`refinement_iterations` defaults to 1 and accepts 1 through 10.
+`score_hypotheses` defaults to true and may be disabled for a single candidate.
+
+`crop_pose_tracking` initializes a session with the same inputs and retains
+the selected pose and mesh diameter. Each track call supplies a fresh crop
+callback and updates the selected pose by default. Set `update_tracking_state`
+to false to preview an update or use `mesh_diameter_meters` to override the
+initial diameter for that call. Reset or close clears the session's pose.
+The SDK opens one active tracking session per model handle.
+
+The build selector `pose_hypothesis_refinement` remains available. Bundles
+built under that selector expose both Tasks with the updated family library.
+Use `trtmc inspect BUNDLE` for bundle metadata and the family qualification
+executable for the synthetic crop workload. The native benchmark operations
+`refine_pose` and `track_pose` consume caller-supplied preprocessed crops.
 
 ## Quantization
 

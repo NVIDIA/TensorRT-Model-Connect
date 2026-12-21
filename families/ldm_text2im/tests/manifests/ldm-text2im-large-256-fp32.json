@@ -1,0 +1,28 @@
+{
+  "name": "ldm-text2im-large-256-fp32",
+  "family": "ldm_text2im",
+  "task": "text_to_image",
+  "hf_id": "CompVis/ldm-text2im-large-256",
+  "hf_revision": "30de525ca11a880baea4962827fb6cb0bb268955",
+  "bundle": "ldm-text2im-large-256-fp32.bundle",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "ldm-text2im-large-256-fp32",
+      "prompt": "A painting of a squirrel eating a burger",
+      "num_steps": 2,
+      "guidance_scale": 1.0,
+      "seed": 7,
+      "premerge": true
+    },
+    {
+      "name": "ldm-text2im-large-256-fp32-guided",
+      "prompt": "A small boat on a blue lake",
+      "num_steps": 2,
+      "guidance_scale": 6.0,
+      "seed": 13,
+      "premerge": true
+    }
+  ]
+}

@@ -265,11 +265,11 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("glm4v does not support dynamic_kv_cache")
     if (
-        request.task != "vision_language_generation"
+        request.task != "images_text_to_text"
         or request.backend not in {"trt", "trt_rtx"}
         or request.precision != "fp32"
     ):
-        raise ValueError("glm4v supports FP32 vision_language_generation on TensorRT")
+        raise ValueError("glm4v supports FP32 images_text_to_text on TensorRT")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -283,6 +283,8 @@ def build(request, writer):
         or request.video_num_frames is not None
     ):
         raise ValueError("glm4v does not support quantization, mixed precision, MTP or video")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("glm4v does not support max_prefill_tokens")
     if request.image_height not in {None, 224} or request.image_width not in {None, 224}:
         raise ValueError("glm4v builds a 224x224 image profile")
     if request.max_sequence_length not in {None, 256}:

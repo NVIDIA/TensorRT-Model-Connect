@@ -107,8 +107,13 @@ def _prepare_execution(output, outcome, manifest):
     outcome["stage"] = "preparation"
     with evidence_stage("preparation"):
         assert manifest["tensor_parallel_size"] == 1
-        binary = Path(os.environ["TRTMC_BINARY"])
-        runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"])
+        binary = Path(os.environ["TRTMC_BINARY"]).resolve()
+        runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+        native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+        consumer = native_build / "test_llava_sdk"
+        if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+            subprocess.run(["cmake", "--build", str(native_build), "--target", consumer.name], check=True)
+        assert consumer.is_file() and os.access(consumer, os.X_OK), consumer
         reference_cases = []
         for case in manifest["testcases"]:
             assert case["reference_backend"] == "hf_transformers"
@@ -217,6 +222,7 @@ def _prepare_execution(output, outcome, manifest):
         "checkpoint": outcome["checkpoint"],
         "reference_process": outcome["reference_process"],
         "output_directory": str(output),
+        "sdk_consumer": str(consumer),
     }
     return binary, runtime, bundle, reference, preparation
 
@@ -307,6 +313,35 @@ def test_official_checkpoint_e2e(case_name, execution, tmp_path):
             "native_process", {"argv": argv, "stdout": process.stdout, "stderr": process.stderr}
         )
         native = json.loads(process.stdout.strip().splitlines()[-1])
+    with evidence_stage("sdk"):
+        with Image.open(expected["image"]) as source:
+            image = source.convert("RGB")
+            raw = tmp_path / "image.rgb"
+            raw.write_bytes(image.tobytes())
+        fixture = tmp_path / "image-sdk.json"
+        fixture.write_text(json.dumps({"prompt": case["prompt"], "max_new_tokens": case["max_new_tokens"],
+                                      "rgb": str(raw), "height": image.height, "width": image.width,
+                                      "token_ids": native["token_ids"], "text": native["text"]}))
+        consumer = preparation["sdk_consumer"]
+        command = [consumer, str(bundle), str(runtime), str(fixture)]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=600)
+        if case_name == manifest["testcases"][0]["name"]:
+            reference_row = json.loads((Path(preparation["output_directory"]) / "text-reference.json").read_text())
+            command = [str(binary), "run", str(bundle), "--runtime-root", str(runtime), "--prompt",
+                       reference_row["prompt"], "--max-new-tokens", str(reference_row["max_new_tokens"]),
+                       "--temperature", "0"]
+            text_process = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180)
+            output = json.loads(text_process.stdout.strip().splitlines()[-1])
+            assert output["token_ids"] and output["text"].strip()
+            if not quantized:
+                assert output["token_ids"] == reference_row["token_ids"]
+                assert output["text"].strip() == reference_row["text"].strip()
+            text_fixture = tmp_path / "text-sdk.json"
+            text_fixture.write_text(json.dumps({**reference_row, "token_ids": output["token_ids"], "text": output["text"]}))
+            command = [consumer, str(bundle), str(runtime), str(text_fixture)]
+            record_evidence("commands", {"argv": command})
+            subprocess.run(command, check=True, timeout=600)
     record_evidence("native", native)
     word = case["expected_word"]
     with evidence_stage("compare"):

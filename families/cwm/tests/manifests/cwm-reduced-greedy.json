@@ -1,0 +1,14 @@
+{
+  "name": "cwm-reduced-greedy",
+  "family": "cwm",
+  "task": "text_continuation",
+  "testcases": [
+    {
+      "name": "cwm-reduced-greedy",
+      "premerge": true
+    }
+  ],
+  "bundle": "cwm-reduced-greedy.bundle",
+  "precision": "fp32",
+  "tensor_parallel_size": 1
+}

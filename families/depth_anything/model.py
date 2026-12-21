@@ -365,8 +365,8 @@ def build_engine(tensors: dict, cfg: dict, *, precision: str, verbose: bool = Fa
 
 def build(request, writer) -> None:
     """Build one Depth Anything monocular-depth bundle."""
-    if request.task != "monocular_depth":
-        raise ValueError("depth_anything supports only task=monocular_depth")
+    if request.task != "image_to_relative_depth":
+        raise ValueError("depth_anything supports only task=image_to_relative_depth")
     if request.backend not in {"trt", "trt_rtx"}:
         raise ValueError("depth_anything supports only backend=trt")
     if request.dynamic_kv_cache:
@@ -389,6 +389,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("depth_anything does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("depth_anything does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("depth_anything does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     model_config = config_module.ModelConfig.from_dir(model_dir)

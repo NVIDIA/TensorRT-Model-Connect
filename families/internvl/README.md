@@ -1,7 +1,12 @@
 # InternVL
 
 This family builds InternVL3 `-hf` checkpoints (`OpenGVLab/InternVL3-2B-hf` and
-`OpenGVLab/InternVL3-8B-hf` in the manifests) for `vision_language_generation`.
+`OpenGVLab/InternVL3-8B-hf` in the manifests) for the versioned `images_text_to_text`
+and `text_continuation` Tasks. New bundles default to the image Task. An explicit
+`vision_language_generation` build preserves the original header, and the updated
+family library can bind both Tasks on existing bundles. The benchmark accepts an
+explicit legacy bundle with matching checkpoint and build provenance.
+Managed builds still use the primary Task of the selected manifest.
 A bundle holds the language-model decoder (one engine with a prefill and a decode
 profile that attend over the valid KV-cache rows), the InternViT vision engine
 (one 448x448 tile per call, attention and MLP blocks in fp16) and the runtime
@@ -9,6 +14,37 @@ config. Images are split into 1 to 12 tiles plus a thumbnail, as the Hugging Fac
 processor does. Batch is 1. The manifests build the 2B model in fp16, FP8 and fp32
 with tensor parallelism (2 GPUs), and the 8B model in fp16 and fp32 with tensor
 parallelism (4 GPUs).
+
+Native generation accepts `auto`, `ar`, `raw`, `slow` and `autoregressive`. Edge supports `auto` and `autoregressive`. The native Task checks text up to 256 KiB before tokenization. Each input image is limited to 8192 pixels per side.
+
+## Public requests
+
+For image chat, send one user message with a packed RGB image followed by the question.
+The family owns the system turn and rejects nonempty `system_prompt` overrides.
+Both UInt8 pixels in [0, 255] and normalized Float32 pixels in [0, 1] are supported.
+The native decoder inserts the bundle's image tokens for each tile. The optional
+TensorRT Edge-LLM adapter keeps its existing system turn and image chat template.
+For text continuation, pass raw UTF-8 or a prepared sequence of vocabulary IDs. The IDs
+are used directly. Results contain the generated text and token IDs, including a generated
+end-of-sequence token.
+
+For either Task the native default output budget is the prefill length. Edge uses
+the remaining capacity after its maximum input length and one reserved decode
+row, with a minimum of one token. This preserves the server limits. Pass `--max-new-tokens 128` to keep the
+legacy image CLI budget after rebuilding. Explicit nonpositive budgets select 128.
+The native decoder stops at the cache limit.
+
+Native image builds default to 4,096 context tokens on one device or 384 for the
+single-tile tensor-parallel profile, capped by the checkpoint context. Text builds
+default to 256. A text or legacy profile that cannot fit a framed image and one
+output token advertises only continuation. Shorter contexts may need fewer tiles.
+Edge image builds default to 384 tokens for the single-tile 0.11 profile and
+4,096 for the tiled 0.12 profiles. The Edge system turn and image delimiters
+count toward the input budget. Keep reserved media markers out of questions.
+For the native checkpoint tokenizer, the family can reject text that exceeds the cache
+even at the largest possible token width. The optional Edge adapter uses the released
+SDK's 1 MiB raw tokenizer input limit and 128 KiB maximum per visual message content
+item. The Task configuration schema lists the sampling fields and the Edge restrictions.
 
 ## Quantization
 

@@ -9,7 +9,6 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
-import tensorrt as trt
 
 
 if TYPE_CHECKING:
@@ -82,9 +81,9 @@ def shard_standard_decoder_weights(
             sharded[key] = value
         elif key.endswith((".w_q", ".w_k", ".w_v", ".q_bias", ".k_bias", ".v_bias")):
             sharded[key] = _slice_last_dim(value, rank, tp_size)
-        elif key.endswith((".w_o", ".w_fc2")):
+        elif key.endswith((".w_o", ".w_fc2", ".w_down")):
             sharded[key] = _slice_first_dim(value, rank, tp_size)
-        elif key.endswith((".w_fc1", ".fc1_bias")):
+        elif key.endswith((".w_fc1", ".fc1_bias", ".w_gate", ".w_up")):
             sharded[key] = _slice_last_dim(value, rank, tp_size)
         else:
             sharded[key] = value
@@ -101,6 +100,8 @@ def add_all_reduce_sum(network, tensor, tp_size: int):
     tp_size = int(tp_size)
     if tp_size <= 1:
         return tensor
+    import tensorrt as trt
+
     layer = network.add_dist_collective(
         tensor,
         trt.CollectiveOperation.ALL_REDUCE,

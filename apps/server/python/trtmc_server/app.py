@@ -264,7 +264,7 @@ def create_app(registry: ModelRegistry, config: ServerConfig) -> FastAPI:
             await videos.close()
             records.close()
 
-    app = FastAPI(title="TensorRT-Model-Connect Server", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="TensorRT-Model-Connect Server", version="0.1.1", lifespan=lifespan)
     app.add_middleware(_BodyLimitMiddleware, limit=config.max_body_bytes)
 
     app.add_middleware(RequestPolicy, records=records)

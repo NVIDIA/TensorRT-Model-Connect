@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "trtmc/internal/image.h"
+
 #include <cstdint>
 #include <vector>
 
@@ -21,8 +23,7 @@ struct DepthAnythingPreprocessConfig {
 // This family does not interpolate the backbone position embeddings, so the
 // engine only accepts the checkpoint's native resolution and the source aspect
 // ratio is not preserved.
-std::vector<float> preprocess_depth_anything_image(const float* image_pixels, int32_t image_height,
-                                                   int32_t image_width,
+std::vector<float> preprocess_depth_anything_image(const internal::ImageView& source,
                                                    const DepthAnythingPreprocessConfig& config);
 
 } // namespace trtmc

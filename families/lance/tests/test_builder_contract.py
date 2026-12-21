@@ -102,3 +102,57 @@ def test_vl_config_matches_official_x2t_image_framing() -> None:
         "{prompt}<|im_end|>\n"
         "<|im_start|>assistant\n"
     )
+
+
+def test_default_image_context_fits_the_framed_grid():
+    capacity = model_module._sequence_length("images_text_to_text", None, 4096)
+    assert capacity == 384
+    config = SimpleNamespace(raw={"vision_config": {}}, hidden_size=2048)
+    vl = model_module._LanceModel().get_vl_config(config)
+
+    def encode(prompt):
+        assert prompt.count("<|video_pad|>") == 256
+        return [1, 2] + [vl["image_token_id"]] * 256 + [3, 4]
+
+    tokenizer = SimpleNamespace(encode=encode)
+    model_module._validate_image_context(tokenizer, vl, capacity)
+    for length in (256, 260):
+        with pytest.raises(ValueError, match="image prompt"):
+            model_module._validate_image_context(tokenizer, vl, length)
+    model_module._validate_image_context(tokenizer, vl, 261)
+    assert model_module._sequence_length("text_continuation", None, 4096) == 256
+    assert model_module._sequence_length("images_text_to_text", 512, 4096) == 512
+
+
+def test_short_legacy_build_can_reach_the_text_decoder(tmp_path, monkeypatch):
+    from tensorrt_model_connect import BuildRequest
+
+    decoder, vision = tmp_path / "Lance_3B", tmp_path / "Qwen2.5-VL-ViT"
+    decoder.mkdir()
+    vision.mkdir()
+    for path in (decoder / "llm_config.json", decoder / "model.safetensors", vision / "vit.safetensors"):
+        path.touch()
+    config = SimpleNamespace(raw={"vision_config": {}}, hidden_size=2048, max_position_embeddings=4096)
+    monkeypatch.setattr(model_module.ModelConfig, "from_json", lambda _: config)
+
+    def tokenizer_contract(_directory, *, image_profile):
+        if image_profile is not None:
+            vl, capacity = image_profile
+            tokenizer = SimpleNamespace(encode=lambda _: [vl["image_token_id"]] * 256)
+            model_module._validate_image_context(tokenizer, vl, capacity)
+        return {}
+
+    def reached_decoder(*args):
+        raise RuntimeError("decoder weights requested")
+
+    monkeypatch.setattr(model_module, "_tokenizer_runtime_contract", tokenizer_contract)
+    monkeypatch.setattr(model_module._LanceModel, "load_weights", reached_decoder)
+    for task in ("vision_language_generation", "text_continuation", "images_text_to_text"):
+        request = BuildRequest(tmp_path, tmp_path / "model.bundle", "lance", task, "bf16",
+                               max_sequence_length=256)
+        if task == "images_text_to_text":
+            with pytest.raises(ValueError, match="image prompt"):
+                model_module.build(request, None)
+        else:
+            with pytest.raises(RuntimeError, match="decoder weights requested"):
+                model_module.build(request, None)

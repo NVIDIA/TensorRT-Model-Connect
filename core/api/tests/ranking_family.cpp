@@ -20,7 +20,8 @@ class RankingModel final : public IModel, public IStructuredRanking {
             return {};
         return {bind<IStructuredRanking>(*this, {fields_, 1})};
     }
-    CandidateScoresResult run(const StructuredRankingRequest& request, ConfigView config) override {
+    StructuredRankingResult run(const StructuredRankingRequest& request,
+                                ConfigView config) override {
         if (mode_ == "must_not_run")
             throw std::runtime_error("invalid input reached fixture execution");
         const auto scale = config_get<double>(config, {fields_, 1}, "scale").value();
@@ -44,16 +45,47 @@ class RankingModel final : public IModel, public IStructuredRanking {
         std::memcpy(x, continuous->bytes.data(), sizeof(x));
         std::memcpy(n, counts->bytes.data(), sizeof(n));
         std::memcpy(t, times->bytes.data(), sizeof(t));
-        CandidateScoresResult result{{{}, 2, 2}, ScoreKind::Logit};
+        RankingScores scores{{}, ScoreKind::Logit};
         for (std::size_t i = 0; i < 4; ++i)
-            result.scores.values.push_back(float(scale * (x[i] + n[i / 2] + (t[i / 2] >> 40))));
+            scores.values.push_back(float(scale * (x[i] + n[i / 2] + (t[i / 2] >> 40))));
         stats_.peak_bytes = 128;
-        if (mode_ == "bad_shape")
-            result.scores.columns = 3;
         if (mode_ == "bad_kind")
-            result.kind = static_cast<ScoreKind>(77);
+            scores.kind = static_cast<ScoreKind>(77);
         if (mode_ == "bad_scores")
-            result.scores.values[0] = std::numeric_limits<float>::quiet_NaN();
+            scores.values[0] = std::numeric_limits<float>::quiet_NaN();
+        StructuredRankingResult result;
+        if (mode_ == "empty")
+            return result;
+        auto& outputs = result.outputs;
+        if (mode_ == "indices") {
+            outputs.push_back({"indices", {2}, std::vector<std::int64_t>{t[0], t[1]}});
+            return result;
+        }
+        outputs.push_back({"logits", {2, 2}, std::move(scores)});
+        if (mode_ == "no_axes")
+            outputs[0].shape.clear();
+        if (mode_ == "bad_shape")
+            outputs[0].shape = {2, 3};
+        if (mode_ == "overflow")
+            outputs[0].shape = {INT64_MAX, INT64_MAX};
+        if (mode_ == "zero_extent")
+            outputs[0].shape = {2, 0};
+        if (mode_ == "empty_name")
+            outputs[0].name.clear();
+        if (mode_ == "mixed")
+            outputs.push_back({"ids", {2, 1}, std::vector<std::int64_t>{t[0], -1}});
+        if (mode_ == "duplicate")
+            outputs.push_back({"logits", {2}, std::vector<std::int32_t>{1, 0}});
+        if (mode_ == "bad_probability")
+            outputs.push_back({"prob", {2}, RankingScores{{0.5F, 1.1F}, ScoreKind::Probability}});
+        if (mode_ == "heads") {
+            for (int head = 1; head <= 12; ++head)
+                outputs.push_back({"head" + std::to_string(head),
+                                   {2, 2},
+                                   RankingScores{{0, .5F, 1, .25F}, ScoreKind::Probability}});
+            outputs.push_back({"positions", {2, 2}, std::vector<std::int32_t>{1, 0, 0, 1}});
+            outputs.push_back({"mask", {2, 2}, std::vector<std::int32_t>{1, 1, 0, 1}});
+        }
         return result;
     }
     RankingCacheStats ranking_cache_stats() const override {

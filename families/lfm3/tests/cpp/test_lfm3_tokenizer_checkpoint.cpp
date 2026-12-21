@@ -28,7 +28,7 @@ int main() {
     const auto bundle_path = std::filesystem::temp_directory_path() /
                              ("trtmc-lfm3-tokenizer-" + std::to_string(getpid()) + ".bundle");
     const std::string header =
-        R"({"format":1,"family":"lfm3","task":"text_generation","backend":"trt","sections":{"tokenizer.json":{"offset":0,"length":)" +
+        R"({"format":1,"family":"lfm3","task":"text_continuation","backend":"trt","sections":{"tokenizer.json":{"offset":0,"length":)" +
         std::to_string(json.size()) + "}}}";
     {
         std::ofstream output(bundle_path, std::ios::binary);

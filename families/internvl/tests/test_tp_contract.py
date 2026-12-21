@@ -126,6 +126,55 @@ def test_tokenizer_contract_uses_instruction_end_of_turn(monkeypatch, tmp_path) 
     assert contract["tokenizer_suffix_ids"] == []
 
 
+def test_image_context_accounts_for_framing_and_an_output_token(monkeypatch, tmp_path):
+    import transformers
+
+    task = "images_text_to_text"
+    assert model._sequence_length(task, None, 8192, False) == 4096
+    assert model._sequence_length(task, None, 8192, True) == 384
+    assert model._sequence_length("text_continuation", None, 8192, False) == 256
+    assert model._sequence_length(task, 512, 8192, False) == 512
+    config = SimpleNamespace(raw={"vision_config": {}}, hidden_size=8)
+    vl = model._InternVLModel().get_vl_config(config)
+
+    def encode(text, **_kwargs):
+        if text == "hello":
+            return [42]
+        assert text.count("<IMG_CONTEXT>") == 256
+        return [1, 2, *([vl["image_token_id"]] * 256), 3]
+
+    tokenizer = SimpleNamespace(eos_token_id=151645, encode=encode)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *_a, **_kw: tokenizer)
+    with pytest.raises(ValueError, match="minimum image grid"):
+        model._tokenizer_runtime_contract(tmp_path, image_profile=(vl, 256))
+    with pytest.raises(ValueError, match="framed image"):
+        model._tokenizer_runtime_contract(tmp_path, image_profile=(vl, 259))
+    model._tokenizer_runtime_contract(tmp_path, image_profile=(vl, 260))
+
+
+def test_edge_image_context_includes_system_turn_and_image_delimiters(tmp_path):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from families.internvl.edge_llm.builder import _minimum_visual_input, sequence_limit
+
+    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.add_special_tokens(["<IMG_CONTEXT>"])
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    minimum = _minimum_visual_input(tmp_path, 256)
+    assert 256 < minimum < 384
+    assert _minimum_visual_input(tmp_path, 768) == minimum + 512
+    request = SimpleNamespace(task="images_text_to_text", max_sequence_length=None)
+    assert sequence_limit(request, 8192, True) == 4096
+    assert sequence_limit(request, 8192, False) == 384
+    request.task = "text_continuation"
+    assert sequence_limit(request, 8192, True) == 256
+    request.max_sequence_length = 8
+    assert sequence_limit(request, 8192, True) == 8
+    request.max_sequence_length = 2
+    with pytest.raises(ValueError, match="sequence capacity"):
+        sequence_limit(request, 8192, True)
+
+
 def test_swiglu_weights_are_sharded_for_each_rank() -> None:
     config = SimpleNamespace(
         num_attention_heads=4,
@@ -298,7 +347,7 @@ def test_ordinary_cli_keeps_edge_selection_in_the_family(tmp_path, monkeypatch):
     def select(request, writer, native):
         assert callable(native)
         assert request.family == "internvl"
-        assert request.task == "vision_language_generation"
+        assert request.task == "images_text_to_text"
         seen.append(request)
         writer.set_header(family=request.family, task=request.task, backend=request.backend)
         writer.add_json("edge-test.json", {"family": request.family})
@@ -482,7 +531,7 @@ def test_declared_build_matches_legacy_request(tmp_path, monkeypatch, options):
     with pytest.raises(ValueError, match="unknown"):
         coerce_request(SimpleNamespace(**vars(captured[1]), unexpected_option=True))
     assert captured[0].family == "internvl"
-    assert captured[0].task == "vision_language_generation"
+    assert captured[0].task == "images_text_to_text"
     assert captured[0].precision == ("fp16" if options else "fp32")
     assert not output.exists()
     from families.internvl.edge_llm.builder import int4_plugin_version, UnavailableEdgeConfiguration

@@ -18,8 +18,9 @@ reference processor's ids; the greedy generations must then agree:
   the gap between its two best tokens on these conversations (0.70 logits for
   the E4B checkpoint): BF16 rounding may reorder candidates that close, and
   nothing farther apart. The FP8 bundle (``quantization`` in the manifest)
-  uses 1.5 logits: its largest margin was 0.014 on B200 and 0.150 on B300,
-  and a build with every activation scale times 0.1 reaches 8.2.
+  uses 2.0 logits: its largest margin was 1.00 on B200 and 0.46 on B300
+  (two builds each; the limit leaves room for other GPUs and builds), and
+  a build with every activation scale times 0.1 reaches 8.2.
 """
 
 from __future__ import annotations

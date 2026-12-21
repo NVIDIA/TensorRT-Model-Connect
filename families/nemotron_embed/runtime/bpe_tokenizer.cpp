@@ -1191,6 +1191,9 @@ class BpeTokenizer final : public ITokenizer {
         if (!j.contains("added_tokens"))
             return;
         for (auto& tok : j["added_tokens"]) {
+            if (tok.value("single_word", false))
+                throw std::runtime_error(
+                    "Nemotron tokenizer does not support single_word added tokens");
             std::string content = tok["content"].get<std::string>();
             int32_t id = tok["id"].get<int32_t>();
 
@@ -1355,10 +1358,7 @@ class BpeTokenizer final : public ITokenizer {
         if (mDecoderType == DecoderType::kSequence) {
             parse_sequence_decoder(j["decoder"]);
         }
-        // SentencePiece encode: vocab uses ▁ (U+2581) for spaces.
-        // Detect by: (1) ▁ in vocabulary, or (2) normalizer prepends ▁.
-        static const std::string spiece_marker = "\xe2\x96\x81"; // U+2581
-        mIsSentencePiece = mTokenToId.count(spiece_marker) > 0 || mSentencePiecePrependAlways;
+        mIsSentencePiece = mSentencePiecePrependAlways;
     }
 
     void parse_seq_decoder_replace(const nlohmann::json& sub) {
@@ -1420,7 +1420,6 @@ class BpeTokenizer final : public ITokenizer {
         parse_added_tokens(j);
         parse_post_processor(j);
         detect_normalizer(j);
-        detect_pre_tokenizer(j);
         const auto& pretokenizer = j.at("pre_tokenizer");
         if (pretokenizer.value("type", "") != "Sequence" ||
             !pretokenizer.contains("pretokenizers") || !pretokenizer.at("pretokenizers").is_array())

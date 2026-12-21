@@ -2,7 +2,11 @@
 title: Nemotron Bolt-74B
 ---
 
+import Link from '@docusaurus/Link';
+
 # Nemotron Bolt-74B
+
+<Link to="/models-recipes/model-recipes/families/nemotron-bolt">Nemotron Bolt-74B model reference</Link>
 
 Use the `nemotron_bolt` family for the prepared Bolt-74B target. It supports text and has image and timestamped video interfaces. It does not provide an audio interface. Select ordinary generation by omitting `--execution-variant`; for speculative generation, pass both `--execution-variant lilicorr` and `--companion draft=LOCAL_DIR`.
 

@@ -14,7 +14,7 @@
 
 namespace trtmc::minicpm_ocr {
 
-// Geometry of the one-token hybrid decoder engine (runtime.json).
+// Geometry of the hybrid decoder engine (runtime.json).
 struct DecoderGeometry {
     int32_t hidden_size{0};
     int32_t vocab_size{0};
@@ -27,6 +27,10 @@ struct DecoderGeometry {
     int32_t linear_key_dim{0};
     int32_t linear_value_dim{0};
     int32_t kv_dim{0};
+    int32_t num_kv_heads{0};
+    int32_t head_dim{0};
+    int32_t max_prefill_chunk{1};
+    bool dual_profile{false};
     DType dtype{DType::kFloat16}; // visual rows and KV cache storage
 };
 
@@ -55,7 +59,7 @@ struct DecoderOutput {
 class Decoder {
   public:
     Decoder(std::unique_ptr<ITrtModule> engine, DecoderGeometry geometry,
-            std::vector<int32_t> eos_token_ids);
+            std::vector<int32_t> eos_token_ids, std::unique_ptr<ITrtModule> prefill = nullptr);
 
     DecoderOutput generate(const DecoderPrompt& prompt, const SamplingOptions& sampling,
                            int32_t max_new_tokens);
@@ -64,11 +68,15 @@ class Decoder {
   private:
     void reset();
     const std::vector<float>& step(int32_t token, const uint8_t* visual_row);
+    const std::vector<float>& run_dual_chunk(const int32_t* tokens, int32_t count,
+                                             const uint8_t* visual_rows,
+                                             const int32_t* use_visual_flags, bool read_logits);
     int32_t sample(const std::vector<float>& logits, const SamplingOptions& sampling,
                    uint64_t& rng) const;
     bool is_eos(int32_t token) const;
 
     std::unique_ptr<ITrtModule> engine_;
+    std::unique_ptr<ITrtModule> prefill_;
     DecoderGeometry geometry_;
     std::vector<int32_t> eos_token_ids_;
     cudaStream_t stream_{nullptr};
@@ -77,7 +85,11 @@ class Decoder {
     std::vector<float> mask_;
     std::vector<float> logits_;
     std::vector<uint8_t> zero_row_;
+    std::vector<int32_t> chunk_positions_;
+    std::vector<int32_t> chunk_use_visual_;
+    std::vector<uint8_t> chunk_visual_;
     void* logits_device_{nullptr};
+    void* prefill_logits_device_{nullptr};
     int32_t position_{0};
 };
 

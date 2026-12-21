@@ -1,6 +1,6 @@
 {
   "name": "tensorrt-model-connect-node",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Node.js bindings for TensorRT-Model-Connect",
   "main": "example.js",
   "gypfile": true,

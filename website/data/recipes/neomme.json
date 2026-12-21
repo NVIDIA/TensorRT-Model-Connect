@@ -1,0 +1,11 @@
+{
+  "additional": {
+    "image_to_token_features": [
+      "text_to_token_features"
+    ],
+    "masked_text_to_token_scores": [
+      "image_to_token_features",
+      "text_to_token_features"
+    ]
+  }
+}

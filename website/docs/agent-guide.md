@@ -12,6 +12,28 @@ the [repository `AGENTS.md`](https://github.com/NVIDIA/TensorRT-Model-Connect/bl
 remain authoritative; this page is an orientation, not a substitute for
 reading the instructions that apply to the current checkout and path.
 
+## Support a model
+
+After cloning, open the `TensorRT-Model-Connect/` folder that contains
+`AGENTS.md`. Start your coding agent there and send
+`Support the model in /model.` in its chat. Replace `/model` with the full
+path to your local model folder. The [private model tutorial](tutorials/advanced/private-model.md)
+shows how to launch the agent, check its results and keep weights private.
+
+## Find a Task interface
+
+Use the [Task interface reference](api/task-interfaces.md) to find a family
+interface, a public SDK declaration where available and a real call site.
+The same lookup works at the repository root without a website build.
+
+```bash
+python3 -B website/plugins/model-support-inventory/contracts.py --tasks
+```
+
+Use a clean, complete checkout even when only approved model source can be
+shared. The agent uses this information to decide how to proceed and
+whether to ask for clarification.
+
 ## Required agent behavior
 
 Before changing or running anything, an agent must:

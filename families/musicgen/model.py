@@ -280,6 +280,8 @@ def write_tokenizer(root, writer):
 
 
 def build(request, writer):
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("musicgen does not support max_prefill_tokens")
     from tensorrt_model_connect.model_support import ModelMetadata
     import torch
 

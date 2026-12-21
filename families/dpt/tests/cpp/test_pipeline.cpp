@@ -5,6 +5,7 @@
 
 #include "families/dpt/runtime/pipeline.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -232,34 +233,67 @@ void test_depth_is_checked_before_and_after_the_resize() {
     auto engine = healthy_engine();
     auto* fake = engine.get();
     trtmc::dpt::DptPipeline pipeline(std::move(engine), healthy_config());
-    const auto result = pipeline.estimate_depth(image.data(), kHeight, kWidth);
-    bool constant = result.depth.size() == static_cast<std::size_t>(kHeight * kWidth);
-    for (const float value : result.depth)
+    const auto bindings = pipeline.task_bindings();
+    check(bindings.size() == 1 && bindings.at(0).key.id == "image_to_relative_depth" &&
+              bindings[0].key.major == 1 && bindings[0].key.minor == 0 &&
+              bindings[0].fields.empty(),
+          "the family advertises only relative depth v1.0, without configuration");
+    auto& task =
+        *static_cast<trtmc::internal::IImageToRelativeDepth*>(bindings.at(0).implementation);
+    const trtmc::internal::ImageToRelativeDepthRequest request{
+        {image.data(), image.size() * sizeof(float), kHeight, kWidth, 3,
+         trtmc::internal::ImageFormat::Float32}};
+    const auto result = task.run(request, {});
+
+    bool constant = result.depth.values.size() == static_cast<std::size_t>(kHeight * kWidth);
+    for (const float value : result.depth.values)
         constant = constant && std::fabs(value - 2.0F) <= 1e-5F;
     check(fake->calls == 1 && fake->input_ok, "the engine gets one float32 [1, 3, 384, 384] input");
-    check(result.height == kHeight && result.width == kWidth && constant,
+    check(result.depth.rows == kHeight && result.depth.columns == kWidth && constant,
           "a constant depth map resizes to a constant map of the image's size");
 
+    std::vector<std::uint8_t> rgb8(image.size(), 128U);
+    auto bytes_request = request;
+    bytes_request.image = {rgb8.data(), rgb8.size(), kHeight,
+                           kWidth,      3,           trtmc::internal::ImageFormat::UInt8};
+    fake->depth.assign(fake->depth.size(), -3.25F);
+    const auto bytes_result = task.run(bytes_request, {});
+    check(bytes_result.depth.values.size() == result.depth.values.size() &&
+              std::all_of(bytes_result.depth.values.begin(), bytes_result.depth.values.end(),
+                          [](float value) { return std::fabs(value + 3.25F) <= 1e-5F; }),
+          "UInt8 returns every signed native score on the original grid");
+    check(constant && result.depth.values.front() > 0.0F,
+          "a subsequent call keeps the first result");
+
+    auto truncated = bytes_request;
+    truncated.image.byte_size--;
+    try {
+        (void)task.run(truncated, {});
+        check(false, "a truncated RGB image is refused");
+    } catch (const std::invalid_argument&) {
+        check(fake->calls == 2, "invalid pixels do not reach the engine");
+    }
+
     fake->depth[1000] = std::numeric_limits<float>::quiet_NaN();
-    check(throws_runtime_error([&] { pipeline.estimate_depth(image.data(), kHeight, kWidth); }),
+    check(throws_runtime_error([&] { task.run(request, {}); }),
           "a NaN from the engine is refused before the resize");
     fake->depth[1000] = std::numeric_limits<float>::infinity();
-    check(throws_runtime_error([&] { pipeline.estimate_depth(image.data(), kHeight, kWidth); }),
+    check(throws_runtime_error([&] { task.run(request, {}); }),
           "an infinity from the engine is refused before the resize");
 
     // The bicubic taps of a 384 -> 4 resize are -0.09375, 0.59375, 0.59375 and
     // -0.09375: their running sum passes 1 and overflows a map of FLT_MAX.
     fake->depth.assign(fake->depth.size(), std::numeric_limits<float>::max());
-    check(throws_runtime_error([&] { pipeline.estimate_depth(image.data(), kHeight, kWidth); }),
+    check(throws_runtime_error([&] { task.run(request, {}); }),
           "a finite engine map that overflows in the resize is refused");
 
     fake->depth.assign(fake->depth.size(), 2.0F);
     fake->output_shape = {1, kSide, kSide};
-    check(throws_runtime_error([&] { pipeline.estimate_depth(image.data(), kHeight, kWidth); }),
+    check(throws_runtime_error([&] { task.run(request, {}); }),
           "an engine output of another shape is refused at run time");
     fake->output_shape = {1, 1, kSide, kSide};
     fake->output_name = "depth";
-    check(throws_runtime_error([&] { pipeline.estimate_depth(image.data(), kHeight, kWidth); }),
+    check(throws_runtime_error([&] { task.run(request, {}); }),
           "a missing engine output is refused at run time");
 }
 

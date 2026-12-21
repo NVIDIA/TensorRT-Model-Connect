@@ -2,9 +2,31 @@
 
 This family builds Lightricks LTX-Video (`Lightricks/LTX-Video` in the manifests,
 a 2B diffusion transformer with 28 blocks and hidden size 2048) for
-`image_generation` of short videos, fp16. A bundle holds three engines: the T5
+the `text_to_video` Task. The original `image_generation` build selector and
+bundles remain supported. A bundle holds the T5
 text encoder, the DiT denoiser and the VAE decoder. With classifier-free
 guidance the denoiser runs twice per step.
+
+## Public Task
+
+Send a UTF-8 prompt of up to 1 MiB and optionally the packed initial latent
+values. Within this transport limit, the tokenizer retains its original T5
+sequence truncation. The clip
+contains every generated RGB frame as contiguous normalized Float32 pixels in
+frame, height, width and channel order. The frame times start at zero and use
+the frame rate saved in the bundle. There is no conditioned prefix.
+
+The frame count, width and height are fixed at build time. A one-frame bundle
+also implements `text_to_image` and returns the same pixels. Multi-frame bundles
+implement the video Task. The two checked-in profiles produce nine 256×256
+frames. The native scheduler accepts a step count and guidance scale. It uses
+the bundle defaults for nonpositive steps and a negative scale. A request may select up to 1000
+denoising steps. With guidance above 1, the Task uses an explicit
+`negative_prompt` or the bundle's saved negative prompt when omitted. With
+guidance at or below 1, only the positive prediction contributes. Each text
+input is limited to 1 MiB. Explicit packed Float32 latents take
+precedence over the seed. Otherwise the native generator uses its seeded normal
+distribution, with negative seeds selecting zero.
 
 ## Quantization
 

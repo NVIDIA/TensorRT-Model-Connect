@@ -1,0 +1,46 @@
+[
+  {
+    "model": "fast-foundation-stereo",
+    "expected": {
+      "absolute": [
+        {
+          "metric": "disparity_parity",
+          "suite_definition": {
+            "suite": "middlebury-q-700-15"
+          },
+          "gate": {
+            "max_mean_epe": 0.1
+          }
+        }
+      ],
+      "performance": {
+        "output_grader": "parity_numeric",
+        "output_grader_params": {
+          "count_rtol": 0.01
+        }
+      }
+    }
+  },
+  {
+    "model": "fast-foundation-stereo-fp8",
+    "expected": {
+      "absolute": [
+        {
+          "metric": "disparity_parity",
+          "suite_definition": {
+            "suite": "middlebury-q-700-15"
+          },
+          "gate": {
+            "max_mean_epe": 0.1
+          }
+        }
+      ],
+      "performance": {
+        "output_grader": "parity_numeric",
+        "output_grader_params": {
+          "count_rtol": 0.01
+        }
+      }
+    }
+  }
+]

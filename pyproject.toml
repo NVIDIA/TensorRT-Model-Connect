@@ -11,7 +11,7 @@ build-backend = "conan_py_build.build"
 
 [project]
 name = "tensorrt-model-connect"
-version = "0.1.0"
+version = "0.1.1"
 description = "Build model checkpoints into native TensorRT .bundle artifacts"
 readme = "README.md"
 license = "Apache-2.0"
@@ -103,6 +103,7 @@ testpaths = [
     "examples/models/cosmos3/dual_spark/test_cosmos3_dual_spark_source.py",
     "examples/models/nemotron_voicechat/full_duplex/test_voicechat_full_duplex_source.py",
     "tools/tests",
+    "plugins/trtmc-agent-skills/skills/transform-model/tests",
 ]
 markers = [
     "gpu: tests requiring a CUDA GPU",

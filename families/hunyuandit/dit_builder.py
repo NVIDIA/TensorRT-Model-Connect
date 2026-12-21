@@ -42,7 +42,8 @@ def _rotary(g: Graph, x: trt.ITensor, cosine: trt.ITensor, sine: trt.ITensor) ->
     return g.cast(g.add(g.mul(x32, cosine), g.mul(rotated, sine)), x.dtype)
 
 
-def build_denoiser_network(g: Graph, w: ComponentWeights) -> None:
+def build_denoiser_network(g: Graph, w: ComponentWeights, quant=None) -> None:
+    """Define the denoiser; ``quant`` (a ``quantization.QuantContext``) makes its projections FP8."""
     n = g.network
     latent = n.add_input("latents", trt.float32, (-1, 4, LATENT_SIZE, LATENT_SIZE))
     bert = n.add_input("bert", trt.float32, (-1, BERT_TOKENS, TEXT_WIDTH))
@@ -51,6 +52,8 @@ def build_denoiser_network(g: Graph, w: ComponentWeights) -> None:
     timestep = n.add_input("timestep", trt.int32, (1,))
 
     def linear(x: trt.ITensor, name: str) -> trt.ITensor:
+        if quant is not None and quant.quantized(name):
+            return quant.linear(g, x, w[f"{name}.weight"], w[f"{name}.bias"], name)
         return g.linear(x, w[f"{name}.weight"], w[f"{name}.bias"])
 
     def norm(x: trt.ITensor, name: str) -> trt.ITensor:

@@ -5,6 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const {readContracts, buildCatalog} = require('./catalog');
 
 const TASKS = {
   audio_codec: ['Audio codec', 'Audio', null, ['encode-audio', 'decode-audio']],
@@ -12,9 +13,11 @@ const TASKS = {
   audio_features: ['Audio frame features', 'Audio', null, 'extract-audio-features'],
   multi_vector_retrieval: ['Multi-vector retrieval', 'Multimodal', 'feature-extraction', 'retrieve-embeddings'],
   video_language_generation: ['Video-language generation', 'Multimodal', 'video-text-to-text', 'describe-video'],
+  audio_diffusion_generation: ['Audio diffusion generation', 'Audio', 'text-to-audio', 'generate-audio-diffusion'],
   audio_generation: ['Text to speech', 'Audio', 'text-to-speech', 'generate-audio'],
   classification: ['Image classification', 'Computer Vision', 'image-classification', 'classify'],
   document_encoding: ['Document encoding', 'Multimodal', null, 'encode-document'],
+  document_tokens_to_token_and_pooled_features: ['Document token and pooled features', 'Multimodal', null, 'encode-document'],
   document_layout: ['Document layout', 'Computer Vision', null, 'layout'],
   embedding: ['Embedding', 'Natural Language Processing', 'feature-extraction', 'embed'],
   encoding: ['Encoding', 'Natural Language Processing', 'feature-extraction', 'encode'],
@@ -23,6 +26,7 @@ const TASKS = {
   audio_video_text_embedding: ['Audio, video, and text embeddings', 'Multimodal', 'feature-extraction', 'embed-av'],
   image_generation: ['Image generation', 'Computer Vision', 'text-to-image', 'generate-image'],
   image_generation_batch: ['Batch image generation', 'Computer Vision', 'text-to-image', 'generate-image-batch'],
+  image_to_relative_depth: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'depth'],
   monocular_depth: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'depth'],
   monocular_geometry: ['Monocular geometry', 'Computer Vision', 'depth-estimation', 'geometry'],
   keypoint_detection: ['Keypoint detection', 'Computer Vision', 'keypoint-detection', 'detect-keypoints'],
@@ -88,6 +92,7 @@ const TASKS = {
   spatial_features_to_class_scores: ['Spatial feature class scores', 'Computer Vision', null, null],
   image_to_pooled_features: ['Pooled image features', 'Computer Vision', 'image-feature-extraction', 'extract-features'],
   image_to_embedding: ['Image embedding', 'Computer Vision', 'image-feature-extraction', 'embed'],
+  audio_to_speaker_embedding: ['Speaker embedding', 'Audio', null, null],
   image_text_to_embedding: ['Image and text embedding', 'Multimodal', null, 'embed'],
   document_words_to_token_features: ['Document words to token features', 'Multimodal', null, null],
   points_to_embedding: ['Point-cloud embedding', 'Computer Vision', null, null],
@@ -222,6 +227,7 @@ const TASKS = {
 
   text_to_video: ['Text to video', 'Computer Vision', 'text-to-video', 'generate-video'],
   initial_image_text_to_video: ['Initial image and text to video', 'Multimodal', 'image-text-to-video', 'generate-video'],
+  audio_image_text_to_video: ['Audio, initial image and text to video', 'Multimodal', null, 'generate-video'],
   boundary_frames_text_to_video: ['Boundary frames and text to video', 'Multimodal', 'image-text-to-video', null],
   timed_frames_text_to_video: ['Timed frames and text to video', 'Multimodal', 'image-text-to-video', null],
   video_text_to_video_edit: ['Video and text to edited video', 'Computer Vision', 'video-to-video', null],
@@ -426,14 +432,34 @@ function collectModelSupportInventory(repoRoot) {
 function modelSupportInventoryPlugin(context) {
   return {
     name: 'model-support-inventory',
-    loadContent() {
-      return collectModelSupportInventory(path.resolve(context.siteDir, '..'));
+    async postBuild({outDir}) {
+      const notices = ['@fontsource-variable/inter', 'lucide-react'].map((pkg) =>
+        pkg + '\n\n' + fs.readFileSync(require.resolve(pkg + '/LICENSE'), 'utf8'));
+      await fs.promises.writeFile(path.join(outDir, 'model-recipe-notices.txt'), notices.join('\n\n'));
+    },
+    async loadContent() {
+      const {generate} = require('@docusaurus/utils');
+      const root = path.resolve(context.siteDir, '..');
+      const inventory = collectModelSupportInventory(root);
+      const contracts = await readContracts(root);
+      const catalog = await buildCatalog(root, inventory, TASKS, taskCommands, contracts);
+      // Only recipe routes import the generated catalog. Keep it out of the site-wide bundle.
+      await generate(context.generatedFilesDir, 'model-recipes.json', JSON.stringify(catalog));
+      // A Task can exist without a recipe. Use the same declarations agents see offline.
+      const interfaces = contracts.interfaces.map((row) => ({
+        ...row,
+        label: TASKS[row.id]?.[0],
+        topic: TASKS[row.id]?.[2],
+      }));
+      await generate(context.generatedFilesDir, 'task-interfaces.json',
+        JSON.stringify({revision: catalog.revision, interfaces}));
+      return inventory;
     },
     contentLoaded({content, actions}) {
-      actions.setGlobalData(content);
       const routeBase = context.baseUrl.replace(/\/$/, '');
-      const taskPage = path.join(context.siteDir, 'src/components/ModelRecipes/TaskPage.js');
-      const familyPage = path.join(context.siteDir, 'src/components/ModelRecipes/FamilyPage.js');
+      // Docusaurus publishes these module IDs in its client route registry.
+      const taskPage = '@site/src/components/ModelRecipes/TaskPage.js';
+      const familyPage = '@site/src/components/ModelRecipes/FamilyPage.js';
       for (const task of content.taskRecipes) {
         actions.addRoute({
           path: `${routeBase}/models-recipes/model-recipes/tasks/${task.slug}`,

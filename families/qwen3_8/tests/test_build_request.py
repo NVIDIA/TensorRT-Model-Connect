@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""prefill_chunk_len build input: validation and compatibility with the core request."""
+"""Prefill build inputs (chunk length, dynamic engine): validation and core-request compatibility."""
 
 from __future__ import annotations
 
@@ -49,8 +49,50 @@ def test_prefill_chunk_len_rejects_unsupported_values(value) -> None:
         _request(prefill_chunk_len=value)
 
 
+def test_prefill_engine_defaults_to_auto() -> None:
+    request = _request()
+    assert request.prefill_engine == "auto"
+    assert request.prefill_opt_len is None
+
+
+@pytest.mark.parametrize("engine", ["auto", "dynamic", "static"])
+def test_prefill_engine_accepts_known_values(engine) -> None:
+    assert _request(prefill_engine=engine).prefill_engine == engine
+
+
+@pytest.mark.parametrize(
+    ("chunk", "opt"),
+    [
+        (chunk, opt)
+        for chunk in (None, 64, 1024)
+        for opt in (None, 1, 256, 1024)
+        if opt is None or chunk is None or opt <= chunk
+    ],
+)
+def test_prefill_opt_len_up_to_chunk(chunk, opt) -> None:
+    request = _request(prefill_engine="dynamic", prefill_chunk_len=chunk, prefill_opt_len=opt)
+    assert request.prefill_opt_len == opt
+
+
+def test_prefill_engine_rejects_bad_combinations() -> None:
+    with pytest.raises(ValueError, match="prefill_engine must be"):
+        _request(prefill_engine="fast")
+    with pytest.raises(ValueError, match="needs the dynamic prefill engine"):
+        _request(prefill_engine="static", prefill_opt_len=256)
+    with pytest.raises(ValueError, match="multi-token prefill"):
+        _request(prefill_engine="dynamic", prefill_chunk_len=0)
+    with pytest.raises(ValueError, match="prefill_opt_len"):
+        _request(prefill_engine="dynamic", prefill_chunk_len=512, prefill_opt_len=513)
+    with pytest.raises(ValueError, match="prefill_opt_len"):
+        _request(prefill_opt_len=0)
+
+
+def test_auto_engine_with_no_prefill_engine_is_allowed() -> None:
+    assert _request(prefill_chunk_len=0).prefill_engine == "auto"
+
+
 def test_coerce_request_defaults_family_only_fields_for_core_requests() -> None:
-    """The shared core request has no prefill_chunk_len; coercion must not require it."""
+    """The shared core request has no prefill fields; coercion must not require them."""
 
     class CoreRequest:
         model_dir = "m"
@@ -67,4 +109,7 @@ def test_coerce_request_defaults_family_only_fields_for_core_requests() -> None:
         verbose = False
         graph_transform = None
 
-    assert coerce_request(CoreRequest()).prefill_chunk_len is None
+    coerced = coerce_request(CoreRequest())
+    assert coerced.prefill_chunk_len is None
+    assert coerced.prefill_engine == "auto"
+    assert coerced.prefill_opt_len is None

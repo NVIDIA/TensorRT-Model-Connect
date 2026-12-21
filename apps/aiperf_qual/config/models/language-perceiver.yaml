@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/perceiver/reference/adapter.py
+  precision: fp32
+  options: {max_sequence_length: 64}
+benchmarks:
+  token_score_parity:
+    suite: language-perceiver-masked-token-parity
+    truncate_tokens: null
+    suite_definition:
+      suite: language-perceiver-masked-token-parity
+      version: 1
+      source:
+        kind: inline
+        records:
+          - {"id": "perceiver-len5", "request": {"token_ids": [3, 261, 0, 3, 24]}}
+          - {"id": "perceiver-len8", "request": {"token_ids": [4, 78, 103, 120, 3, 105, 118, 5]}}
+          - {"id": "perceiver-len13", "request": {"token_ids": [3, 261, 0, 215, 24, 95, 166, 237, 46, 117, 188, 3, 68]}}
+          - {"id": "perceiver-len16", "request": {"token_ids": [4, 86, 103, 120, 111, 121, 38, 111, 121, 38, 3, 3, 3, 38, 117, 5]}}
+          - {"id": "perceiver-len32", "request": {"token_ids": [3, 261, 0, 215, 24, 95, 166, 237, 46, 117, 188, 259, 68, 139, 210, 19, 90, 161, 232, 41, 112, 183, 254, 63, 134, 205, 14, 85, 156, 227, 3, 107]}}
+          - {"id": "perceiver-len64", "request": {"token_ids": [3, 261, 0, 215, 24, 95, 166, 237, 46, 117, 188, 259, 68, 139, 210, 19, 90, 161, 232, 41, 112, 183, 254, 63, 134, 205, 14, 85, 156, 227, 36, 107, 178, 249, 58, 129, 200, 9, 80, 151, 222, 31, 102, 173, 244, 53, 124, 195, 4, 75, 146, 217, 26, 97, 168, 239, 48, 119, 190, 261, 70, 141, 3, 21]}}
+      selection: {method: first, count: 6}
+      smoke_samples: 4
+performance:
+  suite: {from_benchmark: language-perceiver-masked-token-parity}

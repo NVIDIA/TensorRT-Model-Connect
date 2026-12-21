@@ -14,8 +14,9 @@
 #include "families/glm/runtime/inference_state.h"
 #include "families/glm/runtime/sampler.h"
 #include "families/glm/runtime/tokenizer.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
@@ -40,7 +41,8 @@ struct GlmTextGenConfig {
     int32_t num_layers{0};
 };
 
-class GlmTextGenerationPipeline final : public ITextGeneration {
+class GlmTextGenerationPipeline final : public internal::IModel,
+                                        public internal::ITextContinuation {
   public:
     GlmTextGenerationPipeline(std::unique_ptr<ITrtModule> decoder,
                               std::unique_ptr<GlmInferenceState> state, GlmTextGenConfig config,
@@ -48,9 +50,10 @@ class GlmTextGenerationPipeline final : public ITextGeneration {
                               std::unique_ptr<ITrtModule> prefill,
                               std::shared_ptr<void> distributed_owner = nullptr);
 
-    // Public API: takes raw text, returns typed result.
-    TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {}) override;
-    int32_t default_max_new_tokens() const override { return 128; }
+    const char* task() const noexcept override { return internal::ITextContinuation::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
+    TextResult generate(const std::string& prompt, const TextGenerationConfig& cfg = {});
 
     // Token-ID-based generation (for unit tests and internal callers).
     struct GenerationResult {
@@ -70,6 +73,9 @@ class GlmTextGenerationPipeline final : public ITextGeneration {
     std::string logits_output_name_;
     bool state_bound_{false};
     double last_setup_ms_{0.0};
+
+    TextResult continue_ids(const std::vector<int32_t>& prefix,
+                            const TextGenerationConfig& controls);
 
     // Internal: generate from token IDs with sampling parameters and timing.
     struct TimedGenResult {

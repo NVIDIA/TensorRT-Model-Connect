@@ -272,7 +272,7 @@ class _Writer:
 
 def _request(model_dir: Path, **overrides):
     values = dict(
-        task="object_detection",
+        task="image_to_boxes",
         backend="trt",
         dynamic_kv_cache=False,
         max_batch_size=1,

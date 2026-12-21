@@ -1410,6 +1410,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one PersonaPlex speech-to-speech bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("PersonaPlex does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("personaplex does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("personaplex does not support dynamic_kv_cache")
 
@@ -1428,8 +1430,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "speech_to_speech":
-        raise ValueError("personaplex supports only task=speech_to_speech")
+    if request.task != "speech_to_speech_response":
+        raise ValueError("personaplex supports only task=speech_to_speech_response")
     if request.quantization not in {None, "none", "fp8"}:
         raise NotImplementedError(
             f"PersonaPlex does not support quantization={request.quantization!r}"

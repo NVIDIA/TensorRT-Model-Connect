@@ -210,6 +210,22 @@ void LanceKvCache::prepare_prefill_with_bidirectional_block(TensorMap& inputs, i
     write_segmented_prefill_mask(inputs, seq_len, block_start, block_end);
 }
 
+void LanceKvCache::validate_present(const ITrtModule& module, const LanceKvCacheNames& names,
+                                    int32_t columns, DType dtype, int32_t min_rows,
+                                    int32_t max_rows) {
+    for (const auto* keys : {&names.present_k, &names.present_v})
+        for (const auto& key : *keys) {
+            const auto shape = module.tensor_shape(key);
+            if (!module.has_output(key) || module.tensor_dtype(key) != dtype || shape.size() != 2 ||
+                shape.front() < min_rows || shape.front() > max_rows || shape.back() != columns)
+                throw std::runtime_error("Lance text plan has incompatible KV output: " + key);
+        }
+}
+
+void LanceKvCache::check_prefill_outputs(const ITrtModule& module, int32_t count) const {
+    validate_present(module, names_, kv_dim_, cache_dtype_, count, max_length_);
+}
+
 void LanceKvCache::bind_to(ITrtModule& module) {
     if (names_.cache_k.empty())
         throw std::runtime_error("lance KV cache has no cache tensor names");
@@ -223,6 +239,7 @@ void LanceKvCache::bind_to(ITrtModule& module) {
     if (mask_rank != 2)
         throw std::runtime_error("lance decoder has an invalid attention-mask rank");
 
+    validate_present(module, names_, kv_dim_, cache_dtype_, 1, 1);
     bound_module_ = &module;
     has_position_input_ = module.has_input(names_.position_id);
     has_mrope_position_input_ = module.has_input("mrope_position_ids");

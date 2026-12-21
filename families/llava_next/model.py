@@ -252,6 +252,8 @@ def build(request, writer):
         or request.video_num_frames is not None
     ):
         raise ValueError("LLaVA-NeXT requires one device and the checkpoint's AnyRes configuration")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("llava_next does not support max_prefill_tokens")
 
     directory = Path(request.model_dir)
     tokenizer = directory / "tokenizer.json"

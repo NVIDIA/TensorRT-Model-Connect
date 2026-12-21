@@ -971,8 +971,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "text_generation":
-        raise ValueError("marian supports only task=text_generation")
+    if request.task != "conditional_text_generation":
+        raise ValueError("marian supports only task=conditional_text_generation")
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
     if str(config.model_type).lower() != "marian":
@@ -999,6 +999,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("Marian does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Marian does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("marian does not support max_prefill_tokens")
     parallel = ParallelConfig(
         tp_size=_positive_int(request.tensor_parallel_size, "tensor_parallel_size")
     )

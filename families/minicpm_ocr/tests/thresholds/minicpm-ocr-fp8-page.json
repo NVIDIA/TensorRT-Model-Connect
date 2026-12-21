@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "min_top1_agreement": 0.98,
+    "max_teacher_forced_gap": 8.0
+  }
+}

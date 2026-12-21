@@ -4,7 +4,7 @@
   "hf_revision": "ec5deb64f2c6e6fa90c1abf74a91d5c93a9669ca",
   "bundle": "mistral-7b.bundle",
   "family": "mistral",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "fp16",
   "trust_remote_code": false,
   "testcases": [

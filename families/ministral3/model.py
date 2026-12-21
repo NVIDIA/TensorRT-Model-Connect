@@ -186,6 +186,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("ministral3 does not support dynamic_kv_cache")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("ministral3 does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("ministral3 does not support max_prefill_tokens")
     if request.image_height is not None or request.image_width is not None:
         raise NotImplementedError("ministral3 does not take images")
     if request.video_num_frames is not None:

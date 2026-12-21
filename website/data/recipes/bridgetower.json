@@ -1,0 +1,9 @@
+{
+  "additional": {
+    "text_image_to_relevance": [
+      "image_text_to_embedding",
+      "image_to_embedding",
+      "text_to_embedding"
+    ]
+  }
+}

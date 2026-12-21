@@ -1,0 +1,26 @@
+{
+  "name": "bark-small-fp8",
+  "hf_id": "suno/bark-small",
+  "hf_revision": "1dbd7a128513b8ae4a4e2130fed57b7ac9da5bcd",
+  "hf_dependencies": [
+    {
+      "repo_id": "openai/whisper-large-v3-turbo"
+    }
+  ],
+  "bundle": "bark-small-fp8.bundle",
+  "family": "bark",
+  "task": "text_to_audio",
+  "precision": "fp16",
+  "quantization": "fp8",
+  "testcases": [
+    {
+      "name": "bark-small-fp8",
+      "prompt": "Hello, this is a test of the audio generation system.",
+      "max_new_tokens": 768,
+      "seed": 0,
+      "premerge": true
+    }
+  ],
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1024
+}

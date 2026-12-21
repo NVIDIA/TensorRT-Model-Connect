@@ -8,5 +8,5 @@ def test_llava_next_video_owner():
     family, support = resolve_family(
         ModelMetadata(config={"model_type": "llava_next_video"}, model_index={})
     )
-    assert family == "llava_next_video" and support.default_task == "video_language_generation"
+    assert family == "llava_next_video" and support.default_task == "video_text_to_text"
     assert describe(ModelMetadata(config={"model_type": "mistral"}, model_index={})) is None

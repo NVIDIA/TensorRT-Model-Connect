@@ -4,6 +4,7 @@
  */
 
 #include "families/qwen3_5/runtime/chat_templates.h"
+#include "families/qwen3_5/runtime/gdn_kernels.h"
 #include "families/qwen3_5/runtime/hybrid_state.h"
 #include "families/qwen3_5/runtime/native_media.h"
 #include "families/qwen3_5/runtime/pipeline.h"
@@ -51,6 +52,10 @@ struct RuntimeConfig {
     std::int32_t tensor_parallel_size;
     // A second engine prefills prompt chunks; decoding stays on engine.plan.
     bool split;
+    // One engine.plan with profile 0 (dynamic prefill) and profile 1 (T=1 decode).
+    bool dual_profile;
+    // Engines update head-major KV caches in place via IKVCacheUpdateLayer.
+    bool kv_native;
 };
 
 template <typename T>
@@ -90,11 +95,13 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         throw std::runtime_error("qwen3_5 runtime.json must be an object");
     if (json.size() != 20 + static_cast<std::size_t>(json.contains("kv_cache_quantization")) +
                            (json.contains("has_mtp") ? 2 : 0) +
-                           static_cast<std::size_t>(json.contains("tensor_parallel_size")))
+                           static_cast<std::size_t>(json.contains("tensor_parallel_size")) +
+                           static_cast<std::size_t>(json.contains("kv_native")))
         throw std::runtime_error("qwen3_5 runtime.json has an unexpected field set");
     const auto layout = require_value<std::string>(json, "decoder_engine_layout");
-    if (layout != "single" && layout != "split")
-        throw std::runtime_error("qwen3_5 requires decoder_engine_layout 'single' or 'split'");
+    if (layout != "single" && layout != "split" && layout != "dual_profile")
+        throw std::runtime_error(
+            "qwen3_5 requires decoder_engine_layout 'single', 'split' or 'dual_profile'");
 
     RuntimeConfig config{
         require_value<std::int32_t>(json, "hidden_size"),
@@ -124,9 +131,14 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
             ? require_value<std::int32_t>(json, "tensor_parallel_size")
             : 1,
         layout == "split",
+        layout == "dual_profile",
+        json.contains("kv_native") ? require_value<bool>(json, "kv_native") : false,
     };
-    if (config.split && (config.tensor_parallel_size != 1 || config.has_mtp))
-        throw std::runtime_error("qwen3_5 split bundles are single-GPU without MTP");
+    if ((config.split || config.dual_profile) &&
+        (config.tensor_parallel_size != 1 || config.has_mtp))
+        throw std::runtime_error("qwen3_5 batched prefill bundles are single-GPU without MTP");
+    if (config.kv_native && !config.dual_profile)
+        throw std::runtime_error("qwen3_5 kv_native requires dual_profile layout");
     const auto layer_types = require_value<std::vector<std::string>>(json, "layer_types");
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_attention_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 || config.vocab_size <= 0 ||
@@ -183,30 +195,47 @@ ITask* create_native(const FamilyContext& context, const RuntimeConfig& config, 
     const bool parallel = config.tensor_parallel_size == 2;
     const auto plan = require_section(
         context.reader, parallel ? "engine.rank" + std::to_string(rank) + ".plan" : "engine.plan");
-    auto decoder = context.backend.create_module(plan.data(), plan.size(), options);
-    if (!decoder || !decoder->ok())
-        throw std::runtime_error("Qwen3.5 native decoder failed to load");
-    decoder->set_timing_label("qwen3_5 decoder");
+    std::unique_ptr<ITrtModule> decoder;
     std::unique_ptr<ITrtModule> prefill;
-    if (config.split) {
-        // The prefill engine shares the decoder's stream so state copies stay ordered.
-        ModuleCreateOptions prefill_options = options;
-        prefill_options.stream = decoder->stream();
-        const auto prefill_plan = require_section(context.reader, "prefill.plan");
-        prefill = context.backend.create_module(prefill_plan.data(), prefill_plan.size(),
-                                                prefill_options);
-        if (!prefill || !prefill->ok())
-            throw std::runtime_error("Qwen3.5 native prefill engine failed to load");
-        prefill->set_timing_label("qwen3_5 prefill");
+    if (config.dual_profile) {
+        initialize_gdn_kernels();
+        auto modules =
+            context.backend.create_dual_profile_modules(plan.data(), plan.size(), options);
+        if (!modules.prefill || !modules.prefill->ok() || !modules.decode || !modules.decode->ok())
+            throw std::runtime_error("Qwen3.5 dual-profile engine failed to load");
+        modules.prefill->set_timing_label("qwen3_5 prefill profile");
+        modules.decode->set_timing_label("qwen3_5 decode profile");
+        prefill = std::move(modules.prefill);
+        decoder = std::move(modules.decode);
+    } else {
+        decoder = context.backend.create_module(plan.data(), plan.size(), options);
+        if (!decoder || !decoder->ok())
+            throw std::runtime_error("Qwen3.5 native decoder failed to load");
+        decoder->set_timing_label("qwen3_5 decoder");
+        if (config.split) {
+            // The prefill engine shares the decoder's stream so state copies stay ordered.
+            ModuleCreateOptions prefill_options = options;
+            prefill_options.stream = decoder->stream();
+            const auto prefill_plan = require_section(context.reader, "prefill.plan");
+            prefill = context.backend.create_module(prefill_plan.data(), prefill_plan.size(),
+                                                    prefill_options);
+            if (!prefill || !prefill->ok())
+                throw std::runtime_error("Qwen3.5 native prefill engine failed to load");
+            prefill->set_timing_label("qwen3_5 prefill");
+        }
     }
     const cudaStream_t stream = decoder->stream();
-    const std::int32_t kv_dim =
-        config.num_key_value_heads / config.tensor_parallel_size * config.head_dim;
+    const std::int32_t local_kv_heads = config.num_key_value_heads / config.tensor_parallel_size;
+    const std::int32_t kv_dim = local_kv_heads * config.head_dim;
 
     const auto cache_dtype =
         config.kv_cache_quantization == "fp8" ? DType::kFloat8E4M3 : state_dtype(config.precision);
+    Qwen35KvCacheLayout kv_layout;
+    kv_layout.native = config.kv_native;
+    kv_layout.num_kv_heads = local_kv_heads;
     auto kv = std::make_unique<Qwen35KvCache>(config.num_attention_layers, config.max_cache_length,
-                                              kv_dim, stream, cache_dtype);
+                                              kv_dim, stream, cache_dtype, Qwen35KvCacheNames{},
+                                              kv_layout);
     if (!kv->ok())
         throw std::runtime_error("qwen3_5 failed to create KV cache");
 

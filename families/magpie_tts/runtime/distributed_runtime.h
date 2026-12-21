@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace trtmc::magpie_tts {
@@ -17,6 +19,7 @@ struct DistributedRuntimeGroup {
     int rank{0};
     int tp_size{1};
     void* communicator{nullptr};
+    std::optional<std::uint32_t> sampling_seed;
     std::shared_ptr<void> owner;
 };
 

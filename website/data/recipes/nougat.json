@@ -1,0 +1,8 @@
+{
+  "illustration": "ocr",
+  "run": [
+    "Read a page",
+    "--image page.png --prompt \"\"",
+    "Pass a single page with an empty prompt to transcribe the document."
+  ]
+}

@@ -38,6 +38,7 @@ def test_active_case_routes_fp32_layers_to_builder(monkeypatch, tmp_path) -> Non
         raw={},
     )
     observed = []
+    profiles = []
 
     class FakeModel:
         @staticmethod
@@ -46,7 +47,8 @@ def test_active_case_routes_fp32_layers_to_builder(monkeypatch, tmp_path) -> Non
             return {}
 
         @staticmethod
-        def build_engine(loaded_config, _weights, _length, **_kwargs):
+        def build_engine(loaded_config, _weights, _length, **kwargs):
+            profiles.append((kwargs["parallel_config"].rank, kwargs.get("dual_profile", False)))
             observed.append(tuple(loaded_config.raw["_fp32_layers"]))
             return b"mixtral-plan"
 
@@ -77,7 +79,7 @@ def test_active_case_routes_fp32_layers_to_builder(monkeypatch, tmp_path) -> Non
         video_num_frames=None,
         max_batch_size=1,
         context_parallel_size=1,
-        task="text_generation",
+        task="text_continuation",
         tensor_parallel_size=1,
         quantization=None,
         fp32_layers=tuple(manifest["fp32_layers"]),
@@ -90,3 +92,15 @@ def test_active_case_routes_fp32_layers_to_builder(monkeypatch, tmp_path) -> Non
 
     assert observed == [(3, 4, 5), (3, 4, 5)]
     assert writer.sections["engine.plan"] == b"mixtral-plan"
+    assert profiles == [(-1, True)]
+    assert writer.sections["runtime.json"]["decoder_engine_layout"] == "dual_profile"
+
+    # TP ranks in this builder emit a fixed one-row input and a single profile.
+    request.tensor_parallel_size = 2
+    request.precision = "fp32"
+    request.fp32_layers = ()
+    ranks = Writer()
+    model.build(request, ranks)
+    assert profiles[1:] == [(0, False), (1, False)]
+    assert {name for name in ranks.sections if name.endswith(".plan")} == {"engine.rank0.plan", "engine.rank1.plan"}
+    assert ranks.sections["runtime.json"]["decoder_engine_layout"] == "single"

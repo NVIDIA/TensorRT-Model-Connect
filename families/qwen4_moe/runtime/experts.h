@@ -22,6 +22,7 @@ struct ExpertGeometry {
 // Execute all selected routed experts for a chunk of tokens using the shared BF16 expert.plan.
 std::vector<std::uint16_t> run_experts(ITrtModule& module, const ExpertGeometry& geom,
                                        const Tensor& tokens, const Tensor& selected,
-                                       const std::function<std::vector<char>(std::int32_t)>& load);
+                                       const std::function<std::vector<char>(std::int32_t)>& load,
+                                       ITrtModule* decode_module = nullptr);
 
 } // namespace trtmc::qwen4_moe

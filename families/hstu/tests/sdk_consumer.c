@@ -21,7 +21,8 @@ int main(int argc, char** argv) {
     trtmc_error* error = NULL;
     trtmc_result* result = NULL;
     trtmc_load_options_v1 options;
-    trtmc_candidate_scores_view_v1 view;
+    trtmc_structured_ranking_result_view_v1 view;
+    const float* scores;
     trtmc_structured_ranking_request_v1 request;
     trtmc_ranking_cache_stats_v1 stats;
     HstuSdkFixture f;
@@ -60,14 +61,19 @@ int main(int argc, char** argv) {
     request.feature_count = 10;
     REQUIRE_OK(task->run(model, &request, NULL, &result, &error));
     REQUIRE_OK(task->result_view(result, &view, &error));
-    if (view.kind != TRTMC_SCORE_PROBABILITY || view.scores.rows != f.batch ||
-        view.scores.columns != f.candidates || view.scores.count != f.batch * f.candidates) {
+    if (view.output_count != 1 || view.outputs[0].type != TRTMC_RANKING_FLOAT32 ||
+        view.outputs[0].name.size != 6 || memcmp(view.outputs[0].name.data, "scores", 6) ||
+        view.outputs[0].score_kind != TRTMC_SCORE_PROBABILITY || view.outputs[0].rank != 2 ||
+        view.outputs[0].shape[0] != (int64_t)f.batch ||
+        view.outputs[0].shape[1] != (int64_t)f.candidates ||
+        view.outputs[0].byte_size != f.batch * f.candidates * sizeof(float)) {
         failed = 1;
         goto done;
     }
-    for (i = 0; i < view.scores.count; ++i)
-        if (!isfinite(view.scores.data[i]) ||
-            fabsf(view.scores.data[i] - f.expected[i]) > atol + rtol * fabsf(f.expected[i])) {
+    scores = (const float*)view.outputs[0].data;
+    for (i = 0; i < f.batch * f.candidates; ++i)
+        if (!isfinite(scores[i]) ||
+            fabsf(scores[i] - f.expected[i]) > atol + rtol * fabsf(f.expected[i])) {
             failed = 1;
             goto done;
         }
@@ -79,7 +85,8 @@ int main(int argc, char** argv) {
     core->model_release(model);
     model = NULL;
     REQUIRE_OK(task->result_view(result, &view, &error));
-    if (view.scores.count != f.batch * f.candidates)
+    if (view.output_count != 1 || view.outputs[0].data != scores ||
+        view.outputs[0].byte_size != f.batch * f.candidates * sizeof(float))
         failed = 1;
 done:
     if (failed && error) {

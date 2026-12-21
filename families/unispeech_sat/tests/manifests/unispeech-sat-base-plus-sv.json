@@ -1,0 +1,20 @@
+{
+  "name": "unispeech-sat-base-plus-sv",
+  "family": "unispeech_sat",
+  "task": "audio_to_speaker_embedding",
+  "hf_id": "microsoft/unispeech-sat-base-plus-sv",
+  "hf_revision": "a492b4bf41b1bd2fa6e6d07c6eae573b3f711b66",
+  "bundle": "unispeech-sat.bundle",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "unispeech-sat-xvector",
+      "clips": [
+        {"path": "data/librispeech-test-clean-6930-75918-0003.wav", "max_samples": 48000},
+        {"path": "data/maintainer-recording-16k-mono.wav", "max_samples": 64000}
+      ],
+      "premerge": true
+    }
+  ]
+}

@@ -12,6 +12,7 @@ directory holds a final result is skipped unless ``rerun`` (the old directory is
 from __future__ import annotations
 
 import collections
+import contextvars
 import copy
 import functools
 import hashlib
@@ -124,8 +125,18 @@ def run_key(environment: Environment, model: Mapping[str, Any]) -> str:
         except Exception:  # noqa: BLE001 - the run itself reports the environment failure
             pythons.add("reference-environment-unavailable")
     dependencies = {python: dependencies_digest(python) for python in sorted(pythons) if python and Path(python).exists()}
+    uses_compile = (reference.get("mode") == "compile"
+                    or "compile" in ((model.get("performance") or {}).get("reference_modes") or ()))
+    extra = {}
+    if uses_compile:
+        from . import absolute
+
+        extra["compile_budgets"] = {
+            "probe_timeout_s": absolute.compile_probe_budget(environment, model),
+            "request_timeout_s": absolute.compile_request_timeout(environment, model),
+        }
     text = json.dumps({"model": model, "harness": harness_digest(), "code": code_digests(environment, model), "mode": mode,
-                       "dependencies": dependencies}, sort_keys=True, default=str)
+                       "dependencies": dependencies, **extra}, sort_keys=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -216,6 +227,176 @@ def _probe_capacity(environment: Environment, model: Mapping[str, Any]) -> tuple
         return None, f"platform probe for capacity_limits failed: {_error(error)}"
 
 
+_FAILURE_PHASES = frozenset({
+    "family_dso_build", "worker_load", "bundle_inspect", "asset_fetch", "ref_env_install", "reference_prepare",
+})
+_EVICTABLE_FAILURE_CATEGORIES = ("error", "build-failed", "smoke-fail")
+_IN_RUN_ALL: contextvars.ContextVar[bool] = contextvars.ContextVar("_IN_RUN_ALL", default=False)
+
+
+def _missing_family_dsos(environment: Environment, model: Mapping[str, Any]) -> list[str]:
+    runtime_raw = environment.values.get("runtime_root")
+    check_dso = bool(environment.values.get("require_family_dso")) or (
+        bool(runtime_raw) and bundles.has_populated_runtime_root(Path(str(runtime_raw)))
+    )
+    return bundles.missing_family_dsos(environment, model) if check_dso else []
+
+
+def _dso_run_key(environment: Environment, model: Mapping[str, Any], missing_dsos: Sequence[str]) -> str:
+    value = {
+        "model": model,
+        "harness": harness_digest(),
+        "smoke": bool(environment.values.get("smoke")),
+        "blocked_by": "family_dso_build",
+        "runtime_root": str(environment.values.get("runtime_root") or ""),
+        "missing_dsos": list(missing_dsos),
+    }
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _classify_report_failure_phase(report: Mapping[str, Any]) -> str | None:
+    """Classify candidate/runtime startup errors captured inside ``report['errors']`` (such as worker_load)."""
+    category = (report.get("verdict") or {}).get("category")
+    if category not in ("error", "smoke-fail"):
+        return None
+    errors = report.get("errors")
+    if not isinstance(errors, Mapping) or not errors:
+        return None
+    ordered_keys = ["candidate", *[k for k in errors if k != "candidate"]]
+    for key in ordered_keys:
+        text = errors.get(key)
+        if not isinstance(text, str) or not text:
+            continue
+        phase = bundles.classify_build_phase(text, default=None)
+        if phase in _FAILURE_PHASES:
+            return phase
+    return None
+
+
+def _bundle_dir_rel(item: Mapping[str, Any]) -> str | None:
+    rel = (item.get("candidate") or {}).get("bundle")
+    if not rel:
+        return None
+    parent = Path(str(rel)).parent
+    return None if parent == Path(".") else str(parent)
+
+
+def _finished_failure_evidence(out: Path, category: str) -> dict[str, Any]:
+    """Read persisted failure ownership, artifact identities, and failure timestamp for a resumed failure result."""
+    evidence: dict[str, Any] = {
+        "owns_checkpoint": False,
+        "touched_checkpoints": None,
+        "bundle_built": None,
+        "bundle_touched": None,
+        "bundle_owned_files": None,
+        "bundle_artifact_fingerprint": None,
+        "checkpoint_fingerprints": None,
+        "failed_at": None,
+    }
+    if category not in _EVICTABLE_FAILURE_CATEGORIES:
+        return evidence
+    sources: list[tuple[str, Mapping[str, Any], float]] = []
+    for name in ("retention.json", "error.json", "build.json", "report.json"):
+        path = out / name
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text())
+            mtime = path.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, Mapping):
+            sources.append((name, data, mtime))
+
+    # Extract persisted failure_evidence (from retention.json) or build.json / error.json fields.
+    for name, data, mtime in sources:
+        fe = data.get("failure_evidence") if name == "retention.json" else data
+        if not isinstance(fe, Mapping):
+            continue
+        if name == "build.json" and data.get("status") != "failed":
+            # Passed build followed by report error/smoke-fail still recorded bundle and checkpoint ownership in build.json.
+            if evidence["bundle_built"] is None:
+                if "bundle_built" in data:
+                    evidence["bundle_built"] = bool(data["bundle_built"])
+                if "bundle_touched" in data:
+                    evidence["bundle_touched"] = bool(data["bundle_touched"])
+                if isinstance(data.get("bundle_owned_files"), list):
+                    evidence["bundle_owned_files"] = [str(r) for r in data["bundle_owned_files"] if isinstance(r, str)]
+                if isinstance(data.get("bundle_artifact_fingerprint"), Mapping):
+                    evidence["bundle_artifact_fingerprint"] = dict(data["bundle_artifact_fingerprint"])
+            if evidence["touched_checkpoints"] is None and isinstance(data.get("touched_checkpoints"), list):
+                evidence["touched_checkpoints"] = [str(r) for r in data["touched_checkpoints"] if isinstance(r, str) and r]
+            continue
+        if evidence["failed_at"] is None and isinstance(fe.get("failed_at"), (int, float)):
+            evidence["failed_at"] = float(fe["failed_at"])
+        if evidence["touched_checkpoints"] is None and isinstance(fe.get("touched_checkpoints"), list):
+            evidence["touched_checkpoints"] = [str(r) for r in fe["touched_checkpoints"] if isinstance(r, str) and r]
+        if evidence["bundle_built"] is None and "bundle_built" in fe:
+            evidence["bundle_built"] = bool(fe["bundle_built"])
+        if evidence["bundle_touched"] is None and "bundle_touched" in fe:
+            evidence["bundle_touched"] = bool(fe["bundle_touched"])
+        if evidence["bundle_owned_files"] is None and isinstance(fe.get("bundle_owned_files"), list):
+            evidence["bundle_owned_files"] = [str(r) for r in fe["bundle_owned_files"] if isinstance(r, str)]
+        if evidence["bundle_artifact_fingerprint"] is None and isinstance(fe.get("bundle_artifact_fingerprint"), Mapping):
+            evidence["bundle_artifact_fingerprint"] = dict(fe["bundle_artifact_fingerprint"])
+        if evidence["checkpoint_fingerprints"] is None and isinstance(fe.get("checkpoint_fingerprints"), Mapping):
+            evidence["checkpoint_fingerprints"] = {
+                str(k): dict(v) for k, v in fe["checkpoint_fingerprints"].items()
+                if isinstance(k, str) and isinstance(v, Mapping)
+            }
+
+    # Determine checkpoint ownership (same semantics as _finished_failure_owns_checkpoint).
+    evidence["owns_checkpoint"] = _finished_failure_owns_checkpoint(out, category)
+
+    # Fallback failure timestamp from the result artifact mtime (never the old HF checkpoint mtime).
+    if evidence["failed_at"] is None and sources:
+        evidence["failed_at"] = max(mtime for _, _, mtime in sources)
+    return evidence
+
+
+def _finished_failure_owns_checkpoint(out: Path, category: str) -> bool:
+    """Whether a resumed failed result in ``out`` reached checkpoint-consuming work and still owns its checkpoints."""
+    if category not in _EVICTABLE_FAILURE_CATEGORIES:
+        return False
+    for name in ("retention.json", "build.json", "error.json"):
+        path = out / name
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        if name == "retention.json":
+            fe = data.get("failure_evidence")
+            if isinstance(fe, Mapping) and "checkpoint_touched" in fe:
+                return bool(fe["checkpoint_touched"])
+            continue
+        if "checkpoint_touched" in data:
+            return bool(data["checkpoint_touched"])
+        if name == "build.json" and data.get("status") != "failed":
+            continue
+        if name == "build.json":
+            return data.get("build_phase") not in ("family_dso_build", "ref_env_install")
+        return True
+    return (out / "report.json").is_file()
+
+
+def _finished_result_mtime(out: Path) -> float | None:
+    """Latest mtime of the completed result receipts in ``out`` (used to prevent an older resumed pass
+    from clearing a newer failure entry in the shared retention ledgers)."""
+    mtimes: list[float] = []
+    for name in ("retention.json", "report.json", "build.json"):
+        path = out / name
+        if path.is_file():
+            try:
+                mtimes.append(path.stat().st_mtime)
+            except OSError:
+                continue
+    return max(mtimes) if mtimes else None
+
+
 def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[str, Any]:
     """Build the bundle when missing, qualify, and apply the bundle retention policy. A previous run
     in ``out`` is set aside first."""
@@ -231,44 +412,324 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
     limit, probe_error = _probe_capacity(environment, model)  # before any download or build
     if probe_error:
         record = {"profile": model["model"], "task": model.get("task"), "category": "error", "reason": probe_error,
+                  "bundle_built": False, "bundle_touched": False, "checkpoint_touched": False,
                   "seconds": round(time.time() - started)}
         (out / "error.json").write_text(json.dumps(record, indent=2))
         return record
     if limit:
         return _blocked_result(environment, configured_model, out, started, "device_capacity", limit)
-    (out / RUN_KEY).write_text(run_key(environment, model) + "\n")
     bundle_policy, hf_policy = retention.policies(environment)
     record: dict[str, Any] = {"profile": model["model"], "task": model.get("task")}
-    with ThreadPoolExecutor(max_workers=1) as warm:
+    missing_dsos = _missing_family_dsos(environment, model)
+    if missing_dsos:
+        # Fail fast before run_key/reference_python, warm_selections, or prefetch can run.
+        runtime_raw = environment.values.get("runtime_root")
+        (out / RUN_KEY).write_text(_dso_run_key(environment, configured_model, missing_dsos) + "\n")
+        build = {
+            "status": "failed",
+            "build_phase": "family_dso_build",
+            "reason": (
+                f"missing family runtime DSO for {model.get('family')}: "
+                f"{', '.join(missing_dsos)} under {runtime_raw}"
+            ),
+            "preexisting": True,
+            "bundle_built": False,
+            "bundle_touched": False,
+            "checkpoint_touched": False,
+        }
+        (out / "build.json").write_text(json.dumps({**record, **build}, indent=2))
+        record.update(
+            category="build-failed",
+            build_phase="family_dso_build",
+            reason=build["reason"],
+            bundle_built=False,
+            bundle_touched=False,
+            checkpoint_touched=False,
+        )
+        cleanup = {"bundle_policy": bundle_policy, "hf_cache_policy": hf_policy,
+                   "temporary_files": retention.cleanup_temporary(environment, out, "build-failed")}
+        (out / "retention.json").write_text(json.dumps(cleanup, indent=2))
+        record["temporary_files"] = cleanup["temporary_files"]
+        record["seconds"] = round(time.time() - started)
+        return record
+
+    (out / RUN_KEY).write_text(run_key(environment, model) + "\n")
+    has_bundle = bool(environment.values.get("bundle_root") and (model.get("candidate") or {}).get("bundle"))
+    bundle_file = bundles.bundle_path(environment, model) if has_bundle else None
+    bundle_preexisted = bundle_file.is_file() if bundle_file is not None else False
+    pre_build_heavy = retention.bundle_heavy_files(bundle_file.parent) if bundle_file is not None else {}
+    reached_build = False
+    touched_checkpoints: set[str] = set()
+    checkpoint_touched = False
+    warm = ThreadPoolExecutor(max_workers=1)
+    warm_aborted = False
+    try:
         warm.submit(warm_selections, environment, model)  # CPU work while the GPU builds
+        step = "ref_env_install"
         try:
             python = reference_python(environment, model)  # the family's requirements, as CI builds
-            prefetch(environment, model)  # outside the GPU lock the build takes
+            step = "asset_fetch"
+            # Local model_directory candidates do not download or read HF hub checkpoints during build;
+            # only claim repos whose prefetch subprocess actually launched (or after a custom prefetch succeeds).
+            download_repos = bundles._downloads(model)
+            if prefetch is bundles.prefetch:
+                prefetched_repos: set[str] = set()
+                prefetch_token = bundles._PREFETCH_TOUCHED.set(prefetched_repos)
+                try:
+                    prefetch(environment, model)  # outside the GPU lock the build takes
+                finally:
+                    bundles._PREFETCH_TOUCHED.reset(prefetch_token)
+                    if prefetched_repos:
+                        touched_checkpoints.update(prefetched_repos)
+                        checkpoint_touched = True
+            else:
+                try:
+                    prefetch(environment, model)  # outside the GPU lock the build takes
+                except OSError:
+                    raise
+                if download_repos:
+                    touched_checkpoints.update(download_repos)
+                    checkpoint_touched = True
+            step = "engine_build"
+            reached_build = True
             build = bundles.ensure_bundle(environment, model, out, python)
         except Exception as error:  # noqa: BLE001 - recorded; a batch goes on with the next model
-            build = {"status": "failed", "reason": _error(error)}
+            reason = _error(error)
+            build = {
+                "status": "failed",
+                "build_phase": bundles.classify_build_phase(reason, default=step),
+                "reason": reason,
+                "preexisting": bundle_preexisted,
+                "checkpoint_touched": checkpoint_touched,
+                "touched_checkpoints": sorted(touched_checkpoints),
+            }
+    except BaseException:
+        warm_aborted = True
+        bundles.abort_prefetch()
+        warm.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        if not warm_aborted:
+            warm.shutdown(wait=True)
+    post_build_fp = (
+        retention.bundle_artifact_fingerprint(bundle_file.parent)
+        if bundle_file is not None else {"heavy": {}, "receipts": {}}
+    )
+    post_build_heavy = post_build_fp["heavy"]
+    created_or_replaced_heavy = sorted(
+        rel for rel, meta in post_build_heavy.items() if pre_build_heavy.get(rel) != meta
+    )
+    bundle_built = (
+        build.get("status") == "built"
+        or (
+            reached_build
+            and build.get("status") == "failed"
+            and bool(created_or_replaced_heavy)
+        )
+    )
+    bundle_owned_files: list[str] | None = None
+    if bundle_built:
+        if created_or_replaced_heavy and pre_build_heavy and len(created_or_replaced_heavy) < len(post_build_heavy):
+            bundle_owned_files = created_or_replaced_heavy
+        elif build.get("status") == "failed":
+            bundle_owned_files = created_or_replaced_heavy
+    bundle_touched = bundle_built or build.get("status") == "reused"
+    record["bundle_built"] = bundle_built
+    record["bundle_touched"] = bundle_touched
+    record["checkpoint_touched"] = checkpoint_touched
+    record["touched_checkpoints"] = sorted(touched_checkpoints)
+    if bundle_owned_files is not None:
+        record["bundle_owned_files"] = bundle_owned_files
+    if post_build_heavy:
+        record["bundle_artifact_fingerprint"] = post_build_fp
+    if build["status"] == "failed":
+        record["failed_at"] = time.time()
     (out / "build.json").write_text(json.dumps({**record, **build}, indent=2))
     if build["status"] == "failed":
-        record.update(category="build-failed", reason=build.get("reason", ""))
+        record.update(
+            category="build-failed",
+            build_phase=build.get("build_phase") or bundles.classify_build_phase(str(build.get("reason") or "")),
+            reason=build.get("reason", ""),
+        )
     else:
+        ref_cfg = model.get("reference") or {}
+        if not ref_cfg.get("model_directory"):
+            ref_repo = ref_cfg.get("model")
+            if isinstance(ref_repo, str) and ref_repo in checkpoints(model):
+                touched_checkpoints.add(ref_repo)
+                checkpoint_touched = True
+                record["checkpoint_touched"] = True
+                record["touched_checkpoints"] = sorted(touched_checkpoints)
+                (out / "build.json").write_text(json.dumps({**record, **build}, indent=2))
         try:
-            verdict = qualify(model, environment, out)["verdict"]
+            with retention.track_touched_checkpoint_repos(touched_checkpoints):
+                report = qualify(model, environment, out)
+            if touched_checkpoints:
+                record["checkpoint_touched"] = True
+                record["touched_checkpoints"] = sorted(touched_checkpoints)
+            verdict = report["verdict"]
             record.update(verdict)
+            failure_phase = _classify_report_failure_phase(report)
+            if failure_phase:
+                record["failure_phase"] = failure_phase
         except gold_metrics.SandboxUnavailable as error:
             return _sandbox_blocked_result(environment, configured_model, out, started, error)
         except Exception as error:  # noqa: BLE001
-            record.update(category="error", reason=_error(error))
-            (out / "error.json").write_text(json.dumps({**record, "traceback": traceback.format_exc()}, indent=2))
+            if touched_checkpoints:
+                record["checkpoint_touched"] = True
+                record["touched_checkpoints"] = sorted(touched_checkpoints)
+            reason = _error(error)
+            tb = traceback.format_exc()
+            failure_phase = bundles.classify_build_phase(reason, tb, default=None)
+            if failure_phase not in _FAILURE_PHASES:
+                failure_phase = None
+            record.update(
+                category="error",
+                reason=reason,
+                failed_at=time.time(),
+                **({"failure_phase": failure_phase} if failure_phase else {}),
+            )
+            (out / "error.json").write_text(json.dumps({**record, "traceback": tb}, indent=2))
         category = record["category"]
         if category == "measured" and record.get("acc") == "pass" and record.get("perf") == "measured":
             category = "pass"
         if retention.should_delete_bundle(bundle_policy, category, built=build.get("status") == "built"):
             record["bundle_deleted"] = retention.delete_bundle(environment, model)
+    # Reconcile persisted failure ledgers after standalone `run` as well as campaign `run-all`
+    # (clear_* is a no-op when no ledger entry exists and never creates files on unmanaged caches).
+    if record["category"] not in _EVICTABLE_FAILURE_CATEGORIES and record["category"] != "environment-blocked":
+        bdir = _bundle_dir_rel(model)
+        if bdir and environment.values.get("bundle_root"):
+            bundle_root_path = Path(environment["bundle_root"])
+            if build.get("status") == "built":
+                retention.clear_failed_bundle(bundle_root_path, bdir)
+            else:
+                retention.clear_failed_bundle(bundle_root_path, bdir, profile=model["model"])
+        if environment.values.get("hf_hub_cache"):
+            hf_cache_path = Path(environment["hf_hub_cache"])
+            for repo in checkpoints(model):
+                retention.clear_failed_checkpoint(hf_cache_path, repo, profile=model["model"])
     category = record["category"]
     if category == "measured" and record.get("acc") == "pass" and record.get("perf") == "measured":
         category = "pass"
-    cleanup = {"bundle_policy": bundle_policy, "hf_cache_policy": hf_policy,
-               "temporary_files": retention.cleanup_temporary(environment, out, category)}
+    if category in _EVICTABLE_FAILURE_CATEGORIES and "failed_at" not in record:
+        record["failed_at"] = time.time()
+    checkpoint_fps: dict[str, dict[str, Any]] = {}
+    if (category in _EVICTABLE_FAILURE_CATEGORIES and touched_checkpoints
+            and environment.values.get("hf_hub_cache")):
+        hf_cache_path = Path(environment["hf_hub_cache"])
+        for repo in sorted(touched_checkpoints):
+            fp = retention.checkpoint_artifact_fingerprint(hf_cache_path, repo)
+            if fp is not None:
+                checkpoint_fps[repo] = fp
+        if checkpoint_fps:
+            record["checkpoint_fingerprints"] = checkpoint_fps
+    cleanup: dict[str, Any] = {
+        "bundle_policy": bundle_policy,
+        "hf_cache_policy": hf_policy,
+        "temporary_files": retention.cleanup_temporary(environment, out, category),
+    }
+    if category in _EVICTABLE_FAILURE_CATEGORIES:
+        cleanup["failure_evidence"] = {
+            "category": category,
+            "failed_at": record["failed_at"],
+            "bundle_built": bundle_built,
+            "bundle_touched": bundle_touched,
+            "checkpoint_touched": checkpoint_touched,
+            "touched_checkpoints": sorted(touched_checkpoints),
+            **({"bundle_owned_files": bundle_owned_files} if bundle_owned_files is not None else {}),
+            **({"bundle_artifact_fingerprint": post_build_fp} if post_build_heavy else {}),
+            **({"checkpoint_fingerprints": checkpoint_fps} if checkpoint_fps else {}),
+        }
+    if not _IN_RUN_ALL.get():
+        limits = retention.failed_limits(environment)
+        manage_bundle_ledger = (
+            bundle_policy != "retain"
+            or limits["failed_bundle_budget_bytes"] is not None
+            or limits["failed_bundle_ttl_seconds"] is not None
+        )
+        manage_hf_ledger = (
+            hf_policy != "retain"
+            or limits["failed_hf_budget_bytes"] is not None
+            or limits["failed_hf_ttl_seconds"] is not None
+        )
+        bundle_root_path = Path(environment["bundle_root"]) if environment.values.get("bundle_root") else None
+        hf_cache_path = Path(environment["hf_hub_cache"]) if environment.values.get("hf_hub_cache") else None
+        protected_roots = [
+            Path(environment.values[key]) for key in ("reference_env_root", "bundle_root")
+            if environment.values.get(key)
+        ]
+        bundle_protected_roots = (
+            [Path(environment.values["reference_env_root"])]
+            if environment.values.get("reference_env_root")
+            else []
+        )
+        standalone_failed_bdirs: list[str] = []
+        standalone_failed_owned: dict[str, list[str]] = {}
+        standalone_failed_repos: list[str] = []
+        if category in _EVICTABLE_FAILURE_CATEGORIES:
+            rec_failed_at = record["failed_at"]
+            bdir = _bundle_dir_rel(model)
+            bundle_evictable = (
+                bundle_built if bundle_policy == "delete_built_unless_error" else bundle_touched
+            )
+            if bdir and bundle_evictable:
+                standalone_failed_bdirs.append(bdir)
+                if bundle_owned_files is not None:
+                    standalone_failed_owned[bdir] = list(bundle_owned_files)
+                if bundle_root_path is not None and manage_bundle_ledger:
+                    retention.record_failed_bundle(
+                        bundle_root_path,
+                        bdir,
+                        profile=model["model"],
+                        now=rec_failed_at,
+                        owned_files=bundle_owned_files,
+                        artifact_fingerprint=post_build_fp if post_build_heavy else None,
+                        built=bundle_built,
+                    )
+            if touched_checkpoints and record.get("build_phase") != "family_dso_build":
+                for repo in sorted(touched_checkpoints):
+                    standalone_failed_repos.append(repo)
+                    if hf_cache_path is not None and manage_hf_ledger:
+                        retention.record_failed_checkpoint(
+                            hf_cache_path,
+                            repo,
+                            profile=model["model"],
+                            now=rec_failed_at,
+                            artifact_fingerprint=checkpoint_fps.get(repo),
+                        )
+        if (bundle_root_path is not None
+                and (limits["failed_bundle_budget_bytes"] is not None
+                     or limits["failed_bundle_ttl_seconds"] is not None)
+                and (standalone_failed_bdirs
+                     or retention.has_failed_ledger_entries(bundle_root_path, retention.FAILED_BUNDLES_LEDGER))):
+            pruned_bundles = retention.prune_failed_bundles(
+                bundle_root_path,
+                standalone_failed_bdirs,
+                budget_bytes=limits["failed_bundle_budget_bytes"],
+                ttl_seconds=limits["failed_bundle_ttl_seconds"],
+                protected_roots=bundle_protected_roots,
+                owned_files=standalone_failed_owned or None,
+                built_only=(bundle_policy == "delete_built_unless_error"),
+            )
+            if pruned_bundles["evicted"] or pruned_bundles["protected_skipped"]:
+                cleanup.setdefault("failed_retention", {})["bundles"] = pruned_bundles
+                record.setdefault("failed_retention", {})["bundles"] = pruned_bundles
+        if (hf_policy == "delete_unused" and hf_cache_path is not None
+                and (limits["failed_hf_budget_bytes"] is not None
+                     or limits["failed_hf_ttl_seconds"] is not None)
+                and (standalone_failed_repos
+                     or retention.has_failed_ledger_entries(hf_cache_path, retention.FAILED_CHECKPOINTS_LEDGER))):
+            pruned_hf = retention.prune_failed_checkpoints(
+                hf_cache_path,
+                standalone_failed_repos,
+                budget_bytes=limits["failed_hf_budget_bytes"],
+                ttl_seconds=limits["failed_hf_ttl_seconds"],
+                protected_roots=protected_roots,
+            )
+            if pruned_hf["evicted"] or pruned_hf["protected_skipped"]:
+                cleanup.setdefault("failed_retention", {})["checkpoints"] = pruned_hf
+                record.setdefault("failed_retention", {})["checkpoints"] = pruned_hf
     if "bundle_deleted" in record:
         cleanup["bundle"] = record["bundle_deleted"]
     (out / "retention.json").write_text(json.dumps(cleanup, indent=2))
@@ -297,16 +758,39 @@ def shard(models: Sequence[Mapping[str, Any]], index: int, count: int) -> list[M
 
 def _finished(out: Path, key: str | None = None) -> str | None:
     """Category of a final result in ``out`` (a verdict or a failed build) produced under ``key``, else None."""
-    if key is not None and (not (out / RUN_KEY).is_file() or (out / RUN_KEY).read_text().strip() != key):
-        return None
+    if key is not None:
+        run_key_path = out / RUN_KEY
+        try:
+            if not run_key_path.is_file() or run_key_path.read_text().strip() != key:
+                return None
+        except OSError:
+            return None
     report, build = out / "report.json", out / "build.json"
     if report.is_file():
-        return json.loads(report.read_text()).get("verdict", {}).get("category")
-    if build.is_file() and json.loads(build.read_text()).get("status") == "failed":
-        return "build-failed"
+        try:
+            data = json.loads(report.read_text())
+        except (OSError, ValueError):
+            return None
+        if isinstance(data, Mapping):
+            verdict = data.get("verdict")
+            if isinstance(verdict, Mapping) and isinstance(verdict.get("category"), str):
+                return verdict["category"]
+        return None
+    if build.is_file():
+        try:
+            data = json.loads(build.read_text())
+        except (OSError, ValueError):
+            return None
+        if isinstance(data, Mapping) and data.get("status") == "failed":
+            return "build-failed"
     error = out / "error.json"
-    if error.is_file() and json.loads(error.read_text()).get("category") == "environment-blocked":
-        return "environment-blocked"
+    if error.is_file():
+        try:
+            data = json.loads(error.read_text())
+        except (OSError, ValueError):
+            return None
+        if isinstance(data, Mapping) and data.get("category") == "environment-blocked":
+            return "environment-blocked"
     return None
 
 
@@ -314,56 +798,401 @@ def run_all(environment: Environment, models: Sequence[dict[str, Any]], out_root
             rerun: bool = False, prefetch_next: bool = True, keep_order: bool = False) -> list[dict[str, Any]]:
     """Each profile in turn (grouped by checkpoint, or in the given order with ``keep_order``: an assignment's);
     campaign.jsonl records the host, start time, and outcome of each."""
-    _, hf_policy = retention.policies(environment)
+    bundle_policy, hf_policy = retention.policies(environment)
+    limits = retention.failed_limits(environment)
+    manage_bundle_ledger = (
+        bundle_policy != "retain"
+        or limits["failed_bundle_budget_bytes"] is not None
+        or limits["failed_bundle_ttl_seconds"] is not None
+    )
+    manage_hf_ledger = (
+        hf_policy != "retain"
+        or limits["failed_hf_budget_bytes"] is not None
+        or limits["failed_hf_ttl_seconds"] is not None
+    )
+    protected_roots = [
+        Path(environment.values[key]) for key in ("reference_env_root", "bundle_root")
+        if environment.values.get(key)
+    ]
+    bundle_protected_roots = [
+        Path(environment.values["reference_env_root"])
+    ] if environment.values.get("reference_env_root") else []
+    bundle_root_path = Path(environment["bundle_root"]) if environment.values.get("bundle_root") else None
+    hf_cache_path = Path(environment["hf_hub_cache"]) if environment.values.get("hf_hub_cache") else None
     ordered = list(models) if keep_order else order(models)
     remaining = collections.Counter(repo for model in ordered for repo in checkpoints(model))
     failed_checkpoints: set[str] = set()
+    failed_checkpoint_profiles: dict[str, set[str]] = {}
+    failed_checkpoint_fingerprints: dict[str, dict[str, Any]] = {}
+    failed_bundle_dirs: set[str] = set()
+    failed_bundle_profiles: dict[str, set[str]] = {}
+    failed_bundle_owned_files: dict[str, set[str]] = {}
+    failed_bundle_fingerprints: dict[str, dict[str, Any]] = {}
     out_root.mkdir(parents=True, exist_ok=True)
     records = []
-    with ThreadPoolExecutor(max_workers=1) as downloads, open(out_root / "campaign.jsonl", "a") as log:
-        for index, model in enumerate(ordered):
-            profile, out = model["model"], out_root / model["model"]
-            if prefetch_next and index + 1 < len(ordered):
-                following = ordered[index + 1]
-                try:
-                    gold_metrics.preflight_code_sandbox(following, environment.values, out_root / following["model"])
-                except gold_metrics.SandboxUnavailable:
-                    # Note (Jiaxin Deng): run_one records the blocked profile without speculative weight downloads.
-                    pass
+    downloads = ThreadPoolExecutor(max_workers=1)
+    downloads_aborted = False
+    try:
+        with open(out_root / "campaign.jsonl", "a") as log:
+            for index, model in enumerate(ordered):
+                profile, out = model["model"], out_root / model["model"]
+                if prefetch_next and index + 1 < len(ordered):
+                    following = ordered[index + 1]
+                    try:
+                        gold_metrics.preflight_code_sandbox(following, environment.values, out_root / following["model"])
+                    except gold_metrics.SandboxUnavailable:
+                        # Note (Jiaxin Deng): run_one records the blocked profile without speculative weight downloads.
+                        pass
+                    else:
+                        if not any(_probe_capacity(environment, following)) and not _missing_family_dsos(environment, following):
+                            downloads.submit(prefetch, environment, following)
+                started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                finished = None
+                if out.is_dir():
+                    key = None
+                    try:
+                        gold_metrics.preflight_code_sandbox(model, environment.values, out)
+                    except gold_metrics.SandboxUnavailable as error:
+                        key = _sandbox_run_key(environment, model, out, str(error))
+                    else:
+                        limit, probe_error = _probe_capacity(environment, model)
+                        if not probe_error:  # a failed probe leaves the profile unfinished: run_one records it
+                            missing_dsos = _missing_family_dsos(environment, model) if not limit else []
+                            key = (
+                                _sandbox_run_key(environment, model, out, limit, "device_capacity") if limit
+                                else _dso_run_key(environment, model, missing_dsos) if missing_dsos
+                                else run_key(environment, model)
+                            )
+                    finished = _finished(out, key) if key else None
+                if finished and not rerun:
+                    record = {"profile": profile, "status": "skipped", "category": finished}
                 else:
-                    if not any(_probe_capacity(environment, following)):  # blocked or unknown: no download
-                        downloads.submit(prefetch, environment, following)
-            started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            finished = None
-            if out.is_dir():
-                key = None
-                try:
-                    gold_metrics.preflight_code_sandbox(model, environment.values, out)
-                except gold_metrics.SandboxUnavailable as error:
-                    key = _sandbox_run_key(environment, model, out, str(error))
+                    set_aside(out)
+                    in_run_all_token = _IN_RUN_ALL.set(True)
+                    try:
+                        record = run_one(environment, model, out)
+                    finally:
+                        _IN_RUN_ALL.reset(in_run_all_token)
+                category = record["category"]
+                bdir = _bundle_dir_rel(model)
+                if record.get("status") == "skipped":
+                    if category in _EVICTABLE_FAILURE_CATEGORIES:
+                        ev = _finished_failure_evidence(out, category)
+                        ev_failed_at = ev.get("failed_at")
+                        ev_cp_fps = ev.get("checkpoint_fingerprints") or {}
+                        ev_touched_repos = ev.get("touched_checkpoints")
+                        if ev["owns_checkpoint"]:
+                            repos_to_check = (
+                                [r for r in ev_touched_repos if r in checkpoints(model)]
+                                if isinstance(ev_touched_repos, list)
+                                else list(checkpoints(model))
+                            )
+                            for repo in repos_to_check:
+                                ev_cp_fp = ev_cp_fps.get(repo) if isinstance(ev_cp_fps, Mapping) else None
+                                cp_matches_disk = True
+                                if hf_cache_path is not None:
+                                    if ev_cp_fp is not None:
+                                        cp_matches_disk = retention.checkpoint_fingerprint_matches(
+                                            hf_cache_path, repo, ev_cp_fp
+                                        )
+                                    elif ev_failed_at is not None:
+                                        repo_dir = hf_cache_path / ("models--" + repo.replace("/", "--"))
+                                        if repo_dir.is_dir() and not repo_dir.is_symlink():
+                                            _, latest_mtime = retention._dir_size_and_mtime(repo_dir)
+                                            if latest_mtime > float(ev_failed_at):
+                                                cp_matches_disk = False
+                                        else:
+                                            cp_matches_disk = False
+                                    else:
+                                        cp_matches_disk = False
+                                if not cp_matches_disk:
+                                    continue
+                                failed_checkpoints.add(repo)
+                                failed_checkpoint_profiles.setdefault(repo, set()).add(profile)
+                                if ev_cp_fp is not None:
+                                    failed_checkpoint_fingerprints[repo] = dict(ev_cp_fp)
+                                elif hf_cache_path is not None:
+                                    cur_cp_fp = retention.checkpoint_artifact_fingerprint(hf_cache_path, repo)
+                                    if cur_cp_fp is not None:
+                                        failed_checkpoint_fingerprints[repo] = cur_cp_fp
+                                if hf_cache_path is not None and manage_hf_ledger:
+                                    retention.record_failed_checkpoint(
+                                        hf_cache_path,
+                                        repo,
+                                        profile=profile,
+                                        now=ev_failed_at,
+                                        artifact_fingerprint=ev_cp_fp,
+                                        preserve_existing=True,
+                                    )
+                        ev_bundle_built = ev.get("bundle_built")
+                        ev_bundle_touched = ev.get("bundle_touched")
+                        bundle_evictable = (
+                            (ev_bundle_built is True if ev_bundle_built is not None else ev_bundle_touched is True)
+                            if bundle_policy == "delete_built_unless_error"
+                            else ev_bundle_touched is not False
+                        )
+                        if bdir and bundle_evictable:
+                            ev_owned = ev.get("bundle_owned_files")
+                            ev_fp = ev.get("bundle_artifact_fingerprint")
+                            matches_disk = True
+                            if bundle_root_path is not None:
+                                resolved_bdir = bundle_root_path / bdir
+                                if ev_fp is not None:
+                                    matches_disk = retention.bundle_fingerprint_matches(
+                                        resolved_bdir, ev_fp, owned_files=ev_owned
+                                    )
+                                elif ev_failed_at is not None:
+                                    if resolved_bdir.is_dir() and not resolved_bdir.is_symlink():
+                                        _, latest_mtime = retention._dir_size_and_mtime(resolved_bdir)
+                                        if latest_mtime > float(ev_failed_at):
+                                            matches_disk = False
+                                    else:
+                                        matches_disk = False
+                                else:
+                                    matches_disk = False
+                            if matches_disk:
+                                failed_bundle_dirs.add(bdir)
+                                failed_bundle_profiles.setdefault(bdir, set()).add(profile)
+                                if ev_owned is not None:
+                                    failed_bundle_owned_files.setdefault(bdir, set()).update(ev_owned)
+                                if ev_fp is not None:
+                                    failed_bundle_fingerprints[bdir] = dict(ev_fp)
+                                elif bundle_root_path is not None:
+                                    cur_bfp = retention.bundle_artifact_fingerprint(bundle_root_path / bdir)
+                                    if cur_bfp["heavy"]:
+                                        failed_bundle_fingerprints[bdir] = cur_bfp
+                                if bundle_root_path is not None and manage_bundle_ledger:
+                                    retention.record_failed_bundle(
+                                        bundle_root_path,
+                                        bdir,
+                                        profile=profile,
+                                        now=ev_failed_at,
+                                        owned_files=ev_owned,
+                                        artifact_fingerprint=ev_fp,
+                                        built=ev_bundle_built if ev_bundle_built is not None else None,
+                                        preserve_existing=True,
+                                    )
+                    elif category != "environment-blocked":
+                        # A resumed passing run may have crashed after writing report.json and before
+                        # clearing the failure ledger; reconcile both memory and ledgers on resume,
+                        # but never let an older skipped pass erase a newer failure for the same profile.
+                        pass_mtime = _finished_result_mtime(out)
+                        if bdir:
+                            cleared_b = True
+                            if bundle_root_path is not None:
+                                if pass_mtime is None:
+                                    cleared_b = False
+                                else:
+                                    cleared_b = retention.clear_failed_bundle(
+                                        bundle_root_path, bdir, profile=profile, cleared_at=pass_mtime
+                                    )
+                            if cleared_b:
+                                remaining_b = failed_bundle_profiles.get(bdir)
+                                if remaining_b is not None:
+                                    remaining_b.discard(profile)
+                                    if not remaining_b:
+                                        failed_bundle_profiles.pop(bdir, None)
+                                        failed_bundle_owned_files.pop(bdir, None)
+                                        failed_bundle_fingerprints.pop(bdir, None)
+                                        failed_bundle_dirs.discard(bdir)
+                        for repo in checkpoints(model):
+                            cleared_c = True
+                            if hf_cache_path is not None:
+                                if pass_mtime is None:
+                                    cleared_c = False
+                                else:
+                                    cleared_c = retention.clear_failed_checkpoint(
+                                        hf_cache_path, repo, profile=profile, cleared_at=pass_mtime
+                                    )
+                            if cleared_c:
+                                remaining_c = failed_checkpoint_profiles.get(repo)
+                                if remaining_c is not None:
+                                    remaining_c.discard(profile)
+                                    if not remaining_c:
+                                        failed_checkpoint_profiles.pop(repo, None)
+                                        failed_checkpoint_fingerprints.pop(repo, None)
+                                        failed_checkpoints.discard(repo)
                 else:
-                    limit, probe_error = _probe_capacity(environment, model)
-                    if not probe_error:  # a failed probe leaves the profile unfinished: run_one records it
-                        key = (_sandbox_run_key(environment, model, out, limit, "device_capacity") if limit
-                               else run_key(environment, model))
-                finished = _finished(out, key) if key else None
-            if finished and not rerun:
-                record = {"profile": profile, "status": "skipped", "category": finished}
-            else:
-                set_aside(out)
-                record = run_one(environment, model, out)
-            if record["category"] in (*HARNESS_FAILURES, "smoke-fail"):
-                failed_checkpoints.update(checkpoints(model))
-            for repo in sorted(checkpoints(model)):
-                remaining[repo] -= 1
-                if remaining[repo] == 0 and hf_policy == "delete_unused" and repo not in failed_checkpoints:
-                    record.setdefault("checkpoints_deleted", []).append(
-                        retention.delete_checkpoint(Path(environment["hf_hub_cache"]), repo))
-            record = {**record, "host": socket.gethostname(), "position": index + 1, "started_at": started_at}
-            log.write(json.dumps(record) + "\n")
-            log.flush()
-            print(json.dumps(record), flush=True)
-            records.append(record)
+                    if category in _EVICTABLE_FAILURE_CATEGORIES:
+                        rec_failed_at = record.get("failed_at")
+                        rec_cp_fps = record.get("checkpoint_fingerprints") or {}
+                        rec_touched_repos = record.get("touched_checkpoints")
+                        checkpoint_evictable = (
+                            record.get("checkpoint_touched") is not False
+                            and record.get("build_phase") != "family_dso_build"
+                        )
+                        if checkpoint_evictable:
+                            repos_to_record = (
+                                [r for r in rec_touched_repos if r in checkpoints(model)]
+                                if isinstance(rec_touched_repos, list)
+                                else list(checkpoints(model))
+                            )
+                            for repo in repos_to_record:
+                                failed_checkpoints.add(repo)
+                                failed_checkpoint_profiles.setdefault(repo, set()).add(profile)
+                                rec_repo_fp = rec_cp_fps.get(repo) if isinstance(rec_cp_fps, Mapping) else None
+                                if isinstance(rec_repo_fp, Mapping):
+                                    failed_checkpoint_fingerprints[repo] = dict(rec_repo_fp)
+                                elif hf_cache_path is not None:
+                                    cur_cp_fp = retention.checkpoint_artifact_fingerprint(hf_cache_path, repo)
+                                    if cur_cp_fp is not None:
+                                        failed_checkpoint_fingerprints[repo] = cur_cp_fp
+                                if hf_cache_path is not None and manage_hf_ledger:
+                                    retention.record_failed_checkpoint(
+                                        hf_cache_path,
+                                        repo,
+                                        profile=profile,
+                                        now=rec_failed_at,
+                                        artifact_fingerprint=rec_repo_fp,
+                                    )
+                        bundle_evictable = (
+                            (record.get("bundle_built") is True if "bundle_built" in record
+                             else record.get("bundle_touched") is True)
+                            if bundle_policy == "delete_built_unless_error"
+                            else record.get("bundle_touched") is not False
+                        )
+                        if bdir and bundle_evictable:
+                            rec_owned = record.get("bundle_owned_files")
+                            rec_fp = record.get("bundle_artifact_fingerprint")
+                            failed_bundle_dirs.add(bdir)
+                            failed_bundle_profiles.setdefault(bdir, set()).add(profile)
+                            if isinstance(rec_owned, list):
+                                failed_bundle_owned_files.setdefault(bdir, set()).update(rec_owned)
+                            if isinstance(rec_fp, Mapping):
+                                failed_bundle_fingerprints[bdir] = dict(rec_fp)
+                            elif bundle_root_path is not None:
+                                cur_bfp = retention.bundle_artifact_fingerprint(bundle_root_path / bdir)
+                                if cur_bfp["heavy"]:
+                                    failed_bundle_fingerprints[bdir] = cur_bfp
+                            if bundle_root_path is not None and manage_bundle_ledger:
+                                retention.record_failed_bundle(
+                                    bundle_root_path,
+                                    bdir,
+                                    profile=profile,
+                                    now=rec_failed_at,
+                                    owned_files=rec_owned if isinstance(rec_owned, list) else None,
+                                    artifact_fingerprint=rec_fp if isinstance(rec_fp, Mapping) else None,
+                                    built=bool(record.get("bundle_built")),
+                                )
+                    elif category != "environment-blocked":
+                        if bdir:
+                            if record.get("bundle_built") is True:
+                                failed_bundle_profiles.pop(bdir, None)
+                                failed_bundle_owned_files.pop(bdir, None)
+                                failed_bundle_fingerprints.pop(bdir, None)
+                                failed_bundle_dirs.discard(bdir)
+                                if bundle_root_path is not None:
+                                    retention.clear_failed_bundle(bundle_root_path, bdir)
+                            else:
+                                remaining_b = failed_bundle_profiles.get(bdir)
+                                if remaining_b is not None:
+                                    remaining_b.discard(profile)
+                                    if not remaining_b:
+                                        failed_bundle_profiles.pop(bdir, None)
+                                        failed_bundle_owned_files.pop(bdir, None)
+                                        failed_bundle_fingerprints.pop(bdir, None)
+                                        failed_bundle_dirs.discard(bdir)
+                                if bundle_root_path is not None:
+                                    retention.clear_failed_bundle(bundle_root_path, bdir, profile=profile)
+                        for repo in checkpoints(model):
+                            remaining_c = failed_checkpoint_profiles.get(repo)
+                            if remaining_c is not None:
+                                remaining_c.discard(profile)
+                                if not remaining_c:
+                                    failed_checkpoint_profiles.pop(repo, None)
+                                    failed_checkpoint_fingerprints.pop(repo, None)
+                                    failed_checkpoints.discard(repo)
+                            if hf_cache_path is not None:
+                                retention.clear_failed_checkpoint(hf_cache_path, repo, profile=profile)
+                # Drop any in-memory failed bundle/checkpoint entries whose on-disk artifact has been
+                # replaced or updated by a subsequent profile so stale in-memory sets never bypass identity checks.
+                if bundle_root_path is not None:
+                    for stale_bdir in list(failed_bundle_dirs):
+                        fp = failed_bundle_fingerprints.get(stale_bdir)
+                        if fp is not None and not retention.bundle_fingerprint_matches(
+                            bundle_root_path / stale_bdir,
+                            fp,
+                            owned_files=sorted(failed_bundle_owned_files[stale_bdir])
+                            if stale_bdir in failed_bundle_owned_files else None,
+                        ):
+                            failed_bundle_dirs.discard(stale_bdir)
+                            failed_bundle_profiles.pop(stale_bdir, None)
+                            failed_bundle_owned_files.pop(stale_bdir, None)
+                            failed_bundle_fingerprints.pop(stale_bdir, None)
+                if hf_cache_path is not None:
+                    for stale_repo in list(failed_checkpoints):
+                        fp = failed_checkpoint_fingerprints.get(stale_repo)
+                        if fp is not None and not retention.checkpoint_fingerprint_matches(
+                            hf_cache_path, stale_repo, fp
+                        ):
+                            failed_checkpoints.discard(stale_repo)
+                            failed_checkpoint_profiles.pop(stale_repo, None)
+                            failed_checkpoint_fingerprints.pop(stale_repo, None)
+                for repo in sorted(checkpoints(model)):
+                    remaining[repo] -= 1
+                    if (remaining[repo] == 0 and hf_policy == "delete_unused"
+                            and repo not in failed_checkpoints
+                            and not (hf_cache_path is not None and retention.is_failed_checkpoint(hf_cache_path, repo))
+                            and category not in _EVICTABLE_FAILURE_CATEGORIES
+                            and category != "environment-blocked"):
+                        receipt = (
+                            retention.delete_checkpoint(
+                                Path(environment["hf_hub_cache"]), repo, protected_roots=protected_roots
+                            )
+                            if protected_roots
+                            else retention.delete_checkpoint(Path(environment["hf_hub_cache"]), repo)
+                        )
+                        record.setdefault("checkpoints_deleted", []).append(receipt)
+                active_bundle_dirs = [
+                    later_bdir for later in ordered[index + 1:]
+                    if (later_bdir := _bundle_dir_rel(later))
+                ]
+                active_repos = [repo for repo, count in remaining.items() if count > 0]
+                if (bundle_root_path is not None
+                        and (limits["failed_bundle_budget_bytes"] is not None
+                             or limits["failed_bundle_ttl_seconds"] is not None)
+                        and (failed_bundle_dirs
+                             or retention.has_failed_ledger_entries(bundle_root_path, retention.FAILED_BUNDLES_LEDGER))):
+                    pruned_bundles = retention.prune_failed_bundles(
+                        bundle_root_path,
+                        sorted(failed_bundle_dirs),
+                        budget_bytes=limits["failed_bundle_budget_bytes"],
+                        ttl_seconds=limits["failed_bundle_ttl_seconds"],
+                        protected_roots=bundle_protected_roots,
+                        active_bundles=active_bundle_dirs,
+                        owned_files={k: sorted(v) for k, v in failed_bundle_owned_files.items()},
+                        built_only=(bundle_policy == "delete_built_unless_error"),
+                    )
+                    if pruned_bundles["evicted"] or pruned_bundles["protected_skipped"]:
+                        record.setdefault("failed_retention", {})["bundles"] = pruned_bundles
+                if (hf_policy == "delete_unused" and hf_cache_path is not None
+                        and (limits["failed_hf_budget_bytes"] is not None
+                             or limits["failed_hf_ttl_seconds"] is not None)
+                        and (failed_checkpoints
+                             or retention.has_failed_ledger_entries(hf_cache_path, retention.FAILED_CHECKPOINTS_LEDGER))):
+                    pruned_hf = retention.prune_failed_checkpoints(
+                        hf_cache_path,
+                        sorted(failed_checkpoints),
+                        budget_bytes=limits["failed_hf_budget_bytes"],
+                        ttl_seconds=limits["failed_hf_ttl_seconds"],
+                        protected_roots=protected_roots,
+                        active_repos=active_repos,
+                    )
+                    if pruned_hf["evicted"] or pruned_hf["protected_skipped"]:
+                        record.setdefault("failed_retention", {})["checkpoints"] = pruned_hf
+                record = {**record, "host": socket.gethostname(), "position": index + 1, "started_at": started_at}
+                log.write(json.dumps(record) + "\n")
+                log.flush()
+                print(json.dumps(record), flush=True)
+                records.append(record)
+    except BaseException:
+        downloads_aborted = True
+        bundles.abort_prefetch()
+        downloads.shutdown(wait=False, cancel_futures=True)
+        raise
+    finally:
+        if not downloads_aborted:
+            downloads.shutdown(wait=True)
     return records
 
 
@@ -423,24 +1252,33 @@ def _row(directory: Path) -> dict[str, Any] | None:
             continue
         value = normalized_report(json.loads(path.read_text())) if name == "report.json" else json.loads(path.read_text())
         if name == "report.json":
-            return {"task": value.get("task"), "category": value["verdict"]["category"],
-                    "precision": _precision(value, directory),
-                    "directory": str(directory), "repro": value.get("repro"), "service_metrics": value.get("service_metrics"),
-                    "aiperf_metrics": value.get("aiperf_metrics", []),
-                    "performance_source": value.get("performance_source"),
-                    "time": float(value.get("started") or path.stat().st_mtime),
-                    "accuracy": value.get("accuracy", []), "perf": value.get("performance", []),
-                    "backend": (value.get("reference") or {}).get("backend", ""),
-                    "notes": "; ".join([*([f"coverage: {value['coverage']}"] if value.get("coverage") else []),
-                                        *(f"{key}: {text[:100]}" for key, text in value.get("errors", {}).items())])}
+            failure_phase = value.get("failure_phase") or _classify_report_failure_phase(value)
+            row = {"task": value.get("task"), "category": value["verdict"]["category"],
+                   "precision": _precision(value, directory),
+                   "directory": str(directory), "repro": value.get("repro"), "service_metrics": value.get("service_metrics"),
+                   "aiperf_metrics": value.get("aiperf_metrics", []),
+                   "performance_source": value.get("performance_source"),
+                   "time": float(value.get("started") or path.stat().st_mtime),
+                   "accuracy": value.get("accuracy", []), "perf": value.get("performance", []),
+                   "backend": (value.get("reference") or {}).get("backend", ""),
+                   "notes": "; ".join([*([f"coverage: {value['coverage']}"] if value.get("coverage") else []),
+                                       *(f"{key}: {text[:100]}" for key, text in value.get("errors", {}).items())])}
+            if failure_phase:
+                row["failure_phase"] = failure_phase
+            return row
         if name == "build.json" and value.get("status") != "failed":
             continue
         category = ("build-failed" if name == "build.json" else
                     "environment-blocked" if value.get("category") == "environment-blocked" else "error")
-        return {"task": value.get("task"), "category": category,
-                "directory": str(directory), "repro": value.get("repro"),
-                "time": path.stat().st_mtime,
-                "accuracy": [], "perf": [], "backend": "", "notes": value.get("reason", "")}
+        row = {"task": value.get("task"), "category": category,
+               "directory": str(directory), "repro": value.get("repro"),
+               "time": path.stat().st_mtime,
+               "accuracy": [], "perf": [], "backend": "", "notes": value.get("reason", "")}
+        if category == "build-failed" and value.get("build_phase"):
+            row["build_phase"] = value["build_phase"]
+        elif value.get("failure_phase"):
+            row["failure_phase"] = value["failure_phase"]
+        return row
     return None
 
 
@@ -599,9 +1437,9 @@ def signal_reason(profile: str, row: Mapping[str, Any]) -> str:
 
 
 def run_context(roots: Sequence[Path]) -> str:
-    """Which run the roots hold: each root's host, the assignment and campaign inputs it ran under (``plan.json``),
-    and when its first and last results started. The campaign inputs' digest covers the part hosts must share, so
-    hosts that may merge show the same one (each host's own runtime build and dependency set are informational)."""
+    """Which run the roots hold: each host's assignment and campaign inputs (``plan.json``), and when its first
+    and last results started. Dynamic-queue fragment roots sharing a host, assignment, and campaign-inputs digest
+    are collapsed into one summary entry per host instead of repeating one entry per fragment."""
     import datetime
     import hashlib
 
@@ -610,18 +1448,52 @@ def run_context(roots: Sequence[Path]) -> str:
     def day(stamp: float) -> str:
         return datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-    parts = []
+    entries: list[dict[str, Any]] = []
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
     for root in roots:
         plan = json.loads((root / PLAN).read_text()) if (root / PLAN).is_file() else {}
         times = [row["time"] for row in (_row(path) for path in root.iterdir() if path.is_dir()) if row]
         inputs = plan.get("inputs")
         digest = (hashlib.sha256(json.dumps(required_inputs(inputs), sort_keys=True).encode()).hexdigest()[:12]
                   if inputs else "")
-        parts.append(f"{root.name}: host {plan.get('host') or '-'}"
-                     + (f", assignment {str(plan['assignment'])[:12]}" if plan.get("assignment") else "")
-                     + (f", fragment {plan['fragment']}" if plan.get("fragment") else "")
-                     + (f", campaign inputs {digest}" if digest else "")
-                     + (f", {day(min(times))} to {day(max(times))}" if times else ""))
+        host = str(plan.get("host") or "-")
+        assignment = str(plan["assignment"])[:12] if plan.get("assignment") else ""
+        fragment = str(plan.get("fragment") or "")
+        if fragment:
+            key = (host, assignment, digest)
+            bucket = grouped.get(key)
+            if bucket is None:
+                bucket = {"kind": "fragments", "host": host, "assignment": assignment, "digest": digest,
+                          "roots": [root.name], "fragments": [fragment], "times": list(times)}
+                grouped[key] = bucket
+                entries.append(bucket)
+            else:
+                bucket["roots"].append(root.name)
+                bucket["fragments"].append(fragment)
+                bucket["times"].extend(times)
+        else:
+            entries.append({"kind": "single", "root": root.name, "host": host, "assignment": assignment,
+                            "digest": digest, "times": list(times)})
+
+    parts = []
+    for item in entries:
+        times = item["times"]
+        if item["kind"] == "fragments" and len(item["fragments"]) > 1:
+            parts.append(f"host {item['host']} ({len(item['fragments'])} fragments)"
+                         + (f", assignment {item['assignment']}" if item["assignment"] else "")
+                         + (f", campaign inputs {item['digest']}" if item["digest"] else "")
+                         + (f", {day(min(times))} to {day(max(times))}" if times else ""))
+        elif item["kind"] == "fragments":
+            parts.append(f"{item['roots'][0]}: host {item['host']}"
+                         + (f", assignment {item['assignment']}" if item["assignment"] else "")
+                         + f", fragment {item['fragments'][0]}"
+                         + (f", campaign inputs {item['digest']}" if item["digest"] else "")
+                         + (f", {day(min(times))} to {day(max(times))}" if times else ""))
+        else:
+            parts.append(f"{item['root']}: host {item['host']}"
+                         + (f", assignment {item['assignment']}" if item["assignment"] else "")
+                         + (f", campaign inputs {item['digest']}" if item["digest"] else "")
+                         + (f", {day(min(times))} to {day(max(times))}" if times else ""))
     return " · ".join(parts)
 
 

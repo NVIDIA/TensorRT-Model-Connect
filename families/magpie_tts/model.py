@@ -1643,6 +1643,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one MagpieTTS audio-generation bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Magpie TTS does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("magpie_tts does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("magpie_tts does not support dynamic_kv_cache")
 
@@ -1661,8 +1663,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "audio_generation":
-        raise ValueError("magpie_tts supports only task=audio_generation")
+    if request.task not in {"text_to_speech", "streaming_text_to_speech", "audio_generation"}:
+        raise ValueError(f"unsupported Magpie TTS task: {request.task}")
     quantized = request.quantization not in {None, "none"}
     if quantized and request.precision != "fp16":
         raise ValueError("MagpieTTS quantization requires precision=fp16")

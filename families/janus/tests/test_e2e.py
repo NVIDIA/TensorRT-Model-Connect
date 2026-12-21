@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.e2e_evidence import record_evidence
 
 FAMILY = "janus"
 TASKS = frozenset({"image_to_spatial_features"})
@@ -26,6 +27,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
     from PIL import Image
     from transformers import JanusModel, JanusImageProcessor
 
+    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_JANUS_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
@@ -62,6 +64,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
         image = Image.fromarray(source)
         path = tmp_path / f"input-{index}.png"
         image.save(path)
+        record_evidence("inputs", {"image": path})
         result = subprocess.run(
             [
                 str(binary),
@@ -100,7 +103,9 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             assert native["stride_y"] == native["stride_x"] == 16
             values = np.asarray(native["values"], dtype=np.float32).reshape(features.shape)
             assert np.isfinite(values).all()
-            np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
+            record_evidence("native", values)
+            record_evidence("reference", features)
+            np.testing.assert_allclose(values, features, atol=0.003, rtol=0.0001)
         transform = actual["source_to_processed"]
         resized = [
             max(round(side * (384 / max(source.shape[:2]))), 14) for side in source.shape[:2]

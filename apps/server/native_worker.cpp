@@ -177,6 +177,22 @@ Config parse_sdk_config(const Json& request, const std::vector<ConfigField>& fie
     return result;
 }
 
+// A fixed profile can reject a mismatched file header before allocating RGB storage.
+// Read the model's declaration once. Request options cannot relax this check.
+int fixed_image_dimension(const std::vector<ConfigField>& fields, std::string_view name) {
+    for (const auto& field : fields) {
+        if (field.name != name)
+            continue;
+        if (field.kind != ConfigKind::I64 || !field.default_value)
+            throw std::invalid_argument("fixed image dimensions require integer defaults");
+        const auto value = field.default_value->get<std::int64_t>();
+        if (value < 1 || value > std::numeric_limits<int>::max())
+            throw std::invalid_argument("fixed image dimension is outside the supported range");
+        return static_cast<int>(value);
+    }
+    return 0;
+}
+
 std::int64_t default_token_limit(const std::vector<ConfigField>& fields) {
     for (const auto& field : fields) {
         if (field.name == "max_new_tokens" && field.kind == ConfigKind::I64 &&
@@ -952,8 +968,12 @@ int run_model_worker(const Model& model, std::istream& input, std::ostream& outp
     if (primary == ImagesTextToText::kTask || primary == IVisionLanguageGeneration::kTask) {
         const auto task = model.task<ImagesTextToText>();
         const auto fields = task.config_fields();
+        const auto height = fixed_image_dimension(fields, "fixed_image_height");
+        const auto width = fixed_image_dimension(fields, "fixed_image_width");
+        if ((height == 0) != (width == 0))
+            throw std::invalid_argument("fixed image dimensions require both height and width");
         return run_vision_protocol(
-            default_token_limit(fields), 0, 0,
+            default_token_limit(fields), height, width,
             [&](const std::string& prompt, const cli::io::LoadedImage& image, const Json& request) {
                 const auto config = parse_sdk_config(request, fields);
                 const auto input = ImagesTextToTextRequest::from_parts(

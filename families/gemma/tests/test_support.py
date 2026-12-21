@@ -12,7 +12,8 @@ def test_the_gate_matches_what_support_claims() -> None:
     for model_type in LEGACY_TEXT_MODEL_TYPES | {"gemma4_text", "gemma4_unified_text"}:
         support = describe(ModelMetadata(config={"model_type": model_type}, model_index={}))
         assert support is not None
-        assert support.default_task == "text_generation"
+        assert support.default_task == "text_continuation"
+        assert "text_generation" in support.tasks
     for model_type in ("gemma4", "gemma4_unified"):
         for media, expected in (({}, "text_continuation"),
                                 ({"vision_config": {}}, "images_text_to_text"),

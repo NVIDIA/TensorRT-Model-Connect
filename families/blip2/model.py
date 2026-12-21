@@ -29,6 +29,8 @@ def build(request, writer):
         raise NotImplementedError(
             "BLIP-2 supports one fp32 image/question at its native image resolution"
         )
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("blip2 does not support max_prefill_tokens")
     from transformers import AutoConfig, AutoProcessor
     from safetensors import safe_open
 

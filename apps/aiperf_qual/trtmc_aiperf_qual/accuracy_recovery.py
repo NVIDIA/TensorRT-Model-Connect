@@ -70,7 +70,7 @@ async def regrade(run: AiperfRun, problems: list[dict]) -> list[dict]:
     corrected = []
     try:
         for record in run.accuracy_records():
-            identity = record.get("conversation_id")
+            identity = execution.normalize_sample_id(record.get("conversation_id"))
             if identity not in indices:
                 raise ValueError(f"accuracy conversation {identity!r} is absent from saved inputs")
             if "model_output" not in record:
@@ -91,16 +91,9 @@ async def regrade(run: AiperfRun, problems: list[dict]) -> list[dict]:
 
 def batches(out: Path) -> list[dict]:
     path = out / "execution.jsonl"
-    values, superseded = [], set()
-    for line in path.read_text().split("\n") if path.is_file() else []:
-        if not line.strip():
-            continue
-        item = json.loads(line)
-        if item.get("event") == "supersede_failed_attempt":
-            superseded.update(item["batch_ids"])
-        elif "records" in item:
-            values.append(item)
-    return [item for item in values if not item.get("superseded") and item["batch_id"] not in superseded]
+    if not path.is_file():
+        return []
+    return [item for item in execution.read_batches(path) if not item.get("superseded")]
 
 
 def aligned_batches(recorded: list[dict], out: Path | None = None) -> list[dict]:
@@ -113,21 +106,56 @@ def aligned_batches(recorded: list[dict], out: Path | None = None) -> list[dict]
         roots = {row["output_ref"]["aiperf_run"] for row in batch["records"]}
         if len(roots) != 1:
             raise ValueError("execution batch contains multiple run directories")
-        run = AiperfRun(resolve_path(out, next(iter(roots))) if out is not None else Path(next(iter(roots))), batch["aiperf_exit"], [])
-        raw = run.raw_records()
+        run_dir = resolve_path(out, next(iter(roots))) if out is not None else Path(next(iter(roots)))
+        run = AiperfRun(run_dir, batch["aiperf_exit"], [])
+        raw: list[dict] | None = None
+        raw_by_file: dict[str, list[dict]] = {}
         indices = run.conversation_indices()
         units = {str(row["sample_id"]): row["unit_id"] for row in batch["records"]}
         rows = []
         for row in batch["records"]:
-            source = raw[row["output_ref"]["record_index"]]
+            ref = row["output_ref"]
+            if ref.get("source_file") and ref.get("source_record_index") is not None:
+                sf = str(ref["source_file"])
+                if sf not in raw_by_file:
+                    run_root = run_dir.resolve()
+                    src_path = (run_root / sf).resolve()
+                    if not src_path.is_relative_to(run_root):
+                        raise ValueError("saved source_file escapes run directory")
+                    errs = "replace" if batch["aiperf_exit"] != 0 else "strict"
+                    loaded = []
+                    with open(src_path, "rb") as fh:
+                        for raw_line in fh:
+                            stripped = raw_line.strip()
+                            if not stripped:
+                                continue
+                            try:
+                                item = json.loads(stripped.decode("utf-8", errors=errs))
+                            except ValueError:
+                                if batch["aiperf_exit"] != 0:
+                                    continue
+                                raise
+                            if isinstance(item, dict) and (item.get("metadata") or {}).get("benchmark_phase") == "profiling":
+                                loaded.append(item)
+                    raw_by_file[sf] = loaded
+                source = raw_by_file[sf][int(ref["source_record_index"])]
+            else:
+                if raw is None:
+                    raw = run.raw_records()
+                source = raw[ref["record_index"]]
             payload = source.get("payload") or {}
-            request_sha = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            request_sha = execution._canonical_json_sha256(payload)
             if row["request_sha"] != request_sha:
                 raise ValueError("execution row does not match its saved raw request")
-            identity = source["metadata"].get("conversation_id")
+            raw_conv = source["metadata"].get("conversation_id")
+            identity = execution.normalize_sample_id(raw_conv)
             if identity not in indices:
                 raise ValueError(f"execution conversation {identity!r} is absent from saved inputs")
-            unit = row["unit_id"] if str(row["sample_id"]) == identity else units.get(str(indices[identity]))
+            unit = (
+                row["unit_id"]
+                if (str(row["sample_id"]) == str(identity) or (raw_conv is not None and str(row["sample_id"]) == str(raw_conv)))
+                else units.get(str(indices[identity]))
+            )
             if unit is None:
                 raise ValueError("original evaluation unit is missing from the saved execution batch")
             rows.append({**row, "sample_id": identity, "unit_id": unit})
@@ -196,6 +224,6 @@ def recover(out: Path, model: dict, report: dict, archive: SelectionArchive) -> 
     result["accuracy_alignment"] = {"version": ALIGNMENT, "suites": sorted(updates), "runs": evidence,
                                      "original_responses_reused": True}
     aligned_path = out / "execution.aligned.jsonl"
-    aligned_path.write_text("".join(json.dumps(batch, ensure_ascii=False) + "\n" for batch in aligned))
+    execution.write_batches_snapshot(aligned_path, aligned, ensure_ascii=False)
     result["execution"] = {**report.get("execution", {}), "records": recorded_path(out, aligned_path), "alignment": ALIGNMENT}
     return result

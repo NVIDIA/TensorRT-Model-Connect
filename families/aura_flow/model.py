@@ -56,6 +56,8 @@ def build(request, writer):
 
     if request.dynamic_kv_cache:
         raise NotImplementedError("aura_flow does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("aura_flow does not support max_prefill_tokens")
     checkpoint = load_checkpoint(request.model_dir)
     scale = checkpoint.decoder.spatial_scale
     patch_stride = scale * checkpoint.denoiser.patch_size

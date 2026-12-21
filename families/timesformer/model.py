@@ -174,6 +174,8 @@ def build(request, writer):
         raise ValueError("timesformer requires video_classification, FP32 and backend=trt")
     if request.dynamic_kv_cache is not False:
         raise NotImplementedError("timesformer does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("timesformer does not support max_prefill_tokens")
     for name, value, allowed in (
         ("max_batch_size", request.max_batch_size, (1,)),
         ("tensor_parallel_size", request.tensor_parallel_size, (1,)),
