@@ -610,7 +610,14 @@ def test_causal_mask_and_kv_cache_match_fp32_every_row_and_reject_shifts():
         assert torch.isfinite(actual_row).all(), f"healthy row {row_idx} is non-finite"
         assert torch.isfinite(ref_row).all(), f"reference row {row_idx} is non-finite"
         row_err = (actual_row - ref_row).abs().max().item()
-        assert row_err < 2e-2, f"healthy causal mask row {row_idx} diff too large: {row_err}"
+        # The output is BF16, and two correct BF16 GEMMs may round products at different points.
+        # Allow 3 BF16 ulps of the row magnitude (8 mantissa bits), never less than 2e-2.
+        row_mag = ref_row.abs().max().item()
+        bf16_ulp = 2.0 ** (math.floor(math.log2(row_mag)) - 7) if row_mag > 0 else 0.0
+        row_tol = max(2e-2, 3.0 * bf16_ulp)
+        assert row_err < row_tol, (
+            f"healthy causal mask row {row_idx} diff too large: {row_err} (limit {row_tol})"
+        )
 
     minus_one = run_engine(-1)
     assert not torch.isfinite(minus_one[0]).all(), "shift=-1 row 0 should mask all keys"
