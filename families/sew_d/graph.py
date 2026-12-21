@@ -56,9 +56,12 @@ def _matmul(net, left, right, *, transpose=False):
     return net.add_matrix_multiply(left, trt.MatrixOperation.NONE, right, operation).get_output(0)
 
 
-def _linear(net, tensor, weights, name):
-    weight = _like(net, weights[name + ".weight"], tensor)
-    product = _matmul(net, tensor, weight, transpose=True)
+def _linear(net, tensor, weights, name, quant=None, short=None):
+    if quant is not None and quant.should_quantize(short):
+        product = quant.matmul(net, tensor, weights[name + ".weight"], short)
+    else:
+        weight = _like(net, weights[name + ".weight"], tensor)
+        product = _matmul(net, tensor, weight, transpose=True)
     return _sum(net, product, _like(net, weights[name + ".bias"][None, :], tensor))
 
 
@@ -175,9 +178,9 @@ def _index_windows(net, rows, max_samples):
     return result
 
 
-def _attention(net, hidden, relative, indices, weights, stem):
-    def projection(value, name):
-        projected = _linear(net, value, weights, stem + name + "_proj")
+def _attention(net, hidden, relative, indices, weights, stem, quant, layer):
+    def projection(value, name, short=None):
+        projected = _linear(net, value, weights, stem + name + "_proj", quant, short)
         return _reshape(net, projected, (-1, c.HEADS, c.WIDTH // c.HEADS), after=(1, 0, 2))
 
     def gather(scores, index):
@@ -186,9 +189,9 @@ def _attention(net, hidden, relative, indices, weights, stem):
         return layer.get_output(0)
 
     scale = (3 * (c.WIDTH // c.HEADS)) ** -0.5
-    query = projection(hidden, "query")
-    key = projection(hidden, "key")
-    value = projection(hidden, "value")
+    query = projection(hidden, "query", f"layer.{layer}.q")
+    key = projection(hidden, "key", f"layer.{layer}.k")
+    value = projection(hidden, "value", f"layer.{layer}.v")
     # The relative embeddings are a constant: these projections fold at build time.
     position_key = projection(relative, "key")
     position_query = projection(relative, "query")
@@ -204,15 +207,19 @@ def _attention(net, hidden, relative, indices, weights, stem):
     return _reshape(net, context, (-1, c.WIDTH), before=(1, 0, 2))
 
 
-def _encoder(net, hidden, weights, eps, max_samples):
+def _encoder(net, hidden, weights, eps, max_samples, quant):
     indices = _index_windows(net, hidden, max_samples)
     relative = _constant(net, weights[c.ENCODER + "rel_embeddings.weight"])
     relative = _norm(net, relative, weights, c.ENCODER + "LayerNorm", eps, 1, 1)
     relative = _cast(net, relative, hidden.dtype)
     for index in range(c.LAYERS):
         stem = f"{c.ENCODER}layer.{index}."
-        attended = _attention(net, hidden, relative, indices, weights, stem + "attention.self.")
-        attended = _linear(net, attended, weights, stem + "attention.output.dense")
+        attended = _attention(
+            net, hidden, relative, indices, weights, stem + "attention.self.", quant, index
+        )
+        attended = _linear(
+            net, attended, weights, stem + "attention.output.dense", quant, f"layer.{index}.o"
+        )
         hidden = _norm(
             net,
             _sum(net, hidden, attended),
@@ -222,8 +229,11 @@ def _encoder(net, hidden, weights, eps, max_samples):
             1,
             1,
         )
-        inner = _gelu(net, _linear(net, hidden, weights, stem + "intermediate.dense"))
-        update = _linear(net, inner, weights, stem + "output.dense")
+        inner = _gelu(
+            net,
+            _linear(net, hidden, weights, stem + "intermediate.dense", quant, f"layer.{index}.fc1"),
+        )
+        update = _linear(net, inner, weights, stem + "output.dense", quant, f"layer.{index}.fc2")
         hidden = _norm(
             net, _sum(net, hidden, update), weights, stem + "output.LayerNorm", eps, 1, 1
         )
@@ -241,7 +251,7 @@ def _upsample(net, hidden, projected, weights):
     return _linear(net, pad.get_output(0), weights, "lm_head")
 
 
-def build_engine(weights, eps, feature_eps, max_samples, *, verbose, precision="fp16"):
+def build_engine(weights, eps, feature_eps, max_samples, *, verbose, precision="fp16", quant=None):
     if precision not in _TYPES:
         raise NotImplementedError(f"SEW-D builds fp16 or fp32, not {precision}")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -251,11 +261,15 @@ def build_engine(weights, eps, feature_eps, max_samples, *, verbose, precision="
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 8 << 30)
+    if quant is not None:
+        quant.configure(options)
 
     audio = network.add_input("audio", trt.float32, (1, 1, 1, -1))
     compute = _cast(network, audio, _TYPES[precision])
     projected = _features(network, compute, weights, feature_eps)
-    hidden = _encoder(network, _squeeze(network, projected, weights), weights, eps, max_samples)
+    hidden = _encoder(
+        network, _squeeze(network, projected, weights), weights, eps, max_samples, quant
+    )
     output = _cast(network, _upsample(network, hidden, projected, weights), trt.float32)
     output.name = "logits"
     network.mark_output(output)

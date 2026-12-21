@@ -41,8 +41,12 @@ def build(request, writer):
     precision = str(request.precision).lower()
     if precision not in ("fp16", "fp32"):
         raise ValueError("SEW-D builds fp16 or fp32")
-    if request.quantization not in (None, "none"):
-        raise ValueError("SEW-D builds unquantized")
+    quantization = None if request.quantization in (None, "none") else str(request.quantization)
+    if quantization not in (None, "fp8"):
+        raise NotImplementedError(f"SEW-D supports quantization fp8 or none, not {quantization}")
+    if quantization is not None and precision != "fp16":
+        # FP8 is measured and tested on the fp16 graph only (see the README).
+        raise NotImplementedError("SEW-D quantization=fp8 builds on the fp16 graph")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -72,12 +76,25 @@ def build(request, writer):
         )
 
     directory = Path(request.model_dir)
+    if quantization is not None:
+        from . import quantization as quantization_module
+
+        quantization_module.refuse_quantized_checkpoint(directory)
     eps, feature_eps, normalize, tokens, blank = config.resolve(directory)
     weights = _load_weights(directory)
+    quant = None
+    if quantization is not None:
+        quant = quantization_module.quant_context(weights, quantization)
     from .graph import build_engine
 
     plan = build_engine(
-        weights, eps, feature_eps, max_samples, verbose=request.verbose, precision=precision
+        weights,
+        eps,
+        feature_eps,
+        max_samples,
+        verbose=request.verbose,
+        precision=precision,
+        quant=quant,
     )
     writer.set_header(family="sew_d", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
