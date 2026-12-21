@@ -1,0 +1,19 @@
+{
+  "name": "s2t-small-librispeech-asr-fp8",
+  "hf_id": "facebook/s2t-small-librispeech-asr",
+  "hf_revision": "256e91a603c013ae09aa1e4c09cfc3f8acdf8d19",
+  "bundle": "s2t-small-librispeech-asr-fp8.bundle",
+  "family": "speech_to_text",
+  "task": "speech_transcription",
+  "precision": "fp32",
+  "quantization": "fp8",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "s2t-small-librispeech-asr-fp8",
+      "premerge": true,
+      "test_input_audio": "data/librispeech-test-clean-6930-75918-0003.wav",
+      "max_teacher_forced_kl": 0.005
+    }
+  ]
+}
