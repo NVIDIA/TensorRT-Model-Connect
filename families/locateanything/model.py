@@ -355,6 +355,21 @@ def _native_tokenizer(model_dir: Path):
     return tokenizer.backend_tokenizer
 
 
+def _sequence_length(task: str, requested: int | None, maximum: int, vl, tokenizer) -> int:
+    default = 256 if task == "text_continuation" else 384
+    length = min(maximum, default) if requested is None else int(requested)
+    if not 1 <= length <= maximum:
+        raise ValueError("LocateAnything sequence length must fit the checkpoint context")
+    if task == "images_text_to_text":
+        prefix = vl["vl_prompt_template"].format(
+            image_pads=vl["image_token_str"] * vl["num_image_pad_tokens"], prompt=""
+        )
+        ids = tokenizer.encode(prefix).ids
+        if ids.count(vl["image_token_id"]) != vl["num_image_pad_tokens"] or len(ids) >= length:
+            raise ValueError("LocateAnything context must fit the framed image and a generated token")
+    return length
+
+
 def _tokenizer_runtime_contract(tokenizer) -> dict[str, object]:
     """Resolve this family's exact native-tokenizer framing."""
 
@@ -408,8 +423,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "vision_language_generation":
-        raise ValueError("locateanything supports only task=vision_language_generation")
+    if request.task not in {"images_text_to_text", "text_continuation", "vision_language_generation"}:
+        raise ValueError(f"unsupported LocateAnything task: {request.task}")
     if request.quantization not in {None, "none", "fp8"}:
         raise NotImplementedError(
             f"LocateAnything does not support quantization={request.quantization!r}"
@@ -425,9 +440,14 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if str(config.model_type).lower() != "locateanything":
         raise ValueError(f"LocateAnything does not support model_type={config.model_type!r}")
     precision = str(request.precision).lower()
-    max_length = int(request.max_sequence_length or min(config.max_position_embeddings, 256))
     config.raw["_model_dir"] = str(model_dir)
     model = _LocateAnythingModel()
+    vl = model.get_vl_config(config)
+    if not vl:
+        raise ValueError("LocateAnything requires the checkpoint vision configuration")
+    max_length = _sequence_length(
+        request.task, request.max_sequence_length, config.max_position_embeddings, vl, tokenizer
+    )
     quant_ctx = calibrate_locateanything(model_dir, graph_ops, "fp8", config) if quantized else None
     weights = model.load_weights(str(model_dir), config, quant_ctx=quant_ctx)
     config.raw["_decoder_engine_role"] = "prefill"
@@ -456,7 +476,6 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     )
     if vision is None:
         raise RuntimeError("LocateAnything vision build returned no engine")
-    vl = model.get_vl_config(config) or {}
     runtime = {
         "tensor_parallel_size": 1,
         "num_layers": config.num_hidden_layers,

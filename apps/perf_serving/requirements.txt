@@ -6,10 +6,17 @@ accelerate>=1.1.0
 # The generic reference adapters load timm/ classifiers with timm and image pipelines with Diffusers, pinned as
 # the families pin them: both versions are part of the platform fingerprint (trtmc_perf_serving.platform).
 diffusers==0.39.0
+# Common non-conflicting tokenizer/audio/model runtime packages needed by generic HF references;
+# conflicting or native-extension dependencies (detectron2, mamba-ssm, flash-attn) stay in per-family ref-envs.
+einops
 fastapi
+librosa
 numpy
 pillow
+protobuf
 python-multipart
+sentencepiece
 soundfile
+tiktoken
 timm==1.0.28
 uvicorn

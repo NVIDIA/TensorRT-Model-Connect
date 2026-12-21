@@ -9,7 +9,7 @@ Choose the smallest current ownership boundary that matches the change.
 | --- | --- |
 | Add support for a checkpoint family | [Add a Model Family](add-model-family.md): add one complete `families/<family>/` vertical slice. |
 | Add behavior to an existing family | Edit that family's `model.py`, `runtime/`, and family-owned tests. There is no separate runtime-strategy registry. |
-| Add a stable user-visible task | Extend `core/runtime/include/trtmc/task.h` only when no existing Task interface can express it, then implement it inside the owning family. |
+| Find or implement a Task | Check [Task interfaces](../api/task-interfaces.md) and the required request and result types. The family owns the implementation. |
 | Add a family-only build option | Keep it inside that family when it can be derived from checkpoint identity, task, or existing request fields. |
 | Add a truly model-agnostic build/load option | Follow [Configuration Boundaries](add-config-schema.md) and change the narrow shared request or Task contract with broad tests. |
 | Add complete-network platform offload | Follow [Platform-Specific Runtime](add-optimized-runtime.md); keep model policy in the family and avoid a central provider/fallback system. |

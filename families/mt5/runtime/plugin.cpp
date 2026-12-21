@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <cuda_runtime_api.h>
 #include <limits>
@@ -62,6 +63,9 @@ struct MT5RuntimeConfig {
     std::string tensor_parallel_mode;
     std::string decoder_engine_layout;
 };
+
+// Raw byte admission is separate from the token limit because normalization can discard input.
+constexpr std::uint64_t kSourceBytesPerEncoderPosition = 64;
 
 constexpr std::array<std::string_view, 20> kRuntimeFields = {
     "vocab_size",
@@ -177,11 +181,12 @@ class MT5Pipeline final : public internal::IModel, public internal::IConditional
                 int32_t max_enc_seq_len, int32_t vocab_size, int32_t decoder_start_token_id,
                 int32_t eos_token_id, cudaStream_t stream, std::shared_ptr<ITokenizer> tokenizer,
                 std::string model_id_str)
-        : encoder_(std::move(encoder)), decoder_(std::move(decoder)), cache_(std::move(cache)),
-          hidden_size_(hidden_size), num_decoder_layers_(num_decoder_layers),
-          max_enc_seq_len_(max_enc_seq_len), vocab_size_(vocab_size),
-          decoder_start_token_id_(decoder_start_token_id), eos_token_id_(eos_token_id),
-          stream_(stream), tokenizer_(std::move(tokenizer)), model_id_(std::move(model_id_str)) {
+        : default_max_new_tokens_(std::min(128, cache->max_length())), encoder_(std::move(encoder)),
+          decoder_(std::move(decoder)), cache_(std::move(cache)), hidden_size_(hidden_size),
+          num_decoder_layers_(num_decoder_layers), max_enc_seq_len_(max_enc_seq_len),
+          vocab_size_(vocab_size), decoder_start_token_id_(decoder_start_token_id),
+          eos_token_id_(eos_token_id), stream_(stream), tokenizer_(std::move(tokenizer)),
+          model_id_(std::move(model_id_str)) {
         // Allocate cross-attention device buffers (one per decoder layer)
         cross_kv_bytes_ = static_cast<size_t>(max_enc_seq_len_) *
                           static_cast<size_t>(hidden_size_) * sizeof(float);
@@ -196,17 +201,18 @@ class MT5Pipeline final : public internal::IModel, public internal::IConditional
     TextResult run(const internal::ConditionalTextGenerationRequest& request,
                    internal::ConfigView config) override {
         internal::validate_config(fields_, config);
+        if (internal::config_get<bool>(config, fields_, "use_chat_template").value())
+            throw internal::ConfigError("mt5 does not support chat templates");
         if (internal::config_get<std::int64_t>(config, fields_, "top_k") != 1 ||
             internal::config_get<double>(config, fields_, "temperature") != 1.0 ||
             internal::config_get<double>(config, fields_, "top_p") != 1.0 ||
             internal::config_get<double>(config, fields_, "min_p") != 0.0)
             throw internal::ConfigError("mt5 supports greedy generation only");
-        const auto default_limit = std::min(128, cache_->max_length());
-        const auto limit = internal::config_get<std::int64_t>(config, fields_, "max_new_tokens")
-                               .value_or(default_limit);
+        const auto limit =
+            internal::config_get<std::int64_t>(config, fields_, "max_new_tokens").value();
         if (limit < std::numeric_limits<std::int32_t>::min() || limit > cache_->max_length())
             throw internal::ConfigError("mt5 output length exceeds decoder cache capacity");
-        const auto max_new = limit > 0 ? static_cast<std::int32_t>(limit) : default_limit;
+        const auto max_new = limit > 0 ? static_cast<std::int32_t>(limit) : default_max_new_tokens_;
         const auto eos = internal::config_get<std::int64_t>(config, fields_, "eos_token_id")
                              .value_or(eos_token_id_);
         if (eos < -1 || eos >= vocab_size_)
@@ -214,6 +220,8 @@ class MT5Pipeline final : public internal::IModel, public internal::IConditional
 
         std::vector<int32_t> input_ids;
         if (const auto* text = std::get_if<std::string_view>(&request.source)) {
+            if (text->size() > kSourceBytesPerEncoderPosition * max_enc_seq_len_)
+                throw internal::ConfigError("mt5 source text exceeds the encoder input byte limit");
             input_ids = tokenizer_->encode(std::string(*text));
         } else {
             const auto ids = std::get<Span<const std::int32_t>>(request.source);
@@ -243,11 +251,14 @@ class MT5Pipeline final : public internal::IModel, public internal::IConditional
     }
 
   private:
-    const internal::ConfigField fields_[6] = {
-        {"max_new_tokens", internal::ConfigKind::I64, std::nullopt,
+    const int32_t default_max_new_tokens_;
+    const internal::ConfigField fields_[7] = {
+        {"max_new_tokens", internal::ConfigKind::I64, std::int64_t{default_max_new_tokens_},
          "Maximum target tokens. Nonpositive selects min(128, decoder cache capacity)."},
         {"eos_token_id", internal::ConfigKind::I64, std::nullopt,
          "Target EOS token. Omitted or -1 selects the bundle EOS."},
+        {"use_chat_template", internal::ConfigKind::Bool, false,
+         "Raw source input requires false."},
         {"top_k", internal::ConfigKind::I64, std::int64_t{1}, "Greedy decoding requires 1."},
         {"temperature", internal::ConfigKind::F64, 1.0, "Greedy decoding requires 1."},
         {"top_p", internal::ConfigKind::F64, 1.0, "Greedy decoding requires 1."},

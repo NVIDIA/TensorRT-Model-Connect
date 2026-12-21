@@ -53,7 +53,7 @@ def build(
     from .support import describe
 
     support = describe(metadata)
-    task = task or ("text_generation" if execution is not None else support.default_task)
+    task = task or ("text_continuation" if execution is not None else support.default_task)
     if task not in support.tasks:
         raise ValueError(f"Gemma checkpoint does not support task={task!r}")
     if precision is None:

@@ -20,12 +20,27 @@ async function getRevision(root) {
   }
 }
 
-async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
-  const {stdout} = await execFile('python3', ['-B', path.join(__dirname, 'contracts.py')], {
-    cwd: root,
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  const contracts = JSON.parse(stdout);
+async function readContracts(root, run = execFile) {
+  const script = 'website/plugins/model-support-inventory/contracts.py';
+  const retry = `Run "python3 -B ${script}" from the repository root for details.`;
+  let stdout;
+  try {
+    ({stdout} = await run('python3', ['-B', script], {cwd: root, maxBuffer: 16 * 1024 * 1024}));
+  } catch ({code, signal}) {
+    if (code === 'ENOENT') {
+      throw new Error('The model support inventory requires Python 3.10 or newer. Add python3 to PATH.');
+    }
+    const status = Number.isInteger(code) ? `exit code ${code}` : signal || code;
+    throw new Error(`Model support inventory failed (${status}). ${retry}`);
+  }
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    throw new Error(`contracts.py returned invalid JSON for the model support inventory. ${retry}`);
+  }
+}
+
+async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands, contracts) {
   const read = (name) => JSON.parse(fs.readFileSync(path.join(root, name), 'utf8'));
   const properties = [
     'task',
@@ -209,7 +224,7 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
       label: definition?.[0] || task.replaceAll('_', ' '),
       category: definition?.[1],
       names: executionNames(task),
-      sdk: sdk && {...sdk, signature: signatures[task]},
+      sdk: sdk && {...sdk, cHeader: sdk.cHeader.split('#')[0], signature: signatures[task]},
       legacy: contracts.legacy[task],
     };
   }
@@ -416,4 +431,4 @@ async function buildCatalog(root, {modelProfiles}, taskInfo, taskCommands) {
   }
   return {previews, revision: await getRevision(root), recipes, families, commands, tasks};
 }
-module.exports = {buildCatalog};
+module.exports = {readContracts, buildCatalog};

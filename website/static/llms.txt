@@ -17,6 +17,7 @@ Repository: https://github.com/NVIDIA/TensorRT-Model-Connect
 - [Case Studies](https://nvidia.github.io/TensorRT-Model-Connect/tutorials/case-studies)
 - [Architecture](https://nvidia.github.io/TensorRT-Model-Connect/architecture/ai-native-horizontal-scaling)
 - [API Reference](https://nvidia.github.io/TensorRT-Model-Connect/api/overview)
+- [Task interfaces and examples](https://nvidia.github.io/TensorRT-Model-Connect/api/task-interfaces)
 - [Developer Guide](https://nvidia.github.io/TensorRT-Model-Connect/developer-guide/overview)
 - [Release and Support](https://nvidia.github.io/TensorRT-Model-Connect/release-support/overview)
 - [AI and Agent Guide](https://nvidia.github.io/TensorRT-Model-Connect/agent-guide)
@@ -29,7 +30,9 @@ Repository: https://github.com/NVIDIA/TensorRT-Model-Connect
 - Native family runtime: families/<family>/runtime/
 - Direct E2E contracts: families/<family>/tests/manifests/*.json
 - Shared Python build contracts: core/builder/tensorrt_model_connect/
-- Public C++ task contracts: core/runtime/include/trtmc/task.h
+- Find shared Task IDs and examples with `python3 -B website/plugins/model-support-inventory/contracts.py --tasks` from the repository root.
+- Families implement Task contracts in core/runtime/include/trtmc/internal/ or the older core/runtime/include/trtmc/task.h.
+- Applications use the C and C++ SDK in core/api/include/trtmc/. Examples live in core/api/tests/ and family tests.
 - Shared bundle/loading mechanics: core/runtime/bundle/ and core/runtime/include/trtmc/runtime/
 - Applications: apps/cli/, apps/benchmark/, and apps/devtoolkit/
 - CLI: trtmc help and website/docs/api/cli-reference.md

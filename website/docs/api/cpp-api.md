@@ -5,6 +5,8 @@ title: C and C++ Task SDK
 The new SDK is experimental until its first stable release is announced.
 It applies to families migrated to the internal semantic Task contracts.
 Adding a shared contract does not advertise it on an unmigrated model.
+Use [Task interfaces](task-interfaces.md) to find family declarations,
+public headers and examples for each shared Task ID.
 
 ## One binary boundary
 
@@ -106,12 +108,22 @@ failure can prevent error-detail allocation. C++ wrappers turn failures into
 host tensors with FP32, INT32 or INT64 elements. Each feature supplies its name,
 shape and byte span. Core checks storage, unique names and overflow; the family
 owns tensor names, axes, valid shapes/values, batching and padding. One `run`
-performs one native scoring operation and returns an owned FP32 matrix indexed
-by input row and candidate, plus its score kind. Core preserves order and padding
-and validates finite scores (probabilities also lie in [0,1]). No sorting or
-candidate selection occurs in the shared contract.
+performs one native scoring operation. The returned `StructuredRankingResult`
+owns one or more named tensors. Iterate over `result.outputs()` to read each
+tensor's name, type, shape, data and byte size. Outputs can have different
+shapes. Each FP32 score tensor has its own score kind. Core checks for finite
+scores and validates probabilities in [0,1]. INT32 and INT64 outputs preserve
+exact values such as indices and layout decisions.
 
-C callers use `trtmc_structured_ranking_api_v1` from `trtmc/ranking.h`.
+C callers use `trtmc_structured_ranking_api_v1::result_view` to obtain a
+`trtmc_structured_ranking_result_view_v1`. Iterate over `outputs[0..output_count)`
+even for models with a single score tensor. The result layout changed in place.
+Rebuild and deploy the runtime, ranking family plugins and callers together.
+The Task version alone cannot distinguish the old and new layouts. If you
+serve rankings through Triton, update its Model Connect backend before
+deployment. The backend must validate each configured output and build the
+response from the matching named tensor in `result_view`.
+
 `configure_cache(bytes, memory_ratio)` and `cache_stats()` expose optional cache
 controls/statistics through the same Task table; unsupported families report
 `supported=0` and reject configuration. Exactly one cap is positive, or both are
@@ -213,6 +225,22 @@ Core checks only that names are present, unique and paired with valid images.
 Which cameras, state size and text the model requires is the family's to validate.
 Session release must not race another call.
 
+## Pretokenized document layout
+
+A model that advertises `document_tokens_to_token_and_pooled_features` v1.0
+accepts token IDs and one normalized page rectangle per token. The box matrix
+has four columns ordered left, top, right, bottom, with all coordinates in
+[0, 1]. Optional attention masks and token-type IDs have the same length as the
+token array. The mask uses 0 and 1. The model family owns vocabulary limits,
+token-type semantics, and any default for omitted arrays.
+
+C11 callers obtain a `trtmc_document_tokens_to_token_and_pooled_features_api_v1`
+table. C++17 callers use `model.task<trtmc::DocumentTokensToTokenAndPooledFeatures>()`.
+The result owns one token-feature row per supplied token, including masked
+tokens, and a separate pooled vector. Both views remain valid until their
+result is released. An application can query the loaded model for this Task
+independently of the image-and-words document feature Task.
+
 ## Versions and extension
 
 Core and Task table versions are negotiated independently. Only v1.0 is
@@ -259,6 +287,16 @@ commands. Do not infer frontend support from the presence of a C table. A
 migration preserves its existing workload and tests; a newly introduced
 application workload is a separate frontend change. See
 [Add a Model Family](../extend/add-model-family.md) for the family-only checklist.
+
+### Monocular relative depth
+
+A bundle that advertises `image_to_relative_depth` v1.0 accepts one contiguous
+RGB image. The public C table `trtmc_image_to_relative_depth_api_v1` and C++
+`model.task<trtmc::ImageToRelativeDepth>()` expose the same operation. The result
+owns a row-major float32 matrix with the original image height and width. Larger scores
+indicate nearer points within that image. Scale and offset are uncalibrated, and
+finite scores may be negative. Keep the result alive while reading the matrix. The `depth` CLI command and benchmark operation
+return the same raster, height and width.
 
 ### Existing object-detection bundles
 
@@ -362,3 +400,16 @@ execution belong to the family.
 The media method takes a mono PCM span and ordered `VideoFrameView` values.
 Callers synchronize the inputs and select the frames. The family defines its
 supported profiles and handles preprocessing, hidden-state alignment, and model execution.
+
+## Audio diffusion generation
+
+`IAudioDiffusionGeneration::generate_audio(prompt, config)` returns `AudioResult`
+with interleaved floating-point PCM samples, sample rate, channel count, and total
+scalar sample count. `AudioDiffusionConfig` carries `num_steps`,
+`duration_seconds`, `guidance_scale`, `seed`, `negative_prompt`, and optional
+`initial_latents`. Zero steps or duration and guidance minus one select family
+defaults. When the family generates the initial latents, seed minus one uses
+fresh entropy and nonnegative values make generation reproducible. Supplied
+initial latents take precedence over the seed and allow identical diffusion
+inputs across implementations. Families validate duration, sampling, and
+latent tensor profiles.

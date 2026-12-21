@@ -137,6 +137,7 @@ module.exports = {
           items: [
             'tutorials/advanced/quantization-and-runtime-knobs',
             'tutorials/advanced/multi-device-inference',
+            'tutorials/advanced/private-model',
             'tutorials/advanced/bring-your-own-kernel',
             'tutorials/advanced/validation-and-benchmarking',
           ],
@@ -150,6 +151,7 @@ module.exports = {
       items: [
         'api/cli-reference',
         'api/python-builder',
+        'api/task-interfaces',
         'api/cpp-api',
         'architecture/bundle-format',
         'features/config-and-backends',

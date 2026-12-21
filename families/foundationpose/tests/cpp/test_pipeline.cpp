@@ -228,12 +228,93 @@ void test_invalid_contracts() {
     check(rejects(value), "FoundationPose rejects non-finite crop features");
 }
 
+void test_semantic_providers_and_sessions() {
+    using namespace trtmc::internal;
+    auto refiner = std::make_unique<FakeModule>(false);
+    auto* engine = refiner.get();
+    trtmc::FoundationPosePipeline pipeline(std::move(refiner), std::make_unique<FakeModule>(true),
+                                           2, 2, 6, 2, 5, 10);
+    const auto tasks = pipeline.task_bindings();
+    check(tasks.size() == 2 && tasks[0].key.id == IPoseHypothesesCropsToRefinedPoses::kTask &&
+              tasks[1].key.id == ICropPoseTracking::kTask,
+          "family binds both typed pose Tasks");
+    auto poses = identity_poses(1);
+    std::vector<float> pixels(24, 0.25F);
+    std::vector<std::vector<float>> observed_poses;
+    std::size_t released = 0;
+    bool invalid_batch = false;
+    const PoseCropProvider crops = [&](const PoseCropRequest& query) {
+        check(query.poses.count == 1 && query.stage == CropStage::Refinement &&
+                  query.iteration == 0,
+              "tracking requests precisely one crop");
+        observed_poses.emplace_back(query.poses.values.begin(), query.poses.values.end());
+        auto lease = std::shared_ptr<void>(&released, [&](void*) { ++released; });
+        return PoseCropBatch{{pixels.data(), pixels.size()},
+                             {pixels.data(), pixels.size()},
+                             1,
+                             2,
+                             invalid_batch ? 1U : 2U,
+                             6,
+                             lease};
+    };
+    PoseHypothesesCropsToRefinedPosesRequest input{{{poses.data(), poses.size()}, 1}, 2.F, crops};
+    const ConfigEntry unscored[] = {{"score_hypotheses", false}};
+    const ConfigEntry no_commit[] = {{"score_hypotheses", false},
+                                     {"update_tracking_state", false},
+                                     {"mesh_diameter_meters", 4.0}};
+    const auto expect_invalid = [](auto call) {
+        try {
+            call();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    invalid_batch = true;
+    check(expect_invalid([&] { (void)pipeline.run(input, unscored); }) &&
+              engine->forward_calls == 0 && released == 1,
+          "malformed storage is released before engine execution");
+    invalid_batch = false;
+    auto local = pipeline.run(input, unscored);
+    auto a = pipeline.create_crop_pose_session({});
+    auto b = pipeline.create_crop_pose_session({});
+    check(expect_invalid([&] { (void)a->track(crops, unscored); }),
+          "stateless inference does not initialize a tracking session");
+    auto initial = a->initialize(input, unscored);
+    check(initial.refined_poses == local.refined_poses && initial.scores.empty(),
+          "tracking initialization and stateless refinement match");
+    poses[3] = 5.F;
+    auto other = b->initialize(input, unscored);
+    invalid_batch = true;
+    check(expect_invalid([&] { (void)a->track(crops, unscored); }),
+          "invalid update fails on the initialized session");
+    invalid_batch = false;
+    auto preview = a->track(crops, no_commit);
+    auto committed = a->track(crops, unscored);
+    check(observed_poses[observed_poses.size() - 2] == initial.refined_poses &&
+              observed_poses.back() == initial.refined_poses &&
+              preview.refined_poses[3] > committed.refined_poses[3],
+          "failed and provisional updates preserve the seed and a diameter override changes the "
+          "result");
+    (void)a->track(crops, unscored);
+    check(committed.refined_poses != initial.refined_poses &&
+              observed_poses.back() == committed.refined_poses,
+          "the next frame must use the full pose from the last committed update");
+    a->reset();
+    check(expect_invalid([&] { (void)a->track(crops, unscored); }),
+          "reset clears the session seed");
+    (void)b->track(crops, unscored);
+    check(observed_poses.back() == other.refined_poses && released == observed_poses.size(),
+          "sessions have independent seeds and all per-call crop leases are released");
+}
+
 } // namespace
 
 int main() {
     test_refinement_scoring_and_chunking();
     test_tracking_and_reset();
     test_invalid_contracts();
+    test_semantic_providers_and_sessions();
     if (failures != 0) {
         std::cerr << failures << " FoundationPose pipeline test(s) failed\n";
         return 1;

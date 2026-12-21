@@ -485,6 +485,10 @@ def _assert_contract(actual, expected, manifest: dict, case: dict, thresholds: d
     del expected
     _read_healthy_wav(Path(actual["audio"]), thresholds)
     transcript = _transcribe_wavs([Path(actual["audio"])], manifest)[0]
+    print(
+        f"bark ASR edit distance {_normalized_edit_distance(transcript, _case_text(case)):.4f}"
+        f" ({transcript!r})"
+    )
     assert _normalized_edit_distance(transcript, _case_text(case)) <= float(
         thresholds.get("contract_asr_ned_threshold", 0.15)
     )

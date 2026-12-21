@@ -147,7 +147,10 @@ def _decoder(g, config, capacity):
         v = g.linear(h, attn + ".v_proj")
         k = _cache(g, k, position, f"k_{layer}", capacity, heads, width)
         v = _cache(g, v, position, f"v_{layer}", capacity, heads, width)
-        scores = g.add(g.mul(g.matmul(q, k), g.scalar(width ** -0.5, 3)), mask)
+        # Scale the query rows, not the scores: with the scale after the product, TensorRT 11.5
+        # fuses each layer into one decode attention kernel that is far slower than this graph.
+        q = g.mul(q, g.scalar(width**-0.5, 3))
+        scores = g.add(g.matmul(q, k), mask)
         context = g.reshape(g.matmul(g.softmax(scores, 2), v, transpose=False),
                             (1, heads * width))
         x = g.add(x, g.linear(context, attn + ".o_proj"))

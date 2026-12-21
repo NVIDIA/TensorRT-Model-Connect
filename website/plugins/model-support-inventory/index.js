@@ -5,7 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const {buildCatalog} = require('./catalog');
+const {readContracts, buildCatalog} = require('./catalog');
 
 const TASKS = {
   audio_codec: ['Audio codec', 'Audio', null, ['encode-audio', 'decode-audio']],
@@ -13,9 +13,11 @@ const TASKS = {
   audio_features: ['Audio frame features', 'Audio', null, 'extract-audio-features'],
   multi_vector_retrieval: ['Multi-vector retrieval', 'Multimodal', 'feature-extraction', 'retrieve-embeddings'],
   video_language_generation: ['Video-language generation', 'Multimodal', 'video-text-to-text', 'describe-video'],
+  audio_diffusion_generation: ['Audio diffusion generation', 'Audio', 'text-to-audio', 'generate-audio-diffusion'],
   audio_generation: ['Text to speech', 'Audio', 'text-to-speech', 'generate-audio'],
   classification: ['Image classification', 'Computer Vision', 'image-classification', 'classify'],
   document_encoding: ['Document encoding', 'Multimodal', null, 'encode-document'],
+  document_tokens_to_token_and_pooled_features: ['Document token and pooled features', 'Multimodal', null, 'encode-document'],
   document_layout: ['Document layout', 'Computer Vision', null, 'layout'],
   embedding: ['Embedding', 'Natural Language Processing', 'feature-extraction', 'embed'],
   encoding: ['Encoding', 'Natural Language Processing', 'feature-extraction', 'encode'],
@@ -24,6 +26,7 @@ const TASKS = {
   audio_video_text_embedding: ['Audio, video, and text embeddings', 'Multimodal', 'feature-extraction', 'embed-av'],
   image_generation: ['Image generation', 'Computer Vision', 'text-to-image', 'generate-image'],
   image_generation_batch: ['Batch image generation', 'Computer Vision', 'text-to-image', 'generate-image-batch'],
+  image_to_relative_depth: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'depth'],
   monocular_depth: ['Depth estimation', 'Computer Vision', 'depth-estimation', 'depth'],
   monocular_geometry: ['Monocular geometry', 'Computer Vision', 'depth-estimation', 'geometry'],
   keypoint_detection: ['Keypoint detection', 'Computer Vision', 'keypoint-detection', 'detect-keypoints'],
@@ -438,9 +441,18 @@ function modelSupportInventoryPlugin(context) {
       const {generate} = require('@docusaurus/utils');
       const root = path.resolve(context.siteDir, '..');
       const inventory = collectModelSupportInventory(root);
-      const catalog = await buildCatalog(root, inventory, TASKS, taskCommands);
+      const contracts = await readContracts(root);
+      const catalog = await buildCatalog(root, inventory, TASKS, taskCommands, contracts);
       // Only recipe routes import the generated catalog. Keep it out of the site-wide bundle.
       await generate(context.generatedFilesDir, 'model-recipes.json', JSON.stringify(catalog));
+      // A Task can exist without a recipe. Use the same declarations agents see offline.
+      const interfaces = contracts.interfaces.map((row) => ({
+        ...row,
+        label: TASKS[row.id]?.[0],
+        topic: TASKS[row.id]?.[2],
+      }));
+      await generate(context.generatedFilesDir, 'task-interfaces.json',
+        JSON.stringify({revision: catalog.revision, interfaces}));
       return inventory;
     },
     contentLoaded({content, actions}) {

@@ -6,5 +6,5 @@ from families.glm4v.support import describe
 
 def test_glm4v_owner():
     family, support = resolve_family(ModelMetadata(config={"model_type": "glm4v"}, model_index={}))
-    assert family == "glm4v" and support.default_task == "vision_language_generation"
+    assert family == "glm4v" and support.default_task == "images_text_to_text"
     assert describe(ModelMetadata(config={"model_type": "glm4v_moe"}, model_index={})) is None

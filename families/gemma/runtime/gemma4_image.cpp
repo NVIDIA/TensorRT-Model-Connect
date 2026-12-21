@@ -245,15 +245,23 @@ std::string gemma4_media_prompt(const internal::ImageAudioTextToTextRequest& inp
     if (!config.use_chat_template || input.messages.empty())
         throw std::invalid_argument(
             "Gemma4 media requires messages and its provider chat template");
+    if (config.system_prompt.size() > kGemmaMaxPromptBytes)
+        throw std::invalid_argument("Gemma4 system prompt exceeds 256 KiB");
+    auto remaining = kGemmaMaxPromptBytes - config.system_prompt.size();
     for (const auto& message : input.messages) {
         role_name(message.role);
         if (message.parts.empty())
             throw std::invalid_argument("Gemma4 media message cannot have empty content");
-        for (const auto& part : message.parts)
-            if (!std::holds_alternative<TextPartView>(part) &&
-                !std::holds_alternative<ImageView>(part) &&
-                !std::holds_alternative<AudioView>(part))
+        for (const auto& part : message.parts) {
+            if (const auto* text = std::get_if<TextPartView>(&part)) {
+                if (text->text.size() > remaining)
+                    throw std::invalid_argument("Gemma4 message text exceeds 256 KiB");
+                remaining -= text->text.size();
+            } else if (!std::holds_alternative<ImageView>(part) &&
+                       !std::holds_alternative<AudioView>(part)) {
                 throw std::invalid_argument("Gemma4 media does not map tool or reasoning parts");
+            }
+        }
     }
     std::size_t first = 0;
     std::string prompt = "<bos>";

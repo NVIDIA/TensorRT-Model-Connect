@@ -1,6 +1,6 @@
 # LocateAnything
 
-This family builds `nvidia/LocateAnything-3B` for `vision_language_generation`
+This family builds `nvidia/LocateAnything-3B` for `images_text_to_text`
 (grounding and pointing: the answer holds box or point coordinate tokens). A
 bundle holds the language-model decoder as two engines (prefill and one-token
 decode, Qwen2.5 decoder that takes the image features as input embeddings), the
@@ -85,3 +85,29 @@ Why it is not shipped:
 
 Revisit NVFP4 for batched decode, with an NVIDIA ModelOpt NVFP4 checkpoint, or
 with a recipe that keeps the KL within about 2x of FP8.
+
+### Task SDK
+
+Image builds default to a 384-token context and check that the tokenizer's
+image prefix fits. Text builds default to 256. Text inputs are limited to
+256 KiB before tokenization and RGB images to 8192 pixels per side.
+
+`images_text_to_text` accepts one user message containing a packed RGB image
+and its text instruction. The native processor accepts UInt8 or normalized
+Float32 RGB, formats the checkpoint's image prefix and runs slow autoregressive
+grounding. The result contains the generated suffix IDs and the model's text,
+including `<ref>`, `<box>` and normalized `<0>` through `<1000>` coordinate
+tokens. The instruction determines whether the coordinates represent a point
+or a box.
+
+The same bundle exposes `text_continuation` for raw UTF-8 or token-ID prefixes.
+A `trtmc run` request with only a prompt uses the text decoder directly. Both
+Tasks retain the native sampling controls and accept the `auto`, `ar`,
+`autoregressive` and `slow` modes. Both Tasks use the built prefill length
+when the token budget is omitted, preserving the server's profile default.
+The legacy image CLI defaults to 128 tokens. To keep that budget after a
+rebuild, pass `--max-new-tokens 128`. Explicit nonpositive budgets select
+128. Decoding stops at EOS or a full KV cache.
+Existing vision-language bundles retain their legacy entry point. A text
+or legacy bundle exposes the image Task only when its framed image prefix
+fits. Rebuild shorter profiles with a 384-token context for grounding.

@@ -295,7 +295,7 @@ tasks:
   document_words_to_token_features:
     absolute: [document_feature_parity]
     performance: {output_grader: parity_vector}
-  document_encoding:
+  document_tokens_to_token_and_pooled_features:
     performance: {output_grader: parity_vector}
   embedding: &embed
     absolute: [sts, retrieval]
@@ -498,6 +498,8 @@ tasks:
   monocular_depth:
     absolute: [depth_parity]
     performance: {output_grader: parity_numeric}
+  image_to_relative_depth:
+    performance: {output_grader: parity_numeric}
   points_to_semantic_segmentation:  # the family's reference prepares the checkpoint (reference.prepare)
     absolute: [s3dis_area5]
     performance: {output_grader: parity_labels}
@@ -524,7 +526,7 @@ tasks:
   images_state_text_to_action_chunk:
     absolute: [action_chunk_parity]
     performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
-  pose_hypothesis_refinement:  # the family prepares its model and crops (reference.prepare, family_inputs)
+  pose_hypotheses_crops_to_refined_poses:  # the family prepares its model and crops (reference.prepare, family_inputs)
     absolute: [pose_parity]
     performance: {output_grader: parity_numeric,
                   output_grader_params: {fields: [refined_hypotheses, refined_poses], min_cosine: 0.999}}
@@ -532,8 +534,7 @@ tasks:
     absolute: [structure_parity]
     performance: {output_grader: parity_numeric,
                   output_grader_params: {fields: [structures, confidence.confidence_score], rtol: 0.2}}
-  stereo_disparity:
-    absolute: [disparity_parity]
+  stereo_images_to_disparity:
     performance: {output_grader: parity_numeric, output_grader_params: {count_rtol: 0.01}}
   monocular_geometry: &geometry
     absolute: [geometry_parity]

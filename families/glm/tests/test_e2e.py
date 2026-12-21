@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -30,7 +31,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY, path
-        assert manifest["task"] == "text_generation", path
+        assert manifest["task"] == "text_continuation", path
         assert isinstance(manifest["precision"], str), path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert isinstance(manifest["tensor_parallel_size"], int), path
@@ -79,8 +80,8 @@ def _required_environment(tp_size: int):
     assert binary_value, "selected E2E requires TRTMC_BINARY"
     assert runtime_value, "selected E2E requires TRTMC_RUNTIME_ROOT"
 
-    binary = Path(binary_value)
-    runtime_root = Path(runtime_value)
+    binary = Path(binary_value).resolve()
+    runtime_root = Path(runtime_value).resolve()
     assert binary.is_file() and os.access(binary, os.X_OK), binary
     assert runtime_root.is_dir(), runtime_root
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file(), runtime_root
@@ -142,7 +143,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
             model_dir=model_dir,
             output_path=bundle,
             family=_FAMILY,
-            task="text_generation",
+            task="text_continuation",
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
@@ -165,7 +166,7 @@ def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
     record_evidence("native", {"stdout": getattr(inspected, "stdout", None), "stderr": getattr(inspected, "stderr", None)})
     payload = json.loads(inspected.stdout)
     assert payload["family"] == _FAMILY
-    assert payload["task"] == "text_generation"
+    assert payload["task"] == "text_continuation"
     if tp_size > 1:
         rank_sections = {
             name
@@ -206,6 +207,72 @@ def _native_arguments(bundle: Path, runtime_root: Path, prompt: str, case: dict)
     return arguments
 
 
+def _launch(command, tp_size: int, tmp_path: Path):
+    env = dict(os.environ)
+    with TemporaryDirectory(prefix="glm-ranks-", dir=tmp_path) as launch:
+        if tp_size > 1:
+            env["TRTMC_NCCL_RENDEZVOUS"] = str(Path(launch) / "nccl.id")
+            prefix = ["mpirun", "--tag-output", "-np", str(tp_size)]
+            for name in ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "TRTMC_NCCL_RENDEZVOUS"):
+                if name in env:
+                    prefix.extend(["-x", name])
+            command = [*prefix, *command]
+        return subprocess.run(
+            command, check=True, capture_output=True, text=True, timeout=600, env=env
+        )
+
+
+def _sdk_helpers(runtime_root: Path):
+    build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    targets = ["test_glm_sdk_c", "test_glm_sdk_cpp"]
+    if (build / "CMakeCache.txt").is_file() and os.access(build, os.W_OK):
+        subprocess.run(
+            ["cmake", "--build", str(build), "--target", *targets], check=True, timeout=600
+        )
+    paths = [build / name for name in targets]
+    for path in paths:
+        assert path.is_file() and os.access(path, os.X_OK), f"missing public client: {path}"
+    return paths
+
+
+def _verify_sdk(helpers, model_dir, bundle, runtime_root, prompt, case, actual, tp_size, tmp_path):
+    from array import array
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_dir, local_files_only=True, trust_remote_code=False
+    )
+    prefix = _render_prompt(tokenizer, prompt, case)["input_ids"][0].tolist()
+    expected = tmp_path / "glm-generated-ids.i32"
+    with expected.open("wb") as handle:
+        array("i", actual["token_ids"]).tofile(handle)
+    fixture = tmp_path / "glm-sdk-request.json"
+    fixture.write_text(
+        json.dumps(
+            dict(
+                prefix_ids=prefix,
+                limit=case["max_new_tokens"],
+                ids=actual["token_ids"],
+                text=actual["text"],
+            )
+        )
+    )
+    for argv in (
+        [
+            helpers[0],
+            bundle,
+            runtime_root,
+            prompt,
+            str(case["max_new_tokens"]),
+            expected,
+            actual["text"],
+        ],
+        [helpers[1], bundle, runtime_root, fixture],
+    ):
+        completed = _launch([str(arg) for arg in argv], tp_size, tmp_path)
+        record_evidence("commands", {"argv": completed.args})
+
+
 def _run_native(
     binary: Path,
     runtime_root: Path,
@@ -216,23 +283,7 @@ def _run_native(
     tmp_path: Path,
 ) -> dict:
     command = [str(binary), *_native_arguments(bundle, runtime_root, prompt, case)]
-    environment = dict(os.environ)
-    if tp_size > 1:
-        environment["TRTMC_NCCL_RENDEZVOUS"] = str(tmp_path / "nccl.rendezvous")
-        prefix = ["mpirun", "--tag-output", "-np", str(tp_size)]
-        for name in ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "TRTMC_NCCL_RENDEZVOUS"):
-            if name in environment:
-                prefix.extend(["-x", name])
-        command = [*prefix, *command]
-
-    completed = subprocess.run(
-        command,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=600,
-        env=environment,
-    )
+    completed = _launch(command, tp_size, tmp_path)
     record_evidence("commands", {"argv": getattr(completed, "args", None)})
     record_evidence("native", {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
     if tp_size == 1:
@@ -485,6 +536,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     record_evidence("inputs", {"manifest": manifest, "case": _CASES[case_name][-1]})
     tp_size = manifest["tensor_parallel_size"]
     binary, runtime_root, torch = _required_environment(tp_size)
+    helpers = _sdk_helpers(runtime_root)
     model_dir = _checkpoint(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
     prompt = _prompt(case)
@@ -506,6 +558,7 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
             tmp_path,
         )
     record_evidence("native", payload)
+    _verify_sdk(helpers, model_dir, bundle, runtime_root, prompt, case, payload, tp_size, tmp_path)
     reruns = int(case.get("determinism_reruns", 0))
     for _ in range(reruns):
         with evidence_stage("native"):

@@ -196,6 +196,27 @@ void image_pixel_limits(const Fixture& fixture) {
 }
 
 void exercise(const Fixture& f) {
+    const auto document = f.root / "document-layout.json";
+    const json page = {{"token_ids", {8, 9}},
+                       {"boxes", {{0, 0, 0, 0}, {0.25, 0, 0.5, 1}}},
+                       {"attention_mask", {1, 0}},
+                       {"token_type_ids", {0, 1}}};
+    std::ofstream(document) << page;
+    const auto doc =
+        f.success("encode-document", trtmc::DocumentTokensToTokenAndPooledFeatures::kTask,
+                  {"--input", document.string()});
+    check(doc.at("tokens") == 2 && doc.at("dim") == 4 &&
+              doc.at("token_features") == json::array({8, 0, 1, 0, 9, 0.25, 0, 1}) &&
+              doc.at("pooled_features") == json::array({1.5, -2}),
+          "document layout keeps both outputs");
+    auto bad_doc = page;
+    bad_doc["token_ids"][0] = 2.5;
+    std::ofstream(document) << bad_doc;
+    check(f.invoke("encode-document", trtmc::DocumentTokensToTokenAndPooledFeatures::kTask,
+                   {"--input", document.string()})
+                  .status != 0,
+          "fractional document token rejected");
+
     using namespace trtmc;
     global_pooled_contracts(f);
     anonymous_classification(f);

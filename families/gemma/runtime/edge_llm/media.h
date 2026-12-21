@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "families/gemma/runtime/chat_templates.h"
 #include "families/gemma/runtime/edge_llm/request.h"
 #include "trtmc/internal/language.h"
 #include "trtmc/internal/model.h"
@@ -56,11 +57,23 @@ inline TextGenerationConfig generation_config(api::ConfigView supplied, bool med
         throw std::invalid_argument("Gemma4 max_new_tokens must be positive");
     config.top_k = integer("top_k", 1);
     config.seed = integer("seed", -1);
-    config.temperature = *api::config_get<double>(supplied, schema, "temperature");
-    config.top_p = *api::config_get<double>(supplied, schema, "top_p");
+    const auto number = [&](const char* name, double upper) {
+        const auto value = *api::config_get<double>(supplied, schema, name);
+        if (!(value >= 0.0 && value <= upper))
+            throw api::ConfigError(std::string("Gemma4 option outside sampling range: ") + name);
+        const auto narrowed = static_cast<float>(value);
+        if (value != 0.0 && narrowed == 0.0F)
+            throw api::ConfigError(std::string("Gemma4 option underflows FP32: ") + name);
+        return narrowed;
+    };
+    config.temperature = number("temperature", std::numeric_limits<float>::max());
+    config.top_p = number("top_p", 1.0);
     config.use_chat_template = *api::config_get<bool>(supplied, schema, "use_chat_template");
     config.enable_thinking = *api::config_get<bool>(supplied, schema, "enable_thinking");
-    config.system_prompt = *api::config_get<std::string_view>(supplied, schema, "system_prompt");
+    const auto system = *api::config_get<std::string_view>(supplied, schema, "system_prompt");
+    if (system.size() > kGemmaMaxPromptBytes)
+        throw api::ConfigError("Gemma4 system prompt exceeds 256 KiB");
+    config.system_prompt = system;
     if (media && !config.use_chat_template)
         throw std::invalid_argument("Gemma4 media requires its provider chat template");
     return config;
@@ -131,6 +144,9 @@ template <class Part>
 edge::LLMGenerationRequest media_request(Span<const api::MediaMessage<Part>> messages,
                                          const TextGenerationConfig& config, int default_length,
                                          bool vision, bool audio) {
+    if (config.system_prompt.size() > kGemmaMaxPromptBytes)
+        throw std::invalid_argument("Gemma4 system prompt exceeds 256 KiB");
+    auto remaining = kGemmaMaxPromptBytes - config.system_prompt.size();
     auto request = make_request("", config, default_length, true);
     auto& item = request.requests.front();
     item.messages.pop_back(); // Keep an explicitly supplied system prompt, not the dummy user.
@@ -147,6 +163,9 @@ edge::LLMGenerationRequest media_request(Span<const api::MediaMessage<Part>> mes
                 [&](const auto& value) {
                     using T = std::decay_t<decltype(value)>;
                     if constexpr (std::is_same_v<T, api::TextPartView>) {
+                        if (value.text.size() > remaining)
+                            throw std::invalid_argument("Gemma4 message text exceeds 256 KiB");
+                        remaining -= value.text.size();
                         message.contents.push_back({"text", std::string(value.text)});
                     } else if constexpr (std::is_same_v<T, api::ImageView>) {
                         if (!vision)

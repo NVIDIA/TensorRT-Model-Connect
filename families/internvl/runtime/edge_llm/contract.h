@@ -57,11 +57,13 @@ inline void validate_generation(const TextGenerationConfig& c) {
             "Requested generation controls are unsupported by InternVL Edge");
 }
 
-/// Enforce prompt and total capacity without allowing Edge to silently clip generation.
-inline void validate_capacity(int prompt_tokens, int input_limit, int capacity,
+// Edge reserves one KV row beyond the committed tokens for plain decoding.
+inline constexpr int kDecodeHeadroom = 1;
+
+inline void validate_capacity(int64_t prompt_tokens, int input_limit, int capacity,
                               std::int64_t generated_tokens) {
     if (prompt_tokens <= 0 || prompt_tokens > input_limit || generated_tokens <= 0 ||
-        generated_tokens > static_cast<std::int64_t>(capacity) - prompt_tokens)
+        generated_tokens > static_cast<std::int64_t>(capacity) - prompt_tokens - kDecodeHeadroom)
         throw internal::ConfigError("InternVL Edge prompt and generation exceed bundle capacity");
 }
 

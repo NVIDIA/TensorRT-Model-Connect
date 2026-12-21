@@ -1,0 +1,97 @@
+[
+  {
+    "model": "nllb-200-distilled-600m",
+    "expected": {
+      "absolute": [
+        {
+          "suite": "flores200-en-fr",
+          "metric": "chrf",
+          "gate": {
+            "margin": 1.0
+          },
+          "suite_definition": {
+            "selection": {
+              "count": 1012
+            },
+            "fields": {
+              "prompt": "source_text"
+            },
+            "request": {
+              "source_language": "eng_Latn",
+              "target_language": "fra_Latn"
+            }
+          }
+        }
+      ],
+      "reference": {
+        "adapter": "families/m2m_100/reference/adapter.py"
+      },
+      "performance": {
+        "suite": {
+          "source": {
+            "profile": "nllb-200-distilled-600m"
+          }
+        },
+        "output_grader": "parity_token_exact",
+        "output_grader_params": {
+          "min_prefix": 8,
+          "accept_equal_text": true
+        }
+      }
+    },
+    "record_example": {
+      "absolute_suite": "flores200-en-fr",
+      "row": {
+        "prompt": "<s>User\nGive the French translation of the sentence: The house is wonderful.</s>\n<s>Assistant",
+        "answer": "La maison est merveilleuse."
+      },
+      "request": {
+        "source_text": "The house is wonderful.",
+        "source_language": "eng_Latn",
+        "target_language": "fra_Latn"
+      },
+      "label": "La maison est merveilleuse."
+    }
+  },
+  {
+    "model": "nllb-200-distilled-600m-fp8",
+    "expected": {
+      "absolute": [
+        {
+          "suite": "flores200-en-fr",
+          "metric": "chrf",
+          "gate": {
+            "margin": 1.0
+          },
+          "suite_definition": {
+            "selection": {
+              "count": 1012
+            },
+            "fields": {
+              "prompt": "source_text"
+            },
+            "request": {
+              "source_language": "eng_Latn",
+              "target_language": "fra_Latn"
+            }
+          }
+        }
+      ],
+      "reference": {
+        "adapter": "families/m2m_100/reference/adapter.py"
+      },
+      "performance": {
+        "suite": {
+          "source": {
+            "profile": "nllb-200-distilled-600m-fp8"
+          }
+        },
+        "output_grader": "parity_token_exact",
+        "output_grader_params": {
+          "min_prefix": 8,
+          "accept_equal_text": true
+        }
+      }
+    }
+  }
+]

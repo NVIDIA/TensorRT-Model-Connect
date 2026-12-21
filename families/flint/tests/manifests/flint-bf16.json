@@ -13,7 +13,7 @@
     {
       "name": "flint-bf16-logits",
       "premerge": true,
-      "prompt": "The capital of France is",
+      "prompt": "The capital of Germany is",
       "max_new_tokens": 4,
       "reference_precision": "bf16"
     }

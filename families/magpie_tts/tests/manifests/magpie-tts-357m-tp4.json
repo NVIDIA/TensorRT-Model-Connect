@@ -21,7 +21,7 @@
   ],
   "bundle": "magpie-tts-357m-tp4.bundle",
   "family": "magpie_tts",
-  "task": "audio_generation",
+  "task": "text_to_speech",
   "testcases": [
     {
       "name": "magpie-tts-357m-tp4",

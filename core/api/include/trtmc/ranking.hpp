@@ -21,11 +21,14 @@ struct RankingFeatureView {
 struct StructuredRankingRequest {
     Span<const RankingFeatureView> features;
 };
-class CandidateScoresResult : public detail::ViewResult<trtmc_candidate_scores_view_v1> {
+using RankingOutputView = trtmc_ranking_output_v1;
+class StructuredRankingResult : public detail::ViewResult<trtmc_structured_ranking_result_view_v1> {
   public:
     using ViewResult::ViewResult;
-    trtmc_f32_matrix_view_v1 scores() const { return view().scores; }
-    std::uint32_t kind() const { return view().kind; }
+    Span<const RankingOutputView> outputs() const {
+        const auto result = view();
+        return {result.outputs, static_cast<std::size_t>(result.output_count)};
+    }
 };
 using RankingCacheStats = trtmc_ranking_cache_stats_v1;
 class StructuredRanking {
@@ -40,8 +43,8 @@ class StructuredRanking {
     std::vector<ConfigField> config_fields() const {
         return detail::config_fields(model_, kTask, kMajor, kMinor);
     }
-    CandidateScoresResult run(const StructuredRankingRequest& input,
-                              const Config& config = {}) const {
+    StructuredRankingResult run(const StructuredRankingRequest& input,
+                                const Config& config = {}) const {
         std::vector<trtmc_ranking_feature_v1> features;
         for (const auto& feature : input.features)
             features.push_back({detail::c_string(feature.name),
@@ -55,7 +58,7 @@ class StructuredRanking {
         const auto status = api_->run(model_->handle, &request, &options, &raw, &error);
         detail::ResultOwner owner(model_, raw);
         detail::check(model_->api, status, error);
-        return CandidateScoresResult(std::move(owner), api_->result_view);
+        return StructuredRankingResult(std::move(owner), api_->result_view);
     }
     RankingCacheStats cache_stats() const {
         RankingCacheStats out{};

@@ -6,6 +6,7 @@
 #include "audio_observation.h"
 #include "cli/io.h"
 #include "config.h"
+#include "document_token_input.h"
 #include "task_runtime.h"
 #include "text_generation_config.h"
 #include "trtmc/action.hpp"
@@ -17,6 +18,7 @@
 #include "trtmc/perception.hpp"
 #include "trtmc/point_cloud.hpp"
 #include "trtmc/ranking.hpp"
+#include "trtmc/runtime/engine_timing.h"
 #include "trtmc/runtime/family_loader.h"
 #include "trtmc/speech.hpp"
 #include "trtmc/structure.hpp"
@@ -131,6 +133,30 @@ double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+// GPU time of the TensorRT engine launches made by one measured call, from the
+// CUDA events the backend records around each launch. Create it just before the
+// call: it drops earlier launches. add_to() runs after the call's clock stops.
+class EngineGpuWindow {
+  public:
+    EngineGpuWindow() { (void)trtmc::take_engine_timing(); }
+
+    void add_to(Json& observation) const {
+        double total_ms = 0.0;
+        std::uint64_t launches = 0;
+        Json by_label = Json::object();
+        for (const auto& timing : trtmc::take_engine_timing()) {
+            total_ms += timing.execute_ms;
+            launches += timing.launches;
+            by_label[timing.label] = timing.execute_ms;
+        }
+        if (launches == 0)
+            return; // No TensorRT engine launch, for example a complete network offload.
+        observation["engine_gpu_ms"] = total_ms;
+        observation["engine_launches"] = launches;
+        observation["engine_gpu_ms_by_label"] = std::move(by_label);
+    }
+};
+
 Timing parse_timing(const Json& value) {
     Timing result;
     result.warmup = value.at("warmup").get<int>();
@@ -211,6 +237,7 @@ Json measure(const Timing& timing, Invoke&& invoke, Observe&& observe) {
     Json summary = Json::object();
     for (int index = 0; index < timing.iterations; ++index) {
         last.reset(); // Previous-result destruction is not part of this call.
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -218,6 +245,7 @@ Json measure(const Timing& timing, Invoke&& invoke, Observe&& observe) {
         Json observation = observe(*last);
         summary = observation;
         observation["runtime_e2e_wall_ms"] = wall_ms;
+        engine_gpu.add_to(observation);
         observations.push_back(std::move(observation));
     }
     return {{"observations", std::move(observations)}, {"output_summary", std::move(summary)}};
@@ -595,6 +623,7 @@ Json run_geometry(trtmc::ITask& task, const Json& request, const Timing& timing)
     Json observations = Json::array();
     for (int index = 0; index < timing.iterations; ++index) {
         last.reset();
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -602,6 +631,7 @@ Json run_geometry(trtmc::ITask& task, const Json& request, const Timing& timing)
         observations.push_back({{"runtime_e2e_wall_ms", wall_ms},
                                 {"geometry_images", 1},
                                 {"geometry_pixels", last->depth.size()}});
+        engine_gpu.add_to(observations.back());
     }
     if (last->height <= 0 || last->width <= 0)
         throw std::runtime_error("monocular geometry returned invalid dimensions");
@@ -762,6 +792,7 @@ Json run_disparity(trtmc::ITask& task, const Json& request, const Timing& timing
     Json observations = Json::array();
     for (int index = 0; index < timing.iterations; ++index) {
         last = {};
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -769,6 +800,7 @@ Json run_disparity(trtmc::ITask& task, const Json& request, const Timing& timing
         observations.push_back({{"runtime_e2e_wall_ms", wall_ms},
                                 {"stereo_pairs", 1},
                                 {"disparity_pixels", last.disparity.size()}});
+        engine_gpu.add_to(observations.back());
     }
     const std::string artifact = request.at("_artifact_path").get<std::string>();
     std::ofstream output(artifact, std::ios::binary);
@@ -2173,6 +2205,34 @@ void check_batch_size(const Json& request, std::size_t count) {
         throw std::invalid_argument("batch_size must equal the actual request count");
 }
 
+Json run_document_layout_tokens(const trtmc::Model& model, const Json& request,
+                                const Timing& timing, const std::string& selected) {
+    const auto task =
+        task_for_operation<trtmc::DocumentTokensToTokenAndPooledFeatures>(model, selected);
+    const auto config =
+        sdk_config(request, task.config_fields(),
+                   {"token_ids", "boxes", "attention_mask", "token_type_ids", "_artifact_prefix"});
+    const auto input = trtmc::app::document_tokens(request);
+    for (int i = 0; i < timing.warmup; ++i)
+        (void)task.run(input.view(), config);
+    std::optional<trtmc::DocumentTokenAndPooledFeaturesResult> last;
+    Json observations = Json::array();
+    for (int i = 0; i < timing.iterations; ++i) {
+        last.reset();
+        const auto started = Clock::now();
+        last.emplace(task.run(input.view(), config));
+        observations.push_back(
+            {{"runtime_e2e_wall_ms", elapsed_ms(started)}, {"encoded_documents", 1}});
+    }
+    const auto rows = last->token_features();
+    return {{"observations", std::move(observations)},
+            {"output_summary",
+             {{"encoded_documents", 1},
+              {"values", json_values(rows.values)},
+              {"pooled_features", json_values(last->pooled_features())},
+              {"shape", {rows.rows, rows.columns}}}}};
+}
+
 Json run_encode_document(const trtmc::Model& model, const Json& request, const Timing& timing,
                          const std::string& task_id) {
     if (task_id != trtmc::DocumentWordsToTokenFeatures::kTask)
@@ -2271,11 +2331,13 @@ Json run_encode_video(const trtmc::Model& model, const Json& request, const Timi
     Json observations = Json::array();
     for (int i = 0; i < timing.iterations; ++i) {
         last.reset();
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
         last.emplace(std::move(result));
         observations.push_back({{"runtime_e2e_wall_ms", wall_ms}, {"encoded_videos", 1}});
+        engine_gpu.add_to(observations.back());
     }
     const auto matrix = last->features();
     return {{"observations", std::move(observations)},
@@ -2508,12 +2570,43 @@ Json run_rank_structured(const trtmc::Model& model, const Json& request, const T
                                  {f.bytes.data(), f.bytes.size()}});
             return task.run({{views.data(), views.size()}}, config);
         },
-        [](const trtmc::CandidateScoresResult& result) {
-            const auto scores = result.scores();
-            return Json{{"ranked_batches", 1},
-                        {"values", json_values(trtmc::Span<const float>{
-                                       scores.data, static_cast<std::size_t>(scores.count)})},
-                        {"shape", {scores.rows, scores.columns}}};
+        [](const trtmc::StructuredRankingResult& result) {
+            const auto outputs = result.outputs();
+            auto tensors = Json::array();
+            for (const auto& output : outputs) {
+                Json tensor{{"name", std::string(trtmc::detail::string_view(output.name))},
+                            {"shape", json_values(output.shape, output.rank)}};
+                const auto values = [&](auto* data) {
+                    return json_values(data, output.byte_size / sizeof(*data));
+                };
+                switch (output.type) {
+                case TRTMC_RANKING_FLOAT32:
+                    tensor["type"] = "float32";
+                    tensor["score_kind"] = output.score_kind;
+                    tensor["values"] = values(static_cast<const float*>(output.data));
+                    break;
+                case TRTMC_RANKING_INT32:
+                    tensor["type"] = "int32";
+                    tensor["values"] = values(static_cast<const std::int32_t*>(output.data));
+                    break;
+                case TRTMC_RANKING_INT64:
+                    tensor["type"] = "int64";
+                    tensor["values"] = values(static_cast<const std::int64_t*>(output.data));
+                    break;
+                default:
+                    throw std::runtime_error("unknown ranking output type");
+                }
+                tensors.push_back(std::move(tensor));
+            }
+            Json summary{{"ranked_batches", 1}};
+            // Both AIPerf vector graders read the full score vector at the top level.
+            // A multi-output result has no implicit choice of score head.
+            if (outputs.size() == 1 && outputs[0].type == TRTMC_RANKING_FLOAT32) {
+                summary["values"] = tensors.front().at("values");
+                summary["shape"] = tensors.front().at("shape");
+            }
+            summary["outputs"] = std::move(tensors);
+            return summary;
         });
 }
 
@@ -3936,6 +4029,45 @@ Json run_generate_image(const trtmc::Model& model, const Json& request, const Ti
         observe_video);
 }
 
+Json run_relative_depth(const trtmc::Model& model, const Json& request, const Timing& timing,
+                        const std::string& task_id) {
+    const auto task = task_for_operation<trtmc::ImageToRelativeDepth>(model, task_id);
+    const auto config = sdk_config(request, task.config_fields(), {"image_path"});
+    const auto path = request.at("image_path").get<std::string>();
+    std::optional<Image> cached;
+    if (!timing.asset_loading_included)
+        cached = read_image(path);
+    auto invoke = [&]() {
+        std::optional<Image> loaded;
+        if (!cached)
+            loaded = read_image(path);
+        return task.run({sdk_image_view(cached ? *cached : *loaded)}, config);
+    };
+    for (int i = 0; i < timing.warmup; ++i)
+        (void)invoke();
+
+    std::optional<trtmc::RelativeDepthResult> last;
+    Json observations = Json::array();
+    for (int i = 0; i < timing.iterations; ++i) {
+        last.reset();
+        const auto started = Clock::now();
+        auto result = invoke();
+        const auto wall_ms = elapsed_ms(started);
+        last.emplace(std::move(result));
+        observations.push_back({{"runtime_e2e_wall_ms", wall_ms},
+                                {"depth_images", 1},
+                                {"depth_pixels", last->view().depth.count}});
+    }
+    const auto& depth = last->view().depth;
+    return {{"observations", std::move(observations)},
+            {"output_summary",
+             {{"depth_images", 1},
+              {"depth_pixels", depth.count},
+              {"height", depth.rows},
+              {"width", depth.columns},
+              {"depth", json_values(depth.data, depth.count)}}}};
+}
+
 Json run_disparity(const trtmc::Model& model, const Json& request, const Timing& timing,
                    const std::string& task_id) {
     if (task_id != trtmc::StereoImagesToDisparity::kTask)
@@ -3969,6 +4101,7 @@ Json run_disparity(const trtmc::Model& model, const Json& request, const Timing&
     Json observations = Json::array();
     for (int i = 0; i < timing.iterations; ++i) {
         last.reset();
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -3976,6 +4109,7 @@ Json run_disparity(const trtmc::Model& model, const Json& request, const Timing&
         observations.push_back({{"runtime_e2e_wall_ms", wall_ms},
                                 {"stereo_pairs", 1},
                                 {"disparity_pixels", last->view().disparity.count}});
+        engine_gpu.add_to(observations.back());
     }
     const auto& map = last->view().disparity;
     const auto path = request.at("_artifact_path").get<std::string>();
@@ -4258,7 +4392,7 @@ Json run_track_masks(const trtmc::Model& model, const Json& request, const Timin
 struct PreparedCrop {
     trtmc::PoseCropPhase stage;
     std::uint64_t iteration;
-    std::vector<float> query_poses;
+    std::optional<std::vector<float>> query_poses;
     trtmc::PoseCrops crops;
 };
 std::vector<PreparedCrop> read_crop_batches(const Json& input) {
@@ -4281,11 +4415,17 @@ std::vector<PreparedCrop> read_crop_batches(const Json& input) {
         if (shape[3] != 6 || shape[1] > UINT32_MAX || shape[2] > UINT32_MAX)
             throw std::invalid_argument("crop shape must use positive uint32 spatial axes "
                                         "and six channels");
+        const bool independent = entry.value("pose_independent", false);
+        if (independent == entry.contains("query_poses_path"))
+            throw std::invalid_argument("crop batch requires either query_poses_path or an "
+                                        "explicit pose_independent choice");
         PreparedCrop crop{stage == "refinement" ? trtmc::PoseCropPhase::Refinement
                                                 : trtmc::PoseCropPhase::Scoring,
                           iteration.get<std::uint64_t>(),
-                          read_float32(entry.at("query_poses_path").get<std::string>()),
+                          std::nullopt,
                           {}};
+        if (!independent)
+            crop.query_poses = read_float32(entry.at("query_poses_path").get<std::string>());
         crop.crops = {read_float32(entry.at("rendered_path").get<std::string>()),
                       read_float32(entry.at("observed_path").get<std::string>()),
                       shape[0].get<std::uint64_t>(),
@@ -4323,10 +4463,11 @@ trtmc::PoseCrops consume_crop(const std::vector<PreparedCrop>& batches, std::siz
         throw std::invalid_argument("no preprocessed crop batch for provider query");
     const auto& batch = batches[cursor];
     if (query.stage != batch.stage || query.iteration != batch.iteration ||
-        query.poses.count != batch.crops.count ||
-        query.poses.values.size() != batch.query_poses.size() ||
-        !std::equal(query.poses.values.begin(), query.poses.values.end(),
-                    batch.query_poses.begin()))
+        query.poses.count != batch.crops.count || query.poses.count > SIZE_MAX / 16 ||
+        query.poses.values.size() != query.poses.count * 16 ||
+        (batch.query_poses && (query.poses.values.size() != batch.query_poses->size() ||
+                               !std::equal(query.poses.values.begin(), query.poses.values.end(),
+                                           batch.query_poses->begin()))))
         throw std::invalid_argument("preprocessed crop query does not match stage, "
                                     "iteration or actual poses");
     queries.push_back({query.stage,
@@ -4486,6 +4627,7 @@ Json run_geometry(const trtmc::Model& model, const Json& request, const Timing& 
     Json observations = Json::array();
     for (int i = 0; i < timing.iterations; ++i) {
         last.reset();
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -4493,6 +4635,7 @@ Json run_geometry(const trtmc::Model& model, const Json& request, const Timing& 
         observations.push_back({{"runtime_e2e_wall_ms", wall_ms},
                                 {"geometry_images", 1},
                                 {"geometry_pixels", last->view().pixel_count}});
+        engine_gpu.add_to(observations.back());
     }
     const auto& view = last->view();
     const auto prefix = request.at("_artifact_prefix").get<std::string>();
@@ -4770,6 +4913,7 @@ Json run_structure(const trtmc::Model& model, const Json& request, const Timing&
     Json observations = Json::array();
     for (int i = 0; i < timing.iterations; ++i) {
         last.reset();
+        const EngineGpuWindow engine_gpu;
         const auto started = Clock::now();
         auto result = invoke();
         const auto wall_ms = elapsed_ms(started);
@@ -4778,6 +4922,7 @@ Json run_structure(const trtmc::Model& model, const Json& request, const Timing&
                                 {"structures", 1},
                                 {"structure_bytes", last->structure().size()},
                                 {"document_bytes", document_size}});
+        engine_gpu.add_to(observations.back());
     }
     const bool pdb = last->format() == trtmc::MolecularStructureFormat::Pdb;
     const auto prefix = request.at("_artifact_prefix").get<std::string>();
@@ -5579,11 +5724,23 @@ Session open_session(const Json& request) {
     session.operation = operation;
     session.primary = primary;
     session.runtime_root = runtime_root;
-    if (!trtmc::app::uses_existing_task_runtime(primary)) {
+    // An explicitly selected public Task can also be bound by a compatible older bundle.
+    // The stored primary was checked above; the loaded model verifies the selected interface.
+    if (!trtmc::app::uses_existing_task_runtime(primary) ||
+        (explicit_task && !trtmc::app::uses_existing_task_runtime(selected))) {
         trtmc::LoadOptions options;
         options.runtime_root = runtime_root;
         const auto load_started = Clock::now();
-        const auto& model = session.model.emplace(trtmc::Model::load(bundle, options));
+        try {
+            session.model.emplace(trtmc::Model::load(bundle, options));
+        } catch (const trtmc::Error& error) {
+            if (explicit_task && trtmc::app::uses_existing_task_runtime(primary) &&
+                error.code() == TRTMC_UNSUPPORTED)
+                throw std::invalid_argument("selected_task '" + selected +
+                                            "' is unavailable: " + error.what());
+            throw;
+        }
+        const auto& model = *session.model;
         session.load_ms = elapsed_ms(load_started);
         if (!explicit_task) {
             // Serve requests may differ from the startup payload in whether they carry an image.
@@ -5603,6 +5760,8 @@ Session open_session(const Json& request) {
                 selected = trtmc::TextToHeadScores::kTask;
             else if (operation == "translate")
                 selected = trtmc::TextTranslation::kTask;
+            else if (operation == "depth")
+                selected = trtmc::ImageToRelativeDepth::kTask;
             else if (operation == "geometry")
                 selected = trtmc::ImageToMetricGeometry::kTask;
             else if (operation == "detect")
@@ -5623,6 +5782,8 @@ Session open_session(const Json& request) {
                 selected = trtmc::AudioCodebookTokensToAudio::kTask;
             else if (operation == "encode_spectrogram")
                 selected = trtmc::SpectrogramToFrameFeatures::kTask;
+            else if (operation == "encode_document_tokens")
+                selected = trtmc::DocumentTokensToTokenAndPooledFeatures::kTask;
             else if (operation == "encode_document")
                 selected = trtmc::DocumentWordsToTokenFeatures::kTask;
             else if (operation == "encode_video")
@@ -5701,10 +5862,14 @@ Json dispatch(const Session& session, const Json& operation_request, const Timin
             measured = run_speak(model, operation_request, timing, selected);
         else if (operation == "speech_dialogue")
             measured = run_speech_dialogue(model, operation_request, timing, selected);
+        else if (operation == "depth")
+            measured = run_relative_depth(model, operation_request, timing, selected);
         else if (operation == "disparity")
             measured = run_disparity(model, operation_request, timing, selected);
         else if (operation == "classify")
             measured = run_classify(model, operation_request, timing, selected);
+        else if (operation == "encode_document_tokens")
+            measured = run_document_layout_tokens(model, operation_request, timing, selected);
         else if (operation == "encode_document")
             measured = run_encode_document(model, operation_request, timing, selected);
         else if (operation == "encode_video")

@@ -50,6 +50,38 @@ def _summary(values: Sequence[float]) -> dict[str, float]:
     }
 
 
+def _engine_gpu_metrics(
+    observations: Sequence[Mapping[str, Any]], sample_count: int
+) -> dict[str, Any]:
+    """Summarize TensorRT engine GPU time when every observation reports it."""
+
+    gpu = _numbers(observations, "engine_gpu_ms")
+    if not gpu or len(gpu) != sample_count:
+        return {}
+    result: dict[str, Any] = {"engine_gpu_ms": _summary(gpu)}
+    launches = _numbers(observations, "engine_launches")
+    if len(launches) == sample_count:
+        result["engine_launches"] = _summary(launches)
+    labels = sorted({
+        label
+        for observation in observations
+        if isinstance(observation.get("engine_gpu_ms_by_label"), Mapping)
+        for label in observation["engine_gpu_ms_by_label"]
+    })
+    by_label = {}
+    for label in labels:
+        # A label without launches in a call used no GPU time in that call.
+        values = [
+            float(observation.get("engine_gpu_ms_by_label", {}).get(label, 0.0))
+            for observation in observations
+        ]
+        if all(math.isfinite(value) for value in values):
+            by_label[label] = _summary(values)
+    if by_label:
+        result["engine_gpu_ms_by_label"] = by_label
+    return result
+
+
 def reduce_metrics(
     operation: str,
     observations: Sequence[Mapping[str, Any]],
@@ -90,6 +122,10 @@ def reduce_metrics(
         metrics[rate.result_name] = rate_value
         if rate.inverse_result_name is not None and rate_value > 0:
             metrics[rate.inverse_result_name] = 1.0 / rate_value
+
+    engine_gpu = _engine_gpu_metrics(observations, len(latency))
+    if engine_gpu:
+        metrics.update(engine_gpu)
 
     stages = {}
     for field in operation_spec.stage_timings:

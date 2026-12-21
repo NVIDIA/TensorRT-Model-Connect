@@ -172,6 +172,9 @@ class ComponentWeights:
     def __getitem__(self, key: str):
         return self._tensors[key].get_tensor(key)
 
+    def keys(self):
+        return self._tensors.keys()
+
 
 def validate_weight_headers(component, tensors):
     for name, shape in expected_shapes(component).items():

@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace trtmc::mixtral {
@@ -39,10 +40,24 @@ struct RuntimeConfig {
     std::string decoder_engine_layout;
 };
 
+std::int32_t checked_integer(const nlohmann::json& value, const char* name) {
+    if (value.is_number_unsigned()) {
+        if (value.get<std::uint64_t>() <= INT32_MAX)
+            return value.get<std::int32_t>();
+    } else if (value.is_number_integer()) {
+        const auto number = value.get<std::int64_t>();
+        if (number >= INT32_MIN && number <= INT32_MAX)
+            return static_cast<std::int32_t>(number);
+    }
+    throw std::runtime_error(std::string("mixtral requires a signed 32-bit integer for ") + name);
+}
+
 template <typename T>
 T require_value(const nlohmann::json& json, const char* name) {
     if (!json.contains(name))
         throw std::runtime_error(std::string("mixtral runtime.json missing '") + name + "'");
+    if constexpr (std::is_same_v<T, std::int32_t>)
+        return checked_integer(json.at(name), name);
     try {
         return json.at(name).get<T>();
     } catch (const nlohmann::json::exception&) {
@@ -54,11 +69,9 @@ std::int32_t require_eos_token(const nlohmann::json& json) {
     if (!json.contains("eos_token_id"))
         throw std::runtime_error("mixtral runtime.json missing 'eos_token_id'");
     const auto& value = json.at("eos_token_id");
-    if (value.is_number_integer())
-        return value.get<std::int32_t>();
-    if (value.is_array() && !value.empty() && value.front().is_number_integer())
-        return value.front().get<std::int32_t>();
-    throw std::runtime_error("mixtral runtime.json has invalid 'eos_token_id'");
+    if (value.is_array() && !value.empty())
+        return checked_integer(value.front(), "eos_token_id");
+    return checked_integer(value, "eos_token_id");
 }
 
 RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
@@ -92,8 +105,10 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     };
     if (config.hidden_size <= 0 || config.num_layers <= 0 || config.num_heads <= 0 ||
         config.num_key_value_heads <= 0 || config.head_dim <= 0 || config.vocab_size <= 0 ||
-        config.max_cache_length <= 0 || config.tensor_parallel_size <= 0 ||
-        config.num_key_value_heads * config.head_dim > config.hidden_size) {
+        config.max_cache_length <= 0 || config.max_cache_length > INT32_MAX / 2 ||
+        config.tensor_parallel_size <= 0 ||
+        static_cast<std::int64_t>(config.num_key_value_heads) * config.head_dim >
+            config.hidden_size) {
         throw std::runtime_error("mixtral runtime.json contains invalid dimensions");
     }
     if (config.num_key_value_heads % config.tensor_parallel_size != 0)
@@ -105,8 +120,16 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
         config.decoder_engine_layout != "dual_profile") {
         throw std::runtime_error("mixtral runtime.json contains invalid decoder_engine_layout");
     }
-    if (config.decoder_engine_layout != "dual_profile" && config.tensor_parallel_size != 1)
-        throw std::runtime_error("mixtral non-dual-profile engines require tensor_parallel_size=1");
+    if (config.tensor_parallel_size > 1) {
+        if (config.decoder_engine_layout == "split")
+            throw std::runtime_error("mixtral split decoder plans require tensor_parallel_size=1");
+        for (std::int32_t rank = 0; rank < config.tensor_parallel_size; ++rank) {
+            const std::string name = "engine.rank" + std::to_string(rank) + ".plan";
+            const auto* section = bundle.find_section(name);
+            if (!section || section->length == 0)
+                throw std::runtime_error("mixtral distributed bundle requires " + name);
+        }
+    }
     const std::string expected_mode =
         config.tensor_parallel_size > 1 ? "tensor_parallel" : "single";
     if (config.tensor_parallel_mode != expected_mode)
@@ -151,9 +174,17 @@ DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& c
     DistributedRuntimeGroup group = initialize_tensor_parallel_group(config.tensor_parallel_size);
     DecoderModules modules;
     modules.distributed_owner = group.owner;
+    ModuleCreateOptions options;
+    if (config.tensor_parallel_size > 1) {
+        options.distributed_communicator = group.communicator;
+        options.distributed_owner = group.owner;
+    }
+    const std::string section = config.tensor_parallel_size > 1
+                                    ? "engine.rank" + std::to_string(group.rank) + ".plan"
+                                    : std::string("engine.plan");
     if (config.decoder_engine_layout == "single") {
-        modules.decode = load_engine(
-            context.backend, require_section(context.reader, "engine.plan"), "mixtral decoder");
+        modules.decode = load_engine(context.backend, require_section(context.reader, section),
+                                     "mixtral decoder", options);
         return modules;
     }
     if (config.decoder_engine_layout == "split") {
@@ -164,14 +195,6 @@ DecoderModules load_modules(const FamilyContext& context, const RuntimeConfig& c
         return modules;
     }
 
-    ModuleCreateOptions options;
-    if (config.tensor_parallel_size > 1) {
-        options.distributed_communicator = group.communicator;
-        options.distributed_owner = group.owner;
-    }
-    const std::string section = config.tensor_parallel_size > 1
-                                    ? "engine.rank" + std::to_string(group.rank) + ".plan"
-                                    : std::string("engine.plan");
     const auto& plan = require_section(context.reader, section);
     auto dual = context.backend.create_dual_profile_modules(plan.data(), plan.size(), options);
     if (dual.decode == nullptr || !dual.decode->ok() || dual.prefill == nullptr ||
@@ -217,6 +240,8 @@ ITask* create(const FamilyContext& context) {
 } // namespace trtmc::mixtral
 
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
+    if (context.reader.info().task != trtmc::internal::ITextContinuation::kTask)
+        throw std::invalid_argument("rebuild Mixtral bundles with the text_continuation Task");
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("mixtral does not support --kv-cache-size");
     return trtmc::mixtral::create(context);

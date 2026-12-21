@@ -324,6 +324,22 @@ int main(int argc, char** argv) {
             request["operation"] = operation;
             request["request"] = std::move(args);
         };
+        select("document_tokens_to_token_and_pooled_features", "features_fixture",
+               "encode_document_tokens",
+               {{"token_ids", {8, 9}},
+                {"boxes", {{0, 0, 0, 0}, {0.25, 0, 0.5, 1}}},
+                {"attention_mask", {1, 0}},
+                {"token_type_ids", {0, 1}}});
+        const auto layout = run();
+        check(layout.at("observations").size() == 2 &&
+                  layout.at("observations")[0].at("encoded_documents") == 1 &&
+                  !layout.at("observations")[0].contains("values") &&
+                  !layout.at("observations")[1].contains("pooled_features") &&
+                  layout.at("output_summary").at("shape") == Json::array({2, 4}) &&
+                  layout.at("output_summary").at("values") ==
+                      Json::array({8, 0, 1, 0, 9, 0.25, 0, 1}) &&
+                  layout.at("output_summary").at("pooled_features") == Json::array({1.5, -2}),
+              "document-token benchmark preserves both vectors in its final summary");
         select("text_to_head_scores", "features_fixture", "head_scores",
                {{"token_ids", {7, 8}}, {"config", {{"scale", 2.0}}}});
         auto head = run();
@@ -559,6 +575,27 @@ int main(int argc, char** argv) {
             {"config", {{"refinement_iterations", 2}, {"score_hypotheses", true}}}};
         select("pose_hypotheses_crops_to_refined_poses", "perception_fixture", "refine_pose",
                refine_input);
+        const auto fixed_batches = [](Json& batches) {
+            for (auto& batch : batches) {
+                batch.erase("query_poses_path");
+                batch["pose_independent"] = true;
+            }
+        };
+        const auto expected_queries = run().at("output_summary").at("crop_queries");
+        Json fixed = refine_input;
+        fixed_batches(fixed["crop_batches"]);
+        request["request"] = fixed;
+        check(run().at("output_summary").at("crop_queries") == expected_queries,
+              "fixed crops record the model's actual serial poses at each stage");
+        for (const auto& bad :
+             {Json{{"iteration", 5}}, Json{{"stage", "scoring"}}, Json{{"shape", {1, 1, 1, 6}}},
+              Json{{"shape", {2, 2, 1, 6}}}, Json{{"query_poses_path", candidate_path}},
+              Json{{"pose_independent", 1}}}) {
+            request["request"] = fixed;
+            request["request"]["crop_batches"][0].update(bad);
+            run(false);
+        }
+        request["request"] = refine_input;
         for (const bool include_assets : {false, true}) {
             request["measurement"]["asset_loading_included"] = include_assets;
             const auto value = run().at("output_summary");
@@ -610,11 +647,41 @@ int main(int argc, char** argv) {
         request["request"]["updates"][0]["crop_batches"][0]["query_poses_path"] = candidate_path;
         run(false);
         request["request"] = pose_tracking;
+        fixed_batches(request["request"]["initialization"]["crop_batches"]);
+        for (auto& update : request["request"]["updates"])
+            fixed_batches(update["crop_batches"]);
+        const auto fixed_tracking = run().at("output_summary");
+        check(
+            fixed_tracking.at("updates").at(0).at("crop_queries") ==
+                    pose_measurement.at("output_summary").at("updates").at(0).at("crop_queries") &&
+                fixed_tracking.at("updates").at(1).at("refined_poses") == poses({2.75F}),
+            "fixed tracking crops get the actual selected pose on consecutive updates");
+        request["request"] = pose_tracking;
         request["request"]["updates"] = Json::array();
         run(false);
         for (const auto& path : pose_files)
             std::filesystem::remove(path);
 
+        select("image_to_relative_depth", "perception_fixture", "depth",
+               {{"image_path", left.string()}});
+        for (const bool include_assets : {true, false}) {
+            request["measurement"]["asset_loading_included"] = include_assets;
+            const auto receipt = run();
+            const auto& calls = receipt.at("observations");
+            check(calls.size() == 2, "relative depth records each measured call");
+            for (const auto& call : calls) {
+                check(call.at("depth_images") == 1 && call.at("depth_pixels") == 2 &&
+                          call.at("runtime_e2e_wall_ms").get<double>() >= 0 &&
+                          !call.contains("depth"),
+                      "relative depth retains timing and counts per call without duplicating the "
+                      "raster");
+            }
+            const auto& summary = receipt.at("output_summary");
+            check(summary.at("depth_images") == 1 && summary.at("height") == 1 &&
+                      summary.at("width") == 2 && summary.at("depth_pixels") == 2 &&
+                      summary.at("depth") == Json::array({4.0F, 3.0F}),
+                  "relative depth summary retains the second measured raster after one warmup");
+        }
         select("image_to_metric_geometry", "perception_fixture", "geometry",
                {{"image_path", left.string()}, {"config", {{"fov_x", 42.0}}}});
         std::filesystem::path geometry_prefix(output);

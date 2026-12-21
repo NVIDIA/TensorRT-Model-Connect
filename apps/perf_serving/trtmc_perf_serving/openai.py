@@ -13,10 +13,49 @@ from __future__ import annotations
 import base64
 from typing import Any, Callable, Mapping
 
+from .backends.reference.registry import accepts_token_ids
 from .files import FILE_KEY
 
 # Sent by aiperf/OpenAI clients but irrelevant to the operation request.
 _TRANSPORT_FIELDS = {"model", "stream", "stream_options", "user", "n", "response_format", "encoding_format"}
+# Operations accepting mutually exclusive text sources (``prompt`` or ``token_ids``).
+_TEXT_SOURCE_OPERATIONS = frozenset({"token_scores", "head_scores", "encode", "generate"})
+
+
+def merge_task_request(
+    operation: str,
+    base_request: Mapping[str, Any],
+    overrides: Mapping[str, Any],
+    *,
+    task: str | None = None,
+) -> dict[str, Any]:
+    """Merge per-request overrides over the catalog base request without leaking suppressed or conflicting fields.
+
+    - Any key explicitly set to ``None`` in ``overrides`` removes that inherited base field (allowing
+      model/suite configs to suppress controls the Task does not declare instead of triggering HTTP 422).
+    - For Tasks/operations that accept ``TextSource`` (``prompt`` or ``token_ids``), providing
+      exactly one replaces the catalog default rather than sending both; specifying both non-null
+      sources is rejected centrally before backend dispatch.
+    - For ``embed`` and non-``TextSource`` Tasks, ``token_ids`` is rejected before dispatch.
+    """
+    inputs = {**base_request, **overrides}
+    for key, value in overrides.items():
+        if value is None:
+            inputs.pop(key, None)
+    allow_token_ids = accepts_token_ids(operation, task)
+    if operation == "embed" or (operation in _TEXT_SOURCE_OPERATIONS and not allow_token_ids):
+        if overrides.get("prompt") is not None and overrides.get("token_ids") is None:
+            inputs.pop("token_ids", None)
+        if inputs.get("token_ids") is not None:
+            if operation == "embed":
+                raise RequestError("embed requires prompt text, not token_ids")
+            raise RequestError(f"task {task!r} requires prompt text, not token_ids")
+    elif operation in _TEXT_SOURCE_OPERATIONS:
+        if (overrides.get("prompt") is None) != (overrides.get("token_ids") is None):
+            inputs.pop("token_ids" if overrides.get("prompt") is not None else "prompt", None)
+        if inputs.get("prompt") is not None and inputs.get("token_ids") is not None:
+            raise RequestError(f"{operation} accepts either prompt or token_ids, not both")
+    return inputs
 
 
 class RequestError(ValueError):
@@ -31,16 +70,24 @@ def _check_fields(body: Mapping[str, Any], allowed: set[str]) -> None:
         raise RequestError("only n=1 is supported")
 
 
+def _positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise RequestError(f"{name} must be a positive integer")
+    return value
+
+
 def _sampling(body: Mapping[str, Any], request: dict[str, Any]) -> None:
-    for source, target in (("max_tokens", "max_new_tokens"), ("max_completion_tokens", "max_new_tokens"),
-                           ("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
+    for source in ("max_output_tokens", "max_tokens", "max_completion_tokens"):
+        if body.get(source) is not None:
+            request["max_new_tokens"] = _positive_int(source, body[source])
+    for source, target in (("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
                            ("min_p", "min_p"), ("seed", "seed")):
         if body.get(source) is not None:
             request[target] = body[source]
 
 
-_SAMPLING_FIELDS = {"max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "min_p", "seed",
-                    "stop"}
+_SAMPLING_FIELDS = {"max_output_tokens", "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k",
+                    "min_p", "seed", "stop"}
 # Renders a text-only conversation with the model's chat template: (messages, enable_thinking) -> prompt.
 ChatRenderer = Callable[[list[dict[str, str]], bool], str]
 
@@ -67,6 +114,7 @@ def completion(body: Mapping[str, Any], base: Mapping[str, Any]) -> dict[str, An
         raise RequestError("prompt must be one string")
     request = {**base, "prompt": body["prompt"], "use_chat_template": False}
     request.pop("image_path", None)
+    request.pop("token_ids", None)
     _sampling(body, request)
     return request
 
@@ -100,10 +148,15 @@ def chat(body: Mapping[str, Any], base: Mapping[str, Any], renderer: ChatRendere
     thinking = body.get("enable_thinking")
     request = {**base}
     request.pop("image_path", None)
+    request.pop("token_ids", None)
     if len(messages) == 1:
         text, images = _parts(messages[0])
         if len(images) > 1:
             raise RequestError("at most one image is supported")
+        if not images and renderer is not None:
+            rendered = renderer([{"role": "user", "content": text}], bool(thinking))
+            if not isinstance(rendered, str) or not rendered.strip():
+                raise RequestError("chat template rendered an empty prompt")
         request.update(prompt=text, use_chat_template=True)
         if images:
             request["image_path"] = images[0]
@@ -118,7 +171,10 @@ def chat(body: Mapping[str, Any], base: Mapping[str, Any], renderer: ChatRendere
             if images:
                 raise RequestError("images are supported only in single-message chat")
             conversation.append({"role": str(message.get("role")), "content": text})
-        request.update(prompt=renderer(conversation, bool(thinking)), use_chat_template=False)
+        rendered = renderer(conversation, bool(thinking))
+        if not isinstance(rendered, str) or not rendered.strip():
+            raise RequestError("chat template rendered an empty prompt")
+        request.update(prompt=rendered, use_chat_template=False)
     _sampling(body, request)
     return request
 
@@ -134,7 +190,9 @@ def embeddings(body: Mapping[str, Any], base: Mapping[str, Any]) -> dict[str, An
         value = value[0]
     if not isinstance(value, str):
         raise RequestError("input must be one string")
-    return {**base, "prompt": value}
+    request = {**base, "prompt": value}
+    request.pop("token_ids", None)
+    return request
 
 
 def ranking(body: Mapping[str, Any], base: Mapping[str, Any]) -> dict[str, Any]:

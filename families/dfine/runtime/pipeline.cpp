@@ -17,8 +17,18 @@ Pipeline::Pipeline(std::unique_ptr<ITrtModule> engine, int queries, int labels)
         labels_ > 10000)
         throw std::invalid_argument("dfine invalid engine or detection geometry");
 }
-ObjectDetectionResult Pipeline::detect(const float* pixels, int height, int width) {
-    auto prepared = preprocess(pixels, height, width);
+internal::DetectedBoxesResult Pipeline::run(const internal::ImageToBoxesRequest& request,
+                                            internal::ConfigView config) {
+    if (!config.empty())
+        throw internal::ConfigError("dfine has no runtime configuration");
+    const auto& image = request.image;
+    if (image.format != internal::ImageFormat::Float32 || image.channels != 3 ||
+        image.height > 8192 || image.width > 8192 ||
+        image.byte_size !=
+            static_cast<std::uint64_t>(image.height) * image.width * 3 * sizeof(float))
+        throw std::invalid_argument("dfine requires one contiguous float32 RGB image");
+    const auto height = static_cast<int>(image.height), width = static_cast<int>(image.width);
+    auto prepared = preprocess(static_cast<const float*>(image.data), height, width);
     Tensor input;
     input.data = prepared.data();
     input.shape = {1, 3, 640, 640};

@@ -765,6 +765,8 @@ class Qwen38Model:
         # --- Embedding ---
         gather = network.add_gather(embedding_table, token_id, 0)
         hidden_state = gather.get_output(0)
+        if hidden_state.dtype != work_trt_dtype:
+            hidden_state = network.add_cast(hidden_state, work_trt_dtype).get_output(0)
         if media_inputs:
             visual = network.add_input("visual_embedding", work_trt_dtype, (1, hidden))
             # The MC buffer contract exposes INT32, not BOOL. Cast within
@@ -1894,6 +1896,7 @@ class Qwen38Model:
         quant_ctx=None, verbose: bool = False, dynamic: bool = False,
         opt_len: int = 0, past_opt_len: int = 0, dynamic_cache: bool = False,
         native_kv: bool = False, decode_profile: bool = False,
+        media_inputs: bool = False,
         plan_stream: BinaryIO | None = None,
     ) -> memoryview | None:
         """Build the multi-token prefill engine: `chunk_len` prompt tokens per call.
@@ -1948,6 +1951,8 @@ class Qwen38Model:
             raise ValueError(f"prefill chunk_len must be >= 2, got {chunk_len}")
         if decode_profile and not (dynamic and native_kv):
             raise ValueError("decode_profile needs a dynamic engine with a native KV cache")
+        if media_inputs and not dynamic:
+            raise ValueError("media_inputs in build_engine_prefill requires dynamic=True")
         block_len = min(chunk_len, 64)
         if block_len & (block_len - 1) or chunk_len % block_len:
             raise ValueError(
@@ -2019,6 +2024,11 @@ class Qwen38Model:
         token_ids = network.add_input("token_ids", trt.int32, (row_dim,))
         position_ids = network.add_input("position_id", trt.int32, (row_dim,))
         valid_len = network.add_input("valid_len", trt.int32, (1,))
+        visual_embedding = use_visual = rotary_offsets = None
+        if media_inputs:
+            visual_embedding = network.add_input("visual_embedding", work_trt_dtype, (row_dim, hidden))
+            use_visual = network.add_input("use_visual_embedding", trt.int32, (row_dim, 1))
+            rotary_offsets = network.add_input("rotary_position_offsets", trt.int32, (row_dim, 3))
         if native_kv:
             attention_mask = None
             cache_write_idx = network.add_input("cache_write_idx", trt.int32, (1,))
@@ -2036,6 +2046,10 @@ class Qwen38Model:
             opt = opt_len or max(1, chunk_len // 2)
             profile.set_shape("token_ids", (1,), (opt,), (chunk_len,))
             profile.set_shape("position_id", (1,), (opt,), (chunk_len,))
+            if media_inputs:
+                profile.set_shape("visual_embedding", (1, hidden), (opt, hidden), (chunk_len, hidden))
+                profile.set_shape("use_visual_embedding", (1, 1), (opt, 1), (chunk_len, 1))
+                profile.set_shape("rotary_position_offsets", (1, 3), (opt, 3), (chunk_len, 3))
             if not native_kv:
                 profile.set_shape("attention_mask", (1, 1), (opt, past_opt + opt),
                                   (chunk_len, max_cache_length + chunk_len))
@@ -2073,6 +2087,10 @@ class Qwen38Model:
             decode = builder.create_optimization_profile()
             decode.set_shape("token_ids", (1,), (1,), (1,))
             decode.set_shape("position_id", (1,), (1,), (1,))
+            if media_inputs:
+                decode.set_shape("visual_embedding", (1, hidden), (1, hidden), (1, hidden))
+                decode.set_shape("use_visual_embedding", (1, 1), (1, 1), (1, 1))
+                decode.set_shape("rotary_position_offsets", (1, 3), (1, 3), (1, 3))
             trt_config.add_optimization_profile(decode)
 
         raw_caches = (cache_k_inputs, cache_v_inputs)
@@ -2115,6 +2133,24 @@ class Qwen38Model:
             cos_half_tensor = network.add_cast(cos_half_tensor, work_trt_dtype).get_output(0)
             sin_half_tensor = network.add_cast(sin_half_tensor, work_trt_dtype).get_output(0)
 
+        rotary_position = position_ids
+        if media_inputs:
+            from .vision import add_mrope_prompt_rows
+
+            column = network.add_shuffle(position_ids)
+            column.reshape_dims = (-1, 1)
+            coordinates = network.add_elementwise(
+                column.get_output(0), rotary_offsets, trt.ElementWiseOperation.SUM).get_output(0)
+            text = config.raw.get("text_config", config.raw)
+            rope = text.get("rope_parameters") or text.get("rope_scaling") or {}
+            cos_half_tensor, sin_half_tensor = add_mrope_prompt_rows(
+                network, cos_half_tensor, sin_half_tensor, coordinates,
+                rope, rotary_embedding_dim // 2, work_np_dtype,
+            )
+            first = network.add_slice(position_ids, (0,), (1,), (1,)).get_output(0)
+            rotary_position = network.add_elementwise(
+                position_ids, first, trt.ElementWiseOperation.SUB).get_output(0)
+
         if dynamic:
             valid_rows = conv_gather_index = None
         else:
@@ -2126,6 +2162,9 @@ class Qwen38Model:
         hidden_state = network.add_gather(embedding_table, token_ids, 0).get_output(0)
         if work_trt_dtype != trt.float32:
             hidden_state = network.add_cast(hidden_state, work_trt_dtype).get_output(0)
+        if media_inputs:
+            selector = network.add_cast(use_visual, trt.bool).get_output(0)
+            hidden_state = network.add_select(selector, visual_embedding, hidden_state).get_output(0)
 
         # --- Layer stack ---
         present_conv_outputs = []
@@ -2184,7 +2223,7 @@ class Qwen38Model:
                     cache_k=layer_cast(cache_k_inputs[attn_counter]),
                     cache_v=layer_cast(cache_v_inputs[attn_counter]),
                     attention_mask=None if native_kv else layer_cast(attention_mask),
-                    position_ids=position_ids,
+                    position_ids=rotary_position,
                     kv_update=(cache_write_idx, kv_len) if native_kv else None,
                     cos_half_tensor=layer_cast(cos_half_tensor),
                     sin_half_tensor=layer_cast(sin_half_tensor),

@@ -3,13 +3,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/perception.h"
 #include "trtmc/runtime/trt_module.h"
-#include "trtmc/task.h"
 namespace trtmc::dfine {
-class Pipeline final : public IObjectDetection {
+class Pipeline final : public internal::IModel, public internal::IImageToBoxes {
   public:
     Pipeline(std::unique_ptr<ITrtModule> engine, int queries, int labels);
-    ObjectDetectionResult detect(const float*, std::int32_t, std::int32_t) override;
+    const char* task() const noexcept override { return internal::IImageToBoxes::kTask.data(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::IImageToBoxes>(*this)};
+    }
+    internal::DetectedBoxesResult run(const internal::ImageToBoxesRequest& request,
+                                      internal::ConfigView config) override;
 
   private:
     std::unique_ptr<ITrtModule> engine_;

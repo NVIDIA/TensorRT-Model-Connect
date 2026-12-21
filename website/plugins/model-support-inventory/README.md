@@ -1,12 +1,18 @@
 # Model recipes
 
 Run `npm --prefix website ci` and `npm --prefix website run build` from the repository root.
-The Docusaurus plugin uses Node.js and Python 3.10 or newer with the standard library.
-It reads source files without importing builders or loading model weights.
+The Docusaurus plugin requires Node.js and Python 3.10 or newer. Check that
+`python3 --version` finds a compatible interpreter on `PATH`. The script uses
+only the standard library to read source files without importing builders or
+loading model weights.
 
-The plugin writes the catalog to `website/.docusaurus/model-recipes.json`. Edit the sources
-below and restart the development server to refresh the catalog. Each published snapshot
-links to the revision it was built from. Changes confined to shared CLI or SDK sources
+The plugin runs `python3 -B website/plugins/model-support-inventory/contracts.py`
+once and writes `model-recipes.json` and `task-interfaces.json` separately under
+`website/.docusaurus/`. If extraction fails, run that command from the repository
+root to inspect the Python error or check for unexpected output before the JSON.
+Edit the sources below and restart the development server to refresh both files.
+Each published snapshot links to the revision it was built from.
+Changes confined to shared CLI or SDK sources
 need a manual Pages build to refresh the snapshot before the next website or family change.
 
 - Each file under `families/*/tests/manifests/` identifies a recipe. The family and
@@ -39,3 +45,9 @@ Run the inventory tests from the repository root. Set `CXX` to select the compil
 ```sh
 npm --prefix website run test:model-support
 ```
+
+The [Task interface reference](../../docs/api/task-interfaces.md) also lists
+contracts without recipes. `python3 -B website/plugins/model-support-inventory/contracts.py --tasks`
+reads the runtime declarations, SDK headers and typed calls directly.
+When adding a Task, include a caller in the SDK or family tests. Keep
+the lookup independent of checkpoint names and deployment policy.

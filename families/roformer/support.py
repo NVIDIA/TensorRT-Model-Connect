@@ -17,6 +17,7 @@ _describe_head = family_support(
         Variant(precision="fp32"),
         Variant(precision="fp16"),
         Variant(precision="bf16"),
+        Variant(precision="fp32", quantization="fp8"),
     ),
 )
 

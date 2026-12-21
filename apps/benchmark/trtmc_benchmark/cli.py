@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import json
 import os
 import shutil
@@ -20,6 +21,7 @@ from .builder import BundleBuilder
 from .catalog import ManifestCatalog, expand_sweeps, find_bundle, resolve_case
 from .report import generate_collection_report
 from .service import BenchmarkService, default_output_dir
+from .task_adapters import DataFileInputs
 from .types import COMMAND_DIAGNOSTIC_PREFIX, BenchmarkError, ResolvedCase
 from .worker import find_worker
 
@@ -47,7 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="[MODEL=]PATH",
-        help="Use public Task request JSON or JSONL instead of the manifest testcase input",
+        help=("Use public Task request JSON or JSONL instead of the manifest testcase input. "
+              "Keep files expanded into a request in the data directory."),
     )
     run.add_argument("--operation")
     run.add_argument("--task", dest="selected_task", help="Select a Task bound by the model")
@@ -257,38 +260,32 @@ def _resolve_cases(
                 **_overrides(case_spec),
                 **cli_overrides,
             }
-            base = resolve_case(
-                model,
-                bundle,
+            resolve = partial(
+                resolve_case, model, bundle,
                 case_name=str(testcase) if testcase is not None else None,
-                operation=operation,
-                selected_task=selected_task,
-                overrides=overrides,
-                # Preparing or listing bundles needs no request: a testcase trtmc-bench cannot build into one
-                # (a family test that prepares its own inputs) still names its bundle.
-                bundle_only=bool(arguments.dry_run or arguments.prepare_only),
-            ).with_values(
-                name=display, runtime_root=runtime_root, bundle_is_explicit=explicit is not None
+                operation=operation, selected_task=selected_task, overrides=overrides,
             )
+            metadata = dict(name=display, runtime_root=runtime_root, bundle_is_explicit=explicit is not None)
             sweeps = _merge_sweeps(case_spec.get("sweep", {}), cli_sweeps)
-            swept = expand_sweeps(base, sweeps)
             if not data_requests:
-                resolved.extend(swept)
+                base = resolve(bundle_only=arguments.dry_run or arguments.prepare_only)
+                resolved.extend(expand_sweeps(base.with_values(**metadata), sweeps))
                 continue
-            for swept_case in swept:
-                for data_name, request in data_requests:
-                    merged = {**swept_case.request, **request}
-                    sources = {
-                        **swept_case.sources,
-                        **{name: f"data file {data_path}" for name in request},
-                    }
-                    resolved.append(
-                        swept_case.with_values(
-                            name=f"{swept_case.name}/{data_name}",
-                            request=merged,
-                            sources=sources,
-                        )
+            by_record = []
+            for data_name, request in data_requests:
+                supplied = resolve(external_request=request)
+                cases_for_record = expand_sweeps(supplied.with_values(**metadata), sweeps)
+                record_fields = {key for key, origin in supplied.sources.items() if origin == "external record"}
+                by_record.append([
+                    case.with_values(
+                        name=f"{case.name}/{data_name}",
+                        sources={**case.sources, **{key: f"data file {data_path}" for key in record_fields}},
                     )
+                    for case in cases_for_record
+                ])
+            # Keep the catalog order: sweep point first, then external record.
+            for same_sweep in zip(*by_record, strict=True):
+                resolved.extend(same_sweep)
     if selected_names and arguments.config:
         missing = selected_names - matched_names
         if missing:
@@ -454,25 +451,49 @@ def _load_data_requests(path: Path) -> tuple[tuple[str, dict[str, Any]], ...]:
         if not name or name in seen:
             raise BenchmarkError(f"benchmark data request name is empty or repeated: {name!r}")
         seen.add(name)
-        request = _resolve_data_paths(dict(raw_request), path.parent)
+        try:
+            request = _resolve_data_paths(dict(raw_request), path.parent)
+        except BenchmarkError:
+            raise
+        except (OSError, RuntimeError, ValueError) as error:
+            raise BenchmarkError(f"invalid data file path in request {index}") from error
         requests.append((name, request))
     return tuple(requests)
 
 
-def _resolve_data_paths(value: Any, root: Path) -> Any:
+def _inline_data_path(root: Path, name: str, value: str) -> str:
+    # These inputs are expanded into the resolved request, including in dry runs.
+    if not value:
+        raise BenchmarkError(f"{name} must be a nonempty data file path")
+    try:
+        candidate = (root / Path(value).expanduser()).resolve()
+        source = (candidate / "observation.json").resolve() if name == "frame" else candidate
+        directory = root.resolve()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise BenchmarkError(f"invalid data file input for {name}") from error
+    if not candidate.is_relative_to(directory) or not source.is_relative_to(directory):
+        raise BenchmarkError(f"{name} must be within the data directory")
+    return str(candidate)
+
+
+def _resolve_data_paths(value: Any, root: Path, *, inline: bool = True, paths: bool = False) -> Any:
+    if paths and isinstance(value, str) and value:
+        return str((root / Path(value).expanduser()).resolve())
     if isinstance(value, Mapping):
-        result = {}
+        result = DataFileInputs(root) if inline else {}
         for name, nested in value.items():
-            if isinstance(nested, str) and str(name).endswith("_path"):
-                candidate = Path(nested).expanduser()
-                result[str(name)] = str(
-                    candidate if candidate.is_absolute() else (root / candidate).resolve()
-                )
+            if (inline and isinstance(nested, str)
+                    and name in {"document_path", "prompt_file", "request_path", "frame", "noise"}):
+                result[str(name)] = _inline_data_path(root, name, nested)
+            elif inline and name in {"image_paths", "frame_paths", "video_frame_paths", "images"}:
+                result[str(name)] = _resolve_data_paths(nested, root, paths=True)
+            elif isinstance(nested, str) and str(name).endswith("_path"):
+                result[str(name)] = str((root / Path(nested).expanduser()).resolve())
             else:
-                result[str(name)] = _resolve_data_paths(nested, root)
+                result[str(name)] = _resolve_data_paths(nested, root, inline=inline and name != "config")
         return result
     if isinstance(value, list):
-        return [_resolve_data_paths(item, root) for item in value]
+        return [_resolve_data_paths(item, root, inline=inline, paths=paths) for item in value]
     return value
 
 

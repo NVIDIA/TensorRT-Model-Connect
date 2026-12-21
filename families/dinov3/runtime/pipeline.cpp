@@ -38,8 +38,10 @@ std::size_t validated_numel(const Tensor& tensor, const char* name) {
 
 std::vector<float> tensor_to_floats(const Tensor& tensor, const char* name) {
     const auto count = validated_numel(tensor, name);
-    if (tensor.dtype != DType::kFloat32)
-        throw std::runtime_error(std::string("DINOv3 output '") + name + "' must be float32");
+    if (tensor.dtype != DType::kFloat32 ||
+        reinterpret_cast<std::uintptr_t>(tensor.data) % alignof(float) != 0)
+        throw std::runtime_error(std::string("DINOv3 output '") + name +
+                                 "' must be aligned float32");
 
     std::vector<float> result(count);
     std::copy_n(static_cast<const float*>(tensor.data), count, result.data());
@@ -85,11 +87,31 @@ const Tensor& require_output(const TensorMap& outputs, const char* name) {
 
 Dinov3ImageFeaturePipeline::Dinov3ImageFeaturePipeline(std::unique_ptr<ITrtModule> model,
                                                        Dinov3PreprocessConfig preprocess_config,
-                                                       std::string model_id)
+                                                       std::string model_id,
+                                                       std::optional<Dinov3FeatureLayout> layout)
     : model_(std::move(model)), preprocess_config_(std::move(preprocess_config)),
-      model_id_(std::move(model_id)) {
+      model_id_(std::move(model_id)), layout_(layout) {
     if (!model_ || !model_->ok())
         throw std::runtime_error("Dinov3ImageFeaturePipeline: invalid model");
+
+    if (layout_ &&
+        (preprocess_config_.input_image_h <= 0 || preprocess_config_.input_image_w <= 0 ||
+         !layout_->grid_rows || !layout_->grid_columns ||
+         layout_->grid_rows > static_cast<std::uint32_t>(preprocess_config_.input_image_h) ||
+         layout_->grid_columns > static_cast<std::uint32_t>(preprocess_config_.input_image_w) ||
+         (layout_->global_role != internal::ImageFeatureTokenRole::Class &&
+          (layout_->global_role != internal::ImageFeatureTokenRole::GlobalPooled ||
+           layout_->register_count))))
+        throw std::invalid_argument(
+            "DINOv3 feature-token layout does not match the input geometry");
+    if (layout_ && model_->has_input("pixel_values") && !model_->input_is_dynamic("pixel_values")) {
+        const std::vector<int64_t> expected{1, 3, preprocess_config_.input_image_h,
+                                            preprocess_config_.input_image_w};
+        if (model_->tensor_shape("pixel_values") != expected ||
+            model_->tensor_dtype("pixel_values") != DType::kFloat32)
+            throw std::invalid_argument(
+                "DINOv3 preprocessing dimensions or type disagree with the engine");
+    }
 
     if (!supports_direct_output(*model_))
         return;
@@ -103,6 +125,7 @@ Dinov3ImageFeaturePipeline::Dinov3ImageFeaturePipeline(std::unique_ptr<ITrtModul
     if (!has_float32_outputs(*model_) || !has_supported_shapes(hidden_shape, pooler_shape))
         return;
 
+    validate_feature_shapes(hidden_shape, pooler_shape);
     const auto hidden_count =
         validated_numel({hidden, hidden_shape, DType::kFloat32}, "last_hidden_state");
     const auto pooler_count =
@@ -118,7 +141,21 @@ Dinov3ImageFeaturePipeline::Dinov3ImageFeaturePipeline(std::unique_ptr<ITrtModul
 ImageFeaturesResult Dinov3ImageFeaturePipeline::extract_image_features(const float* pixels,
                                                                        int32_t height,
                                                                        int32_t width) {
-    auto pixel_values = preprocess_dinov3_image(pixels, height, width, preprocess_config_);
+    return extract(preprocess_dinov3_image(pixels, height, width, preprocess_config_));
+}
+
+void Dinov3ImageFeaturePipeline::validate_feature_shapes(const std::vector<int64_t>& hidden,
+                                                         const std::vector<int64_t>& pooled) const {
+    if (!layout_)
+        return;
+    const auto rows =
+        std::uint64_t{layout_->grid_rows} * layout_->grid_columns + 1 + layout_->register_count;
+    if (!has_supported_shapes(hidden, pooled) || hidden[1] < 1 || hidden[2] < 1 ||
+        static_cast<std::uint64_t>(hidden[1]) != rows)
+        throw std::runtime_error("DINOv3 output shape disagrees with its feature grid");
+}
+
+ImageFeaturesResult Dinov3ImageFeaturePipeline::extract(std::vector<float> pixel_values) {
     const std::vector<int64_t> input_shape{1, 3, preprocess_config_.input_image_h,
                                            preprocess_config_.input_image_w};
     Tensor input{pixel_values.data(), input_shape, DType::kFloat32};
@@ -145,11 +182,72 @@ ImageFeaturesResult Dinov3ImageFeaturePipeline::extract_image_features(const flo
 
     const auto& hidden = require_output(outputs, "last_hidden_state");
     const auto& pooled = require_output(outputs, "pooler_output");
+    validate_feature_shapes(hidden.shape, pooled.shape);
     ImageFeaturesResult result;
     result.last_hidden_state = tensor_to_floats(hidden, "last_hidden_state");
     result.last_hidden_state_shape = hidden.shape;
     result.pooler_output = tensor_to_floats(pooled, "pooler_output");
     result.pooler_output_shape = pooled.shape;
+    return result;
+}
+
+std::vector<internal::TaskInstance> Dinov3ImageFeaturePipeline::task_bindings() {
+    if (!layout_)
+        return {};
+    return {internal::bind<internal::IImageToTokenAndPooledFeatures>(*this)};
+}
+
+internal::ImageTokenAndPooledFeaturesResult
+Dinov3ImageFeaturePipeline::run(const internal::ImageToTokenAndPooledFeaturesRequest& request,
+                                internal::ConfigView options) {
+    internal::validate_config({}, options);
+    if (!layout_)
+        throw std::runtime_error("rebuild DINOv3 bundle to get the feature grid and token roles");
+    const auto& image = request.image;
+    if (!image.data || image.channels != 3 || !image.height || !image.width ||
+        image.height > INT32_MAX || image.width > INT32_MAX ||
+        image.height > std::numeric_limits<std::size_t>::max() / image.width / 3 / sizeof(float))
+        throw std::invalid_argument("DINOv3 requires packed RGB image data");
+    const auto count = static_cast<std::size_t>(image.height) * image.width * 3;
+    const auto h = static_cast<int32_t>(image.height), w = static_cast<int32_t>(image.width);
+    ImageFeaturesResult native;
+    if (image.format == internal::ImageFormat::UInt8 && image.byte_size == count) {
+        native = extract(preprocess_dinov3_rgb8(static_cast<const std::uint8_t*>(image.data), h, w,
+                                                preprocess_config_));
+    } else if (image.format == internal::ImageFormat::Float32 &&
+               image.byte_size == count * sizeof(float) &&
+               reinterpret_cast<std::uintptr_t>(image.data) % alignof(float) == 0) {
+        const auto* data = static_cast<const float*>(image.data);
+        if (!std::all_of(data, data + count, [](float x) { return x >= 0 && x <= 1; }))
+            throw std::invalid_argument("DINOv3 float32 image channels must be finite in [0,1]");
+        native = extract_image_features(data, h, w);
+    } else
+        throw std::invalid_argument("DINOv3 image format or byte count is invalid");
+    const auto& l = *layout_;
+    const auto& dims = native.last_hidden_state_shape;
+    const auto rows = static_cast<std::uint64_t>(dims[1]);
+    internal::ImageTokenAndPooledFeaturesResult result;
+    auto& tokens = result.tokens;
+    tokens.features = {std::move(native.last_hidden_state), rows,
+                       static_cast<std::uint64_t>(dims[2])};
+    tokens.grid_rows = l.grid_rows;
+    tokens.grid_columns = l.grid_columns;
+    tokens.tokens.reserve(rows);
+    tokens.tokens.push_back({l.global_role});
+    for (std::uint32_t i = 0; i < l.register_count; ++i)
+        tokens.tokens.push_back({internal::ImageFeatureTokenRole::Register});
+    for (std::uint32_t y = 0; y < l.grid_rows; ++y) {
+        for (std::uint32_t x = 0; x < l.grid_columns; ++x)
+            tokens.tokens.push_back({internal::ImageFeatureTokenRole::Patch, y, x,
+                                     static_cast<float>(x) / l.grid_columns,
+                                     static_cast<float>(y) / l.grid_rows,
+                                     static_cast<float>(x + 1) / l.grid_columns,
+                                     static_cast<float>(y + 1) / l.grid_rows});
+    }
+    result.pooled.values = std::move(native.pooler_output);
+    result.pooled.pooling =
+        l.global_role == internal::ImageFeatureTokenRole::Class ? "class_token" : "global_average";
+    result.pooled.normalization = "none";
     return result;
 }
 

@@ -19,14 +19,14 @@ constexpr int32_t kMaximumCallRows = K2HorizonUnoKvCache::kMaximumCallRows;
 constexpr int32_t kNumKvHeads = 8;
 constexpr int32_t kNumLayers = 36;
 
-void require_dynamic_input(ITrtModule& module, const std::string& name, DType dtype) {
+void require_dynamic_input(const ITrtModule& module, const std::string& name, DType dtype) {
     if (!module.has_input(name) || module.tensor_dtype(name) != dtype ||
         !module.input_is_dynamic(name)) {
         throw std::runtime_error("K2-Horizon-Uno KV input contract mismatch for '" + name + "'");
     }
 }
 
-void require_static_input(ITrtModule& module, const std::string& name, DType dtype,
+void require_static_input(const ITrtModule& module, const std::string& name, DType dtype,
                           const std::vector<int64_t>& shape) {
     if (!module.has_input(name) || module.tensor_dtype(name) != dtype ||
         module.tensor_shape(name) != shape || module.input_is_dynamic(name)) {
@@ -34,7 +34,7 @@ void require_static_input(ITrtModule& module, const std::string& name, DType dty
     }
 }
 
-void validate_cache_pair(ITrtModule& module, const std::string& cache_name,
+void validate_cache_pair(const ITrtModule& module, const std::string& cache_name,
                          const std::string& present_name,
                          const std::vector<int64_t>& expected_shape) {
     if (!module.has_input(cache_name) || !module.has_output(present_name) ||
@@ -109,15 +109,18 @@ K2HorizonUnoKvCache::K2HorizonUnoKvCache(int32_t max_length, cudaStream_t stream
     (void)allocate_cache_tensors(cache_k_, cache_v_, shape, stream);
 }
 
-void K2HorizonUnoKvCache::validate_engine_contract(ITrtModule& module) const {
-    require_dynamic_input(module, names_.position_id, DType::kInt32);
-    require_static_input(module, names_.cache_write_indices, DType::kInt32, {1});
-    require_static_input(module, names_.key_value_lengths, DType::kInt32, {1});
-    const std::vector<int64_t> shape{1, kNumKvHeads, max_length(), kHeadDim};
+void K2HorizonUnoKvCache::validate_engine_contract(const ITrtModule& module,
+                                                   const K2HorizonUnoKvCacheNames& names,
+                                                   int32_t capacity) {
+    validate_cache_names(names);
+    require_dynamic_input(module, names.position_id, DType::kInt32);
+    require_static_input(module, names.cache_write_indices, DType::kInt32, {1});
+    require_static_input(module, names.key_value_lengths, DType::kInt32, {1});
+    const std::vector<int64_t> shape{1, kNumKvHeads, capacity, kHeadDim};
     for (int32_t layer = 0; layer < kNumLayers; ++layer) {
         const auto index = static_cast<std::size_t>(layer);
-        validate_cache_pair(module, names_.cache_k[index], names_.present_k[index], shape);
-        validate_cache_pair(module, names_.cache_v[index], names_.present_v[index], shape);
+        validate_cache_pair(module, names.cache_k[index], names.present_k[index], shape);
+        validate_cache_pair(module, names.cache_v[index], names.present_v[index], shape);
     }
 }
 
@@ -139,7 +142,7 @@ void K2HorizonUnoKvCache::bind_cache_aliases(ITrtModule& module) {
 void K2HorizonUnoKvCache::bind_to(ITrtModule& module) {
     if (!ok())
         throw std::runtime_error("K2-Horizon-Uno KV allocation is incomplete");
-    validate_engine_contract(module);
+    validate_engine_contract(module, names_, max_length());
     bind_cache_aliases(module);
     bound_ = true;
 }

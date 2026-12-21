@@ -69,21 +69,29 @@ RecurrentPipeline::RecurrentPipeline(std::unique_ptr<ITrtModule> decoder,
     int media_bindings = 0;
     for (const auto& input : decoder_->input_info()) {
         if (input.name == "visual_embedding") {
-            if (input.shape.size() != 2 || input.shape[0] != 1 || input.shape[1] <= 0 ||
-                input.shape[1] > INT32_MAX ||
+            if (input.shape.size() != 2 || (input.shape[0] != 1 && input.shape[0] != -1) ||
+                input.shape[1] <= 0 || input.shape[1] > INT32_MAX ||
                 (input.dtype != DType::kFloat16 && input.dtype != DType::kBFloat16 &&
                  input.dtype != DType::kFloat32))
                 throw std::runtime_error("Qwen native media embedding has invalid geometry/dtype");
             media_hidden_size_ = static_cast<int32_t>(input.shape[1]);
             media_dtype_ = input.dtype;
             ++media_bindings;
-        } else if (input.name == "use_visual_embedding" ||
-                   input.name == "rotary_position_offsets") {
-            const auto shape = input.name == "use_visual_embedding" ? std::vector<int64_t>{1, 1}
-                                                                    : std::vector<int64_t>{3};
-            if (input.shape != shape || input.dtype != DType::kInt32)
+        } else if (input.name == "use_visual_embedding") {
+            const bool valid_shape = input.shape == std::vector<int64_t>{1, 1} ||
+                                     input.shape == std::vector<int64_t>{-1, 1};
+            if (!valid_shape || input.dtype != DType::kInt32)
                 throw std::runtime_error(
                     "Qwen native media selector/coordinates have invalid metadata");
+            ++media_bindings;
+        } else if (input.name == "rotary_position_offsets") {
+            const bool shape_1d = input.shape == std::vector<int64_t>{3};
+            const bool shape_2d = input.shape == std::vector<int64_t>{1, 3} ||
+                                  input.shape == std::vector<int64_t>{-1, 3};
+            if ((!shape_1d && !shape_2d) || input.dtype != DType::kInt32)
+                throw std::runtime_error(
+                    "Qwen native media selector/coordinates have invalid metadata");
+            media_offsets_2d_ = shape_2d;
             ++media_bindings;
         }
     }
@@ -482,17 +490,19 @@ void RecurrentPipeline::report_timing(SteadyClock::time_point t_prefill_start,
         std::cerr << "[trtmc-perf]   state advance: " << (prof_advance_ms_ / prof_steps_)
                   << " ms\n";
 
-        std::size_t output_bytes = 0;
-        for (const auto& info : decoder_->output_info()) {
-            std::size_t n = 1;
-            for (auto d : info.shape)
-                n *= static_cast<std::size_t>(d);
-            n *= dtype_size(info.dtype);
-            output_bytes += n;
+        std::size_t output_bytes = logits_numel_ * sizeof(float);
+        if (output_bytes == 0) {
+            for (const auto& info : decoder_->output_info()) {
+                if (info.name != "logits")
+                    continue;
+                std::size_t n = 1;
+                for (auto d : info.shape)
+                    n *= static_cast<std::size_t>(d > 0 ? d : 1);
+                output_bytes += n * dtype_size(info.dtype);
+            }
         }
         std::cerr << "[trtmc-perf]   D2H output size: " << std::setprecision(1)
-                  << (output_bytes / (1024.0 * 1024.0)) << " MB (" << decoder_->output_info().size()
-                  << " tensors)\n";
+                  << (output_bytes / (1024.0 * 1024.0)) << " MB (logits)\n";
     }
 }
 
@@ -613,7 +623,10 @@ void RecurrentPipeline::run_step(int32_t token_id, std::vector<float>& logits,
         inputs["visual_embedding"] =
             Tensor{const_cast<uint8_t*>(features), {1, media_hidden_size_}, media_dtype_};
         inputs["use_visual_embedding"] = Tensor{&use_visual, {1, 1}, DType::kInt32};
-        inputs["rotary_position_offsets"] = Tensor{offsets.data(), {3}, DType::kInt32};
+        inputs["rotary_position_offsets"] =
+            Tensor{offsets.data(),
+                   media_offsets_2d_ ? std::vector<int64_t>{1, 3} : std::vector<int64_t>{3},
+                   DType::kInt32};
     }
 
     auto t1 = SteadyClock::now();

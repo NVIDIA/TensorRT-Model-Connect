@@ -163,3 +163,17 @@ def test_checkpoint_tools_prefer_staged_or_current_build(tmp_path, monkeypatch):
     _, cli, *clients = inputs.checkpoint_tools()
     assert cli == build / "trtmc" and all(path.parent == build for path in clients)
     assert invocations == [["cmake", "--build", str(build), "--target", *(p.name for p in clients)]]
+
+
+def test_expert_section_holds_gate_up_down_stacks_in_expert_order(tmp_path):
+    from families.flint.model import expert_names
+
+    data = configuration()
+    data["mlp_only_layers"] = [0]
+    config = load_configuration(tmp_path, data)
+    assert expert_names(config, 0) == []
+    assert expert_names(config, 1) == [
+        f"model.layers.1.mlp.experts.{e}.{projection}.weight"
+        for projection in ("gate_proj", "up_proj", "down_proj")
+        for e in range(2)
+    ]

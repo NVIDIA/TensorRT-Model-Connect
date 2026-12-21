@@ -31,6 +31,15 @@ struct Qwen35KvCacheNames {
     std::vector<std::string> present_v;
     std::string position_id{"position_id"};
     std::string attention_mask{"attention_mask"};
+    std::string cache_write_idx{"cache_write_idx"};
+    std::string kv_len{"kv_len"};
+};
+
+// Native KV cache: engines update head-major [1, num_kv_heads, max_length, head_dim]
+// buffers in place via IKVCacheUpdateLayer and attend over kv_len filled rows.
+struct Qwen35KvCacheLayout {
+    bool native{false};
+    int32_t num_kv_heads{0};
 };
 
 class Qwen35KvCache : public Qwen35InferenceState {
@@ -40,7 +49,8 @@ class Qwen35KvCache : public Qwen35InferenceState {
     // cache_dtype controls the element type for K/V cache buffers (default FP32).
     // names provides explicit tensor names for engine I/O binding.
     Qwen35KvCache(int32_t num_layers, int32_t max_length, int32_t kv_dim, cudaStream_t stream,
-                  DType cache_dtype = DType::kFloat32, Qwen35KvCacheNames names = {});
+                  DType cache_dtype = DType::kFloat32, Qwen35KvCacheNames names = {},
+                  Qwen35KvCacheLayout layout = {});
 
     // --- Qwen35InferenceState overrides ---
     void reset() override;
@@ -64,6 +74,7 @@ class Qwen35KvCache : public Qwen35InferenceState {
     // A verifier shares cache inputs but owns multi-row present-output scratch.
     int32_t kv_dim() const { return kv_dim_; }
     DType dtype() const { return cache_dtype_; }
+    bool is_native() const { return native_; }
 
     // Write per-layer KV produced by a batched prefill engine into the cache
     // at positions [0, seq_len). Device-to-device copy on this cache's stream;
@@ -96,22 +107,29 @@ class Qwen35KvCache : public Qwen35InferenceState {
 
   private:
     void write_position_input(TensorMap& inputs, int32_t seq_len);
+    void write_native_inputs(TensorMap& inputs, int32_t seq_len);
     void write_batched_mask(TensorMap& inputs, int32_t seq_len);
     void write_bidirectional_mask(TensorMap& inputs, int32_t seq_len);
     void write_decode_mask(TensorMap& inputs);
 
-    std::vector<DeviceTensor> cache_k_;   // [num_layers], shape [max_length, kv_dim]
+    std::vector<DeviceTensor>
+        cache_k_; // [num_layers], [max_length, kv_dim] or [1, Hkv, max_length, D]
     std::vector<DeviceTensor> cache_v_;   // [num_layers]
-    std::vector<DeviceTensor> present_k_; // [num_layers], shape [1, kv_dim] (single step output)
+    std::vector<DeviceTensor> present_k_; // [num_layers], shape [1, kv_dim] (non-native only)
     std::vector<DeviceTensor> present_v_; // [num_layers]
     int32_t num_layers_{0};
     int32_t max_length_{0};
     int32_t kv_dim_{0};
+    int32_t num_kv_heads_{0};
+    int32_t head_dim_{0};
     int32_t position_{0};
     cudaStream_t stream_{nullptr};
     // Buffers owned by this object — Tensor.data in prepare_step() points here.
     std::vector<float> mask_buf_;
     std::vector<int32_t> pos_buf_vec_;
+    int32_t write_idx_buf_{0};
+    int32_t kv_len_buf_{0};
+    bool native_{false};
     bool has_position_input_{false};
     DType cache_dtype_{DType::kFloat32};
     std::size_t cache_element_size_{sizeof(float)};

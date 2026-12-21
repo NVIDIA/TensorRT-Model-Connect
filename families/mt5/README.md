@@ -19,13 +19,18 @@ python -m pytest families/mt5/tests --e2e-model mt5 -q
 
 Rebuild older `text_generation` bundles for the new `conditional_text_generation`
 v1.0 Task. A UTF-8 source or source token IDs condition a fresh decoder sequence.
-The family appends the bundle EOS to the encoder source when needed. The result
-contains generated target IDs (including a generated EOS) and decoded text.
+Raw text accepts `use_chat_template=false` (the default). The family rejects
+`true` because mT5 uses plain source text. Before tokenization, the raw source
+may contain up to 64 UTF-8 bytes per encoder position, including whitespace.
+The family appends the bundle EOS when needed. The encoded source, including
+EOS, must fit the encoder profile. The result contains generated target IDs
+(including a generated EOS) and decoded text.
 
-`max_new_tokens` defaults to the smaller of 128 and decoder cache capacity,
-and a nonpositive value selects this family default. `eos_token_id` overrides
-the target stop token. Greedy decoding accepts `temperature=1`, `top_k=1`,
-`top_p=1` and `min_p=0`. Each call resets the internal decoder cache.
+`max_new_tokens` defaults to the smaller of 128 and decoder cache capacity.
+Task metadata reports this value, and a nonpositive override selects it.
+`eos_token_id` overrides the target stop token. Greedy decoding accepts
+`temperature=1`, `top_k=1`, `top_p=1` and `min_p=0`. Each call resets the
+internal decoder cache.
 
 ## Quantization
 

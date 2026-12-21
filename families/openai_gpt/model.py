@@ -9,6 +9,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .config import OpenAIGPTConfig, load_config
+from .quantization import (
+    FORMATS,
+    gemm_input_scales,
+    load_activation_scales,
+    reject_quantized_checkpoint,
+)
 from .tokenizer_contract import check_tokenizer, load_tokenizer
 
 if TYPE_CHECKING:
@@ -20,6 +26,12 @@ TASK = "text_continuation"
 # runtime.json precision names the cache and logits type, float32 for every graph precision.
 PRECISION = "fp32"
 PRECISIONS = ("fp16", "fp32")
+
+
+def _raw_config(model_dir: Path) -> dict:
+    import json
+
+    return json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
 
 
 def runtime_config(config: OpenAIGPTConfig, max_cache_length: int) -> dict:
@@ -43,8 +55,11 @@ def build(request, writer: "BundleWriter") -> None:
     precision = str(request.precision).lower()
     if precision not in PRECISIONS:
         raise ValueError(f"{FAMILY} builds the float32 checkpoint at fp16 or fp32, got {precision}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError(f"{FAMILY} does not support quantization={request.quantization!r}")
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization is not None and quantization not in FORMATS:
+        raise NotImplementedError(f"{FAMILY} does not support quantization={quantization!r}")
+    if quantization is not None and precision != "fp16":
+        raise ValueError(f"{FAMILY} quantization={quantization} requires precision fp16")
     for name, value in (
         ("image_height", request.image_height),
         ("image_width", request.image_width),
@@ -61,6 +76,8 @@ def build(request, writer: "BundleWriter") -> None:
         raise NotImplementedError(f"{FAMILY} does not support per-layer precision overrides")
     if request.dynamic_kv_cache:
         raise NotImplementedError("openai_gpt does not support dynamic_kv_cache")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("openai_gpt does not support max_prefill_tokens")
 
     model_dir = Path(request.model_dir)
     config = load_config(model_dir)
@@ -78,6 +95,10 @@ def build(request, writer: "BundleWriter") -> None:
     from .graph import build_engine
     from .weights import load_weights
 
+    reject_quantized_checkpoint(_raw_config(model_dir), model_dir)
+    fp8_scales = None
+    if quantization is not None:
+        fp8_scales = gemm_input_scales(config, load_activation_scales(config))
     weights = load_weights(model_dir, config)
     plan = build_engine(
         config,
@@ -85,6 +106,7 @@ def build(request, writer: "BundleWriter") -> None:
         max_cache_length=max_cache_length,
         verbose=bool(request.verbose),
         precision=precision,
+        fp8_scales=fp8_scales,
     )
     del weights
     writer.set_header(family="openai_gpt", task=request.task, backend=request.backend)

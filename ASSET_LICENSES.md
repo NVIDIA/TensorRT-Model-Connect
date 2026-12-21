@@ -79,6 +79,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/molmo2/tests/data/test_img.jpeg`
 - `families/omdet_turbo/tests/data/test_img.jpeg`
 - `families/oneformer/tests/data/test_img.jpeg`
+- `families/mllama/tests/data/test_img.jpeg`
 - `families/paligemma/tests/data/test_img.jpeg`
 - `families/phi4_multimodal/tests/data/test_img.jpeg`
 - `families/owlvit/tests/data/test_img.jpeg`
@@ -103,6 +104,7 @@ inclusion and redistribution in this repository under the Apache License 2.0:
 - `families/timm_vgg/tests/data/test_img.jpeg`
 - `families/timm_vit/tests/data/test_img.jpeg`
 - `families/video_llava/tests/data/test_img.jpeg`
+- `families/vipllava/tests/data/vehicle.jpeg`
 - `families/videomae/tests/data/test_img.jpeg` (the E2E cuts a 16-frame
   camera pan of 224x224 crops from it)
 - `families/videoprism/tests/data/test_img.jpeg`
@@ -141,6 +143,19 @@ Byte-identical copies of that PNG are stored at:
 `families/timm_resnet/tests/data/test_img_car.jpeg` is a crop of the same
 photograph (columns 260 to 639, rows 60 to 381, saved again as JPEG) and is
 distributed under the same terms.
+
+## Private model tutorial images
+
+The files under `examples/private_model/images/` are byte-identical copies
+of images already distributed in this repository.
+
+- `minivan.jpeg` and `car.jpeg` are the shared vehicle photograph and its
+  crop described above, distributed under Apache License 2.0.
+- `lighthouse.png` is the project-created coastal lighthouse illustration.
+- `plant.jpg` is the Middlebury Aloe left image from the stereo pair credited
+  below to Daniel Scharstein and Chris Pal, CVPR 2007.
+- `person.jpg` is the [OpenCV 4.12.0 sample messi5.jpg](https://github.com/opencv/opencv/blob/4.12.0/samples/data/messi5.jpg).
+  See the [OpenCV license](https://github.com/opencv/opencv/blob/4.12.0/LICENSE).
 
 ## IRS tax-form fixtures
 

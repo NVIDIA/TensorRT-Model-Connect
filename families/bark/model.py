@@ -36,6 +36,8 @@ import tensorrt as trt
 from .config import ModelConfig
 from .checkpoint_mapper import WeightDict
 from . import graph_ops
+from .graph_blocks import make_matmul_fn
+from .quantization import calibrate_bark, configure_quantized_build
 from .parallel import ParallelConfig, normalize_parallel_config
 from .decoder_tp_builder import build_bark_tp_decoder_engine, shard_bark_decoder_weights
 
@@ -501,6 +503,7 @@ class _BarkModel:
             precision=precision,
             verbose=verbose,
             engine_role=engine_role,
+            quant_ctx=quant_ctx.for_stage("semantic") if quant_ctx is not None else None,
         )
 
     def build_extra_engines(
@@ -510,6 +513,7 @@ class _BarkModel:
         max_cache_length: int,
         *,
         precision: str = "fp32",
+        quant_ctx=None,
         verbose: bool = False,
         parallel_config=None,
     ) -> dict:
@@ -562,6 +566,7 @@ class _BarkModel:
                 precision=precision,
                 verbose=verbose,
                 engine_role=engine_role,
+                quant_ctx=quant_ctx.for_stage("coarse") if quant_ctx is not None else None,
             )
             result["coarse.decode.plan"] = coarse_plan
 
@@ -597,7 +602,12 @@ class _BarkModel:
                 file=sys.stderr,
             )
         fine_plan = _build_bark_fine_engine(
-            weights, fine_cfg, seq_length=fine_seq_length, precision=precision, verbose=verbose
+            weights,
+            fine_cfg,
+            seq_length=fine_seq_length,
+            precision=precision,
+            quant_ctx=quant_ctx.for_stage("fine") if quant_ctx is not None else None,
+            verbose=verbose,
         )
         result["fine.plan"] = fine_plan
 
@@ -704,6 +714,7 @@ def _build_bark_standard_engine(
     verbose: bool = False,
     *,
     engine_role: str = "decode",
+    quant_ctx=None,
 ) -> bytes:
     """Build a standard decoder engine for a semantic or coarse stage."""
     from .default_decoder import build_standard_decoder_engine
@@ -743,9 +754,15 @@ def _build_bark_standard_engine(
             verbose=verbose,
             profile_mode="dual_profile",
             embed_input=True,
+            quant_ctx=quant_ctx,
         )
     return build_standard_decoder_engine(
-        sub_mc, sub_weights, max_cache_length, precision=precision, verbose=verbose
+        sub_mc,
+        sub_weights,
+        max_cache_length,
+        precision=precision,
+        quant_ctx=quant_ctx,
+        verbose=verbose,
     )
 
 
@@ -805,6 +822,7 @@ def _build_bark_fine_engine(
     seq_length: int = 1024,
     precision: str = "fp32",
     verbose: bool = False,
+    quant_ctx=None,
 ) -> bytes:
     """Build a non-autoregressive TRT engine for the Bark fine model.
 
@@ -851,6 +869,8 @@ def _build_bark_fine_engine(
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     trt_config = builder.create_builder_config()
     trt_config.builder_optimization_level = 1
+    configure_quantized_build(trt_config, quant_ctx)
+    matmul = make_matmul_fn(network, work_np_dtype, quant_ctx)
 
     # Input: pre-computed summed embeddings [seq_length, hidden_size]
     # C++ runtime sums the 8 codebook embeddings + position embedding and
@@ -891,15 +911,9 @@ def _build_bark_fine_engine(
         attention_size = num_heads * head_dim
         attn_scale = 1.0 / np.sqrt(head_dim)
 
-        q = graph_ops.add_matmul_rhs_constant(
-            network, normed, hidden, attention_size, weights[f"{lp}.w_q"], dtype=layer_np_dtype
-        )
-        k = graph_ops.add_matmul_rhs_constant(
-            network, normed, hidden, attention_size, weights[f"{lp}.w_k"], dtype=layer_np_dtype
-        )
-        v = graph_ops.add_matmul_rhs_constant(
-            network, normed, hidden, attention_size, weights[f"{lp}.w_v"], dtype=layer_np_dtype
-        )
+        q = matmul(normed, hidden, attention_size, weights[f"{lp}.w_q"], f"{lp}.w_q")
+        k = matmul(normed, hidden, attention_size, weights[f"{lp}.w_k"], f"{lp}.w_k")
+        v = matmul(normed, hidden, attention_size, weights[f"{lp}.w_v"], f"{lp}.w_v")
 
         # Optional QKV biases
         for bias_name, tensor_ref in [
@@ -934,9 +948,7 @@ def _build_bark_fine_engine(
         )
 
         # Output projection
-        attn_out = graph_ops.add_matmul_rhs_constant(
-            network, ctx_flat, attention_size, hidden, weights[f"{lp}.w_o"], dtype=layer_np_dtype
-        )
+        attn_out = matmul(ctx_flat, attention_size, hidden, weights[f"{lp}.w_o"], f"{lp}.w_o")
         o_bias = weights.get(f"{lp}.o_bias")
         if o_bias is not None:
             attn_out = graph_ops.add_bias_sum(
@@ -961,17 +973,13 @@ def _build_bark_fine_engine(
 
         # MLP: FC1 -> GELU -> FC2
         mlp_size = weights[f"{lp}.w_fc1"].shape[1]
-        fc1 = graph_ops.add_matmul_rhs_constant(
-            network, normed2, hidden, mlp_size, weights[f"{lp}.w_fc1"], dtype=layer_np_dtype
-        )
+        fc1 = matmul(normed2, hidden, mlp_size, weights[f"{lp}.w_fc1"], f"{lp}.w_fc1")
         fc1_bias = weights.get(f"{lp}.fc1_bias")
         if fc1_bias is not None:
             fc1 = graph_ops.add_bias_sum(network, fc1, mlp_size, fc1_bias, dtype=layer_np_dtype)
         # HF BarkMLP uses nn.GELU() with the exact erf formulation.
         gelu = graph_ops.add_gelu_erf(network, fc1, dtype=layer_np_dtype)
-        fc2 = graph_ops.add_matmul_rhs_constant(
-            network, gelu, mlp_size, hidden, weights[f"{lp}.w_fc2"], dtype=layer_np_dtype
-        )
+        fc2 = matmul(gelu, mlp_size, hidden, weights[f"{lp}.w_fc2"], f"{lp}.w_fc2")
         fc2_bias = weights.get(f"{lp}.fc2_bias")
         if fc2_bias is not None:
             fc2 = graph_ops.add_bias_sum(network, fc2, hidden, fc2_bias, dtype=layer_np_dtype)
@@ -1046,8 +1054,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
 
     if request.task != "text_to_audio":
         raise ValueError("bark supports only task=text_to_audio")
-    if request.quantization not in {None, "none"}:
-        raise NotImplementedError("Bark does not support quantization")
+    quantized = request.quantization not in {None, "none"}
+    if quantized and request.precision != "fp16":
+        raise ValueError("Bark quantization requires precision=fp16")
     if request.fp32_layers:
         raise NotImplementedError("Bark does not support fp32_layers")
     if request.mtp_seq_len is not None:
@@ -1062,10 +1071,19 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     max_length = int(request.max_sequence_length or 1024)
     parallel = ParallelConfig(tp_size=int(request.tensor_parallel_size))
     parallel.validate()
+    if quantized and parallel.enabled:
+        raise ValueError("Bark tensor-parallel builds do not support quantization")
     model = _BarkModel()
     config.raw["_model_dir"] = str(model_dir)
     config.raw["_decoder_engine_layout"] = "dual_profile"
+    if quantized and (
+        "quantization_config" in config.raw or (model_dir / "hf_quant_config.json").is_file()
+    ):
+        raise ValueError(
+            f"{model_dir} is already quantized; fp8 self-quantization needs the original checkpoint"
+        )
     weights = model.load_weights(str(model_dir), config)
+    quant_ctx = calibrate_bark(weights, graph_ops, request.quantization) if quantized else None
 
     writer.set_header(family="bark", task=request.task, backend=request.backend)
     if parallel.enabled:
@@ -1105,6 +1123,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             weights,
             max_length,
             precision=request.precision,
+            quant_ctx=quant_ctx,
             verbose=request.verbose,
             parallel_config=parallel,
         )
@@ -1115,6 +1134,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         weights,
         max_length,
         precision=request.precision,
+        quant_ctx=quant_ctx,
         verbose=request.verbose,
         parallel_config=parallel,
     )

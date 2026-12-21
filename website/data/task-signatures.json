@@ -58,7 +58,7 @@
   "speech_transcription": "TextContinuationResult run(const SpeechTranscriptionRequest&, const Config&) const",
   "speech_translation": "TextContinuationResult run(const SpeechTranslationRequest&, const Config&) const",
   "streaming_text_continuation": "TextStream start(const TextContinuationRequest&, const Config&) const",
-  "structured_ranking": "CandidateScoresResult run(const StructuredRankingRequest&, const Config&) const",
+  "structured_ranking": "StructuredRankingResult run(const StructuredRankingRequest&, const Config&) const",
   "text_continuation": "TextContinuationResult run(const TextContinuationRequest&, const Config&) const",
   "text_conversation": "ConversationResult run(const TextConversationRequest&, const Config&) const",
   "text_encoder_decoder_hidden_states": "EncoderDecoderStatesResult run(const TextEncoderDecoderHiddenStatesRequest&, const Config&) const",

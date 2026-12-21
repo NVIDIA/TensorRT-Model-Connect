@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 cmake_minimum_required(VERSION 3.20)
-project(tensorrt_model_connect VERSION 0.1.0 LANGUAGES C CXX CUDA)
+project(tensorrt_model_connect VERSION 0.1.1 LANGUAGES C CXX CUDA)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -91,6 +91,7 @@ add_library(trtmc_core SHARED
   core/runtime/bundle/bundle_format.cpp
   core/runtime/primitives/cuda_common.cpp
   core/runtime/primitives/device_tensor.cpp
+  core/runtime/primitives/engine_timing.cpp
   core/runtime/primitives/trt_common.cpp
 )
 target_include_directories(trtmc_core
@@ -460,6 +461,7 @@ if(TRTMC_BUILD_EXAMPLES)
     trtmc_media_io
     trtmc_c
     trtmc_runtime
+    trtmc_core
     CUDA::cudart
     nlohmann_json::nlohmann_json
   )
@@ -500,6 +502,11 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_cuda_mem_pool PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME cuda_mem_pool COMMAND test_cuda_mem_pool)
   set_tests_properties(cuda_mem_pool PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+
+  add_executable(test_engine_timing core/runtime/tests/test_engine_timing.cpp)
+  target_link_libraries(test_engine_timing PRIVATE trtmc_core)
+  target_compile_options(test_engine_timing PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME engine_timing COMMAND test_engine_timing)
 
   add_executable(test_task_api core/runtime/tests/test_task_api.cpp)
   target_include_directories(test_task_api PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
@@ -783,6 +790,19 @@ if(TRTMC_BUILD_TESTS)
   target_compile_options(test_conditional_forecast_cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_dependencies(test_conditional_forecast_cli trtmc_api_test_backend trtmc_conditional_forecast_fixture)
   add_test(NAME conditional_forecast_cli COMMAND test_conditional_forecast_cli "${_trtmc_api_test_runtime_root}")
+
+  add_library(trtmc_audio_diffusion_fixture SHARED apps/cli/tests/audio_diffusion_family.cpp)
+  target_include_directories(trtmc_audio_diffusion_fixture PRIVATE ${PROJECT_SOURCE_DIR}/core/runtime/include)
+  target_link_libraries(trtmc_audio_diffusion_fixture PRIVATE trtmc_core)
+  set_target_properties(trtmc_audio_diffusion_fixture PROPERTIES
+    OUTPUT_NAME trtmc_model_audio_diffusion_fixture
+    LIBRARY_OUTPUT_DIRECTORY "${_trtmc_api_test_runtime_root}"
+    BUILD_RPATH "\$ORIGIN/../..")
+  add_executable(test_audio_diffusion_cli apps/cli/tests/test_audio_diffusion_cli.cpp)
+  target_link_libraries(test_audio_diffusion_cli PRIVATE trtmc_cli nlohmann_json::nlohmann_json)
+  target_compile_options(test_audio_diffusion_cli PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_dependencies(test_audio_diffusion_cli trtmc_api_test_backend trtmc_audio_diffusion_fixture)
+  add_test(NAME audio_diffusion_cli COMMAND test_audio_diffusion_cli "${_trtmc_api_test_runtime_root}")
 
   add_executable(test_c_api core/api/tests/test_c_api.c)
   target_link_libraries(test_c_api PRIVATE trtmc_c)
@@ -1166,6 +1186,7 @@ if(TRTMC_BUILD_TESTS)
       trtmc_api_test_text_family
       trtmc_api_test_language_family
       trtmc_api_test_numeric_family
+      trtmc_api_test_ranking_family
       trtmc_dataset_test_family
     )
     add_test(NAME benchmark_worker_e2e

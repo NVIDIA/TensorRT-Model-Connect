@@ -34,24 +34,63 @@ internal::RankingFeatureView feature_view(const trtmc_ranking_feature_v1& input)
     return {name, static_cast<internal::RankingFeatureType>(input.type), shape, bytes};
 }
 
+void require_valid_scores(const internal::RankingScores& scores) {
+    if (scores.kind != internal::ScoreKind::Logit &&
+        scores.kind != internal::ScoreKind::Probability &&
+        scores.kind != internal::ScoreKind::Unbounded)
+        throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned an invalid ranking score kind"};
+    for (float score : scores.values)
+        if (!std::isfinite(score) ||
+            (scores.kind == internal::ScoreKind::Probability && (score < 0 || score > 1)))
+            throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned an invalid ranking score"};
+}
+
+trtmc_ranking_output_v1 output_view(const internal::RankingOutput& output) {
+    if (output.shape.empty())
+        throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned a ranking output without axes"};
+    std::uint64_t count = 1;
+    for (const auto extent : output.shape) {
+        if (extent <= 0 || count > std::numeric_limits<std::uint64_t>::max() / extent)
+            throw ApiFailure{TRTMC_INTERNAL_ERROR, "invalid ranking output shape"};
+        count *= extent;
+    }
+    trtmc_ranking_output_v1 view{};
+    view.name = borrowed_string(output.name);
+    view.shape = output.shape.data();
+    view.rank = output.shape.size();
+    const auto set_data = [&](const auto& values, std::uint32_t type) {
+        if (values.size() != count)
+            throw ApiFailure{TRTMC_INTERNAL_ERROR, "ranking output size differs from shape"};
+        view.type = type;
+        view.data = values.data();
+        view.byte_size = values.size() * sizeof(values[0]);
+    };
+    if (const auto* scores = std::get_if<internal::RankingScores>(&output.data)) {
+        set_data(scores->values, TRTMC_RANKING_FLOAT32);
+        require_valid_scores(*scores);
+        view.score_kind = static_cast<std::uint32_t>(scores->kind);
+    } else if (const auto* values = std::get_if<std::vector<std::int32_t>>(&output.data)) {
+        set_data(*values, TRTMC_RANKING_INT32);
+    } else {
+        set_data(std::get<std::vector<std::int64_t>>(output.data), TRTMC_RANKING_INT64);
+    }
+    return view;
+}
+
 struct RankingStorage final : ResultStorage {
-    explicit RankingStorage(internal::CandidateScoresResult result) : value(std::move(result)) {
-        view.scores = matrix_result_view(value.scores);
-        require_valid_scores();
-        view.kind = static_cast<std::uint32_t>(value.kind);
+    explicit RankingStorage(internal::StructuredRankingResult result) : value(std::move(result)) {
+        if (value.outputs.empty())
+            throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned no ranking outputs"};
+        views.reserve(value.outputs.size());
+        std::set<std::string_view> names;
+        for (const auto& output : value.outputs) {
+            if (output.name.empty() || !names.insert(output.name).second)
+                throw ApiFailure{TRTMC_INTERNAL_ERROR, "empty or duplicate ranking output name"};
+            views.push_back(output_view(output));
+        }
     }
-    void require_valid_scores() const {
-        if (value.kind != internal::ScoreKind::Logit &&
-            value.kind != internal::ScoreKind::Probability &&
-            value.kind != internal::ScoreKind::Unbounded)
-            throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned an invalid ranking score kind"};
-        for (float score : value.scores.values)
-            if (!std::isfinite(score) ||
-                (value.kind == internal::ScoreKind::Probability && (score < 0 || score > 1)))
-                throw ApiFailure{TRTMC_INTERNAL_ERROR, "family returned an invalid ranking score"};
-    }
-    internal::CandidateScoresResult value;
-    trtmc_candidate_scores_view_v1 view{};
+    internal::StructuredRankingResult value;
+    std::vector<trtmc_ranking_output_v1> views;
 };
 
 trtmc_status TRTMC_CALL run_ranking(trtmc_model* model,
@@ -84,13 +123,14 @@ trtmc_status TRTMC_CALL run_ranking(trtmc_model* model,
     });
 }
 trtmc_status TRTMC_CALL ranking_view(const trtmc_result* result,
-                                     trtmc_candidate_scores_view_v1* out,
+                                     trtmc_structured_ranking_result_view_v1* out,
                                      trtmc_error** error) noexcept {
     if (out)
         *out = {};
     return guarded(error, [&] {
-        require(out, "ranking result view output is null");
-        *out = require_result<RankingStorage>(result).view;
+        require(out, "ranking outputs view is null");
+        const auto& views = require_result<RankingStorage>(result).views;
+        *out = {views.data(), views.size()};
     });
 }
 trtmc_status TRTMC_CALL cache_stats(trtmc_model* model, trtmc_ranking_cache_stats_v1* out,

@@ -19,3 +19,20 @@ The family manifest compares every probability against Transformers 5.20.2 at
 using two generated text images and two thresholds. Native CPU checks cover
 normalization, channel permutation, equivalent byte/float inputs and rejection
 of invalid image dimensions and nonfinite pixels.
+
+## Quantization
+
+FP8 and NVFP4 are not used; the build accepts only FP32 and rejects
+quantization. This was not measured on GPU for this family. The FP8 recipes in
+this repository run on an fp16 graph, so an fp16 build would come first.
+
+- The checkpoint has 3.55M weights (about 14 MB in fp32, about 2 microseconds
+  to read at about 8 TB/s), so the engine is not bound by weight reads.
+- One 960 x 960 image takes about 4.9 GMAC, spread over narrow layers: the
+  PP-LCNetV3 (scale 0.75) backbone about 1.9 GMAC (1.6 GMAC in 1 x 1 pointwise
+  convolutions of at most 384 channels, 0.2 GMAC depthwise), the four 3 x 3
+  neck convolutions from 96 to 24 channels about 1.6 GMAC, and the 3 x 3 head
+  convolution from 96 to 24 channels at 240 x 240 about 1.2 GMAC. With 24
+  output channels and large feature maps, these layers are bound by reading and
+  writing activations, not by the math that FP8 would speed up.
+- NVFP4: TensorRT has no FP4 convolution, and the model has no linear layer.

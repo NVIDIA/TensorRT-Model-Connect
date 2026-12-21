@@ -14,4 +14,5 @@ runtime-strategy switch.
 - [Quick start](getting-started/quick-start.md)
 - [Supported models](models-recipes/overview.md)
 - [AI-native horizontal scaling architecture](architecture/ai-native-horizontal-scaling.md)
+- [Deploy a private PyTorch model](tutorials/advanced/private-model.md)
 - [Add a family](extend/add-model-family.md)

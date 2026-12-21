@@ -4,7 +4,7 @@
   "hf_revision": "ac2586a34f1a1c03329dbdcdefabd8b6478ddaa7",
   "bundle": "lfm3-1.7b-bf16.bundle",
   "family": "lfm3",
-  "task": "text_generation",
+  "task": "text_continuation",
   "precision": "bf16",
   "trust_remote_code": true,
   "tensor_parallel_size": 1,

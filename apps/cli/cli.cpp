@@ -131,6 +131,10 @@ const std::unordered_map<std::string, CommandSpec>& command_specs() {
          {CommandKind::kGenerateAudio,
           {"--prompt", "--description", "--output", "--max-new-tokens", "--talker-max-new-tokens",
            "--seed", "--stream", "--chunk-frames", "--language"}}},
+        {"generate-audio-diffusion",
+         {CommandKind::kGenerateAudioDiffusion,
+          {"--prompt", "--negative-prompt", "--output", "--num-steps", "--guidance-scale",
+           "--duration-seconds", "--seed", "--initial-latents-raw"}}},
         {"transcribe",
          {CommandKind::kTranscribe,
           {"--input", "--max-output-tokens", "--source-language", "--target-language",
@@ -189,7 +193,8 @@ void load_byok_extension(const Command& command) {
                             command.options.at("--byok-name"), command.runtime_root);
 }
 
-std::string take_value(int argc, char** argv, int& index, const std::string& option) {
+std::string take_value(int argc, char** argv, int& index, const std::string& option,
+                       bool allow_empty = false) {
     if (index + 1 >= argc)
         throw std::invalid_argument(option + " requires a value");
     ++index;
@@ -198,7 +203,7 @@ std::string take_value(int argc, char** argv, int& index, const std::string& opt
                             option == "--context" || option == "--text" || option == "--query" ||
                             option == "--document" || option == "--system-prompt" ||
                             option == "--text-pair" || option == "--title" || option == "--body";
-    if (value.empty() && !text_input)
+    if (value.empty() && !text_input && !allow_empty)
         throw std::invalid_argument(option + " requires a non-empty value");
     return value;
 }
@@ -302,6 +307,8 @@ std::int32_t checked_count(std::size_t count, const std::string& field) {
         throw std::runtime_error(field + " has too many elements");
     return static_cast<std::int32_t>(count);
 }
+
+constexpr std::uint64_t kMaxRawLatentBytes = 256ULL * 1024ULL * 1024ULL;
 
 std::vector<float> read_float32_file(const std::string& path, std::uint64_t max_bytes) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
@@ -572,7 +579,7 @@ ImageGenerationConfig image_config(const Command& command) {
     if (has_option(command, "--initial-latents-raw")) {
         const std::uint64_t max_bytes = (command.kind == CommandKind::kGenerateVideo ||
                                          command.kind == CommandKind::kGenerateWorld)
-                                            ? (256ULL * 1024ULL * 1024ULL)
+                                            ? kMaxRawLatentBytes
                                             : 0ULL;
         config.initial_latents =
             read_float32_file(command.options.at("--initial-latents-raw"), max_bytes);
@@ -854,7 +861,10 @@ Command parse_args(int argc, char** argv) {
         }
         if (command.options.count(option) != 0)
             throw std::invalid_argument(option + " may be specified only once");
-        command.options.emplace(option, take_value(argc, argv, index, option));
+        const bool optional_negative_prompt =
+            command.kind == CommandKind::kGenerateAudioDiffusion && option == "--negative-prompt";
+        command.options.emplace(option,
+                                take_value(argc, argv, index, option, optional_negative_prompt));
     }
     const int byok_option_count = static_cast<int>(command.options.count("--byok-library") +
                                                    command.options.count("--byok-function") +
@@ -1583,6 +1593,30 @@ int dispatch(const Command& command, ITask& task, std::ostream& output) {
                             {"num_samples", result.samples.size()}});
         return EXIT_SUCCESS;
     }
+    case CommandKind::kGenerateAudioDiffusion: {
+        AudioDiffusionConfig config;
+        config.num_steps = int_option(command, "--num-steps", config.num_steps, 0);
+        config.duration_seconds =
+            float_option(command, "--duration-seconds", config.duration_seconds);
+        config.guidance_scale = float_option(command, "--guidance-scale", config.guidance_scale);
+        config.seed = int_option(command, "--seed", config.seed, -1);
+        if (has_option(command, "--negative-prompt"))
+            config.negative_prompt = command.options.at("--negative-prompt");
+        if (has_option(command, "--initial-latents-raw")) {
+            config.initial_latents =
+                read_float32_file(command.options.at("--initial-latents-raw"), kMaxRawLatentBytes);
+        }
+        const auto path = require_option(command, "--output");
+        const auto result = require_interface<IAudioDiffusionGeneration>(task).generate_audio(
+            require_option(command, "--prompt"), config);
+        require_finite(result.samples, "generated audio");
+        io::write_wav(result, path);
+        write_json(output, {{"output", path},
+                            {"sample_rate", result.sample_rate},
+                            {"num_channels", result.num_channels},
+                            {"num_samples", result.samples.size()}});
+        return EXIT_SUCCESS;
+    }
     case CommandKind::kTranscribe: {
         const AudioResult audio = read_audio(require_option(command, "--input"));
         auto& transcription = require_interface<ITranscription>(task);
@@ -2080,7 +2114,8 @@ void print_usage(std::ostream& output) {
               "  classify-video, extract-audio-features, retrieve-embeddings, detect-keypoints,\n"
               "  embed-av, predict-structure, disparity, depth, geometry,\n"
               "  segment,\n"
-              "  segment-prompted, describe-video, video-segment, generate-audio, transcribe,\n"
+              "  segment-prompted, describe-video, video-segment, generate-audio,\n"
+              "  generate-audio-diffusion, transcribe,\n"
               "  encode-audio, decode-audio,\n"
               "  transcribe-batch, transcribe-streaming, speak, speech-session, generate-image,\n"
               "  generate-image-batch, generate-video,\n"

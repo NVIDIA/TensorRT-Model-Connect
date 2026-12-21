@@ -4,7 +4,7 @@
   "hf_revision": "bb09c99d180016eac6819df3dae68edb1690fdee",
   "bundle": "marian-en-ru-fp8.bundle",
   "family": "marian",
-  "task": "text_generation",
+  "task": "conditional_text_generation",
   "precision": "fp16",
   "quantization": "fp8",
   "testcases": [

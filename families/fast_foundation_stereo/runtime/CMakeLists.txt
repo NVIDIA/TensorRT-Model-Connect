@@ -56,6 +56,10 @@ install(TARGETS trtmc_model_fast_foundation_stereo
 )
 
 if(TRTMC_BUILD_TESTS)
+  add_executable(test_fast_foundation_stereo_sdk_c ../tests/sdk_consumer.c)
+  target_link_libraries(test_fast_foundation_stereo_sdk_c PRIVATE trtmc_c)
+  set_target_properties(test_fast_foundation_stereo_sdk_c PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_dependencies(trtmc_model_fast_foundation_stereo test_fast_foundation_stereo_sdk_c)
   add_executable(test_fast_foundation_stereo_preprocess
     ${PROJECT_SOURCE_DIR}/families/fast_foundation_stereo/tests/cpp/test_fast_foundation_stereo_preprocess.cpp
   )
@@ -75,4 +79,5 @@ if(TRTMC_BUILD_TESTS)
     NAME fast_foundation_stereo_preprocess
     COMMAND test_fast_foundation_stereo_preprocess
   )
+  set_tests_properties(fast_foundation_stereo_preprocess PROPERTIES LABELS cpu)
 endif()
