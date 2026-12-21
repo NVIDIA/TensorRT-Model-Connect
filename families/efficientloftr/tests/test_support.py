@@ -14,7 +14,7 @@ def test_supported_checkpoint():
     support = describe(metadata)
     assert support.tasks == ("images_to_keypoint_matches",)
     assert support.default_task == "images_to_keypoint_matches"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_other_architecture_is_not_claimed():
