@@ -115,7 +115,11 @@ def test_plan_reads_generation_size_from_benchmark_problem_metadata(monkeypatch)
     monkeypatch.setitem(sys.modules, "trtmc_aiperf_plugins.benchmarks", fake_benchmarks)
     monkeypatch.setattr(absolute, "selection_environment", lambda *args, **kwargs: {})
 
-    planned = absolute.plan(Environment({}), {"operation": "generate"}, {"suite": "mmlu", "plugin": "mmlu"})
+    planned = absolute.plan(
+        Environment({}),
+        {"operation": "generate", "candidate": {"checkpoint": "org/model"}, "reference": {}},
+        {"suite": "mmlu", "plugin": "mmlu"},
+    )
     assert planned == [{"task": "mmlu_math", "gold": "A", "probe_prompt": "2 + 2 = ?", "generation_size": 8}]
     for endpoint, expected_route in (("chat", "/v1/chat/completions"), ("completions", "/v1/completions")):
         model = {"operation": "generate", "absolute": [{"suite": "mmlu", "plugin": "mmlu", "endpoint": endpoint}]}
