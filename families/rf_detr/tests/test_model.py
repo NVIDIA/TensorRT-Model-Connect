@@ -90,7 +90,7 @@ def test_processor_semantics_are_preserved(tmp_path, changes):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"dynamic_kv_cache": True},
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
