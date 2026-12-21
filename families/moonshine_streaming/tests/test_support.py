@@ -9,6 +9,7 @@ def test_moonshine_streaming_has_one_speech_owner():
     assert family == "moonshine_streaming"
     assert support.tasks == ("speech_transcription",)
     assert support.default_task == "speech_transcription"
+    assert support.default_precision == "fp16"
 
 
 def test_encoder_only_is_not_a_transcription_model():

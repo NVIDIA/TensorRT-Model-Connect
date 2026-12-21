@@ -6,5 +6,5 @@ describe = family_support(
     model_types=("moonshine_streaming",),
     tasks=("speech_transcription",),
     default_task="speech_transcription",
-    default_precision="fp32",
+    default_precision="fp16",
 )

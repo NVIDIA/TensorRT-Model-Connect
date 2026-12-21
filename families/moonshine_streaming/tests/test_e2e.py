@@ -235,6 +235,37 @@ def _run_json(
         return payloads[0]
 
 
+def _word_error_rate(hypothesis: str, reference: str) -> float:
+    """Word-level edit distance over the reference length, on lower-case words without punctuation."""
+    import re
+
+    def words(text):
+        return re.sub(r"[^a-z0-9' ]", " ", text.lower()).split()
+
+    hyp, ref = words(hypothesis), words(reference)
+    previous = list(range(len(hyp) + 1))
+    for index, word in enumerate(ref, 1):
+        current = [index]
+        for column, other in enumerate(hyp, 1):
+            current.append(
+                min(
+                    previous[column] + 1,
+                    current[column - 1] + 1,
+                    previous[column - 1] + (word != other),
+                )
+            )
+        previous = current
+    return previous[-1] / max(len(ref), 1)
+
+
+def test_word_error_rate_counts_word_edits():
+    assert _word_error_rate("the cat sat", "the cat sat") == 0.0
+    assert _word_error_rate("The cat, sat.", "the cat sat") == 0.0
+    assert _word_error_rate("the dog sat", "the cat sat") == 1 / 3
+    assert _word_error_rate("the cat", "the cat sat") == 1 / 3
+    assert _word_error_rate("", "the cat sat") == 1.0
+
+
 def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch, request):
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
@@ -332,7 +363,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch, request):
             "en",
         )
         record_evidence("inputs", {"gain": gain, "audio": path, "sample_rate": 16000})
-        record_evidence("thresholds", {"text": "exact equality", "token_ids": "exact equality"})
+        bound = case.get("max_word_error_rate")
+        if bound is None:
+            record_evidence("thresholds", {"text": "exact equality", "token_ids": "exact equality"})
+        else:
+            record_evidence("thresholds", {"max_word_error_rate": bound})
         record_evidence("native", {"gain": gain, **payload})
         record_evidence(
             "reference",
@@ -344,20 +379,28 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch, request):
                 "token_ids": expected_ids,
             },
         )
-        with evidence_stage("comparison"):
-            assert payload["token_ids"] == expected_ids
-        with evidence_stage("comparison"):
-            assert payload["text"] == expected_text
+        word_error_rate = _word_error_rate(payload["text"], expected_text)
+        if bound is None:
+            with evidence_stage("comparison"):
+                assert payload["token_ids"] == expected_ids
+            with evidence_stage("comparison"):
+                assert payload["text"] == expected_text
+        else:
+            # fp16 and FP8 builds round differently from the float32 reference, so a near tie can
+            # pick another token; the transcript must stay within the case's word error rate.
+            with evidence_stage("comparison"):
+                assert (
+                    payload["token_ids"]
+                    and payload["token_ids"][-1] == reference.config.eos_token_id
+                )
+            with evidence_stage("comparison"):
+                assert word_error_rate <= bound, (word_error_rate, payload["text"], expected_text)
         with evidence_stage("comparison"):
             assert len(expected_text.split()) >= 30
         with evidence_stage("comparison"):
             assert expected_ids[-1] == reference.config.eos_token_id
-        _record_comparison(
-            tmp_path,
-            f"transcript-{gain}",
-            payload,
-            {"text": expected_text, "token_ids": expected_ids},
-            [
+        if bound is None:
+            checks = [
                 {
                     "name": "token_mismatch",
                     "actual": int(payload["token_ids"] != expected_ids),
@@ -372,6 +415,25 @@ def test_official_checkpoint_e2e(case_name, tmp_path, monkeypatch, request):
                     "expected": 0,
                     "passed": payload["text"] == expected_text,
                 },
-            ],
+            ]
+        else:
+            checks = [
+                {
+                    "name": "word_error_rate",
+                    "actual": word_error_rate,
+                    "operator": "<=",
+                    "expected": bound,
+                    "passed": word_error_rate <= bound,
+                }
+            ]
+        _record_comparison(
+            tmp_path,
+            f"transcript-{gain}",
+            payload,
+            {"text": expected_text, "token_ids": expected_ids},
+            checks,
         )
-        print(f"Moonshine gain={gain}, exact tokens={len(expected_ids)}, text={expected_text!r}")
+        print(
+            f"Moonshine gain={gain}, tokens={len(expected_ids)}, word error rate vs reference "
+            f"{word_error_rate:.4f}, exact={payload['token_ids'] == expected_ids}, text={expected_text!r}"
+        )
