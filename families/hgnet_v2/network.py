@@ -24,10 +24,11 @@ def fold_batch_norm(kernel, gamma, beta, mean, variance):
 
 
 class _Graph:
-    def __init__(self, trt, network, weights):
+    def __init__(self, trt, network, weights, dtype=np.float32):
         self.trt = trt
         self.network = network
         self.weights = weights
+        self.dtype = dtype
         self.constants = []
 
     def _weight(self, name, shape):
@@ -49,6 +50,11 @@ class _Graph:
         folded, bias = fold_batch_norm(
             raw, *(self._weight(f"{norm}.{field}", (channels,)) for field in fields)
         )
+        if self.dtype != np.float32:
+            with np.errstate(over="ignore"):
+                folded, bias = folded.astype(self.dtype), bias.astype(self.dtype)
+            if not np.isfinite(folded).all() or not np.isfinite(bias).all():
+                raise ValueError(f"HGNetV2 fused weights of {name} overflow FP16")
         self.constants.extend((folded, bias))
         counter_name = f"{norm}.num_batches_tracked"
         if counter_name in self.weights:
@@ -121,7 +127,16 @@ class _Graph:
         return x
 
 
-def build_plan(weights_path, *, verbose=False):
+def build_plan(weights_path, *, precision="fp16", verbose=False):
+    """Serialized plan; ``precision`` is the work precision (fp16 or fp32).
+
+    The input and the three maps stay FP32 at the engine boundary. In fp16 the
+    batch norms are folded in FP64, then the folded weights and every activation
+    are fp16 (TensorRT strongly typed network).
+    """
+    if precision not in ("fp16", "fp32"):
+        raise ValueError(f"HGNetV2 precision must be fp16 or fp32, got {precision!r}")
+    half = precision == "fp16"
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -132,14 +147,16 @@ def build_plan(weights_path, *, verbose=False):
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 2 << 30)
 
-    graph = _Graph(trt, network, load_file(weights_path))
+    graph = _Graph(trt, network, load_file(weights_path), np.float16 if half else np.float32)
     image = network.add_input("pixel_values", trt.float32, (1, 3, IMAGE_SIZE, IMAGE_SIZE))
-    x = graph.stem(image)
+    x = network.add_cast(image, trt.float16).get_output(0) if half else image
+    x = graph.stem(x)
     for index in range(len(STAGES)):
         x = graph.stage(x, index)
         if index > 0:
-            x.name = f"stage{index + 1}"
-            network.mark_output(x)
+            output = network.add_cast(x, trt.float32).get_output(0) if half else x
+            output.name = f"stage{index + 1}"
+            network.mark_output(output)
     if graph.weights:
         raise ValueError(f"Unexpected HGNetV2 checkpoint tensor {min(graph.weights)!r}")
     plan = builder.build_serialized_network(network, config)

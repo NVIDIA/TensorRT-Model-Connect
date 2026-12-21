@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Build the HGNet-V2 B4 feature pyramid from an FP32 checkpoint."""
+"""Build the HGNet-V2 B4 feature pyramid from an FP32 checkpoint (fp16 engine by default)."""
 
 import json
 from pathlib import Path
@@ -101,8 +101,9 @@ def _validate_config(root):
 
 
 def build(request, writer):
-    if (request.task, request.backend, request.precision) != (TASK, "trt", "fp32"):
-        raise ValueError("HGNetV2 requires the FP32 TensorRT spatial-feature task")
+    precision = str(request.precision).lower()
+    if (request.task, request.backend) != (TASK, "trt") or precision not in ("fp16", "fp32"):
+        raise ValueError("HGNetV2 requires the fp16 or fp32 TensorRT spatial-feature task")
     if request.dynamic_kv_cache:
         raise NotImplementedError("hgnet_v2 does not support dynamic_kv_cache")
     if (
@@ -129,6 +130,6 @@ def build(request, writer):
 
     from .network import build_plan
 
-    plan = build_plan(root / "model.safetensors", verbose=request.verbose)
+    plan = build_plan(root / "model.safetensors", precision=precision, verbose=request.verbose)
     writer.set_header(family="hgnet_v2", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
