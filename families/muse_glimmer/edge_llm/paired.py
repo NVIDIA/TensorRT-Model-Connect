@@ -44,8 +44,8 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path, pac
     source = Path(request.model_dir)
     draft = Path(request.companion)
     tree = request.execution_variant == "dflash_tree"
-    if tree and package["version"] != "0.12.0":
-        raise ValueError("Muse-Glimmer DDTree requires the 0.12.0 Edge SDK")
+    if tree and package["version"] not in builder.RELEASE_REVISIONS:
+        raise ValueError("Muse-Glimmer DDTree requires a 0.12 Edge SDK")
     version = companion_version(draft, tree=tree)
     weight_format = builder.request_weight_format(request, raw)
     limit = request.max_sequence_length or 1024
@@ -64,7 +64,7 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path, pac
         prepend_paths={"LD_LIBRARY_PATH": str(Path(package["plugin"]).parent)},
     )
     exporter = builder.export_prefix(request, package, target)
-    current = package["version"] == "0.12.0"
+    current = package["version"] in builder.RELEASE_REVISIONS
     for role, subdirectory, flag, profile in (
         ("base", "llm", "--specBase", "--maxSpecVerifyTokens" if current else "--maxVerifyTreeSize"),
         ("draft", "dflash_draft", "--specDraft", "--maxSpecDraftTokens" if current else "--maxDraftTreeSize"),

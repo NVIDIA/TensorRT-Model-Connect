@@ -1,0 +1,17 @@
+{
+  "name": "markuplm-base-default-xpath",
+  "hf_id": "microsoft/markuplm-base",
+  "hf_revision": "7b1ef356189e6803bd5b58b305c783fd1d395ae6",
+  "family": "markuplm",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "markuplm-base-default-xpath.bundle",
+  "testcases": [
+    {
+      "name": "markuplm-base-default-xpath",
+      "premerge": true
+    }
+  ]
+}

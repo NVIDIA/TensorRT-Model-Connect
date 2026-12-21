@@ -104,6 +104,14 @@ def test_dense_config_covers_all_four_lfm2_sizes(
     assert parsed.default_cache_length == 32768
     assert all(parsed.layer_types[index] == "full_attention" for index in attention_indices)
 
+    if not auto_adjust:
+        updated = dict(raw)
+        del updated["rope_theta"]
+        updated["rope_parameters"] = {"rope_theta": 10_000_000.0, "rope_type": "default"}
+        assert validate_dense_lfm2_config(_config(updated)).rope_theta == 10_000_000.0
+        with pytest.raises(ValueError, match="rope_parameters.rope_theta"):
+            validate_dense_lfm2_config(_config(dict(updated, rope_theta=1_000_000.0)))
+
 
 def test_lfm2_350m_architecture_accounts_for_every_checkpoint_parameter() -> None:
     vocab = 65536

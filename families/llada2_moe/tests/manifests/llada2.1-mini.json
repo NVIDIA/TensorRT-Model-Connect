@@ -1,0 +1,65 @@
+{
+  "name": "llada2.1-mini",
+  "hf_id": "inclusionAI/LLaDA2.1-mini",
+  "hf_revision": "20e64e2ad21644d0e5248586ed9c942cdd45de0f",
+  "bundle": "llada2.1-mini.bundle",
+  "family": "llada2_moe",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "trust_remote_code": false,
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 160,
+  "transformers_version": "5.19.0",
+  "testcases": [
+    {
+      "name": "llada2.1-mini",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompts": [
+        "Hello",
+        "Hi.",
+        "Caf\u00e9",
+        "Hello"
+      ],
+      "system_prompts": [
+        "",
+        "",
+        "",
+        ""
+      ],
+      "modes": [
+        "quality",
+        "quality",
+        "speed",
+        "quality"
+      ],
+      "thresholds": [
+        0.7,
+        0.7,
+        0.5,
+        0.7
+      ],
+      "token_budgets": [
+        8,
+        8,
+        8,
+        8
+      ],
+      "chat_templates": [
+        false,
+        true,
+        false,
+        false
+      ],
+      "inputs": {
+        "prompt": "Hello",
+        "max_new_tokens": 8,
+        "temperature": 0,
+        "use_chat_template": false,
+        "generation_mode": "quality",
+        "block_length": 8,
+        "threshold": 0.7
+      }
+    }
+  ]
+}

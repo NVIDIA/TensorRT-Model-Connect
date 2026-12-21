@@ -20,3 +20,25 @@ def test_builder_still_rejects_other_activations_and_models():
         _validate_identity({"model_type": "jina_embeddings_v3", "hidden_act": "relu"})
     with pytest.raises(ValueError, match="checkpoint"):
         _validate_identity({"model_type": "bert", "hidden_act": "gelu"})
+
+
+def test_default_precision_is_fp16():
+    support = describe(ModelMetadata({"model_type": "jina_embeddings_v3"}, {}))
+    assert support.default_precision == "fp16"
+
+
+@pytest.mark.parametrize("precision", ["bf16", "int8"])
+def test_builder_rejects_other_precisions(tmp_path, precision):
+    from tensorrt_model_connect import BuildRequest
+
+    from families.jina_embeddings_v3.model import build
+
+    request = BuildRequest(
+        model_dir=tmp_path,
+        output_path=tmp_path / "jina.bundle",
+        family="jina_embeddings_v3",
+        precision=precision,
+        task="text_to_embedding",
+    )
+    with pytest.raises(NotImplementedError, match="fp16 or fp32"):
+        build(request, None)

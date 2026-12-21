@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# The official E2E reference uses Transformers' Zamba2ForCausalLM. Transformers 5.2.0
+# has a hybrid_layer_count weight-tying defect in Zamba2Model.get_layers() on
+# Zyphra/Zamba2-7B-Instruct; 5.22.2 fixes it and uses memory-bounded einsum SSD.
+transformers==5.22.2
+tokenizers==0.23.3
+# Pin huggingface-hub within 1.x so pip does not resolve 2.x on top of the CI image.
+huggingface-hub==1.33.0
+numpy>=1.24,<2.5

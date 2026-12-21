@@ -12,6 +12,7 @@
 #include "trtmc/features.hpp"
 #include "trtmc/image.hpp"
 #include "trtmc/language.hpp"
+#include "trtmc/mesh.hpp"
 #include "trtmc/numeric.hpp"
 #include "trtmc/perception.hpp"
 #include "trtmc/point_cloud.hpp"

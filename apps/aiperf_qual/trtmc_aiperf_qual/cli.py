@@ -183,7 +183,7 @@ def recheck_reports(outs: Sequence[Path], environment, only: Sequence[str] = (),
         result["performance"] = [item for item in result.get("performance", [])
                                  if item.get("kind") != "natural_dataset" or item.get("request") not in names] + measured
         result["aiperf_metrics"] = aiperf_metrics.entries(evidence.batches)
-        temporary.write_text("".join(json.dumps(batch, default=str) + "\n" for batch in evidence.batches))
+        execution.write_batches_snapshot(temporary, evidence.batches)
         preserve_original(out)
         recorded = out / "execution.rechecked.jsonl"
         temporary.replace(recorded)
@@ -231,6 +231,18 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
         if not path.is_file():
             continue
         result = compat.report(json.loads(path.read_text()))
+        is_smoke = (result.get("mode") == "smoke"
+                    or (result.get("verdict") or {}).get("category") in ("smoke-pass", "smoke-fail"))
+        if not is_smoke:
+            original_path = out / ORIGINAL_REPORT
+            if original_path.is_file():
+                try:
+                    original_report = json.loads(original_path.read_text())
+                except (OSError, ValueError):
+                    original_report = {}
+                if isinstance(original_report, dict):
+                    is_smoke = (original_report.get("mode") == "smoke"
+                                or (original_report.get("verdict") or {}).get("category") in ("smoke-pass", "smoke-fail"))
         model = compat.configuration(json.loads((out / "model.json").read_text()))
         if selection_cache is None and environment is None and result.get("performance_source") == "quality":
             from .benchmark_perf import refresh
@@ -249,6 +261,8 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
                     changed |= status != entry.get("status")
                     entry.update(status=status, reasons=reasons)
             result["verdict"] = judge.verdict(result, expected_suites=list(expected_suites(model)), expected_modes=0)
+            if is_smoke:  # a smoke result stays a smoke result
+                result["verdict"] = smoke_verdict(result)
             preserve_original(out)
             result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT,
                                   "benchmark_timings_refreshed": True, "accuracy_contract_preserved": not changed}
@@ -265,6 +279,8 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
                 fixed = {item.get("request") for item in result.get("performance", []) if item.get("gate", True)}
                 result["verdict"] = judge.verdict(result, expected_suites=list(expected_suites(model)),
                     expected_modes=0 if result.get("performance_source") == "quality" else len(fixed))
+                if is_smoke:  # a smoke result stays a smoke result
+                    result["verdict"] = smoke_verdict(result)
                 result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT}
                 write_report(out, result)
                 print(json.dumps({"out": str(out), **result["verdict"]}))
@@ -336,7 +352,7 @@ def rejudge_reports(outs: Sequence[Path], environment=None, *, selection_cache: 
         result["accuracy"] += missing_results(model, result["accuracy"], result.get("errors") or {})
         result["verdict"] = judge.verdict(result, expected_suites=list(expected_suites(model)),
                                           expected_modes=len(requests) if policy else 0)
-        if result.get("mode") == "smoke":  # a smoke result stays a smoke result
+        if is_smoke:  # a smoke result stays a smoke result
             result["verdict"] = smoke_verdict(result)
         preserve_original(out)
         result["rejudged"] = {"time": time.time(), "original": ORIGINAL_REPORT}
@@ -452,6 +468,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                                                "this machine's environment file")
     check.add_argument("--fix", action="store_true")
     check.add_argument("--environment", type=Path, help="also check paths, interpreters, GPU, and model list")
+    pf = commands.add_parser("preflight", help="verify family DSOs, real ref-env compatibility, and dataset plans "
+                                               "before launching a qualification campaign")
+    pf.add_argument("--environment", type=Path, required=True)
+    pf.add_argument("--profile", action="append", help="only these profiles (names or glob patterns)")
+    pf.add_argument("--ignore-exclusions", action="store_true", help=IGNORE_HELP)
+    pf.add_argument("--prepare-env", action="store_true",
+                    help="materialize missing reference environments so compatibility runs inside the actual ref-env")
+    pf.add_argument("--skip-datasets", action="store_true", help="skip dataset plan sample-count validation")
+    pf.add_argument("--online", action="store_true", help="allow HF Hub network fetches during compatibility probes")
     text = commands.add_parser("text-profile", help="profile text through trtmc-server without qualification verdicts")
     text.add_argument("--environment", type=Path, required=True)
     text.add_argument("--config", type=Path, required=True)
@@ -692,6 +717,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 build = ensure_bundle(environment, model, out, reference_python(environment, model))  # reused if built
                 (out / "build.json").write_text(json.dumps(build, indent=2))
                 if build["status"] == "failed":
+                    failed_order = {
+                        "model": name,
+                        "status": "build-failed",
+                        "order_effect": None,
+                        "largest": None,
+                        "above_limit": None,
+                        "problems": [str(build.get("reason") or "bundle build failed")],
+                    }
+                    (out / "order.json").write_text(json.dumps(failed_order, indent=2, default=str))
                     print(json.dumps({"model": name, "status": "build-failed", "reason": build.get("reason")}), flush=True)
                     continue
                 result = order_check(environment, model, out)
@@ -704,6 +738,45 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             names, _ = machine_list()
             return write_matrix(environment, names, arguments.output)
+        if arguments.command == "preflight":
+            from . import preflight
+
+            names, excluded = machine_list()
+            overall = 0
+            for item in excluded:
+                print(json.dumps({**item, "status": "excluded", "category": "excluded"}), flush=True)
+            if arguments.profile and excluded:
+                overall = max(overall, 2)
+            for name in names:
+                try:
+                    model = resolve_model(name, environment)
+                except ConfigError as error:
+                    print(json.dumps({"profile": name, "status": "fail", "phase": "support_resolution",
+                                      "problems": [str(error)]}), flush=True)
+                    overall = max(overall, 2)
+                    continue
+                try:
+                    report = preflight.preflight_model(
+                        environment,
+                        model,
+                        prepare_env=arguments.prepare_env,
+                        check_datasets=not arguments.skip_datasets,
+                        offline=not arguments.online,
+                    )
+                except Exception as error:  # noqa: BLE001 - isolate per-profile failures across the batch
+                    report = {
+                        "profile": name,
+                        "family": model.get("family"),
+                        "task": model.get("task"),
+                        "status": "fail",
+                        "skipped_checks": [],
+                        "checks": {},
+                        "problems": [f"{type(error).__name__}: {error}"[:400]],
+                    }
+                print(json.dumps(report), flush=True)
+                if report["status"] in ("fail", "blocked"):
+                    overall = max(overall, 1)
+            return overall
         if arguments.command == "plan":
             from .runner import applies, native_modes, quality_only
 

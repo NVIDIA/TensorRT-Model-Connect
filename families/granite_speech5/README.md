@@ -7,7 +7,7 @@ at revision `b8e0718e5b6d70b2e079add8a07c7689c95b89f1`.
 | | |
 |---|---|
 | Task | `speech_transcription` |
-| Precision | `bf16` (default, the checkpoint's precision) or `fp32` |
+| Precision | `bf16` (default, the checkpoint's precision) or `fp32`; `--quantization fp8` (see Quantization) |
 | Input | 16 kHz float PCM; channels are averaged as the reference feature extractor does; other rates are refused (no resampler) |
 | Length | one CTC frame (1,120 samples) up to `max_sequence_length` samples (default 480,000 = 30 s, at most 600 s) |
 | Decoding | greedy CTC: the first largest logit per 80 ms frame, repeats collapsed, the blank (`<unk>`, id 0) dropped, then the tokenizer's decoding with special tokens skipped |
@@ -32,6 +32,28 @@ encoder or tokenizer decoder, grouped key/value heads, an even convolution kerne
 `subsample_layers`, a pad token that differs between the model and the tokenizer, and special or added tokens that
 the tokenizer configuration registers beyond `tokenizer.json`. `source_language` is refused: the model
 transcribes the spoken language without a hint.
+
+## Quantization
+
+`--quantization fp8` (with the default `bf16`, or with `fp32`) quantizes the original checkpoint at build time; FP8
+weights are never stored. In every Conformer block the two linears of both feed-forward modules, the query, key,
+value and output projections and the two pointwise linears of the convolution module (160 projections) get
+per-tensor FP8 weights (amax / 448, floor 2^-24) and static activation scales from `fp8_activation_scales.json`,
+calibrated with ModelOpt `FP8_DEFAULT_CFG` (max) on 128 LibriSpeech `clean` validation clips
+(`calibrate_fp8_scales.py`). Each product is `Quantize -> Dequantize` in the work type, then the bias is added. The
+front end, `input_linear`, the depthwise convolution, the relative positions, the norms, the attention products,
+`out_mid` and the CTC head are not quantized.
+
+| Build (TensorRT 11.4, one clip) | B200 10 s / 30 s | B300 10 s / 30 s | Plan |
+|---|---|---|---|
+| fp32 | 6.63 / 11.64 ms | 6.30 / 11.01 ms | 1811 MiB |
+| bf16 (default) | 2.37 / 3.35 ms | 2.24 / 3.11 ms | 943 MiB |
+| bf16 + FP8 | 2.07 / 2.85 ms (1.15x / 1.18x) | 1.93 / 2.59 ms (1.16x / 1.20x) | 529 MiB |
+
+Word error rate on 100 `clean` and 100 `other` LibriSpeech test clips of at most 30 s (B200; calibration used the
+validation split): float32 Transformers 1.50 % / 3.09 %, bf16 engine 1.50 % / 3.09 %, FP8 engine 1.40 % / 3.15 %;
+86 % to 87 % of the FP8 transcripts equal the float32 ones (bf16: 99 %). No build gives a non-finite logit on the
+test clips or on silence, loud noise, full-scale square waves and the shortest and longest clips.
 
 ## Use
 

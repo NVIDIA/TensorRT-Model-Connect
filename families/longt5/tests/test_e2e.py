@@ -1,7 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned LongT5 reference comparisons through the CLI and both SDKs."""
+"""Pinned LongT5 reference comparisons through the CLI and both SDKs.
+
+Oracles: a case without ``logit_margin`` (float32 bundle) must generate exactly the float32
+transformers model's greedy tokens and text. A case with ``logit_margin`` (bf16 and
+quantized bundles, whose rounding can flip a near tie) passes when every generated token is
+within that margin of the float32 model's largest logit given the same source and the
+bundle's own earlier tokens, and both SDKs return the CLI's tokens and text.
+"""
 
 import json
 import os
@@ -12,16 +19,25 @@ import pytest
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
 
-from .reference import load_reference, reference_ids
+from families.longt5.reference.model import greedy_gaps, load_reference, reference_ids
 from .tokenizer_parity import check_tokenizer
 
 
 ROOT = Path(__file__).parent
 FAMILY = "longt5"
-MANIFEST = json.loads(
-    (ROOT / "manifests" / "longt5-scientific-simplification.json").read_text(encoding="utf-8")
-)
-CASES = {case["name"]: case for case in MANIFEST["testcases"]}
+MANIFESTS = {
+    manifest["name"]: manifest
+    for manifest in (
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((ROOT / "manifests").glob("*.json"))
+    )
+}
+# Every manifest builds the same pinned checkpoint, at its own precision.
+assert len({(m["hf_id"], m["hf_revision"]) for m in MANIFESTS.values()}) == 1
+OWNER = {case["name"]: m for m in MANIFESTS.values() for case in m["testcases"]}
+CASES = {case["name"]: case for m in MANIFESTS.values() for case in m["testcases"]}
+assert len(CASES) == sum(len(m["testcases"]) for m in MANIFESTS.values())
+CHECKPOINT = next(iter(MANIFESTS.values()))
 
 
 def _selector_set(items) -> set[str]:
@@ -31,10 +47,10 @@ def _selector_set(items) -> set[str]:
 def _matching_cases(models, cases, *, targeted) -> list[str]:
     allowed = [
         name for name in CASES
-        if not models or models.intersection((FAMILY, MANIFEST["name"], name))
+        if not models or models.intersection((FAMILY, OWNER[name]["name"], name))
     ]
     selected = [name for name in allowed if not cases or name in cases]
-    model_names = {FAMILY, MANIFEST["name"], *CASES}
+    model_names = {FAMILY, *MANIFESTS, *CASES}
     for kind, unsupported in (("model", models - model_names), ("testcase", cases - CASES.keys())):
         unknown = {name for name in unsupported if name.startswith(f"{FAMILY}-")}
         if unknown:
@@ -126,10 +142,10 @@ def longt5_checkpoint(tmp_path_factory):
 
     directory = Path(
         snapshot_download(
-            repo_id=MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            repo_id=CHECKPOINT["hf_id"], revision=CHECKPOINT["hf_revision"], local_files_only=True
         )
     )
-    assert directory.name == MANIFEST["hf_revision"]
+    assert directory.name == CHECKPOINT["hf_revision"]
     runtime = _required_path("TRTMC_RUNTIME_ROOT")
     binary = _required_path("TRTMC_BINARY")
     native_dir = _required_path("TRTMC_NATIVE_BUILD_DIR")
@@ -137,21 +153,30 @@ def longt5_checkpoint(tmp_path_factory):
     assert (runtime / "libtrtmc_backend_trt.so").is_file()
     assert torch.cuda.is_available(), "selected LongT5 E2E requires a CUDA GPU"
     output = tmp_path_factory.mktemp(FAMILY)
-    bundle = output / MANIFEST["bundle"]
     check_tokenizer(
         native_dir / "test_longt5_tokenizer",
         directory / "tokenizer.json",
         output / "tokenizer.json",
         [_source(case)[1] for case in CASES.values()],
     )
-    build(
-        BuildRequest(
-            model_dir=directory, output_path=bundle, family=FAMILY,
-            task=MANIFEST["task"], backend="trt", precision=MANIFEST["precision"],
-            max_sequence_length=MANIFEST["max_sequence_length"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
-        )
-    )
+    bundles = {}
+
+    def bundle(manifest):
+        """Build each manifest's bundle once, when its first case runs."""
+        if manifest["name"] not in bundles:
+            path = output / manifest["bundle"]
+            build(
+                BuildRequest(
+                    model_dir=directory, output_path=path, family=FAMILY,
+                    task=manifest["task"], backend="trt", precision=manifest["precision"],
+                    quantization=manifest.get("quantization"),
+                    max_sequence_length=manifest["max_sequence_length"],
+                    tensor_parallel_size=manifest["tensor_parallel_size"],
+                )
+            )
+            bundles[manifest["name"]] = path
+        return bundles[manifest["name"]]
+
     matmul_precision = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
     try:
@@ -189,6 +214,36 @@ def _check_outputs(output_dir, label, native_ids, native_text, reference_path, r
     assert native_text == reference_text
 
 
+def _check_near_greedy(output_dir, label, native_ids, native_text, cli_ids, cli_text, gaps,
+                       margin, *, count, eos, decoded):
+    """A bf16 or quantized bundle: near-greedy against the reference, CLI == SDK."""
+    actual_path = output_dir / f"{label}.json"
+    actual_path.write_text(
+        json.dumps({"token_ids": native_ids, "text": native_text}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    checks = {
+        "greedy_logit_gap": (max(gaps), "<=", margin),
+        "stops_at_cap_or_eos": (int(len(native_ids) == count or native_ids[-1] == eos), "==", 1),
+        "text_is_the_token_decoding": (int(native_text == decoded), "==", 1),
+        "same_as_cli": (int(native_ids == cli_ids and native_text == cli_text), "==", 1),
+    }
+    record_evidence("reference_comparison", {
+        "label": label, "scope": "independent_reference", "enforced": True,
+        "native": actual_path, "reference": output_dir / "reference.json",
+        "checks": [
+            {"name": name, "label": name.replace("_", " "), "scope": "independent_reference",
+             "actual": actual, "operator": operator, "expected": expected,
+             "passed": actual <= expected if operator == "<=" else actual == expected}
+            for name, (actual, operator, expected) in checks.items()
+        ],
+    })
+    assert max(gaps) <= margin, f"{label}: greedy logit gap {max(gaps):.4g} > {margin}"
+    assert len(native_ids) == count or native_ids[-1] == eos
+    assert native_text == decoded
+    assert native_ids == cli_ids and native_text == cli_text
+
+
 def test_longt5_reference_e2e(case_name, request, tmp_path):
     models, requested = _selection(request.config)
     if requested and not models:
@@ -198,9 +253,11 @@ def test_longt5_reference_e2e(case_name, request, tmp_path):
     if case_name is None:
         pytest.skip("another collected family owns the requested E2E cases")
     case = CASES[case_name]
-    binary, native_dir, runtime, bundle, reference, tokenizer = request.getfixturevalue(
+    manifest = OWNER[case_name]
+    binary, native_dir, runtime, bundle_for, reference, tokenizer = request.getfixturevalue(
         "longt5_checkpoint"
     )
+    bundle = bundle_for(manifest)
     path, source = _source(case)
     source_ids = tokenizer.encode(source).ids
     count = case["max_new_tokens"]
@@ -212,34 +269,56 @@ def test_longt5_reference_e2e(case_name, request, tmp_path):
         "source_token_count": len(source_ids), "token_ids": source_ids,
     })
     record_evidence("checkpoint", {
-        "hf_id": MANIFEST["hf_id"], "hf_revision": MANIFEST["hf_revision"], "precision": "fp32",
+        "hf_id": manifest["hf_id"], "hf_revision": manifest["hf_revision"],
+        "precision": manifest["precision"], "quantization": manifest.get("quantization"),
     })
     with evidence_stage("native"):
         native = _run_json([
             str(binary), "run", str(bundle), "--runtime-root", str(runtime), "--prompt", source,
             "--max-new-tokens", str(count), "--top-k", "1",
         ], runtime)
-    with evidence_stage("reference"):
-        expected_ids = reference_ids(reference, source_ids, count)
-        reference_text = tokenizer.decode(expected_ids)
     native_ids = native["token_ids"]
     native_text = native["text"]
     record_evidence("native", {"text": native_text, "token_ids": native_ids})
-    record_evidence("reference", {"reference_text": reference_text, "reference_ids": expected_ids})
+    assert native_text.strip()
+    sdk = {
+        language: _run_json(
+            [str(native_dir / f"test_longt5_sdk_{language}"), str(bundle), str(runtime), source,
+             str(count)],
+            runtime,
+        )
+        for language in ("c", "cpp")
+    }
+    for actual in sdk.values():
+        assert actual["task"] == manifest["task"]
     reference_path = tmp_path / "reference.json"
+
+    if "logit_margin" in case:
+        with evidence_stage("reference"):
+            gaps = greedy_gaps(reference, source_ids, native_ids)
+        record_evidence("reference", {"logit_gaps": gaps})
+        reference_path.write_text(json.dumps({"logit_gaps": gaps}), encoding="utf-8")
+        print(f"{case_name}: largest greedy logit gap {max(gaps):.4g} "
+              f"(bound {case['logit_margin']}), {len(native_ids)} tokens")
+        rules = dict(count=count, eos=reference.config.eos_token_id,
+                     decoded=tokenizer.decode(native_ids))
+        _check_near_greedy(tmp_path, "CLI", native_ids, native_text, native_ids, native_text,
+                           gaps, case["logit_margin"], **rules)
+        for language, actual in sdk.items():
+            _check_near_greedy(tmp_path, f"SDK-{language}", actual["tokens"], actual["text"],
+                               native_ids, native_text, gaps, case["logit_margin"], **rules)
+        return
+
+    with evidence_stage("reference"):
+        expected_ids = reference_ids(reference, source_ids, count)
+        reference_text = tokenizer.decode(expected_ids)
+    record_evidence("reference", {"reference_text": reference_text, "reference_ids": expected_ids})
     reference_path.write_text(
         json.dumps({"token_ids": expected_ids, "text": reference_text}, ensure_ascii=False),
         encoding="utf-8",
     )
     _check_outputs(tmp_path, "CLI", native_ids, native_text,
                    reference_path, expected_ids, reference_text)
-    assert native_text.strip()
-
-    for language in ("c", "cpp"):
-        consumer = native_dir / f"test_longt5_sdk_{language}"
-        actual = _run_json(
-            [str(consumer), str(bundle), str(runtime), source, str(count)], runtime
-        )
-        assert actual["task"] == MANIFEST["task"]
+    for language, actual in sdk.items():
         _check_outputs(tmp_path, f"SDK-{language}", actual["tokens"], actual["text"],
                        reference_path, expected_ids, reference_text)

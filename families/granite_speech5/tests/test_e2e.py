@@ -293,6 +293,7 @@ def _bundle(bundles: dict, model_dir: Path, manifest: dict) -> Path:
         with evidence_stage("build"):
             build(BuildRequest(model_dir=model_dir, output_path=bundle, family=FAMILY, task=manifest["task"],
                                precision=_manifest_value(manifest, "precision", (str,)),
+                               quantization=manifest.get("quantization"),
                                tensor_parallel_size=_manifest_value(manifest, "tensor_parallel_size", (int,))))
         bundles[manifest["name"]] = bundle
     assert bundle.is_file(), f"{FAMILY} bundle was not produced: {bundle}"

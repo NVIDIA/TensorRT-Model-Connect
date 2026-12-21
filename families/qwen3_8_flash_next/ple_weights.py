@@ -71,10 +71,18 @@ def write_checkpoint_ngram_table(checkpoint, writer):
             raise ValueError("Invalid Flash-Next head row range")
         end = offset + size
 
-    with writer.open_section("ngram_e4m3.bin") as output:
-        for tensor, rows in blocks:
+    # Preserve the checkpoint's physical partitions. Publication can release each
+    # staged section as it is copied, instead of duplicating the full lexical table.
+    for index, (tensor, rows) in enumerate(blocks):
+        with writer.open_section(f"ngram.{index}.e4m3") as output:
             for first in range(0, rows, 32768):
-                # At most 5 MiB per write; preserve the original E4M3 bytes.
                 part = tensor[first : first + 32768].view(np.uint8)
                 output.write(memoryview(part).cast("B"))
-    writer.add_json("ngram_layout.json", {**metadata, "table_rows": total})
+    writer.add_json(
+        "ngram_layout.json",
+        {
+            **metadata,
+            "table_rows": total,
+            "shard_rows": [rows for _, rows in blocks],
+        },
+    )

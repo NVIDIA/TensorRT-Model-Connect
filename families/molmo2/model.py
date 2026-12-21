@@ -61,8 +61,8 @@ def validate_request(
         or text.get("hidden_act", "silu") != "silu"
     ):
         raise ValueError("unsupported Molmo2 decoder topology")
-    if task != "vision_language_generation" or backend != "trt":
-        raise ValueError("molmo2 requires task=vision_language_generation and backend=trt")
+    if task not in {"images_text_to_text", "vision_language_generation"} or backend != "trt":
+        raise ValueError("molmo2 requires its image-conditioned generation profile and backend=trt")
     if precision not in {"fp32", "bf16"}:
         raise ValueError("molmo2 supports fp32 or bf16 compute")
     if dynamic_kv_cache:
@@ -145,7 +145,11 @@ def build_decoder(config, weights, precision, maximum, verbose=False, quantizati
     from .graph import Graph
     import tensorrt as trt
 
-    g = Graph(precision, verbose)
+    # Profile 0 serves prompts; profile 1 serves one-row decode steps, so
+    # TensorRT picks matrix-vector kernels for decode instead of reusing the
+    # kernels tuned for 512-row prompts. Profile 1 allows up to two rows: a
+    # row count fixed at one fails to compile on TensorRT 11.4.
+    g = Graph(precision, verbose, profiles=2)
 
     def project(y, weight, prefix):
         quantized = None if quantization is None else quantization.linear(g, y, weight, prefix)
@@ -155,17 +159,26 @@ def build_decoder(config, weights, precision, maximum, verbose=False, quantizati
     hidden, heads, kv, dim = (
         t[k] for k in ("hidden_size", "num_attention_heads", "num_key_value_heads", "head_dim")
     )
+    rows = ((1, hidden), (1, hidden), (2, hidden))
     x = g.input(
-        "embeddings", trt.float32, (1, hidden), (min(512, maximum), hidden), (maximum, hidden)
+        "embeddings",
+        trt.float32,
+        (1, hidden),
+        (min(512, maximum), hidden),
+        (maximum, hidden),
+        rows,
     )
     x = g.cast(x, g.dtype)
-    positions = g.input("positions", trt.int32, (1,), (min(512, maximum),), (maximum,))
+    positions = g.input(
+        "positions", trt.int32, (1,), (min(512, maximum),), (maximum,), ((1,), (1,), (2,))
+    )
     mask = g.input(
         "attention_mask",
         trt.float32,
         (1, 1, 2),
         (1, min(512, maximum), min(512, maximum) + 1),
         (1, maximum, 2 * maximum),
+        ((1, 1, 2), (1, 1, maximum // 2 + 1), (1, 2, maximum + 2)),
     )
     frequencies = 1.0 / (t["rope_theta"] ** (np.arange(0, dim, 2, dtype=np.float32) / dim))
     angles = np.arange(maximum, dtype=np.float32)[:, None] * frequencies[None, :]
@@ -211,8 +224,10 @@ def build_decoder(config, weights, precision, maximum, verbose=False, quantizati
         )
         g.output(k, f"new_k_{i}")
         g.output(v, f"new_v_{i}")
-        past_k = g.input(f"past_k_{i}", g.dtype, (1, kv * dim), (1, kv * dim), (maximum, kv * dim))
-        past_v = g.input(f"past_v_{i}", g.dtype, (1, kv * dim), (1, kv * dim), (maximum, kv * dim))
+        cache = ((1, kv * dim), (1, kv * dim), (maximum, kv * dim))
+        decode = ((1, kv * dim), (maximum // 2, kv * dim), (maximum, kv * dim))
+        past_k = g.input(f"past_k_{i}", g.dtype, *cache, decode)
+        past_v = g.input(f"past_v_{i}", g.dtype, *cache, decode)
         k = expand(g.concat([past_k, k], 0))
         v = expand(g.concat([past_v, v], 0))
         q = g.transpose(q, (1, 0, 2))
@@ -320,6 +335,8 @@ def build_vision(config, weights, precision, verbose=False):
 
 
 def build(request, writer):
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("molmo2 does not support max_prefill_tokens")
     root = Path(request.model_dir)
     config = json.loads((root / "config.json").read_text())
     validate_request(
@@ -377,6 +394,7 @@ def build(request, writer):
             "bos_token_id": generation["bos_token_id"],
             "eos_token_id": generation["eos_token_id"],
             "max_crops": 8,
+            "decoder_profiles": 2,
         },
     )
     writer.add_bytes("tokenizer.json", (root / "tokenizer.json").read_bytes())

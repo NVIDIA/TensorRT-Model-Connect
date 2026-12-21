@@ -57,8 +57,8 @@ def build_segmenter_engine(weights, cfg, *, precision, verbose=False) -> bytes:
 
 def build(request, writer) -> None:
     """Build one BiRefNet bundle."""
-    if request.task != "segmentation":
-        raise ValueError("birefnet supports only task=segmentation")
+    if request.task != "image_to_semantic_segmentation":
+        raise ValueError("birefnet supports only task=image_to_semantic_segmentation")
     if request.backend not in {"trt", "trt_rtx"}:
         raise ValueError("birefnet supports only backend=trt")
     if request.dynamic_kv_cache:
@@ -79,6 +79,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("birefnet does not support mixed-precision layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("birefnet does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("birefnet does not support max_prefill_tokens")
 
     precision = str(request.precision).lower()
     if precision not in {"fp16", "fp32"}:

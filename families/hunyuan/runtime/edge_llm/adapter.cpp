@@ -6,6 +6,8 @@
 
 #include "families/hunyuan/runtime/edge_llm/request.h"
 #include "families/hunyuan/runtime/edge_llm/tokenizer.h"
+#include "families/hunyuan/runtime/metadata.h"
+#include "trtmc/internal/model.h"
 
 #include <NvInferRuntime.h>
 #include <algorithm>
@@ -36,6 +38,16 @@
 namespace trtmc::hunyuan::edge_llm {
 namespace {
 namespace fs = std::filesystem;
+
+#ifdef TRTMC_HUNYUAN_EDGE_PATCH_1
+constexpr const char* kRelease = "0.12.1";
+constexpr const char* kRevision = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+#elif defined(TRTMC_HUNYUAN_EDGE_012)
+constexpr const char* kRelease = "0.12.0";
+constexpr const char* kRevision = "513dcd18291e587c80928911a480761352f3c2d8";
+#else
+constexpr const char* kRevision = "95515c2f87fba8982db5a519f9022277667b3cc9";
+#endif
 
 /// Turn CUDA failures into caller-visible load or inference errors.
 void check_cuda(cudaError_t result) {
@@ -204,28 +216,55 @@ make_input_template(const Artifacts& artifacts, const InputTokenizer* tokenizer)
     return renderer;
 }
 
+int checkpoint_vocabulary(const BundleReader& bundle) {
+    const auto bytes = bundle.read_section("edge_llm/checkpoint/config.json");
+    const auto value =
+        metadata_int32(nlohmann::json::parse(bytes.begin(), bytes.end()), "vocab_size");
+    if (value <= 0)
+        throw std::runtime_error("Hunyuan Edge requires a positive checkpoint vocabulary");
+    return value;
+}
+
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.
-class EdgeTask final : public ITextGeneration {
+class EdgeTask final : public ITextGeneration,
+                       public internal::IModel,
+                       public internal::ITextContinuation {
   public:
-    EdgeTask(const BundleReader& bundle, const nlohmann::json& marker)
+    EdgeTask(const BundleReader& bundle, const nlohmann::json& marker, int capacity,
+             int input_limit, int vocabulary)
         : artifacts_(bundle, marker), plugin_(load_plugin()),
           input_tokenizer_(make_input_tokenizer(artifacts_.engine())),
           input_template_(make_input_template(artifacts_, input_tokenizer_.get())),
-          runtime_(make_runtime(artifacts_, marker, stream_.get())),
-          capacity_(marker.at("max_sequence_length").get<int>()),
-          input_limit_(marker.at("max_input_length").get<int>()),
-          raw_prefix_(bundle_raw_prefix(bundle)) {}
+          runtime_(make_runtime(artifacts_, marker, stream_.get())), capacity_(capacity),
+          input_limit_(input_limit), raw_prefix_(bundle_raw_prefix(bundle)),
+          vocabulary_(vocabulary), primary_(bundle.info().task) {}
 
     std::int32_t default_max_new_tokens() const override { return 128; }
+
+    const char* task() const noexcept override { return primary_.c_str(); }
+    std::vector<internal::TaskInstance> task_bindings() override {
+        return {internal::bind<internal::ITextContinuation>(*this, task_fields(false))};
+    }
+    TextResult run(const internal::TextContinuationRequest& input,
+                   internal::ConfigView options) override {
+        return continue_from(input.prefix, task_config(options, false));
+    }
 
     /// Drain work from failed requests before destroying the runtime and its weight buffers.
     ~EdgeTask() override { cudaStreamSynchronize(stream_.get()); }
 
     /// Invoke Edge once; failures propagate without attempting native inference.
     TextResult generate(const std::string& prompt, const TextGenerationConfig& config) override {
-        auto request = make_request(prompt, config, default_max_new_tokens(), raw_prefix_);
+        return continue_from(std::string_view{prompt}, config);
+    }
+
+  private:
+    TextResult continue_from(const internal::TextSource& source,
+                             const TextGenerationConfig& config) {
+        auto request = make_task_request(source, config, default_max_new_tokens(), raw_prefix_,
+                                         input_limit_, vocabulary_);
         std::lock_guard<std::mutex> lock(mutex_);
-        if (input_tokenizer_) {
+        if (input_tokenizer_ && std::holds_alternative<std::string_view>(source)) {
             trt_edgellm::rt::LLMGenerationRequest::FormattedRequest formatted;
             if (!input_template_->apply(
                     request.requests.front(), formatted,
@@ -271,31 +310,34 @@ class EdgeTask final : public ITextGeneration {
     int capacity_;
     int input_limit_;
     std::string raw_prefix_;
+    int vocabulary_;
+    std::string primary_;
     std::mutex mutex_;
 };
 } // namespace
 
-ITask* create(const BundleReader& bundle) {
-    const auto bytes = bundle.read_section("edge_llm.json");
-    const auto marker = nlohmann::json::parse(bytes.begin(), bytes.end());
+bool accepts_release(const nlohmann::json& marker) {
     const auto& revision = marker.at("edge_revision");
 #ifdef TRTMC_HUNYUAN_EDGE_012
     // External 0.12 SDK packages attest the release, not a Git checkout.
-    const bool compatible =
-        marker.at("edge_release") == "0.12.0" && (revision.is_null() || revision == kRevision);
+    return marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
 #else
-    const bool compatible = revision == kRevision;
+    return revision == kRevision;
 #endif
-    if (marker.at("version") != 1 || !compatible ||
-        marker.at("max_sequence_length").get<int>() <= 1 ||
-        marker.at("max_input_length").get<int>() <= 0 ||
-        marker.at("max_input_length").get<int>() > marker.at("max_sequence_length").get<int>() ||
-        marker.at("max_batch_size") != 1 || marker.at("precision") != "fp16" ||
-        marker.at("weight_format") != "fp16" ||
+}
+
+ITask* create(const BundleReader& bundle) {
+    const auto bytes = bundle.read_section("edge_llm.json");
+    const auto marker = nlohmann::json::parse(bytes.begin(), bytes.end());
+    const auto capacity = metadata_int32(marker, "max_sequence_length");
+    const auto input_limit = metadata_int32(marker, "max_input_length");
+    if (marker.at("version") != 1 || !accepts_release(marker) || capacity <= 1 ||
+        input_limit <= 0 || input_limit > capacity || marker.at("max_batch_size") != 1 ||
+        marker.at("precision") != "fp16" || marker.at("weight_format") != "fp16" ||
         marker.at("execution_variant") != "autoregressive" || !marker.at("artifacts").is_array())
         throw std::runtime_error("Invalid Hunyuan Edge bundle contract");
     validate_target(marker.at("target"));
-    return new EdgeTask(bundle, marker);
+    return new EdgeTask(bundle, marker, capacity, input_limit, checkpoint_vocabulary(bundle));
 }
 
 } // namespace trtmc::hunyuan::edge_llm

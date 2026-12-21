@@ -8,12 +8,18 @@ The decoder implements grouped-query attention, interleaved multimodal RoPE,
 top-8 routed experts, and the three vision DeepStack injections. Expert
 weights use the checkpoint's packed input/output layout. BF16 constants retain
 the checkpoint's BF16 range. TensorRT lowers the graph; the family supplies no
-GPU kernels. The graph gathers each token's selected expert weights before
-GEMMs and accumulates their weighted outputs in ascending expert order.
+GPU kernels. A one-row decode step gathers the token's selected expert weights
+before the GEMMs. A prompt chunk runs every expert on all of its rows as one
+batched GEMM per projection, which reads each expert once, then takes each
+row's selected outputs. Both accumulate the weighted outputs in ascending
+expert order.
 
-One serialized decoder engine has separate prefill and decode profiles. The
-native runtime shares that engine between its two execution contexts. A second
-engine owns dynamic vision encoding and the main and DeepStack features.
+The bundle holds two decoder engines, `engine.plan` (one row) and
+`prefill.plan` (2 to 512 rows), and one copy of the routed expert stacks
+(`experts_<layer>.bin`). Both engines read the stacks as inputs from the same
+device memory, so the second engine adds about 3 GiB rather than another
+54 GiB of experts. A third engine owns dynamic vision encoding and the main and
+DeepStack features.
 Native builds require ICU's `uc` component for Unicode tokenizer categories;
 its upstream attribution is in [NOTICE](NOTICE).
 
@@ -53,15 +59,42 @@ build/trtmc run qwen3-vl-30b-a3b-bf16.bundle \
   --max-new-tokens 10 --temperature 1 --top-k 1
 ```
 
-The recipe uses one GPU, batch one, BF16, and a 512-token cache. The multirow
-prefill profile accepts up to 64 tokens; longer prompts currently prefill one
-token at a time. The declared image cases exercise that sequential path.
+The recipe uses one GPU, batch one, BF16, and a 512-token cache. Prompts run
+through the prefill engine in chunks of up to 512 rows; each chunk attends to
+the cache rows of the chunks before it, and no chunk is left with one row (a
+one-row prompt uses the decode engine). The declared image cases (204 rows)
+take one chunk.
 Images preserve their aspect ratio and are resized within 65,536 to 200,704
 pixels. Prompt and requested generated tokens together must fit the cache;
 oversized requests are rejected before prefill, and the cache does not slide. Quantization,
 tensor or context parallelism, video, and runtime-sized KV caches are
 unsupported. FP32 is available for component debugging; this checkpoint recipe
 uses BF16.
+
+## Prefill speed
+
+Measured from Python with the runtime's tensor contract (chunked prefill, then
+64 greedy tokens), BF16, TensorRT 11.4, a 2048-token cache, image plus article
+prompts, median of 5 interleaved rounds. "Before" is the previous layout: one
+engine that gathers every token's experts, with prompts above 64 rows run one
+token at a time. Vision encoding is not included.
+
+| Prompt rows | B200 prefill before / after | B300 prefill before / after | B200 / B300 request after (before) |
+|---|---|---|---|
+| 204 (manifest) | 1546 / 27 ms | 1460 / 23 ms | 518 / 489 ms (2037 / 1924) |
+| 300 | 2274 / 42 ms | 2189 / 35 ms | 538 / 505 ms (2764 / 2662) |
+| 1000 | 7539 / 99 ms | 7117 / 80 ms | 600 / 561 ms (8030 / 7577) |
+| 1500 | 11345 / 160 ms | 10705 / 133 ms | 654 / 606 ms (11832 / 11172) |
+
+A 64-row chunk takes 18 ms instead of 179 ms. One decode step is unchanged
+(B200 7.3 ms, B300 6.9 ms; 6.8 and 6.4 ms in a CUDA graph), with the same
+teacher-forced KL as the previous engine. Weights: 2.9 GiB per decoder engine plus
+54.0 GiB of shared expert stacks (59.8 GiB) against one 56.9 GiB engine;
+activation memory 0.6 GiB against 4.5 GiB. Teacher-forced KL against PyTorch
+BF16 on 8307 text tokens after the image of 26 held-out COCO image + question
++ news-answer samples (512-token cache): 0.0053 mean / 0.029 p99, top-1
+97.5 %, through the prefill engine, against 0.0053 / 0.032 and 97.6 % through
+one-token steps.
 
 ## Validation
 
@@ -117,9 +150,56 @@ stage and rejects skips through its existing JUnit validator.
 ## Quantization study (not shipped)
 
 FP8 and NVFP4 were built and measured for `Qwen3-VL-30B-A3B-Instruct`. Neither
-meets the rules for a shipped build (faster than BF16 on B200 and B300 for FP8;
-at least 0.8x the FP8 speed on both GPUs and at most about 2x the FP8 loss for
-NVFP4), so the family keeps BF16 only.
+meets the rules for a shipped build (FP8: at least 0.8x of the BF16 speed on
+B200 and B300, no non-finite output; NVFP4: at least 0.8x the FP8 speed on both
+GPUs and at most about 2x the FP8 loss), so the family keeps BF16 only. The
+last FP8 measurement, on the decode and prefill engines described in Prefill
+speed, is first; the earlier study on the single-engine layout follows.
+
+### FP8 on the decode and prefill engines
+
+Recipe: the routed experts and q/k/v of every decoder layer in FP8 (W8A8, the
+recipe below), the rest BF16. The FP8 expert stacks are engine inputs of FP8
+bytes, output-major (`[E, out, in]`, the faster FP8 GEMM for a gathered row),
+stored once and bound by both engines, so the expert memory halves. TensorRT
+cannot gather an FP8 tensor ("has datatype FP8 but is not consumed by ...
+IDequantizeLayer ..."), so the decode engine dequantizes the stack and gathers
+the selected experts (TensorRT fuses the two); the prefill engine dequantizes
+the stack for its batched GEMM. Input scales from max calibration over the 384
+calibration samples (`layer.N.qkv`, the expert input and the largest expert
+down-projection input per layer; no scale above 20x the median of its kind).
+
+Measured with the study harness (decode and prefill engines built by the family
+decoder, BF16 and FP8 in one job per GPU, 512-token cache, TensorRT 11.4, 5
+interleaved rounds, median; request = manifest vehicle prompt, 204 rows, or a
+300-row image and article prompt, then 64 new tokens):
+
+| Item | B200 BF16 | B200 FP8 | B300 BF16 | B300 FP8 |
+|---|---|---|---|---|
+| Decode step | 7.15 ms | 9.36 ms (0.76x) | 6.63 ms | 11.38 ms (0.58x) |
+| Decode step in a CUDA graph | 6.27 ms | 8.45 ms (0.74x) | 5.91 ms | 10.52 ms (0.56x) |
+| 64-row / 512-row prefill chunk | 15.8 / 51.0 ms | 11.2 / 28.1 ms (1.41x / 1.81x) | 15.0 / 42.1 ms | 10.8 / 27.2 ms (1.38x / 1.55x) |
+| Request, 204 rows + 64 tokens | 512 ms | 641 ms (0.80x) | 473 ms | 766 ms (0.62x) |
+| Request, 300 rows + 64 tokens | 527 ms | 654 ms (0.81x) | 491 ms | 777 ms (0.63x) |
+| Expert stacks (device memory) | 54.0 GiB | 27.0 GiB | 54.0 GiB | 27.0 GiB |
+| Decoder plans (each) | 2.88 GiB | 2.41 GiB | 2.88 GiB | 2.41 GiB |
+| KL mean / p99, one-token path | 0.0053 / 0.032 | 0.0100 / 0.080 | 0.0049 / 0.031 | 0.0103 / 0.082 |
+| Top-1, one-token path | 97.6 % | 95.8 % | 97.5 % | 95.9 % |
+| Perplexity (PyTorch BF16 11.20) | 11.22 | 11.26 | 11.19 | 11.30 |
+
+Prefill is 1.4x to 1.8x faster, but a request is decode bound and decode is
+slower on both GPUs: the dequantize-and-gather of the selected FP8 experts runs
+slower than the BF16 gather. A one-projection probe (one decode row, 8 of 128
+experts, 2048 x 768) takes 21 us with BF16 stacks, 57 us with FP8 stacks in the
+checkpoint layout and 31 us with FP8 stacks output-major (B300; B200 21 / 59 us
+for the first two). So FP8 fails the speed rule on B300 (0.62x per request)
+and is at the bar on B200 (0.80x). Quality: no non-finite logit (teacher-forced
+tokens, both manifest cases with the PyTorch answer, greedy runs on black,
+white, noise and 1600x1200 images, 300-row random, highest and repeated token
+ids); the KL roughly doubles. Not shipped.
+
+### Earlier study (single-engine layout)
+
 
 Checkpoints: there is no NVIDIA FP8 or NVFP4 export of this model. Qwen's
 `Qwen3-VL-30B-A3B-Instruct-FP8` uses 128x128 block weight scales and dynamic
@@ -139,9 +219,12 @@ the FP8 calibration amax / 6 as global scale. Routed experts use one weight
 scale and one input scale per layer and projection.
 
 Setup: TensorRT 11.4, B200 and B300, `max_sequence_length` 512 (the manifest),
-the family builder settings unless noted. Decode is one engine step after the
-204-token vehicle prompt; request is that prompt one token at a time (the
-runtime path for prompts above 64 tokens) plus 64 new tokens. Variants of one
+the family builder settings unless noted. The study was measured before the
+batched prefill engine (see Prefill speed), on the single-engine layout. Decode
+is one engine step after the 204-token vehicle prompt; request is that prompt
+one token at a time (then the runtime path for prompts above 64 tokens) plus
+64 new tokens. The ship decisions rest on decode speed and loss, which the
+prefill engine does not change. Variants of one
 row were built and timed in one job, 7 or 15 interleaved rounds, median.
 Quality is teacher-forced over 8307 text tokens after the image (26 held-out
 COCO images, each with a question and a news or Wikipedia answer): KL(PyTorch
@@ -196,6 +279,6 @@ Other results:
 - The native E2E path was checked with an FP8 q/k/v bundle on B200 and B300:
   48 greedy tokens of an image description are each within 0.5 of the largest
   PyTorch BF16 logit; activation scales x0.1 give 27.5.
-- Finding, not changed here: in the multirow prefill profile each token gathers
-  its own experts, so a 64-token chunk takes about 175 ms (BF16, both GPUs). The
-  batched all-expert NVFP4 layout above takes 8 to 9 ms for the same chunk.
+- The study found that the old multirow prefill profile gathered each token's
+  experts (about 175 ms per 64-token chunk in BF16); the batched prefill engine
+  described above replaced it (18 ms per 64-row chunk).

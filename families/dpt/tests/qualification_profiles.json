@@ -1,0 +1,36 @@
+[
+  {
+    "model": "dpt-hybrid-midas",
+    "task": "image_to_relative_depth",
+    "task_absolute": [],
+    "expected": {
+      "absolute": [
+        {
+          "metric": "depth_parity",
+          "suite": "depth-parity",
+          "gate": {
+            "min_correlation": 0.998,
+            "max_relative_error": 0.01
+          }
+        }
+      ]
+    }
+  },
+  {
+    "model": "dpt-hybrid-midas-fp16",
+    "task": "image_to_relative_depth",
+    "task_absolute": [],
+    "expected": {
+      "absolute": [
+        {
+          "metric": "depth_parity",
+          "suite": "depth-parity",
+          "gate": {
+            "min_correlation": 0.998,
+            "max_relative_error": 0.01
+          }
+        }
+      ]
+    }
+  }
+]

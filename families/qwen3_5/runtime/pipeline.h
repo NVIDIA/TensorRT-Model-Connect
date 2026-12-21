@@ -83,6 +83,7 @@ class RecurrentPipeline final : public ITextGeneration {
     std::unique_ptr<ITrtModule> prefill_;
     int32_t prefill_rows_{0};
     bool media_inputs_{false};
+    bool media_offsets_2d_{false};
     int32_t media_hidden_size_{0};
     DType media_dtype_{DType::kFloat16};
     std::vector<uint8_t> zero_visual_;

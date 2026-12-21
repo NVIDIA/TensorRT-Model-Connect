@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 
 
-
 TEST_ROOT = Path(__file__).resolve().parent
 
 
@@ -21,3 +20,54 @@ def test_nllb_case_keeps_the_explicit_english_to_french_contract() -> None:
     assert '"--source-language-token-id"' in runner
     assert '"--forced-bos-token-id"' in runner
     assert "forced_bos_token_id=forced_bos_token_id" in runner
+
+
+def test_reference_rejects_invalid_requests_before_tokenization_and_recovers(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    from families.m2m_100.reference.adapter import Adapter
+
+    class RequestError(Exception):
+        pass
+
+    adapter = Adapter.__new__(Adapter)
+    adapter.languages = {"eng_Latn", "fra_Latn"}
+    adapter.target_capacity = 256
+    adapter.host = SimpleNamespace(
+        Error=RequestError,
+        required=lambda request, key: request[key],
+        timed=lambda call: (call(), 0),
+        invocation=lambda result, elapsed: result,
+    )
+    adapter.spec = SimpleNamespace(device="cpu")
+    adapter.tokenizer = MagicMock()
+    adapter.model = MagicMock()
+    adapter.tokenizer.return_value.to.return_value = {}
+    adapter.tokenizer.eos_token_id = 2
+    adapter.tokenizer.convert_tokens_to_ids.return_value = 5
+    adapter.tokenizer.decode.return_value = "bonjour"
+    adapter.model.generate.return_value.__getitem__.return_value.tolist.return_value = [5, 7, 2]
+    request = {"source_text": "hello", "target_language": "fra_Latn"}
+    for overrides in (
+        {"source_text": [1]},
+        {"source_language": []},
+        {"target_language": {}},
+        {"source_language": "invalid"},
+        {"target_language": "invalid"},
+        {"max_new_tokens": True},
+        {"max_new_tokens": "20"},
+        {"max_new_tokens": 1.5},
+        {"max_new_tokens": 2**31},
+        {"max_new_tokens": -(2**31) - 1},
+    ):
+        with pytest.raises(RequestError):
+            adapter.invoke(request | overrides, tmp_path)
+    adapter.tokenizer.assert_not_called()
+    adapter.model.generate.assert_not_called()
+    for limit, expected in ((-1, 128), (20, 20), (2**31 - 1, 256)):
+        result = adapter.invoke(request | {"max_new_tokens": limit}, tmp_path)
+        assert result == {"output_tokens": 2, "token_ids": [5, 7], "text": "bonjour"}
+        assert adapter.model.generate.call_args.kwargs["max_new_tokens"] == expected

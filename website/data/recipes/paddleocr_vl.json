@@ -1,0 +1,8 @@
+{
+  "illustration": "ocr",
+  "run": [
+    "Read a document",
+    "--image page.png --prompt \"OCR:\"",
+    "Use the OCR task prompt to transcribe visible text."
+  ]
+}

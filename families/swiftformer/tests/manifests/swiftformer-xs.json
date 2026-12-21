@@ -1,0 +1,17 @@
+{
+  "name": "swiftformer-xs",
+  "hf_id": "MBZUAI/swiftformer-xs",
+  "hf_revision": "103d0c70fb0eecade81e47590d194efcd9e62bdf",
+  "bundle": "swiftformer-xs.bundle",
+  "family": "swiftformer",
+  "task": "image_to_class_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "swiftformer-xs",
+      "premerge": true,
+      "test_image": "data/beagle.png"
+    }
+  ]
+}

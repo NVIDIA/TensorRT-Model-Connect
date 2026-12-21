@@ -17,7 +17,6 @@ from pathlib import Path
 
 from tools import test_impact
 from tools.e2e_evidence import STOP_AFTER_ENV, STOPPED_AFTER_MARKER
-from tools.e2e_known_failures import KNOWN_FAILURE_MARKER
 
 from .context import CiContext
 from .package import native_cli_library
@@ -111,26 +110,8 @@ def _stopped(result: ET.Element, stop_after: str) -> bool:
     return bool(stop_after) and f"{STOPPED_AFTER_MARKER}{stop_after}" in message
 
 
-def _known_failure(result: ET.Element) -> bool:
-    """A testcase that failed as declared in ``tools/e2e_known_failures.yaml``.
-
-    Pytest reports an expected failure as a skip of type ``pytest.xfail``; only the
-    shared known-failure list writes this marker, so a test-local xfail stays a skip.
-    """
-    skipped = result.find("skipped")
-    return (
-        skipped is not None
-        and skipped.get("type") == "pytest.xfail"
-        and (skipped.get("message") or "").startswith(KNOWN_FAILURE_MARKER)
-    )
-
-
 def _not_run(result: ET.Element, stop_after: str) -> bool:
-    return (
-        result.find("skipped") is not None
-        and not _stopped(result, stop_after)
-        and not _known_failure(result)
-    )
+    return result.find("skipped") is not None and not _stopped(result, stop_after)
 
 
 def _require_e2e_junit(
@@ -151,7 +132,6 @@ def _require_e2e_junit(
     selected_results = [result for name in requested_counts for result in results.get(name, ())]
     stopped = [result for result in selected_results if _stopped(result, stop_after)]
     skipped = [result for result in selected_results if _not_run(result, stop_after)]
-    known = [result for result in selected_results if _known_failure(result)]
     failed = [
         result
         for result in selected_results
@@ -166,9 +146,8 @@ def _require_e2e_junit(
     ]
     print(
         f"{family} E2E results: requested={len(requested)} "
-        f"executed={len(passed) + len(failed) + len(known)} passed={len(passed)} "
+        f"executed={len(passed) + len(failed)} passed={len(passed)} "
         f"failed={len(failed)} skipped={len(skipped)}"
-        + (f" known_failures={len(known)}" if known else "")
         + (f" stopped_after_{stop_after}={len(stopped)}" if stop_after else "")
     )
 
@@ -204,9 +183,7 @@ def _require_e2e_junit(
         name
         for name, testcase_results in results.items()
         if name not in requested_counts
-        and any(
-            result.find("skipped") is None or _known_failure(result) for result in testcase_results
-        )
+        and any(result.find("skipped") is None for result in testcase_results)
     )
     if unexpected_executions:
         problems.append("unrequested E2E testcase executed: " + ", ".join(unexpected_executions))

@@ -1,0 +1,25 @@
+{
+  "name": "detr-resnet-50-fp8",
+  "hf_id": "facebook/detr-resnet-50",
+  "hf_revision": "1d5f47bd3bdd2c4bbfa585418ffe6da5028b4c0b",
+  "bundle": "detr-resnet-50-fp8.bundle",
+  "family": "detr",
+  "task": "image_to_boxes",
+  "precision": "fp16",
+  "image_height": 1333,
+  "image_width": 1333,
+  "testcases": [
+    {
+      "name": "detr-resnet-50-fp8",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg",
+      "score_threshold": 0.5,
+      "min_box_iou": 0.985,
+      "max_score_error": 0.02,
+      "near_tie_margin": 0.1
+    }
+  ],
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1,
+  "quantization": "fp8"
+}

@@ -61,6 +61,25 @@ rejects images whose resized dimensions exceed a caller's smaller build bound.
 Batching, distributed execution, quantization, BF16, and other backends are
 explicitly rejected.
 
+## Quantization
+
+FP8 and NVFP4 are not used; the build rejects quantization. This was not
+measured on GPU for this family.
+
+- Of the 29M weights, 11.3M are ResNet-18 and input-projection convolutions and
+  17.5M are linear layers of the 6-layer encoder, the 6-layer decoder (width 256,
+  feed-forward 2048, 125 queries) and the heads. At batch 1 and at most
+  1000 x 1000 pixels, the encoder reads at most 32 x 32 = 1024 tokens, so these
+  GEMMs are small.
+- The FP16 build already keeps the encoder, decoder and heads in FP32 because
+  narrow structure boxes amplify half-precision error (see above). FP8 or NVFP4
+  rounding is much coarser than FP16. TensorRT has no FP4 convolution.
+- FP8 for `detr` (`facebook/detr-resnet-50`, the same encoder-decoder design)
+  was measured and not shipped: the best recipe (the encoder and decoder MLPs)
+  is only 1.01x to 1.03x faster than fp16 at batch 1, and detection agreement
+  with PyTorch drops from 0.995 to 0.975; FP8 in the box head drops COCO AP from
+  0.4248 to 0.3760. See `families/detr/README.md`.
+
 ## Validate
 
 The two manifests pin the same checkpoint for FP32 and FP16. The direct E2E

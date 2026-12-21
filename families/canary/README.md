@@ -1,12 +1,18 @@
 # Canary
 
 This family builds `nvidia/canary-1b-v2` (978M parameters, NeMo
-FastConformer encoder-decoder speech recognition) for the `transcription` task
+FastConformer encoder-decoder speech recognition and translation)
 as two TensorRT engines: the encoder (32 conformer layers with 8x convolution
 subsampling and relative positional attention) and the decoder (8 pre-LN
 Transformer layers with self-attention KV cache and cross-attention to the
 encoder output). The manifests build fp16, and fp32 with the tensor-parallel
 decoder (4 GPUs).
+
+The public SDK exposes `speech_transcription` and `speech_translation` v1.0,
+and their `batch_speech_transcription` and `batch_speech_translation` variants.
+For one ordered batch containing both modes, use `mixed_batch_speech_to_text`
+and specify the language operands and config for each item. Rebuild bundles
+whose primary Task is the legacy `transcription`.
 
 ## Quantization
 

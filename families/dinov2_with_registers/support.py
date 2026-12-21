@@ -10,7 +10,7 @@ _backbone_support = family_support(
     architectures=("Dinov2WithRegistersModel",),
     tasks=("image_to_token_and_pooled_features",),
     default_task="image_to_token_and_pooled_features",
-    default_precision="fp32",
+    default_precision="fp16",
 )
 
 

@@ -389,13 +389,37 @@ bool is_pinned_pretokenizer(const nlohmann::json& pretokenizer) {
 
 } // namespace
 
-bool lfm2_uses_pinned_split_byte_level_pretokenizer(const char* tokenizer_json, std::size_t size) {
+bool lfm2_uses_pinned_split_byte_level_pretokenizer(const char* tokenizer_json, std::size_t size,
+                                                    bool* prefix_bos) {
+    if (prefix_bos)
+        *prefix_bos = false;
     if (tokenizer_json == nullptr || size == 0)
         return false;
     try {
         const auto root = nlohmann::json::parse(tokenizer_json, tokenizer_json + size);
         const auto pre = root.find("pre_tokenizer");
-        return pre != root.end() && is_pinned_pretokenizer(*pre);
+        if (pre == root.end() || !is_pinned_pretokenizer(*pre))
+            return false;
+        // The split regex is shared by LFM2 and LFM2.5, not the BOS policy.
+        if (prefix_bos && root.contains("post_processor") &&
+            root.at("post_processor").is_object()) {
+            const auto& post = root.at("post_processor");
+            const auto adds_bos = [](const nlohmann::json& entry) {
+                if (entry.value("type", "") != "TemplateProcessing" || !entry.contains("single"))
+                    return false;
+                const auto& single = entry.at("single");
+                return single.is_array() && !single.empty() &&
+                       single.front().contains("SpecialToken") &&
+                       single.front().at("SpecialToken").value("id", "") == "<|startoftext|>";
+            };
+            if (post.value("type", "") == "Sequence" && post.contains("processors")) {
+                for (const auto& entry : post.at("processors"))
+                    *prefix_bos = *prefix_bos || adds_bos(entry);
+            } else {
+                *prefix_bos = adds_bos(post);
+            }
+        }
+        return true;
     } catch (const nlohmann::json::exception&) {
         return false;
     }

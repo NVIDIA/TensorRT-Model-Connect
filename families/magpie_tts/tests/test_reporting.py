@@ -25,9 +25,10 @@ def test_listening_views_keep_real_rates_before_comparison_failure(monkeypatch, 
     expected["audio"] = str(reference_audio)
     expected["sample_rate"] = 999  # The listening caption must use the WAV header.
     monkeypatch.setattr(e2e, "_model_dir", lambda manifest: tmp_path)
-    monkeypatch.setattr(e2e, "_runtime", lambda manifest: (tmp_path / "trtmc", tmp_path))
+    monkeypatch.setattr(e2e, "_runtime", lambda manifest: (tmp_path / "trtmc", tmp_path, tmp_path / "magpie_speech_sdk"))
     monkeypatch.setattr(e2e, "_build", lambda *args: None)
     monkeypatch.setattr(e2e, "_native", lambda *args: {"audio": str(native)})
+    monkeypatch.setattr(e2e, "_public_speech", lambda *args: None)
     monkeypatch.setattr(e2e, "_official_reference", lambda *args: expected)
     monkeypatch.setattr(e2e, "_thresholds", lambda case: {})
 

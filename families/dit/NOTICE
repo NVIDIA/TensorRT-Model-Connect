@@ -1,0 +1,17 @@
+DiT checkpoint metadata reference:
+https://huggingface.co/facebook/DiT-XL-2-256
+Revision eab87f77abd5aef071a632f08807fbaab0b704d0.
+Neither the CC-BY-NC-4.0 checkpoint weights nor upstream DiTPipeline source
+files are copied or distributed with this family; DiTPipeline is invoked only
+from an externally installed diffusers package during optional reference tests.
+
+Sinusoidal 2D patch/timestep embedding formulas (families/dit/embeddings.py)
+and DDIM schedule/step equations (families/dit/checkpoint.py and
+families/dit/runtime/scheduler.cpp) are adapted from Apache-2.0 modules in
+Hugging Face Diffusers v0.39.0:
+- src/diffusers/models/embeddings.py
+  Copyright 2026 The HuggingFace Team. All rights reserved.
+- src/diffusers/schedulers/scheduling_ddim.py
+  Copyright 2025 Stanford University Team and The HuggingFace Team. All rights reserved.
+Licensed under the Apache License, Version 2.0:
+https://www.apache.org/licenses/LICENSE-2.0

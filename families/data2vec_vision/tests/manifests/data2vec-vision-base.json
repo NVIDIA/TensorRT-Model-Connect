@@ -1,0 +1,11 @@
+{
+  "name": "data2vec-vision-base",
+  "hf_id": "facebook/data2vec-vision-base",
+  "hf_revision": "72a7bdadab41d0e9a2c8d6887b9f8a50eebb8e0f",
+  "family": "data2vec_vision",
+  "task": "image_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "data2vec-vision-base.bundle",
+  "testcases": [{"name": "data2vec-vision-base", "premerge": true}]
+}

@@ -1,0 +1,6 @@
+onnx>=1.17
+numpy>=1.26
+tokenizers>=0.20
+# Independent publisher reference.
+fastembed==0.9.1
+onnxruntime>=1.19

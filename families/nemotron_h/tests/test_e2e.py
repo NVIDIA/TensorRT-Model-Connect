@@ -105,10 +105,29 @@ def _checkpoint(manifest: dict) -> Path:
         snapshot_download(
             repo_id=manifest["hf_id"],
             revision=manifest.get("hf_revision"),
+            local_files_only=os.environ.get("HF_HUB_OFFLINE", "").upper() in {"1", "ON", "YES", "TRUE"},
         )
     )
     assert (path / "config.json").is_file(), path
     return path
+
+
+@pytest.mark.parametrize("offline,local_only", [(None, False), ("0", False), ("on", True)])
+def test_checkpoint_pins_revision_and_respects_offline_mode(tmp_path, monkeypatch, offline, local_only):
+    manifest, _ = _CASES["nemotron-h-nano-9b"]
+    assert manifest["hf_revision"]
+    (tmp_path / "config.json").write_text("{}")
+    download = Mock(return_value=str(tmp_path))
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    if offline is None:
+        monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    else:
+        monkeypatch.setenv("HF_HUB_OFFLINE", offline)
+
+    assert _checkpoint(manifest) == tmp_path
+    download.assert_called_once_with(
+        repo_id=manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=local_only
+    )
 
 
 def _prompt(case: dict) -> str:

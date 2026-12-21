@@ -233,14 +233,26 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
                                          std::move(config));
 #endif
     }
+    const auto multimodal = marker.value("task", "text_generation") == "vision_language_generation"
+                                ? artifacts.engine()
+                                : "";
+#ifdef TRTMC_QWEN38_EDGE_0121
+    trt_edgellm::rt::DeploymentOptions options{};
+    options.engineDir = artifacts.engine();
+    options.multimodalEngineDir = multimodal;
+    options.checkpointDir = artifacts.checkpoint();
+    int device;
+    check_cuda(cudaStreamGetDevice(stream, &device));
+    options.parallelConfig.devices = {device};
+#endif
     if (marker.value("execution_variant", "") == "autoregressive") {
-        const auto multimodal =
-            marker.value("task", "text_generation") == "vision_language_generation"
-                ? artifacts.engine()
-                : "";
+#ifdef TRTMC_QWEN38_EDGE_0121
+        return std::make_unique<trt_edgellm::rt::LLMInferenceRuntime>(std::move(options), stream);
+#else
         return std::make_unique<trt_edgellm::rt::LLMInferenceRuntime>(
             artifacts.engine(), multimodal, std::unordered_map<std::string, std::string>{}, stream,
             trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint());
+#endif
     }
     trt_edgellm::rt::SpecDecodeDraftingConfig drafting{};
     const bool mtp = marker.value("execution_variant", "") == "mtp";
@@ -271,13 +283,16 @@ make_runtime(const Artifacts& artifacts, const nlohmann::json& marker, cudaStrea
     drafting.dsparkConfidenceThreshold = 0.0F;
     drafting.dsparkMinProposalLen = 1;
     drafting.dsparkMaxProposalLen = 0;
+    const auto draft = mtp ? "" : (fs::path(artifacts.checkpoint()) / "draft").string();
+#ifdef TRTMC_QWEN38_EDGE_0121
+    options.draftingConfig = drafting;
+    options.draftCheckpointDir = draft;
+    return std::make_unique<trt_edgellm::rt::LLMInferenceRuntime>(std::move(options), stream);
+#else
     return std::make_unique<trt_edgellm::rt::LLMInferenceRuntime>(
-        artifacts.engine(),
-        marker.value("task", "text_generation") == "vision_language_generation" ? artifacts.engine()
-                                                                                : "",
-        std::unordered_map<std::string, std::string>{}, drafting, stream,
-        trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint(),
-        mtp ? "" : (fs::path(artifacts.checkpoint()) / "draft").string());
+        artifacts.engine(), multimodal, std::unordered_map<std::string, std::string>{}, drafting,
+        stream, trt_edgellm::rt::ContextCacheConfig{}, artifacts.checkpoint(), draft);
+#endif
 }
 
 /// Thin persistent Edge API adapter; serialization prevents concurrent use of Edge request state.
@@ -469,7 +484,7 @@ ITask* create(const BundleReader& bundle) {
     const auto& revision = marker.at("edge_revision");
 #ifdef TRTMC_QWEN38_EDGE_012
     const bool compatible =
-        marker.at("edge_release") == "0.12.0" && (revision.is_null() || revision == kRevision);
+        marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
 #else
     const bool compatible = revision == kRevision;
 #endif

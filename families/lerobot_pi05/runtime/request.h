@@ -6,6 +6,7 @@
 #include "trtmc/internal/model.h"
 
 #include <cmath>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -42,6 +43,8 @@ inline NoiseOptions parse_options(internal::ConfigView config, std::size_t expec
             for (const double value : values) {
                 if (!std::isfinite(value))
                     throw std::invalid_argument("lerobot_pi05 noise must be finite");
+                if (std::abs(value) > std::numeric_limits<float>::max())
+                    throw std::invalid_argument("lerobot_pi05 noise exceeds the float32 range");
                 options.noise.push_back(static_cast<float>(value));
             }
         }

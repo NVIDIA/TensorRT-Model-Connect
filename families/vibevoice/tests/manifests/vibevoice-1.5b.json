@@ -30,7 +30,17 @@
       "name": "vibevoice-1.5b-dialogue",
       "text": "Speaker 1: Welcome back to the show. Today we are talking about the weather.\nSpeaker 2: Thanks for having me. It has been raining all week here.",
       "seed": 7,
-      "max_new_tokens": 700
+      "max_new_tokens": 700,
+      "dialogue_voice_prompts": [
+        {
+          "text": "Speaker 1: This is the voice I would like you to use for the next sentence.",
+          "seed": 3
+        },
+        {
+          "text": "Speaker 1: Hello! This is a short test of a new speech model. The weather today is sunny and warm.",
+          "seed": 42
+        }
+      ]
     },
     {
       "name": "vibevoice-1.5b-voice-clone",

@@ -1,0 +1,43 @@
+{
+  "name": "hf-seamless-m4t-medium",
+  "hf_id": "facebook/hf-seamless-m4t-medium",
+  "hf_revision": "ecf60d4df63baaac3f82ae6a7ad7adcb19dcb26c",
+  "family": "seamless_m4t",
+  "task": "text_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 256,
+  "trust_remote_code": false,
+  "bundle": "hf-seamless-m4t-medium.bundle",
+  "testcases": [
+    {
+      "name": "hf-seamless-m4t-medium-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 16,
+      "exact_tokens": true,
+      "requests": [
+        {
+          "prompt": "The sky is blue and the sun is shining.",
+          "source_language": "eng",
+          "target_language": "fra"
+        },
+        {
+          "prompt": "This is a small test of translation.",
+          "source_language": "eng",
+          "target_language": "deu"
+        },
+        {
+          "prompt": "Buenos días. ¿Cómo estás?",
+          "source_language": "spa",
+          "target_language": "eng"
+        },
+        {
+          "prompt": "The sky is blue and the sun is shining.",
+          "source_language": "eng",
+          "target_language": "fra"
+        }
+      ]
+    }
+  ]
+}

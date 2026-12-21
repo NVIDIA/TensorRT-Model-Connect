@@ -56,6 +56,11 @@ def load_environment(path: Path, root: Path = CONFIG_ROOT) -> Environment:
     values = _load(path)
     if "ledger" in values:  # a machine's file names no run's records
         raise ConfigError(f"{path} names a ledger; pass a run's ledger with run-all --ledger")
+    for key in ("compile_probe_timeout_s", "compile_request_timeout_s"):
+        if key in values and values[key] is not None:
+            raw = values[key]
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not (raw == raw) or raw in (float("inf"), float("-inf")) or float(raw) <= 0:
+                raise ConfigError(f"{path}: {key} must be positive seconds, got {raw!r}")
     if values.get("platform") is not None:
         values = with_platform(values, root)
     return Environment(values)

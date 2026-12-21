@@ -5,6 +5,21 @@ single-image, greedy vision-language generation. The default build uses BF16,
 one GPU, and a 2,048-token total sequence limit. The checkpoint revision is
 `e28fa28597e5ec5e0cca2201dd8ab33d48bc4a1b`.
 
+The text and image Tasks accept at most 256 KiB of UTF-8 prompt text, including when a tokenizer cannot infer a tighter bound from its vocabulary. The bundled token and position limits still apply.
+
+New bundles expose `images_text_to_text` as their primary Task and also bind
+`text_continuation`. For an image, pass one user message with an RGB image
+followed by a nonempty prompt. Molmo2 supplies the crop tokens and its one-turn
+chat framing. Pixels may be contiguous HWC bytes or FP32 values in [0, 1].
+For text alone, pass a raw UTF-8 prompt or already formatted input IDs.
+`use_chat_template` applies the checkpoint template to string inputs on the
+text-only Task. Supplied token IDs preserve their original order and BOS.
+The legacy `generation_mode` spellings `auto`, `raw` and `chat` remain available.
+Both Tasks return the generated suffix IDs, including a terminal EOS, and the
+decoded answer. Rebuild to write the semantic primary into the bundle header.
+Existing `vision_language_generation` bundles and that explicit build selector
+continue to load.
+
 The family owns the SigLIP vision tower, the ordered `[-3, -9]` feature
 concatenation, masked 2×2 attention pooling, SwiGLU image projection, and the
 36-layer Qwen3-derived text decoder. Image features are added to their token
@@ -33,8 +48,13 @@ build/trtmc run molmo2-8b-bf16.bundle --runtime-root build \
 
 The bundle contains `vision.plan`, `engine.plan`, the FP32 host embedding
 table, tokenizer, and the family runtime contract. A masked sentinel cache row
-lets prefill and decode share one dynamic decoder engine. Request state is
-reset before every generation; TensorRT contexts and weights remain loaded.
+lets prefill and decode share one dynamic decoder engine. The engine has two
+optimization profiles that share one copy of the weights: profile 0 serves the
+prompt and profile 1 serves one-row decode steps, so decode uses kernels
+tuned for one row instead of the 512-row prompt kernels (1.5x to 1.7x faster
+BF16 decode). Bundles built before this change have one profile and still
+load. Request state is reset before every generation; TensorRT contexts and
+weights remain loaded.
 The native image API accepts RGB HWC floats in `[0,1]` and applies the
 checkpoint's uint8 resize/normalization semantics.
 
@@ -135,19 +155,22 @@ PYTHONPATH=core/builder:. python -m tensorrt_model_connect build \
 
 Measured with TensorRT 11.4 (decoder engines driven like the native runtime;
 a 768-row prompt with a five-crop COCO image; request = vision engine, prompt
-and 64 decode steps; medians of 9 interleaved rounds):
+and 64 decode steps; medians of 7 interleaved rounds; two-profile engines):
 
 | GPU | Engine | Decoder plan (MiB) | Decode step at row 808 / 1900 (ms) | Prompt (ms) | Request (ms) |
 | --- | --- | --- | --- | --- | --- |
-| B200 | BF16 | 14454 | 11.26 / 14.74 | 30.6 | 775 |
-| B200 | FP8 | 7986 | 7.29 / 11.03 (1.54x / 1.34x) | 25.8 | 517 (1.50x) |
-| B300 | BF16 | 14454 | 10.80 / 14.20 | 29.1 | 744 |
-| B300 | FP8 | 7984 | 7.40 / 10.96 (1.46x / 1.30x) | 25.1 | 523 (1.42x) |
+| B200 | BF16 | 14469 | 6.63 / 9.24 | 30.5 | 480 |
+| B200 | FP8 | 8005 | 5.77 / 8.45 (1.15x / 1.09x) | 25.8 | 420 (1.14x) |
+| B300 | BF16 | 14470 | 6.62 / 9.04 | 29.3 | 480 |
+| B300 | FP8 | 8003 | 5.58 / 8.07 (1.19x / 1.12x) | 24.9 | 407 (1.18x) |
+
+The single-profile engines of earlier bundles decode at 11.21 / 7.29 ms (B200
+BF16 / FP8) and 10.06 / 7.45 ms (B300) per step at row 808.
 
 Quality against the upstream BF16 model (transformers, teacher-forced) on 26
 held-out COCO images with 6776 answer tokens (up to about 1470 cache rows): KL mean
-0.0081 (p99 0.052) and top-1 agreement 0.949 for FP8, against KL 0.0003 and
-top-1 0.990 for the BF16 engine; the same on B200 and B300. No non-finite
+0.008 (p99 0.055) and top-1 agreement 0.947 to 0.949 for FP8, against KL 0.0003
+and top-1 0.989 to 0.991 for the BF16 engine; the same on B200 and B300. No non-finite
 logit in the teacher-forced runs, in 14 greedy captions, or in noise, black
 and white images decoded until the 2048-row cache is full. The vision engine
 is 3% to 4% of a request and stays BF16. The `molmo2-8b-fp8` E2E manifest

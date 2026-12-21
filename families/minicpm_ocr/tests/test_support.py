@@ -112,3 +112,131 @@ def test_quantized_derivatives_are_refused(config: dict) -> None:
 
 def test_the_bf16_release_is_not_refused() -> None:
     require_unquantized(_CONFIG)
+
+
+def test_native_kernels_discovers_cli_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from families.minicpm_ocr import native_kernels
+
+    prefix = tmp_path / "opt_trtmc"
+    bin_dir = prefix / "bin"
+    lib_dir = prefix / "lib"
+    bin_dir.mkdir(parents=True)
+    lib_dir.mkdir(parents=True)
+    cli = bin_dir / "trtmc"
+    cli.write_text("", encoding="utf-8")
+    family_lib = lib_dir / "libtrtmc_model_minicpm_ocr.so"
+    bridge_lib = lib_dir / "libtrtmc_byok_tvm_ffi.so"
+    family_lib.write_bytes(b"")
+    bridge_lib.write_bytes(b"")
+
+    monkeypatch.setattr(native_kernels, "cmake_prefixes", lambda: [])
+    monkeypatch.setattr(native_kernels.byok, "__file__", str(tmp_path / "pkg" / "byok.py"))
+    monkeypatch.setattr(native_kernels.shutil, "which", lambda _name: str(cli))
+    orig_get_path = native_kernels.sysconfig.get_path
+    monkeypatch.setattr(
+        native_kernels.sysconfig,
+        "get_path",
+        lambda name, *args, **kwargs: None if name == "platlib" else orig_get_path(name, *args, **kwargs),
+    )
+
+    got_family, got_bridge = native_kernels._resolve_libraries()
+    assert got_family == family_lib
+    assert got_bridge == bridge_lib
+
+
+def test_native_kernels_missing_exports_fall_back_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from families.minicpm_ocr import native_kernels
+
+    family = tmp_path / "libtrtmc_model_minicpm_ocr.so"
+    bridge = tmp_path / "libtrtmc_byok_tvm_ffi.so"
+    family.write_bytes(b"")
+    bridge.write_bytes(b"")
+
+    # 1. Family DSO missing workspace query export -> unavailable (fallback, not RuntimeError).
+    native_kernels._libraries.cache_clear()
+    monkeypatch.setattr(native_kernels, "_resolve_libraries", lambda: (family, bridge))
+    monkeypatch.setattr(
+        native_kernels.ctypes,
+        "CDLL",
+        lambda path, mode=None: SimpleNamespace(
+            trtmc_minicpm_ocr_has_gdn_kernels=lambda: 1,
+            trtmc_minicpm_ocr_initialize_gdn_kernels=lambda: None,
+        )
+        if Path(path) == family
+        else SimpleNamespace(
+            trtmc_load_byok_kernel=object(),
+            TVMFFIEnvGetStream=object(),
+            TVMFFIErrorSetRaisedFromCStr=object(),
+        ),
+    )
+    assert native_kernels.gdn_kernels_available() is False
+
+    # 2. Family DSO missing TVM-FFI kernel export -> unavailable (fallback, not RuntimeError).
+    native_kernels._libraries.cache_clear()
+    monkeypatch.setattr(
+        native_kernels.ctypes,
+        "CDLL",
+        lambda path, mode=None: SimpleNamespace(
+            trtmc_minicpm_ocr_has_gdn_kernels=lambda: 1,
+            trtmc_minicpm_ocr_initialize_gdn_kernels=lambda: None,
+            trtmc_minicpm_ocr_gdn_workspace_bytes=object(),
+        )
+        if Path(path) == family
+        else SimpleNamespace(
+            trtmc_load_byok_kernel=object(),
+            TVMFFIEnvGetStream=object(),
+            TVMFFIErrorSetRaisedFromCStr=object(),
+        ),
+    )
+    assert native_kernels.gdn_kernels_available() is False
+
+    # 3. Bridge missing loader export -> unavailable (fallback, not RuntimeError).
+    native_kernels._libraries.cache_clear()
+    monkeypatch.setattr(
+        native_kernels.ctypes,
+        "CDLL",
+        lambda path, mode=None: SimpleNamespace(
+            trtmc_minicpm_ocr_has_gdn_kernels=lambda: 1,
+            trtmc_minicpm_ocr_initialize_gdn_kernels=lambda: None,
+            trtmc_minicpm_ocr_gdn_workspace_bytes=object(),
+            __tvm_ffi_minicpm_ocr_gdn_forward=object(),
+        )
+        if Path(path) == family
+        else SimpleNamespace(),
+    )
+    assert native_kernels.gdn_kernels_available() is False
+    native_kernels._libraries.cache_clear()
+
+
+def test_e2e_runtime_metadata_reader_round_trip_and_staged_bridge(tmp_path: Path) -> None:
+    from families.minicpm_ocr.tests import test_e2e
+    from tensorrt_model_connect.bundle_writer import BundleWriter
+
+    bundle = tmp_path / "minicpm_ocr.bundle"
+    expected = {"decoder_mode": "dual_profile", "max_prefill_chunk": 512}
+    writer = BundleWriter(bundle)
+    writer.set_header(family="minicpm_ocr", task="images_text_to_text", backend="tensorrt")
+    writer.add_json("runtime.json", expected)
+    writer.finish()
+    assert test_e2e._read_runtime_metadata(bundle) == expected
+
+    backing = tmp_path / "backing"
+    staged = tmp_path / "staged"
+    backing.mkdir()
+    staged.mkdir()
+    (backing / "libtrtmc_model_minicpm_ocr.so").write_bytes(b"")
+    (backing / "libtrtmc_byok_tvm_ffi.so").write_bytes(b"")
+    (staged / "libtrtmc_model_minicpm_ocr.so").symlink_to(backing / "libtrtmc_model_minicpm_ocr.so")
+    assert test_e2e._runtime_root_has_byok_bridge(staged) is True
+    assert test_e2e._runtime_root_has_byok_bridge(tmp_path) is False
+
+
+def test_dynamic_decoder_uses_explicit_native_kv_masking() -> None:
+    source = (Path(__file__).resolve().parents[1] / "decoder.py").read_text(encoding="utf-8")
+    assert "add_kv_cache_update" in source
+    assert "key_value_lengths" not in source
+    assert "CausalMaskKind" not in source

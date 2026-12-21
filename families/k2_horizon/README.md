@@ -1,10 +1,15 @@
 # K2-Horizon
 
-This family builds the dense K2-Horizon decoder for `text_generation`
+This family builds the dense K2-Horizon decoder for the `text_continuation` v1.0 Task
 (`IFM/K2-Horizon-7B` in the manifest, bf16). The model uses grouped RMSNorm
 with 4 groups, grouped-query attention without Q/K norm, full RoPE, SwiGLU and
-an untied `lm_head`. The bundle holds one engine that takes one token per call,
-with a native KV cache and explicit masked attention.
+an untied `lm_head`. The current engine prefills chunks and decodes one token at a time with a shared native KV cache.
+
+Raw UTF-8 prefixes are limited to 256 KiB before tokenization. The bundle’s token capacity still applies after formatting.
+
+C11 and C++17 accept raw UTF-8 or checkpoint token IDs. Raw text uses the bundled tokenization and special-token policy. Pretokenized input is passed through verbatim. Each request starts with a fresh cache and returns the generated suffix, decoded text and native timings. The default budget is 128. A zero budget returns an empty suffix. Positive budgets require a nonempty tokenized prefix and enough cache space. By default decoding stops on any checkpoint EOS. A nonnegative EOS override selects one token.
+
+Greedy selection supports temperature zero, top-k one, or top-p zero, with a neutral repetition penalty. The accepted autoregressive mode names are `auto`, `ar` and `autoregressive`. The builder also accepts the original `text_generation` primary Task and the runtime loads its single-token and dual-profile bundles.
 
 ## Quantization
 

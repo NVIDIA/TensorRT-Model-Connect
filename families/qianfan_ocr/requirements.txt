@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The built-in Qianfan-OCR checkpoint reference and its GotOcr2 processor.
+transformers==5.22.2
+tokenizers==0.23.3
+huggingface-hub==1.33.0
+torchvision==0.27.0
+safetensors>=0.8
+numpy==2.4.6
+pillow

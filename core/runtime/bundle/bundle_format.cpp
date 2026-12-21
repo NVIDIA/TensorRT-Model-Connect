@@ -12,6 +12,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string_view>
@@ -141,6 +142,24 @@ std::uint64_t checked_section_file_offset(const BundleSectionInfo& section,
 
 } // namespace
 
+struct BundleReader::File {
+    explicit File(const std::string& path) {
+        // Section reads supply their own buffers.
+        stream.rdbuf()->pubsetbuf(nullptr, 0);
+        stream.open(path, std::ios::binary);
+    }
+
+    bool read(std::uint64_t offset, char* data, std::streamsize size) {
+        const std::scoped_lock lock(mutex);
+        stream.clear();
+        stream.seekg(static_cast<std::streamoff>(offset));
+        return static_cast<bool>(stream.read(data, size));
+    }
+
+    std::ifstream stream;
+    std::mutex mutex;
+};
+
 BundleReader::BundleReader(std::string bundle_path) {
     std::error_code error;
     path_ = std::filesystem::absolute(std::filesystem::path(bundle_path), error)
@@ -148,7 +167,8 @@ BundleReader::BundleReader(std::string bundle_path) {
                 .string();
     if (error)
         throw std::runtime_error("Failed to resolve bundle path: " + error.message());
-    std::ifstream in(path_, std::ios::binary);
+    file_ = std::make_shared<File>(path_);
+    auto& in = file_->stream;
     if (!in) {
         throw std::runtime_error("Failed to open bundle file: " + path_);
     }
@@ -195,21 +215,30 @@ std::vector<char> BundleReader::read_section(std::string_view name) const {
     const auto* section = find_section(name);
     if (section == nullptr)
         throw std::runtime_error("Bundle section not found: " + std::string(name));
+    return read_section_range(name, 0, section->length);
+}
+
+std::vector<char> BundleReader::read_section_range(std::string_view name, std::uint64_t offset,
+                                                   std::uint64_t length) const {
+    const auto* section = find_section(name);
+    if (section == nullptr)
+        throw std::runtime_error("Bundle section not found: " + std::string(name));
+    if (offset > section->length || length > section->length - offset)
+        throw std::runtime_error("Bundle section range out of bounds: " + std::string(name));
     const std::uint64_t file_offset =
-        checked_section_file_offset(*section, data_offset_, file_size_, path_);
+        checked_section_file_offset(*section, data_offset_, file_size_, path_) + offset;
     if (file_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
         throw std::runtime_error("Bundle section '" + section->name +
                                  "' has an unsupported file offset: " + path_);
 
-    std::vector<char> data(static_cast<std::size_t>(section->length));
+    if (length > std::vector<char>().max_size() ||
+        length > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
+        throw std::runtime_error("Bundle section range cannot be represented: " +
+                                 std::string(name));
+    std::vector<char> data(static_cast<std::size_t>(length));
     if (data.empty())
         return data;
-    std::ifstream in(path_, std::ios::binary);
-    if (!in)
-        throw std::runtime_error("Failed to open bundle file: " + path_);
-    in.seekg(static_cast<std::streamoff>(file_offset));
-    in.read(data.data(), static_cast<std::streamsize>(data.size()));
-    if (!in) {
+    if (!file_->read(file_offset, data.data(), static_cast<std::streamsize>(data.size()))) {
         throw std::runtime_error("Failed to read bundle section '" + section->name +
                                  "' from: " + path_);
     }
@@ -220,25 +249,23 @@ void BundleReader::copy_section(std::string_view name, std::ostream& output) con
     const auto* section = find_section(name);
     if (section == nullptr)
         throw std::runtime_error("Bundle section not found: " + std::string(name));
-    const auto offset = checked_section_file_offset(*section, data_offset_, file_size_, path_);
+    auto offset = checked_section_file_offset(*section, data_offset_, file_size_, path_);
     if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
         throw std::runtime_error("Bundle section has an unsupported file offset: " + path_);
-    std::ifstream input(path_, std::ios::binary);
-    input.seekg(static_cast<std::streamoff>(offset));
-    if (!input || !output)
+    if (!output)
         throw std::runtime_error("Cannot copy bundle section: " + std::string(name));
     std::array<char, 64 * 1024> buffer;
     auto remaining = section->length;
     while (remaining != 0) {
         const auto count =
             static_cast<std::streamsize>(std::min<std::uint64_t>(remaining, buffer.size()));
-        input.read(buffer.data(), count);
-        if (!input)
+        if (!file_->read(offset, buffer.data(), count))
             throw std::runtime_error("Failed reading bundle section: " + std::string(name));
         output.write(buffer.data(), count);
         if (!output)
             throw std::runtime_error("Failed writing bundle section: " + std::string(name));
         remaining -= static_cast<std::uint64_t>(count);
+        offset += static_cast<std::uint64_t>(count);
     }
 }
 

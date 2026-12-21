@@ -11,5 +11,10 @@ describe = family_support(
     architectures=("CanineModel",),
     tasks=TASKS,
     default_task="text_to_token_features",
-    variants=(Variant(precision="fp32"),),
+    default_precision="fp16",
+    variants=(
+        Variant(precision="fp16"),
+        Variant(precision="fp32"),
+        Variant(precision="fp16", quantization="fp8"),
+    ),
 )

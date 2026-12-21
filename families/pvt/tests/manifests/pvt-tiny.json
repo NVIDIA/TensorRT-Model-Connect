@@ -1,0 +1,22 @@
+{
+  "name": "pvt-tiny",
+  "hf_id": "Zetatech/pvt-tiny-224",
+  "hf_revision": "6a44ba96dda6a6f3e2b6913682acfa0071482e83",
+  "bundle": "pvt-tiny.bundle",
+  "family": "pvt",
+  "task": "classification",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "pvt-tiny-asymmetric-images",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "fixture_seed": 2026,
+      "image_shapes": [[37, 83], [67, 45]],
+      "max_preprocess_abs_error": 0.000001,
+      "max_logits_abs_error": 0.0003,
+      "max_probability_abs_error": 0.00001
+    }
+  ]
+}

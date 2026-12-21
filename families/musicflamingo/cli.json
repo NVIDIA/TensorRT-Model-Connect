@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "name": "build",
+      "help": "Build a Music Flamingo BF16 TensorRT bundle",
+      "executor": "python",
+      "handler": "cli:build",
+      "arguments": [
+        {"name": "model", "type": "string", "help": "Hugging Face model ID or local snapshot"},
+        {"name": "output", "flags": ["-o", "--output"], "type": "path", "required": true},
+        {"name": "revision", "flags": ["--revision"], "type": "string"},
+        {"name": "max_sequence_length", "flags": ["--max-sequence-length"], "type": "int"}
+      ]
+    },
+    {
+      "name": "run",
+      "help": "Generate text from a music recording and a prompt",
+      "executor": "native",
+      "handler": "run",
+      "arguments": [
+        {"name": "bundle", "type": "path"},
+        {"name": "audio", "flags": ["--audio"], "type": "path", "required": true,
+         "help": "16 kHz mono PCM16 WAV"},
+        {"name": "prompt", "flags": ["--prompt"], "type": "string", "required": true},
+        {"name": "max_new_tokens", "flags": ["--max-new-tokens"], "type": "int"},
+        {"name": "runtime_root", "flags": ["--runtime-root"], "type": "path"}
+      ]
+    }
+  ]
+}

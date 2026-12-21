@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from importlib.metadata import PackageNotFoundError, distribution
+from importlib.util import find_spec
 import json
 import logging
 from pathlib import Path
@@ -19,8 +19,10 @@ from ..tokenizer import PUBLIC_COPY, PUBLIC_REVISION, TOKENIZER_FILE, load_token
 from tensorrt_model_connect.build import cmake_prefixes, detect_local_platform
 
 
-_RELEASE = "0.12.0"
-_REVISION = "513dcd18291e587c80928911a480761352f3c2d8"
+_REVISIONS = {
+    "0.12.0": "513dcd18291e587c80928911a480761352f3c2d8",
+    "0.12.1": "23aa9e4da4a549f15cf0357e0ab1b1d26071132e",
+}
 _LOG = logging.getLogger(__name__)
 
 
@@ -34,12 +36,9 @@ _ASSETS = (
 
 
 def _sdk_prefix() -> Path | None:
-    try:
-        package = distribution("tensorrt-model-connect")
-    except PackageNotFoundError:
-        pass
-    else:
-        installed = Path(package.locate_file("tensorrt_model_connect"))
+    package = find_spec("tensorrt_model_connect")
+    if package is not None and package.origin:
+        installed = Path(package.origin).parent
         receipt = installed / "share/trtmc/edge-llm.json"
         if (installed / "bin/trtmc").is_file():
             # A native-only installed runner cannot consume a standalone Edge bundle.
@@ -54,10 +53,11 @@ def _sdk_prefix() -> Path | None:
 
 
 def _tools(prefix, receipt, target, requested):
+    release = receipt["version"]
     if (
         receipt.get("schema_version") != 2
         or "release_revision" not in receipt
-        or receipt["release_revision"] not in (None, _REVISION)
+        or receipt["release_revision"] not in (None, _REVISIONS[release])
         or receipt.get("arch") != target["arch"]
         or target["sm"] not in receipt.get("architectures", ())
         or ".".join(str(receipt.get("cuda_version", "")).split(".")[:2]) != target["cuda_version"]
@@ -91,9 +91,9 @@ def _tools(prefix, receipt, target, requested):
         check=True,
         timeout=60,
     )
-    if json.loads(probe.stdout) != [_RELEASE, target["tensorrt_version"], "5.17.0"]:
+    if json.loads(probe.stdout) != [release, target["tensorrt_version"], "5.17.0"]:
         raise ValueError(
-            "Select an Edge 0.12.0 builder matching the local SDK with --edge-builder-python"
+            f"Select an Edge {release} builder matching the local SDK with --edge-builder-python"
         )
     return python, plugin
 
@@ -144,11 +144,12 @@ def try_build(request, writer, source: Path) -> bool:
         engine = staging / "engine"
         try:
             capability = json.loads((prefix / "share/trtmc/lerobot_groot/edge-0.12.json").read_text())
-            if capability != {"edge_release": _RELEASE, "policy": "libero_sim"}:
-                raise ValueError("Invalid installed GR00T Edge runtime capability")
             receipt = json.loads(receipt_path.read_text())
-            if receipt.get("version") != _RELEASE:
-                raise ValueError("The GR00T Edge experiment requires the matching 0.12.0 runtime")
+            release = receipt.get("version")
+            if release not in _REVISIONS:
+                raise ValueError("Unsupported GR00T Edge runtime release")
+            if capability != {"edge_release": release, "policy": "libero_sim"}:
+                raise ValueError("Invalid installed GR00T Edge runtime capability")
             target = detect_local_platform()
             python, plugin = _tools(prefix, receipt, target, edge_python)
             checkpoint = _checkpoint(source, staging)
@@ -181,7 +182,7 @@ def try_build(request, writer, source: Path) -> bool:
         for asset in _ASSETS:
             with (engine / asset).open("rb") as src, writer.open_section("edge_llm/engine/" + asset) as dst:
                 shutil.copyfileobj(src, dst, length=1024 * 1024)
-        writer.add_json("edge_llm.json", {"version": 1, "edge_release": _RELEASE, "target": target,
+        writer.add_json("edge_llm.json", {"version": 1, "edge_release": release, "target": target,
                                         "edge_revision": receipt["release_revision"], "policy": "libero_sim",
                                         "precision": "fp16", "artifacts": list(_ASSETS)})
         log_path.unlink()

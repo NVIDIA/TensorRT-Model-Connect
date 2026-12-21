@@ -5,7 +5,7 @@ title: Quick Start
 Install the wheel produced by the release or local package stage:
 
 ```bash
-python -m pip install /path/to/tensorrt_model_connect-0.1.0-*.whl
+python -m pip install /path/to/tensorrt_model_connect-0.1.1-*.whl
 ```
 
 If the selected family owns extra build or reference dependencies, install its

@@ -1,0 +1,9 @@
+{
+  "cards": {
+    "facebook/detr-resnet-50": {
+      "title": "DETR ResNet-50",
+      "rank": 1,
+      "preferred": "detr-resnet-50"
+    }
+  }
+}

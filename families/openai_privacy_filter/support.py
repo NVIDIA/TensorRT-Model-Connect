@@ -11,4 +11,5 @@ describe = family_support(
     architectures=("OpenAIPrivacyFilterForTokenClassification",),
     tasks=("text_to_head_scores",),
     default_task="text_to_head_scores",
+    default_precision="fp16",
 )

@@ -20,6 +20,7 @@ struct GteRuntimeConfig {
     std::int32_t max_sequence_length{512};
     std::int32_t hidden_size{768};
     std::int32_t pad_token_id{0};
+    bool normalize{false};
 };
 
 // One encoder, one task. The engine returns the final rows and the pooling

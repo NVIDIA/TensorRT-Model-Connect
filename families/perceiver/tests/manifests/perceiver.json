@@ -1,0 +1,17 @@
+{
+  "name": "language-perceiver",
+  "hf_id": "deepmind/language-perceiver",
+  "hf_revision": "47a1ba43d8198ea10cf9a158fce114953e9441a1",
+  "family": "perceiver",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "language-perceiver.bundle",
+  "testcases": [
+    {
+      "name": "language-perceiver",
+      "premerge": true
+    }
+  ]
+}

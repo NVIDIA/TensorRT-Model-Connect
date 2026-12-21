@@ -27,7 +27,10 @@ EDGE_REVISION = "95515c2f87fba8982db5a519f9022277667b3cc9"
 
 ACOUSTIC_TASKS = frozenset({"audio_text_to_text", "image_audio_text_to_text"})
 
-_RELEASE_012 = "513dcd18291e587c80928911a480761352f3c2d8"
+RELEASE_REVISIONS = {
+    "0.12.0": "513dcd18291e587c80928911a480761352f3c2d8",
+    "0.12.1": "23aa9e4da4a549f15cf0357e0ab1b1d26071132e",
+}
 
 
 def _prefixes(*, report_conflict: bool = False) -> list[Path]:
@@ -89,10 +92,10 @@ def installed_package(target: dict, *, acoustic: bool = False) -> dict:
             and package.get("revision") == EDGE_REVISION
         )
         current = (
-            release == "0.12.0"
+            release in RELEASE_REVISIONS
             and package.get("schema_version") == 2
             and "release_revision" in package
-            and package["release_revision"] in (None, _RELEASE_012)
+            and package["release_revision"] in (None, RELEASE_REVISIONS[release])
         )
         if not (legacy or current):
             raise ValueError(f"Edge package has an unsupported revision/schema: {manifest}")
@@ -173,7 +176,7 @@ def prepare(request, target: dict, staging: Path, log_path: Path, capacity: int,
     acoustic = request.task in ACOUSTIC_TASKS
     if package is None:
         package = installed_package(target, acoustic=acoustic)
-    current = package["version"] == "0.12.0"
+    current = package["version"] in RELEASE_REVISIONS
     if acoustic and not (current and package.get("onnx") is True):
         raise ValueError("This Edge SDK does not provide the 0.12 ONNX acoustic builder")
     source = Path(request.model_dir).resolve()
@@ -223,7 +226,7 @@ def prepare(request, target: dict, staging: Path, log_path: Path, capacity: int,
         "-c",
         (
             "from tensorrt_edgellm.builder.cli import main; main()"
-            if package["version"] == "0.12.0"
+            if current
             else "from experimental.builder.cli import main; main()"
         ),
         "--model-dir",
@@ -313,12 +316,10 @@ def prepare(request, target: dict, staging: Path, log_path: Path, capacity: int,
     files.update(checkpoint_files)
     return files, {
         "version": 1,
-        "edge_revision": package.get("release_revision")
-        if package["version"] == "0.12.0"
-        else EDGE_REVISION,
+        "edge_revision": package.get("release_revision") if current else EDGE_REVISION,
         **(
             {
-                "edge_release": "0.12.0",
+                "edge_release": package["version"],
                 "builder_flow": "direct_with_onnx_audio" if acoustic else "direct",
             }
             if current

@@ -13,11 +13,15 @@
 #include "families/lance/runtime/kv_cache.h"
 #include "families/lance/runtime/sampler.h"
 #include "families/lance/runtime/tokenizer.h"
+#include "trtmc/internal/language.h"
+#include "trtmc/internal/model.h"
+#include "trtmc/internal/text.h"
 #include "trtmc/runtime/trt_module.h"
 #include "trtmc/task.h"
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,6 +29,7 @@
 namespace trtmc {
 
 struct LanceConfig {
+    std::string primary_task{"vision_language_generation"};
     int32_t vocab_size{0};
     int32_t id_bos{0};
     int32_t id_eos{0};
@@ -37,10 +42,18 @@ struct LanceConfig {
     std::string present_v_pattern{"present_v_{i}"};
 };
 
-class LancePipeline final : public ITextGeneration, public IVisionLanguageGeneration {
+class LancePipeline final : public ITextGeneration,
+                            public IVisionLanguageGeneration,
+                            public internal::IModel,
+                            public internal::IImagesTextToText,
+                            public internal::ITextContinuation {
   public:
-    const char* task() const noexcept override { return IVisionLanguageGeneration::kTask; }
+    const char* task() const noexcept override { return config_.primary_task.c_str(); }
     std::int32_t default_max_new_tokens() const override { return config_.prefill_max_length; }
+
+    std::vector<internal::TaskInstance> task_bindings() override;
+    TextResult run(const internal::ImagesTextToTextRequest&, internal::ConfigView) override;
+    TextResult run(const internal::TextContinuationRequest&, internal::ConfigView) override;
 
     LancePipeline(std::unique_ptr<ITrtModule> text_decoder,
                   std::unique_ptr<ITrtModule> vision_encoder,
@@ -66,12 +79,38 @@ class LancePipeline final : public ITextGeneration, public IVisionLanguageGenera
     bool has_vision_encoder() const { return vision_encoder_ != nullptr; }
 
   private:
+    std::mutex generation_mutex_;
+    void validate_text_size(std::size_t bytes) const;
+    void validate_prefix(const std::vector<int32_t>& ids) const;
+    TextResult continue_tokens(const std::vector<int32_t>& ids, const TextGenerationConfig& cfg);
+    TextResult generate_image(const std::vector<int32_t>& ids, const LancePreprocessedImage& image,
+                              const TextGenerationConfig& cfg);
     std::unique_ptr<ITrtModule> text_decoder_;
     std::unique_ptr<ITrtModule> prefill_;
     std::unique_ptr<ITrtModule> vision_encoder_;
     std::unique_ptr<LanceInferenceState> state_;
     double last_setup_ms_{0.0};
     LanceConfig config_;
+    const internal::ConfigField fields_[10] = {
+        {"max_new_tokens", internal::ConfigKind::I64, std::int64_t{config_.prefill_max_length},
+         "Defaults to the bundle's prefill limit. Explicit nonpositive values select 128."},
+        {"temperature", internal::ConfigKind::F64, 1.0, "Nonnegative native sampling temperature."},
+        {"top_k", internal::ConfigKind::I64, std::int64_t{1},
+         "Top-k sampling cutoff. Nonpositive values leave the vocabulary unrestricted when "
+         "sampling."},
+        {"top_p", internal::ConfigKind::F64, 1.0, "Nucleus sampling cutoff."},
+        {"min_p", internal::ConfigKind::F64, 0.0, "Minimum relative token probability."},
+        {"seed", internal::ConfigKind::I64, std::int64_t{-1},
+         "Native sampler seed. Negative selects the default."},
+        {"eos_token_id", internal::ConfigKind::I64, std::int64_t{-1},
+         "Override the checkpoint end token. Negative selects the checkpoint default."},
+        {"generation_mode", internal::ConfigKind::String, std::string_view("auto"),
+         "Autoregressive decoding (auto, raw, ar, autoregressive)."},
+        {"repetition_penalty", internal::ConfigKind::F64, 1.0,
+         "Accepted for compatibility. This native sampler does not apply a repetition penalty."},
+        {"use_chat_template", internal::ConfigKind::Bool, false,
+         "Require false for raw text. The image Task uses the bundle's image prompt."},
+    };
     LancePreprocessConfig vl_preprocess_;
     cudaStream_t stream_;
     std::shared_ptr<ITokenizer> tokenizer_;

@@ -1,0 +1,17 @@
+{
+  "name": "deit-base-distilled-patch16-384",
+  "hf_id": "facebook/deit-base-distilled-patch16-384",
+  "hf_revision": "d939597a763b570654d2cbb10a22d59ee21ecd7e",
+  "bundle": "deit-base-distilled-patch16-384.bundle",
+  "family": "deit",
+  "task": "image_to_class_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "deit-base-distilled-patch16-384",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg"
+    }
+  ]
+}

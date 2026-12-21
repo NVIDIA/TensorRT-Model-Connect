@@ -1,0 +1,28 @@
+{
+  "name": "videomae-base-fp16",
+  "hf_id": "MCG-NJU/videomae-base",
+  "hf_revision": "dc740ceda42fce44faed2ea03c6d447db72f6af9",
+  "bundle": "videomae-base-fp16.bundle",
+  "family": "videomae",
+  "task": "masked_video_text_to_video",
+  "precision": "fp16",
+  "testcases": [
+    {
+      "name": "videomae-base-fp16-tube-mask",
+      "premerge": true,
+      "clip_image": "data/test_img.jpeg",
+      "mask": {"kind": "tube", "ratio": 0.9, "seed": 0},
+      "max_pixel_error": 0.06,
+      "max_quality_gap": 0.002
+    },
+    {
+      "name": "videomae-base-fp16-box-mask",
+      "premerge": true,
+      "clip_image": "data/test_img.jpeg",
+      "mask": {"kind": "box", "top": 64, "left": 96, "height": 96, "width": 80},
+      "max_pixel_error": 0.06,
+      "max_quality_gap": 0.002
+    }
+  ],
+  "tensor_parallel_size": 1
+}

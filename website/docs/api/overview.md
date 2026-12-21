@@ -6,7 +6,7 @@ description: Exact build, runtime, bundle, testing, and performance contracts.
 Reference pages are for exact lookup. Begin with the
 [Quick Start](../getting-started/quick-start.md) if you have not built a bundle,
 or use the [User Guides](../user-guides/overview.md) for goal-oriented
-procedures.
+procedures. To look up a Task ID, see [Task interfaces](task-interfaces.md).
 
 TensorRT-Model-Connect separates build tools from runtime entry points:
 

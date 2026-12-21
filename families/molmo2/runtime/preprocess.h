@@ -23,6 +23,7 @@ struct ImageInputs {
     int pooled_width{0};
 };
 ImageInputs preprocess(const float* pixels, int height, int width);
+ImageInputs preprocess(const std::uint8_t* pixels, int height, int width);
 std::string image_prompt(const ImageInputs& inputs);
 bool is_image_token(std::int32_t token);
 std::vector<float> attention_mask(const std::vector<std::int32_t>& tokens, int past);

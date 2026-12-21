@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Table Transformer detects 6 table-structure classes rather than 80 COCO classes:
+# validate box/class/score conversion parity against TableTransformerForObjectDetection on 50 COCO images.
+absolute: [table_detection_parity]
+benchmarks:
+  table_detection_parity:
+    suite: table-detection-parity
+    metric: family_parity
+    gate:
+      checker: families.table_transformer.reference.validation:check_detection_parity
+      min_iou: 0.90
+      max_score_diff: 0.05
+    suite_definition:
+      suite: table-transformer-coco-50
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 50}
+      fields: {image: image_path}

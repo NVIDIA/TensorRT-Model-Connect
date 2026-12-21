@@ -25,6 +25,28 @@ void rejected(F fn) {
 }
 int main() {
     try {
+        nlohmann::json marker{{"edge_revision", kRevision}};
+#ifdef TRTMC_COSMOS3_EDGE_012
+        marker["edge_release"] = kRelease;
+        marker["edge_revision"] = nullptr;
+        require(accepts_marker(marker));
+        marker["edge_release"] = "stale";
+        require(!accepts_marker(marker));
+        marker["edge_release"] = kRelease;
+#endif
+        marker["edge_revision"] = kRevision;
+        require(accepts_marker(marker));
+        marker["edge_revision"] = "wrong-revision";
+        require(!accepts_marker(marker));
+        marker["edge_revision"] = kRevision;
+        marker["build_flow"] = "onnx";
+#ifdef TRTMC_COSMOS3_EDGE_PATCH_1
+        require(accepts_marker(marker));
+#else
+        require(!accepts_marker(marker));
+#endif
+        marker["build_flow"] = "unknown";
+        require(!accepts_marker(marker));
         uint8_t pixels[]{0, 128, 255, 255, 128, 0};
         ImageView frames[]{{pixels, 3, 1, 1, 3, ImageFormat::UInt8},
                            {pixels + 3, 3, 1, 1, 3, ImageFormat::UInt8}};

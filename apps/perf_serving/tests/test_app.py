@@ -317,3 +317,38 @@ def test_latent_seed_becomes_a_noise_file_or_is_dropped_and_reported(tmp_path):
     body = client.post("/v1/tasks/generate_image", json={"request": {"prompt": "cat", "latent_seed": 3}}).json()
     assert body["trtmc_observation"]["latent_replay"] is False and "latent_seed" not in plain.requests[0]
     assert "latent_replay" not in client.post("/v1/tasks/generate_image", json={"request": {"prompt": "c"}}).json()["trtmc_observation"]
+
+
+@pytest.mark.parametrize("base,override", [
+    ({"prompt": "default"}, {"token_ids": [12, 45]}),
+    ({"token_ids": [12, 45]}, {"prompt": "override"}),
+    ({"prompt": "default"}, {"prompt": None, "token_ids": [12, 45]}),
+    ({"token_ids": [12, 45]}, {"prompt": "override", "token_ids": None}),
+])
+def test_token_scores_replaces_the_catalog_text_source(tmp_path, base, override):
+    backend = FakeBackend("token_scores")
+    config = ServingConfig(base_request=base, records=tmp_path / "records.jsonl", scratch=tmp_path / "scratch")
+    client = TestClient(create_app(backend, config))
+
+    response = client.post("/v1/tasks/token_scores", json={"request": override})
+
+    assert response.status_code == 200
+    assert backend.requests[0]["request"] == {key: value for key, value in override.items() if value is not None}
+
+
+def test_keep_artifacts_preserves_request_id_workdir_and_in_flight_remains_isolated(tmp_path):
+    """R01: keep_artifacts=True writes outputs directly under scratch/<request_id> so downstream scoring finds them."""
+    backend = FakeBackend("classify")
+    config = ServingConfig(
+        base_request={}, records=tmp_path / "records.jsonl",
+        scratch=tmp_path / "scratch", keep_artifacts=True,
+    )
+    client = TestClient(create_app(backend, config))
+    response = client.post(
+        "/v1/tasks/classify",
+        json={"request": {}},
+        headers={"X-Request-ID": "req-keep-123"},
+    )
+    assert response.status_code == 200
+    assert (tmp_path / "scratch" / "req-keep-123" / "output.audio.1.wav").read_bytes() == b"wav"
+    assert list((tmp_path / "scratch").iterdir()) == [tmp_path / "scratch" / "req-keep-123"]

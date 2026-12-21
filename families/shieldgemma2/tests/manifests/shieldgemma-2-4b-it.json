@@ -1,0 +1,17 @@
+{
+  "name": "shieldgemma-2-4b-it",
+  "hf_id": "google/shieldgemma-2-4b-it",
+  "hf_revision": "eaf60452b5fc41a911338a022e628b0c15283897",
+  "bundle": "shieldgemma-2-4b-it.bundle",
+  "family": "shieldgemma2",
+  "task": "image_to_class_scores",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "shieldgemma-2-4b-it-bf16",
+      "premerge": true,
+      "test_image": "data/test_img.png"
+    }
+  ]
+}

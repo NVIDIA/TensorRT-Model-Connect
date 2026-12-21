@@ -17,7 +17,11 @@
 
 namespace trtmc::internvl::edge_llm {
 
-#ifdef TRTMC_INTERNVL_EDGE_012
+#ifdef TRTMC_INTERNVL_EDGE_PATCH_1
+inline constexpr const char* kRelease = "0.12.1";
+inline constexpr const char* kRevision = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+#elif defined(TRTMC_INTERNVL_EDGE_012)
+inline constexpr const char* kRelease = "0.12.0";
 inline constexpr const char* kRevision = "513dcd18291e587c80928911a480761352f3c2d8";
 #else
 inline constexpr const char* kRevision = "95515c2f87fba8982db5a519f9022277667b3cc9";
@@ -53,11 +57,13 @@ inline void validate_generation(const TextGenerationConfig& c) {
             "Requested generation controls are unsupported by InternVL Edge");
 }
 
-/// Enforce prompt and total capacity without allowing Edge to silently clip generation.
-inline void validate_capacity(int prompt_tokens, int input_limit, int capacity,
+// Edge reserves one KV row beyond the committed tokens for plain decoding.
+inline constexpr int kDecodeHeadroom = 1;
+
+inline void validate_capacity(int64_t prompt_tokens, int input_limit, int capacity,
                               std::int64_t generated_tokens) {
     if (prompt_tokens <= 0 || prompt_tokens > input_limit || generated_tokens <= 0 ||
-        generated_tokens > static_cast<std::int64_t>(capacity) - prompt_tokens)
+        generated_tokens > static_cast<std::int64_t>(capacity) - prompt_tokens - kDecodeHeadroom)
         throw internal::ConfigError("InternVL Edge prompt and generation exceed bundle capacity");
 }
 

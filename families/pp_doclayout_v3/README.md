@@ -55,3 +55,21 @@ selected image with Pillow before use. For a local run,
 `TRTMC_PP_DOCLAYOUT_V3_TEST_IMAGE` can select another image
 path. No network download occurs during E2E. Invalid explicit paths and corrupt
 default images fail without silently selecting another input.
+
+## Quantization
+
+FP8 and NVFP4 are not used; the build accepts only FP32 and rejects
+quantization. This was not measured on GPU for this family.
+
+- Of the 33M weights, 25.5M (77%) are convolutions (HGNetV2 backbone, encoder
+  fusion, input projections). The linear layers (one encoder transformer layer,
+  the 6-layer decoder of width 256 with 300 queries, the mask and reading-order
+  heads) hold 7.6M. TensorRT has no FP4 convolution, so NVFP4 could reach only
+  these linears, which are small GEMMs at batch 1.
+- `rt_detr_v2` (the same hybrid encoder and deformable decoder design) ships
+  `--quantization fp8` for 12 linears on its fp16 graph (the AIFI encoder layer
+  and the value and output projections of the deformable cross-attention). It
+  runs at the fp16 latency (1.00x to 1.01x on B200 and B300), makes the bundle
+  2% to 3% smaller and keeps COCO AP; its convolutions have no FP8 path and
+  stay fp16, and each quantized part moves 2 to 3 percent of the detections at
+  the runtime score threshold. See `families/rt_detr_v2/README.md`.

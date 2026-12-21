@@ -9,6 +9,7 @@
 #include "families/k2_horizon/runtime/tensor_names.h"
 #include "trtmc/runtime/family_factory.h"
 
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
@@ -17,6 +18,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace trtmc::k2_horizon {
@@ -43,10 +45,21 @@ struct RuntimeConfig {
     bool dual_profile;
 };
 
+std::int32_t checked_int32(const nlohmann::json& value, const char* name) {
+    if (!value.is_number_integer() ||
+        (value.is_number_unsigned()
+             ? value.get<std::uint64_t>() > INT32_MAX
+             : value.get<std::int64_t>() < INT32_MIN || value.get<std::int64_t>() > INT32_MAX))
+        throw std::runtime_error(std::string("K2-Horizon invalid int32 field: ") + name);
+    return value.get<std::int32_t>();
+}
+
 template <typename T>
 T require_value(const nlohmann::json& json, const char* name) {
     if (!json.contains(name))
         throw std::runtime_error(std::string("K2-Horizon runtime.json missing '") + name + "'");
+    if constexpr (std::is_same_v<T, std::int32_t>)
+        return checked_int32(json.at(name), name);
     try {
         return json.at(name).get<T>();
     } catch (const nlohmann::json::exception&) {
@@ -57,9 +70,13 @@ T require_value(const nlohmann::json& json, const char* name) {
 std::vector<std::int32_t> require_eos_ids(const nlohmann::json& json) {
     const auto& value = json.at("eos_token_id");
     if (value.is_number_integer())
-        return {value.get<std::int32_t>()};
-    if (value.is_array() && !value.empty())
-        return value.get<std::vector<std::int32_t>>();
+        return {checked_int32(value, "eos_token_id")};
+    if (value.is_array() && !value.empty()) {
+        std::vector<std::int32_t> ids;
+        for (const auto& item : value)
+            ids.push_back(checked_int32(item, "eos_token_id"));
+        return ids;
+    }
     throw std::runtime_error("K2-Horizon runtime.json has invalid 'eos_token_id'");
 }
 
@@ -113,7 +130,8 @@ RuntimeConfig parse_runtime_config(const BundleReader& bundle) {
     if (config.vocab_size <= 0 || config.hidden_size <= 0 || config.intermediate_size <= 0 ||
         config.num_layers <= 0 || config.num_heads <= 0 || config.num_kv_heads <= 0 ||
         config.head_dim != 128 || config.max_position_embeddings <= 0 ||
-        config.rms_norm_eps <= 0.0F || config.rope_theta <= 0.0F ||
+        !std::isfinite(config.rms_norm_eps) || config.rms_norm_eps <= 0.0F ||
+        !std::isfinite(config.rope_theta) || config.rope_theta <= 0.0F ||
         config.layernorm_num_groups != 4 ||
         static_cast<std::int64_t>(config.hidden_size) != attention_width ||
         config.num_heads % config.num_kv_heads != 0 || config.max_cache_length <= 0 ||
@@ -201,6 +219,8 @@ void validate_engine(const RuntimeConfig& config, const ITrtModule& module,
     std::set<std::string> expected_outputs{"logits"};
     expected_outputs.insert(cache_names.present_k.begin(), cache_names.present_k.end());
     expected_outputs.insert(cache_names.present_v.begin(), cache_names.present_v.end());
+    K2HorizonKvCache::validate_engine_contract(module, cache_names, config.num_kv_heads,
+                                               config.max_cache_length);
     if (names(module.input_info()) != expected_inputs ||
         names(module.output_info()) != expected_outputs) {
         throw std::runtime_error("K2-Horizon engine tensor inventory is not exact");
@@ -217,6 +237,9 @@ ITask* create(const FamilyContext& context) {
             throw std::runtime_error(std::string("K2-Horizon rejects bundle section '") + section +
                                      "'");
     }
+    const auto& primary = context.reader.info().task;
+    if (primary != "text_generation" && primary != internal::ITextContinuation::kTask)
+        throw std::invalid_argument("K2-Horizon requires a text continuation bundle");
     const RuntimeConfig config = parse_runtime_config(context.reader);
     auto cache_names = make_cache_names(config.num_layers);
     std::unique_ptr<ITrtModule> decoder;
@@ -252,6 +275,7 @@ ITask* create(const FamilyContext& context) {
         cache->bind_to(*prefill);
 
     K2HorizonTextGenConfig generation;
+    generation.primary_task = primary;
     generation.vocab_size = config.vocab_size;
     generation.eos_token_ids = config.eos_token_ids;
     return new K2HorizonTextGenerationPipeline(

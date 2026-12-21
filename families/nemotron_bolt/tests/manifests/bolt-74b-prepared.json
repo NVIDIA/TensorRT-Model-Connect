@@ -3,6 +3,12 @@
   "family": "nemotron_bolt",
   "hf_id": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB",
   "hf_revision": "e0590ed2f3a564fd99725d9d891cb09deb7cc201",
+  "hf_dependencies": [
+    {
+      "repo_id": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr",
+      "revision": "449d24140160b8e51871bfc0f0a7338abf640aa1"
+    }
+  ],
   "bundle": "bolt.bundle",
   "task": "vision_language_generation",
   "precision": "bf16",
@@ -37,7 +43,7 @@
       "requests": [
         {
           "id": "species",
-          "prompt": "What species of bear is in this image? Give the common name only.",
+          "prompt": "What animal is shown in this image? Give its full two-word common name only.",
           "max_new_tokens": 96,
           "expected": "giant panda"
         },
@@ -61,7 +67,7 @@
         },
         {
           "id": "species",
-          "prompt": "What species of bear is in this image? Give the common name only.",
+          "prompt": "What animal is shown in this image? Give its full two-word common name only.",
           "max_new_tokens": 96,
           "expected": "giant panda"
         },
@@ -92,10 +98,7 @@
           "expected": "2, 3, 5, 7, 11, 13, 17, 19, 23, 29"
         }
       ],
-      "companion": {
-        "hf_id": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr",
-        "hf_revision": "449d24140160b8e51871bfc0f0a7338abf640aa1"
-      }
+      "companion": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-LiLiCorr"
     }
   ]
 }

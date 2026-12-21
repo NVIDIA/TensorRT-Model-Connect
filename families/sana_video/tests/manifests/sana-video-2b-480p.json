@@ -1,0 +1,26 @@
+{
+  "name": "sana-video-2b-480p",
+  "hf_id": "Efficient-Large-Model/SANA-Video_2B_480p_diffusers",
+  "hf_revision": "db5f398b13ca086d09a50ce156c20527773841b1",
+  "bundle": "sana-video-2b-480p.bundle",
+  "family": "sana_video",
+  "task": "text_to_video",
+  "precision": "fp32",
+  "trust_remote_code": false,
+  "image_height": 480,
+  "image_width": 832,
+  "video_num_frames": 49,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "sana-video-2b-480p",
+      "premerge": true,
+      "prompt": "A close-up of a bright yellow rubber duck floating on a calm blue pond. The duck drifts gently to the right as small ripples spread across the water. The camera stays level with the water, and sunlight glints on the ripples. Motion score: 30.",
+      "negative_prompt": "",
+      "seed": 42,
+      "num_steps": 25,
+      "guidance_scale": 6.0,
+      "fps": 16
+    }
+  ]
+}

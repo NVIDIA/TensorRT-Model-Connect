@@ -52,7 +52,7 @@ def build(request, writer, native, capacity: int):
             acoustic = request.task in builder.ACOUSTIC_TASKS
             package = builder.installed_package(target, acoustic=acoustic)
             eligible = not acoustic or (
-                package["version"] == "0.12.0" and package.get("onnx") is True
+                package["version"] in builder.RELEASE_REVISIONS and package.get("onnx") is True
             )
             if eligible:
                 files, marker = builder.prepare(

@@ -1,0 +1,33 @@
+{
+  "name": "nystromformer-512",
+  "hf_id": "uw-madison/nystromformer-512",
+  "hf_revision": "405ccb83538dd58b90104d20af1a08d901c103cd",
+  "bundle": "nystromformer-512.bundle",
+  "family": "nystromformer",
+  "task": "masked_text_to_token_scores",
+  "precision": "fp32",
+  "max_sequence_length": 510,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "nystromformer-512-single-mask",
+      "premerge": true,
+      "prompt": "[MASK] is the capital of France."
+    },
+    {
+      "name": "nystromformer-512-multiple-masks",
+      "premerge": true,
+      "prompt": "Look left, then [MASK], then left again before crossing the [MASK]."
+    },
+    {
+      "name": "nystromformer-512-tokenizer",
+      "premerge": true,
+      "prompt": "  A CAFÉ is a place where you can drink [MASK].  "
+    },
+    {
+      "name": "nystromformer-512-unmasked",
+      "premerge": true,
+      "prompt": "Paris."
+    }
+  ]
+}

@@ -11,5 +11,5 @@ describe = family_support(
     architectures=("VitPoseForPoseEstimation",),
     tasks=("image_text_to_points",),
     default_task="image_text_to_points",
-    default_precision="fp32",
+    default_precision="fp16",
 )

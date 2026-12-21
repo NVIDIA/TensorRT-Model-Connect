@@ -1,0 +1,21 @@
+{
+  "name": "sapiens2-pose-1b",
+  "hf_id": "facebook/sapiens2-pose-1b",
+  "hf_revision": "f5fed8b97b99698d5eea1d14ff0855d0b4c3f000",
+  "family": "sapiens2",
+  "task": "keypoint_detection",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "bundle": "sapiens2-pose-1b.bundle",
+  "testcases": [{
+    "name": "sapiens2-pose-1b-fp32",
+    "premerge": true,
+    "reference_precision": "fp32",
+    "score_threshold": 0.0,
+    "preprocess_atol": 0.00005,
+    "keypoint_atol": 0.15,
+    "score_atol": 0.0005,
+    "score_rtol": 0.0001
+  }]
+}

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "families/locateanything/runtime/decoded_image.h"
+#include "trtmc/runtime/span.h"
 
 #include <cstdint>
 #include <string>
@@ -58,6 +59,17 @@ struct LocateAnythingPreprocessedImage {
 LocateAnythingPreprocessedImage
 locateanything_preprocess_decoded_image(const runtime::adapters::io::DecodedImage& image,
                                         const LocateAnythingPreprocessConfig& config);
+
+struct LocateAnythingRgbView {
+    Span<const std::uint8_t> pixels;
+    std::int32_t width;
+    std::int32_t height;
+    bool empty() const { return pixels.empty() || width <= 0 || height <= 0; }
+};
+
+LocateAnythingPreprocessedImage
+locateanything_preprocess_rgb(const LocateAnythingRgbView& image,
+                              const LocateAnythingPreprocessConfig& config);
 
 // Format a VL prompt with image pad tokens from the template.
 // Replaces {image_pads} and {prompt} in vl_prompt_template.

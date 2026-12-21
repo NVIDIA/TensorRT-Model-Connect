@@ -161,6 +161,47 @@ def test_workload_perf_compares_problems_answered_with_the_same_length():
     assert absolute.workload_perf({}, native) == {"pairs": 0}
 
 
+def test_prompted_mask_corpus_reports_cpu_reference_latencies_without_speedup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from trtmc_aiperf_qual.config import Environment
+    from trtmc_aiperf_qual.judge import CPU_REFERENCE_TIMING
+
+    request = {"point_x": 0.5, "point_y": 0.5}
+    problems = [{"request": request, "request_sha": absolute.request_sha(request),
+                 "gold": {"polygon": [0, 0, 1, 0, 1, 1, 0, 1], "image_size": [2, 2]}}]
+    item = {"suite": "sam_point", "metric": "mask_iou", "gate": {"margin": 1.0}}
+    model = {"operation": "segment_prompted"}
+    service = {"url": "http://localhost"}
+
+    def record(timing):
+        return {"status": 200, "metadata": {"session_num": 0}, "payload": {"request": request},
+                "responses": [{"text": json.dumps({
+                    "trtmc_observation": {"masks": [1, 1, 1, 1], "height": 2, "width": 2},
+                    "trtmc_timing": timing,
+                })}]}
+
+    candidate_record = record({"model_call_ms": 10.0})
+    native_record = record({"model_call_ms": 50.0, "reference_device": "cpu"})
+    runs = iter([[candidate_record], [native_record]])
+
+    def run_aiperf(*args, **kwargs):
+        rows = next(runs)
+        return SimpleNamespace(raw_records=lambda: rows, exit_code=0)
+
+    monkeypatch.setattr(absolute, "run_aiperf", run_aiperf)
+    candidate = absolute._suite_side(Environment({}), service, model, item, problems, tmp_path / "trtmc")
+    native = absolute._suite_side(Environment({}), service, model, item, problems, tmp_path / "native")
+    entry = absolute.judge_corpus(item, problems, candidate, native)
+
+    assert entry["status"] == "pass"
+    perf = entry["workload_perf"]
+    assert perf["trtmc_p50_ms"] == 10.0 and perf["native_p50_ms"] == 50.0
+    assert perf["light"] == "white" and perf["note"] == CPU_REFERENCE_TIMING
+    assert "speedup" not in perf
+    assert absolute.timings([native_record])[0]["reference_device"] == "cpu"
+
+
 def test_lambada_grader_reads_the_first_word_of_the_continuation():
     import asyncio
 
@@ -336,6 +377,43 @@ def test_translations_are_scored_with_corpus_chrf():
     assert result["regression_points"] > 20 and result["higher_is_better"]
 
 
+def test_sacrebleu_preserves_unicode_separators_within_a_record(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    sacrebleu = pytest.importorskip("sacrebleu")
+    from trtmc_aiperf_qual.config import Environment
+    from trtmc_aiperf_qual.suites import build_suite
+
+    prompt, label = tmp_path / "source", tmp_path / "reference"
+    prompt.write_bytes("one\u2028two\r\nthree".encode("utf-8"))
+    label.write_bytes("un deux\nun autre\n".encode("utf-8"))
+    monkeypatch.setitem(sacrebleu.DATASETS, "fixture", SimpleNamespace(
+        get_source_file=lambda pair: prompt, get_reference_files=lambda pair: [label],
+    ))
+    suite = build_suite({
+        "suite": "fixture", "version": 1, "fields": {"prompt": "prompt"},
+        "source": {"kind": "sacrebleu", "dataset": "fixture", "language_pair": "en-fr"},
+        "selection": {"method": "first", "count": 2},
+    }, Environment({}))
+    assert [(sample["request"]["prompt"], sample["label"]) for sample in suite.samples] == [
+        ("one\u2028two", "un deux"), ("three", "un autre"),
+    ]
+
+
+def test_numeric_dataset_filter_keeps_dataset_ids_and_ignores_missing_values(monkeypatch):
+    from types import SimpleNamespace
+
+    import datasets
+    from trtmc_aiperf_qual.suites import _hf_rows
+
+    table = datasets.Dataset.from_dict({"article": ["short", "unknown", "long"], "length": [1, None, 5]})
+    monkeypatch.setattr(datasets, "load_dataset", lambda *args, **kwargs: table)
+    meta = SimpleNamespace(hf_dataset_name="fixture", hf_subset=None, hf_split="test",
+                           streaming=False, prompt_column="article")
+    rows = _hf_rows("test/fixture", meta, "revision", {"where_max": {"length": 2}}, {"method": "first", "count": 3})
+    assert rows == [{"id": "test/fixture/0", "prompt": "short"}]
+
+
 def test_sentence_grader_ignores_spacing_around_punctuation():
     import asyncio
 
@@ -391,6 +469,18 @@ def test_prompted_masks_are_scored_against_the_object_polygon():
     units = gold_metrics.mask_iou_units([{"gold": gold}], {0: best_second})
     assert units[0] == pytest.approx(polygon_mask(polygon, size).sum() / (5 * 4))
     assert gold_metrics.mask_iou_units([{"gold": gold}], {}) == [0.0]
+
+
+def test_prompted_mask_probabilities_use_the_half_probability_threshold():
+    from trtmc_aiperf_qual import gold_metrics
+    from trtmc_aiperf_qual.suites import polygon_mask
+
+    polygon, size = [0, 0, 3, 0, 3, 3, 0, 3], [8, 4]
+    mask = polygon_mask(polygon, size)
+    options = {"height": 4, "width": 8, "masks": [0.9 if pixel else 0.1 for pixel in mask.flat]}
+    problems = [{"gold": {"polygon": polygon, "image_size": size}}]
+    units, _, _ = gold_metrics.CORPUS["probability_mask_iou"]
+    assert units(problems, {0: options}) == [1.0]
 
 
 def test_geneval_runs_only_for_the_image_families():

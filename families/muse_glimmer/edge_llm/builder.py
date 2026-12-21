@@ -28,7 +28,10 @@ from ..weight_format import request_weight_format
 EDGE_REVISION = "95515c2f87fba8982db5a519f9022277667b3cc9"
 
 
-RELEASE_012 = "513dcd18291e587c80928911a480761352f3c2d8"
+RELEASE_REVISIONS = {
+    "0.12.0": "513dcd18291e587c80928911a480761352f3c2d8",
+    "0.12.1": "23aa9e4da4a549f15cf0357e0ab1b1d26071132e",
+}
 
 
 def local_target() -> dict:
@@ -71,10 +74,10 @@ def installed_package(target: dict) -> dict:
             and package.get("revision") == EDGE_REVISION
         )
         current = (
-            release == "0.12.0"
+            release in RELEASE_REVISIONS
             and package.get("schema_version") == 2
             and "release_revision" in package
-            and package["release_revision"] in (None, RELEASE_012)
+            and package["release_revision"] in (None, RELEASE_REVISIONS[release])
         )
         if not (legacy or current):
             raise ValueError(f"Edge package has an unsupported revision/schema: {manifest}")
@@ -110,7 +113,7 @@ def installed_package(target: dict) -> dict:
 def exporter_python(package: dict, target: dict, requested: Path | None = None) -> str:
     """Validate the selected wheel or source exporter against the installed SDK."""
     release = package["version"]
-    current = release == "0.12.0"
+    current = release in RELEASE_REVISIONS
     interpreter = str(requested) if requested is not None else sys.executable
     try:
         if not Path(interpreter).is_absolute() or not Path(interpreter).is_file():
@@ -135,14 +138,14 @@ def exporter_python(package: dict, target: dict, requested: Path | None = None) 
 
 def export_prefix(request, package: dict, target: dict) -> list[str]:
     interpreter = exporter_python(package, target, getattr(request, "edge_builder_python", None))
-    module = ("tensorrt_edgellm.onnx.cli" if package["version"] == "0.12.0"
+    module = ("tensorrt_edgellm.onnx.cli" if package["version"] in RELEASE_REVISIONS
               else "tensorrt_edgellm.scripts.export")
     return [interpreter, "-I", "-m", module]
 
 
 def release_marker(package: dict) -> dict:
-    if package["version"] == "0.12.0":
-        return {"edge_release": "0.12.0", "edge_revision": package["release_revision"],
+    if package["version"] in RELEASE_REVISIONS:
+        return {"edge_release": package["version"], "edge_revision": package["release_revision"],
                 "builder_flow": "onnx"}
     return {"edge_revision": EDGE_REVISION}
 
@@ -155,7 +158,7 @@ def _run(command: list[str], log, *, cwd: Path, env: dict | None = None) -> None
 def build_visual(onnx: Path, engine: Path, source: Path, package: dict,
                  vision: dict, limit: int, log, staging: Path, env: dict) -> None:
     """Build the released Muse visual encoder next to its matching text engine."""
-    if package["version"] != "0.12.0":
+    if package["version"] not in RELEASE_REVISIONS:
         raise ValueError("Muse-Glimmer Edge media requires the 0.12 SDK")
     executable = Path(package["onnx_builder"]).with_name("visual_build")
     _run([str(executable), "--onnxDir", str(onnx / "visual"), "--engineDir", str(engine),

@@ -251,16 +251,18 @@ class EdgeTask final : public ITextGeneration, public IVisionLanguageGeneration 
 };
 } // namespace
 
+bool accepts_release(const nlohmann::json& marker) {
+    const auto& revision = marker.at("edge_revision");
+#ifdef TRTMC_PHI4_EDGE_012
+    return marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
+#else
+    return revision == kRevision;
+#endif
+}
+
 ITask* create(const BundleReader& bundle) {
     const auto bytes = bundle.read_section("edge_llm.json");
     const auto marker = nlohmann::json::parse(bytes.begin(), bytes.end());
-    const auto& revision = marker.at("edge_revision");
-#ifdef TRTMC_PHI4_EDGE_012
-    const bool compatible =
-        marker.at("edge_release") == "0.12.0" && (revision.is_null() || revision == kRevision);
-#else
-    const bool compatible = revision == kRevision;
-#endif
     const auto format = marker.at("weight_format").get<std::string>();
     const bool packed = format == "fp8" || format == "nvfp4" || format == "int4_awq";
     const bool packed_profile =
@@ -268,7 +270,7 @@ ITask* create(const BundleReader& bundle) {
         marker.at("max_sequence_length") == 8192 && marker.at("max_input_length") == 7168 &&
         marker.at("visual_max_image_tokens") == 6400;
     if ((!packed_profile && !(format == "fp16" && marker.at("max_batch_size") == 1)) ||
-        marker.at("version") != 1 || !compatible ||
+        marker.at("version") != 1 || !accepts_release(marker) ||
         marker.at("max_sequence_length").get<int>() <= 1 ||
         marker.at("max_input_length").get<int>() <= 0 ||
         marker.at("max_input_length").get<int>() > marker.at("max_sequence_length").get<int>() ||

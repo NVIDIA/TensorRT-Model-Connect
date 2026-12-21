@@ -384,7 +384,7 @@ ITask* create(const BundleReader& bundle) {
     const auto& revision = marker.at("edge_revision");
     const bool supported_weights =
         marker.at("weight_format") == "floating" || marker.at("weight_format") == "nvfp4";
-    const bool compatible = marker.at("edge_release") == "0.12.0" &&
+    const bool compatible = marker.at("edge_release") == kRelease &&
                             marker.at("builder_flow") == "onnx" &&
                             (revision.is_null() || revision == kRevision);
 #else

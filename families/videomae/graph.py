@@ -10,6 +10,11 @@ only known at run time and every reshape keeps the sequence axis symbolic.
 The transformer layers are pre-norm with a residual after attention and after
 the MLP; attention projects queries and values with a bias and keys without
 one; the activation is the exact error-function GELU (``hidden_act: gelu``).
+
+Every layer runs in the type of its input rows (float32, or float16 in the
+transformer layers of an fp16 build); layer-norm statistics are float32.
+``quant`` (a ``VideoMAEQuantContext``) routes the projections it names through
+FP8 Q/DQ.
 """
 
 from __future__ import annotations
@@ -21,6 +26,17 @@ import tensorrt as trt
 def constant(network, values, dtype=np.float32):
     data = np.ascontiguousarray(np.asarray(values, dtype=dtype))
     return network.add_constant(data.shape, data).get_output(0)
+
+
+def _np_dtype(tensor):
+    return np.float16 if tensor.dtype == trt.float16 else np.float32
+
+
+def cast(network, tensor, dtype):
+    """``tensor`` in ``dtype`` (a TensorRT type); no layer when it already has it."""
+    if tensor.dtype == dtype:
+        return tensor
+    return network.add_cast(tensor, dtype).get_output(0)
 
 
 def _binary(network, left, right, operation):
@@ -36,7 +52,12 @@ def _multiply(network, left, right):
 
 
 def layer_norm(network, rows, gamma, beta, eps):
-    """LayerNorm over the last axis with the biased variance, as ``torch.nn.LayerNorm``."""
+    """LayerNorm over the last axis with the biased variance, as ``torch.nn.LayerNorm``.
+
+    The statistics and the affine term are float32; the result has the type of ``rows``.
+    """
+    original = rows.dtype
+    rows = cast(network, rows, trt.float32)
     axis = 1 << (len(rows.shape) - 1)
     ones = (1,) * (len(rows.shape) - 1)
     mean = network.add_reduce(rows, trt.ReduceOperation.AVG, axis, True).get_output(0)
@@ -49,29 +70,41 @@ def layer_norm(network, rows, gamma, beta, eps):
     width = int(np.asarray(gamma).size)
     scaled = _multiply(network, normed,
                        constant(network, np.asarray(gamma).reshape(ones + (width,))))
-    return add(network, scaled, constant(network, np.asarray(beta).reshape(ones + (width,))))
+    return cast(network,
+                add(network, scaled, constant(network, np.asarray(beta).reshape(ones + (width,)))),
+                original)
 
 
-def linear(network, rows, weight, bias=None):
-    """``rows @ weight.T + bias`` with ``torch.nn.Linear``'s ``[out, in]`` weight layout."""
+def linear(network, rows, weight, bias=None, *, name=None, quant=None):
+    """``rows @ weight.T + bias`` with ``torch.nn.Linear``'s ``[out, in]`` weight layout.
+
+    The weight and bias take the type of ``rows``. When ``quant`` quantizes ``name``
+    (the checkpoint name without ``.weight``), the product is an FP8 Q/DQ matmul.
+    """
+    dtype = _np_dtype(rows)
     weight = np.asarray(weight, dtype=np.float32)
     batch = (1,) * (len(rows.shape) - 2)
-    product = network.add_matrix_multiply(
-        rows, trt.MatrixOperation.NONE,
-        constant(network, weight.reshape(batch + weight.shape)), trt.MatrixOperation.TRANSPOSE,
-    ).get_output(0)
+    if quant is not None and name is not None and quant.should_quantize(name):
+        product = quant.matmul(network, rows, name, weight)
+    else:
+        product = network.add_matrix_multiply(
+            rows, trt.MatrixOperation.NONE,
+            constant(network, weight.reshape(batch + weight.shape), dtype),
+            trt.MatrixOperation.TRANSPOSE,
+        ).get_output(0)
     if bias is None:
         return product
     bias = np.asarray(bias, dtype=np.float32)
-    return add(network, product, constant(network, bias.reshape(batch + (1, bias.size))))
+    return add(network, product, constant(network, bias.reshape(batch + (1, bias.size)), dtype))
 
 
 def gelu(network, rows):
     """``0.5 * x * (1 + erf(x / sqrt(2)))``, spelled out so the tanh form cannot be chosen."""
     ones = (1,) * len(rows.shape)
+    dtype = _np_dtype(rows)
 
     def scalar(value):
-        return constant(network, np.full(ones, value))
+        return constant(network, np.full(ones, value), dtype)
 
     erf = network.add_unary(_multiply(network, rows, scalar(1.0 / np.sqrt(2.0))),
                             trt.UnaryOperation.ERF).get_output(0)
@@ -86,20 +119,24 @@ def _heads(network, rows, heads, head_dim):
     return layer.get_output(0)
 
 
-def attention(network, rows, weights, prefix, heads):
+def attention(network, rows, weights, prefix, heads, quant=None):
     """Self-attention of ``VideoMAESelfAttention`` plus its output projection."""
     width = int(rows.shape[-1])
     head_dim = width // heads
     attention_prefix = prefix + "attention.attention."
     query = linear(network, rows, weights[attention_prefix + "query.weight"],
-                   weights[attention_prefix + "q_bias"])
-    key = linear(network, rows, weights[attention_prefix + "key.weight"])
+                   weights[attention_prefix + "q_bias"], name=attention_prefix + "query",
+                   quant=quant)
+    key = linear(network, rows, weights[attention_prefix + "key.weight"],
+                 name=attention_prefix + "key", quant=quant)
     value = linear(network, rows, weights[attention_prefix + "value.weight"],
-                   weights[attention_prefix + "v_bias"])
+                   weights[attention_prefix + "v_bias"], name=attention_prefix + "value",
+                   quant=quant)
     scores = network.add_matrix_multiply(
         _heads(network, query, heads, head_dim), trt.MatrixOperation.NONE,
         _heads(network, key, heads, head_dim), trt.MatrixOperation.TRANSPOSE).get_output(0)
-    scores = _multiply(network, scores, constant(network, np.full((1, 1, 1, 1), head_dim**-0.5)))
+    scores = _multiply(network, scores, constant(network, np.full((1, 1, 1, 1), head_dim**-0.5),
+                                                 _np_dtype(scores)))
     probabilities = network.add_softmax(scores)
     probabilities.axes = 1 << 3
     context = network.add_matrix_multiply(
@@ -109,20 +146,23 @@ def attention(network, rows, weights, prefix, heads):
     merged.first_transpose = (0, 2, 1, 3)
     merged.reshape_dims = (0, 0, width)
     return linear(network, merged.get_output(0), weights[prefix + "attention.output.dense.weight"],
-                  weights[prefix + "attention.output.dense.bias"])
+                  weights[prefix + "attention.output.dense.bias"],
+                  name=prefix + "attention.output.dense", quant=quant)
 
 
-def transformer_layer(network, rows, weights, prefix, heads, eps):
+def transformer_layer(network, rows, weights, prefix, heads, eps, quant=None):
     """One ``VideoMAELayer``: pre-norm attention and MLP, each added back to its input."""
     normed = layer_norm(network, rows, weights[prefix + "layernorm_before.weight"],
                         weights[prefix + "layernorm_before.bias"], eps)
-    rows = add(network, attention(network, normed, weights, prefix, heads), rows)
+    rows = add(network, attention(network, normed, weights, prefix, heads, quant), rows)
     normed = layer_norm(network, rows, weights[prefix + "layernorm_after.weight"],
                         weights[prefix + "layernorm_after.bias"], eps)
     hidden = gelu(network, linear(network, normed, weights[prefix + "intermediate.dense.weight"],
-                                  weights[prefix + "intermediate.dense.bias"]))
+                                  weights[prefix + "intermediate.dense.bias"],
+                                  name=prefix + "intermediate.dense", quant=quant))
     return add(network, linear(network, hidden, weights[prefix + "output.dense.weight"],
-                               weights[prefix + "output.dense.bias"]), rows)
+                               weights[prefix + "output.dense.bias"],
+                               name=prefix + "output.dense", quant=quant), rows)
 
 
 def sinusoid_table(positions: int, width: int) -> np.ndarray:

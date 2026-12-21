@@ -1,0 +1,17 @@
+{
+  "name": "gpt-neox-japanese-2.7b-features",
+  "hf_id": "abeja/gpt-neox-japanese-2.7b",
+  "hf_revision": "c4958c0a96d523dd8841fc38da0741056ce470ec",
+  "family": "gpt_neox_japanese",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "gpt-neox-japanese-2.7b-features.bundle",
+  "testcases": [
+    {
+      "name": "gpt-neox-japanese-2.7b-features",
+      "premerge": true
+    }
+  ]
+}

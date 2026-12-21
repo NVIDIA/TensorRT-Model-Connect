@@ -8,12 +8,12 @@ from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata, f
 
 _STATIC = family_support(
     model_types=("lance",),
-    tasks=("vision_language_generation",),
-    default_task="vision_language_generation",
+    tasks=("images_text_to_text", "text_continuation", "vision_language_generation"),
+    default_task="images_text_to_text",
 )
 _SUPPORT = FamilySupport(
-    tasks=("vision_language_generation",),
-    default_task="vision_language_generation",
+    tasks=("images_text_to_text", "text_continuation", "vision_language_generation"),
+    default_task="images_text_to_text",
 )
 
 

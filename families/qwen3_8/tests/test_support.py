@@ -771,7 +771,7 @@ def test_dspark_012_draft_compiler_reserves_anchor_input(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize("onnx", [False, True])
 @pytest.mark.parametrize("available", [False, True])
-@pytest.mark.parametrize("version", ["0.11.0", "0.12.0"])
+@pytest.mark.parametrize("version", ["0.11.0", "0.12.0", "0.12.1"])
 def test_builder_interpreter_checks_requested_api(monkeypatch, onnx, available, version):
     import json
     import subprocess
@@ -783,10 +783,11 @@ def test_builder_interpreter_checks_requested_api(monkeypatch, onnx, available, 
         modules = {
             "0.11.0": ("experimental.builder.cli", "tensorrt_edgellm.scripts.export"),
             "0.12.0": ("tensorrt_edgellm.builder.cli", "tensorrt_edgellm.onnx.cli"),
+            "0.12.1": ("tensorrt_edgellm.builder.cli", "tensorrt_edgellm.onnx.cli"),
         }
         assert modules[version][int(onnx)] in command[3]
         assert modules[version][int(not onnx)] not in command[3]
-        assert ("5.17.0" in command[3]) == (version == "0.12.0")
+        assert ("5.17.0" in command[3]) == (version in {"0.12.0", "0.12.1"})
         assert options["timeout"] == 30
         if not available:
             raise subprocess.CalledProcessError(1, command)
@@ -794,7 +795,7 @@ def test_builder_interpreter_checks_requested_api(monkeypatch, onnx, available, 
 
     monkeypatch.setattr(builder.subprocess, "run", probe)
     package = {"version": version, "python": "/sdk/python"}
-    if not available and version == "0.12.0":
+    if not available and version in {"0.12.0", "0.12.1"}:
         with pytest.raises(ValueError, match="--edge-builder-python"):
             builder.builder_python(package, {"tensorrt_version": "test-trt"}, onnx=onnx)
     else:

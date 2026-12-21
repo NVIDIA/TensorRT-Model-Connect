@@ -21,6 +21,7 @@ from ..config import compressed_int4_fp8_kv
 _RELEASES = {
     "0.11.0": (1, "revision", "95515c2f87fba8982db5a519f9022277667b3cc9", "experimental.builder.cli"),
     "0.12.0": (2, "release_revision", "513dcd18291e587c80928911a480761352f3c2d8", "tensorrt_edgellm.builder.cli"),
+    "0.12.1": (2, "release_revision", "23aa9e4da4a549f15cf0357e0ab1b1d26071132e", "tensorrt_edgellm.builder.cli"),
 }
 
 
@@ -93,7 +94,7 @@ def installed_package(target: dict) -> dict:
         if release is None or package.get("schema_version") != release[0]:
             raise ValueError(f"Unsupported Edge package release or schema: {manifest}")
         revision_key, pinned = release[1:3]
-        allowed = (pinned, None) if package["version"] == "0.12.0" else (pinned,)
+        allowed = (pinned, None) if package["version"] in {"0.12.0", "0.12.1"} else (pinned,)
         if revision_key not in package or package[revision_key] not in allowed:
             raise ValueError(f"Unsupported Edge package source revision: {manifest}")
         if package.get("arch") != target["arch"]:
@@ -132,7 +133,7 @@ def builder_python(package: dict, target: dict, requested: Path | None = None, *
     """
     version = package.get("version", "0.11.0")
     if onnx:
-        module = "tensorrt_edgellm.onnx.cli" if version == "0.12.0" else "tensorrt_edgellm.scripts.export"
+        module = "tensorrt_edgellm.onnx.cli" if version in {"0.12.0", "0.12.1"} else "tensorrt_edgellm.scripts.export"
     else:
         module = _RELEASES[version][3]
     interpreter = sys.executable if requested is None else str(requested)
@@ -143,7 +144,7 @@ def builder_python(package: dict, target: dict, requested: Path | None = None, *
         "from importlib.metadata import version; from importlib.util import find_spec; "
         "assert version('transformers') == '5.17.0'; "
         f"assert find_spec('{module}') is not None; "
-        if version == "0.12.0" else f"import {module}; "
+        if version in {"0.12.0", "0.12.1"} else f"import {module}; "
     )
     try:
         if not Path(interpreter).is_absolute() or not Path(interpreter).is_file():
@@ -354,7 +355,7 @@ def _prepare_paired_onnx(request, raw: dict, target: dict, staging: Path, log_pa
         raise ValueError("Qwen3.8 paired execution requires an ONNX-enabled Edge SDK")
     source, draft_dir = Path(request.model_dir).resolve(), draft_dir.resolve()
     version = package.get("version", "0.11.0")
-    current = version == "0.12.0"
+    current = version in {"0.12.0", "0.12.1"}
     if current and variant == "dspark":
         # The 0.12 draft profile counts query rows, not just proposed tokens.
         draft = json.loads((draft_dir / "config.json").read_text(encoding="utf-8"))
@@ -590,7 +591,7 @@ def _prepare_ordinary(request, raw: dict, target: dict, staging: Path, log_path:
     package = installed_package(target)
     source = Path(request.model_dir).resolve()
     version = package.get("version", "0.11.0")
-    current = version == "0.12.0"
+    current = version in {"0.12.0", "0.12.1"}
     classified = (prepared_checkpoint_quantization(source, raw) if variant == "mtp" else
                   ordinary_quantization(source, raw, current=current))
     if classified != quantization or not list(source.glob("*.safetensors")):

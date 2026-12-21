@@ -99,7 +99,7 @@ class _Request:
         ({"tensor_parallel_size": 2}, NotImplementedError),
         ({"context_parallel_size": 2}, NotImplementedError),
         ({"video_num_frames": 8}, NotImplementedError),
-        ({"quantization": "fp8"}, NotImplementedError),
+        ({"quantization": "nvfp4"}, NotImplementedError),
         ({"fp32_layers": (1,)}, NotImplementedError),
         ({"mtp_seq_len": 2}, NotImplementedError),
         ({"dynamic_kv_cache": True}, NotImplementedError),

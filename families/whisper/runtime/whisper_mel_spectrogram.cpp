@@ -10,6 +10,8 @@
 #include <complex>
 #include <cstddef>
 #include <cstring>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace trtmc {
@@ -181,6 +183,18 @@ std::vector<float> compute_mel_spectrogram(const std::vector<float>& padded,
     std::vector<float> frame_power(n_freq_bins);
     std::vector<float> frame_mel(n_mel_bins);
     RfftPowerPlan fft_plan(n_fft);
+    std::vector<std::pair<int32_t, int32_t>> filter_ranges;
+    filter_ranges.reserve(n_freq_bins);
+    for (int32_t f = 0; f < n_freq_bins; ++f) {
+        const float* row = mel_filters + static_cast<std::size_t>(f) * n_mel_bins;
+        int32_t first = 0;
+        while (first < n_mel_bins && row[first] == 0.0F)
+            ++first;
+        int32_t last = n_mel_bins;
+        while (last > first && row[last - 1] == 0.0F)
+            --last;
+        filter_ranges.emplace_back(first, last);
+    }
 
     const int32_t computed_frames = std::clamp(frames_to_compute, 0, n_frames_raw);
     for (int32_t t = 0; t < computed_frames; ++t) {
@@ -199,7 +213,10 @@ std::vector<float> compute_mel_spectrogram(const std::vector<float>& padded,
                 continue;
             }
             const float* filter_row = mel_filters + static_cast<std::size_t>(f) * n_mel_bins;
-            for (int32_t m = 0; m < n_mel_bins; ++m) {
+            // Note (Jiaxin Deng): Zero weights still propagate nonfinite FFT powers.
+            const auto range = std::isfinite(p) ? filter_ranges[static_cast<std::size_t>(f)]
+                                                : std::pair<int32_t, int32_t>{0, n_mel_bins};
+            for (int32_t m = range.first; m < range.second; ++m) {
                 frame_mel[static_cast<std::size_t>(m)] +=
                     p * filter_row[static_cast<std::size_t>(m)];
             }
@@ -262,11 +279,16 @@ std::vector<float> rfft_power(const std::vector<float>& input) {
 
 } // namespace detail
 
+void validate_mel_filterbank_geometry(int32_t n_freq_bins, int32_t n_fft) {
+    if (n_fft <= 0 || n_freq_bins != n_fft / 2 + 1)
+        throw std::invalid_argument("Whisper mel filterbank frequency bins do not match n_fft");
+}
+
 MelResult extract_mel_spectrogram(const float* samples, int32_t n_samples, const float* mel_filters,
                                   int32_t n_freq_bins, int32_t n_mel_bins, int32_t n_fft,
                                   int32_t hop_length, int32_t chunk_length_s, int32_t sample_rate) {
-    const int32_t expected_freq_bins = n_fft / 2 + 1;
-    const int32_t freq_bins = n_freq_bins == expected_freq_bins ? n_freq_bins : expected_freq_bins;
+    validate_mel_filterbank_geometry(n_freq_bins, n_fft);
+    const int32_t freq_bins = n_freq_bins;
     const int32_t chunk_samples = chunk_length_s * sample_rate;
     const int32_t valid_audio = std::min(std::max(n_samples, 0), chunk_samples);
     const int32_t pad_size = n_fft / 2;

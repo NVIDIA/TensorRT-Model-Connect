@@ -9,6 +9,6 @@ from tensorrt_model_connect.model_support import family_support
 describe = family_support(
     model_types=("depth_anything",),
     architectures=("DepthAnythingForDepthEstimation",),
-    tasks=("monocular_depth",),
-    default_task="monocular_depth",
+    tasks=("image_to_relative_depth",),
+    default_task="image_to_relative_depth",
 )

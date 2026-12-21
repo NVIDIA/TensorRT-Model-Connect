@@ -1,0 +1,17 @@
+{
+  "name": "bamba-9b-token-features",
+  "hf_id": "ibm-ai-platform/Bamba-9B-v1",
+  "hf_revision": "50ec8766310eae056e05e42ba70df45645912e1e",
+  "family": "bamba",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "bamba-9b-token-features.bundle",
+  "testcases": [
+    {
+      "name": "bamba-9b-token-features",
+      "premerge": true
+    }
+  ]
+}

@@ -16,6 +16,7 @@ from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
 EDGE_REVISIONS = {
     "0.11.0": "95515c2f87fba8982db5a519f9022277667b3cc9",
     "0.12.0": "513dcd18291e587c80928911a480761352f3c2d8",
+    "0.12.1": "23aa9e4da4a549f15cf0357e0ab1b1d26071132e",
 }
 
 
@@ -25,7 +26,7 @@ def matches_edge_release(record: dict, release: str) -> bool:
             or "edge_revision" not in record):
         return False
     revision = record["edge_revision"]
-    return revision == EDGE_REVISIONS[release] or (release == "0.12.0" and revision is None)
+    return revision == EDGE_REVISIONS[release] or (release in {"0.12.0", "0.12.1"} and revision is None)
 
 
 def write_json(path: Path, value: object) -> None:

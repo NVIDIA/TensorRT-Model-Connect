@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/layoutlmv2/reference/adapter.py
+  requirements: families/layoutlmv2/requirements.txt
+  # detectron2 builds from source against the installed torch; an isolated build has no torch.
+  build_isolation: false
+  options: {max_sequence_length: 128}

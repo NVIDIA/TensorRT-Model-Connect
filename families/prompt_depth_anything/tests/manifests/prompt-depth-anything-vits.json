@@ -1,0 +1,16 @@
+{
+  "name": "prompt-depth-anything-vits-no-prompt",
+  "hf_id": "depth-anything/prompt-depth-anything-vits-hf",
+  "hf_revision": "6f3768a5383d95a904ec00d2a7ca3bd186f8797e",
+  "family": "prompt_depth_anything",
+  "task": "monocular_depth",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "prompt-depth-anything-vits.bundle",
+  "testcases": [
+    {
+      "name": "prompt-depth-anything-vits-no-prompt",
+      "premerge": true
+    }
+  ]
+}

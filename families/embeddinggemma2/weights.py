@@ -8,6 +8,28 @@ from pathlib import Path
 import numpy as np
 
 
+def _files(directory):
+    index = directory / "model.safetensors.index.json"
+    if index.is_file():
+        mapping = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+        return mapping, sorted({directory / name for name in mapping.values()})
+    return None, [directory / "model.safetensors"]
+
+
+def tensor_names(model_dir):
+    """Names of every tensor in the checkpoint, read from the index or the file headers."""
+    from safetensors import safe_open
+
+    mapping, files = _files(Path(model_dir))
+    if mapping is not None:
+        return sorted(mapping)
+    names = []
+    for path in files:
+        with safe_open(path, framework="pt", device="cpu") as reader:
+            names.extend(reader.keys())
+    return sorted(names)
+
+
 def load_weights(model_dir, config):
     from safetensors import safe_open
     import torch

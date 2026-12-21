@@ -326,7 +326,17 @@ _IOU_FLOOR = 0.5
 _SCORE_TOLERANCE = 0.05
 
 
+def _bounds(case: dict) -> tuple[float, float]:
+    """Box IoU floor and score tolerance of a case: its own ``min_box_iou`` and
+    ``max_score_error`` when the manifest states them, else the defaults."""
+    return (
+        float(case.get("min_box_iou", _IOU_FLOOR)),
+        float(case.get("max_score_error", _SCORE_TOLERANCE)),
+    )
+
+
 def _assert_parity(actual: dict, expected: list[dict], case: dict) -> None:
+    iou_floor, score_tolerance = _bounds(case)
     boxes = actual.get("boxes", [])
     scores = actual.get("scores", [])
     labels = actual.get("labels", [])
@@ -373,8 +383,8 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict) -> None:
             index
             for index, mine in enumerate(native)
             if mine["label"] == theirs["label"]
-            and _box_iou(mine["box"], theirs["box"]) >= _IOU_FLOOR
-            and abs(mine["score"] - theirs["score"]) <= _SCORE_TOLERANCE
+            and _box_iou(mine["box"], theirs["box"]) >= iou_floor
+            and abs(mine["score"] - theirs["score"]) <= score_tolerance
         ]
         for theirs in reference
     ]
@@ -402,9 +412,9 @@ def _assert_parity(actual: dict, expected: list[dict], case: dict) -> None:
         "metrics",
         {"worst_iou": worst_iou, "worst_score_error": worst_score, "detection_count": len(native)},
     )
-    assert worst_iou >= _IOU_FLOOR, f"worst box IoU {worst_iou:.4f} below {_IOU_FLOOR}"
-    assert worst_score <= _SCORE_TOLERANCE, (
-        f"worst score delta {worst_score:.4f} above {_SCORE_TOLERANCE}"
+    assert worst_iou >= iou_floor, f"worst box IoU {worst_iou:.4f} below {iou_floor}"
+    assert worst_score <= score_tolerance, (
+        f"worst score delta {worst_score:.4f} above {score_tolerance}"
     )
     print(
         f"owlvit parity: {len(native)} detections, worst IoU {worst_iou:.4f}, "
@@ -448,7 +458,8 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
 
     actual = _native(binary, runtime_root, bundle, case)
     expected = _official_reference(model_dir, case)
-    record_evidence("thresholds", {"iou_min": _IOU_FLOOR, "score_atol": _SCORE_TOLERANCE})
+    iou_floor, score_tolerance = _bounds(case)
+    record_evidence("thresholds", {"iou_min": iou_floor, "score_atol": score_tolerance})
     record_evidence("native", actual)
     record_evidence("reference", {"mode": "hf_transformers", "detections": expected})
     with evidence_stage("comparison"):
@@ -515,15 +526,15 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                 "name": "box_iou",
                 "actual": comparison["worst_iou"],
                 "operator": ">=",
-                "expected": _IOU_FLOOR,
-                "passed": comparison["worst_iou"] >= _IOU_FLOOR,
+                "expected": iou_floor,
+                "passed": comparison["worst_iou"] >= iou_floor,
             },
             {
                 "name": "score_error",
                 "actual": comparison["worst_score_error"],
                 "operator": "<=",
-                "expected": _SCORE_TOLERANCE,
-                "passed": comparison["worst_score_error"] <= _SCORE_TOLERANCE,
+                "expected": score_tolerance,
+                "passed": comparison["worst_score_error"] <= score_tolerance,
             },
         ],
     )
@@ -563,15 +574,15 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                 "name": "box_iou",
                 "actual": special_metrics["worst_iou"],
                 "operator": ">=",
-                "expected": _IOU_FLOOR,
-                "passed": special_metrics["worst_iou"] >= _IOU_FLOOR,
+                "expected": iou_floor,
+                "passed": special_metrics["worst_iou"] >= iou_floor,
             },
             {
                 "name": "score_error",
                 "actual": special_metrics["worst_score_error"],
                 "operator": "<=",
-                "expected": _SCORE_TOLERANCE,
-                "passed": special_metrics["worst_score_error"] <= _SCORE_TOLERANCE,
+                "expected": score_tolerance,
+                "passed": special_metrics["worst_score_error"] <= score_tolerance,
             },
         ],
     )

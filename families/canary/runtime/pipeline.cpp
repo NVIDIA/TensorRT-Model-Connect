@@ -670,7 +670,7 @@ CanaryPipeline::CanaryPipeline(
     int32_t num_decoder_layers, MelFilterbank mel_fb, int32_t mel_n_fft, int32_t mel_win_length,
     int32_t mel_hop_length, int32_t mel_chunk_length, int32_t mel_sampling_rate, float mel_preemph,
     bool mel_normalize_per_feature, cudaStream_t stream, std::shared_ptr<ITokenizer> tokenizer,
-    std::string model_id_str)
+    std::string task, std::string model_id_str)
     : encoder_(std::move(encoder)), decoder_(std::move(decoder)), state_(std::move(state)),
       canary_config_(std::move(canary_config)), hidden_size_(hidden_size),
       num_decoder_layers_(num_decoder_layers),
@@ -678,7 +678,8 @@ CanaryPipeline::CanaryPipeline(
       mel_win_length_(mel_win_length), mel_hop_length_(mel_hop_length),
       mel_chunk_length_(mel_chunk_length), mel_sampling_rate_(mel_sampling_rate),
       mel_preemph_(mel_preemph), mel_normalize_per_feature_(mel_normalize_per_feature),
-      stream_(stream), tokenizer_(std::move(tokenizer)), model_id_(std::move(model_id_str)) {
+      stream_(stream), tokenizer_(std::move(tokenizer)), task_(std::move(task)),
+      model_id_(std::move(model_id_str)) {
     validate_canary_pipeline_components(encoder_.get(), decoder_.get(), state_.get());
 
     // Decoder shapes are stable within each dynamic cache-row bucket. Capture
@@ -1254,6 +1255,245 @@ void CanaryPipeline::run_decoder_step_batch(const std::vector<int32_t>& token_id
     logits.resize(static_cast<std::size_t>(num_logits));
     std::memcpy(logits.data(), logits_tensor.data, num_logits * sizeof(float));
     state_->advance();
+}
+
+namespace {
+
+const internal::ConfigField canary_config_fields[] = {
+    {"max_output_tokens", internal::ConfigKind::I64, internal::ConfigValue{int64_t{224}},
+     "Maximum generated tokens"},
+    {"beam_size", internal::ConfigKind::I64, internal::ConfigValue{int64_t{1}},
+     "Beam search width (1 for greedy)"},
+    {"length_penalty", internal::ConfigKind::F64, internal::ConfigValue{double{1.0}},
+     "Length penalty for beam search"},
+    {"punctuation", internal::ConfigKind::Bool, internal::ConfigValue{true},
+     "Enable punctuation and capitalization"},
+    {"timestamps", internal::ConfigKind::Bool, internal::ConfigValue{false},
+     "Enable timestamp tokens"},
+    {"max_input_duration_seconds", internal::ConfigKind::F64, internal::ConfigValue{double{0.0}},
+     "Maximum input duration in seconds"},
+    {"segment_duration_seconds", internal::ConfigKind::F64, internal::ConfigValue{double{0.0}},
+     "Segment duration in seconds for long audio"},
+    {"segment_min_duration_seconds", internal::ConfigKind::F64, internal::ConfigValue{double{0.0}},
+     "Minimum trailing segment duration in seconds"},
+    {"segment_overlap_seconds", internal::ConfigKind::F64, internal::ConfigValue{double{0.0}},
+     "Overlap duration in seconds between segments"},
+    {"lcs_merge", internal::ConfigKind::Bool, internal::ConfigValue{false},
+     "Merge overlapping segments using longest common subsequence"},
+};
+
+int32_t checked_positive_i32(int64_t value, const char* name) {
+    if (value < 1 || value > std::numeric_limits<int32_t>::max()) {
+        throw internal::ConfigError(std::string("Canary ") + name + " must be in [1, " +
+                                    std::to_string(std::numeric_limits<int32_t>::max()) + "]");
+    }
+    return static_cast<int32_t>(value);
+}
+
+bool has_supplied_option(internal::ConfigView options, const char* name) {
+    for (const auto& entry : options) {
+        if (entry.name == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+float checked_f64_to_f32(double value, const char* name, bool allow_zero) {
+    if (!std::isfinite(value)) {
+        throw internal::ConfigError(std::string("Canary ") + name + " must be finite");
+    }
+    if (allow_zero ? (value < 0.0) : (value <= 0.0)) {
+        throw internal::ConfigError(std::string("Canary ") + name +
+                                    (allow_zero ? " must be non-negative" : " must be positive"));
+    }
+    if (value > static_cast<double>(std::numeric_limits<float>::max())) {
+        throw internal::ConfigError(std::string("Canary ") + name + " exceeds float range");
+    }
+    const auto converted = static_cast<float>(value);
+    if (!allow_zero && converted == 0.0F)
+        throw internal::ConfigError(std::string("Canary ") + name +
+                                    " is too small for a positive float");
+    return converted;
+}
+
+std::vector<float> extract_mono_pcm(const internal::AudioView& audio,
+                                    const TranscriptionConfig& config, std::int32_t default_rate) {
+    if (audio.samples.data() == nullptr || audio.samples.empty()) {
+        throw std::invalid_argument("Canary requires non-empty audio samples");
+    }
+    if (audio.channels == 0) {
+        throw std::invalid_argument("Canary audio channels must be positive");
+    }
+    const auto channels = static_cast<std::size_t>(audio.channels);
+    if (audio.samples.size() % channels != 0) {
+        throw std::invalid_argument("Canary audio sample count must be a multiple of channels");
+    }
+    const auto frames = audio.samples.size() / channels;
+    if (frames > static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::invalid_argument("Canary audio frame count exceeds int32_t range");
+    }
+    const auto rate = config.input_sample_rate ? config.input_sample_rate : default_rate;
+    validate_canary_input_duration(static_cast<std::int32_t>(frames), rate, config);
+    if (channels == 1) {
+        return {audio.samples.begin(), audio.samples.end()};
+    }
+    std::vector<float> mono(frames);
+    const float inv_channels = 1.0F / static_cast<float>(channels);
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        float sum = 0.0F;
+        const std::size_t base = frame * channels;
+        for (std::size_t ch = 0; ch < channels; ++ch) {
+            sum += audio.samples[base + ch];
+        }
+        mono[frame] = sum * inv_channels;
+    }
+    return mono;
+}
+
+TranscriptionConfig build_canary_config_from_view(internal::ConfigView options,
+                                                  TranscriptionTask task,
+                                                  std::optional<std::string_view> source_lang,
+                                                  std::optional<std::string_view> target_lang,
+                                                  std::optional<uint32_t> sample_rate) {
+    internal::validate_config(canary_config_fields, options);
+    TranscriptionConfig cfg;
+    cfg.task = task;
+    if (source_lang.has_value() && !source_lang->empty()) {
+        cfg.source_language = std::string(*source_lang);
+    } else {
+        cfg.source_language = "en";
+    }
+    if (task == TranscriptionTask::kTranslate) {
+        if (target_lang.has_value() && !target_lang->empty()) {
+            cfg.target_language = std::string(*target_lang);
+        } else {
+            cfg.target_language = "en";
+        }
+    } else {
+        cfg.target_language = cfg.source_language;
+    }
+
+    if (auto max_toks =
+            internal::config_get<int64_t>(options, canary_config_fields, "max_output_tokens")) {
+        cfg.max_output_tokens = checked_positive_i32(*max_toks, "max_output_tokens");
+    }
+    if (auto bs = internal::config_get<int64_t>(options, canary_config_fields, "beam_size")) {
+        cfg.beam_size = checked_positive_i32(*bs, "beam_size");
+    }
+    if (auto lp = internal::config_get<double>(options, canary_config_fields, "length_penalty")) {
+        cfg.length_penalty = checked_f64_to_f32(*lp, "length_penalty", true);
+    }
+    if (auto pnc = internal::config_get<bool>(options, canary_config_fields, "punctuation")) {
+        cfg.punctuation = *pnc;
+    }
+    if (auto ts = internal::config_get<bool>(options, canary_config_fields, "timestamps")) {
+        cfg.timestamps = *ts;
+    }
+    if (has_supplied_option(options, "max_input_duration_seconds")) {
+        if (auto v = internal::config_get<double>(options, canary_config_fields,
+                                                  "max_input_duration_seconds")) {
+            cfg.max_input_duration_seconds =
+                checked_f64_to_f32(*v, "max_input_duration_seconds", false);
+        }
+    }
+    if (has_supplied_option(options, "segment_duration_seconds")) {
+        if (auto v = internal::config_get<double>(options, canary_config_fields,
+                                                  "segment_duration_seconds")) {
+            cfg.segment_duration_seconds =
+                checked_f64_to_f32(*v, "segment_duration_seconds", false);
+        }
+    }
+    if (has_supplied_option(options, "segment_min_duration_seconds")) {
+        if (auto v = internal::config_get<double>(options, canary_config_fields,
+                                                  "segment_min_duration_seconds")) {
+            cfg.segment_min_duration_seconds =
+                checked_f64_to_f32(*v, "segment_min_duration_seconds", false);
+        }
+    }
+    if (auto v = internal::config_get<double>(options, canary_config_fields,
+                                              "segment_overlap_seconds")) {
+        cfg.segment_overlap_seconds = checked_f64_to_f32(*v, "segment_overlap_seconds", true);
+    }
+    if (auto lcs = internal::config_get<bool>(options, canary_config_fields, "lcs_merge")) {
+        cfg.lcs_merge = *lcs;
+    }
+    if (sample_rate.has_value()) {
+        if (*sample_rate > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+            throw std::invalid_argument("Canary input sample_rate exceeds int32_t range");
+        }
+        cfg.input_sample_rate = static_cast<int32_t>(*sample_rate);
+    }
+    return cfg;
+}
+
+TranscriptionRequest native_item(const internal::SpeechTranscriptionRequest& input,
+                                 internal::ConfigView options, std::int32_t rate) {
+    auto config = build_canary_config_from_view(options, TranscriptionTask::kTranscribe,
+                                                input.source_language, input.source_language,
+                                                input.audio.sample_rate);
+    return {extract_mono_pcm(input.audio, config, rate), std::move(config)};
+}
+
+TranscriptionRequest native_item(const internal::SpeechTranslationRequest& input,
+                                 internal::ConfigView options, std::int32_t rate) {
+    auto config =
+        build_canary_config_from_view(options, TranscriptionTask::kTranslate, input.source_language,
+                                      input.target_language, input.audio.sample_rate);
+    return {extract_mono_pcm(input.audio, config, rate), std::move(config)};
+}
+
+TranscriptionRequest native_item(const internal::MixedSpeechTextRequest& input,
+                                 internal::ConfigView options, std::int32_t rate) {
+    return std::visit([&](const auto& typed) { return native_item(typed, options, rate); }, input);
+}
+
+template <class Item>
+std::vector<TranscriptionRequest> native_batch(Span<const Item> items, std::int32_t rate) {
+    std::vector<TranscriptionRequest> requests;
+    requests.reserve(items.size());
+    for (const auto& item : items)
+        requests.push_back(native_item(item.input, item.config, rate));
+    return requests;
+}
+
+} // namespace
+
+std::vector<internal::TaskInstance> CanaryPipeline::task_bindings() {
+    return {
+        internal::bind<internal::ISpeechTranscription>(*this, canary_config_fields),
+        internal::bind<internal::ISpeechTranslation>(*this, canary_config_fields),
+        internal::bind<internal::IBatchSpeechTranscription>(*this, canary_config_fields),
+        internal::bind<internal::IBatchSpeechTranslation>(*this, canary_config_fields),
+        internal::bind<internal::IMixedBatchSpeechToText>(*this, canary_config_fields),
+    };
+}
+
+TextResult CanaryPipeline::run(const internal::SpeechTranscriptionRequest& request,
+                               internal::ConfigView config) {
+    auto item = native_item(request, config, mel_sampling_rate_);
+    return transcribe(item.audio_samples.data(), static_cast<int32_t>(item.audio_samples.size()),
+                      item.config);
+}
+
+TextResult CanaryPipeline::run(const internal::SpeechTranslationRequest& request,
+                               internal::ConfigView config) {
+    auto item = native_item(request, config, mel_sampling_rate_);
+    return transcribe(item.audio_samples.data(), static_cast<int32_t>(item.audio_samples.size()),
+                      item.config);
+}
+
+internal::BatchTextResult
+CanaryPipeline::run_batch(const internal::BatchSpeechTranscriptionRequest& request) {
+    return transcribe_batch(native_batch(request.items, mel_sampling_rate_));
+}
+internal::BatchTextResult
+CanaryPipeline::run_batch(const internal::BatchSpeechTranslationRequest& request) {
+    return transcribe_batch(native_batch(request.items, mel_sampling_rate_));
+}
+internal::BatchTextResult
+CanaryPipeline::run_batch(const internal::MixedBatchSpeechToTextRequest& request) {
+    return transcribe_batch(native_batch(request.items, mel_sampling_rate_));
 }
 
 } // namespace trtmc

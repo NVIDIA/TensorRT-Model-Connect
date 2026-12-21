@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/luke/reference/adapter.py
+  options: {max_sequence_length: 128}
+
+# Validate 42-class TACRED relation logit parity across entity-pair examples.
+absolute: [relation_parity]
+benchmarks:
+  relation_parity:
+    suite: relation-logit-parity
+    metric: vector_parity
+    gate: {field: scores, min_cosine: 0.999, max_relative_l2: 0.02}
+    suite_definition:
+      suite: luke-tacred-relations-8
+      version: 1
+      source:
+        kind: inline
+        records:
+          - id: obama
+            request: {prompt: "Barack Obama was born in Honolulu.", subject_span: [0, 12], object_span: [25, 33]}
+          - id: beatles
+            request: {prompt: "The Beatles were founded in Liverpool.", subject_span: [0, 11], object_span: [28, 37]}
+          - id: alice
+            request: {prompt: "Alice lives in Paris.", subject_span: [15, 20], object_span: [0, 5]}
+          - id: eva
+            request: {prompt: "Éva works for Microsoft in Zürich.", subject_span: [0, 4], object_span: [15, 24]}
+          - id: msft
+            request: {prompt: "The headquarters of Microsoft are in Redmond.", subject_span: [20, 29], object_span: [37, 44]}
+          - id: curie
+            request: {prompt: "Marie Curie studied physics at the University of Paris.", subject_span: [0, 11], object_span: [35, 54]}
+          - id: nvidia
+            request: {prompt: "NVIDIA was founded in Santa Clara in 1993.", subject_span: [0, 6], object_span: [22, 33]}
+          - id: einstein
+            request: {prompt: "Albert Einstein received the Nobel Prize in 1921.", subject_span: [0, 15], object_span: [29, 40]}
+      selection: {method: first, count: 8}

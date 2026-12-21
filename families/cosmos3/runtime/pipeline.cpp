@@ -247,8 +247,8 @@ Cosmos3Pipeline::Cosmos3Pipeline(BundleReader reader, IBackend& backend,
     : reader_(std::move(reader)), backend_(&backend),
       distributed_communicator_(distributed_communicator),
       distributed_owner_(std::move(distributed_owner)), tokenizer_(std::move(tokenizer)),
-      runtime_(std::move(runtime)), distributed_rank_(distributed_rank),
-      distributed_world_size_(distributed_world_size) {
+      runtime_(std::move(runtime)), fields_(config_fields(runtime_)),
+      distributed_rank_(distributed_rank), distributed_world_size_(distributed_world_size) {
     if (!tokenizer_)
         throw std::invalid_argument("Cosmos3 requires a tokenizer");
     if (distributed_rank_ < 0 || distributed_rank_ >= distributed_world_size_ ||
@@ -511,13 +511,22 @@ ImageResult Cosmos3Pipeline::decode_video(const std::vector<float>& latents) {
     return result;
 }
 
-ImageResult Cosmos3Pipeline::generate_image(const std::string& prompt,
-                                            const ImageGenerationConfig& config) {
+std::vector<internal::TaskInstance> Cosmos3Pipeline::task_bindings() {
+    return {internal::bind<internal::ITextToVideo>(*this, {fields_.data(), fields_.size()})};
+}
+
+internal::VideoResult Cosmos3Pipeline::run(const internal::TextToVideoRequest& input,
+                                           internal::ConfigView config) {
+    if (input.prompt.empty())
+        throw std::invalid_argument("Cosmos3 text_to_video requires a non-empty prompt");
+    if (!input.initial_latents.empty())
+        throw std::invalid_argument("Cosmos3 does not accept initial latents");
     std::lock_guard<std::mutex> generation_lock(generation_mutex_);
-    const auto request = resolve_request(runtime_, config);
+    const auto request = resolve_request(runtime_, config, {fields_.data(), fields_.size()});
     const auto total_begin = Clock::now();
 
     const auto prompt_begin = Clock::now();
+    const std::string prompt(input.prompt);
     auto conditional_prompt = prepare_prompt_inputs(*tokenizer_, prompt, false);
     auto unconditional_prompt = prepare_prompt_inputs(*tokenizer_, request.negative_prompt, true);
     const auto prompt_end = Clock::now();
@@ -543,13 +552,13 @@ ImageResult Cosmos3Pipeline::generate_image(const std::string& prompt,
 
     if (distributed_world_size_ > 1 && distributed_rank_ != 0) {
         // Context-parallel nonzero ranks denoise but intentionally leave media decoding to rank 0.
-        ImageResult empty;
-        empty.num_frames = 0;
+        internal::VideoResult empty;
+        empty.frames.num_frames = 0;
         return empty;
     }
 
     const auto vae_begin = Clock::now();
-    auto result = decode_video(latents);
+    auto frames = decode_video(latents);
     const auto vae_end = Clock::now();
     const auto total_end = Clock::now();
 
@@ -566,6 +575,13 @@ ImageResult Cosmos3Pipeline::generate_image(const std::string& prompt,
               << " generation_excluding_denoiser_load_ms=" << (total_ms - engine_load_ms)
               << " total_ms=" << total_ms << " cp_size=" << distributed_world_size_
               << " seed=" << request.seed << '\n';
+
+    internal::VideoResult result;
+    result.timestamps_seconds.reserve(static_cast<std::size_t>(frames.num_frames));
+    for (int32_t frame = 0; frame < frames.num_frames; ++frame)
+        result.timestamps_seconds.push_back(static_cast<double>(frame) / runtime_.frame_rate);
+    result.frames = std::move(frames);
+    result.inference_ms = total_ms;
     return result;
 }
 

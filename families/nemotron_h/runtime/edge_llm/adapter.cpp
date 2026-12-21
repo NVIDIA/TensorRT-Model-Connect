@@ -237,6 +237,21 @@ runtime_artifacts(const Artifacts& files, const nlohmann::json& marker, cudaStre
     return artifacts;
 }
 
+#ifdef TRTMC_NEMOTRON_H_EDGE_012
+/// Place the single-rank deployment on the caller's stream device.
+trt_edgellm::rt::DeploymentOptions
+deployment_options(const Artifacts& files, const nlohmann::json& marker, cudaStream_t stream) {
+    trt_edgellm::rt::DeploymentOptions options{};
+    int device;
+    check_cuda(cudaStreamGetDevice(stream, &device));
+    options.parallelConfig.devices = {device};
+    options.engineDir = files.engine();
+    options.checkpointDir = files.checkpoint();
+    options.draftingConfig = drafting_config(marker);
+    return options;
+}
+#endif
+
 /// Read the original source template resolved into family-owned runtime metadata.
 std::string native_chat_format(const BundleReader& bundle) {
     const auto bytes = bundle.read_section("edge_llm/runtime_tokenizer/tokenizer_config.json");
@@ -261,16 +276,22 @@ class EdgeTask final : public ITextGeneration {
   public:
     EdgeTask(const BundleReader& bundle, const nlohmann::json& marker)
         : artifacts_(bundle, marker), native_tokenizer_(native_tokenizer(bundle)),
-          plugin_(load_plugin()),
-          runtime_(runtime_artifacts(artifacts_, marker, stream_.get()), artifacts_.engine(), "",
-                   std::unordered_map<std::string, std::string>{}, drafting_config(marker),
-                   stream_.get()),
+          plugin_(load_plugin()), runtime_(runtime_artifacts(artifacts_, marker, stream_.get()),
+#ifdef TRTMC_NEMOTRON_H_EDGE_012
+                                           deployment_options(artifacts_, marker, stream_.get()),
+#else
+                                           artifacts_.engine(), "",
+                                           std::unordered_map<std::string, std::string>{},
+                                           drafting_config(marker),
+#endif
+                                           stream_.get()),
           chat_format_(native_chat_format(bundle)),
           capacity_(marker.at("max_sequence_length").get<int>()),
           input_limit_(marker.at("max_input_length").get<int>()),
           bos_id_(marker.at("native_bos_token_id").get<int>()),
           greedy_only_(marker.value("execution_variant", "autoregressive") == "dflash" ||
-                       marker.value("execution_variant", "autoregressive") == "dspark_tree") {}
+                       marker.value("execution_variant", "autoregressive") == "dspark_tree") {
+    }
 
     std::int32_t default_max_new_tokens() const override { return kDefaultMaxNewTokens; }
 
@@ -328,7 +349,7 @@ ITask* create(const BundleReader& bundle) {
 #ifdef TRTMC_NEMOTRON_H_EDGE_012
     // An externally installed SDK attests its release, not a source checkout.
     const bool compatible =
-        marker.at("edge_release") == "0.12.0" && (revision.is_null() || revision == kRevision);
+        marker.at("edge_release") == kRelease && (revision.is_null() || revision == kRevision);
 #else
     const bool compatible = revision == kRevision;
 #endif

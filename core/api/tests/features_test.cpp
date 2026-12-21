@@ -6,6 +6,7 @@
 #include "trtmc/features.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -193,6 +194,57 @@ void spectral_features(const std::filesystem::path& root, const trtmc::LoadOptio
     std::filesystem::remove(path);
 }
 
+void document_layout_tokens(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
+    using namespace trtmc;
+    const auto path = root / "layout_tokens.bundle";
+    bundle(path, "layout_tokens");
+    const auto model = Model::load(path.string(), options);
+    const auto task = model.task<DocumentTokensToTokenAndPooledFeatures>();
+    const int32_t ids[] = {9, 7}, mask[] = {1, 0}, segments[] = {0, 1};
+    float boxes[] = {0, 0, 1, 1, 0.25F, 0, 0.5F, 0.5F};
+    const DocumentTokensToTokenAndPooledFeaturesRequest input{
+        {ids, 2}, {{boxes, 8}, 2, 4}, {mask, 2}, {segments, 2}};
+    const auto result = task.run(input);
+    const auto rows = result.token_features();
+    const std::vector<float> expected{9, 0, 1, 0, 7, 0.25F, 0, 1};
+    check(rows.rows == 2 && rows.columns == 4 &&
+              std::vector<float>(rows.values.begin(), rows.values.end()) == expected,
+          "input order, normalized coordinates, mask and segment IDs reach the family");
+    check(result.pooled_features().size() == 2 && result.pooled_features()[1] == -2,
+          "pooled and token vectors are independently sized");
+    check(!model.supports<DocumentWordsToTokenFeatures>(),
+          "pretokenized layout has a distinct Task ID");
+    auto bad = input;
+    bad.boxes.rows = 1;
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "one box row per token");
+    bad = input;
+    bad.attention_mask = {mask, 1};
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "mask length matches token IDs");
+    bad = input;
+    bad.token_type_ids = {segments, 1};
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "segment length matches token IDs");
+    const int32_t nonbinary[] = {1, 2};
+    bad = input;
+    bad.attention_mask = {nonbinary, 2};
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "attention mask is binary");
+    boxes[2] = -1;
+    rejects([&] { task.run(input); }, TRTMC_INVALID_ARGUMENT, "normalized boxes are ordered");
+    boxes[2] = 1;
+    rejects([&] { task.run(input, {{"unknown", true}}); }, TRTMC_INVALID_CONFIG,
+            "unknown document config rejected");
+    check(task.run({{ids, 2}, {{boxes, 8}, 2, 4}}).token_features().values[6] == 1,
+          "omitted mask and segments");
+    for (const auto* mode : {"layout_tokens_wrong_rows", "layout_tokens_wrong_shape",
+                             "layout_tokens_empty_pool", "layout_tokens_nonfinite"}) {
+        const auto invalid = root / (std::string(mode) + ".bundle");
+        bundle(invalid, mode);
+        auto provider =
+            Model::load(invalid.string(), options).task<DocumentTokensToTokenAndPooledFeatures>();
+        rejects([&] { provider.run(input); }, TRTMC_INTERNAL_ERROR,
+                "invalid document provider output rejected");
+    }
+}
+
 void document_features(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
     using namespace trtmc;
     const auto path = root / "document_features.bundle";
@@ -248,6 +300,60 @@ void document_features(const std::filesystem::path& root, const trtmc::LoadOptio
               result.tokens().empty(),
           "document result retains feature and token ownership across moves");
     std::filesystem::remove(path);
+}
+
+void entity_relations(const std::filesystem::path& root, const trtmc::LoadOptions& options) {
+    using namespace trtmc;
+    const auto path = root / "entity_relations.bundle";
+    bundle(path, "entity_relations");
+    const TextEntityPairToRelationScoresRequest input{"Éva met Zoë.", {0, 4}, {9, 13}};
+    const auto model = Model::load(path.string(), options);
+    const auto task = model.task<TextEntityPairToRelationScores>();
+    auto result =
+        Model::load(path.string(), options).task<TextEntityPairToRelationScores>().run(input);
+    constexpr std::array labels{"unrelated",   "knows",        "subject_begin",
+                                "subject_end", "object_begin", "object_end"};
+    constexpr std::array scores{-1.0F, 2.0F, 0.0F, 4.0F, 9.0F, 13.0F};
+    const auto matches = [&](const auto& output, const std::array<float, 6>& expected) {
+        const auto returned_labels = output.labels();
+        const auto returned_scores = output.scores();
+        return std::equal(labels.begin(), labels.end(), returned_labels.begin(),
+                          returned_labels.end()) &&
+               std::equal(expected.begin(), expected.end(), returned_scores.begin(),
+                          returned_scores.end()) &&
+               output.kind() == TRTMC_SCORE_LOGIT;
+    };
+    check(matches(result, scores),
+          "entity relation scores retain named classes, raw logits and UTF-8 byte roles");
+    auto swapped = input;
+    std::swap(swapped.subject, swapped.object);
+    const auto reversed = task.run(swapped);
+    check(matches(reversed, {-1.0F, 2.0F, 9.0F, 13.0F, 0.0F, 4.0F}),
+          "subject and object roles survive reversed text order");
+    check(model.tasks().size() == 1 && !model.supports<TextPairToPretrainingRelationScores>(),
+          "entity relations are independent of document pair pretraining scores");
+    auto bad = input;
+    bad.subject.begin = 1;
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "entity span splitting UTF-8 rejected");
+    bad = input;
+    bad.object.end = 100;
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "out-of-range entity span rejected");
+    bad = input;
+    bad.object = {3, 7};
+    rejects([&] { task.run(bad); }, TRTMC_INVALID_ARGUMENT, "overlapping entity spans rejected");
+    rejects([&] { task.run(input, {{"threshold", 0.5}}); }, TRTMC_INVALID_CONFIG,
+            "undeclared relation control rejected");
+    const auto broken = root / "entity_bad_labels.bundle";
+    bundle(broken, "entity_bad_labels");
+    rejects(
+        [&] {
+            Model::load(broken.string(), options).task<TextEntityPairToRelationScores>().run(input);
+        },
+        TRTMC_INTERNAL_ERROR, "entity relation output requires complete label identity");
+    auto moved = std::move(result);
+    check(matches(moved, scores), "entity relation result retains owned labels and scores");
+    std::filesystem::remove(path);
+    std::filesystem::remove(broken);
 }
 
 template <class Function>
@@ -386,7 +492,7 @@ void global_pooled_contracts(const std::filesystem::path& root, const trtmc::Loa
 void exercise(const trtmc::Model& model) {
     const float pixels[] = {0.5F, 0.25F, 0.125F};
     const trtmc::ImageInput image({pixels, 3}, 1, 1);
-    check(model.tasks().size() == 29, "all 29 distinct typed feature contracts are discoverable");
+    check(model.tasks().size() == 30, "all 30 distinct typed feature contracts are discoverable");
     const trtmc::BatchImageToClassScoresRequest batch_input{
         {{{image}, {}}, {{image}, {{"scale", 2.0}}}}};
     auto batch_classes = model.task<trtmc::BatchImageToClassScores>().run(batch_input);
@@ -563,6 +669,71 @@ void exercise(const trtmc::Model& model) {
     check(relations.labels()[1] == "not_next" && relations.kind() == TRTMC_SCORE_PROBABILITY &&
               relations.scores()[1] == 0.75F,
           "pretraining relation scores carry explicit label meanings");
+    const auto multimodal = model.task<trtmc::TextRegionFeaturesToPretrainingScores>();
+    const int64_t text_ids[2]{101, 103};
+    const uint8_t text_mask[2]{1, 0};
+    const int64_t text_segments[2]{0, 1};
+    const uint8_t region_mask[1]{1};
+    const int64_t region_segments[1]{1};
+    const float region[2]{2.5F, -3.0F};
+    const int64_t alignment[2]{1, -1};
+    trtmc::TextRegionFeaturesToPretrainingScoresRequest multimodal_input{
+        text_ids,    text_mask,       text_segments, {region, 1, 2},
+        region_mask, region_segments, alignment,     2};
+    const auto multimodal_result = multimodal.run(multimodal_input);
+    const auto predictions = multimodal_result.token_logits();
+    const auto relation_scores = multimodal_result.relation_scores();
+    const auto relation_labels = multimodal_result.relation_labels();
+    check(
+        predictions.rows == 3 && predictions.columns == 2 && predictions.values[0] == 103 &&
+            predictions.values[1] == 10 && predictions.values[2] == 2.5F &&
+            predictions.values[3] == -3 && predictions.values[4] == 1 &&
+            predictions.values[5] == -1 && relation_scores.size() == 2 &&
+            relation_scores[0] == -1 && relation_scores[1] == 0.5F && relation_labels.size() == 2 &&
+            relation_labels[1] == "unrelated" &&
+            multimodal_result.relation_score_kind() == TRTMC_SCORE_LOGIT,
+        "multimodal pretraining preserves region data, masks, segments, alignment and both heads");
+    auto no_alignment = multimodal_input;
+    no_alignment.alignment = {};
+    no_alignment.alignment_columns = 0;
+    const auto default_result = multimodal.run(no_alignment);
+    check(default_result.token_logits().values[4] == 0 && predictions.values[4] == 1,
+          "empty alignment is accepted and earlier results retain their storage");
+    const int64_t out_of_range_alignment[2]{2, -1};
+    multimodal_input.alignment = out_of_range_alignment;
+    rejects([&] { multimodal.run(multimodal_input); }, TRTMC_INVALID_ARGUMENT,
+            "multimodal pretraining rejects alignment outside text tokens");
+    multimodal_input.alignment = alignment;
+    multimodal_input.region_features.rows = 2;
+    rejects([&] { multimodal.run(multimodal_input); }, TRTMC_INVALID_ARGUMENT,
+            "multimodal pretraining rejects a region shape that exceeds the input buffer");
+    const auto reject_pretraining = [&](const auto& invalid, std::string_view diagnostic) {
+        bool rejected = false;
+        try {
+            multimodal.run(invalid);
+        } catch (const trtmc::Error& error) {
+            rejected = error.code() == TRTMC_INVALID_ARGUMENT &&
+                       std::string_view(error.what()).find(diagnostic) != std::string_view::npos;
+        }
+        check(rejected, diagnostic.data());
+    };
+    const uint8_t nonbinary_mask[]{1, 2};
+    auto invalid_multimodal = no_alignment;
+    invalid_multimodal.text_attention_mask = nonbinary_mask;
+    reject_pretraining(invalid_multimodal, "pretraining mask must contain zero or one");
+    invalid_multimodal = no_alignment;
+    invalid_multimodal.text_attention_mask = region_mask;
+    reject_pretraining(invalid_multimodal, "pretraining mask length mismatch");
+    invalid_multimodal = no_alignment;
+    invalid_multimodal.region_attention_mask = text_mask;
+    reject_pretraining(invalid_multimodal, "pretraining mask length mismatch");
+    invalid_multimodal = no_alignment;
+    invalid_multimodal.text_segment_ids = region_segments;
+    reject_pretraining(invalid_multimodal, "pretraining segment length mismatch");
+    invalid_multimodal = no_alignment;
+    invalid_multimodal.alignment = alignment;
+    invalid_multimodal.alignment_columns = 3;
+    reject_pretraining(invalid_multimodal, "pretraining alignment shape mismatch");
     auto replaced = model.task<trtmc::TextToReplacedTokenScores>().run({std::string{"a b"}});
     check(replaced.logits()[0] == -2 && replaced.logits()[1] == 2 &&
               replaced.tokens()[1].token_index == 1,
@@ -728,7 +899,10 @@ int main(int argc, char** argv) {
         video_relevance(root, options);
         spectral_features(root, options);
 
+        document_layout_tokens(root, options);
         document_features(root, options);
+
+        entity_relations(root, options);
         global_pooled_contracts(root, options);
         for (const std::string mode :
              {"all", "none", "missing", "bad_shape", "bad_count", "missing_pooler",

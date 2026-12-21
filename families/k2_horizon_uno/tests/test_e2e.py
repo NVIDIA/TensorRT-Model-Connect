@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Family-owned checkpoint-to-native-runtime proof for K2-Horizon-Uno."""
+"""Family-owned checkpoint-to-native-runtime proof for K2-Horizon-Uno.
+
+Unquantized cases must reproduce the Transformers bf16 greedy tokens exactly. A quantized case
+(``quantization`` in the manifest) must start with the reference's first
+``min_equal_prefix_tokens`` tokens, end with ``expected_answer`` and keep speculative decoding
+productive (more committed tokens than forwards).
+"""
 
 from __future__ import annotations
 
@@ -34,7 +40,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY, path
-        assert manifest["task"] == "text_generation", path
+        assert manifest["task"] == "text_continuation", path
         assert manifest["precision"] == "bf16", path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert manifest["tensor_parallel_size"] == 1, path
@@ -42,7 +48,10 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
         for case in manifest["testcases"]:
             name = case["name"]
             assert name not in cases, name
-            cases[name] = (manifest, case)
+            mode = case["inputs"]["generation_mode"]
+            assert mode == case["expected_decode_mode"]
+            cases[name] = (manifest, {**case, "generation_mode": mode,
+                                      "block_length": case["inputs"]["block_length"]})
     assert cases, f"{_FAMILY} has no E2E cases"
     return cases
 
@@ -98,28 +107,37 @@ def _require_selected(case_name: str, manifest: dict, config) -> None:
 
 
 def _required_environment():
-    binary_value = os.environ.get("TRTMC_BINARY")
-    runtime_value = os.environ.get("TRTMC_RUNTIME_ROOT")
-    assert binary_value, "selected E2E requires TRTMC_BINARY"
-    assert runtime_value, "selected E2E requires TRTMC_RUNTIME_ROOT"
-    binary = Path(binary_value)
-    runtime_root = Path(runtime_value)
-    assert binary.is_file() and os.access(binary, os.X_OK), binary
-    assert runtime_root.is_dir(), runtime_root
-    assert (runtime_root / "libtrtmc_backend_trt.so").is_file(), runtime_root
-    assert (runtime_root / f"libtrtmc_model_{_FAMILY}.so").is_file(), runtime_root
-
+    runtime = Path(os.environ["TRTMC_RUNTIME_ROOT"]).resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime).resolve()
+    configured = (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK)
+    helper = native_build / "test_k2_horizon_uno_sdk"
+    targets = [helper.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime and (runtime / "trtmc").is_file():
+        binary = runtime / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if configured:
+        command = ["cmake", "--build", str(native_build), "--target", *targets]
+        record_evidence("commands", {"argv": command})
+        subprocess.run(command, check=True, timeout=1800)
+    for exe in (binary, helper):
+        assert exe.is_file() and os.access(exe, os.X_OK), f"missing native executable: {exe}"
+    assert (runtime / "libtrtmc_backend_trt.so").is_file(), runtime
+    assert (runtime / "libtrtmc_model_k2_horizon_uno.so").is_file(), runtime
     import torch
 
     assert torch.cuda.is_available(), "selected E2E requires CUDA"
-    return binary, runtime_root, torch
+    return binary, runtime, torch, helper
 
 
 def _snapshot(repo_id: str, revision: str) -> Path:
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import constants, snapshot_download
 
     assert isinstance(revision, str) and len(revision) == 40
-    return Path(snapshot_download(repo_id=repo_id, revision=revision))
+    return Path(snapshot_download(repo_id=repo_id, revision=revision, local_files_only=constants.HF_HUB_OFFLINE))
 
 
 def _checkpoints(manifest: dict) -> tuple[Path, Path]:
@@ -145,6 +163,7 @@ def _build_bundle(manifest: dict, adapter: Path, bundle: Path) -> None:
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
+            quantization=manifest.get("quantization"),
         )
     )
     assert bundle.is_file() and bundle.stat().st_size > 0, bundle
@@ -203,6 +222,15 @@ def _run_native(binary: Path, runtime_root: Path, bundle: Path, case: dict, tmp_
     return payload, completed.stderr
 
 
+def _equal_prefix(left: list[int], right: list[int]) -> int:
+    count = 0
+    for a, b in zip(left, right):
+        if a != b:
+            break
+        count += 1
+    return count
+
+
 def _render_prompt(tokenizer, case: dict):
     if not case["use_chat_template"]:
         return tokenizer(case["prompt"], return_tensors="pt")
@@ -257,8 +285,21 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     manifest, case = _CASES[case_name]
     _require_selected(case_name, manifest, request.config)
     record_evidence("inputs", {"manifest": manifest, "case": case, "prompt": case["prompt"]})
-    record_evidence("thresholds", {"exact_token_ids": True, "exact_text": True, "case_contract": case})
-    binary, runtime_root, torch = _required_environment()
+    quantized = manifest.get("quantization") not in (None, "none")
+    if quantized:
+        record_evidence(
+            "thresholds",
+            {
+                "min_equal_prefix_tokens": case["min_equal_prefix_tokens"],
+                "expected_answer": case["expected_answer"],
+                "case_contract": case,
+            },
+        )
+    else:
+        record_evidence(
+            "thresholds", {"exact_token_ids": True, "exact_text": True, "case_contract": case}
+        )
+    binary, runtime_root, torch, helper = _required_environment()
     assert version("transformers") == "5.15.0"
     assert version("safetensors") == "0.8.0"
     adapter, base = _checkpoints(manifest)
@@ -281,19 +322,49 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
 
     with evidence_stage("compare"):
         assert prompt_ids == case["expected_prompt_token_ids"]
-        assert actual_ids == reference_ids == case["expected_continuation_token_ids"]
-        assert actual_text == reference_text == case["expected_continuation_text"]
+        assert reference_ids == case["expected_continuation_token_ids"]
+        assert reference_text == case["expected_continuation_text"]
+        if quantized:
+            prefix = _equal_prefix(actual_ids, reference_ids)
+            record_evidence("comparison", {"equal_prefix_tokens": prefix})
+            assert prefix >= int(case["min_equal_prefix_tokens"]), (prefix, actual_ids)
+            assert actual_text.endswith(case["expected_answer"]), actual_text
+        else:
+            assert actual_ids == reference_ids
+            assert actual_text == reference_text
         assert "[trtmc.k2_horizon_uno.prompt]" not in stderr
         assert case["prompt"] not in stderr
 
         stats = parse_decode_receipt(stderr)
-        assert stats == {
-            "mode": case["expected_decode_mode"],
-            "block_length": case["block_length"],
-            "noise_mode": "deterministic_uniform",
-            "forwards": case["expected_forwards"],
-            "committed_tokens": case["expected_committed_tokens"],
-            "lookaheads": case["expected_lookaheads"],
-        }
+        if quantized:
+            assert stats["mode"] == case["expected_decode_mode"], stats
+            assert stats["block_length"] == case["block_length"], stats
+            assert stats["committed_tokens"] == case["expected_committed_tokens"], stats
+        else:
+            assert stats == {
+                "mode": case["expected_decode_mode"],
+                "block_length": case["block_length"],
+                "noise_mode": "deterministic_uniform",
+                "forwards": case["expected_forwards"],
+                "committed_tokens": case["expected_committed_tokens"],
+                "lookaheads": case["expected_lookaheads"],
+            }
         if case["generation_mode"] == "linear_spec_lora":
             assert stats["committed_tokens"] > stats["forwards"]
+
+    with evidence_stage("sdk"):
+        keys = ("max_new_tokens", "temperature", "top_k", "generation_mode", "block_length",
+                "use_chat_template", "enable_thinking")
+        fixture = tmp_path / "sdk-fixture.json"
+        fixture.write_text(json.dumps({"prompt": case["prompt"], "source_ids": case["expected_prompt_token_ids"],
+                                      "config": {key: case[key] for key in keys},
+                                      "target_ids": payload["token_ids"], "text": payload["text"]}), encoding="utf-8")
+        for language in ("c", "cpp"):
+            command = [str(helper), str(bundle), str(runtime_root), str(fixture), language]
+            record_evidence("commands", {"argv": command})
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=900)
+            assert completed.returncode == 0, completed.stderr
+            receipts = [parse_decode_receipt(line) for line in completed.stderr.splitlines()
+                        if _DECODE_RECEIPT.fullmatch(line.strip())]
+            assert receipts == [stats] * (1 if language == "c" else 2)
+            record_evidence("sdk_decode_receipts", {"language": language, "values": receipts})

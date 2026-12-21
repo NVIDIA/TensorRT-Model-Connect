@@ -7,7 +7,7 @@ with the defaults of its Task (config/tasks.yaml). The candidate is the catalog 
 accuracy comes from the Task's gold-labelled benchmarks (``absolute``) and whole-output checks
 (``supplementary``); a model with neither declares ``accuracy_source: none`` (Perf only). The native
 reference is the generic Hugging Face adapter of the operation, or the family's own (``reference.adapter``).
-A profile's own settings live in config/models/<profile>.yaml; the families hold no AIPerf configuration.
+A profile's settings live in config/models/<profile>.yaml. Output checks may reference the owning family's static contracts.
 Whether a profile runs is not part of its configuration (``selection``). A quantized profile is qualified as its
 model's highest-precision
 configuration (``qualified_as``): the same benchmarks, requests and native reference, its own candidate.
@@ -17,6 +17,7 @@ A precision variant without a configuration of its own takes its highest-precisi
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -27,13 +28,29 @@ import yaml
 from .config import CONFIG_ROOT, ConfigError, Environment, load_suite
 from .compat import configuration
 
-# Operations the generic Hugging Face reference adapters serve (trtmc_perf_serving.backends.reference).
-HF_OPERATIONS = {"generate", "translate", "encode", "embed", "rerank", "classify", "detect", "segment",
-                 "segment_prompted", "extract_features", "transcribe", "generate_audio", "generate_image",
-                 "solve", "regress"}
-# Tasks whose inputs the generic adapters would silently ignore (a world-model context, a text prompt for
-# masks): only a family's own native adapter (``reference.adapter``) serves them.
-NO_GENERIC_TASKS = {"world_model_generation", "text_prompted_segmentation", "initial_image_text_to_video"}
+def _load_generic_adapter_registry() -> tuple[set[str], set[str]]:
+    """Consume the single authoritative generic reference registry from ``trtmc_perf_serving``.
+
+    Prefer the checkout's own ``registry.py`` directly (without importing the parent serving
+    package or PyTorch) so an older installed ``trtmc_perf_serving`` on ``sys.path`` cannot
+    shadow it or pull in optional runtime dependencies.
+    """
+    registry_file = Path(__file__).resolve().parents[2] / "perf_serving" / "trtmc_perf_serving" / "backends" / "reference" / "registry.py"
+    if registry_file.is_file():
+        spec = importlib.util.spec_from_file_location("_trtmc_checkout_reference_registry", registry_file)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"failed to load generic reference registry from {registry_file}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return set(module.supported_operations()), set(module.NO_GENERIC_TASKS)
+    from trtmc_perf_serving.backends.reference.registry import NO_GENERIC_TASKS as _SERVE_NO_GENERIC
+    from trtmc_perf_serving.backends.reference.registry import supported_operations
+
+    return set(supported_operations()), set(_SERVE_NO_GENERIC)
+
+
+# Operations and task exclusions consumed from trtmc_perf_serving.backends.reference.
+HF_OPERATIONS, NO_GENERIC_TASKS = _load_generic_adapter_registry()
 PRECISIONS = ("fp16", "bf16", "fp32")
 # A configuration's numeric precision (its quantization, else its precision): a quantized checkpoint ranks below
 # every unquantized one, and bf16, the usual checkpoint dtype, above fp16.
@@ -44,9 +61,8 @@ PRECISION_NAME_PARTS = set(PRECISION_RANK) | {"awq"}
 # take seconds per request, and three runs still give the confidence interval.
 LARGE_CHECKPOINT_BYTES = 16 * 2**30
 LARGE_MODEL_MEASUREMENT = {"settle_s": 0, "warmup": 1, "requests": 3, "runs": 5}
-# A benchmark entry's image limits, which go into its suite definition (and the Perf suite taken from it):
-# ``min_image_side`` drops images its processor cannot encode, ``letterbox`` fits images into a fixed built size.
-SUITE_IMAGE_OPTIONS = ("min_image_side", "letterbox")
+# An entry's input preparation, also used by Perf when it takes requests from this suite.
+SUITE_INPUT_OPTIONS = ("min_image_side", "letterbox", "prompt_prefix", "prompt_suffix")
 
 
 def checkpoint_bytes(hf_id: str, revision: str | None) -> int | None:
@@ -167,6 +183,42 @@ def _definition(path: Path) -> Any:
         raise ConfigError(f"{path}: {error}") from error
 
 
+def _family_contract(reference: Any, families: Path, model: Any) -> Any:
+    if not isinstance(reference, str):
+        raise ConfigError("family_contract must name a relative JSON file")
+    relative = Path(reference)
+    if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".json":
+        raise ConfigError("family_contract must name a JSON file inside the model family")
+    try:
+        manifest = Path(model.manifest_path).resolve()
+        family = manifest.parent.parent.parent
+        if (family.parent != families.resolve() or family.name != model.family
+                or manifest.parent != family / "tests" / "manifests"):
+            raise ConfigError("family_contract requires a manifest in the declared model family")
+        path = (family / relative).resolve()
+        if not path.is_relative_to(family) or not path.is_file():
+            raise ConfigError("family_contract must resolve to a regular file inside the model family")
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ConfigError:
+        raise
+    except (OSError, ValueError, RuntimeError) as error:
+        raise ConfigError(f"cannot read family_contract {reference!r}: {error}") from error
+
+
+def _supplementary_check(entry: Mapping[str, Any], families: Path, model: Any) -> dict[str, Any]:
+    if not isinstance(entry, Mapping):
+        raise ConfigError("supplementary checks must be mappings")
+    if "family_contract" not in entry:
+        return dict(entry)
+    if set(entry) != {"family_contract"}:
+        raise ConfigError("family_contract must be a single relative JSON file reference")
+    check = _family_contract(entry["family_contract"], families, model)
+    if (not isinstance(check, dict) or not isinstance(check.get("check"), str)
+            or not check["check"].strip() or "family_contract" in check):
+        raise ConfigError("family_contract must contain one named supplementary check")
+    return check
+
+
 def profile_override(profile: str, root: Path = CONFIG_ROOT) -> dict[str, Any]:
     """A profile's own configuration (config/models/<profile>.yaml). Whether a profile runs is not part of it:
     config/exclusions.yaml decides that (``selection``)."""
@@ -280,11 +332,12 @@ def resolve_model(profile: str, environment: Environment, root: Path = CONFIG_RO
                 # config/models' nulls stay: building the suite removes them from the catalog request too.
                 suite = {**suite, "request": {key: value for key, value in request.items()
                                               if value is not None or key not in own}}
-            for option in SUITE_IMAGE_OPTIONS:  # the profile's own image limits on a shared suite
+            for option in SUITE_INPUT_OPTIONS:
                 if item.get(option):
                     suite = {**suite, option: item.pop(option)}
             item["suite_definition"] = suite
-    supplementary = [dict(item) for item in config.get("supplementary", [])]
+    supplementary = [_supplementary_check(item, repository / "families", catalog_model)
+                     for item in config.get("supplementary", [])]
     if config.get("accuracy_source") not in (None, "none"):
         raise ConfigError(f"{profile}: accuracy_source may only be `none` (Perf only)")
     if config.get("accuracy_source") == "none":
@@ -297,6 +350,17 @@ def resolve_model(profile: str, environment: Environment, root: Path = CONFIG_RO
         accuracy_source = "missing"
 
     policy = dict(config["performance"])
+    if "family_contract" in policy:
+        keys = {"output_grader", "output_grader_params"}
+        if keys.intersection(override.get("performance") or {}):
+            raise ConfigError("performance.family_contract cannot be mixed with inline grading settings")
+        check = _family_contract(policy.pop("family_contract"), repository / "families", catalog_model)
+        if (not isinstance(check, dict) or set(check) != keys
+                or not isinstance(check["output_grader"], str) or not check["output_grader"].strip()
+                or not isinstance(check["output_grader_params"], dict)):
+            raise ConfigError("performance.family_contract requires only output_grader and output_grader_params")
+        # Replacing the pair prevents a Task's default parameters from reaching a different grader.
+        policy.update(check)
     # The fixed request is timed in the native mode the quality runs use, unless the profile names its own.
     policy.setdefault("reference_modes", [reference.get("mode", "eager")])
     if isinstance(policy["suite"], Mapping) and policy["suite"].get("from_benchmark"):
@@ -310,6 +374,12 @@ def resolve_model(profile: str, environment: Environment, root: Path = CONFIG_RO
     policy["suite"] = _suite(policy["suite"], profile, config.get("request"))
     reference_model = reference.pop("model", None)
     reference_revision = reference.pop("revision", None) or (None if reference_model else revision)
+    for key in ("compile_probe_timeout_s", "compile_request_timeout_s"):
+        if key in reference and reference[key] is not None:
+            raw_budget = reference[key]
+            if isinstance(raw_budget, bool) or not isinstance(raw_budget, (int, float)) or not (raw_budget == raw_budget) or raw_budget in (float("inf"), float("-inf")) or float(raw_budget) <= 0:
+                raise ConfigError(f"{profile}: reference.{key} must be positive seconds, got {raw_budget!r}")
+            reference[key] = float(raw_budget)
     size = checkpoint_bytes(reference_model or catalog_model.hf_id, reference_revision)  # the native's checkpoint
     task_measurement = deep_merge(configuration(tasks["defaults"]),
                                   configuration(tasks["tasks"][catalog_model.task]))["performance"]["measurement"]

@@ -1,0 +1,28 @@
+{
+  "operations": [
+    {
+      "command": "run",
+      "title": "Ask about music",
+      "args": "--audio music.wav --prompt \"Which instruments are playing?\"",
+      "note": "Use a mono 16 kHz PCM16 WAV file."
+    }
+  ],
+  "controls": [
+    {
+      "name": "--max-sequence-length",
+      "type": "tokens",
+      "default": "2048",
+      "accepted": "1 through the text checkpoint’s max_position_embeddings.",
+      "source": "families/musicflamingo/model.py#L77-L84",
+      "scope": "Build"
+    },
+    {
+      "name": "--audio",
+      "type": "path",
+      "scope": "Request",
+      "default": "required",
+      "accepted": "16 kHz mono PCM16 WAV recording, up to 20 minutes. The prompt and output share the context window.",
+      "source": "families/musicflamingo/README.md#L7-L15"
+    }
+  ]
+}

@@ -117,7 +117,7 @@ class AmbiguousFamilyError(FamilyResolutionError):
     def __init__(self, matches: tuple[tuple[str, FamilySupport], ...]) -> None:
         self.matches = matches
         names = ", ".join(family for family, _ in matches)
-        super().__init__(f"multiple families support this model: {names}")
+        super().__init__(f"[support_resolution] multiple families support this model: {names}")
 
 
 def _key(value: str) -> str:
@@ -256,7 +256,7 @@ def resolve_family(
     if requested_family is not None:
         if _ID.fullmatch(requested_family) is None:
             raise FamilyResolutionError(
-                "family must be a lowercase identifier containing only letters, digits, "
+                "[support_resolution] family must be a lowercase identifier containing only letters, digits, "
                 "and underscores"
             )
         selected = next(
@@ -264,12 +264,12 @@ def resolve_family(
         )
         if selected is None:
             raise FamilyResolutionError(
-                f"unknown family {requested_family!r}; omit --family to discover compatible families"
+                f"[support_resolution] unknown family {requested_family!r}; omit --family to discover compatible families"
             )
         support = _describe_family(selected, metadata)
         if support is None:
             raise FamilyResolutionError(
-                f"family {requested_family!r} does not support this model; "
+                f"[support_resolution] family {requested_family!r} does not support this model; "
                 "omit --family to discover compatible families"
             )
         return requested_family, support
@@ -282,7 +282,7 @@ def resolve_family(
 
     if not matches:
         identity = metadata.model_type or metadata.pipeline_class or "unknown"
-        raise FamilyResolutionError(f"no family supports model {identity!r}")
+        raise FamilyResolutionError(f"[support_resolution] no family supports model {identity!r}")
     if len(matches) > 1:
         raise AmbiguousFamilyError(tuple(matches))
     return matches[0]

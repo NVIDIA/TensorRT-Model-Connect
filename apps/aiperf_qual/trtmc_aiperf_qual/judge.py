@@ -13,6 +13,7 @@ from .compat import report as normalized_report
 from .noninferiority import t_quantile
 
 METRIC = "trtmc_model_call_time"
+CPU_REFERENCE_TIMING = "native CPU reference and TRTMC GPU timings are reported independently"
 
 
 def light_key(item: Mapping[str, Any]) -> str:
@@ -160,8 +161,16 @@ def work_signature(operation: str, observation: Mapping[str, Any] | None) -> tup
         tokens, text = observation.get("output_tokens"), observation.get("text")
         if tokens is None and text is None:
             return None
+        if text is not None:
+            from . import execution
+
+            norm_text: str | None = str(execution.normalize_sample_id(
+                text if isinstance(text, execution.NormalizedSampleId) else str(text)
+            ))
+        else:
+            norm_text = None
         return (("output_tokens", None if tokens is None else int(tokens)),
-                ("text", None if text is None else str(text)))  # exact: whitespace is generated work too
+                ("text", norm_text))  # exact: whitespace is generated work too
     if operation in MEDIA_OPERATIONS:
         media = observation.get("media_digest") or {}
         geometry = tuple(media.get(key) for key in ("frames", "height", "width"))
@@ -232,6 +241,8 @@ def judge_performance(candidate: Mapping[str, Any], reference: Mapping[str, Any]
                if stats.get("p50_ms") is None]
     if errors:
         return {**result, "notes": [], "light": "error", "reasons": errors}
+    if "cpu" in reference.get("reference_devices", ()):
+        return {**result, "notes": [], "light": "white", "reasons": [CPU_REFERENCE_TIMING]}
     reasons, notes = [], []
     if not_equivalent:  # the native reference times a different workload (configured per model)
         reasons.append(f"not the same workload: {not_equivalent}")

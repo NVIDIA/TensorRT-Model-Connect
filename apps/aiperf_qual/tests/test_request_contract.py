@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from trtmc_aiperf_qual.config import Environment
 from trtmc_aiperf_qual.models import catalog_profiles, resolve_model
@@ -47,6 +48,71 @@ def test_a_control_the_configuration_sets_to_null_is_one_the_model_does_not_take
                        "width": 1024}
 
 
+def _image_edit_entry(name, manifest_path):
+    return SimpleNamespace(
+        name=name,
+        operation="generate_image",
+        model=SimpleNamespace(
+            manifest_path=manifest_path,
+            family="qualification-fixture",
+            task="images_text_to_image_edit",
+            hf_id="example/checkpoint",
+            hf_revision=None,
+            precision="fp32",
+            bundle_name=f"{name}.bundle",
+            build_settings={},
+        ),
+    )
+
+
+def test_image_edit_task_sdk_profile_uses_image_edit_defaults(tmp_path, monkeypatch):
+    from trtmc_aiperf_qual import models
+
+    manifest = tmp_path / "profile.json"
+    manifest.write_text("{}", encoding="utf-8")
+    entry = _image_edit_entry("synthetic-image-edit-fixture", manifest)
+    monkeypatch.setattr(models, "catalog_profiles", lambda _: [entry])
+    monkeypatch.setattr(models, "checkpoint_bytes", lambda *_: None)
+    environment = Environment({"repo": str(tmp_path), "bundle_root": str(tmp_path)})
+    model = resolve_model(entry.name, environment)
+    assert model["operation"] == "generate_image"
+    assert model["reference"]["precision"] == "bf16"
+
+
+def test_swin2sr_and_marigold_resolve_empty_prompt_parity_qualification():
+    from trtmc_aiperf_qual.selection import catalog
+
+    root = Path(__file__).resolve().parents[3]
+    environment = Environment({"repo": str(root), "bundle_root": "/tmp/bundles"})
+    selected = {profile.name: profile for profile in catalog(root)}
+
+    for name, suite_name, size in (
+        ("swin2sr-classical-sr-x2-64-square", "swin2sr-coco-64x64", [64, 64]),
+        ("swin2sr-classical-sr-x2-64-rectangle", "swin2sr-coco-61x53", [61, 53]),
+    ):
+        assert selected[name].excluded is None
+        model = resolve_model(name, environment)
+        assert model["reference"]["adapter"] == "families/swin2sr/reference/adapter.py"
+        assert model["reference"]["precision"] == "fp32"
+        assert model["supplementary"] == []
+        assert [item["suite"] for item in model["absolute"]] == [suite_name]
+        suite = model["absolute"][0]["suite_definition"]
+        assert suite["letterbox"] == {"image": size}
+        assert suite["request"] == {"prompt": ""}
+        assert unstated_defaults({"prompt": "", "image_path": "a.png"}, "generate_image", model["catalog_request"]) == []
+
+    assert selected["marigold-iid-appearance-v1-1"].excluded is None
+    marigold = resolve_model("marigold-iid-appearance-v1-1", environment)
+    assert marigold["reference"]["adapter"] == "families/marigold/reference/adapter.py"
+    assert marigold["reference"]["precision"] == "fp32"
+    assert marigold["supplementary"] == []
+    assert [item["suite"] for item in marigold["absolute"]] == ["marigold-iid-appearance-fixed-latent"]
+    assert unstated_defaults(
+        {"prompt": "", "image_path": "a.png", "initial_latents_path": "z.f32", "num_steps": 4, "output": "albedo"},
+        "generate_image", marigold["catalog_request"],
+    ) == []
+
+
 def test_configured_image_profiles_state_every_control_and_new_ones_are_left_out():
     """An image profile with a configuration of its own states every control the pipeline would otherwise choose.
     A catalog profile without one that leaves a control unstated is left out with the controls it leaves, so a
@@ -63,6 +129,8 @@ def test_configured_image_profiles_state_every_control_and_new_ones_are_left_out
     profiles = [entry.name for entry in catalog_profiles(root) if entry.operation == "generate_image"]
     assert profiles
     for profile in profiles:
+        if selection[profile].source == TASKS_SOURCE:
+            continue
         model = resolve_model(profile, environment)
         try:
             resolved = resolve_profile(profile, manifest_root=root / "families")

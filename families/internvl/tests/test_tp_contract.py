@@ -126,6 +126,55 @@ def test_tokenizer_contract_uses_instruction_end_of_turn(monkeypatch, tmp_path) 
     assert contract["tokenizer_suffix_ids"] == []
 
 
+def test_image_context_accounts_for_framing_and_an_output_token(monkeypatch, tmp_path):
+    import transformers
+
+    task = "images_text_to_text"
+    assert model._sequence_length(task, None, 8192, False) == 4096
+    assert model._sequence_length(task, None, 8192, True) == 384
+    assert model._sequence_length("text_continuation", None, 8192, False) == 256
+    assert model._sequence_length(task, 512, 8192, False) == 512
+    config = SimpleNamespace(raw={"vision_config": {}}, hidden_size=8)
+    vl = model._InternVLModel().get_vl_config(config)
+
+    def encode(text, **_kwargs):
+        if text == "hello":
+            return [42]
+        assert text.count("<IMG_CONTEXT>") == 256
+        return [1, 2, *([vl["image_token_id"]] * 256), 3]
+
+    tokenizer = SimpleNamespace(eos_token_id=151645, encode=encode)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *_a, **_kw: tokenizer)
+    with pytest.raises(ValueError, match="minimum image grid"):
+        model._tokenizer_runtime_contract(tmp_path, image_profile=(vl, 256))
+    with pytest.raises(ValueError, match="framed image"):
+        model._tokenizer_runtime_contract(tmp_path, image_profile=(vl, 259))
+    model._tokenizer_runtime_contract(tmp_path, image_profile=(vl, 260))
+
+
+def test_edge_image_context_includes_system_turn_and_image_delimiters(tmp_path):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from families.internvl.edge_llm.builder import _minimum_visual_input, sequence_limit
+
+    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.add_special_tokens(["<IMG_CONTEXT>"])
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    minimum = _minimum_visual_input(tmp_path, 256)
+    assert 256 < minimum < 384
+    assert _minimum_visual_input(tmp_path, 768) == minimum + 512
+    request = SimpleNamespace(task="images_text_to_text", max_sequence_length=None)
+    assert sequence_limit(request, 8192, True) == 4096
+    assert sequence_limit(request, 8192, False) == 384
+    request.task = "text_continuation"
+    assert sequence_limit(request, 8192, True) == 256
+    request.max_sequence_length = 8
+    assert sequence_limit(request, 8192, True) == 8
+    request.max_sequence_length = 2
+    with pytest.raises(ValueError, match="sequence capacity"):
+        sequence_limit(request, 8192, True)
+
+
 def test_swiglu_weights_are_sharded_for_each_rank() -> None:
     config = SimpleNamespace(
         num_attention_heads=4,
@@ -298,7 +347,7 @@ def test_ordinary_cli_keeps_edge_selection_in_the_family(tmp_path, monkeypatch):
     def select(request, writer, native):
         assert callable(native)
         assert request.family == "internvl"
-        assert request.task == "vision_language_generation"
+        assert request.task == "images_text_to_text"
         seen.append(request)
         writer.set_header(family=request.family, task=request.task, backend=request.backend)
         writer.add_json("edge-test.json", {"family": request.family})
@@ -329,8 +378,18 @@ def test_internvl_does_not_register_unowned_companion_options():
     assert "--companion" not in flags
 
 
-@pytest.mark.parametrize("mode", ["absent", "success", "corrupt", "failure", "cancel", "device_failure", "capacity_failure", "larger_device", "quality_failure", "quality_failure_sm120", "awq_unmapped_qwen2", "awq_unmapped_qwen3", "native_capacity_failure", "native_larger_device", "v12_capacity_failure", "v12_larger_device", "v12_other_context"])
-def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, caplog, mode):
+@pytest.mark.parametrize(
+    ("mode", "modern_release"),
+    [(case, None) for case in (
+        "absent", "success", "corrupt", "failure", "cancel", "device_failure", "capacity_failure",
+        "larger_device", "quality_failure", "quality_failure_sm120", "awq_unmapped_qwen2",
+        "awq_unmapped_qwen3", "native_capacity_failure", "native_larger_device",
+    )] + [
+        (case, release) for release in ("0.12.0", "0.12.1")
+        for case in ("v12_capacity_failure", "v12_larger_device", "v12_other_context", "v12_other_cuda")
+    ],
+)
+def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, caplog, mode, modern_release):
     import json
     from tensorrt_model_connect.build import BuildRequest
     from families.internvl.edge_llm import builder, dispatch
@@ -357,7 +416,7 @@ def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, c
             "num_hidden_layers": 32, "hidden_size": 4096,
         }))
     monkeypatch.setattr(dispatch, "device_memory_bytes", lambda: (
-        40 if mode in {"capacity_failure", "v12_capacity_failure", "v12_other_context"} else 64 if mode == "native_larger_device" else 48
+        40 if mode in {"capacity_failure", "v12_capacity_failure", "v12_other_context", "v12_other_cuda"} else 64 if mode == "native_larger_device" else 48
     ) * 1024 ** 3)
     prefix = tmp_path / "package"
     manifest = prefix / "share/trtmc/edge-llm.json"
@@ -374,14 +433,15 @@ def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, c
     if hasattr(builder, "request_weight_format"):
         monkeypatch.setattr(builder, "request_weight_format", lambda *_: "int4_awq" if mode.startswith(("quality_failure", "awq_unmapped")) else "fp16")
     request = BuildRequest(source, tmp_path / "out", "internvl", "vision_language_generation", "fp16",
-                           max_sequence_length=4096 if mode in {"v12_capacity_failure", "v12_larger_device"} else 384)
+                           max_sequence_length=4096 if modern_release and mode != "v12_other_context" else 384)
     writer = object()
     target = {"os": "linux", "arch": "x86_64", "sm": 80, "tensorrt_version": "11.1.0.106"}
     if mode == "quality_failure_sm120" or mode.startswith("awq_unmapped"):
         target["sm"] = 120
-    if mode.startswith("v12_"):
-        target.update(tensorrt_version="11.4.0.106", cuda_version="13.4")
-        monkeypatch.setattr(builder, "selected_release", lambda: "0.12.0")
+    if modern_release:
+        cuda = {"0.12.0": "13.4", "0.12.1": "13.3"}[modern_release]
+        target.update(tensorrt_version="11.4.0.106", cuda_version="13.2" if mode == "v12_other_cuda" else cuda)
+        monkeypatch.setattr(builder, "selected_release", lambda: modern_release)
     target_calls = []
 
     def local_target():
@@ -422,7 +482,7 @@ def test_edge_optional_package_and_output_local_staging(tmp_path, monkeypatch, c
         "absent", "corrupt", "failure", "device_failure", "native_larger_device",
         "capacity_failure", "v12_capacity_failure", "native_capacity_failure", "awq_unmapped_qwen2", "awq_unmapped_qwen3",
     } else [])
-    assert len(publications) == (1 if mode in {"success", "larger_device", "quality_failure", "quality_failure_sm120", "v12_larger_device", "v12_other_context"} else 0)
+    assert len(publications) == (1 if mode in {"success", "larger_device", "quality_failure", "quality_failure_sm120", "v12_larger_device", "v12_other_context", "v12_other_cuda"} else 0)
     assert len(target_calls) == (0 if mode in {
         "absent", "native_capacity_failure", "native_larger_device",
     } else 1)
@@ -471,7 +531,7 @@ def test_declared_build_matches_legacy_request(tmp_path, monkeypatch, options):
     with pytest.raises(ValueError, match="unknown"):
         coerce_request(SimpleNamespace(**vars(captured[1]), unexpected_option=True))
     assert captured[0].family == "internvl"
-    assert captured[0].task == "vision_language_generation"
+    assert captured[0].task == "images_text_to_text"
     assert captured[0].precision == ("fp16" if options else "fp32")
     assert not output.exists()
     from families.internvl.edge_llm.builder import int4_plugin_version, UnavailableEdgeConfiguration

@@ -380,6 +380,7 @@ def _assert_agreement(measured: dict, thresholds: dict) -> None:
     # scores by at least 0.0126 px and 3.5e-4 (a tanh GELU; position row 0 not added), 5 px (no DARK step; a box
     # padding of 1.0) or 15 px (corner-aligned upsampling); a layer-norm epsilon of 1e-6 stays within both bounds.
     # Two empty keypoint sets would agree perfectly: the fixture's person must be located.
+    print(f"{FAMILY} agreement: {measured}")
     assert measured["reference_keypoints"] >= 1, measured
     assert measured["located_keypoints"] == measured["reference_keypoints"], measured
     assert measured["max_keypoint_error_px"] <= float(thresholds["max_keypoint_error_px"]), measured
@@ -548,6 +549,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                 family=FAMILY,
                 task=manifest["task"],
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 tensor_parallel_size=int(manifest["tensor_parallel_size"]),
             )
         )
@@ -789,7 +791,10 @@ def test_an_explicit_selection_of_this_family_that_matches_no_case_is_an_error(
     assert _parametrized(
         {"--e2e-model": [f"another-family,{FAMILY}"], "--e2e-testcase": [case]}
     ) == [case]
-    assert _parametrized({"--e2e-models-file": str(models_file)}) == list(CASES)
+    # The models file names one manifest: only that manifest's cases are selected.
+    assert _parametrized({"--e2e-models-file": str(models_file)}) == [
+        name for name in CASES if CASES[name][0]["name"] == CASES[case][0]["name"]
+    ]
     for options in (
         {"--e2e-model": [FAMILY], "--e2e-testcase": ["no-such-case"]},
         {"--e2e-models-file": str(models_file), "--e2e-testcase": ["another-case"]},

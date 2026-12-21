@@ -13,7 +13,7 @@ def test_the_three_tasks_are_offered():
     assert support.tasks == ("image_to_embedding", "text_to_embedding",
                              "text_image_to_relevance")
     assert support.default_task == "text_image_to_relevance"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_architecture_also_resolves():

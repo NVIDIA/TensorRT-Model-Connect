@@ -74,3 +74,15 @@ repository has no `tokenizer_config.json`, and transformers then builds a
 `BertTokenizer` with `do_lower_case=False` that ignores the file's lowercasing
 normaliser ("The" becomes `[UNK]`). The tests take reference ids from
 `tokenizer.json` through the `tokenizers` library.
+
+## Quantization
+
+FP8 and NVFP4 are not used, and no quantized engine was built or measured on
+GPU for this family. The FP8 recipes in this repository run on an fp16 graph,
+and this checkpoint cannot run in fp16 or bf16 (see Graph above). The model is
+small: about 25M parameters (24 layers with a 128-wide bottleneck), about
+100 MB in fp32, which read in about 0.013 ms at about 8 TB/s, so at batch 1 and
+the manifest sequence of 512 tokens the engine is not bound by weight reads.
+The closest measured precedent is `bert`: FP8 for bert-base was 1.04x to 1.07x
+faster than fp16 at batch 1, seq 512 (TensorRT 11.4), and NVFP4 was not tried
+there because BERT at batch 1 is not bound by weight reads.

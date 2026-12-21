@@ -11,4 +11,5 @@ describe = family_support(
     architectures=("OwlViTForObjectDetection",),
     tasks=("image_text_to_boxes",),
     default_task="image_text_to_boxes",
+    default_precision="fp16",
 )

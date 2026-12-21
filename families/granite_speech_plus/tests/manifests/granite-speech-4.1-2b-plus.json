@@ -1,0 +1,24 @@
+{
+  "name": "granite-speech-4.1-2b-plus",
+  "hf_id": "ibm-granite/granite-speech-4.1-2b-plus",
+  "hf_revision": "e69efe37f97b6283c61f5a8dadda2b3eb67765d6",
+  "family": "granite_speech_plus",
+  "task": "speech_transcription",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "max_sequence_length": 256,
+  "bundle": "granite-speech-4.1-2b-plus.bundle",
+  "testcases": [
+    {
+      "name": "granite-speech-4.1-2b-plus-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "sample_rate": 16000,
+      "num_samples": 66560,
+      "test_input_audio": "data/speech_16k_mono.wav",
+      "max_new_tokens": 64,
+      "frontend_atol": 5e-05
+    }
+  ]
+}

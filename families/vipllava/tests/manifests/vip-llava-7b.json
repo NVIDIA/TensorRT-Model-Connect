@@ -1,0 +1,16 @@
+{
+  "name": "vip-llava-7b-image-features",
+  "hf_id": "llava-hf/vip-llava-7b-hf",
+  "hf_revision": "d060fe36b7e550f6884342432561ea6afaea8482",
+  "family": "vipllava",
+  "task": "image_to_spatial_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "vip-llava-7b-image-features.bundle",
+  "testcases": [
+    {
+      "name": "vip-llava-7b-image-features",
+      "premerge": true
+    }
+  ]
+}

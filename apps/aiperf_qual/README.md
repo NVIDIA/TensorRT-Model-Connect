@@ -18,7 +18,7 @@ Accuracy and performance qualification of every ready catalog model against its 
 |---|---|---|
 | Execution | One workload recorder, with native and TRTMC servers running separately and speaking the same `/v1/tasks/{operation}` protocol: TRTMC (`trtmc-perf-serve --backend trtmc`, later `trtmc-server`) and the native reference (`--backend reference`: the generic adapter of the operation, or a family's own pipeline, `families/<family>/reference/adapter.py`). AIPerf sends every request. | No (adapters: per family) |
 | Task | `config/tasks.yaml`: per catalog Task, its benchmarks (`absolute`) and checks (`supplementary`), and Perf settings. | No |
-| Model | Derived from the catalog entry and its Task; `config/models/<profile>.yaml` holds the profile's own settings (reference, benchmarks, requests, candidate build). The families hold no AIPerf settings. | Per profile |
+| Model | Derived from the catalog entry and its Task; `config/models/<profile>.yaml` holds the profile's own settings (reference, benchmarks, requests, candidate build). A supplementary check may reference a family-owned accuracy contract. | Per profile |
 
 `trtmc-aiperf-qual plan` prints the derived configuration of every model; `trtmc-aiperf-qual matrix`
 writes the execution matrix (native path, environment, workloads, checks, and whether each profile is
@@ -33,6 +33,20 @@ its official native model, using the unchanged family E2E IoU threshold of 0.90 
 This is conversion parity, not ADE20K semantic-segmentation accuracy. Acc and task-call P50 use the
 same requests. Remote-code module caches default to `hf-modules` beside the configured Hub cache;
 an explicit `HF_MODULES_CACHE` takes precedence.
+
+A `supplementary` entry can name one model-owned check with
+`{family_contract: reference/accuracy.json}`. The JSON file lives inside the
+owning family. The resolved manifest must be in that family's
+`tests/manifests` directory. The file contains a single supplementary check mapping,
+including its `check` name. The qualifier reads it as data when resolving the
+profile.
+
+Set `performance.family_contract` to a family-relative JSON path such as
+`reference/output.json` to select a family-owned output check. The file contains
+exactly `output_grader` and `output_grader_params`. Use an empty object for a
+grader without parameters. The two fields replace the Task defaults together.
+A profile cannot combine this reference with inline grading settings. The
+application profile still selects the workload and measurement settings.
 
 ### Accuracy
 
@@ -181,12 +195,20 @@ fixed-workload reports keep their original statistics. Timing and generation pha
 
 The native model runs under `torch.compile` with PyTorch's defaults (`reference.mode: compile` in
 `config/tasks.yaml`); family pipelines compile their main network through `host.maybe_compile`. One run
-supplies both its quality answers and its task-call timings, so Acc and Perf share one native mode. A
-compile run that fails (an error, a function recompiling past Dynamo's limit, or no compiled graph running)
-stops serving and runs again in eager mode in its place; the failed attempt's evidence is superseded, never
-mixed in. Reports name the mode that answered (`reference_mode`, each Acc entry's native `mode`, the AIPerf
-tables' `Native mode`) and keep why compile was replaced (`compile_fallback`). A profile whose native model
-cannot compile sets `reference.mode: eager`. The order check and the opt-in service sweeps time eager.
+supplies both its quality answers and its task-call timings, so Acc and Perf share one native mode. Before
+the full benchmark starts, every `compile` attempt (including `quality_only` workloads) runs a bounded
+two-sample compile probe (preferring distinct inputs and replaying when only one safe input exists,
+recording timing and `compiled_graphs`/`graph_breaks` to `compile-probe.json`)
+and runs AIPerf with a fail-fast health/error monitor. Default budgets are `compile_probe_timeout_s: 600`
+(total probe selection + execution budget shared across the two compile probes) and `compile_request_timeout_s: 300`
+(per-request timeout for AIPerf and settling requests during compiled runs); both can be configured in the environment or overridden per model in `reference` (model
+`reference` takes precedence over environment, both must be positive finite seconds, and both are capped by
+the profile's `deadlines.<profile>` budget). A compile run that fails (an error, a probe or request
+timeout, a function recompiling past Dynamo's limit, or no compiled graph running) stops its server and
+client process trees and runs again in eager mode in its place; the failed attempt's evidence is superseded,
+never mixed in. Reports name the mode that answered (`reference_mode`, each Acc entry's native `mode`, the
+AIPerf tables' `Native mode`) and keep why compile was replaced (`compile_fallback`). A profile whose native
+model cannot compile sets `reference.mode: eager`. The order check and the opt-in service sweeps time eager.
 
 Configuration now uses a flat `performance` policy and opt-in `service_metrics`; reports use `performance`
 and `service_metrics` under schema `trtmc.qualification/v2`. Earlier tiered configurations and reports
@@ -266,6 +288,18 @@ trtmc-aiperf-qual doctor --environment config/environments/<machine>.yaml       
 Diffusers for the generic `timm/` classifier and image-generation references. `doctor` reports a serving package
 that the serving interpreter cannot import (missing, or failing on a missing or mismatched dependency), and
 `run-all` does not start until all of them import.
+
+Rerun `setup.sh` when qualification requirements change. The AIPerf environment
+includes `rouge-score` for the LongT5 summarization workload.
+
+The WMT19 translation suite reads the processed files in the SacreBLEU cache.
+Set `SACREBLEU` to a persistent cache path and populate it while network access
+is available. Reuse that path when running qualification offline.
+
+```bash
+export SACREBLEU=/path/to/sacrebleu-cache
+/path/to/aiperf-venv/bin/python -m sacrebleu -t wmt19 -l en-de --echo src ref >/dev/null
+```
 
 ## Commands
 
@@ -381,9 +415,13 @@ batch advances (all default to `retain`):
 
 | key | values | effect |
 |---|---|---|
-| `bundle` | `retain`, `delete_on_pass`, `delete_unless_error`, `delete_built_unless_error` | delete `bundle_root/<name>/` after the model's run (`delete_built_unless_error`: only a bundle the run built itself); an `error` verdict always keeps it for the rerun |
+| `bundle` | `retain`, `delete_on_pass`, `delete_unless_error`, `delete_built_unless_error` | delete `bundle_root/<name>/` after the model's run (`delete_built_unless_error`: only a bundle the run built itself); `error`, `build-failed`, and `smoke-fail` verdicts keep the bundle unless bounded by `failed_bundle_*` limits |
 | `temporary_files` | `retain`, `delete_on_pass`, `delete_unless_error` | after scoring and server shutdown, remove generated request `scratch/` directories (images, videos, audio, arrays, uploaded inputs and initial noise); keep raw exports, scores, timings and logs |
-| `hf_cache` | `retain`, `delete_unused` | `run-all` deletes a checkpoint repository from `hf_hub_cache` once no remaining profile of the batch uses it |
+| `hf_cache` | `retain`, `delete_unused` | `run-all` deletes a checkpoint repository from `hf_hub_cache` once no remaining profile of the batch (and no unresolved failure entry) uses it |
+| `failed_bundle_budget_bytes` | non-negative integer | optional byte cap on retained failed bundles; evicts heavy binaries (`.bundle`, `.engine`, `.plan`, `.safetensors`, etc.) oldest-first while preserving small diagnostic logs/JSON |
+| `failed_bundle_ttl_seconds` | non-negative number | optional TTL (seconds since failure) after which heavy binaries in failed bundles are evicted |
+| `failed_hf_budget_bytes` | non-negative integer | optional byte cap on failed HF checkpoints (requires `hf_cache: delete_unused`); evicts oldest failed repos first while preserving active repos, `datasets--*`, and repos referenced by live symlinks under `reference_env_root`/`bundle_root` |
+| `failed_hf_ttl_seconds` | non-negative number | optional TTL (seconds since failure) after which failed HF checkpoints become eligible for eviction under `hf_cache: delete_unused` |
 
 `delete_on_pass` also accepts a benchmark result with passing Acc and complete Perf (`measured`).
 Partial timings and failed Acc keep their bundles under that policy.
@@ -393,9 +431,28 @@ statistics are excluded when a fallback succeeds.
 Use a cache and bundle root dedicated to this campaign when enabling deletion: `delete_unused`
 means unused by the selected batch, not by unrelated processes or campaigns sharing that cache.
 HF cache deletion removes raw checkpoint weights, so it is opt-in; the default keeps them.
-Even with `delete_unused`, a checkpoint needed by any profile with a framework/build error is kept.
-Build and framework errors keep bundles and temporary files. `retention.json` records the policies,
-removed paths and recovered bytes; checkpoint deletion is also recorded in `campaign.jsonl`.
+By default, even with `delete_unused`, a checkpoint needed by any profile with a framework/build error is kept.
+When non-`retain` policies or `failed_*` bounds are configured, persistent ledgers
+(`.trtmc-failed-bundles.json` under `bundle_root` and `.trtmc-failed-checkpoints.json` under `hf_hub_cache`)
+track failed artifact identities and failure timestamps across resumes and campaign fragments, reconcile
+them when profiles later pass or replace bundles, and defer deletion whenever live symlinks under
+`reference_env_root`/`bundle_root` reference a checkpoint or cannot be fully scanned.
+Build and framework errors keep bundles and temporary files unless `failed_bundle_*` bounds evict heavy
+binaries. `retention.json` records the policies, removed paths and recovered bytes; checkpoint deletion
+and bounded failure evictions are also recorded in `campaign.jsonl`.
+
+### Pre-flight validation and build-phase diagnostics
+
+Run `trtmc-aiperf-qual preflight --environment <env.yaml> [--profile <name> ...] [--prepare-env] [--online] [--skip-datasets]`
+before a campaign to validate each profile's required family C++ runtime DSO under `runtime_root`,
+reference environment compatibility (`AutoConfig`, tokenizer/processor, chat templates, `timm`, and family
+`adapter.py`/`inputs.py` inside the model's actual reference Python interpreter), and filtered `absolute`
+dataset plans (catching zero-sample sequence truncation and dataset schema errors). Excluded profiles are
+emitted explicitly with `status: "excluded"`.
+
+Build and startup failures in `build.json`, `campaign.jsonl`, and HTML reports are classified into eight
+diagnostic phases: `asset_fetch`, `ref_env_install`, `reference_prepare`, `family_dso_build`,
+`support_resolution`, `engine_build`, `bundle_inspect`, and `worker_load`.
 
 For disk-constrained runs that keep raw weights:
 

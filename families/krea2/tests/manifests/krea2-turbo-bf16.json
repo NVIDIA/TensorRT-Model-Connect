@@ -1,0 +1,24 @@
+{
+  "name": "krea2-turbo-bf16",
+  "family": "krea2",
+  "hf_id": "unsloth/Krea-2-Turbo",
+  "hf_revision": "2489d0f4cb200616c0b5410f96f64d8fdc611b06",
+  "bundle": "krea2-turbo-bf16.bundle",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "testcases": [
+    {
+      "name": "krea2-turbo-bf16-1024",
+      "premerge": true,
+      "prompt": "A red fox sitting in fresh snow, golden hour, photorealistic",
+      "height": 1024,
+      "width": 1024,
+      "seed": 9125,
+      "num_steps": 8,
+      "minimum_psnr_db": 26,
+      "maximum_mean_absolute_error": 0.025
+    }
+  ]
+}

@@ -8,5 +8,5 @@ describe = family_support(
     model_types=("clap",),
     tasks=("text_to_embedding",),
     default_task="text_to_embedding",
-    default_precision="fp32",
+    default_precision="fp16",
 )

@@ -27,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -58,6 +59,22 @@ int32_t output_width(const ITrtModule& module, const char* name) {
 
 bool speech_is_sampling_enabled(const SpeechConfig& config) {
     return config.depth_temperature > 0.0F && config.depth_top_k > 0;
+}
+
+const internal::ConfigField kSpeechResponseFields[] = {
+    {"max_new_tokens", internal::ConfigKind::I64, internal::ConfigValue{std::int64_t{128}},
+     "Maximum generated audio frames"},
+    {"tail_frames", internal::ConfigKind::I64, internal::ConfigValue{std::int64_t{0}},
+     "Input tail frames appended before generation"},
+};
+
+std::int32_t speech_config_integer(internal::ConfigView supplied, std::string_view name) {
+    const auto value = *internal::config_get<std::int64_t>(supplied, kSpeechResponseFields, name);
+    if (value < std::numeric_limits<std::int32_t>::min() ||
+        value > std::numeric_limits<std::int32_t>::max())
+        throw internal::ConfigError("PersonaPlex config integer is out of range: " +
+                                    std::string(name));
+    return static_cast<std::int32_t>(value);
 }
 
 } // namespace
@@ -123,6 +140,40 @@ SpeechPipeline::SpeechPipeline(std::unique_ptr<ITrtModule> mimi_encoder,
 }
 
 SpeechPipeline::~SpeechPipeline() = default;
+
+std::vector<internal::TaskInstance> SpeechPipeline::task_bindings() {
+    return {internal::bind<internal::ISpeechToSpeechResponse>(*this, kSpeechResponseFields)};
+}
+
+internal::AudioResult SpeechPipeline::run(const internal::SpeechToSpeechResponseRequest& request,
+                                          internal::ConfigView supplied) {
+    internal::validate_config(kSpeechResponseFields, supplied);
+    if (request.audio.channels != 1 || request.audio.samples.empty() ||
+        request.audio.samples.size() >
+            static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+        throw internal::ConfigError(
+            "PersonaPlex requires nonempty mono audio within the runtime limit");
+    const auto sample_rate =
+        request.audio.sample_rate.value_or(static_cast<std::uint32_t>(config_.sample_rate));
+    if (sample_rate == 0 ||
+        sample_rate > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))
+        throw internal::ConfigError("PersonaPlex input sample rate is out of range");
+
+    SpeechToSpeechConfig config;
+    config.max_new_tokens = speech_config_integer(supplied, "max_new_tokens");
+    config.tail_frames = speech_config_integer(supplied, "tail_frames");
+    if (!speech_tail_frames_valid_for_mode(config_.listen_before_answer, config.tail_frames))
+        throw internal::ConfigError(
+            "PersonaPlex listen-before-answer requires tail_frames greater than zero");
+    auto generated =
+        speak(request.audio.samples.data(), static_cast<std::int32_t>(request.audio.samples.size()),
+              config, static_cast<std::int32_t>(sample_rate));
+    internal::AudioResult result;
+    result.samples = std::move(generated.samples);
+    result.sample_rate = static_cast<std::uint32_t>(generated.sample_rate);
+    result.channels = 1;
+    return result;
+}
 
 // ---------------------------------------------------------------------------
 // Mimi Encoder: audio waveform -> codec tokens
@@ -877,6 +928,8 @@ AudioResult SpeechPipeline::speak(const float* audio_in, int32_t num_samples,
     result.sample_rate = config_.sample_rate;
 
     const int32_t max_output_frames = cfg.max_new_tokens > 0 ? cfg.max_new_tokens : 375;
+    if (cfg.tail_frames < 0 || cfg.tail_frames > max_output_frames)
+        throw internal::ConfigError("PersonaPlex tail_frames must fit the output frame budget");
 
     // Resample if the input sample rate differs from the model's expected rate.
     const float* samples_ptr = audio_in;
@@ -885,6 +938,15 @@ AudioResult SpeechPipeline::speak(const float* audio_in, int32_t num_samples,
     const int32_t target_rate = config_.sample_rate;
 
     if (input_sample_rate > 0 && target_rate > 0 && input_sample_rate != target_rate) {
+        if (!mimi_encoder_ || !mimi_encoder_->ok())
+            throw internal::ConfigError("PersonaPlex Mimi encoder is unavailable for resampling");
+        const auto shapes = query_mimi_encoder_shapes(*mimi_encoder_);
+        const auto resample_plan =
+            build_mimi_resample_plan(num_samples, input_sample_rate, target_rate,
+                                     shapes.engine_input_samples, config_.mimi_max_frames);
+        if (!resample_plan.input_fits)
+            throw internal::ConfigError(
+                "PersonaPlex resampled input exceeds Mimi encoder preprocessing capacity");
         std::cerr << "[speech] Resampling audio from " << input_sample_rate << " Hz to "
                   << target_rate << " Hz" << std::endl;
         resampled_buf = resample_linear(audio_in, num_samples, input_sample_rate, target_rate);
@@ -895,18 +957,22 @@ AudioResult SpeechPipeline::speak(const float* audio_in, int32_t num_samples,
 
     std::vector<float> reply_window;
     if (config_.system_prompt_offset > 0 && cfg.tail_frames != 0) {
-        if (cfg.tail_frames < 0 || cfg.tail_frames > max_output_frames)
-            throw std::invalid_argument("tail_frames must fit the output frame budget");
         const auto frame_size =
             static_cast<int32_t>(std::lround(config_.sample_rate / config_.frame_rate));
-        const int64_t padded = static_cast<int64_t>(samples_count) +
-                               static_cast<int64_t>(cfg.tail_frames) * frame_size;
-        if (padded > std::numeric_limits<int32_t>::max())
-            throw std::invalid_argument("PersonaPlex reply window is too large");
+        if (!mimi_encoder_ || !mimi_encoder_->ok())
+            throw std::invalid_argument(
+                "PersonaPlex Mimi encoder is unavailable for reply padding");
+        const auto shapes = query_mimi_encoder_shapes(*mimi_encoder_);
+        const auto plan =
+            build_mimi_reply_window_plan(samples_count, cfg.tail_frames, frame_size,
+                                         shapes.engine_input_samples, config_.mimi_max_frames);
+        if (!plan.input_fits)
+            throw std::invalid_argument(
+                "PersonaPlex reply window exceeds Mimi encoder preprocessing capacity");
         reply_window.assign(samples_ptr, samples_ptr + samples_count);
-        reply_window.resize(static_cast<std::size_t>(padded), 0.0F);
+        reply_window.resize(static_cast<std::size_t>(plan.padded_samples), 0.0F);
         samples_ptr = reply_window.data();
-        samples_count = static_cast<int32_t>(padded);
+        samples_count = plan.padded_samples;
     }
 
     std::cerr << "[speech] Starting pipeline with " << samples_count << " input samples"
@@ -986,6 +1052,25 @@ AudioResult SpeechPipeline::speak(const float* audio_in, int32_t num_samples,
             std::to_string(capacity) +
             "; rebuild the bundle with a larger --max-sequence-length or shorten the audio");
     }
+    SpeechGenerationSettings settings =
+        make_speech_generation_settings(config_, hidden, encoder_shape);
+    if (config_.listen_before_answer) {
+        settings.listen_frames = std::max(0, num_frames - cfg.tail_frames);
+        if (!speech_listen_response_fits_plan(plan, true, settings.listen_frames,
+                                              config_.system_prompt_offset, delay_state.max_delay))
+            throw internal::ConfigError(
+                "PersonaPlex listen-before-answer output budget ends before the response starts; "
+                "increase max_new_tokens or tail_frames");
+    }
+    if (const int32_t capacity = temporal_state_->max_length(); capacity >= 0) {
+        const int64_t available_steps =
+            static_cast<int64_t>(capacity) - temporal_state_->position();
+        if (!speech_output_plan_fits_temporal_capacity(plan, available_steps,
+                                                       config_.system_prompt_offset == 0))
+            throw internal::ConfigError(
+                "PersonaPlex output plan exceeds the remaining temporal context; reduce "
+                "max_new_tokens or rebuild the bundle with a larger --max-sequence-length");
+    }
     const int32_t mimi_cb = config_.mimi_decode_codebooks;
     std::vector<int32_t> output_codes;
     output_codes.reserve(static_cast<std::size_t>(mimi_cb) * plan.output_frames);
@@ -995,11 +1080,6 @@ AudioResult SpeechPipeline::speak(const float* audio_in, int32_t num_samples,
               << " total iterations (max_delay=" << delay_state.max_delay
               << ", input_effective=" << plan.effective_frames
               << ", tail_frames=" << plan.extra_tail << ")" << std::endl;
-
-    SpeechGenerationSettings settings =
-        make_speech_generation_settings(config_, hidden, encoder_shape);
-    if (config_.listen_before_answer)
-        settings.listen_frames = std::max(0, num_frames - cfg.tail_frames);
 
     int32_t frames_collected = 0;
     speak_run_generation_loop(settings, plan, delay_state, codec_tokens, output_codes,

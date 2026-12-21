@@ -10,6 +10,7 @@ import pytest
 from tensorrt_model_connect import BuildRequest
 from tensorrt_model_connect.bundle_writer import BundleWriter
 
+from families.musicgen import model
 from families.musicgen.model import build, relative_buckets, write_tokenizer
 from families.musicgen.tests.inputs import checkpoint_dir, tokenizer_binary
 
@@ -17,7 +18,7 @@ from families.musicgen.tests.inputs import checkpoint_dir, tokenizer_binary
 @pytest.mark.parametrize(
     "options",
     [
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"tensor_parallel_size": 2},
         {"context_parallel_size": 2},
         {"dynamic_kv_cache": True},
@@ -46,6 +47,74 @@ def test_unsupported_build_options_fail_before_weights(options):
         build(BuildRequest(**kwargs), None)
 
 
+@pytest.mark.parametrize("precision", ["fp32", "fp16"])
+def test_decoder_matmul_types(precision, monkeypatch):
+    import numpy as np
+    import tensorrt as trt
+    from families.musicgen.graph import Graph
+
+    layers, hidden, ffn = 48, 8, 16
+    config = {
+        "decoder": {
+            "hidden_size": hidden,
+            "num_attention_heads": 2,
+            "num_codebooks": 4,
+            "num_hidden_layers": layers,
+        }
+    }
+    rng = np.random.default_rng(0)
+    root = "decoder.model.decoder"
+    state = {
+        f"{root}.embed_tokens.{i}.weight": rng.standard_normal((2049, hidden)) for i in range(4)
+    }
+    state.update(
+        {f"decoder.lm_heads.{i}.weight": rng.standard_normal((2048, hidden)) for i in range(4)}
+    )
+    for name in ("layer_norm",) + tuple(
+        f"layers.{i}.{norm}"
+        for i in range(layers)
+        for norm in ("self_attn_layer_norm", "encoder_attn_layer_norm", "final_layer_norm")
+    ):
+        state[f"{root}.{name}.weight"] = np.ones(hidden)
+        state[f"{root}.{name}.bias"] = np.zeros(hidden)
+    for i in range(layers):
+        for attention in ("self_attn", "encoder_attn"):
+            for key in ("q", "k", "v", "out"):
+                state[f"{root}.layers.{i}.{attention}.{key}_proj.weight"] = rng.standard_normal(
+                    (hidden, hidden)
+                )
+        state[f"{root}.layers.{i}.fc1.weight"] = rng.standard_normal((ffn, hidden))
+        state[f"{root}.layers.{i}.fc2.weight"] = rng.standard_normal((hidden, ffn))
+    seen = {}
+
+    def finish(self, output, name):
+        seen["tf32"] = self.tf32
+        seen["types"] = [
+            self.net.get_layer(index).get_input(0).dtype
+            for index in range(self.net.num_layers)
+            if self.net.get_layer(index).type == trt.LayerType.MATRIX_MULTIPLY
+        ]
+        seen["output"] = output.dtype
+        return b""
+
+    monkeypatch.setattr(Graph, "finish", finish)
+    model.build_decoder(state, config, 11, False, precision=precision)
+    # Per layer: 8 projections, 2 MLP matmuls, 2 attention matmuls in each of 2 attentions.
+    per_layer = 14
+    fp32 = seen["types"].count(trt.float32)
+    fp16 = seen["types"].count(trt.float16)
+    assert seen["output"] == trt.float32
+    if precision == "fp32":
+        assert (fp32, fp16, seen["tf32"]) == (layers * per_layer + 4, 0, False)
+    else:
+        kept = len(model.TF32_LAYERS)
+        assert (fp32, fp16, seen["tf32"]) == (
+            kept * per_layer,
+            (layers - kept) * per_layer + 4,
+            True,
+        )
+
+
 def test_relative_position_buckets_match_official_t5():
     import torch
     from transformers.models.t5.modeling_t5 import T5Attention
@@ -55,10 +124,11 @@ def test_relative_position_buckets_match_official_t5():
     assert (relative_buckets(64) == expected.numpy()).all()
 
 
-def test_manifest_revision_and_duration_are_explicit():
-    manifest = json.loads(
-        (Path(__file__).parent / "manifests/musicgen-medium-fp32.json").read_text()
-    )
+@pytest.mark.parametrize("precision", ["fp32", "fp16"])
+def test_manifest_revision_and_duration_are_explicit(precision):
+    path = Path(__file__).parent / f"manifests/musicgen-medium-{precision}.json"
+    manifest = json.loads(path.read_text())
+    assert manifest["precision"] == precision
     assert len(manifest["hf_revision"]) == 40
     assert (manifest["max_sequence_length"] - 4) * 640 == 32000
 

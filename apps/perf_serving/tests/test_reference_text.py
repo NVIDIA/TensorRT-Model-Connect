@@ -197,3 +197,38 @@ def test_all_tokens_never_reports_a_pooled_output_as_token_features(tmp_path):
     encoder.forward_kwargs, encoder.max_length = {}, None
     with pytest.raises(BackendError, match="no hidden states"):
         encoder.invoke({"prompt": "a b"}, tmp_path / "out")
+
+
+def test_manual_source_language_token_id_respects_embedding_bound(tmp_path):
+    from types import SimpleNamespace
+
+    from trtmc_perf_serving.backends.reference.common import ReferenceSpec
+    from trtmc_perf_serving.backends.reference.text import TextGeneration
+
+    class FakeTokenizer:
+        unk_token_id = 3
+
+        def convert_ids_to_tokens(self, _id):
+            return "<lang>"
+
+    gen = TextGeneration.__new__(TextGeneration)
+    gen.spec = ReferenceSpec(operation="generate", model="encdec", device="cpu")
+    gen.tokenizer = FakeTokenizer()
+    gen.processor = None
+    gen.config = SimpleNamespace(is_encoder_decoder=True, vocab_size=32)
+    gen.encoder_decoder = True
+    gen.model = SimpleNamespace(get_input_embeddings=lambda: SimpleNamespace(weight=SimpleNamespace(shape=(32, 4))))
+    gen.vocab_size = 32
+    gen.max_length = 16
+    gen.static_cache = False
+    with pytest.raises(BackendError, match="out of range"):
+        gen.invoke(
+            {
+                "token_ids": [1, 2, 3],
+                "source_language": "en",
+                "source_language_token_id": 99,
+                "source_language_placement": "replace-final-unk",
+                "max_new_tokens": 1,
+            },
+            tmp_path / "out",
+        )

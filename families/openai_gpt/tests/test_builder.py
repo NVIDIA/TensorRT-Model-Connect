@@ -276,8 +276,8 @@ def _request(model_dir: Path, **changes) -> BuildRequest:
     [
         {"task": "text_generation"},
         {"backend": "trt_rtx"},
-        {"precision": "fp16"},
         {"precision": "bf16"},
+        {"precision": "int8"},
         {"quantization": "fp8"},
         {"image_height": 224},
         {"image_width": 224},

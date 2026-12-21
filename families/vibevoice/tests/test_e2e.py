@@ -37,6 +37,10 @@ MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
 ASR_REPOSITORY = "openai/whisper-large-v3-turbo"
 TOKENIZER_REPOSITORY = "Qwen/Qwen2.5-1.5B"
+# GB300 calibration: the two prompts were 95 and 163 Hz. Across six turns
+# (native, BF16 and FP32), the correct prompt was closer by at least 47 Hz;
+# swapping the inputs made the wrong prompt closer by 68 Hz on all six turns.
+DIALOGUE_MIN_PROMPT_PITCH_GAP_HZ = 50.0
 DEFAULT_THRESHOLDS = {
     # float32: the early frames follow the reference to float32 rounding. The
     # autoregressive sampler amplifies the remaining 1e-7 differences, so the
@@ -54,14 +58,17 @@ DEFAULT_THRESHOLDS = {
     # Length: the official bfloat16 length moves with the GPU's rounding as well
     # (dialogue: 52 and 43 frames on two GPU models, against 58 in float32; all
     # say the whole script), so the native length is compared with the span of
-    # the official bfloat16 and float32 lengths. Measured on 7 healthy runs on
-    # two GPU models: at most 1.07 (dialogue 61 against [43, 58]: 1.05, where
-    # native against official bfloat16 alone gives 1.42); a synthesis cut to half
-    # its length: 1.43.
+    # the official bfloat16 and float32 lengths. Measured on 18 healthy GB300
+    # single-speaker builds against [45, 47]: 45-59 frames (ratio up to 1.2553,
+    # all zero word errors and clean EOS); across 10 seeds on the same prompt,
+    # official bfloat16 vs float32 reaches 1.2885 (52 vs 67). Defective
+    # controls: late burst 1.3226 (41 vs [31, 31]), half-cut dialogue 1.4333,
+    # dropped second sentence 1.4516 (31 frames), half-cut single 1.8750 (24
+    # frames), broken guidance 5.6250 (8 frames).
     "bf16_prefix_frames": 4,
     "bf16_min_prefix_snr_db": 20.0,
     "bf16_max_drift_excess_db": 6.0,
-    "bf16_max_frame_count_ratio": 1.25,
+    "bf16_max_frame_count_ratio": 1.30,
     "max_asr_edit_distance": 0.2,
     "min_rms": 0.005,
 }
@@ -432,9 +439,8 @@ def _edit_distance(actual: str, expected: str) -> float:
     return previous[-1] / max(len(expected), 1)
 
 
-def _transcribe(audio: np.ndarray, manifest: dict) -> str:
+def _whisper(manifest: dict):
     import torch
-    from scipy.signal import resample_poly
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
     model_dir = _dependency(manifest, ASR_REPOSITORY)
@@ -446,6 +452,14 @@ def _transcribe(audio: np.ndarray, manifest: dict) -> str:
         .to("cuda")
         .eval()
     )
+    return model, processor
+
+
+def _transcribe(audio: np.ndarray, manifest: dict) -> str:
+    import torch
+    from scipy.signal import resample_poly
+
+    model, processor = _whisper(manifest)
     try:
         resampled = resample_poly(audio, 2, 3).astype(np.float32)  # 24 kHz -> 16 kHz for Whisper
         features = processor(
@@ -465,6 +479,171 @@ def _transcribe(audio: np.ndarray, manifest: dict) -> str:
     finally:
         del model
         torch.cuda.empty_cache()
+
+
+def _transcribe_words(audios: list[np.ndarray], manifest: dict) -> list[list[dict]]:
+    import torch
+    from scipy.signal import resample_poly
+    from transformers import AutomaticSpeechRecognitionPipeline
+
+    model, processor = _whisper(manifest)
+    asr = None
+    try:
+        asr = AutomaticSpeechRecognitionPipeline(
+            model=model,
+            tokenizer=processor.tokenizer,
+            feature_extractor=processor.feature_extractor,
+        )
+        return [
+            asr(
+                resample_poly(audio, 2, 3).astype(np.float32),
+                return_timestamps="word",
+                generate_kwargs={"language": "en", "task": "transcribe", "max_new_tokens": 440},
+            )["chunks"]
+            for audio in audios
+        ]
+    finally:
+        del asr, model
+        torch.cuda.empty_cache()
+
+
+def _median_pitch_hz(audio: np.ndarray) -> float:
+    """Estimate F0 from the first strong autocorrelation peak in voiced windows."""
+    rate = 8000
+    stride = 3  # 24 kHz to 8 kHz
+    samples = audio[: audio.size // stride * stride].reshape(-1, stride).mean(axis=1)
+    window = int(0.04 * rate)
+    min_lag, max_lag = rate // 400, rate // 70
+    if samples.size < window + max_lag + 1:
+        raise AssertionError("audio is too short to estimate voice pitch")
+    frames = np.lib.stride_tricks.sliding_window_view(samples, window + max_lag + 1)[:: window // 2]
+    rms = np.sqrt(np.mean(frames[:, :window] ** 2, axis=1))
+    pitches = []
+    for frame in frames[rms > 0.08 * rms.max()]:
+        candidates = np.lib.stride_tricks.sliding_window_view(frame, window)
+        centered = candidates - candidates.mean(axis=1, keepdims=True)
+        energy = np.linalg.norm(centered, axis=1) * np.linalg.norm(centered[0])
+        corr = np.divide(
+            np.einsum("ij,j->i", centered, centered[0]),
+            energy,
+            out=np.zeros_like(energy),
+            where=energy > 0,
+        )
+        interior = corr[min_lag : max_lag + 1]
+        peaks = np.flatnonzero(
+            (interior > corr[min_lag - 1 : max_lag])
+            & (interior >= corr[min_lag + 1 : max_lag + 2])
+            & (interior >= max(0.55, 0.9 * interior.max()))
+        )
+        if peaks.size:
+            pitches.append(rate / (min_lag + int(peaks[0])))
+    assert pitches, "no voiced frames to estimate voice pitch"
+    return float(np.median(pitches))
+
+
+def _dialogue_turns(
+    words: list[dict], lines: tuple[str, str], samples: int
+) -> tuple[tuple[str, str], int]:
+    assert len(words) >= 2, "Whisper did not find both dialogue turns"
+    # Find the word split with the fewest transcript edits across both lines.
+    # Among equally good splits, prefer the largest measured pause.
+    tokens = [word["text"].strip() for word in words]
+    lengths = [len(_normalized(line).split()) for line in lines]
+    candidates = []
+    for index in range(1, len(tokens)):
+        texts = (" ".join(tokens[:index]), " ".join(tokens[index:]))
+        edits = sum(
+            round(_edit_distance(text, line) * length)
+            for text, line, length in zip(texts, lines, lengths, strict=True)
+        )
+        end, start = words[index - 1]["timestamp"][1], words[index]["timestamp"][0]
+        pause = (
+            start - end
+            if end is not None and start is not None and np.isfinite([end, start]).all()
+            else -np.inf
+        )
+        candidates.append((edits, -pause, index, texts))
+    _, _, index, texts = min(candidates)
+    end, start = words[index - 1]["timestamp"][1], words[index]["timestamp"][0]
+    assert end is not None and start is not None and np.isfinite([end, start]).all(), (
+        "Whisper did not timestamp the dialogue turn boundary"
+    )
+    boundary = round((end + start) * 0.5 * 24000)
+    assert 0 < boundary < samples, "dialogue turn boundary is outside the waveform"
+    return texts, boundary
+
+
+@pytest.mark.parametrize(
+    ("filler", "expected", "seconds"),
+    [(True, "Welcome um", 1.0), (False, "Welcome", 0.7)],
+)
+def test_dialogue_turn_boundary_uses_pause_for_equal_edits(filler, expected, seconds) -> None:
+    words = [{"text": "Welcome", "timestamp": (0.0, 0.4)}]
+    if filler:
+        words.append({"text": "um", "timestamp": (0.5, 0.6)})
+    words.append({"text": "Thanks", "timestamp": (1.4 if filler else 1.0, 1.6)})
+    texts, boundary = _dialogue_turns(words, ("Welcome", "Thanks"), 48000)
+    assert texts == (expected, "Thanks")
+    assert boundary == round(seconds * 24000)
+
+
+def _dialogue_checks(
+    syntheses: dict[str, np.ndarray],
+    pitch_hz: list[float],
+    turns: list[tuple[int, str]],
+    manifest: dict,
+    max_edit_distance: float,
+) -> tuple[list[dict], dict]:
+    (first, first_text), (second, second_text) = turns
+    words = _transcribe_words(list(syntheses.values()), manifest)
+    checks = []
+    details = {}
+    for (name, audio), timed_words in zip(syntheses.items(), words, strict=True):
+        try:
+            texts, split = _dialogue_turns(timed_words, (first_text, second_text), audio.size)
+        except AssertionError as error:
+            label = f"{name} turn boundary"
+            details[name] = {"error": str(error)}
+            checks.append(_check(label, label, "contract", False, "==", True))
+            continue
+        details[name] = {"transcripts": texts, "boundary_seconds": split / 24000, "pitch_hz": {}}
+        for speaker, text, line, segment in zip(
+            (first, second),
+            texts,
+            (first_text, second_text),
+            (audio[:split], audio[split:]),
+            strict=True,
+        ):
+            label = f"{name} Speaker {speaker + 1}"
+            checks.append(
+                _check(
+                    f"{label} transcript",
+                    f"{label} word edit distance",
+                    "contract",
+                    _edit_distance(text, line),
+                    "<=",
+                    max_edit_distance,
+                )
+            )
+            try:
+                pitch = _median_pitch_hz(segment)
+            except AssertionError as error:
+                details[name]["pitch_hz"][speaker + 1] = {"error": str(error)}
+                label = f"{label} voice pitch"
+                checks.append(_check(label, label, "contract", False, "==", True))
+                continue
+            details[name]["pitch_hz"][speaker + 1] = pitch
+            checks.append(
+                _check(
+                    f"{label} voice",
+                    f"{label} voice is closer to its own prompt pitch",
+                    "contract",
+                    abs(pitch - pitch_hz[speaker]) < abs(pitch - pitch_hz[1 - speaker]),
+                    "==",
+                    True,
+                )
+            )
+    return checks, {"prompt_pitch_hz": pitch_hz, "syntheses": details}
 
 
 def _snr_db(actual: np.ndarray, expected: np.ndarray) -> float:
@@ -539,6 +718,7 @@ def _assert_contract(
     *,
     records: tuple[dict, dict],
     truncated: bool = False,
+    prompt_pitch_hz: list[float] | None = None,
 ) -> dict:
     """Compare the native synthesis with the reference and record every check.
 
@@ -652,7 +832,8 @@ def _assert_contract(
                 thresholds["bf16_max_drift_excess_db"],
             ),
         ]
-    spoken = " ".join(body for _, body in _turns(text))
+    turns = _turns(text)
+    spoken = " ".join(body for _, body in turns)
     if truncated:
         # max_new_tokens ends the speech before the script does (a long prompt that
         # needs chunked prefill): the native speech must say what the reference's says.
@@ -681,6 +862,17 @@ def _assert_contract(
             thresholds["max_asr_edit_distance"],
         )
     )
+    # All six GB300 calibration turns had zero word errors. Apply the existing
+    # script limit to each line so one speaker cannot hide errors in the other.
+    dialogue_checks = []
+    if prompt_pitch_hz is not None:
+        dialogue_checks, report["dialogue"] = _dialogue_checks(
+            {"Native": native, **{f"Transformers {name}": audio for name, audio in references.items()}},
+            prompt_pitch_hz,
+            turns,
+            manifest,
+            thresholds["max_asr_edit_distance"],
+        )
     record_evidence("native", {**native_record, "transcript": report["transcript"]})
     if truncated:
         record_evidence(
@@ -694,9 +886,10 @@ def _assert_contract(
             "enforced": True,
             "native": native_record["audio"],
             "reference": reference_record["audio"],
-            "checks": checks,
+            "checks": checks + dialogue_checks,
         },
     )
+    record_evidence("compare", report)
     assert rms >= thresholds["min_rms"], _report_json(report)
     if precision == "fp32":
         assert native.size == expected.size, f"frame counts differ: {_report_json(report)}"
@@ -718,6 +911,8 @@ def _assert_contract(
     if truncated:
         assert report["native_frames"] == report["reference_frames"], _report_json(report)
     assert report["asr_edit_distance"] <= thresholds["max_asr_edit_distance"], _report_json(report)
+    failures = [check["label"] for check in dialogue_checks if not check["passed"]]
+    assert not failures, f"{', '.join(failures)}: {_report_json(report)}"
     return report
 
 
@@ -807,6 +1002,24 @@ def test_bf16_length_is_judged_against_the_official_length_span(monkeypatch) -> 
         ], native
 
 
+def test_bf16_single_length_calibration_accepts_healthy_tail_and_rejects_defects(
+    monkeypatch,
+) -> None:
+    # Healthy unconditioned single-speaker tail (59 frames vs official [45, 47]: 1.2553)
+    # passes the calibrated 1.30 bound while truncation and runaway defects still fail.
+    checks, error = _contract(monkeypatch, "bf16", native=59, reference=45, fp32=47)
+    assert error is None
+    assert checks["frame_count_ratio"]["actual"] == pytest.approx(59 / 47)
+    # Truncation (half-cut 24, dropped second sentence 31, below lower bound 34) and
+    # runaway / non-stopping tails (above upper bound 62, runaway 120) fail only length.
+    for native in (24, 31, 34, 62, 120):
+        checks, error = _contract(monkeypatch, "bf16", native=native, reference=45, fp32=47)
+        assert error is not None, native
+        assert [name for name, check in checks.items() if not check["passed"]] == [
+            "frame_count_ratio"
+        ], native
+
+
 def test_bf16_failure_prints_the_complete_report_as_json(monkeypatch) -> None:
     _, error = _contract(monkeypatch, "bf16", native=41, reference=31, fp32=31)
     assert error is not None
@@ -887,6 +1100,119 @@ def test_voice_clone_uses_a_prompt_independent_of_the_native_bundle(
         ("bf16", case["text"], case["seed"], (prompt,)),
         ("fp32", case["text"], case["seed"], (prompt,)),
     ]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [None, "native", "bf16", "fp32", "transcript", "missing", "same", "mixed", "seed", "timing"],
+)
+def test_dialogue_checks_the_second_speaker_in_every_synthesis(
+    monkeypatch, tmp_path, fault
+) -> None:
+    pytest.importorskip("soundfile")
+    case_name = "vibevoice-1.5b-dialogue"
+    case = {
+        "text": "Speaker 1: Welcome to the show.\nSpeaker 2: Thank you for coming.",
+        "seed": 7,
+        "max_new_tokens": 700,
+        "dialogue_voice_prompts": [
+            {"text": "A sample of the first voice.", "seed": 3},
+            {"text": "A sample of the second voice.", "seed": 42},
+        ],
+    }
+    if fault == "missing":
+        case["dialogue_voice_prompts"].pop()
+    if fault == "mixed":
+        case["voice_text"], case["voice_seed"] = "Other prompt.", 8
+    if fault == "seed":
+        case["dialogue_voice_prompts"][1]["seed"] = 42.5
+    _, manifest, _ = CASES[case_name]
+    monkeypatch.setitem(CASES, case_name, (tmp_path, manifest, case))
+    time = np.arange(8 * 3200) / 24000
+    low, high = [0.1 * np.sin(2 * np.pi * hz * time).astype(np.float32) for hz in (120, 240)]
+    correct = np.concatenate((low, high))
+    repeated = np.concatenate((low, low))
+    words = [
+        {"text": word, "timestamp": (start, start + 0.18)}
+        for start, word in zip(
+            [0.05, 0.25, 0.45, 0.65, 1.10, 1.30, 1.50, 1.70],
+            "Welcome to the show. Thank you for coming.".split(),
+            strict=True,
+        )
+    ]
+    if fault == "transcript":
+        # One wrong word passes the 8-word script gate and fails the 4-word turn gate.
+        words[-1]["text"] = "listening."
+
+    def check_prompts(paths):
+        assert len(paths) == 2
+        for path, samples in zip(paths, (low, high), strict=True):
+            np.testing.assert_array_equal(_read_audio(Path(path)), samples)
+
+    def reference(
+        model_dir, tokenizer_dir, precision, text, *, seed, max_new_tokens, voice_prompts
+    ):
+        if text == case["text"]:
+            check_prompts(voice_prompts)
+            return repeated if precision == fault else correct
+        assert precision == "fp32" and not voice_prompts
+        return {3: low, 42: low if fault == "same" else high}[seed]
+
+    def generate(
+        binary, runtime_root, bundle, text, output, *, seed, max_new_tokens, voice_prompts
+    ):
+        check_prompts(voice_prompts)
+        # Simulate native ignoring the second supplied prompt.
+        _write_audio(output, repeated if fault == "native" else correct)
+        return {}
+
+    monkeypatch.setitem(globals(), "_model_dir", lambda manifest: tmp_path)
+    monkeypatch.setitem(globals(), "_dependency", lambda manifest, name: tmp_path)
+    monkeypatch.setitem(globals(), "_runtime", lambda: (tmp_path, tmp_path))
+    monkeypatch.setitem(globals(), "_build", lambda *args: None)
+    monkeypatch.setitem(globals(), "_generate", generate)
+    monkeypatch.setitem(globals(), "_reference", reference)
+    monkeypatch.setitem(globals(), "_assert_sdk_consumers", lambda *args: None)
+    monkeypatch.setitem(
+        globals(),
+        "_turns",
+        lambda text: [(0, "Welcome to the show."), (1, "Thank you for coming.")],
+    )
+    monkeypatch.setitem(globals(), "_transcribe", lambda *args: " ".join(w["text"] for w in words))
+    timed_words = [words, words, words[:1] if fault == "timing" else words]
+    monkeypatch.setitem(globals(), "_transcribe_words", lambda *args: timed_words)
+    evidence = {}
+    monkeypatch.setitem(globals(), "record_evidence", evidence.setdefault)
+
+    if fault is None:
+        test_official_checkpoint_e2e(case_name, tmp_path)
+    elif fault == "missing":
+        with pytest.raises(AssertionError, match="one voice prompt for each normalized speaker"):
+            test_official_checkpoint_e2e(case_name, tmp_path)
+    elif fault == "same":
+        with pytest.raises(AssertionError, match="prompts must have clearly different voices"):
+            test_official_checkpoint_e2e(case_name, tmp_path)
+    elif fault == "mixed":
+        with pytest.raises(AssertionError, match="cannot combine clone and dialogue prompts"):
+            test_official_checkpoint_e2e(case_name, tmp_path)
+    elif fault == "seed":
+        with pytest.raises(AssertionError, match="invalid dialogue voice prompt"):
+            test_official_checkpoint_e2e(case_name, tmp_path)
+    elif fault == "timing":
+        with pytest.raises(AssertionError, match="Transformers fp32 turn boundary"):
+            test_official_checkpoint_e2e(case_name, tmp_path)
+        failures = [
+            check["name"] for check in evidence["reference_comparison"]["checks"] if not check["passed"]
+        ]
+        assert failures == ["Transformers fp32 turn boundary"]
+        details = evidence["compare"]["dialogue"]["syntheses"]
+        assert "Whisper did not find both dialogue turns" in details["Transformers fp32"]["error"]
+        assert set(details["Native"]["pitch_hz"]) == {1, 2}
+    else:
+        # The identical prefix, length, expected words and comparable RMS all pass.
+        check = "word edit distance" if fault == "transcript" else "voice"
+        with pytest.raises(AssertionError, match=f"Speaker 2 {check}"):
+            test_official_checkpoint_e2e(case_name, tmp_path)
 
 
 def test_frame_checks_name_the_frames_they_compare(monkeypatch) -> None:
@@ -1058,9 +1384,63 @@ def test_word_edit_distance_is_case_and_punctuation_blind() -> None:
     assert _edit_distance("hello there world", "hello world") == 0.5
 
 
+def test_unconditioned_fp32_long_prompt_reaches_checkpoint_resolution(monkeypatch, tmp_path):
+    name = "vibevoice-1.5b-fp32-long-prompt"
+    _, _, case = CASES[name]
+    turns = []
+    for line in case["text"].splitlines():
+        speaker, body = line.split(":", 1)
+        turns.append((int(speaker.split()[-1]) - 1, body.strip()))
+    assert case["truncated"] and {speaker for speaker, _ in turns} == {0, 1}
+
+    def checkpoint(_manifest):
+        raise RuntimeError("checkpoint resolution reached")
+
+    monkeypatch.setitem(globals(), "_turns", lambda _: turns)
+    monkeypatch.setitem(globals(), "_model_dir", checkpoint)
+    with pytest.raises(RuntimeError, match="checkpoint resolution reached"):
+        test_official_checkpoint_e2e(name, tmp_path)
+
+
+def _voice_prompt_specs(case_name: str, case: dict) -> tuple[list[dict], bool]:
+    dialogue = case_name == "vibevoice-1.5b-dialogue" or "dialogue_voice_prompts" in case
+    if dialogue:
+        specs = case.get("dialogue_voice_prompts")
+        speakers = [speaker for speaker, _ in _turns(case["text"])]
+        assert not {"voice_text", "voice_seed"}.intersection(case), (
+            "cannot combine clone and dialogue prompts"
+        )
+        assert not case.get("truncated"), "dialogue voice prompts require complete turns"
+        assert (
+            isinstance(specs, list) and len(specs) == 2 and sorted(speakers) == [0, 1]
+        ), "the dialogue requires one voice prompt for each normalized speaker"
+    elif "voice_text" in case or "voice_seed" in case:
+        specs = [{"text": case.get("voice_text"), "seed": case.get("voice_seed")}]
+    else:
+        return [], False
+    label = "dialogue" if dialogue else "clone"
+    for prompt in specs:
+        assert (
+            isinstance(prompt, dict)
+            and prompt.keys() == {"text", "seed"}
+            and isinstance(prompt["text"], str)
+            and prompt["text"].strip()
+            and type(prompt["seed"]) is int
+            and 0 <= prompt["seed"] < 2**64
+        ), f"invalid {label} voice prompt: {prompt!r}"
+    return specs, dialogue
+
+
+@pytest.mark.parametrize("seed", [True, 3.5])
+def test_clone_prompt_seed_is_an_integer(seed) -> None:
+    with pytest.raises(AssertionError, match="invalid clone voice prompt"):
+        _voice_prompt_specs("vibevoice-1.5b-voice-clone", {"voice_text": "Hello.", "voice_seed": seed})
+
+
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
+    prompt_specs, dialogue = _voice_prompt_specs(case_name, case)
     model_dir = _model_dir(manifest)
     tokenizer_dir = _dependency(manifest, TOKENIZER_REPOSITORY)
     record_evidence(
@@ -1077,16 +1457,17 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         with evidence_stage("build"):
             _build(model_dir, bundle, manifest)
     voice_prompts: list[Path] = []
-    if "voice_text" in case:
-        # All syntheses clone the same voice. Generate the prompt in the FP32
-        # reference so the BF16 engine under test cannot change that input.
-        with evidence_stage("reference"):
+    prompt_pitch_hz = []
+    # Generate the prompts in the FP32 reference so the engine under test
+    # cannot change its own input. All syntheses use the same ordered WAVs.
+    with evidence_stage("reference"):
+        for index, prompt in enumerate(prompt_specs):
             prompt_audio = _reference(
                 model_dir,
                 tokenizer_dir,
                 "fp32",
-                case["voice_text"],
-                seed=int(case["voice_seed"]),
+                prompt["text"],
+                seed=prompt["seed"],
                 max_new_tokens=int(case["max_new_tokens"]),
                 voice_prompts=[],
             )
@@ -1095,7 +1476,14 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                 and prompt_audio.size % 3200 == 0
                 and np.isfinite(prompt_audio).all()
             ), "the Transformers FP32 voice prompt is not whole frames of finite samples"
-            voice_prompts.append(_write_audio(tmp_path / "voice.wav", prompt_audio))
+            filename = f"voice_{index + 1}.wav" if dialogue else "voice.wav"
+            voice_prompts.append(_write_audio(tmp_path / filename, prompt_audio))
+            if dialogue:
+                prompt_pitch_hz.append(_median_pitch_hz(prompt_audio))
+    if dialogue:
+        assert abs(prompt_pitch_hz[0] - prompt_pitch_hz[1]) >= DIALOGUE_MIN_PROMPT_PITCH_GAP_HZ, (
+            f"dialogue prompts must have clearly different voices: F0 {prompt_pitch_hz} Hz"
+        )
     output = tmp_path / "native.wav"
     with evidence_stage("native"):
         payload = _generate(
@@ -1115,7 +1503,8 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             "prompt": case["text"],
             "seed": int(case["seed"]),
             "max_new_tokens": int(case["max_new_tokens"]),
-            **({"voice_prompt": voice_prompts[0]} if voice_prompts else {}),
+            **({"voice_prompts": voice_prompts} if dialogue else {}),
+            **({"voice_prompt": voice_prompts[0]} if "voice_text" in case else {}),
         },
     )
     native_record = {"audio": output, "frames": native.size // 3200, "cli": payload}
@@ -1141,8 +1530,16 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         for precision, audio in references.items()
     }
     views = [
-        {"title": "Voice prompt (Transformers FP32)", "audio": path, "caption": case["voice_text"]}
-        for path in voice_prompts
+        {
+            "title": (
+                f"Speaker {index + 1} voice prompt (Transformers FP32)"
+                if dialogue
+                else "Voice prompt (Transformers FP32)"
+            ),
+            "audio": path,
+            "caption": prompt["text"],
+        }
+        for index, (path, prompt) in enumerate(zip(voice_prompts, prompt_specs, strict=True))
     ]
     views.append({"title": "Native synthesis", "audio": output, "caption": case["text"]})
     views += [
@@ -1162,15 +1559,16 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     }
     record_evidence("reference", reference_record)
     with evidence_stage("compare"):
-        report = _assert_contract(
+        thresholds = record_evidence("thresholds", _thresholds(case_name))
+        _assert_contract(
             native,
             references,
             case["text"],
             manifest,
-            record_evidence("thresholds", _thresholds(case_name)),
+            thresholds,
             records=(native_record, reference_record),
             truncated=bool(case.get("truncated", False)),
+            prompt_pitch_hz=prompt_pitch_hz if dialogue else None,
         )
-    record_evidence("compare", report)
     with evidence_stage("sdk"):
         _assert_sdk_consumers(runtime_root, bundle)

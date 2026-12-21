@@ -1,0 +1,23 @@
+{
+  "name": "pp-chart2table-fp32",
+  "hf_id": "PaddlePaddle/PP-Chart2Table_safetensors",
+  "hf_revision": "13f9fa591480881e8eba90080dee5f82020007b2",
+  "bundle": "pp-chart2table-fp32.bundle",
+  "family": "got_ocr2",
+  "task": "images_text_to_text",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 512,
+  "testcases": [
+    {
+      "name": "pp-chart2table-fp32-fruit-sales",
+      "premerge": true,
+      "prompt": "",
+      "test_image": "data/fruit-sales.png",
+      "max_new_tokens": 192,
+      "reference_transcript": "Fruit | Sales\nApples | 10\nBananas | 20\nOranges | 30",
+      "reference_precision": "fp32",
+      "reference_transformers_version": "5.2.0"
+    }
+  ]
+}

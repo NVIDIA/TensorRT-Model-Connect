@@ -27,6 +27,7 @@ from .config import ModelConfig
 from .torch_checkpoint import _open_torch_checkpoint
 from .checkpoint_mapper import (
     WeightDict,
+    is_group128_awq,
     _open_safetensors,
     _load_tensor,
     _load_projection,
@@ -36,7 +37,7 @@ from .checkpoint_mapper import (
 from . import graph_ops
 from .parallel import ParallelConfig, normalize_parallel_config
 from .default_decoder import build_standard_decoder_engine
-from .quantization import calibrate_internvl
+from .quantization import calibrate_internvl, is_prepared_modelopt, load_prepared_fp8
 
 if TYPE_CHECKING:
     pass
@@ -58,10 +59,14 @@ def _image_tiling(model_dir: str | None) -> dict[str, object]:
         path = Path(model_dir) / "preprocessor_config.json"
         if path.is_file():
             processor = json.loads(path.read_text())
+    minimum = processor.get("min_patches", _PROCESSOR_MIN_PATCHES)
+    maximum = processor.get("max_patches", _PROCESSOR_MAX_PATCHES)
+    if type(minimum) is not int or type(maximum) is not int or not 1 <= minimum <= maximum <= 12:
+        raise ValueError("InternVL requires a processor grid of 1 to 12 tiles")
     return {
         "preprocessor_type": "dynamic_tiles_chw",
-        "min_image_tiles": int(processor.get("min_patches", _PROCESSOR_MIN_PATCHES)),
-        "max_image_tiles": int(processor.get("max_patches", _PROCESSOR_MAX_PATCHES)),
+        "min_image_tiles": minimum,
+        "max_image_tiles": maximum,
         "use_thumbnail": True,
     }
 
@@ -280,6 +285,8 @@ def _load_internvl_text_weights(
     if not _has_tensor(readers, embed_key):
         embed_key = "model.language_model.model.embed_tokens.weight"
     if not _has_tensor(readers, embed_key):
+        embed_key = "model.language_model.embed_tokens.weight"
+    if not _has_tensor(readers, embed_key):
         embed_key = "model.embed_tokens.weight"
 
     embedding = _load_tensor(readers, embed_key)
@@ -294,6 +301,8 @@ def _load_internvl_text_weights(
         layer_prefix = "language_model.model.layers"
     elif _has_tensor(readers, "model.language_model.model.layers.0.input_layernorm.weight"):
         layer_prefix = "model.language_model.model.layers"
+    elif _has_tensor(readers, "model.language_model.layers.0.input_layernorm.weight"):
+        layer_prefix = "model.language_model.layers"
     elif _has_tensor(readers, "model.layers.0.input_layernorm.weight"):
         layer_prefix = "model.layers"
     else:
@@ -412,7 +421,8 @@ def _load_vision_and_projector_weights(
 
     weights = WeightDict()
     for reader in readers:
-        for key in reader.keys():
+        for source_key in reader.keys():
+            key = source_key.removeprefix("model.")
             if (
                 key.startswith("vision_tower.")
                 or key.startswith("multi_modal_projector.")
@@ -420,7 +430,7 @@ def _load_vision_and_projector_weights(
                 or key.startswith("mlp1.")
                 or key.startswith("vision_model.")
             ):
-                weights[_native_vision_key(key)] = _load_tensor(readers, key)
+                weights[_native_vision_key(key)] = _load_tensor(readers, source_key)
 
     return weights
 
@@ -458,16 +468,42 @@ def _native_vision_key(key: str) -> str:
     return key
 
 
-def _tokenizer_runtime_contract(model_dir: Path) -> dict[str, object]:
+def _sequence_length(task: str, requested: int | None, maximum: int, parallel: bool) -> int:
+    if requested is None:
+        if task == "text_continuation":
+            return min(256, maximum)
+        return min(384 if parallel else 4096, maximum)
+    if not 1 <= requested <= maximum:
+        raise ValueError("InternVL sequence length must fit the checkpoint context")
+    return int(requested)
+
+
+def _tokenizer_runtime_contract(
+    model_dir: Path, *, image_profile: tuple[dict, int] | None = None
+) -> dict[str, object]:
     """Resolve this family's exact native-tokenizer framing."""
 
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
         str(model_dir),
-        trust_remote_code=True,
+        trust_remote_code=False,
+        local_files_only=True,
         use_fast=True,
     )
+    if image_profile is not None:
+        vl, capacity = image_profile
+        tiles = vl["min_image_tiles"] if vl["preprocessor_type"] == "dynamic_tiles_chw" else 1
+        views = tiles + int(tiles > 1 and vl["use_thumbnail"])
+        pads = vl["num_image_pad_tokens"] * views
+        if not 0 < pads < capacity or pads > (256 * 1024) // len(vl["image_token_str"]):
+            raise ValueError("InternVL context must fit the minimum image grid")
+        frame = vl["vl_prompt_template"].format(
+            image_pads=vl["image_token_str"] * pads, prompt=""
+        )
+        ids = tokenizer.encode(frame)
+        if ids.count(vl["image_token_id"]) != pads or len(ids) >= capacity:
+            raise ValueError("InternVL context must fit the framed image and a generated token")
     default_ids = list(tokenizer.encode("hello"))
     plain_ids = list(tokenizer.encode("hello", add_special_tokens=False))
     if default_ids == plain_ids:
@@ -526,31 +562,55 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         if request.context_parallel_size != 1:
             raise ValueError("this family does not support context parallelism")
 
-        if request.task != "vision_language_generation":
-            raise ValueError("internvl supports only task=vision_language_generation")
-        if request.quantization not in {None, "none", "fp8"}:
+        if request.task not in {"images_text_to_text", "text_continuation", "vision_language_generation"}:
+            raise ValueError("InternVL requires its image/text or text continuation task")
+        if request.quantization not in {None, "none", "fp8", "int4_awq"}:
             raise NotImplementedError(
                 f"InternVL does not support quantization={request.quantization!r}"
             )
-        quantized = request.quantization == "fp8"
+        model_dir = Path(request.model_dir)
+        config = ModelConfig.from_dir(model_dir)
+        text = config.raw.get("text_config") or config.raw.get("llm_config") or config.raw
+        awq = is_group128_awq(text.get("quantization_config"))
+        if request.quantization == "int4_awq" and not awq:
+            raise ValueError("int4_awq requires a group128 GEMM AWQ decoder checkpoint")
+        if awq and request.quantization not in {None, "int4_awq"}:
+            raise ValueError(f"Cannot run group128 AWQ weights as {request.quantization}")
+        prepared = is_prepared_modelopt(config.raw)
+        if prepared and request.quantization == "none":
+            raise ValueError("Cannot run prepared ModelOpt weights as an unquantized checkpoint")
+        quantized = prepared or request.quantization == "fp8"
         if quantized and str(request.precision).lower() != "fp16":
             raise NotImplementedError("internvl fp8 quantization requires precision fp16")
         if quantized and int(request.tensor_parallel_size) != 1:
             raise NotImplementedError(
                 "internvl fp8 quantization does not support tensor parallelism"
             )
-        model_dir = Path(request.model_dir)
-        config = ModelConfig.from_dir(model_dir)
         if str(config.model_type).lower() not in {"internvl_chat", "internvl3", "internvl"}:
             raise ValueError(f"InternVL does not support model_type={config.model_type!r}")
         precision = str(request.precision).lower()
-        max_length = int(request.max_sequence_length or min(config.max_position_embeddings, 256))
         parallel = ParallelConfig(tp_size=int(request.tensor_parallel_size))
         parallel.validate()
+        max_length = _sequence_length(
+            request.task, request.max_sequence_length, config.max_position_embeddings, parallel.enabled
+        )
         config.raw["_model_dir"] = str(model_dir)
         model = _InternVLModel()
         model_vl = model.get_vl_config(config) or {}
-        quant_ctx = calibrate_internvl(model_dir, graph_ops, "fp8", config) if quantized else None
+        if parallel.enabled:
+            # The tensor-parallel profile processes one tile.
+            model_vl.update({"preprocessor_type": "simple_chw", "max_image_tiles": 1})
+        if request.task == "images_text_to_text":
+            tokenizer_contract = _tokenizer_runtime_contract(
+                model_dir, image_profile=(model_vl, max_length)
+            )
+        else:
+            tokenizer_contract = _tokenizer_runtime_contract(model_dir)
+        quant_ctx = None
+        if prepared:
+            quant_ctx = load_prepared_fp8(model_dir, graph_ops, config)
+        elif quantized:
+            quant_ctx = calibrate_internvl(model_dir, graph_ops, "fp8", config)
         weights = model.load_weights(str(model_dir), config, quant_ctx=quant_ctx)
         writer.set_header(family="internvl", task=request.task, backend=request.backend)
         if parallel.enabled:
@@ -618,12 +678,7 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
             },
         }
         runtime.update(vl)
-        if parallel.enabled:
-            # Up to max_image_tiles tiles of 256 tokens need a multi-thousand
-            # token cache; the tensor-parallel decoder keeps one tile until its
-            # single-query attention avoids masked IAttention over >512 rows.
-            runtime.update({"preprocessor_type": "simple_chw", "max_image_tiles": 1})
-        runtime.update(_tokenizer_runtime_contract(model_dir))
+        runtime.update(tokenizer_contract)
         writer.add_json("runtime.json", runtime)
         for filename in (
             "tokenizer.json",

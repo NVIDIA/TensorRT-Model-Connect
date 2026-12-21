@@ -5,11 +5,13 @@
 #include "families/lfm2_moe/runtime/tokenizer.h"
 #include "trtmc/internal/model.h"
 #include "trtmc/internal/text.h"
+#include "trtmc/runtime/device_tensor.h"
 #include "trtmc/runtime/family_factory.h"
 #include "trtmc/runtime/trt_backend.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cuda_runtime_api.h>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
@@ -36,6 +38,13 @@ const Tensor& output(const TensorMap& outputs, const std::string& name, std::siz
     return found->second;
 }
 
+// One recurrent state tensor (conv taps or a K/V cache) kept on the device. The engine reads
+// `cache` and writes `present`; after each step `present` is copied into `cache` on the
+// engine stream, so no state crosses the host link.
+struct State {
+    DeviceTensor cache, present;
+};
+
 class Pipeline final : public internal::IModel, public internal::ITextContinuation {
   public:
     Pipeline(std::unique_ptr<ITrtModule> engine, std::unique_ptr<ITokenizer> tokenizer,
@@ -47,7 +56,22 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
                    internal::ConfigValue{cfg_.value("repetition_penalty", 1.0)},
                    "Penalty over prefix and generated tokens"},
                   {"do_sample", internal::ConfigKind::Bool, internal::ConfigValue{false},
-                   "Greedy decoding only"}} {}
+                   "Greedy decoding only"}} {
+        const int32_t length = cfg_.at("sequence_length"), heads = cfg_.at("kv_heads"),
+                      dim = cfg_.at("head_dim"), width = cfg_.at("hidden_size"),
+                      kernel = cfg_.at("conv_kernel");
+        const auto kinds = cfg_.at("layer_types").get<std::vector<std::string>>();
+        for (std::size_t i = 0; i < kinds.size(); ++i) {
+            const auto layer = std::to_string(i);
+            if (kinds[i] == "conv")
+                add_state("cache_conv_" + layer, "present_conv_" + layer, {1, width, kernel - 1});
+            else
+                for (const char* kind : {"k", "v"})
+                    add_state(std::string("cache_") + kind + "_" + layer,
+                              std::string("present_") + kind + "_" + layer,
+                              {1, heads, length, dim});
+        }
+    }
     const char* task() const noexcept override { return "text_continuation"; }
     std::vector<internal::TaskInstance> task_bindings() override {
         return {
@@ -66,8 +90,6 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         if (*internal::config_get<bool>(config, fields, "do_sample"))
             throw std::invalid_argument("LFM2 MoE currently supports greedy decoding");
         const int32_t length = cfg_.at("sequence_length"), vocab = cfg_.at("vocab_size");
-        const int32_t layers = cfg_.at("layers"), heads = cfg_.at("kv_heads"),
-                      dim = cfg_.at("head_dim");
         if (max_new <= 0 || max_new > length)
             throw std::invalid_argument("Invalid LFM2 MoE generation length");
         std::vector<int32_t> ids;
@@ -86,38 +108,18 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
         std::vector<bool> seen(vocab, false);
         for (const auto id : ids)
             seen[id] = true;
-        const auto cache_count = static_cast<std::size_t>(heads) * length * dim;
-        const auto kinds = cfg_.at("layer_types").get<std::vector<std::string>>();
-        const int32_t width = cfg_.at("hidden_size"), kernel = cfg_.at("conv_kernel");
-        const auto conv_count = static_cast<std::size_t>(width) * (kernel - 1);
-        std::vector<std::vector<float>> keys(layers), values(layers), convs(layers);
-        for (int32_t i = 0; i < layers; ++i) {
-            if (kinds[i] == "conv")
-                convs[i].assign(conv_count, 0);
-            else {
-                keys[i].assign(cache_count, 0);
-                values[i].assign(cache_count, 0);
-            }
-        }
+        for (auto& state : states_)
+            if (cudaMemsetAsync(state.cache.data(), 0, state.cache.nbytes(), engine_->stream()) !=
+                cudaSuccess)
+                throw std::runtime_error("Failed to clear the LFM2 MoE state");
         std::vector<float> logits;
         int32_t position = 0;
         auto step = [&](int32_t token) {
             if (position >= length)
                 throw std::runtime_error("LFM2 MoE exhausted its KV profile");
-            TensorMap inputs{{"input_ids", tensor(&token, {1}, DType::kInt32)},
-                             {"position", tensor(&position, {1}, DType::kInt32)}};
-            for (int32_t i = 0; i < layers; ++i) {
-                if (kinds[i] == "conv") {
-                    inputs.emplace(
-                        "cache_conv_" + std::to_string(i),
-                        tensor(convs[i].data(), {1, width, kernel - 1}, DType::kFloat32));
-                    continue;
-                }
-                inputs.emplace("cache_k_" + std::to_string(i),
-                               tensor(keys[i].data(), {1, heads, length, dim}, DType::kFloat32));
-                inputs.emplace("cache_v_" + std::to_string(i),
-                               tensor(values[i].data(), {1, heads, length, dim}, DType::kFloat32));
-            }
+            const TensorMap inputs{{"input_ids", tensor(&token, {1}, DType::kInt32)},
+                                   {"position", tensor(&position, {1}, DType::kInt32)}};
+            // The state tensors are bound to device buffers; forward() returns only the logits.
             const auto predicted = engine_->forward(inputs);
             const auto& scores = output(predicted, "logits", vocab);
             const auto* data = static_cast<const float*>(scores.data);
@@ -125,19 +127,9 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
             for (const auto value : logits)
                 if (!std::isfinite(value))
                     throw std::runtime_error("LFM2 MoE logit is nonfinite");
-            for (int32_t i = 0; i < layers; ++i) {
-                if (kinds[i] == "conv") {
-                    const auto& state =
-                        output(predicted, "present_conv_" + std::to_string(i), conv_count);
-                    std::copy_n(static_cast<const float*>(state.data), conv_count, convs[i].data());
-                    continue;
-                }
-                const auto& key = output(predicted, "present_k_" + std::to_string(i), cache_count);
-                const auto& value =
-                    output(predicted, "present_v_" + std::to_string(i), cache_count);
-                std::copy_n(static_cast<const float*>(key.data), cache_count, keys[i].data());
-                std::copy_n(static_cast<const float*>(value.data), cache_count, values[i].data());
-            }
+            for (auto& state : states_)
+                if (!state.cache.copy_from(state.present))
+                    throw std::runtime_error("Failed to advance the LFM2 MoE state");
             ++position;
         };
         for (const auto token : ids)
@@ -162,10 +154,26 @@ class Pipeline final : public internal::IModel, public internal::ITextContinuati
     }
 
   private:
+    void add_state(const std::string& input, const std::string& output,
+                   const std::vector<int64_t>& shape) {
+        for (const auto& name : {input, output})
+            if (engine_->tensor_shape(name) != shape ||
+                engine_->tensor_dtype(name) != DType::kFloat32)
+                throw std::runtime_error("Invalid LFM2 MoE state tensor " + name);
+        auto& state =
+            states_.emplace_back(State{DeviceTensor(shape, DType::kFloat32, engine_->stream()),
+                                       DeviceTensor(shape, DType::kFloat32, engine_->stream())});
+        if (!state.cache.ok() || !state.present.ok())
+            throw std::runtime_error("Failed to allocate the LFM2 MoE state " + input);
+        engine_->bind_external(input, state.cache.data());
+        engine_->bind_external(output, state.present.data());
+    }
+
     std::unique_ptr<ITrtModule> engine_;
     std::unique_ptr<ITokenizer> tokenizer_;
     nlohmann::json cfg_;
     std::vector<internal::ConfigField> fields_;
+    std::vector<State> states_;
 };
 } // namespace
 } // namespace trtmc::lfm2_moe

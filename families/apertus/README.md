@@ -54,6 +54,16 @@ No non-finite logit or KV-cache value in any run, including 2048 random tokens, 
 of one token, 4096 WikiText tokens and the manifest prompts (9.9k-token long context), each
 followed by 48 decode steps.
 
+With TensorRT 11.5 (same harness, B200 / B300) FP8 has KL mean 0.0267 / 0.0276 and decode at
+position 128 of 2.81 ms (1.30x) / 2.75 ms (1.36x); BF16 is unchanged (KL 0.0058).
+
+The FP8 text E2E case uses a prompt whose first token is not a near-tie (FP32 margin 2.6
+logits). After "The Swiss Alps are a major mountain range. Their highest peak is" the FP32
+model ranks " Monte" only 0.36 logit above " the", so any small numeric change picks either
+token. On the " the Dufourspitze at 4,634 metres (1" path, FP8 writes "14,547 ft" where FP32
+writes "15,203 ft" (FP32 logit 35.9 for "5", 24.4 for "4"), with TensorRT 11.4 and 11.5 alike;
+only keeping all projections of layers 0 to 7 in BF16 removes this, so the recipe is unchanged.
+
 ### NVFP4: measured, not shipped
 
 NVFP4 (W4A4: E2M1 weights with per-16 e4m3 block scales, `weight_scale_2 = amax / (6 * 448)`,

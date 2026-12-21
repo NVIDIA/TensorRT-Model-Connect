@@ -48,7 +48,8 @@ def _slice(network, x, start, size):
 
 
 def build_deformable_attention(network, hidden, posed, reference, weights, prefix,
-                               shapes, heads, points, dtype=np.float32, value_source=None):
+                               shapes, heads, points, dtype=np.float32, value_source=None,
+                               quant=None):
     """One multi-scale deformable attention block.
 
     ``hidden`` is ``(1, queries, width)``; ``posed`` is the same tensor with the
@@ -68,15 +69,18 @@ def build_deformable_attention(network, hidden, posed, reference, weights, prefi
 
     # value comes from the UNPOSED source tensor.
     value = g.add_linear(network, value_source, weights[f"{prefix}.value_proj.weight"],
-                         weights[f"{prefix}.value_proj.bias"], dtype)
+                         weights[f"{prefix}.value_proj.bias"], dtype, quant=quant,
+        module=f"{prefix}.value_proj")
 
     # offsets and weights come from the POSED hidden states.
     offsets = g.add_linear(network, posed, weights[f"{prefix}.sampling_offsets.weight"],
-                           weights[f"{prefix}.sampling_offsets.bias"], dtype)
+                           weights[f"{prefix}.sampling_offsets.bias"], dtype, quant=quant,
+        module=f"{prefix}.sampling_offsets")
     offsets = _shuffle(network, offsets, reshape=(queries, heads, levels, points, 2))
 
     scores = g.add_linear(network, posed, weights[f"{prefix}.attention_weights.weight"],
-                          weights[f"{prefix}.attention_weights.bias"], dtype)
+                          weights[f"{prefix}.attention_weights.bias"], dtype, quant=quant,
+        module=f"{prefix}.attention_weights")
     scores = _shuffle(network, scores, reshape=(queries, heads, levels * points))
     # Softmax spans every level and point together, not each level separately.
     softmax = network.add_softmax(scores)
@@ -158,4 +162,5 @@ def build_deformable_attention(network, hidden, posed, reference, weights, prefi
     out = _shuffle(network, reduced, reshape=(1, heads * head_dim, queries),
                    second=(0, 2, 1))
     return g.add_linear(network, out, weights[f"{prefix}.output_proj.weight"],
-                        weights[f"{prefix}.output_proj.bias"], dtype)
+                        weights[f"{prefix}.output_proj.bias"], dtype, quant=quant,
+        module=f"{prefix}.output_proj")

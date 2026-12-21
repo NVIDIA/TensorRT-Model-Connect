@@ -17,8 +17,13 @@
 
 namespace trtmc::nemotron_bolt::edge_llm {
 
+#ifdef TRTMC_BOLT_EDGE_0121
+inline constexpr const char* kRelease = "0.12.1";
+inline constexpr const char* kRevision = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+#else
 inline constexpr const char* kRelease = "0.12.0";
 inline constexpr const char* kRevision = "513dcd18291e587c80928911a480761352f3c2d8";
+#endif
 
 /// Refuse mismatched bundles before materializing checkpoint or CUDA resources.
 inline void validate_marker(const nlohmann::json& m, const std::string& family,

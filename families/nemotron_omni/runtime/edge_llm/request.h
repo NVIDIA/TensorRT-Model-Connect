@@ -138,7 +138,7 @@ using EdgeMessage = MediaMessage<EdgePart>;
 inline trt_edgellm::rt::LLMGenerationRequest
 make_request(Span<const EdgeMessage> messages, const TextGenerationConfig& cfg, int capacity) {
     validate_request(cfg);
-    if (cfg.min_p != 0 || cfg.repetition_penalty != 1 || cfg.top_k < 0 || cfg.top_p <= 0)
+    if (cfg.min_p != 0 || cfg.top_k < 0 || cfg.top_p <= 0)
         throw std::invalid_argument(
             "Requested sampling control is not exposed by Nemotron Omni offload");
     if (messages.empty() || cfg.max_new_tokens >= capacity)
@@ -150,6 +150,12 @@ make_request(Span<const EdgeMessage> messages, const TextGenerationConfig& cfg, 
     trt_edgellm::rt::LLMGenerationRequest result{};
     result.requests.resize(1);
     auto& request = result.requests.front();
+#ifdef TRTMC_NEMOTRON_OMNI_EDGE_0121
+    request.repetitionPenalty = cfg.repetition_penalty;
+#else
+    if (cfg.repetition_penalty != 1)
+        throw std::invalid_argument("Nemotron Omni repetition penalty requires Edge 0.12.1");
+#endif
     if (!cfg.system_prompt.empty()) {
         if (messages[0].role == MessageRole::System)
             throw std::invalid_argument("Supply one Nemotron Omni system message, not two");

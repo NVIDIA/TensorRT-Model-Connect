@@ -1,0 +1,21 @@
+{
+  "name": "vivit-b-16x2",
+  "hf_id": "google/vivit-b-16x2",
+  "hf_revision": "fc341053d36b42d446b3ffccdbd52452712a23f3",
+  "family": "vivit",
+  "task": "video_classification",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "bundle": "vivit-b-16x2.bundle",
+  "testcases": [{
+    "name": "vivit-b-16x2-fp32",
+    "premerge": true,
+    "reference_precision": "fp32",
+    "frames": 32,
+    "max_preprocess_abs_error": 0.0000002,
+    "max_logits_abs_error": 0.0005,
+    "logits_rtol": 0.0001,
+    "max_probability_abs_error": 0.00001
+  }]
+}

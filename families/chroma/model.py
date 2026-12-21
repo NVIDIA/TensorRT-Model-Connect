@@ -40,7 +40,7 @@ def _plan(name: str, precision: str, define, verbose: bool) -> "object":
     graph = Graph(network, precision)
     define(graph)
     config = builder.create_builder_config()
-    config.builder_optimization_level = 1
+    config.builder_optimization_level = 3
     # FP32 tensors stay true FP32: the reference runs them without TF32.
     config.clear_flag(trt.BuilderFlag.TF32)
     begin = time.monotonic()
@@ -125,6 +125,8 @@ def build(request, writer) -> None:
         raise NotImplementedError("chroma does not support fp32_layers")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("chroma does not support mtp_seq_len")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("chroma does not support max_prefill_tokens")
     height = request.image_height or DEFAULT_IMAGE_SIZE
     width = request.image_width or DEFAULT_IMAGE_SIZE
     if height % 16 or width % 16 or height > MAX_IMAGE_SIZE or width > MAX_IMAGE_SIZE:

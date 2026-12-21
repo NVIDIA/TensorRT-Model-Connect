@@ -15,6 +15,26 @@ static trtmc_string_view text(const char* s) {
     v.size = strlen(s);
     return v;
 }
+static int write_bundle(const char* path, const char* mode) {
+    const char magic[8] = {'B', 'U', 'N', 'D', 'L', 'E', 1, 0};
+    char json[256];
+    const int size = snprintf(json, sizeof(json),
+                              "{\"format\":1,\"family\":\"ranking_fixture\",\"task\":\"%s\","
+                              "\"backend\":\"fake\",\"sections\":{}}",
+                              mode);
+    if (size < 0 || size >= (int)sizeof(json))
+        return 0;
+    FILE* file = fopen(path, "wb");
+    if (!file)
+        return 0;
+    int ok = fwrite(magic, 1, 8, file) == 8;
+    for (unsigned shift = 0; shift < 64; shift += 8)
+        if (fputc((int)(((uint64_t)size >> shift) & 255), file) == EOF)
+            ok = 0;
+    if (fwrite(json, 1, size, file) != (size_t)size)
+        ok = 0;
+    return fclose(file) == 0 && ok;
+}
 int main(int argc, char** argv) {
     const trtmc_core_api_v1* core = NULL;
     const trtmc_api_header* table = NULL;
@@ -23,7 +43,7 @@ int main(int argc, char** argv) {
     trtmc_error* error = NULL;
     trtmc_result* result = NULL;
     trtmc_load_options_v1 options = {0};
-    trtmc_candidate_scores_view_v1 view = {0};
+    trtmc_structured_ranking_result_view_v1 view = {0};
     trtmc_ranking_cache_stats_v1 stats = {0};
     const float x[] = {.25F, .5F, .75F, 1.F};
     const int32_t n[] = {3, 4};
@@ -33,26 +53,12 @@ int main(int argc, char** argv) {
     trtmc_ranking_feature_v1 features[3];
     trtmc_structured_ranking_request_v1 request;
     char path[4096];
-    FILE* file;
-    unsigned shift;
     uint64_t i;
     int failed = 0;
-    const char magic[8] = {'B', 'U', 'N', 'D', 'L', 'E', 1, 0};
-    const char json[] = "{\"format\":1,\"family\":\"ranking_fixture\",\"task\":\"structured_"
-                        "ranking\",\"backend\":\"fake\",\"sections\":{}}";
     if (argc != 2 || trtmc_get_api(1, 0, &core) != TRTMC_OK)
         return 2;
-    if (snprintf(path, sizeof(path), "%s/ranking-c.bundle", argv[1]) >= (int)sizeof(path))
-        return 2;
-    file = fopen(path, "wb");
-    if (!file)
-        return 2;
-    if (fwrite(magic, 1, 8, file) != 8)
-        return 2;
-    for (shift = 0; shift < 64; shift += 8)
-        if (fputc((int)(((uint64_t)(sizeof(json) - 1) >> shift) & 255), file) == EOF)
-            return 2;
-    if (fwrite(json, 1, sizeof(json) - 1, file) != sizeof(json) - 1 || fclose(file))
+    if (snprintf(path, sizeof(path), "%s/ranking-c.bundle", argv[1]) >= (int)sizeof(path) ||
+        !write_bundle(path, "structured_ranking"))
         return 2;
 #define OK(call)                                                                                   \
     do {                                                                                           \
@@ -74,7 +80,7 @@ int main(int argc, char** argv) {
     options.runtime_root = text(argv[1]);
     OK(core->model_load(text(path), &options, &model, &error));
     OK(core->model_get_task_api(model, text(TRTMC_TASK_STRUCTURED_RANKING), 1, 0, &table, &error));
-    if (!table || table->byte_size != sizeof(*task)) {
+    if (!table || table->major != 1 || table->minor != 0 || table->byte_size != sizeof(*task)) {
         failed = 1;
         goto done;
     }
@@ -89,7 +95,11 @@ int main(int argc, char** argv) {
     request.feature_count = 3;
     OK(task->run(model, &request, NULL, &result, &error));
     OK(task->result_view(result, &view, &error));
-    if (view.scores.count != 4 || view.scores.data[0] != 4.25F || view.scores.data[3] != 7.F) {
+    if (view.output_count != 1 || view.outputs[0].type != TRTMC_RANKING_FLOAT32 ||
+        view.outputs[0].score_kind != TRTMC_SCORE_LOGIT ||
+        view.outputs[0].byte_size != 4 * sizeof(float) ||
+        ((const float*)view.outputs[0].data)[0] != 4.25F ||
+        ((const float*)view.outputs[0].data)[3] != 7.F) {
         failed = 1;
         goto done;
     }
@@ -122,9 +132,44 @@ int main(int argc, char** argv) {
     core->model_release(model);
     model = NULL;
     OK(task->result_view(result, &view, &error));
-    for (i = 0; i < view.scores.count; ++i)
-        if (view.scores.data[i] < 4 || view.scores.data[i] > 7)
+    if (view.output_count != 1 || view.outputs[0].byte_size != 4 * sizeof(float)) {
+        failed = 1;
+        goto done;
+    }
+    for (i = 0; i < 4; ++i) {
+        const float value = ((const float*)view.outputs[0].data)[i];
+        if (value < 4 || value > 7)
             failed = 1;
+    }
+    core->result_release(result);
+    result = NULL;
+    if (!write_bundle(path, "mixed"))
+        return 2;
+    OK(core->model_load(text(path), &options, &model, &error));
+    if (core->model_get_task_api(model, text(TRTMC_TASK_STRUCTURED_RANKING), 2, 0, &table,
+                                 &error) != TRTMC_VERSION_MISMATCH ||
+        table) {
+        failed = 1;
+        goto done;
+    }
+    core->error_release(error);
+    error = NULL;
+    OK(core->model_get_task_api(model, text(TRTMC_TASK_STRUCTURED_RANKING), 1, 0, &table, &error));
+    if (!table || table->byte_size < sizeof(*task)) {
+        failed = 1;
+        goto done;
+    }
+    task = (const trtmc_structured_ranking_api_v1*)table;
+    OK(task->run(model, &request, NULL, &result, &error));
+    core->model_release(model);
+    model = NULL;
+    OK(task->result_view(result, &view, &error));
+    if (view.output_count != 2 || view.outputs[0].score_kind != TRTMC_SCORE_LOGIT ||
+        view.outputs[1].type != TRTMC_RANKING_INT64 || view.outputs[1].rank != 2 ||
+        view.outputs[1].shape[1] != 1 || view.outputs[1].name.size != 3 ||
+        memcmp(view.outputs[1].name.data, "ids", 3) != 0 ||
+        ((const int64_t*)view.outputs[1].data)[0] != t[0])
+        failed = 1;
 done:
     if (failed && error) {
         trtmc_string_view m = core->error_message(error);

@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from tensorrt_model_connect import BuildRequest, build
+from tools.checkpoint_overrides import checkpoint_override_names
 from tools.e2e_evidence import record_evidence
 
 
@@ -84,9 +85,10 @@ def _required_path(value: str | None, label: str) -> Path:
 
 
 def _model_dir(manifest: dict) -> Path:
-    explicit = os.environ.get("TRTMC_TIMM_TIMM_XCIT_MODEL_DIR")
+    override_names = checkpoint_override_names(FAMILY)
+    explicit = next((os.environ[name] for name in override_names if os.environ.get(name)), None)
     if explicit:
-        return _required_path(explicit, "TRTMC_TIMM_TIMM_XCIT_MODEL_DIR")
+        return _required_path(explicit, " or ".join(override_names))
     from huggingface_hub import snapshot_download
 
     return Path(
@@ -96,6 +98,37 @@ def _model_dir(manifest: dict) -> Path:
             local_files_only=True,
         )
     )
+
+
+@pytest.mark.parametrize("override_name", checkpoint_override_names(FAMILY))
+def test_model_dir_uses_declared_checkpoint_override(
+    override_name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in checkpoint_override_names(FAMILY):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(override_name, str(tmp_path))
+
+    assert _model_dir({"hf_id": "unused/example", "hf_revision": "a" * 40}) == tmp_path
+
+
+def test_external_files_directory_does_not_override_manifest_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    snapshot = tmp_path / "pinned-snapshot"
+    monkeypatch.setenv("TRTMC_TIMM_XCIT_EXTERNAL_FILES_DIR", str(tmp_path / "external"))
+    for name in checkpoint_override_names(FAMILY):
+        monkeypatch.delenv(name, raising=False)
+
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=lambda **_kwargs: str(snapshot)),
+    )
+
+    assert _model_dir({"hf_id": "example/xcit", "hf_revision": "a" * 40}) == snapshot
 
 
 def _asset(case: dict) -> Path:
@@ -158,10 +191,20 @@ def _assert_sdk_consumers(
 
 
 
+def _logit_cosine(actual: list[float], expected: np.ndarray) -> float:
+    native = np.asarray(actual, dtype=np.float64).ravel()
+    reference = np.asarray(expected, dtype=np.float64).ravel()
+    assert native.shape == reference.shape
+    return float(native @ reference / (np.linalg.norm(native) * np.linalg.norm(reference)))
+
+
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": case})
-    record_evidence("thresholds", {"top1_match": True})
+    # An FP8 case also bounds the logits: the cosine to the fp32 timm logits fails a
+    # build whose activation scales are too small while its top-1 can still match.
+    cosine_floor = case.get("logit_cosine_floor")
+    record_evidence("thresholds", {"top1_match": True, "logit_cosine_floor": cosine_floor})
     binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
     runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
@@ -178,6 +221,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
             precision=manifest["precision"],
             max_sequence_length=int(manifest["max_sequence_length"]),
             tensor_parallel_size=int(manifest["tensor_parallel_size"]),
+            quantization=manifest.get("quantization"),
         )
     )
     completed = subprocess.run(
@@ -212,12 +256,18 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         checkpoint_path=str(model_dir / "model.safetensors"),
     )
     reference = reference.to("cuda").eval()
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
     transform = create_transform(**resolve_model_data_config(reference), is_training=False)
     pixels = transform(Image.open(_asset(case)).convert("RGB")).unsqueeze(0).to("cuda")
     with torch.no_grad():
         expected = reference(pixels).float().cpu().numpy()
     record_evidence("reference", {"top_class": int(np.argmax(expected)), "logits": expected})
     assert int(actual["top_class"]) == int(np.argmax(expected))
+    if cosine_floor is not None:
+        cosine = _logit_cosine(actual["logits"], expected)
+        record_evidence("compare", {"logit_cosine": cosine})
+        assert cosine >= float(cosine_floor), f"logit cosine {cosine:.6f} < {cosine_floor}"
     model_config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     assert len(actual["logits"]) == int(model_config["num_classes"])
     assert actual["score_kind"] == "logit" and actual["scores"] == actual["logits"]

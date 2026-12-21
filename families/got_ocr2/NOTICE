@@ -1,0 +1,9 @@
+GOT-OCR 2.0 checkpoint and architecture
+
+The checkpoint is downloaded separately from
+https://huggingface.co/stepfun-ai/GOT-OCR-2.0-hf at revision
+d3017ef2c2c1395888c8d635c5e0508bcb0ac78d, under Apache-2.0.
+
+The GOT-OCR 2.0 prompt and vision topology follow Hugging Face Transformers
+5.2.0, Apache-2.0, copyright 2024 HuggingFace Inc. team:
+https://github.com/huggingface/transformers/tree/v5.2.0/src/transformers/models/got_ocr2

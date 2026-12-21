@@ -5,9 +5,12 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 namespace trtmc {
+
+inline constexpr std::size_t kGemmaMaxPromptBytes = 256 * 1024;
 
 std::string gemma4_generation_suffix(const std::string& format, bool enable_thinking);
 

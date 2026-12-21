@@ -7,34 +7,55 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 from ..base import BackendError, BackendUnavailable, Invocation
-from .common import MODES, NativeHost, ReferenceSpec, strict_recompiles
+from .registry import (
+    ADAPTER_CAPABILITIES,
+    ADAPTER_SPECS,
+    NO_GENERIC_TASKS,
+    TEXT_SOURCE_TASKS,
+    accepts_token_ids,
+    generic_adapter_registry,
+    supported_operations,
+    supports_generic_reference,
+)
 
-# Operations whose references need upstream checkouts (PersonaPlex, MoGe, LeRobot,
-# Fast-FoundationStereo, Boltz, ...) are served only by the TRTMC backend for now.
-_ADAPTERS = {
-    "generate": ("text", "TextGeneration"),
-    "translate": ("text", "Translation"),
-    "encode": ("text", "TextEncoder"),
-    "embed": ("text", "TextEncoder"),
-    "rerank": ("text", "Reranker"),
-    "classify": ("media", "Vision"),
-    "detect": ("media", "Vision"),
-    "segment": ("media", "Vision"),
-    "segment_prompted": ("media", "Vision"),
-    "extract_features": ("media", "Vision"),
-    "transcribe": ("media", "SpeechRecognition"),
-    "generate_audio": ("media", "SpeechSynthesis"),
-    "generate_image": ("media", "Diffusion"),
-    "solve": ("media", "TimeSeries"),
-    "regress": ("media", "TimeSeries"),
-}
+__all__ = [
+    "ADAPTER_CAPABILITIES",
+    "ADAPTER_SPECS",
+    "NO_GENERIC_TASKS",
+    "TEXT_SOURCE_TASKS",
+    "ReferenceBackend",
+    "accepts_token_ids",
+    "generic_adapter_registry",
+    "strict_recompiles",
+    "supported_operations",
+    "supports_generic_reference",
+]
+
+if TYPE_CHECKING:
+    from .common import ReferenceSpec
+
+_ADAPTERS = ADAPTER_SPECS
 
 
-def supported_operations() -> tuple[str, ...]:
-    return tuple(sorted(_ADAPTERS))
+def strict_recompiles(*args: Any, **kwargs: Any) -> Any:
+    from .common import strict_recompiles as _strict_recompiles
+
+    return _strict_recompiles(*args, **kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "common":
+        import importlib
+
+        return importlib.import_module(f"{__name__}.common")
+    if name in {"MODES", "NativeHost", "ReferenceSpec"}:
+        from . import common
+
+        return getattr(common, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _family_adapter(path: str) -> type:
@@ -58,9 +79,17 @@ def _family_adapter(path: str) -> type:
 
 class ReferenceBackend:
     def __init__(self, spec: ReferenceSpec) -> None:
-        if spec.operation not in _ADAPTERS and not spec.adapter:
-            raise BackendUnavailable(
-                f"no Python reference adapter for {spec.operation!r}; supported: {', '.join(supported_operations())}")
+        from .common import MODES, NativeHost
+
+        if not spec.adapter:
+            if spec.operation not in _ADAPTERS:
+                raise BackendUnavailable(
+                    f"no Python reference adapter for {spec.operation!r}; supported: {', '.join(supported_operations())}")
+            if not supports_generic_reference(spec.operation, spec.task):
+                raise BackendUnavailable(
+                    f"task {spec.task!r} requires a family reference adapter (--reference-adapter); "
+                    f"the generic {spec.operation!r} adapter cannot serve it"
+                )
         if spec.mode not in MODES:
             raise BackendUnavailable(f"mode must be one of {MODES}")
         import importlib
@@ -121,9 +150,10 @@ class ReferenceBackend:
         finally:
             release_inputs()
         extra = {**dict(invocation.extra or {}), "model_only_ms": invocation.model_call_ms}
+        no_model_call = bool(extra.pop("_no_model_call", False))
         if compiled:
             extra.update(compile_counts())
-            if not extra["compiled_graphs"]:
+            if not no_model_call and not extra["compiled_graphs"]:
                 raise BackendUnavailable("torch.compile reference compiled no graph: its compiled modules did not run")
         return Invocation(write_artifacts(invocation.observation), total_ms, extra)
 

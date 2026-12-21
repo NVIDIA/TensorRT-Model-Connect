@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 _FAMILY = "nemotron_bolt"
 _MANIFEST_DIR = Path(__file__).parent / "manifests"
@@ -23,7 +23,7 @@ def _cases():
         assert manifest["family"] == _FAMILY
         assert manifest["tensor_parallel_size"] == 1
         for case in manifest["testcases"]:
-            yield pytest.param(manifest, case, id=case["name"])
+            yield pytest.param(manifest, case, case["name"], id=case["name"])
 
 
 def _selected(config, manifest, case):
@@ -58,6 +58,14 @@ def _prepare_requests(manifest, case, directory):
     def raw(name, image):
         path = directory / (name + ".rgb")
         path.write_bytes(image.tobytes())
+        if evidence_enabled():
+            preview = directory / (name + ".png")
+            try:
+                image.save(preview)
+            except OSError as exc:
+                record_evidence("media_preview_error", {"name": name, "error": str(exc)})
+            else:
+                record_evidence("inputs", {name: preview})
         return {"path": str(path), "height": image.height, "width": image.width}
 
     for asset in manifest["external_files"]:
@@ -76,9 +84,13 @@ def _prepare_requests(manifest, case, directory):
                 ImageOps.pad(rgb, (512, 512), method=Image.Resampling.LANCZOS, color="black"),
             )
 
+    # Bolt pairs adjacent frames and reserves the first pair's visual tokens.
+    # At 70% pruning, a four-frame clip cannot retain any tokens from the second
+    # pair. Eight pairs give the transition to the other animal a token budget.
+    sequence = ("red_panda",) * 8 + ("giant_panda",) * 8
     video = {
-        "frames": [frames[k] for k in ("red_panda", "red_panda", "giant_panda", "giant_panda")],
-        "timestamps": [0.0, 1.0, 2.0, 3.0],
+        "frames": [frames[name] for name in sequence],
+        "timestamps": [float(index) for index in range(len(sequence))],
     }
     for request in requests:
         if request["id"] == "species":
@@ -89,6 +101,13 @@ def _prepare_requests(manifest, case, directory):
 
 
 def _check_answers(expected, actual):
+    native = {"answers": actual}
+    if isinstance(actual, list):
+        native["text"] = "\n".join(
+            f"{answer['id']}: {answer['text']}" for answer in actual
+            if isinstance(answer, dict) and isinstance(answer.get("id"), str) and isinstance(answer.get("text"), str)
+        )
+    record_evidence("native", native)
     assert [r["id"] for r in actual] == [r["id"] for r in expected]
     misses = {}
     seeded_ids = []
@@ -119,12 +138,14 @@ def built_bundle(tmp_path_factory):
 
     def prepare(manifest, case):
         nonlocal current_key, bundle
-        draft = case.get("companion", {})
+        draft_id = case.get("companion")
+        revisions = {dep["repo_id"]: dep["revision"] for dep in manifest.get("hf_dependencies", [])}
+        draft_revision = revisions[draft_id] if draft_id is not None else None
         key = (
             manifest["hf_id"],
             manifest["hf_revision"],
-            draft.get("hf_id"),
-            draft.get("hf_revision"),
+            draft_id,
+            draft_revision,
             manifest["task"],
             manifest["precision"],
             manifest["max_sequence_length"],
@@ -136,8 +157,8 @@ def built_bundle(tmp_path_factory):
             with evidence_stage("checkpoint"):
                 checkpoint = _snapshot(manifest["hf_id"], manifest["hf_revision"])
                 pair = []
-                if draft:
-                    local = _snapshot(draft["hf_id"], draft["hf_revision"])
+                if draft_id is not None:
+                    local = _snapshot(draft_id, draft_revision)
                     pair = ["--execution-variant", "lilicorr", "--companion", f"draft={local}"]
             bundle = tmp_path_factory.mktemp("bolt") / manifest["bundle"]
             with evidence_stage("build"):
@@ -177,15 +198,21 @@ def built_bundle(tmp_path_factory):
         bundle.unlink(missing_ok=True)
 
 
-@pytest.mark.parametrize(("manifest", "case"), list(_cases()))
-def test_e2e(manifest, case, pytestconfig, tmp_path, built_bundle):
+@pytest.mark.parametrize(("manifest", "case", "case_name"), list(_cases()))
+def test_e2e(manifest, case, case_name, pytestconfig, tmp_path, built_bundle):
     if not _selected(pytestconfig, manifest, case):
         pytest.skip("select a released Bolt E2E explicitly or set TRTMC_E2E=1")
     runtime_root = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     consumer = Path(os.environ["TRTMC_NATIVE_BUILD_DIR"]) / "test_nemotron_bolt_sdk_cpp"
     assert consumer.is_file(), consumer
     requests = tmp_path / "requests.json"
-    requests.write_text(json.dumps(_prepare_requests(manifest, case, tmp_path)))
+    prepared = _prepare_requests(manifest, case, tmp_path)
+    record_evidence("inputs", {"case_name": case_name, "requests": prepared})
+    record_evidence("reference", {
+        "mode": "contract_only", "oracle": "Expected answers declared in the family manifest",
+        "answers": [{"id": item["id"], "text": item["expected"]} for item in case["requests"]],
+    })
+    requests.write_text(json.dumps(prepared))
     bundle = built_bundle(manifest, case)
     with evidence_stage("inspect"):
         info = json.loads(subprocess.check_output([os.environ["TRTMC_BINARY"], "inspect", bundle]))

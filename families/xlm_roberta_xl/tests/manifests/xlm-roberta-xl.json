@@ -1,0 +1,25 @@
+{
+  "name": "xlm-roberta-xl",
+  "hf_id": "facebook/xlm-roberta-xl",
+  "hf_revision": "aa5d120255845efeebc9b7f42822a1dd0f9ece9d",
+  "bundle": "xlm-roberta-xl.bundle",
+  "family": "xlm_roberta_xl",
+  "task": "encoding",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "xlm-roberta-xl-encoding",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_abs_error": 0.0005,
+      "texts": [
+        "The capital of France is Paris.",
+        "Café français — 日本語の文章。 مرحبا بالعالم",
+        "",
+        "  A\tB\nC   "
+      ]
+    }
+  ]
+}

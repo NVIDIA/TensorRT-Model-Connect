@@ -190,8 +190,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "text_generation":
-        raise ValueError("granite supports only task=text_generation")
+    if request.task not in {"text_continuation", "text_generation"}:
+        raise ValueError("granite supports text continuation")
 
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
@@ -217,6 +217,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("Granite does not expose mixed-precision layer selection")
     if request.mtp_seq_len is not None:
         raise NotImplementedError("Granite does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("granite does not support max_prefill_tokens")
 
     parallel = ParallelConfig(
         tp_size=_positive_int(request.tensor_parallel_size, "tensor_parallel_size")

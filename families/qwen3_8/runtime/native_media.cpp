@@ -11,6 +11,7 @@
 #include "trtmc/internal/model.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -170,6 +171,7 @@ Span<const api::ConfigField> fields(bool media) {
         {"temperature", api::ConfigKind::F64, 1.0, "Sampling temperature"},
         {"top_k", api::ConfigKind::I64, int64_t{1}, "Top-k sampling"},
         {"top_p", api::ConfigKind::F64, 1.0, "Nucleus sampling"},
+        {"repetition_penalty", api::ConfigKind::F64, 1.0, "Penalty for repeated tokens"},
         {"seed", api::ConfigKind::I64, int64_t{-1}, "Sampling seed; -1 leaves it unspecified"},
         {"use_chat_template", api::ConfigKind::Bool, false, "Apply checkpoint provider template"},
         {"enable_thinking", api::ConfigKind::Bool, true, "Provider template thinking option"},
@@ -203,6 +205,9 @@ TextGenerationConfig generation_config(api::ConfigView supplied, bool media, int
     cfg.seed = integer("seed", -1);
     cfg.temperature = *api::config_get<double>(supplied, schema, "temperature");
     cfg.top_p = *api::config_get<double>(supplied, schema, "top_p");
+    cfg.repetition_penalty = *api::config_get<double>(supplied, schema, "repetition_penalty");
+    if (!std::isfinite(cfg.repetition_penalty) || cfg.repetition_penalty <= 0)
+        throw std::invalid_argument("Qwen native repetition penalty must be finite and positive");
     cfg.use_chat_template = *api::config_get<bool>(supplied, schema, "use_chat_template");
     cfg.enable_thinking = *api::config_get<bool>(supplied, schema, "enable_thinking");
     if (media && !cfg.use_chat_template)

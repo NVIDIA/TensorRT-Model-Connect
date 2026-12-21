@@ -13,19 +13,20 @@ import importlib.metadata
 import json
 import math
 import statistics
+import subprocess
 import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from . import absolute, aiperf_metrics, compat, edits, execution, geneval, intelligibility, judge, replay_parity, sweep, world_model
-from .aiperf_runner import AiperfRun, run_aiperf
+from . import absolute, aiperf_metrics, cancel, compat, edits, execution, geneval, intelligibility, judge, replay_parity, sweep, world_model
+from .aiperf_runner import AiperfRun, FailFastError, run_aiperf
 from .config import Environment
 from .gold_metrics import SandboxUnavailable
 from .report import write_report
 from .artifacts import recorded_path
-from .services import gpu_exclusive, gpu_identity, platform_fingerprint, platform_id, reference_python, serving
+from .services import GpuStateError, gpu_exclusive, gpu_identity, platform_fingerprint, platform_id, reference_python, serving
 from .suites import Suite, build_suite, request_sha, single_request_suite, unstated_defaults
 
 from trtmc_aiperf_plugins.accuracy import COMPARATORS
@@ -161,18 +162,10 @@ def perf_suites(environment: Environment, model: Mapping[str, Any], suite: Suite
     return suites
 
 
-def probe(service: Mapping[str, Any], operation: str, request: Mapping[str, Any]) -> None:
+def probe(service: Mapping[str, Any], operation: str, request: Mapping[str, Any],
+          timeout_s: float = 3600) -> dict[str, Any]:
     """One request before a batch run, so a reference that cannot serve fails in one call."""
-    import urllib.error
-    import urllib.request
-
-    body = json.dumps({"request": request}).encode()
-    call = urllib.request.Request(f"{service['url']}/v1/tasks/{operation}", data=body,
-                                  headers={"Content-Type": "application/json"})
-    try:
-        urllib.request.urlopen(call, timeout=3600).read()
-    except urllib.error.HTTPError as error:
-        raise RuntimeError(f"probe rejected: {error.read().decode(errors='replace')[-600:]}") from error
+    return absolute._probe(service, operation, request, timeout_s=timeout_s)
 
 
 MAX_RUN_REQUESTS = 2000  # a run of the shortest requests: enough for a stable median, bounded in time
@@ -235,11 +228,19 @@ def _collect_outputs(environment: Environment, service: Mapping[str, Any], model
     for sample in suite.samples:
         if missing := unstated_defaults(sample["request"], model["operation"], model.get("catalog_request")):
             raise ValueError(f"{suite.name}: state {', '.join(missing)} explicitly before benchmarking")
-    run = run_aiperf(environment, out, [*TASK_ENDPOINT, *_task_url(service, model["operation"]), "--concurrency", "1",
-                                        "--input-file", str(suite.write_inputs(out.parent / f"{out.name}.inputs.jsonl")),
-                                        "--custom-dataset-type", "single_turn", "--dataset-sampling-strategy",
-                                        "sequential", "--request-count", str(len(suite.samples))],
-                     timeout_s=absolute.run_timeout(environment, model))
+    compile_kwargs = absolute.compile_aiperf_kwargs(environment, service, model, out)
+    try:
+        run = run_aiperf(environment, out, [*TASK_ENDPOINT, *_task_url(service, model["operation"]), "--concurrency", "1",
+                                            "--input-file", str(suite.write_inputs(out.parent / f"{out.name}.inputs.jsonl")),
+                                            "--custom-dataset-type", "single_turn", "--dataset-sampling-strategy",
+                                            "sequential", "--request-count", str(len(suite.samples))],
+                         timeout_s=absolute.run_timeout(environment, model), **compile_kwargs)
+    except (FailFastError, subprocess.TimeoutExpired) as error:
+        if service.get("mode") == "compile":
+            absolute._force_stop_service(service)
+            raise absolute.CompileBudgetError(
+                f"torch.compile aborted during {suite.name}: {error}") from error
+        raise
     observations, errors = {}, []
     for record in run.raw_records():
         if record.get("status") == 200:
@@ -255,9 +256,8 @@ def _collect_outputs(environment: Environment, service: Mapping[str, Any], model
     return observations
 
 
-def _responses(run: AiperfRun) -> list[tuple[float | None, dict[str, Any] | None]]:
-    """(server model-call ms or None, observation or None) of every successful timed request; a success
-    without a readable body has neither."""
+def _responses(run: AiperfRun) -> list[tuple[float | None, dict[str, Any] | None, str | None]]:
+    """Server model-call time, observation, and reference device of each successful response."""
     found = []
     for record in run.raw_records():
         if record.get("status") != 200:
@@ -265,10 +265,12 @@ def _responses(run: AiperfRun) -> list[tuple[float | None, dict[str, Any] | None
         try:
             body = json.loads(record["responses"][-1]["text"])
         except (KeyError, IndexError, TypeError, ValueError):
-            found.append((None, None))
+            found.append((None, None, None))
             continue
-        timing = (body.get("trtmc_timing") or {}).get("model_call_ms")
-        found.append((None if timing is None else float(timing), body.get("trtmc_observation")))
+        timing = body.get("trtmc_timing") or {}
+        model_ms = timing.get("model_call_ms")
+        found.append((None if model_ms is None else float(model_ms), body.get("trtmc_observation"),
+                      timing.get("reference_device")))
     return found
 
 
@@ -286,7 +288,8 @@ def _measure_workload(environment: Environment, service: Mapping[str, Any], mode
     than the settle's pace gets enough requests per run to last ``min_run_s``, so a run's median is not noise."""
     settle_s = float(measurement.get("settle_s", 0))
     settled = (settle(service, model["operation"], suite.samples[0]["request"], settle_s,
-                      absolute.run_timeout(environment, model)) if settle_s > 0 else 0)
+                      absolute.settle_timeout(environment, model, mode=str(service.get("mode") or "eager")))
+               if settle_s > 0 else 0)
     requests = requests_per_run(measurement, settled, settle_s)
     per_audio_second = bool(measurement.get("per_audio_second"))
     arguments = [*TASK_ENDPOINT, *_task_url(service, model["operation"]), "--concurrency", "1",
@@ -298,11 +301,23 @@ def _measure_workload(environment: Environment, service: Mapping[str, Any], mode
     # AIPerf 0.13.0's --num-profile-runs breaks endpoints with tokenizes_input: false (trtmc_task);
     # the repetitions run here.
     runs, busy, per_run, work, untimed = [], [], [], [], 0
+    reference_devices: set[str] = set()
     for index in range(1, int(measurement.get("runs", 1)) + 1):
         busy.append(gpu_busy_percent())
-        runs.append(run_aiperf(environment, out / f"run_{index:02d}", arguments,
-                               timeout_s=absolute.run_timeout(environment, model)))
-        responses = _responses(runs[-1])
+        run_out = out / f"run_{index:02d}"
+        compile_kwargs = absolute.compile_aiperf_kwargs(environment, service, model, run_out)
+        try:
+            runs.append(run_aiperf(environment, run_out, arguments,
+                                   timeout_s=absolute.run_timeout(environment, model), **compile_kwargs))
+        except (FailFastError, subprocess.TimeoutExpired) as error:
+            if service.get("mode") == "compile":
+                absolute._force_stop_service(service)
+                raise absolute.CompileBudgetError(
+                    f"torch.compile aborted during {suite.name}: {error}") from error
+            raise
+        records = _responses(runs[-1])
+        reference_devices.update(device for _, _, device in records if device)
+        responses = [(ms, obs) for ms, obs, _ in records]
         if per_audio_second:
             responses = [(None if ms is None or not _audio_seconds(obs) else ms / _audio_seconds(obs), obs)
                          for ms, obs in responses]
@@ -315,6 +330,8 @@ def _measure_workload(environment: Environment, service: Mapping[str, Any], mode
         # Per audio second, the work is the request itself (its generated length is normalized out).
         work += [() if per_audio_second else judge.work_signature(model["operation"], obs) for _, obs in responses]
     stats = judge.across_runs(per_run, aggregation)
+    if reference_devices:
+        stats["reference_devices"] = sorted(reference_devices)
     stats["work"] = list(dict.fromkeys(signature for signature in work if signature is not None))  # distinct
     stats["work_missing"] = sum(signature is None for signature in work)
     if model.get("service_metrics"):
@@ -518,30 +535,60 @@ def unavailable_mode(mode: str, reason: str, request: str | None = None) -> dict
             "reference": {}, "reasons": [f"native reference unavailable: {reason[:300]}"], "notes": []}
 
 
-class _Phases:
-    """Runs phases, recording failures so one failing phase does not hide the others. A phase with
-    ``retries`` runs again after a failure (one retry of a phase that fails before
-    producing its result); ``reset`` undoes a failed attempt's partial results first."""
+def _fatal_rank(err: BaseException) -> int:
+    if isinstance(err, GpuStateError):
+        return 5
+    if isinstance(err, execution.LedgerIntegrityError):
+        return 4
+    if isinstance(err, cancel.Cancelled):
+        return 3
+    if isinstance(err, (KeyboardInterrupt, SystemExit)):
+        return 2
+    if not isinstance(err, Exception):
+        return 1
+    return 0
 
+
+def _prefer_fatal(primary: BaseException, secondary: BaseException) -> BaseException:
+    return secondary if _fatal_rank(secondary) > _fatal_rank(primary) else primary
+
+
+def _supersede_preserving_fatal(evidence_start: int, error: BaseException) -> None:
+    try:
+        execution.supersede(evidence_start)
+    except BaseException as sup_err:
+        if not isinstance(error, Exception):
+            raise _prefer_fatal(error, sup_err) from sup_err
+        raise
+
+
+class _Phases:
     def __init__(self, out: Path) -> None:
         self.errors: dict[str, str] = {}
         self.out = out
 
     def run(self, name: str, call, retries: int = 0, reset=None):
         for attempt in range(retries + 1):
+            cancel.check()
             evidence_start = execution.checkpoint()
             try:
-                return call()
-            except SandboxUnavailable:
-                execution.supersede(evidence_start)
+                result = call()
+                cancel.check()
+                return result
+            except SandboxUnavailable as error:
+                _supersede_preserving_fatal(evidence_start, error)
                 raise
             except Exception as error:  # noqa: BLE001 - reported per phase
-                execution.supersede(evidence_start)
+                _supersede_preserving_fatal(evidence_start, error)
+                cancel.check()
                 self.errors[name] = f"{type(error).__name__}: {error}"[:1500]
                 with open(self.out / "phase-errors.log", "a") as log:
                     log.write(f"== {name} (attempt {attempt + 1})\n{traceback.format_exc()}\n")
                 if reset is not None:
                     reset()
+            except BaseException as fatal:
+                _supersede_preserving_fatal(evidence_start, fatal)
+                raise
         return None
 
 
@@ -592,15 +639,25 @@ def first_native(reference: Mapping[str, Any], attempt: Callable[[NativeAttempt]
     for precision in precisions if precisions is not None else timing_precisions(reference):
         earlier, compile_error = "; ".join(errors)[:600] or None, None
         for mode in modes or native_modes(reference):
+            cancel.check()
             current = NativeAttempt(precision, mode, compile_error if mode != "compile" else None, earlier)
             evidence_start = execution.checkpoint()
+            attempt_token, attempt_id = execution.begin_attempt()
             try:
-                return attempt(current), current
-            except Exception as error:  # noqa: BLE001 - the next mode or precision
-                execution.supersede(evidence_start)
+                result = attempt(current)
+                cancel.check()
+                execution.commit_attempt(attempt_id)
+                return result, current
+            except BaseException as error:  # noqa: BLE001 - supersede failed/cancelled attempts before fallback or propagation
+                _supersede_preserving_fatal(evidence_start, error)
+                if not isinstance(error, Exception):
+                    raise
+                cancel.check()
                 errors.append(f"{mode} {precision}: {type(error).__name__}: {str(error)[-300:]}")
                 if mode == "compile":
                     compile_error = errors[-1]
+            finally:
+                execution.end_attempt(attempt_token)
     raise RuntimeError("; ".join(errors)[:1500])
 
 
@@ -637,8 +694,16 @@ def _time_reference(environment: Environment, model: Mapping[str, Any], policy: 
     timed = {}
     with serving(environment, model, "reference", out / f"reference-{tag}", mode=mode, precision=precision,
                  python=python, compile_fallback=compile_fallback) as service:
+        if mode == "compile":
+            absolute._prepare_and_run_compile_probe(
+                environment, service, model,
+                lambda: absolute.select_perf_compile_probes(model, suites, service),
+                out=service.get("out") or (out / f"reference-{tag}"),
+                task_probe=probe,
+            )
         for suite in suites:
-            probe(service, model["operation"], suite.samples[0]["request"])
+            if mode != "compile":
+                probe(service, model["operation"], suite.samples[0]["request"])
             run, stats = _perf_run(environment, service, model, suite, policy["measurement"],
                                    out / f"perf-reference-{tag}-{suite.name}", policy["aggregation"].get(mode, "mean"))
             if stats.get("p50_ms") is None:
@@ -717,7 +782,10 @@ def _order_timings(environment: Environment, model: Mapping[str, Any], out: Path
     policy = model["performance"]
     max_ci = float(policy["max_ci_percent"])
     python = reference_python(environment, model)
-    perf_suite = build_suite(policy["suite"], environment)
+    suite_definition = policy["suite"]
+    if (suite_definition.get("source") or {}).get("kind") == "family_inputs":
+        suite_definition = {**suite_definition, "source": {**suite_definition["source"], "python": python}}
+    perf_suite = build_suite(suite_definition, environment)
     with serving(environment, dict(model), "trtmc", out / "order-probe") as service:
         suites = perf_suites(environment, model, perf_suite, service)
     precision = timing_precisions(model["reference"])[0]
@@ -746,6 +814,18 @@ def _order_timings(environment: Environment, model: Mapping[str, Any], out: Path
                     "native_second": measured(native, "order-native-second")}
     problems = [f"{name} {suite.name}: {problem}" for name, by_suite in timings.items() for suite in suites
                 for problem in judge.measurement_problems(by_suite.get(suite.name) or {}, max_ci)]
+    if any("cpu" in stats.get("reference_devices", ()) for by_suite in timings.values() for stats in by_suite.values()):
+        problems.append(judge.CPU_REFERENCE_TIMING)
+    candidate_precision = (model.get("reference") or {}).get("perf_precision")
+    for name in ("native_first", "native_second"):
+        for suite in suites:
+            stats = timings[name].get(suite.name) or {}
+            if stats.get("precision_fallback"):
+                problems.append(f"{name} {suite.name}: reference timed at {stats.get('precision')} "
+                                f"(candidate precision failed: {str(stats['precision_fallback'])[:120]})")
+            elif candidate_precision and stats.get("precision") and stats["precision"] != candidate_precision:
+                problems.append(f"{name} {suite.name}: reference timed at {stats['precision']}, "
+                                f"TRTMC runs {candidate_precision}")
     for first, second in (("native_first", "trtmc_second"), ("trtmc_first", "native_second")):
         problems += [f"{first}/{second} {suite.name}: {reason}" for suite in suites
                      if (reason := judge.work_check(timings[first].get(suite.name) or {},
@@ -844,7 +924,7 @@ def qualify(model: dict[str, Any], environment: Environment, out: Path) -> dict[
     from . import gold_metrics
 
     gold_metrics.preflight_code_sandbox(model, environment.values, out)
-    (out / "execution.jsonl").write_text("")
+    execution.reset_ledger(out / "execution.jsonl")
     evidence = execution_session(model, environment, out)
     with execution.session(evidence):
         result = _qualify(model, environment, out)

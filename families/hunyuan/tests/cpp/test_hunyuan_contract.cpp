@@ -5,6 +5,7 @@
 #include "families/hunyuan/runtime/chat_templates.h"
 #include "families/hunyuan/runtime/mt2_pre_tokenizer.h"
 #ifdef TRTMC_HAS_EDGE_LLM
+#include "families/hunyuan/runtime/edge_llm/adapter.h"
 #include "families/hunyuan/runtime/edge_llm/request.h"
 #include "families/hunyuan/runtime/edge_llm/tokenizer.h"
 #endif
@@ -255,6 +256,24 @@ int main() {
         test_mt2_preprocessing();
         trtmc::TextGenerationConfig config;
 #ifdef TRTMC_HAS_EDGE_LLM
+#ifdef TRTMC_HUNYUAN_EDGE_012
+        // Exercise the linked family DSO, not a test-side copy of the release predicate.
+        const std::string release = TRTMC_HUNYUAN_TEST_RELEASE;
+        const bool patch = release == "0.12.1";
+        require(patch || release == "0.12.0");
+        const char* base_sha = "513dcd18291e587c80928911a480761352f3c2d8";
+        const char* patch_sha = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+        nlohmann::json marker = {{"edge_release", release}, {"edge_revision", nullptr}};
+        require(accepts_release(marker));
+        marker["edge_revision"] = patch ? patch_sha : base_sha;
+        require(accepts_release(marker));
+        marker["edge_revision"] = patch ? base_sha : patch_sha;
+        require(!accepts_release(marker));
+        marker["edge_release"] = patch ? "0.12.0" : "0.12.1";
+        require(!accepts_release(marker));
+        marker["edge_revision"] = nullptr;
+        require(!accepts_release(marker));
+#endif
         require(safe_artifact_path("edge_llm/engine/llm.engine"));
         require(!safe_artifact_path("edge_llm/engine/../escape"));
         require(!safe_artifact_path("/tmp/escape"));

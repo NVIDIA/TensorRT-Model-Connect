@@ -1,0 +1,10 @@
+{
+  "operations": [
+    {
+      "command": "vocode",
+      "title": "Synthesize a waveform",
+      "args": "log-mel.npy --output speech.wav",
+      "note": "Use a float32 NPY spectrogram with 100 mel bands per frame."
+    }
+  ]
+}

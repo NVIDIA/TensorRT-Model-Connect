@@ -1,0 +1,23 @@
+{
+  "name": "hunyuandit-distilled-1024",
+  "hf_id": "Tencent-Hunyuan/HunyuanDiT-v1.1-Diffusers-Distilled",
+  "hf_revision": "527cf2ecce7c04021975938f8b0e44e35d2b1ed9",
+  "bundle": "hunyuandit-distilled-1024.bundle",
+  "family": "hunyuandit",
+  "task": "text_to_image",
+  "precision": "bf16",
+  "image_height": 1024,
+  "image_width": 1024,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "hunyuandit-distilled-1024",
+      "premerge": true,
+      "prompt": "A watercolor painting of a red lighthouse on a rocky coast, with a pale sky and white waves.",
+      "negative_prompt": "blur, noise, low resolution",
+      "num_inference_steps": 25,
+      "guidance_scale": 5.0,
+      "seed": 73
+    }
+  ]
+}

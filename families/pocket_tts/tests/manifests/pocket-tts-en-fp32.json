@@ -1,0 +1,29 @@
+{
+  "name": "pocket-tts-en-fp32",
+  "hf_id": "mlx-community/pocket-tts",
+  "hf_revision": "cbf71d5f6657bbc3f4bc02f85ee408261225bec7",
+  "external_files": [
+    {
+      "path": "tokenizer.model",
+      "url": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/d4fdd22ae8c8e1cb3634e150ebeff1dab2d16df3/tokenizer.model"
+    }
+  ],
+  "bundle": "pocket-tts-en-fp32.bundle",
+  "family": "pocket_tts",
+  "task": "text_to_speech",
+  "precision": "fp32",
+  "max_sequence_length": 256,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "pocket-tts-en-fp32",
+      "premerge": true,
+      "inputs": {"text": "Hello, world."}
+    },
+    {
+      "name": "pocket-tts-en-fp32-train",
+      "premerge": true,
+      "inputs": {"text": "The train arrives at seven."}
+    }
+  ]
+}

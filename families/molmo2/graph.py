@@ -9,7 +9,7 @@ import tensorrt as trt
 
 
 class Graph:
-    def __init__(self, precision, verbose=False):
+    def __init__(self, precision, verbose=False, profiles=1):
         self.logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.INFO)
         self.builder = trt.Builder(self.logger)
         self.net = self.builder.create_network(
@@ -17,7 +17,7 @@ class Graph:
         )
         self.dtype = {"fp32": trt.float32, "bf16": trt.bfloat16}[precision]
         self.constants = []
-        self.profile = self.builder.create_optimization_profile()
+        self.profiles = [self.builder.create_optimization_profile() for _ in range(profiles)]
 
     def constant(self, value, dtype=None):
         array = np.ascontiguousarray(value)
@@ -30,11 +30,14 @@ class Graph:
     def cast(self, x, dtype):
         return x if x.dtype == dtype else self.net.add_cast(x, dtype).get_output(0)
 
-    def input(self, name, dtype, minimum, optimum, maximum):
+    def input(self, name, dtype, minimum, optimum, maximum, decode=None):
+        """Add an input; ``decode`` is its (min, opt, max) in profile 1, a subset of profile 0."""
         shape = tuple(a if a == c else -1 for a, c in zip(minimum, maximum))
         tensor = self.net.add_input(name, dtype, shape)
         if -1 in shape:
-            self.profile.set_shape(name, minimum, optimum, maximum)
+            for index, profile in enumerate(self.profiles):
+                ranges = decode if index == 1 and decode is not None else None
+                profile.set_shape(name, *(ranges or (minimum, optimum, maximum)))
         return tensor
 
     def output(self, x, name, dtype=None):
@@ -157,7 +160,8 @@ class Graph:
         config.builder_optimization_level = 3
         config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
         config.clear_flag(trt.BuilderFlag.TF32)
-        config.add_optimization_profile(self.profile)
+        for profile in self.profiles:
+            config.add_optimization_profile(profile)
         if configure is not None:
             configure(config)
         plan = self.builder.build_serialized_network(self.net, config)

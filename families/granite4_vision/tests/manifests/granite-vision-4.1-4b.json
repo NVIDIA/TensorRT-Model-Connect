@@ -1,0 +1,30 @@
+{
+  "name": "granite-vision-4.1-4b",
+  "hf_id": "ibm-granite/granite-vision-4.1-4b",
+  "hf_revision": "37d591f06319e8f1638b5adcf58bdf50e0f84f7a",
+  "family": "granite4_vision",
+  "task": "images_text_to_text",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "trust_remote_code": false,
+  "max_sequence_length": 512,
+  "image_height": 384,
+  "image_width": 384,
+  "bundle": "granite-vision-4.1-4b.bundle",
+  "testcases": [
+    {
+      "name": "granite-vision-4.1-4b-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 8,
+      "image_path": "data/checker.png",
+      "prompt": "Describe this image.",
+      "prompts": [
+        "Describe this image.",
+        "Describe this image.",
+        "What is in the picture?",
+        "Describe this image."
+      ]
+    }
+  ]
+}
