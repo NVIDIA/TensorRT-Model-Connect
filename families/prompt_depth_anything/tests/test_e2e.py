@@ -108,7 +108,7 @@ def _compare(values, expected, case):
     """fp32 cases match elementwise; reduced-precision cases bound correlation and error.
 
     ``min_correlation`` and ``max_normalized_rmse`` (RMSE over the reference depth range) are
-    per case: reduced-precision engines are compared with the fp32 PyTorch model.
+    per case: fp16 and FP8 engines are compared with the fp32 PyTorch model.
     """
     if "min_correlation" not in case:
         np.testing.assert_allclose(values, expected, atol=0.001, rtol=0.0001)
