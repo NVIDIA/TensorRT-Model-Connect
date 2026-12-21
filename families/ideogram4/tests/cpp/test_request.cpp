@@ -173,6 +173,20 @@ void test_admission_while_busy(internal::ITextToImage& pipeline, RequestBackend&
     active.join();
     check(stopped, "engine execution stayed serialized until its transaction ended");
 }
+
+void test_initial_latent_replay(internal::ITextToImage& pipeline, RequestBackend& backend) {
+    constexpr std::size_t count = (256 / 16) * (256 / 16) * 128;
+    std::vector<float> latents(count);
+    for (std::size_t i = 0; i < latents.size(); ++i)
+        latents[i] = static_cast<float>(static_cast<int>(i % 41) - 20) / 64.0F;
+    backend.state->expected_latents = latents;
+    const internal::ConfigEntry seed{"seed", std::int64_t{9339}};
+    expect_error<std::runtime_error>(
+        [&] { pipeline.run({"{}", {latents.data(), latents.size()}}, {&seed, 1}); },
+        "checked both denoisers' initial latents");
+    check(backend.state->checked_denoisers == 2,
+          "explicit latents override the seed in both denoisers");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -197,6 +211,7 @@ int main(int argc, char** argv) {
     if (pipeline) {
         test_byte_budget(*pipeline, backend);
         test_admission_while_busy(*pipeline, backend);
+        test_initial_latent_replay(*pipeline, backend);
     }
     std::filesystem::remove_all(root);
     return failures ? 1 : 0;

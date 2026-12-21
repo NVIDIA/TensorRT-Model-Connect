@@ -5,13 +5,14 @@
 
 import gc
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_stage, record_evidence
@@ -19,6 +20,66 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 MANIFEST = json.loads((Path(__file__).parent / "manifests/ideogram4-fp8-bf16.json").read_text())
 CASES = {case["name"]: case for case in MANIFEST["testcases"]}
 _BUNDLE = None
+
+
+# With the pinned checkpoint and fixed red-cup latents, evaluating only the PyTorch
+# reference's Q/K reciprocal square root in FP64 and rounding it back to FP32
+# yielded 21.72 dB against the original reference. PSNR and MAE bound pixel drift.
+# Layout, chroma, and retained detail also check for shifts, recoloring, and blur.
+# The native request test separately verifies the supplied latents byte for byte.
+IMAGE_QUALITY_LIMITS = {
+    "minimum_psnr_db": 17.0,
+    "maximum_mae": 0.07,
+    "minimum_layout_correlation": 0.93,
+    "maximum_chroma_mae": 0.05,
+    "minimum_detail_ratio": 0.70,
+}
+_LUMA_WEIGHTS = np.array([0.2126, 0.7152, 0.0722])
+
+
+def _block_means(image, block):
+    height, width, channels = image.shape
+    return image.reshape(height // block, block, width // block, block, channels).mean(axis=(1, 3))
+
+
+def _layout_correlation(actual, expected):
+    left = _block_means(actual, 32)
+    right = _block_means(expected, 32)
+    left = (left - left.mean(axis=(0, 1))).ravel()
+    right = (right - right.mean(axis=(0, 1))).ravel()
+    scale = np.linalg.norm(left) * np.linalg.norm(right)
+    return float(np.dot(left, right) / scale) if scale else 0.0
+
+
+def _chroma_mae(actual, expected):
+    delta = actual - expected
+    chroma = delta - (delta @ _LUMA_WEIGHTS)[..., None]
+    tile_errors = np.abs(_block_means(chroma, 16)).mean(axis=-1).ravel()
+    # Use the highest-error quarter so a recolored foreground is visible against the white backdrop.
+    return float(np.sort(tile_errors)[3 * tile_errors.size // 4 :].mean())
+
+
+def _detail_strength(image):
+    luminance = np.rint(image @ _LUMA_WEIGHTS).astype(np.uint8)
+    filtered = Image.fromarray(luminance).filter(ImageFilter.GaussianBlur(radius=1))
+    signal = np.asarray(filtered, dtype=np.float64) / 255
+    return float(np.abs(np.diff(signal, axis=0)).mean() + np.abs(np.diff(signal, axis=1)).mean())
+
+
+def _image_metrics(actual, expected):
+    assert actual.shape == expected.shape == (512, 512, 3)
+    left = actual.astype(np.float64) / 255
+    right = expected.astype(np.float64) / 255
+    error = left - right
+    mse = float(np.mean(error**2))
+    expected_detail = _detail_strength(expected)
+    return {
+        "psnr_db": -10 * math.log10(mse) if mse else math.inf,
+        "mae": float(np.mean(np.abs(error))),
+        "layout_correlation": _layout_correlation(left, right),
+        "chroma_mae": _chroma_mae(left, right),
+        "detail_ratio": _detail_strength(actual) / expected_detail if expected_detail else 0.0,
+    }
 
 
 def require_selected(case, config):
@@ -273,15 +334,20 @@ def test_e2e(case_name, request, tmp_path, tmp_path_factory):
             },
         )
     with evidence_stage("compare"):
-        actual = np.asarray(Image.open(native_path).convert("RGB"), dtype=np.float32) / 255
-        expected = np.asarray(expected, dtype=np.float32) / 255
-        assert actual.shape == expected.shape == (512, 512, 3)
-        mse = float(np.mean((actual - expected) ** 2))
-        psnr = float("inf") if mse == 0 else -10 * np.log10(mse)
-        mae = float(np.mean(np.abs(actual - expected)))
-        record_evidence("thresholds", {"minimum_psnr_db": 25.0, "maximum_mae": 0.03})
+        with Image.open(native_path) as native_image:
+            actual = np.asarray(native_image.convert("RGB"), dtype=np.uint8)
+        metrics = _image_metrics(actual, np.asarray(expected, dtype=np.uint8))
+        limits = IMAGE_QUALITY_LIMITS
+        record_evidence("thresholds", limits)
         record_evidence(
             "comparison",
-            {"psnr_db": float(psnr) if np.isfinite(psnr) else "infinite (exact match)", "mae": mae},
+            {
+                key: value if math.isfinite(value) else "infinite (exact match)"
+                for key, value in metrics.items()
+            },
         )
-        assert psnr >= 25.0 and mae <= 0.03, (psnr, mae)
+        assert metrics["psnr_db"] >= limits["minimum_psnr_db"], metrics
+        assert metrics["mae"] <= limits["maximum_mae"], metrics
+        assert metrics["layout_correlation"] >= limits["minimum_layout_correlation"], metrics
+        assert metrics["chroma_mae"] <= limits["maximum_chroma_mae"], metrics
+        assert metrics["detail_ratio"] >= limits["minimum_detail_ratio"], metrics

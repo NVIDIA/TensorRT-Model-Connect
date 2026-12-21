@@ -7,6 +7,7 @@
 #include "trtmc/runtime/trt_backend.h"
 
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 
@@ -17,13 +18,17 @@ struct EngineState {
     std::condition_variable changed;
     bool block{false}, entered{false}, release{false};
     unsigned calls{0};
+    std::vector<float> expected_latents;
+    unsigned checked_denoisers{0};
 };
 
 class RequestModule final : public ITrtModule {
   public:
     explicit RequestModule(std::shared_ptr<EngineState> state) : state_(std::move(state)) {}
-    TensorMap forward(const TensorMap&) override {
+    TensorMap forward(const TensorMap& inputs) override {
         std::unique_lock<std::mutex> lock(state_->mutex);
+        if (!state_->expected_latents.empty())
+            return check_replay(inputs);
         ++state_->calls;
         state_->entered = true;
         state_->changed.notify_all();
@@ -63,7 +68,33 @@ class RequestModule final : public ITrtModule {
     void keep_alive(std::shared_ptr<void>) override {}
 
   private:
+    TensorMap check_replay(const TensorMap& inputs) {
+        const auto token_ids = inputs.find("token_ids");
+        if (token_ids != inputs.end()) {
+            const auto length = token_ids->second.shape.at(1);
+            output_.assign(static_cast<std::size_t>(length) * 53248, 0.0F);
+            return {{"features", {output_.data(), {1, length, 53248}, DType::kFloat32}}};
+        }
+
+        const auto& latents = inputs.at("latents");
+        const auto& expected = state_->expected_latents;
+        const auto sequence = latents.shape.at(1);
+        const auto count = latents.numel();
+        const bool positive = state_->checked_denoisers == 0;
+        if (latents.dtype != DType::kFloat32 || !latents.data || count < expected.size() ||
+            positive != (count > expected.size()))
+            throw std::runtime_error("incorrect replay latent shape in denoiser");
+        const auto* actual = static_cast<const float*>(latents.data) + count - expected.size();
+        if (std::memcmp(actual, expected.data(), expected.size() * sizeof(float)) != 0)
+            throw std::runtime_error("denoiser did not receive the supplied initial latents");
+        if (++state_->checked_denoisers == 2)
+            throw std::runtime_error("checked both denoisers' initial latents");
+        output_.assign(count, 0.0F);
+        return {{"velocity", {output_.data(), {1, sequence, 128}, DType::kFloat32}}};
+    }
+
     std::shared_ptr<EngineState> state_;
+    std::vector<float> output_;
 };
 
 class RequestBackend final : public IBackend {
