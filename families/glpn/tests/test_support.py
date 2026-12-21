@@ -14,7 +14,7 @@ def test_glpn_resolves_trained_encoder_task():
     assert family == "glpn"
     assert support.default_task == "image_to_spatial_features"
     assert support.tasks == ("image_to_spatial_features",)
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
 
 
 def test_glpn_rejects_undeclared_checkpoint():

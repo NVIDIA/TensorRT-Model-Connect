@@ -8,6 +8,6 @@ def describe(metadata):
         return FamilySupport(
             tasks=("image_to_spatial_features",),
             default_task="image_to_spatial_features",
-            default_precision="fp32",
+            default_precision="fp16",
         )
     return None
