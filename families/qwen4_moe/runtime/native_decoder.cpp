@@ -4,7 +4,6 @@
  */
 #include "native_decoder.h"
 
-#include "experts.h"
 #include "gdn_kernels.h"
 #include "json_util.h"
 #include "ngram.h"
@@ -12,10 +11,12 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cuda_runtime_api.h>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 
 namespace trtmc::qwen4_moe {
@@ -32,6 +33,33 @@ struct SavedTensor {
 
 using Cache = std::unordered_map<std::string, SavedTensor>;
 using Module = std::unique_ptr<ITrtModule>;
+
+struct ExpertGeometry {
+    std::int32_t num_experts{0};
+    std::int32_t num_experts_per_tok{0};
+    std::int32_t moe_intermediate_size{0};
+};
+
+// One device copy of every layer's routed expert stacks (gate_up_proj then down_proj), uploaded
+// once at load and bound as inputs of the MoE engines before each layer's call.
+struct ExpertStacks {
+    std::vector<void*> layers;
+    std::size_t gate_up_bytes{0};
+    std::size_t down_bytes{0};
+
+    ExpertStacks() = default;
+    ExpertStacks(const ExpertStacks&) = delete;
+    ExpertStacks& operator=(const ExpertStacks&) = delete;
+    ~ExpertStacks() {
+        for (void* buffer : layers)
+            cudaFree(buffer);
+    }
+
+    void* gate_up(std::size_t layer) const { return layers.at(layer); }
+    void* down(std::size_t layer) const {
+        return static_cast<char*>(layers.at(layer)) + gate_up_bytes;
+    }
+};
 
 struct DualStage {
     Module prefill;
@@ -128,7 +156,8 @@ struct NativeDecoder::Impl {
     std::array<std::int32_t, 2> ngram_history{0, 0};
     std::vector<float> rotary;
     bool dual_profile{false};
-    DualStage embed, expert, combine;
+    DualStage embed, moe;
+    std::shared_ptr<ExpertStacks> experts;
     Module head;
     std::vector<DualStage> layers;
     std::vector<Cache> caches;
@@ -136,13 +165,13 @@ struct NativeDecoder::Impl {
     Impl(IBackend& backend, const ReadSection& sections, ReadRows rows,
          const nlohmann::json& layout)
         : read(sections), read_rows(std::move(rows)) {
-        if (require_int32(layout, "format", 1, 1) != 1)
-            throw std::invalid_argument("Unsupported Qwen4-MoE decoder_layout format");
+        if (require_int32(layout, "format", 1, 2) != 2)
+            throw std::invalid_argument("Unsupported Qwen4-MoE decoder_layout format; rebuild the "
+                                        "bundle with this release");
         vocab = require_int32(layout, "vocab_size", 1, 1'000'000);
         hidden = require_int32(layout, "hidden_size", 1, 32768);
         hc_count = require_int32(layout, "hc_count", 2, 16);
         hc_hidden = hc_count * hidden;
-        expert_geom.hidden_size = hidden;
         expert_geom.num_experts = require_int32(layout, "num_experts", 1, 4096);
         expert_geom.num_experts_per_tok =
             require_int32(layout, "num_experts_per_tok", 1, expert_geom.num_experts);
@@ -287,7 +316,8 @@ struct NativeDecoder::Impl {
         auto check_io = [&](const ITrtModule& mod, const std::string& stage,
                             const std::string& name, DType dtype,
                             const std::vector<std::int64_t>& shape, bool is_input,
-                            const std::vector<std::int64_t>& max_profile = {}) {
+                            const std::vector<std::int64_t>& max_profile = {},
+                            std::int64_t min_rows = 1) {
             if (!(is_input ? mod.has_input(name) : mod.has_output(name)) ||
                 mod.tensor_dtype(name) != dtype)
                 throw std::invalid_argument("Qwen4-MoE " + stage +
@@ -307,7 +337,7 @@ struct NativeDecoder::Impl {
                 const auto prof_min =
                     mod.input_profile_shape(name, mod.profile_idx(), ProfileShapeSelector::kMin);
                 auto min_expected = max_profile;
-                min_expected[0] = 1;
+                min_expected[0] = min_rows;
                 if (prof_max != max_profile || prof_min != min_expected)
                     throw std::invalid_argument("Qwen4-MoE " + stage +
                                                 " profile bounds mismatch: " + name);
@@ -339,29 +369,63 @@ struct NativeDecoder::Impl {
         check_io(*head, "head", "hyper", DType::kBFloat16, {-1, hc_hidden}, true, {1, hc_hidden});
         check_io(*head, "head", "logits", DType::kFloat32, {-1, vocab}, false);
 
-        expert = load_stage("expert", dual_profile);
-        check_stage_io(expert, "expert", "tokens", DType::kBFloat16, {-1, hidden}, true,
-                       {chunk, hidden});
-        check_stage_io(expert, "expert", "gate_up_proj", DType::kBFloat16,
-                       {2 * expert_geom.moe_intermediate_size, hidden}, true);
-        check_stage_io(expert, "expert", "down_proj", DType::kBFloat16,
-                       {hidden, expert_geom.moe_intermediate_size}, true);
-        check_stage_io(expert, "expert", "result", DType::kBFloat16, {-1, hidden}, false);
-
-        combine = load_stage("combine", dual_profile);
-        check_stage_io(combine, "combine", "skip", DType::kBFloat16, {-1, hc_hidden}, true,
-                       {chunk, hc_hidden});
-        check_stage_io(combine, "combine", "inject", DType::kBFloat16, {-1, hc_count}, true,
-                       {chunk, hc_count});
-        check_stage_io(combine, "combine", "shared", DType::kFloat32, {-1, hidden}, true,
-                       {chunk, hidden});
-        check_stage_io(combine, "combine", "weights", DType::kBFloat16,
-                       {-1, expert_geom.num_experts_per_tok}, true,
-                       {chunk, expert_geom.num_experts_per_tok});
-        check_stage_io(combine, "combine", "experts", DType::kBFloat16,
-                       {-1, expert_geom.num_experts_per_tok, hidden}, true,
-                       {chunk, expert_geom.num_experts_per_tok, hidden});
-        check_stage_io(combine, "combine", "hyper_out", DType::kBFloat16, {-1, hc_hidden}, false);
+        const auto top_k = expert_geom.num_experts_per_tok;
+        const auto inter = expert_geom.moe_intermediate_size;
+        experts = std::make_shared<ExpertStacks>();
+        experts->gate_up_bytes = static_cast<std::size_t>(expert_geom.num_experts) * 2U *
+                                 static_cast<std::size_t>(inter) *
+                                 static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
+        experts->down_bytes = experts->gate_up_bytes / 2U;
+        for (std::size_t i = 0; i < kinds.size(); ++i) {
+            const std::string section = "experts." + std::to_string(i) + ".bin";
+            const auto bytes = read(section);
+            if (bytes.size() != experts->gate_up_bytes + experts->down_bytes)
+                throw std::runtime_error("Invalid Qwen4-MoE expert stack section: " + section);
+            void* device = nullptr;
+            if (cudaMalloc(&device, bytes.size()) != cudaSuccess)
+                throw std::runtime_error("Qwen4-MoE could not allocate expert stacks of layer " +
+                                         std::to_string(i));
+            experts->layers.push_back(device);
+            if (cudaMemcpy(device, bytes.data(), bytes.size(), cudaMemcpyHostToDevice) !=
+                cudaSuccess)
+                throw std::runtime_error("Qwen4-MoE could not upload expert stacks of layer " +
+                                         std::to_string(i));
+        }
+        const std::vector<ModuleExternalBinding> expert_bindings{
+            {"gate_up_proj", experts->gate_up(0), experts->gate_up_bytes},
+            {"down_proj", experts->down(0), experts->down_bytes}};
+        auto load_moe = [&](const std::string& name) {
+            const auto plan = read(name + ".plan");
+            ModuleCreateOptions opts{};
+            opts.stream = shared_stream;
+            auto m =
+                backend.create_module_prebound(plan.data(), plan.size(), opts, expert_bindings);
+            if (!m || !m->ok())
+                throw std::runtime_error("Cannot load Qwen4-MoE TensorRT plan: " + name);
+            m->set_timing_label(name);
+            m->keep_alive(experts);
+            return m;
+        };
+        moe.decode = load_moe("moe.decode");
+        moe.prefill = chunk > 1 ? load_moe("moe.prefill") : nullptr;
+        for (ITrtModule* m : {moe.decode.get(), moe.prefill.get()}) {
+            if (m == nullptr)
+                continue;
+            const std::string stage = m == moe.decode.get() ? "moe.decode" : "moe.prefill";
+            const std::int64_t rows = m == moe.decode.get() ? 1 : chunk;
+            const std::int64_t min_rows = m == moe.decode.get() ? 1 : 2;
+            check_io(*m, stage, "gate_up_proj", DType::kBFloat16,
+                     {expert_geom.num_experts, 2 * inter, hidden}, true);
+            check_io(*m, stage, "down_proj", DType::kBFloat16,
+                     {expert_geom.num_experts, hidden, inter}, true);
+            const std::vector<std::tuple<const char*, DType, std::int64_t>> row_inputs{
+                {"skip", DType::kBFloat16, hc_hidden}, {"inject", DType::kBFloat16, hc_count},
+                {"shared", DType::kFloat32, hidden},   {"weights", DType::kBFloat16, top_k},
+                {"selected", DType::kInt32, top_k},    {"tokens", DType::kBFloat16, hidden}};
+            for (const auto& [name, dtype, width] : row_inputs)
+                check_io(*m, stage, name, dtype, {-1, width}, true, {rows, width}, min_rows);
+            check_io(*m, stage, "hyper_out", DType::kBFloat16, {-1, hc_hidden}, false);
+        }
 
         rotary.resize(static_cast<std::size_t>(capacity) * static_cast<std::size_t>(rotary_dim));
 
@@ -378,10 +442,8 @@ struct NativeDecoder::Impl {
                            {layer_chunk, hc_hidden});
             check_stage_io(mod, lname, "skip", DType::kBFloat16, {-1, hc_hidden}, false);
             check_stage_io(mod, lname, "tokens", DType::kBFloat16, {-1, hidden}, false);
-            check_stage_io(mod, lname, "selected", DType::kInt32,
-                           {-1, expert_geom.num_experts_per_tok}, false);
-            check_stage_io(mod, lname, "weights", DType::kBFloat16,
-                           {-1, expert_geom.num_experts_per_tok}, false);
+            check_stage_io(mod, lname, "selected", DType::kInt32, {-1, top_k}, false);
+            check_stage_io(mod, lname, "weights", DType::kBFloat16, {-1, top_k}, false);
             check_stage_io(mod, lname, "shared", DType::kFloat32, {-1, hidden}, false);
             check_stage_io(mod, lname, "inject", DType::kBFloat16, {-1, hc_count}, false);
 
@@ -418,10 +480,30 @@ struct NativeDecoder::Impl {
         }
     }
 
-    std::pair<SavedTensor, Cache> run_layer_slice(std::size_t layer_idx, Tensor hyper,
-                                                  const std::int32_t* pos_ptr,
-                                                  const std::uint16_t* lex_ptr,
-                                                  Cache& layer_cache) {
+    // Layer outputs that feed the MoE engines: name, dtype, and row width.
+    std::vector<std::tuple<std::string, DType, std::int64_t>> routed_outputs() const {
+        const std::int64_t top_k = expert_geom.num_experts_per_tok;
+        return {{"skip", DType::kBFloat16, hc_hidden}, {"inject", DType::kBFloat16, hc_count},
+                {"shared", DType::kFloat32, hidden},   {"weights", DType::kBFloat16, top_k},
+                {"selected", DType::kInt32, top_k},    {"tokens", DType::kBFloat16, hidden}};
+    }
+
+    // Routed experts and combine of one layer for ``rows`` rows of saved layer outputs.
+    SavedTensor run_moe(std::size_t layer_idx, Cache& routed, std::int64_t rows) {
+        ITrtModule& module = moe.select(rows);
+        module.bind_external("gate_up_proj", experts->gate_up(layer_idx));
+        module.bind_external("down_proj", experts->down(layer_idx));
+        TensorMap inputs;
+        for (auto& [name, saved] : routed)
+            inputs.emplace(name, saved.view());
+        const auto combined = module.forward(inputs);
+        return save_checked(combined.at("hyper_out"), DType::kBFloat16, {rows, hc_hidden});
+    }
+
+    // Attention and routing of one layer; returns the saved MoE inputs and the cache delta.
+    std::pair<Cache, Cache> run_attention(std::size_t layer_idx, Tensor hyper,
+                                          const std::int32_t* pos_ptr, const std::uint16_t* lex_ptr,
+                                          Cache& layer_cache) {
         const std::int64_t rows = hyper.shape[0];
         TensorMap inputs{{"hyper", hyper}};
         if (static_cast<std::int32_t>(layer_idx) == ple_layer_idx) {
@@ -439,25 +521,9 @@ struct NativeDecoder::Impl {
             inputs.emplace(name, saved.view());
 
         const auto routed = layers[layer_idx].select(rows).forward(inputs);
-        auto expert_out = run_experts(
-            *expert.prefill, expert_geom, routed.at("tokens"), routed.at("selected"),
-            [&](std::int32_t expert_id) {
-                return read("expert." + std::to_string(layer_idx) + "." +
-                            std::to_string(expert_id) + ".bin");
-            },
-            expert.decode.get());
-
-        const TensorMap combine_in{
-            {"skip", routed.at("skip")},
-            {"shared", routed.at("shared")},
-            {"inject", routed.at("inject")},
-            {"weights", routed.at("weights")},
-            {"experts", Tensor{expert_out.data(),
-                               {rows, expert_geom.num_experts_per_tok, hidden},
-                               DType::kBFloat16}}};
-        const auto combined = combine.select(rows).forward(combine_in);
-        auto out_hyper =
-            save_checked(combined.at("hyper_out"), DType::kBFloat16, {rows, hc_hidden});
+        Cache moe_inputs;
+        for (const auto& [name, dtype, width] : routed_outputs())
+            moe_inputs.emplace(name, save_checked(routed.at(name), dtype, {rows, width}));
 
         Cache delta;
         for (const auto& [name, prev] : layer_cache) {
@@ -470,9 +536,19 @@ struct NativeDecoder::Impl {
                 delta.emplace(name, save_checked(routed.at("new_" + name), prev.dtype, prev.shape));
             }
         }
-        return {std::move(out_hyper), std::move(delta)};
+        return {std::move(moe_inputs), std::move(delta)};
     }
 
+    std::pair<SavedTensor, Cache> run_layer_slice(std::size_t layer_idx, Tensor hyper,
+                                                  const std::int32_t* pos_ptr,
+                                                  const std::uint16_t* lex_ptr,
+                                                  Cache& layer_cache) {
+        auto [moe_inputs, delta] = run_attention(layer_idx, hyper, pos_ptr, lex_ptr, layer_cache);
+        return {run_moe(layer_idx, moe_inputs, hyper.shape[0]), std::move(delta)};
+    }
+
+    // Sparse full-attention layers run attention in sub-chunks of at most full_attn_chunk rows
+    // (each attends to the rows before it), then the routed experts once for the whole chunk.
     std::pair<SavedTensor, Cache> run_layer_subchunked(std::size_t layer_idx,
                                                        const SavedTensor& working,
                                                        const std::vector<std::int32_t>& slots,
@@ -520,7 +596,9 @@ struct NativeDecoder::Impl {
             }
         } rollback{layer_cache, saved_slice, base_row, capacity};
 
-        SavedTensor working_out = make_zeros(DType::kBFloat16, {n, hc_hidden});
+        Cache moe_inputs;
+        for (const auto& [name, dtype, width] : routed_outputs())
+            moe_inputs.emplace(name, make_zeros(dtype, {n, width}));
         for (std::int64_t off = 0; off < n; off += full_attn_chunk) {
             const std::int64_t sub = std::min<std::int64_t>(full_attn_chunk, n - off);
             const auto off_u = static_cast<std::size_t>(off);
@@ -531,10 +609,14 @@ struct NativeDecoder::Impl {
                 lex_rows.empty()
                     ? nullptr
                     : lex_rows.data() + off_u * static_cast<std::size_t>(ple_embed_dim);
-            auto [sub_out, sub_delta] =
-                run_layer_slice(layer_idx, sub_hyper, slots.data() + off, lex_ptr, layer_cache);
-            std::memcpy(working_out.bytes.data() + off_u * hc_row_bytes, sub_out.bytes.data(),
-                        sub_out.bytes.size());
+            auto [sub_inputs, sub_delta] =
+                run_attention(layer_idx, sub_hyper, slots.data() + off, lex_ptr, layer_cache);
+            for (auto& [name, sub_rows] : sub_inputs) {
+                auto& dst = moe_inputs.at(name);
+                const std::size_t row_bytes = dst.bytes.size() / rows_u;
+                std::memcpy(dst.bytes.data() + off_u * row_bytes, sub_rows.bytes.data(),
+                            sub_rows.bytes.size());
+            }
             for (auto& [name, next_tensor] : sub_delta) {
                 auto& work_dst = layer_cache.at(name);
                 if (name == "key" || name == "value" || name == "index_key") {
@@ -550,7 +632,7 @@ struct NativeDecoder::Impl {
                 }
             }
         }
-        return {std::move(working_out), std::move(layer_next)};
+        return {run_moe(layer_idx, moe_inputs, n), std::move(layer_next)};
     }
 };
 

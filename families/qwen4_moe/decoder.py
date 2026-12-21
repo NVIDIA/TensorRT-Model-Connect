@@ -13,7 +13,7 @@ import tensorrt as trt
 from .checkpoint import SafetensorsCheckpoint
 from .config import Qwen4MoeTextConfig
 from .delta_attention import delta_attention_sublayer
-from .moe import combine_experts, route_experts, routed_expert, write_layer_experts
+from .moe import combine_experts, route_experts, routed_experts, write_layer_expert_stacks
 from .ple import lexical_injection, write_ngram_table
 from .residual import collapse_residual
 from .sparse_attention import sparse_attention_sublayer
@@ -67,7 +67,7 @@ def decoder_layer(
     *,
     use_byok_gdn: bool | None = None,
 ) -> dict[str, trt.ITensor]:
-    """Compose one Qwen4-MoE decoder layer up to MoE routing (experts run via expert.plan)."""
+    """Compose one Qwen4-MoE decoder layer up to MoE routing (experts run in the MoE engines)."""
     updated: dict[str, trt.ITensor] = {}
     if layer_idx + 1 in config.ple_layer_ids:
         hyper, updated["new_lexical_history"] = lexical_injection(
@@ -124,11 +124,13 @@ def _build_and_write_plan(
     *,
     max_rows_override: int | None = None,
     opt_rows_override: int | None = None,
+    min_rows: int = 1,
     dual_profile: bool = False,
     verbose: bool = False,
 ) -> None:
     max_rows = chunk if max_rows_override is None else max_rows_override
     opt_rows = min(64, max_rows) if opt_rows_override is None else min(opt_rows_override, max_rows)
+    opt_rows = max(opt_rows, min_rows)
     use_dual = bool(dual_profile and max_rows > 1)
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -140,7 +142,7 @@ def _build_and_write_plan(
     def _rows(name: str, dtype: trt.DataType, *tail: int) -> trt.ITensor:
         tensor = network.add_input(name, dtype, (-1, *tail))
         tensor.set_dimension_name(0, "token_rows")
-        profile.set_shape(name, (1, *tail), (opt_rows, *tail), (max_rows, *tail))
+        profile.set_shape(name, (min_rows, *tail), (opt_rows, *tail), (max_rows, *tail))
         if decode_profile is not None:
             decode_profile.set_shape(name, (1, *tail), (1, *tail), (1, *tail))
         return tensor
@@ -174,7 +176,7 @@ def write_language_decoder(
     use_byok_gdn: bool | None = None,
     verbose: bool = False,
 ) -> None:
-    """Build and serialize all language decoder TRT plans, PLE table, and BF16 expert sections."""
+    """Build and serialize all language decoder TRT plans, PLE table, and BF16 expert stacks."""
     if chunk < 1 or capacity < chunk or capacity % config.indexer_compress_ratio != 0:
         raise ValueError(
             "Qwen4-MoE requires positive chunk <= capacity and capacity divisible by "
@@ -199,21 +201,26 @@ def write_language_decoder(
     def _head(g: TrtGraph, rows):
         return {"logits": token_logits(g, rows("hyper", bf16, config.hc_hidden_size), checkpoint, config)}
 
-    def _expert(g: TrtGraph, rows):
-        return {"result": routed_expert(g, rows("tokens", bf16, config.hidden_size), config)}
-
-    def _combine(g: TrtGraph, rows):
-        return {
-            "hyper_out": combine_experts(
-                g,
-                rows("skip", bf16, config.hc_hidden_size),
-                rows("inject", bf16, config.hc_count),
-                rows("shared", fp32, config.hidden_size),
-                rows("weights", bf16, config.num_experts_per_tok),
-                rows("experts", bf16, config.num_experts_per_tok, config.hidden_size),
-                config,
-            )
-        }
+    def _moe(g: TrtGraph, rows, *, batched: bool):
+        # The expert stacks are engine inputs: the runtime uploads each layer's stacks to the GPU
+        # once and binds them before the call, so one pair of engines serves every layer.
+        top_k = config.num_experts_per_tok
+        gate_up = g.n.add_input(
+            "gate_up_proj",
+            bf16,
+            (config.num_experts, 2 * config.moe_intermediate_size, config.hidden_size),
+        )
+        down = g.n.add_input(
+            "down_proj", bf16, (config.num_experts, config.hidden_size, config.moe_intermediate_size)
+        )
+        skip = rows("skip", bf16, config.hc_hidden_size)
+        inject = rows("inject", bf16, config.hc_count)
+        shared = rows("shared", fp32, config.hidden_size)
+        weights = rows("weights", bf16, top_k)
+        selected = rows("selected", trt.int32, top_k)
+        tokens = rows("tokens", bf16, config.hidden_size)
+        experts = routed_experts(g, tokens, selected, gate_up, down, config, batched=batched)
+        return {"hyper_out": combine_experts(g, skip, inject, shared, weights, experts, config)}
 
     from .native_kernels import gdn_kernels_available
 
@@ -224,18 +231,23 @@ def write_language_decoder(
         writer, "embed.plan", chunk, _embed, dual_profile=use_dual_profile, verbose=verbose
     )
     _build_and_write_plan(writer, "head.plan", chunk, _head, max_rows_override=1, verbose=verbose)
+    # One decode row gathers its selected experts; prompt chunks run every expert as batched GEMMs.
     _build_and_write_plan(
         writer,
-        "expert.plan",
-        chunk,
-        _expert,
-        opt_rows_override=min(16, chunk),
-        dual_profile=use_dual_profile,
+        "moe.decode.plan",
+        1,
+        lambda g, rows: _moe(g, rows, batched=False),
         verbose=verbose,
     )
-    _build_and_write_plan(
-        writer, "combine.plan", chunk, _combine, dual_profile=use_dual_profile, verbose=verbose
-    )
+    if chunk > 1:
+        _build_and_write_plan(
+            writer,
+            "moe.prefill.plan",
+            chunk,
+            lambda g, rows: _moe(g, rows, batched=True),
+            min_rows=2,
+            verbose=verbose,
+        )
 
     if config.ple_layer_ids:
         write_ngram_table(checkpoint, config, writer)
@@ -298,12 +310,12 @@ def write_language_decoder(
             dual_profile=use_dual_profile if is_linear else False,
             verbose=verbose,
         )
-        write_layer_experts(checkpoint, writer, layer_idx, config)
+        write_layer_expert_stacks(checkpoint, writer, layer_idx, config)
 
     writer.add_json(
         "decoder_layout.json",
         {
-            "format": 1,
+            "format": 2,
             "vocab_size": config.vocab_size,
             "hidden_size": config.hidden_size,
             "hc_count": config.hc_count,
