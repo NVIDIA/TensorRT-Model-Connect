@@ -112,7 +112,10 @@ def test_score_grid_matches_transformers():
         )
         assert (invalid - expected).abs().max().item() > 1e-3
     plan = _build_engine(
-        {key: value.detach().numpy() for key, value in state.items()}, config, verbose=False
+        {key: value.detach().numpy() for key, value in state.items()},
+        config,
+        verbose=False,
+        precision="fp32",
     )
     actual = _run_trt_fp32(plan, pixels, tuple(expected.shape))
     assert np.isfinite(actual).all()
