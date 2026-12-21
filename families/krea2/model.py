@@ -14,14 +14,19 @@ from torch.torch_version import TorchVersion
 
 from .networks import DenoiserInput, DenoiserOutput, ImageDecoder, TextEncoder
 from .plan_stream import PlanWriter
+from .quantization import SUPPORTED, apply, load_activation_scales, onnx_translations, scale_key
 
 
-def _write_engine(builder, logger, model, inputs, names, outputs, section, writer, root, *, dynamo):
+def _write_engine(builder, logger, model, inputs, names, outputs, section, writer, root, *, dynamo,
+                  quantized=False):
     path = root / (section + ".onnx")
+    # The quantized projections lower their custom ops to Q/DQ and TensorRT's FP4 quantize.
+    translations = onnx_translations() if quantized else None
     with torch.inference_mode():
         torch.onnx.export(
             model.eval(), inputs, str(path), input_names=names, output_names=outputs,
             dynamo=dynamo, opset_version=23 if dynamo else 18, external_data=True,
+            custom_translation_table=translations,
         )
     if section == "image":
         path = _decompose_vae_attention(path)
@@ -33,6 +38,8 @@ def _write_engine(builder, logger, model, inputs, names, outputs, section, write
     config = builder.create_builder_config()
     config.builder_optimization_level = 1
     config.clear_flag(trt.BuilderFlag.TF32)
+    if quantized:
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     with writer.open_section(section + ".plan") as plan:
         stream = PlanWriter(plan)
         if not builder.build_serialized_network_to_stream(network, config, stream):
@@ -103,9 +110,9 @@ def build(request, writer):
         raise NotImplementedError("krea2 does not support dynamic_kv_cache")
     if (request.max_batch_size != 1 or request.tensor_parallel_size != 1
             or request.context_parallel_size != 1
-            or request.quantization not in (None, "none") or request.fp32_layers
+            or request.quantization not in (None, "none", *SUPPORTED) or request.fp32_layers
             or request.video_num_frames or request.mtp_seq_len):
-        raise ValueError("Krea 2 requires single-image unquantized inference")
+        raise ValueError("Krea 2 requires single-image inference with quantization fp8, nvfp4 or none")
     height, width = request.image_height or 1024, request.image_width or 1024
     length = request.max_sequence_length or 512
     if (height, width, length) != (1024, 1024, 512):
@@ -152,6 +159,12 @@ def build(request, writer):
     hidden_size = transformer.hidden_size
     head_size = transformer.config.attention_head_dim
     image_tokens = height * width // 256
+    quantized = request.quantization in SUPPORTED
+    if quantized:
+        # The BF16 weights of the transformer blocks are quantized here; the calibrated
+        # activation scales come from the family (see quantization.py).
+        scales = load_activation_scales(scale_key(transformer.config))
+        apply(transformer.transformer_blocks, scales, request.quantization)
     # Build conditioning and the velocity network separately to keep both
     # attention regions from being lowered together as one fused graph.
     start = DenoiserInput(transformer, coordinates, image_tokens)
@@ -184,7 +197,8 @@ def build(request, writer):
         cos = torch.ones((length + image_tokens, head_size), dtype=torch.float32)
         sin = torch.zeros_like(cos)
         _write_engine(builder, logger, end, (hidden, time_embedding, modulation, attention_mask, cos, sin),
-                      conditioning, ["velocity"], "denoiser.core", writer, Path(path), dynamo=True)
+                      conditioning, ["velocity"], "denoiser.core", writer, Path(path), dynamo=True,
+                      quantized=quantized)
     del start, end
     gc.collect()
     with TemporaryDirectory(prefix="krea2-image-") as path:
