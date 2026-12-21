@@ -260,8 +260,8 @@ def test_build_rejects_unsupported_request_options(tmp_path):
 
     with pytest.raises(ValueError, match="image_to_boxes"):
         model.build(_req(task="object_detection"), None)
-    with pytest.raises(ValueError, match="fp32"):
-        model.build(_req(precision="fp16"), None)
+    with pytest.raises(ValueError, match="fp16 or fp32"):
+        model.build(_req(precision="bf16"), None)
     with pytest.raises(NotImplementedError, match="dynamic_kv_cache"):
         model.build(_req(dynamic_kv_cache=True), None)
     with pytest.raises(ValueError, match="Unsupported LW-DETR build options"):
