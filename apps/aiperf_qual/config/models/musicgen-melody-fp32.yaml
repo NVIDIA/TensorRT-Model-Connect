@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/musicgen_melody/reference/adapter.py
+  precision: fp32
+  mode: eager
+  options: {max_new_tokens: 53}  # the 54 positions include the start token
+absolute: [melody_music_parity]
+supplementary: []
+benchmarks:
+  melody_music_parity:
+    suite: musicgen-melody-prompt-parity
+    metric: audio_parity
+    gate: {min_duration_ratio: 0.99, max_duration_ratio: 1.01, min_rms_ratio: 0.9,
+           max_rms_ratio: 1.1, max_log_spectral_distance: 3.0}
+    suite_definition:
+      suite: musicgen-melody-prompt-parity
+      version: 1
+      source:
+        kind: inline
+        records:
+          - {id: rock, prompt: "Energetic rock music with electric guitar."}
+          - {id: dance, prompt: "Upbeat electronic dance music with heavy bassline and loud synths."}
+      selection: {method: first, count: 2}
+      fields: {prompt: prompt}
+      request: {do_sample: false, guidance_scale: 3.0}
+performance:
+  suite: {from_benchmark: musicgen-melody-prompt-parity}

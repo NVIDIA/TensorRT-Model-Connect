@@ -7,6 +7,22 @@ decoder with QKV bias and per-head QK-norm. The bundle holds a vision engine
 and decoder prefill and decode engines. The generation expert weights of the
 checkpoint are not used.
 
+## Public Tasks
+
+The C11 and C++17 `images_text_to_text` Task accepts a single user message containing an RGB image followed by its text instruction. The family applies the published image prompt, projects the visual features, and returns the generated suffix and token IDs. `text_continuation` uses the same decoder and accepts raw UTF-8 or tokenizer IDs. Existing `vision_language_generation` bundles remain loadable.
+
+Image builds default to a 384-token context so the 256 image placeholders
+and their framing fit. Text builds default to 256. Text and legacy profiles expose
+only continuation when the framed image cannot fit. An image-primary bundle
+must fit the image prefix and at least one output token.
+
+Both Tasks advertise the bundle's prefill length as their default output
+budget, preserving the server default. The legacy image CLI defaults to 128
+tokens. Pass `--max-new-tokens 128` to retain that budget after a rebuild.
+A nonpositive explicit limit selects 128 tokens. Raw continuation
+accepts `use_chat_template=false`. Text input is limited to 256 KiB before
+tokenization. RGB images can be at most 8192 pixels on either side.
+
 ## Quantization
 
 `quantization=fp8` (with `precision=bf16`) quantizes the original checkpoint at

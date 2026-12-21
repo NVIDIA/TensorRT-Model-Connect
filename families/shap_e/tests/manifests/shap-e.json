@@ -1,0 +1,26 @@
+{
+  "name": "shap-e",
+  "family": "shap_e",
+  "task": "text_to_mesh",
+  "hf_id": "openai/shap-e",
+  "hf_revision": "7bd337afdea1c17842e1c3cc45c4e268356dba40",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "shap-e.bundle",
+  "testcases": [
+    {
+      "name": "shap-e-red-chair",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "prompt": "a red wooden chair",
+      "seed": 42,
+      "steps": 8,
+      "guidance_scale": 4.0,
+      "max_vertex_distance": 0.004,
+      "max_mean_vertex_distance": 0.0003,
+      "max_color_mean_error": 0.003,
+      "max_relative_surface_area_error": 0.005,
+      "max_relative_face_count_error": 0.005
+    }
+  ]
+}

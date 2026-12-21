@@ -1,0 +1,171 @@
+{
+  "optional": [
+    {
+      "task": "streaming_text_continuation",
+      "command": "run",
+      "shared": true,
+      "title": "Stream text",
+      "args": "--task streaming_text_continuation --prompt \"Write a short story.\" --max-new-tokens 32",
+      "note": "Streaming is available on the single-process text generation pipeline. Check the loaded task list first.",
+      "primary": "text_continuation",
+      "single": true
+    }
+  ],
+  "controls": [
+    {
+      "name": "--max-sequence-length",
+      "scope": "Build",
+      "type": "tokens",
+      "default": "Checkpoint dependent",
+      "accepted": "Positive integer up to max_position_embeddings.",
+      "source": "families/qwen/model.py#L405-L410",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "--quantization",
+      "scope": "Build",
+      "type": "choice",
+      "default": "none",
+      "accepted": "Dense Qwen3 supports FP8 with FP16 on one GPU or BF16 with TP4.",
+      "source": "families/qwen/README.md#L87-L94",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "max_new_tokens",
+      "scope": "Continuation",
+      "type": "integer",
+      "default": "128",
+      "accepted": "0 through 2,147,483,647 within the available capacity. Zero returns an empty continuation.",
+      "source": "families/qwen/runtime/task_config.h#L28-L119",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "temperature",
+      "scope": "Continuation",
+      "type": "number",
+      "default": "1",
+      "accepted": "Finite and nonnegative.",
+      "source": "families/qwen/runtime/task_config.h#L28-L119",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "top_k",
+      "scope": "Continuation",
+      "type": "integer",
+      "default": "1",
+      "accepted": "0 through 2,147,483,647.",
+      "source": "families/qwen/runtime/task_config.h#L28-L119",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "top_p",
+      "scope": "Continuation",
+      "type": "number",
+      "default": "1",
+      "accepted": "0 through 1 inclusive.",
+      "source": "families/qwen/runtime/task_config.h#L28-L119",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "min_p",
+      "scope": "Continuation",
+      "type": "number",
+      "default": "0",
+      "accepted": "0 through 1 inclusive.",
+      "source": "families/qwen/runtime/task_config.h#L28-L119",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "seed",
+      "scope": "Continuation",
+      "type": "integer",
+      "default": "−1",
+      "accepted": "Signed 32-bit integer. Negative values select the family default.",
+      "source": "families/qwen/runtime/task_config.h#L28-L119",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "repetition_penalty",
+      "scope": "Continuation",
+      "type": "number",
+      "default": "1",
+      "accepted": "Only 1 is accepted.",
+      "source": "families/qwen/runtime/task_config.h#L28-L119",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "use_chat_template",
+      "scope": "Continuation",
+      "type": "boolean",
+      "default": "false",
+      "accepted": "true or false for text input.",
+      "source": "families/qwen/runtime/task_config.h#L28-L119",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "enable_thinking",
+      "scope": "Continuation",
+      "type": "boolean",
+      "default": "true",
+      "accepted": "true or false with a compatible chat template.",
+      "source": "families/qwen/runtime/task_config.h#L28-L119",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "system_prompt",
+      "scope": "Continuation",
+      "type": "string",
+      "default": "empty",
+      "accepted": "Requires use_chat_template=true.",
+      "source": "families/qwen/runtime/task_config.h#L28-L119",
+      "primary": "text_continuation"
+    },
+    {
+      "name": "--precision",
+      "type": "choice",
+      "default": "bf16",
+      "accepted": "FP16 or BF16.",
+      "source": "families/qwen/embedding.py#L12-L23",
+      "scope": "Build",
+      "primary": "embedding"
+    },
+    {
+      "name": "--quantization",
+      "type": "choice",
+      "default": "none",
+      "accepted": "Use the original checkpoint without quantization or mixed precision.",
+      "source": "families/qwen/embedding.py#L12-L23",
+      "scope": "Build",
+      "primary": "embedding"
+    },
+    {
+      "name": "--max-sequence-length",
+      "type": "tokens",
+      "default": "Checkpoint capacity",
+      "accepted": "1 through max_position_embeddings.",
+      "source": "families/qwen/embedding.py#L35-L39",
+      "scope": "Build",
+      "primary": "embedding"
+    },
+    {
+      "name": "--max-batch-size",
+      "type": "integer",
+      "default": "1",
+      "accepted": "One text per request on one GPU.",
+      "source": "families/qwen/embedding.py#L19-L24",
+      "scope": "Build",
+      "primary": "embedding"
+    }
+  ],
+  "illustration": {
+    "text_continuation": "question",
+    "text_generation": "question"
+  },
+  "cards": {
+    "Qwen/Qwen3-0.6B": {
+      "title": "Qwen3-0.6B",
+      "rank": 2,
+      "preferred": "qwen3-0.6b-fp16"
+    }
+  }
+}

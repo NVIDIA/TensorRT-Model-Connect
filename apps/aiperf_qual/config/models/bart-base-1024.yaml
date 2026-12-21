@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The longer context profile uses the same span-mask reconstruction benchmark as bart-base.
+absolute: [bart_denoise]

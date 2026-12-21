@@ -68,6 +68,29 @@ def test_load_model_metadata_reads_only_standard_identity_files(tmp_path: Path) 
     assert metadata.files == ("config.json", "model_index.json")
 
 
+def test_load_model_metadata_reads_modular_pipeline_identity(tmp_path: Path) -> None:
+    (tmp_path / "modular_model_index.json").write_text(
+        '{"_class_name":"ExampleModularPipeline"}', encoding="utf-8"
+    )
+    metadata = load_model_metadata(tmp_path)
+    assert metadata.pipeline_class == "ExampleModularPipeline"
+    assert metadata.files == ("modular_model_index.json",)
+
+
+def test_standard_pipeline_identity_takes_precedence_over_modular(tmp_path: Path) -> None:
+    (tmp_path / "model_index.json").write_text(
+        '{"_class_name":"ExamplePipeline"}', encoding="utf-8"
+    )
+    (tmp_path / "modular_model_index.json").write_text("invalid JSON", encoding="utf-8")
+    assert load_model_metadata(tmp_path).pipeline_class == "ExamplePipeline"
+
+
+def test_invalid_modular_pipeline_identity_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "modular_model_index.json").write_text("invalid JSON", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot read model metadata"):
+        load_model_metadata(tmp_path)
+
+
 def test_load_model_metadata_keeps_exact_snapshot_files_without_root_json(
     tmp_path: Path,
 ) -> None:
@@ -429,3 +452,8 @@ def test_variant_rejects_invalid_declarations(arguments: dict) -> None:
 def test_family_support_rejects_duplicate_variants() -> None:
     with pytest.raises(ValueError, match="unique"):
         FamilySupport(("generation",), "generation", variants=(Variant("fp16"), Variant("fp16")))
+
+
+def test_ambiguous_family_error_carries_support_resolution_phase() -> None:
+    err = AmbiguousFamilyError((("fam_a", object()), ("fam_b", object())))
+    assert "[support_resolution]" in str(err)

@@ -162,6 +162,7 @@ def test_the_near_capacity_request_covers_the_text_generation_task_under_either_
 
     assert runner.near_capacity_applies(model("text_generation"), {"prompt": "x"})
     assert runner.near_capacity_applies(model("text_continuation"), {"prompt": "x"})
+    assert runner.near_capacity_applies(model("conditional_text_generation"), {"prompt": "x"})
     assert not runner.near_capacity_applies(model("text_continuation"), {"prompt": "x", "image": "i"})
     assert not runner.near_capacity_applies(model("vision_language_generation"), {"prompt": "x"})
 
@@ -318,11 +319,15 @@ def test_the_order_check_command_builds_a_missing_bundle_and_skips_a_failed_buil
     monkeypatch.setattr(runner, "order_check", lambda environment, model, out: checked.append(model["model"]) or
                         {"model": model["model"], "status": "within-limit", "order_effect": {}, "largest": 0.0,
                          "problems": []})
+    stale = tmp_path / "order" / "broken" / "order.json"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_text(json.dumps({"model": "broken", "status": "within-limit"}))
     code = cli.main(["order-check", "--environment", str(tmp_path / "env.yaml"), "--profile", "broken", "--profile", "ok",
                      "--out-root", str(tmp_path / "order")])
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
     assert code == 0 and built == ["broken", "ok"] and checked == ["ok"]
     assert lines[0]["status"] == "build-failed" and lines[1]["status"] == "within-limit"
+    assert json.loads(stale.read_text())["status"] == "build-failed"
     assert json.loads((tmp_path / "order" / "ok" / "build.json").read_text())["status"] == "built"
 
 
@@ -417,6 +422,16 @@ def test_label_hit_and_query_hit_score_the_best_class_by_name():
     assert gold_metrics.query_hit("golf ball", zero_shot)[0] is True
     assert gold_metrics.query_hit("ball", zero_shot)[0] is True  # a suffix that is a whole word
     assert gold_metrics.query_hit("church", zero_shot)[0] is False
+
+
+def test_text_parity_bounds_the_caption_edit_distance_and_needs_a_native_caption():
+    gate = {"max_distance": 0.15}
+    native = {"text": "a cat sitting on a couch"}
+    assert gold_metrics.text_parity({"text": "A cat  sitting on a couch"}, native, gate)[0] is True
+    assert gold_metrics.text_parity({"text": "a cat sitting on a sofa"}, native, gate)[0] is False
+    assert gold_metrics.text_parity({"text": ""}, native, gate)[0] is False
+    assert gold_metrics.text_parity({"text": "a cat"}, {"text": " "}, gate)[0] is None
+    assert "text_parity" in gold_metrics.PARITY
 
 
 def test_depth_parity_applies_the_family_correlation_and_error_gate():
@@ -569,3 +584,27 @@ def test_pose_parity_compares_refined_poses_scores_and_their_ranking():
     ok, message = gold_metrics.pose_parity(swapped, native, {"max_score_abs_error": 1.0})
     assert ok is False and "ranking differs" in message
     assert gold_metrics.pose_parity({}, native, {})[0] is None
+
+
+def test_prompted_mask_parity_preserves_empty_cases_and_checks_foreground():
+    empty = {"num_masks": 0, "height": 1, "width": 2, "masks": [], "mask_kind": "binary"}
+    left = {**empty, "num_masks": 1, "masks": [1, 0]}
+    right = {**left, "masks": [0, 1]}
+    gate = {"min_mask_iou": 0.995}
+    assert gold_metrics.prompted_mask_parity(empty, empty, gate)[0] is True
+    assert gold_metrics.prompted_mask_parity(empty, {**empty, "width": 3}, gate) == (
+        False, "image shapes differ: (1, 2) vs (1, 3)",
+    )
+    assert gold_metrics.prompted_mask_parity(left, empty, gate)[0] is False
+    assert gold_metrics.prompted_mask_parity(left, right, gate)[0] is False
+    assert gold_metrics.prompted_mask_parity(left, left, gate)[0] is True
+    assert gold_metrics.prompted_mask_parity(left, {**left, "width": 3}, gate)[0] is None
+
+
+def test_rouge_l_scores_summary_order_and_missing_output():
+    problems = [{"gold": "The trees shade the park."}] * 3
+    observations = {0: {"text": "The trees shade the park."}, 1: {"text": "Park shade trees."}}
+    exact, partial, missing = gold_metrics.rouge_l_units(problems, observations)
+    assert exact == 100.0
+    assert 0 < partial < exact
+    assert missing == 0

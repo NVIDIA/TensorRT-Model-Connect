@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Family-owned FP32 graph operations for the HyperCLOVAX vision transformer."""
+
+from __future__ import annotations
+
+import numpy as np
+import tensorrt as trt
+
+
+def add_constant(network, shape, values, dtype=np.float32):
+    data = np.ascontiguousarray(np.asarray(values, dtype=dtype).reshape(shape))
+    return network.add_constant(shape, data).get_output(0)
+
+
+def add_sum(network, left, right):
+    return network.add_elementwise(left, right, trt.ElementWiseOperation.SUM).get_output(0)
+
+
+def add_linear(network, inp, weight, bias=None, dtype=np.float32, *, matmul=None):
+    """y = x @ W^T + b, matching torch.nn.Linear's weight layout.
+
+    ``matmul`` (``(network, input) -> output``) replaces the matrix product, which is how
+    a quantized projection takes its place; the bias is added the same way either way.
+    """
+    rank = len(inp.shape)
+    if matmul is not None:
+        out = matmul(network, inp)
+    else:
+        weight = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
+        shape = (1,) * (rank - 2) + tuple(weight.shape)
+        constant = add_constant(network, shape, weight.reshape(shape), dtype=dtype)
+        out = network.add_matrix_multiply(
+            inp, trt.MatrixOperation.NONE, constant, trt.MatrixOperation.TRANSPOSE
+        ).get_output(0)
+    if bias is None:
+        return out
+    bias_shape = (1,) * (rank - 1) + (-1,)
+    bias = np.asarray(bias, dtype=dtype).reshape(bias_shape)
+    return network.add_elementwise(
+        out, add_constant(network, bias.shape, bias, dtype=dtype), trt.ElementWiseOperation.SUM
+    ).get_output(0)
+
+
+def add_gelu(network, inp, dtype=np.float32):
+    """``0.5 * x * (1 + erf(x / sqrt(2)))``.
+
+    This checkpoint sets ``hidden_act: gelu``, which in the reference is the
+    exact error-function form. The tanh approximation agrees with it to about
+    1e-3 - close enough to survive a cosine and wrong enough to move the
+    features - so the form is spelled out here rather than delegated to
+    TensorRT's GELU activation, which is free to pick either.
+    """
+    rank = len(inp.shape)
+    ones = tuple([1] * rank)
+
+    def constant(value):
+        return add_constant(network, ones, np.full((1,), value), dtype=dtype)
+
+    def prod(left, right):
+        return network.add_elementwise(left, right, trt.ElementWiseOperation.PROD).get_output(0)
+
+    scaled = prod(inp, constant(1.0 / np.sqrt(2.0)))
+    erf = network.add_unary(scaled, trt.UnaryOperation.ERF).get_output(0)
+    gate = network.add_elementwise(constant(1.0), erf, trt.ElementWiseOperation.SUM).get_output(0)
+    return prod(prod(constant(0.5), inp), gate)

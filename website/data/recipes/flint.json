@@ -1,0 +1,12 @@
+{
+  "controls": [
+    {
+      "name": "--max-sequence-length",
+      "type": "tokens",
+      "default": "1024",
+      "accepted": "Use a positive integer. This family builds BF16 text generation on one GPU.",
+      "source": "families/flint/cli.py#L13-L29",
+      "scope": "Build"
+    }
+  ]
+}

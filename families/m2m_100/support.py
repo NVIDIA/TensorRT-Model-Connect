@@ -8,6 +8,6 @@ from tensorrt_model_connect.model_support import family_support
 
 describe = family_support(
     model_types=("m2m100", "m2m_100", "nllb"),
-    tasks=("text_generation",),
-    default_task="text_generation",
+    tasks=("text_translation",),
+    default_task="text_translation",
 )

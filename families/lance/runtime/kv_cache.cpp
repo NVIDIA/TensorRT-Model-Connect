@@ -5,6 +5,7 @@
 
 #include "families/lance/runtime/kv_cache.h"
 
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/trt_module.h"
 
 #include <algorithm>
@@ -209,6 +210,22 @@ void LanceKvCache::prepare_prefill_with_bidirectional_block(TensorMap& inputs, i
     write_segmented_prefill_mask(inputs, seq_len, block_start, block_end);
 }
 
+void LanceKvCache::validate_present(const ITrtModule& module, const LanceKvCacheNames& names,
+                                    int32_t columns, DType dtype, int32_t min_rows,
+                                    int32_t max_rows) {
+    for (const auto* keys : {&names.present_k, &names.present_v})
+        for (const auto& key : *keys) {
+            const auto shape = module.tensor_shape(key);
+            if (!module.has_output(key) || module.tensor_dtype(key) != dtype || shape.size() != 2 ||
+                shape.front() < min_rows || shape.front() > max_rows || shape.back() != columns)
+                throw std::runtime_error("Lance text plan has incompatible KV output: " + key);
+        }
+}
+
+void LanceKvCache::check_prefill_outputs(const ITrtModule& module, int32_t count) const {
+    validate_present(module, names_, kv_dim_, cache_dtype_, count, max_length_);
+}
+
 void LanceKvCache::bind_to(ITrtModule& module) {
     if (names_.cache_k.empty())
         throw std::runtime_error("lance KV cache has no cache tensor names");
@@ -222,6 +239,7 @@ void LanceKvCache::bind_to(ITrtModule& module) {
     if (mask_rank != 2)
         throw std::runtime_error("lance decoder has an invalid attention-mask rank");
 
+    validate_present(module, names_, kv_dim_, cache_dtype_, 1, 1);
     bound_module_ = &module;
     has_position_input_ = module.has_input(names_.position_id);
     has_mrope_position_input_ = module.has_input("mrope_position_ids");
@@ -301,37 +319,33 @@ void LanceKvCache::advance(int32_t n_tokens) {
     assert(n_tokens == 1 && "LanceKvCache::advance: only n_tokens==1 supported");
     (void)n_tokens;
 
+    // Generation stops when the cache is full (the pipeline checks before each
+    // step), so a row that does not fit is a caller error. Dropping the oldest
+    // rows instead would silently discard the prompt.
+    if (position_ >= max_length_)
+        throw std::runtime_error("LanceKvCache::advance: the KV cache is full");
+
     // Copy present K/V (single row) into cache at current position.
     // present_k_[layer] is [1, kv_dim] → copy to cache_k_[layer][position_, :]
-    auto row_bytes = static_cast<std::size_t>(kv_dim_) * cache_element_size_;
+    const auto row_bytes = static_cast<std::size_t>(kv_dim_) * cache_element_size_;
+    const auto offset = static_cast<std::size_t>(position_) * row_bytes;
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        auto li = static_cast<std::size_t>(i);
+        cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset, present_k_[li].data(),
+                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
+        cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset, present_v_[li].data(),
+                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
+    }
+    ++position_;
+}
 
-    if (position_ < max_length_) {
-        // Normal append: write to position_ slot
-        auto offset = static_cast<std::size_t>(position_) * row_bytes;
-        for (int32_t i = 0; i < num_layers_; ++i) {
-            auto li = static_cast<std::size_t>(i);
-            cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset,
-                            present_k_[li].data(), row_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset,
-                            present_v_[li].data(), row_bytes, cudaMemcpyDeviceToDevice, stream_);
-        }
-        ++position_;
-    } else {
-        // Cache full: shift [1..max) → [0..max-1), then write at tail
-        auto shift_bytes = static_cast<std::size_t>(max_length_ - 1) * row_bytes;
-        auto tail_offset = shift_bytes;
-        for (int32_t i = 0; i < num_layers_; ++i) {
-            auto li = static_cast<std::size_t>(i);
-            auto* ck = static_cast<uint8_t*>(cache_k_[li].data());
-            auto* cv = static_cast<uint8_t*>(cache_v_[li].data());
-            cudaMemcpyAsync(ck, ck + row_bytes, shift_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(cv, cv + row_bytes, shift_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(ck + tail_offset, present_k_[li].data(), row_bytes,
-                            cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(cv + tail_offset, present_v_[li].data(), row_bytes,
-                            cudaMemcpyDeviceToDevice, stream_);
-        }
-        // position_ stays at max_length_ (cache is full, all slots visible)
+void LanceKvCache::set_prompt_length(int32_t prompt_length) {
+    if (prompt_length > max_length_) {
+        throw internal::ConfigError("lance prompt has " + std::to_string(prompt_length) +
+                                    " tokens but the KV cache holds " +
+                                    std::to_string(max_length_) +
+                                    "; rebuild the bundle with a larger --max-sequence-length or "
+                                    "shorten the prompt");
     }
 }
 

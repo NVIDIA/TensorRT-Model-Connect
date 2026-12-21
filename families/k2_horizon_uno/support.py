@@ -6,7 +6,11 @@
 from tensorrt_model_connect.model_support import FamilySupport, ModelMetadata
 
 
-_SUPPORT = FamilySupport(tasks=("text_generation",), default_task="text_generation")
+_SUPPORT = FamilySupport(
+    tasks=("text_continuation", "text_generation"),
+    default_task="text_continuation",
+    default_precision="bf16",
+)
 _FILES = frozenset({"adapter_config.json", "adapter_model.safetensors"})
 
 

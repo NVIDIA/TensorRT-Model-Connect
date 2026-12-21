@@ -23,8 +23,8 @@ strategy switch, sibling-family probe, or load retry.
 
 ## Ownership after transfer
 
-The selected family implements one or more interfaces in
-`core/runtime/include/trtmc/task.h`. It owns preprocessing, postprocessing,
+The selected family implements one or more [Task interfaces](../api/task-interfaces.md)
+from `trtmc/internal/` or `trtmc/task.h`. It owns preprocessing, postprocessing,
 request orchestration, tokenizer/sampler state, family sections, and engine
 binding. It creates engines only through the abstract `IBackend`/`IEngine`
 contract. The backend owns TensorRT runtime objects, not model policy.

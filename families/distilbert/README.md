@@ -6,6 +6,33 @@ This family builds DistilBERT encoders as one TensorRT engine for the
 window is static (512 tokens by default). The manifests build fp16, bf16 and
 fp32 with tensor parallelism (4 GPUs).
 
+## Native WordPiece lowercase
+
+The native tokenizer applies Unicode scalar lowercase mappings, including the
+two-codepoint expansion of dotted I, before the existing accent-stripping stage.
+For `distilbert/distilbert-base-uncased` revision
+`12040accade4e8a0f71eabdb258fecc2e7e948be`, `МОСКВА`, `ΑΘΗΝΑ` and `İSTANBUL`
+previously produced UNK instead of the reference token IDs.
+
+`tests/generate_wordpiece_lowercase.py` reproduces the compact, family-owned
+mapping ranges with Tokenizers 0.23.3. Other versions and changed expansion
+rules are refused. The Unicode notice is installed with this family.
+`distilbert_wordpiece_lowercase` covers disabled lowercase, dotted I with and
+without accent stripping, ASCII and special framing through the public factory.
+Accent stripping uses family-owned canonical decomposition and combining-class
+data from Unicode 9.0, with nonspacing-mark categories from Unicode 8.0, matching
+the pinned reference. Hangul decomposition is algorithmic; retained nonstarters
+are stably ordered one combining run at a time. Removed class-zero marks still
+end a run. `tests/generate_wordpiece_unicode.py` reproduces
+the tables from the named official sources. Source integrity is verified outside
+family code. The
+`distilbert_wordpiece_accents` CPU target covers recursive accents, Hangul,
+category-version boundaries, long combining runs and disabled stripping.
+
+These checks do not qualify every clean-text or pretokenizer profile, malformed
+UTF-8, GPU model quality, memory, throughput or latency. Rebuild the native family
+library to apply corrected token IDs to existing bundles.
+
 ## Quantization
 
 `--precision fp16 --quantization fp8` quantizes the original checkpoint at build

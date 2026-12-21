@@ -1,0 +1,25 @@
+{
+  "name": "tvp-base",
+  "family": "tvp",
+  "task": "text_video_to_temporal_span",
+  "hf_id": "Intel/tvp-base",
+  "hf_revision": "22c974b53227d1a874a8392f139d5d3d720c3ee8",
+  "external_files": [
+    {
+      "path": "tvp-demo.mp4",
+      "url": "https://huggingface.co/datasets/Intel/tvp_demo/resolve/e643cd4fada0f8594a7e190aca20e4c235ede1e3/AK2KG.mp4"
+    }
+  ],
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "tvp-base.bundle",
+  "testcases": [
+    {
+      "name": "tvp-base-official-video",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "queries": ["a person is sitting on a bed.", "a person is sitting on a bed.", "someone stands next to a doorway"],
+      "absolute_endpoint_error_seconds": 0.04
+    }
+  ]
+}

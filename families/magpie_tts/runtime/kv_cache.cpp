@@ -155,6 +155,21 @@ void MagpieKvCache::prepare_bidirectional_step(TensorMap& inputs, int32_t seq_le
     write_bidirectional_mask(inputs, seq_len);
 }
 
+void MagpieKvCache::validate_present(const ITrtModule& module, int32_t rows) const {
+    if (rows < 1 || rows > max_length_)
+        throw std::runtime_error("Magpie requested KV rows exceed the destination cache");
+
+    for (const auto* keys : {&names_.present_k, &names_.present_v}) {
+        for (const auto& name : *keys) {
+            const auto shape = module.tensor_shape(name);
+            if (!module.has_output(name) || module.tensor_dtype(name) != cache_dtype_ ||
+                shape.size() != 2 || shape[0] < rows || shape[1] != kv_dim_)
+                throw std::runtime_error("Magpie decoder KV output disagrees with its cache: " +
+                                         name);
+        }
+    }
+}
+
 void MagpieKvCache::bind_to(ITrtModule& module) {
     if (names_.cache_k.empty())
         throw std::runtime_error("magpie_tts KV cache has no cache tensor names");
@@ -168,14 +183,14 @@ void MagpieKvCache::bind_to(ITrtModule& module) {
     if (mask_rank != 2 && mask_rank != 3)
         throw std::runtime_error("magpie_tts decoder has an invalid attention-mask rank");
 
+    if (&module != bound_module_)
+        validate_present(module, 1);
     bound_module_ = &module;
     has_position_input_ = module.has_input(names_.position_id);
     for (int32_t i = 0; i < num_layers_; ++i) {
         const auto layer = static_cast<std::size_t>(i);
         module.bind_external(names_.cache_k[layer], cache_k_[layer].data());
         module.bind_external(names_.cache_v[layer], cache_v_[layer].data());
-        module.bind_external(names_.present_k[layer], present_k_[layer].data());
-        module.bind_external(names_.present_v[layer], present_v_[layer].data());
     }
 }
 
@@ -245,38 +260,31 @@ void MagpieKvCache::advance(int32_t n_tokens) {
     assert(n_tokens == 1 && "MagpieKvCache::advance: only n_tokens==1 supported");
     (void)n_tokens;
 
-    // Copy present K/V (single row) into cache at current position.
-    // present_k_[layer] is [1, kv_dim] → copy to cache_k_[layer][position_, :]
-    auto row_bytes = static_cast<std::size_t>(kv_dim_) * cache_element_size_;
+    // Generation stops when the cache is full (the pipeline checks before each
+    // step), so a row that does not fit is a caller error. Dropping the oldest
+    // rows instead would silently discard the prompt.
+    if (position_ >= max_length_)
+        throw std::runtime_error("MagpieKvCache::advance: the KV cache is full");
 
-    if (position_ < max_length_) {
-        // Normal append: write to position_ slot
-        auto offset = static_cast<std::size_t>(position_) * row_bytes;
-        for (int32_t i = 0; i < num_layers_; ++i) {
-            auto li = static_cast<std::size_t>(i);
-            cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset,
-                            present_k_[li].data(), row_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset,
-                            present_v_[li].data(), row_bytes, cudaMemcpyDeviceToDevice, stream_);
-        }
-        ++position_;
-    } else {
-        // Cache full: shift [1..max) → [0..max-1), then write at tail
-        auto shift_bytes = static_cast<std::size_t>(max_length_ - 1) * row_bytes;
-        auto tail_offset = shift_bytes;
-        for (int32_t i = 0; i < num_layers_; ++i) {
-            auto li = static_cast<std::size_t>(i);
-            auto* ck = static_cast<uint8_t*>(cache_k_[li].data());
-            auto* cv = static_cast<uint8_t*>(cache_v_[li].data());
-            cudaMemcpyAsync(ck, ck + row_bytes, shift_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(cv, cv + row_bytes, shift_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(ck + tail_offset, present_k_[li].data(), row_bytes,
-                            cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(cv + tail_offset, present_v_[li].data(), row_bytes,
-                            cudaMemcpyDeviceToDevice, stream_);
-        }
-        // position_ stays at max_length_ (cache is full, all slots visible)
+    // Copy present K/V (single row) into cache at current position.
+    // The step profile also accepts multi-row speaker prefill. Keep its outputs in
+    // the engine-owned buffers sized for that profile and read the single step row.
+    const auto row_bytes = static_cast<std::size_t>(kv_dim_) * cache_element_size_;
+    const auto offset = static_cast<std::size_t>(position_) * row_bytes;
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        auto li = static_cast<std::size_t>(i);
+        const auto* k =
+            bound_module_ ? bound_module_->device_ptr(names_.present_k[li]) : present_k_[li].data();
+        const auto* v =
+            bound_module_ ? bound_module_->device_ptr(names_.present_v[li]) : present_v_[li].data();
+        if (!k || !v)
+            throw std::runtime_error("Magpie decoder did not supply its KV step output");
+        cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset, k, row_bytes,
+                        cudaMemcpyDeviceToDevice, stream_);
+        cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset, v, row_bytes,
+                        cudaMemcpyDeviceToDevice, stream_);
     }
+    ++position_;
 }
 
 void MagpieKvCache::reset() {

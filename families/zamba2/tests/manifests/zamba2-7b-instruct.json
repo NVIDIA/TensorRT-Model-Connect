@@ -1,0 +1,20 @@
+{
+  "name": "zamba2-7b-instruct",
+  "hf_id": "Zyphra/Zamba2-7B-Instruct",
+  "hf_revision": "3146688c5286a3d1ac54ac287bc276b6803e193e",
+  "trust_remote_code": false,
+  "family": "zamba2",
+  "task": "text_continuation",
+  "bundle": "zamba2-7b-instruct.bundle",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [
+    {
+      "name": "zamba2-7b-instruct",
+      "premerge": true,
+      "input_fixture": "zamba2-7b-instruct.json",
+      "max_new_tokens": 16
+    }
+  ]
+}

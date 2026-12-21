@@ -3,16 +3,17 @@
 
 """LeRobot GR00T N1.7 build -> bundle -> native Task API, against the pinned LeRobot reference.
 
-Every case builds the pinned ``nvidia/gr00t17-lerobot-libero_spatial-640`` checkpoint straight
+The LeRobot cases build the pinned ``nvidia/gr00t17-lerobot-libero_spatial-640`` checkpoint straight
 from its directory, runs a recorded LIBERO-spatial observation through the bundle with the
 reference's flow noise, and compares all 16 x 7 action values with the LeRobot float32 oracle
 (and, for a bfloat16 bundle, with LeRobot's own bfloat16 policy). The FP8 manifest builds the
-same checkpoint with ``quantization="fp8"``.
+same checkpoint with ``quantization="fp8"``. The Isaac LIBERO-10 case uses its own checkpoint, named
+cameras and independent Isaac/HF FP32 reference.
 """
 
 from __future__ import annotations
 
-from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.e2e_evidence import evidence_stage, record_evidence, record_reference_comparison
 
 import json
 import os
@@ -105,6 +106,13 @@ def _checkpoint_dir(manifest: dict) -> Path:
 
     The override is not TRTMC_LEROBOT_GROOT_MODEL_DIR, which CI points at the external files.
     """
+    if subdir := manifest.get("checkpoint_subdir"):
+        # The Isaac repository has four different policies under separate directories, no root
+        # config. CI stages only this revision's named files, preserving their relative paths.
+        for root in (os.environ.get(EXTERNAL_FILES_ENV), CI_ASSET_DIR):
+            if root and (Path(root) / subdir / "config.json").is_file():
+                return Path(root) / subdir
+        raise FileNotFoundError(f"{subdir} was not staged under {EXTERNAL_FILES_ENV} or {CI_ASSET_DIR}")
     explicit = os.environ.get("TRTMC_LEROBOT_GROOT_CHECKPOINT_DIR")
     if explicit:
         return _required_path(explicit, "TRTMC_LEROBOT_GROOT_CHECKPOINT_DIR")
@@ -137,7 +145,7 @@ def model_dirs(tmp_path_factory):
         name = manifest["name"]
         if name not in resolved:
             directory = _checkpoint_dir(manifest)
-            ci_tokenizer = _ci_tokenizer(manifest)
+            ci_tokenizer = None if "checkpoint_subdir" in manifest else _ci_tokenizer(manifest)
             if ci_tokenizer is not None and not (directory / TOKENIZER_FILE).is_file():
                 overlay = tmp_path_factory.mktemp(f"{name}-with-tokenizer")
                 for path in directory.iterdir():
@@ -169,7 +177,14 @@ def test_pinned_assets_are_staged(case_name: str, model_dirs) -> None:
     try:
         directory = model_dirs(manifest)
     except Exception as error:  # noqa: BLE001 - surface why the staged snapshot is unusable
-        pytest.fail(f"{manifest['hf_id']}@{manifest['hf_revision']} is not staged locally: {error}")
+        origin = manifest.get("hf_id", manifest["name"])
+        revision = manifest.get("hf_revision", manifest.get("source_revision"))
+        pytest.fail(f"{origin}@{revision} is not staged locally: {error}")
+    if subdir := manifest.get("checkpoint_subdir"):
+        for asset in manifest["external_files"]:
+            name = Path(asset["path"]).relative_to(subdir)
+            assert (directory / name).is_file(), f"staged policy missing {name}"
+        return
     missing = [name for name in MODEL_FILES if not (directory / name).is_file()]
     missing += [name for name in _staged_state_files(directory) if not (directory / name).is_file()]
     assert not missing, f"staged checkpoint is missing {missing}"
@@ -228,11 +243,11 @@ def _native_binaries() -> tuple[Path, Path]:
 def _asset(case: dict, name: str) -> Path:
     path = TEST_ROOT / case["inputs"][name]
     assert path.exists(), path
-    record_evidence("inputs", {name: path})
     return path
 
 
 def _reference(case: dict, name: str) -> np.ndarray:
+    """Read reference values without selecting the report's comparison."""
     return np.fromfile(_asset(case, name), dtype="<f4").reshape(CHUNK, ACTION_DIM)
 
 
@@ -245,16 +260,26 @@ def _metrics(got: np.ndarray, want: np.ndarray) -> dict[str, float]:
 
 
 def _run_native(binary: Path, root: Path, bundle: Path, case: dict, tmp_path: Path):
+    record_evidence("native", {})
+    record_evidence("reference", {})
     frame = _asset(case, "frame")
     observation = json.loads((frame / "observation.json").read_text(encoding="utf-8"))
+    record_evidence("inputs", {
+        "observation": observation, "camera": frame / "image.png",
+        "wrist_camera": frame / "wrist_image.png", "frame": frame,
+        "prompt": observation["task"], "comparison_variant": "primary",
+    })
     state = tmp_path / "state.f32"
     np.asarray(observation["state"], dtype="<f4").tofile(state)
     output = tmp_path / "actions.f32"
+    noise = _asset(case, "noise")
+    record_evidence("inputs", {"noise": noise})
+    cameras = case.get("cameras", CAMERAS)
     command = [
         str(binary), "--bundle", str(bundle), "--runtime-root", str(root),
-        "--camera", f"{CAMERAS[0]}={frame / 'image.png'}",
-        "--camera", f"{CAMERAS[1]}={frame / 'wrist_image.png'}",
-        "--state", str(state), "--noise", str(_asset(case, "noise")),
+        "--camera", f"{cameras[0]}={frame / 'image.png'}",
+        "--camera", f"{cameras[1]}={frame / 'wrist_image.png'}",
+        "--state", str(state), "--noise", str(noise),
         "--text", observation["task"], "--repeat", "20", "--check-rejections",
         "--output", str(output),
     ]
@@ -263,6 +288,9 @@ def _run_native(binary: Path, root: Path, bundle: Path, case: dict, tmp_path: Pa
         alternate = tmp_path / "alternate.f32"
         command += ["--alternate-text", case["alternate_task"], "--alternate-output", str(alternate)]
     environment = os.environ.copy()
+    # The released Edge logger sends INFO to stdout. This machine-readable consumer emits a
+    # single JSON result; keep SDK warnings and errors on stderr without mutating the parent.
+    environment["EDGELLM_LOG_LEVEL"] = "WARNING"
     environment["LD_LIBRARY_PATH"] = ":".join(part for part in (str(root), environment.get("LD_LIBRARY_PATH", "")) if part)
     completed = subprocess.run(command, check=False, capture_output=True, text=True, env=environment, timeout=1800)
     assert completed.returncode == 0, completed.stderr or completed.stdout
@@ -285,34 +313,76 @@ EXPECTED_REJECTIONS = {
 
 
 def _check_limits(limits: dict, case: dict, actions: np.ndarray, prefix: str) -> dict:
-    vs_fp32 = _metrics(actions, _reference(case, f"{prefix}fp32"))
-    vs_bf16 = _metrics(actions, _reference(case, f"{prefix}bf16"))
+    # Select this instruction/action pair before any reference read can fail.
+    record_evidence("native", {})
+    record_evidence("reference", {})
+    alternate = prefix == "reference_alternate_"
+    record_evidence("inputs", {"comparison_variant": "alternate" if alternate else "primary"})
+    if alternate:
+        record_evidence("inputs", {"prompt": case["alternate_task"]})
+    record_evidence("native", {"values": actions, "comparison_variant": "alternate" if alternate else "primary"})
+    reference_fp32 = _reference(case, f"{prefix}fp32")
+    record_evidence("reference", {"name": f"{prefix}fp32", "precision": "fp32", "values": reference_fp32})
+    vs_fp32 = _metrics(actions, reference_fp32)
+    record_evidence("reference", {})
+    reference_bf16 = _reference(case, f"{prefix}bf16")
+    record_evidence("reference", {"name": f"{prefix}bf16", "precision": "bf16", "values": reference_bf16})
+    vs_bf16 = _metrics(actions, reference_bf16)
+    record_evidence("reference", {"name": f"{prefix}fp32", "precision": "fp32", "values": reference_fp32})
     assert vs_fp32["max_abs"] <= limits["max_abs_vs_fp32"], vs_fp32
     assert vs_fp32["mean_abs"] <= limits["mean_abs_vs_fp32"], vs_fp32
     assert vs_fp32["cosine"] >= limits["cosine_vs_fp32_min"], vs_fp32
     if "max_abs_vs_bf16" in limits:
+        record_evidence("reference", {"name": f"{prefix}bf16", "precision": "bf16", "values": reference_bf16})
         assert vs_bf16["max_abs"] <= limits["max_abs_vs_bf16"], vs_bf16
+    record_evidence("reference", {"name": f"{prefix}fp32", "precision": "fp32", "values": reference_fp32})
+    record_reference_comparison(
+        f"Action chunk against {prefix}fp32", {"values": actions}, {"values": reference_fp32},
+        [{"name": "max_abs", "scope": "independent_reference", "actual": vs_fp32["max_abs"],
+          "operator": "<=", "expected": limits["max_abs_vs_fp32"], "passed": True},
+         {"name": "mean_abs", "scope": "independent_reference", "actual": vs_fp32["mean_abs"],
+          "operator": "<=", "expected": limits["mean_abs_vs_fp32"], "passed": True},
+         {"name": "cosine", "scope": "independent_reference", "actual": vs_fp32["cosine"],
+          "operator": ">=", "expected": limits["cosine_vs_fp32_min"], "passed": True}],
+    )
     return {"vs_fp32": vs_fp32, "vs_bf16": vs_bf16}
 
 
 def test_groot_bundle_matches_the_lerobot_reference_e2e(case_name: str, bundles, tmp_path) -> None:
     manifest, case = CASES[case_name]
+    record_evidence("inputs", {"manifest": manifest, "case": case})
+    record_evidence("checkpoint", {"hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
     limits = json.loads((THRESHOLD_ROOT / f"{case_name}.json").read_text(encoding="utf-8"))["threshold_overrides"]
+    record_evidence("thresholds", limits)
     bundle = bundles(manifest)
     with evidence_stage("native_build"):
         binary, root = _native_binaries()
     with evidence_stage("native"):
         actions, alternate, summary = _run_native(binary, root, bundle, case, tmp_path)
+    record_evidence("native", {"values": actions, "alternate": alternate, "summary": summary})
 
     assert summary["rows"] == CHUNK and summary["columns"] == ACTION_DIM
     assert np.isfinite(actions).all()
     p95 = float(np.percentile(summary["wall_ms"], 95))
-    metrics = {"primary": _check_limits(limits, case, actions, "reference_")}
+    if "checkpoint_subdir" in manifest:
+        # This is a different checkpoint from LeRobot. Its independently generated Isaac FP32
+        # reference does not depend on which backend the builder chose.
+        reference_fp32 = _reference(case, "reference_fp32")
+        record_evidence("reference", {"name": "Isaac FP32", "values": reference_fp32})
+        primary = _metrics(actions, reference_fp32)
+        record_evidence("isaac_reference", primary)
+        assert primary["max_abs"] <= limits["max_abs_vs_fp32"], primary
+        assert primary["cosine"] >= limits["cosine_vs_fp32_min"], primary
+        assert primary["mean_abs"] <= limits["mean_abs_vs_fp32"], primary
+        metrics = {"primary": {"vs_fp32": primary}}
+    else:
+        metrics = {"primary": _check_limits(limits, case, actions, "reference_")}
     if alternate is not None:
         # Same images and state, another instruction: the bundle follows the text it is given and
         # keeps nothing between calls, so the first instruction's chunk comes back unchanged.
         assert summary["stateless"] is True
         metrics["alternate"] = _check_limits(limits, case, alternate, "reference_alternate_")
+        # This diagnostic read must not replace the alternate comparison shown above.
         followed = _metrics(alternate, _reference(case, "reference_fp32"))["max_abs"]
         assert metrics["alternate"]["vs_fp32"]["max_abs"] < followed, (metrics["alternate"], followed)
     record_evidence("metrics", {**metrics, "chunk_inference_p95_ms": p95, "bundle_load_ms": summary["load_ms"],

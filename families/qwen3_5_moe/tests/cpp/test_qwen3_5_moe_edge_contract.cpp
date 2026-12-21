@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "families/qwen3_5_moe/runtime/edge_llm/contract.h"
+#include "trtmc/internal/config.h"
 
 #include <functional>
 #include <iostream>
@@ -50,7 +51,11 @@ int main() {
         [](auto& c) { c.min_p = 0.1F; },
         [](auto& c) { c.seed = 42; },
         [](auto& c) { c.eos_token_id = 9; },
+#ifndef TRTMC_QWEN35_MOE_EDGE_0121
         [](auto& c) { c.repetition_penalty = 1.1F; },
+#endif
+        [](auto& c) { c.repetition_penalty = 0; },
+        [](auto& c) { c.repetition_penalty = std::numeric_limits<float>::quiet_NaN(); },
         [](auto& c) { c.lora_adapter_id = "adapter"; },
         [](auto& c) { c.stop_on_boxed_answer = true; },
         [](auto& c) { c.text_generation_mode = "diffusion"; },
@@ -75,6 +80,13 @@ int main() {
     }
     edge::validate_capacity(5, 1024, 1024, 1019);
     rejects([] { edge::validate_capacity(5, 1024, 1024, 1020); });
+    bool request_error = false;
+    try {
+        edge::validate_capacity(5, 1024, 1024, 1020);
+    } catch (const trtmc::internal::ConfigError&) {
+        request_error = true;
+    }
+    check(request_error, "The server answers a capacity overflow as an invalid request");
     rejects([] { edge::validate_capacity(1024, 512, 2048, 1); });
     rejects([] { edge::validate_capacity(0, 1024, 1024, 1); });
     rejects([] { edge::validate_capacity(5, 1024, 1024, 0); });

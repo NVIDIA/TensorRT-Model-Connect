@@ -13,14 +13,14 @@ from typing import Any, Iterable, Mapping
 
 from tensorrt_model_connect import family_cli
 
-from .task_adapters import default_operation, resolve_task_case, supported_tasks
+from .task_adapters import ExternalRecordCase, default_operation, resolve_task_case, supported_tasks
 from .types import BenchmarkError, MeasurementSpec, ModelDescriptor, ResolvedCase
 
 
 _OVERRIDE_NAMESPACES = {"request", "measurement", "telemetry"}
 _MANIFEST_METADATA_FIELDS = {
     "name", "bundle", "family", "task", "precision", "testcases", "hf_id", "hf_revision",
-    "trust_remote_code", "hf_dependencies", "reference_precision", "external_files",
+    "trust_remote_code", "hf_dependencies", "reference_precision", "external_files", "compatible_bundle_tasks",
     "base_reference_trust_remote_code", "build",
     "tensor_parallel_size", "context_parallel_size",
     # Family E2E settings: the native reference's device placement and the Edge-path requirement.
@@ -37,6 +37,18 @@ def family_build_spec(family: str) -> dict[str, Any] | None:
     if descriptor is None:
         return None
     return next((command for command in descriptor["commands"] if command["name"] == "build"), None)
+
+
+def _compatible_bundle_tasks(raw: Mapping[str, Any], spec: Mapping[str, Any] | None, path: Path) -> tuple[str, ...]:
+    if "compatible_bundle_tasks" not in raw:
+        return ()
+    tasks = raw["compatible_bundle_tasks"]
+    selector = next((arg for arg in (spec or {}).get("arguments", ()) if arg["name"] == "task"), {})
+    choices = selector.get("choices", ())
+    if (not isinstance(tasks, list) or not all(isinstance(task, str) and task in choices for task in tasks)
+            or len(tasks) != len(set(tasks)) or raw["task"] in tasks or raw["task"] not in choices):
+        raise BenchmarkError(f"{path}: compatible_bundle_tasks must name distinct alternate family build task choices")
+    return tuple(tasks)
 
 
 def _family_build_settings(
@@ -266,6 +278,7 @@ class ManifestCatalog:
             testcases=tuple(testcases),
             build_settings=settings,
             parallelism=parallelism if any(size is not None for size in parallelism) else None,
+            compatible_bundle_tasks=_compatible_bundle_tasks(raw, spec, path),
         )
 
 
@@ -318,15 +331,37 @@ def resolve_case(
     operation: str | None = None,
     selected_task: str | None = None,
     overrides: Mapping[str, Any] | None = None,
+    bundle_only: bool = False,
+    external_request: Mapping[str, Any] | None = None,
 ) -> ResolvedCase:
+    """The testcase as a benchmark case. ``bundle_only`` (preparing or listing bundles, which need no request):
+    a testcase that is not a request trtmc-bench can build still resolves, with ``request_error`` set."""
     testcase = _select_testcase(model, case_name)
     task = selected_task_for_case(model, case_name, selected_task=selected_task)
-    resolution = resolve_task_case(
-        task,
-        testcase,
-        model.manifest_path.parent.parent,
-        operation=operation,
-    )
+    request_case = ExternalRecordCase(testcase, external_request) if external_request is not None else testcase
+    try:
+        resolution = resolve_task_case(
+            task,
+            request_case,
+            model.manifest_path.parent.parent,
+            operation=operation,
+        )
+    except BenchmarkError as error:
+        if not bundle_only:
+            raise
+        return apply_overrides(ResolvedCase(
+            name=str(testcase["name"]),
+            model=model,
+            testcase_name=str(testcase["name"]),
+            bundle_path=bundle_path.expanduser().resolve(),
+            operation=operation or default_operation(task),
+            request={},
+            runtime_root=None,
+            measurement=MeasurementSpec(warmup=0, iterations=1),
+            sources={},
+            selected_task=task if task != model.task else None,
+            request_error=str(error),
+        ), overrides or {})
     explicit_task = selected_task is not None or "selected_task" in testcase
     if explicit_task and resolution.task != task:
         raise BenchmarkError("operation cannot change an explicitly selected Task")
@@ -358,6 +393,13 @@ def resolve_case(
         sources=sources,
         selected_task=resolution.task if explicit_task or resolution.task != model.task else None,
     )
+    # Preserve explicit zero dimensions before the build profile fills omitted fields.
+    values = request_case.worker_overrides(resolution.request) if isinstance(request_case, ExternalRecordCase) else {}
+    if values:
+        resolved = resolved.with_values(
+            request={**resolved.request, **values},
+            sources={**resolved.sources, **{name: "external record" for name in values}},
+        )
     return apply_overrides(resolved, overrides or {})
 
 
@@ -400,6 +442,16 @@ def apply_overrides(case: ResolvedCase, overrides: Mapping[str, Any]) -> Resolve
     request = dict(case.request)
     measurement = case.measurement
     sources = dict(case.sources)
+    # An override or sweep must not reintroduce the other spelling of a supplied operand.
+    supplied = {key for key, origin in sources.items() if origin == "external record"}
+    if "frame_paths" in supplied:
+        supplied.add("num_frames")
+    if supplied & {"image_path", "image_paths", "frame_paths"}:
+        supplied.update(("image_path", "image_paths", "frame_paths"))
+    if supplied & {"prompt", "token_ids"}:
+        supplied.update(("prompt", "token_ids"))
+    if case.effective_task == "masked_video_text_to_video" and supplied & {"mask", "mask_path"}:
+        supplied.update(("mask", "mask_path"))
     for field, value in overrides.items():
         namespace, separator, name = field.partition(".")
         if not separator or namespace not in _OVERRIDE_NAMESPACES or not name:
@@ -407,6 +459,14 @@ def apply_overrides(case: ResolvedCase, overrides: Mapping[str, Any]) -> Resolve
                 f"override must be request.*, measurement.*, or telemetry.*: {field!r}"
             )
         if namespace == "request":
+            if name in supplied:
+                continue
+            if case.effective_task == "masked_video_text_to_video" and name in {"mask", "mask_path"}:
+                other = "mask_path" if name == "mask" else "mask"
+                if f"request.{other}" in overrides:
+                    raise BenchmarkError("supply only one of mask or mask_path")
+                request.pop(other, None)
+                sources.pop(other, None)
             request[name] = value
             sources[name] = "benchmark override"
         elif namespace == "measurement":

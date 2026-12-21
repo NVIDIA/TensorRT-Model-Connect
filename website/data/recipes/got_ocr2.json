@@ -1,0 +1,22 @@
+{
+  "illustration": {
+    "images_text_to_text": "ocr",
+    "PaddlePaddle/PP-Chart2Table_safetensors": "chart-table"
+  },
+  "profiles": {
+    "got-ocr-2.0-hf-fp32": {
+      "run": [
+        "Read a document",
+        "--image document.png --prompt \"\"",
+        "Leave the text empty to use the built-in document prompt."
+      ]
+    },
+    "pp-chart2table-fp32": {
+      "run": [
+        "Read a chart",
+        "--image chart.png --prompt \"\"",
+        "Supply a chart and an empty prompt to extract its data."
+      ]
+    }
+  }
+}

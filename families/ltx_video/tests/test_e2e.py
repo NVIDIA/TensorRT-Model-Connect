@@ -19,7 +19,7 @@ import numpy as np
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "ltx_video"
-TASKS = frozenset({"image_generation"})
+TASKS = frozenset({"text_to_video"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -117,9 +117,22 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
-def _runtime(manifest: dict) -> tuple[Path, Path]:
-    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
-    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
+def _runtime(manifest: dict) -> tuple[Path, Path, Path]:
+    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT").resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    helper = native_build / "test_ltx_video_sdk"
+    targets = [helper.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime_root and (runtime_root / "trtmc").is_file():
+        binary = runtime_root / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1800)
+    for executable in (binary, helper):
+        assert executable.is_file() and os.access(executable, os.X_OK), f"missing executable: {executable}"
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
     import torch
@@ -129,7 +142,7 @@ def _runtime(manifest: dict) -> tuple[Path, Path]:
     assert torch.cuda.device_count() >= required_gpus, (
         f"selected {FAMILY} E2E requires {required_gpus} GPUs, found {torch.cuda.device_count()}"
     )
-    return (binary, runtime_root)
+    return binary, runtime_root, helper
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -286,6 +299,35 @@ def _native(
     return payload
 
 
+def _verify_public_clients(consumer, runtime_root, bundle, case, manifest, actual, tmp_path):
+    from PIL import Image
+
+    frames, height, width = (int(manifest[key]) for key in ("video_num_frames", "image_height", "image_width"))
+    fixture = tmp_path / "public-video.json"
+    fixture.write_text(json.dumps({
+        "prompt": _case_text(case), "seed": int(case["seed"]), "steps": int(case["num_inference_steps"]),
+        "guidance": float(case["guidance_scale"]), "height": height, "width": width,
+        "frames": frames, "fps": 25.0, "latents": str(tmp_path / "initial-latents.raw"),
+    }))
+    actual_png = np.stack([np.asarray(Image.open(path).convert("RGB")) for path in sorted(Path(actual["artifact"]).glob("*.png"))])
+    assert actual_png.shape == (frames, height, width, 3)
+    previous = None
+    receipts = []
+    for language in ("c", "cpp"):
+        path = tmp_path / f"public-{language}.f32"
+        cmd = [str(consumer), language, str(bundle), str(runtime_root), str(fixture), str(path)]
+        subprocess.run(cmd,check=True,timeout=1800)
+        clip = np.fromfile(path, np.float32).reshape(frames, height, width, 3)
+        assert np.isfinite(clip).all() and (clip >= 0).all() and (clip <= 1).all()
+        np.testing.assert_array_equal(np.floor(clip * 255.0 + 0.5).astype(np.uint8), actual_png)
+        if previous is not None:
+            np.testing.assert_array_equal(clip, previous)
+        previous = clip
+        receipts.append({"language": language, "frame_count": frames, "shape": list(clip.shape),
+                         "float_count": int(clip.size), "checked_png_frames": len(actual_png)})
+    record_evidence("public_clients", receipts)
+
+
 def _official_reference(
     model_dir: Path,
     manifest: dict,
@@ -361,7 +403,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
-    binary, runtime_root = _runtime(manifest)
+    binary, runtime_root, consumer = _runtime(manifest)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
@@ -378,3 +420,5 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("reference", reference_snapshot(expected))
     with evidence_stage("compare"):
         _assert_contract(actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name)))
+    with evidence_stage("public_sdk"):
+        _verify_public_clients(consumer, runtime_root, bundle, case, manifest, actual, tmp_path)

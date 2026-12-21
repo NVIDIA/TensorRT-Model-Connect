@@ -1,0 +1,17 @@
+{
+  "name": "groupvit-gcc-yfcc-text",
+  "hf_id": "nvidia/groupvit-gcc-yfcc",
+  "hf_revision": "751f6d9a37c9e9e42ba527cc99d3c21b137bd2a3",
+  "family": "groupvit",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "groupvit-gcc-yfcc-text.bundle",
+  "testcases": [
+    {
+      "name": "groupvit-gcc-yfcc-text",
+      "premerge": true
+    }
+  ]
+}

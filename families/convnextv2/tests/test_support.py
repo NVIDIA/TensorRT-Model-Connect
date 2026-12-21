@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+
+from families.convnextv2.support import describe
+from tensorrt_model_connect.model_support import ModelMetadata
+
+
+def test_transformers_classifier_owns_class_scores():
+    support = describe(
+        ModelMetadata(
+            {"model_type": "convnextv2", "architectures": ["ConvNextV2ForImageClassification"]},
+            {},
+        )
+    )
+    assert support is not None
+    assert support.tasks == ("image_to_class_scores",)
+    assert support.default_task == "image_to_class_scores"
+    assert support.default_precision == "fp32"
+    assert [(variant.precision, variant.quantization) for variant in support.variants] == [
+        ("fp32", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model_type", "architecture"),
+    [
+        ("convnext", "ConvNextForImageClassification"),
+        ("convnextv2", "ConvNextV2Model"),
+        ("convnextv2", "ConvNextV2Backbone"),
+    ],
+)
+def test_other_tasks_and_backbones_are_not_claimed(model_type, architecture):
+    assert (
+        describe(
+            ModelMetadata(
+                {"model_type": model_type, "architectures": [architecture]},
+                {},
+            )
+        )
+        is None
+    )

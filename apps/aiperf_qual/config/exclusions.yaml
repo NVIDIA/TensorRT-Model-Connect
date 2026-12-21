@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Ready catalog profiles that no machine runs: the qualification cannot qualify them as cataloged. A profile whose
+# Task has no defaults (config/tasks.yaml) is left out without an entry here; what one kind of hardware cannot run
+# belongs in config/platforms/, what one machine cannot run in its environment's models.exclude. Each entry is
+# {profile: <name or glob pattern>, reason}, and the run's excluded.json keeps the reason. A change that lets the
+# qualification serve a profile removes its entry in the same pull request.
+exclude:
+  - profile: nemotron-omni-nvfp4-text-image
+    reason: the native reference cannot load the checkpoint, which needs its own modeling code and is ModelOpt mixed FP8/NVFP4 (Transformers has no modelopt quantizer); the family's independent reference is a pinned vLLM snapshot, and AIPerf has no vLLM native backend
+  - profile: minimax-m2.5-fp32
+    reason: 230B-parameter FP8 MoE checkpoint whose family reference streams active experts on demand for single-token logits; full FP32 expansion cannot be served as a live single-GPU Transformers reference
+  - profile: mpt-tiny-random-fp32
+    reason: random-weight test model; there is no accuracy to measure, and its legacy checkpoint omits tied lm_head weights required by stock Transformers loading
+  - profile: nemotron-bolt-74b-prepared
+    reason: prepared NemotronH_Omni_Reasoning_V3 multimodal checkpoint with custom GGUF/ModelOpt packaging that Transformers cannot load natively
+  - profile: qwen38-flash-next-nvfp4
+    reason: Qwen4ExpForConditionalGeneration ModelOpt NVFP4 checkpoint that Transformers cannot load natively (no unquantized reference checkpoint or modelopt quantizer in Transformers)
+  - profile: qwen3-moe-tiny-random
+    reason: random-weight test model; there is no accuracy to measure, and its timing of a few ms per call adds no qualification signal (on Jetson Thor it varied beyond the 5% comparability bound)
+  - profile: tiny-ernie-image
+    reason: The synthetic checkpoint has a zero denoiser output head. The family end-to-end tests cover fixed-noise pixel parity and a separate nonzero denoiser fixture.

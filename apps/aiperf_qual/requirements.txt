@@ -13,6 +13,8 @@ soundfile
 transformers==5.23.0
 # chrF++ of translations (absolute accuracy)
 sacrebleu==2.5.1
+# ROUGE-L of summaries (absolute accuracy)
+rouge-score==0.1.2
 # COCO mAP of detections (absolute accuracy)
 pycocotools==2.0.10
 # S3DIS point-cloud blocks (the PointNet authors' HDF5 release)

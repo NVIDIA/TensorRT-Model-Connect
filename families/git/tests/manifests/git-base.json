@@ -1,0 +1,20 @@
+{
+  "name": "git-base",
+  "hf_id": "microsoft/git-base",
+  "hf_revision": "1f7fe8444292beb4a259e3a5b6eba440cd5999d4",
+  "bundle": "git-base.bundle",
+  "family": "git",
+  "task": "vision_language_generation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "git-base-greedy-caption",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 32,
+      "prefix": "an image of"
+    }
+  ]
+}

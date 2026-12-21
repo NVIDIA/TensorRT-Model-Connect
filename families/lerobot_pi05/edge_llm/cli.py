@@ -109,7 +109,10 @@ def build(*, model: str, output: Path, pi05_policy_config: str | None = None, re
             (overlay / name).symlink_to((source / name).resolve())
         (overlay / "assets").mkdir()
         policy = POLICIES[pi05_policy_config]
-        _asset(source / "assets/norm_stats.json", overlay / "assets/norm_stats.json",
+        norm_stats = source / "assets/norm_stats.json"
+        if not norm_stats.is_file() and (source / f"{pi05_policy_config}_norm_stats.json").is_file():
+            norm_stats = source / f"{pi05_policy_config}_norm_stats.json"
+        _asset(norm_stats, overlay / "assets/norm_stats.json",
                "https://storage.googleapis.com/openpi-assets/checkpoints/"
                + policy.stats_subdir + "/norm_stats.json?generation=" + policy.stats_generation)
         _asset(source / "tokenizer.model", overlay / "tokenizer.model",

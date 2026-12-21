@@ -1,0 +1,6 @@
+# Install after torch with --no-build-isolation; reference only.
+detectron2 @ git+https://github.com/facebookresearch/detectron2.git@247691a1c292654867deb35cabb27f18d75a1363
+
+# Transformers 5.20 LayoutLMv2ImageProcessor uses Torchvision v2.
+torch==2.12.0
+torchvision==0.27.0

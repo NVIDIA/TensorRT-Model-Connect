@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -30,7 +31,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY, path
-        assert manifest["task"] == "text_generation", path
+        assert manifest["task"] == "text_continuation", path
         assert isinstance(manifest["precision"], str), path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert isinstance(manifest["tensor_parallel_size"], int), path
@@ -79,8 +80,8 @@ def _required_environment(tp_size: int):
     assert binary_value, "selected E2E requires TRTMC_BINARY"
     assert runtime_value, "selected E2E requires TRTMC_RUNTIME_ROOT"
 
-    binary = Path(binary_value)
-    runtime_root = Path(runtime_value)
+    binary = Path(binary_value).resolve()
+    runtime_root = Path(runtime_value).resolve()
     assert binary.is_file() and os.access(binary, os.X_OK), binary
     assert runtime_root.is_dir(), runtime_root
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file(), runtime_root
@@ -142,7 +143,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
             model_dir=model_dir,
             output_path=bundle,
             family=_FAMILY,
-            task="text_generation",
+            task="text_continuation",
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
@@ -165,7 +166,7 @@ def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
     record_evidence("native", {"stdout": getattr(inspected, "stdout", None), "stderr": getattr(inspected, "stderr", None)})
     payload = json.loads(inspected.stdout)
     assert payload["family"] == _FAMILY
-    assert payload["task"] == "text_generation"
+    assert payload["task"] == "text_continuation"
     if tp_size > 1:
         rank_sections = {
             name
@@ -195,6 +196,10 @@ def _native_arguments(bundle: Path, runtime_root: Path, prompt: str, case: dict)
         "repetition_penalty": "--repetition-penalty",
         "use_chat_template": "--use-chat-template",
         "enable_thinking": "--enable-thinking",
+        "eos_token_id": "--eos-token-id",
+        "generation_mode": "--generation-mode",
+        "stop_on_boxed_answer": "--stop-on-boxed-answer",
+        "stop_check_interval": "--stop-check-interval",
     }
     for field, option in options.items():
         if field not in case:
@@ -204,6 +209,25 @@ def _native_arguments(bundle: Path, runtime_root: Path, prompt: str, case: dict)
             value = "true" if value else "false"
         arguments.extend([option, str(value)])
     return arguments
+
+
+def _invoke(command: list[str], tp_size: int, tmp_path: Path):
+    environment = dict(os.environ)
+    # Each collective launch needs a fresh NCCL unique ID, including repeated requests.
+    with tempfile.TemporaryDirectory(dir=tmp_path) as rendezvous_dir:
+        if tp_size > 1:
+            environment["TRTMC_NCCL_RENDEZVOUS"] = str(Path(rendezvous_dir) / "nccl.id")
+            prefix = ["mpirun", "--tag-output", "-np", str(tp_size)]
+            for name in ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "TRTMC_NCCL_RENDEZVOUS"):
+                if name in environment:
+                    prefix.extend(["-x", name])
+            command = [*prefix, *command]
+        record_evidence("commands", {"argv": command})
+        completed = subprocess.run(
+            command, capture_output=True, text=True, timeout=600, env=environment,
+        )
+        assert completed.returncode == 0, completed.stderr
+        return completed
 
 
 def _run_native(
@@ -216,24 +240,7 @@ def _run_native(
     tmp_path: Path,
 ) -> dict:
     command = [str(binary), *_native_arguments(bundle, runtime_root, prompt, case)]
-    environment = dict(os.environ)
-    if tp_size > 1:
-        environment["TRTMC_NCCL_RENDEZVOUS"] = str(tmp_path / "nccl.rendezvous")
-        prefix = ["mpirun", "--tag-output", "-np", str(tp_size)]
-        for name in ("LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "TRTMC_NCCL_RENDEZVOUS"):
-            if name in environment:
-                prefix.extend(["-x", name])
-        command = [*prefix, *command]
-
-    completed = subprocess.run(
-        command,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=600,
-        env=environment,
-    )
-    record_evidence("commands", {"argv": getattr(completed, "args", None)})
+    completed = _invoke(command, tp_size, tmp_path)
     record_evidence("native", {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
     if tp_size == 1:
         return json.loads(completed.stdout)
@@ -327,56 +334,6 @@ def _record_text_diagnostics(native_ids: list[int], reference_ids: list[int]) ->
     })
 
 
-def _gptq_fp32_reference(model_dir, torch, device):
-    """Load the stored GPTQ-v1 numbers into HF, without using either backend's unpacker."""
-    from contextlib import ExitStack
-
-    from safetensors import safe_open
-    from transformers import AutoConfig, AutoModelForCausalLM, GenerationConfig
-
-    config = AutoConfig.from_pretrained(model_dir, local_files_only=True)
-    quant = config.quantization_config
-    assert quant["quant_method"] == "gptq" and quant["bits"] == 8
-    assert quant["group_size"] == -1 and quant["sym"] and not quant["desc_act"]
-    del config.quantization_config  # HF must execute floating-point math, not a GPTQ kernel.
-    with torch.device(device):
-        model = AutoModelForCausalLM.from_config(config, dtype=torch.float32).eval()
-    model.generation_config = GenerationConfig.from_pretrained(model_dir, local_files_only=True)
-    mapping = json.loads((model_dir / "model.safetensors.index.json").read_text())["weight_map"]
-    used = set()
-    with ExitStack() as stack, torch.no_grad():
-        shards = {
-            name: stack.enter_context(safe_open(model_dir / name, framework="pt", device="cpu"))
-            for name in set(mapping.values())
-        }
-
-        def tensor(key):
-            used.add(key)
-            return shards[mapping[key]].get_tensor(key)
-
-        shifts = torch.tensor([0, 8, 16, 24], dtype=torch.int32)
-        for name, param in model.named_parameters():
-            if name in mapping:
-                param.copy_(tensor(name))
-                continue
-            assert name.endswith(".weight"), name
-            prefix = name.removesuffix("weight")
-            words = tensor(prefix + "qweight")
-            zeros = tensor(prefix + "qzeros")
-            groups = tensor(prefix + "g_idx")
-            scale = tensor(prefix + "scales").float()
-            assert zeros.shape[0] == scale.shape[0] == 1 and not groups.any()
-            # GPTQ packs input bytes in qweight and output bytes in qzeros.
-            # In v1 qzeros stores the mathematical zero point minus one.
-            codes = ((words[:, None, :] >> shifts[None, :, None]) & 255).reshape(-1, words.shape[1])
-            zero = ((zeros[:, :, None] >> shifts) & 255).reshape(1, -1) + 1
-            weight = (codes - zero).float().mul_(scale).T
-            assert weight.shape == param.shape
-            param.copy_(weight)
-        assert used == set(mapping), "FP32 reference did not consume every checkpoint tensor"
-    return model
-
-
 def _hf_reference(
     model_dir: Path,
     manifest: dict,
@@ -384,7 +341,7 @@ def _hf_reference(
     prompt: str,
     actual_ids: list[int],
     torch,
-) -> tuple[list[int], str, float | None, str]:
+) -> tuple[list[int], str, float | None, str, list[int]]:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     trust_remote_code = bool(manifest.get("trust_remote_code", False))
@@ -405,7 +362,9 @@ def _hf_reference(
     assert reference_precision in dtypes, reference_precision
     if manifest.get("quantization") == "w8a16":
         assert reference_precision == "fp32"
-        model = _gptq_fp32_reference(model_dir, torch, "cuda")
+        from families.mistral.reference.gptq import load_fp32
+
+        model = load_fp32(model_dir, torch, "cuda")
     else:
         model = (
             AutoModelForCausalLM.from_pretrained(
@@ -474,7 +433,7 @@ def _hf_reference(
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    return reference_ids, reference_text, sampling_support, actual_decoded
+    return reference_ids, reference_text, sampling_support, actual_decoded, prompt_ids
 
 
 def _normalized_edit_distance(left: str, right: str) -> float:
@@ -543,6 +502,11 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     binary, runtime_root, torch = _required_environment(tp_size)
     model_dir = _checkpoint(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    consumer = build_dir / "test_mistral_sdk"
+    if (build_dir / "CMakeCache.txt").is_file() and os.access(build_dir, os.W_OK):
+        subprocess.run(["cmake", "--build", str(build_dir), "--target", consumer.name], check=True)
+    assert consumer.is_file() and os.access(consumer, os.X_OK), consumer
     prompt = _prompt(case)
     record_evidence("inputs", {"prompt": prompt})
     bundle = tmp_path / manifest["bundle"]
@@ -593,4 +557,14 @@ def test_e2e(case_name: str, request, tmp_path: Path) -> None:
     if not _is_sampling(case):
         _record_text_diagnostics(payload["token_ids"], reference[0])
     with evidence_stage("compare"):
-        _assert_correctness(payload, case, record_evidence("thresholds", _thresholds(case_name)), *reference)
+        _assert_correctness(payload, case, record_evidence("thresholds", _thresholds(case_name)), *reference[:4])
+    with evidence_stage("sdk"):
+        names = ("max_new_tokens", "temperature", "top_k", "top_p", "min_p", "seed",
+                 "repetition_penalty", "use_chat_template", "enable_thinking", "eos_token_id",
+                 "generation_mode", "stop_on_boxed_answer", "stop_check_interval")
+        config = {name: case[name] for name in names if name in case}
+        fixture = tmp_path / "sdk-fixture.json"
+        fixture.write_text(json.dumps({"prompt": prompt, "source_ids": reference[4], "config": config,
+                                       "target_ids": payload["token_ids"], "text": payload["text"]}))
+        for language in ("c", "cpp"):
+            _invoke([str(consumer), str(bundle), str(runtime_root), str(fixture), language], tp_size, tmp_path)

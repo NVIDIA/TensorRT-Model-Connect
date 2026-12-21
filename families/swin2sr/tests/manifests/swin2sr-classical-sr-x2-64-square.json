@@ -1,0 +1,19 @@
+{
+  "name": "swin2sr-classical-sr-x2-64-square",
+  "hf_id": "caidas/swin2SR-classical-sr-x2-64",
+  "hf_revision": "cee1c923c6a37361c6e5650b65dcf4be821e5d52",
+  "bundle": "swin2sr-classical-sr-x2-64-square.bundle",
+  "family": "swin2sr",
+  "task": "images_text_to_image_edit",
+  "precision": "fp32",
+  "image_height": 64,
+  "image_width": 64,
+  "testcases": [
+    {
+      "name": "swin2sr-classical-sr-x2-64-square",
+      "premerge": true,
+      "test_image": "data/square.png"
+    }
+  ],
+  "tensor_parallel_size": 1
+}

@@ -4,7 +4,11 @@
 # Complete-network offload is family-owned and absent from native-only builds.
 # Each installation links exactly one SDK. Remove the legacy branch after
 # the default SDK changes and all family owners have migrated.
-if(TARGET TensorRTEdgeLLM::Core)
+if(TARGET TensorRTEdgeLLM::Core AND
+   (TRTMC_EDGELLM_RELEASE STREQUAL "0.12.0" OR TRTMC_EDGELLM_RELEASE STREQUAL "0.12.1"))
+  if(TRTMC_EDGELLM_RELEASE STREQUAL "0.12.1")
+    target_compile_definitions(trtmc_model_nemotron_h PRIVATE TRTMC_NEMOTRON_H_EDGE_0121=1)
+  endif()
   set(_nemotron_h_sdk TensorRTEdgeLLM)
   target_compile_definitions(trtmc_model_nemotron_h PRIVATE TRTMC_NEMOTRON_H_EDGE_012=1)
 elseif(TARGET EdgeLLM::Core)

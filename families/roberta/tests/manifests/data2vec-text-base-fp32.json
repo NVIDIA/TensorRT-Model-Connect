@@ -1,0 +1,25 @@
+{
+  "name": "data2vec-text-base-fp32",
+  "hf_id": "facebook/data2vec-text-base",
+  "hf_revision": "bd0db19c3500ee7a0b626791db67fa6e9fda9a0b",
+  "bundle": "data2vec-text-base-fp32.bundle",
+  "family": "roberta",
+  "task": "encoding",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "testcases": [
+    {
+      "name": "data2vec-text-base-fp32",
+      "prompt": "The capital of France is Paris.",
+      "reference_precision": "fp32",
+      "premerge": true
+    },
+    {
+      "name": "data2vec-text-base-fp32-unicode",
+      "prompt": "A caf\u00e9 in Montr\u00e9al \u2014 what a beautiful day!",
+      "reference_precision": "fp32",
+      "premerge": true
+    }
+  ]
+}

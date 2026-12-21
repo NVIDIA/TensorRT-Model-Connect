@@ -1,0 +1,39 @@
+{
+  "name": "bigbird-roberta-base-fp8",
+  "hf_id": "google/bigbird-roberta-base",
+  "hf_revision": "5a145f7852cba9bd431386a58137bf8a29903b90",
+  "bundle": "bigbird-roberta-base-fp8.bundle",
+  "family": "big_bird",
+  "task": "text_prediction_positions_to_token_scores",
+  "precision": "fp16",
+  "max_sequence_length": 4096,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "bigbird-roberta-base-fp8-short",
+      "premerge": true,
+      "prompt": "I added [MASK] and pepper to the soup.",
+      "min_cosine": 0.998,
+      "max_kl": 0.01
+    },
+    {
+      "name": "bigbird-roberta-base-fp8-sparse-partial",
+      "premerge": true,
+      "prompt": "The diver photographed a blue [MASK].",
+      "sequence_length": 875,
+      "context_repeats": 71,
+      "min_cosine": 0.998,
+      "max_kl": 0.01
+    },
+    {
+      "name": "bigbird-roberta-base-fp8-sparse-max",
+      "premerge": true,
+      "prompt": "The diver photographed a blue [MASK].",
+      "sequence_length": 4096,
+      "context_repeats": 337,
+      "min_cosine": 0.998,
+      "max_kl": 0.01
+    }
+  ],
+  "quantization": "fp8"
+}

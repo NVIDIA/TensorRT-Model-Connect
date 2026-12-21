@@ -1,0 +1,16 @@
+{
+  "name": "mobilevitv2-1.0-imagenet1k-256",
+  "hf_id": "apple/mobilevitv2-1.0-imagenet1k-256",
+  "hf_revision": "fe97dbe6d3334921e8ca1a8644c27d8ae4e44f76",
+  "family": "mobilevitv2",
+  "task": "image_to_class_scores",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "mobilevitv2-1.0.bundle",
+  "testcases": [
+    {
+      "name": "mobilevitv2-1.0-imagenet1k-256",
+      "premerge": true
+    }
+  ]
+}

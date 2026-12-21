@@ -1,0 +1,23 @@
+{
+  "name": "informer-tourism-monthly",
+  "hf_id": "huggingface/informer-tourism-monthly",
+  "hf_revision": "da30269a25658b3626dda20a94c9bf6b765f1b13",
+  "family": "informer",
+  "task": "conditional_time_series_forecast",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 61,
+  "trust_remote_code": false,
+  "bundle": "informer-tourism-monthly.bundle",
+  "testcases": [
+    {
+      "name": "informer-tourism-monthly-fp32",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "attention_seed": 0,
+      "forecast_policy": "autoregressive_conditional_mean",
+      "forecast_atol": 0.0002,
+      "forecast_rtol": 0.0002
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "name": "exaone-4-5-33b-bf16",
+  "family": "exaone4_5",
+  "task": "images_text_to_text",
+  "precision": "bf16",
+  "max_sequence_length": 8192,
+  "tensor_parallel_size": 1,
+  "hf_id": "LGAI-EXAONE/EXAONE-4.5-33B",
+  "hf_revision": "570aa4b15a4f45ba1133072b45f50198f6e3b4fd",
+  "reference_environment": "isolated",
+  "bundle": "exaone-4-5-33b-bf16.bundle",
+  "testcases": [
+    {
+      "name": "exaone-4-5-33b-bf16-ocr-blue",
+      "premerge": true,
+      "visible_text": "BLUE",
+      "size": [336, 224],
+      "prompt": "Read the one word printed in the image. Output only that word.",
+      "max_new_tokens": 8
+    },
+    {
+      "name": "exaone-4-5-33b-bf16-ocr-park",
+      "premerge": true,
+      "visible_text": "PARK",
+      "size": [351, 216],
+      "prompt": "Transcribe the sign exactly. Return just the word.",
+      "max_new_tokens": 8
+    }
+  ]
+}

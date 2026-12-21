@@ -1,0 +1,9 @@
+{
+  "illustration": "translation",
+  "studies": [
+    {
+      "title": "Hunyuan translation with Edge-LLM",
+      "url": "/models-recipes/hunyuan-edge-llm"
+    }
+  ]
+}

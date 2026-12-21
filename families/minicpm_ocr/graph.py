@@ -7,7 +7,7 @@ Activations are stored in the build precision (``work``). Matrix products always
 the linear layers and the decoder attention multiply FP16 values cast to FP32, which TF32 tensor cores multiply
 exactly; the vision attention's scaled queries and softmax probabilities are FP32 values that TF32 may round to a
 10-bit mantissa, as FP16 attention kernels would. Normalizations, softmax inputs and the Gated DeltaNet recurrence
-run in FP32, as the reference does.
+run in FP32, as the reference does. FP8 builds (``quant``) run the projections of their recipe as FP8 GEMMs.
 """
 
 from __future__ import annotations
@@ -21,12 +21,16 @@ _EW = trt.ElementWiseOperation
 class Graph:
     """A strongly typed network plus the build precision."""
 
-    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType) -> None:
+    def __init__(self, network: trt.INetworkDefinition, work: trt.DataType, quant=None) -> None:
         if work not in (trt.float16, trt.float32):
             raise ValueError("minicpm_ocr graphs are built in fp16 or fp32")
+        if quant is not None and work != trt.float16:
+            raise ValueError("minicpm_ocr quantized graphs are built in fp16")
         self.network = network
         self.work = work
         self.np_work = np.float16 if work == trt.float16 else np.float32
+        # quantization.QuantContext of an FP8 build, else None.
+        self.quant = quant
 
     # -- basic tensors --------------------------------------------------------------------------------------------
     def constant(self, value, dtype=np.float32) -> trt.ITensor:
@@ -95,13 +99,20 @@ class Graph:
         return self.network.add_reduce(x, op, 1 << axis, keep_dims=True).get_output(0)
 
     # -- model building blocks ------------------------------------------------------------------------------------
-    def linear(self, x: trt.ITensor, weight_in_out: np.ndarray, bias: np.ndarray | None = None) -> trt.ITensor:
-        """x [.., in] @ W [in, out] (+ bias) with FP32 accumulation; result in the build precision."""
+    def linear(self, x: trt.ITensor, weight_in_out: np.ndarray, bias: np.ndarray | None = None,
+               name: str | None = None) -> trt.ITensor:
+        """x [.., in] @ W [in, out] (+ bias) with FP32 accumulation; result in the build precision.
+
+        ``name`` is the checkpoint module; an FP8 build runs the modules of its recipe as FP8 GEMMs.
+        """
         rank = len(tuple(x.shape))
         width_in, width_out = weight_in_out.shape
-        weight = self.constant(self.rounded(weight_in_out).reshape((1,) * (rank - 2) + (width_in, width_out)))
-        y = self.network.add_matrix_multiply(self.fp32(x), trt.MatrixOperation.NONE, weight,
-                                             trt.MatrixOperation.NONE).get_output(0)
+        if self.quant is not None and self.quant.quantized(name):
+            y = self.quant.linear(self, x, weight_in_out, name)
+        else:
+            weight = self.constant(self.rounded(weight_in_out).reshape((1,) * (rank - 2) + (width_in, width_out)))
+            y = self.network.add_matrix_multiply(self.fp32(x), trt.MatrixOperation.NONE, weight,
+                                                 trt.MatrixOperation.NONE).get_output(0)
         if bias is not None:
             y = self.add(y, self.constant(self.rounded(bias).reshape((1,) * (rank - 1) + (width_out,))))
         return self.to_work(y)

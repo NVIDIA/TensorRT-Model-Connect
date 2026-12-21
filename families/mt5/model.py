@@ -646,8 +646,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build the gated encoder and cached decoder with the published mT5 weights."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("mt5 does not support dynamic_kv_cache")
-    if request.task != "text_generation" or request.backend != "trt":
-        raise ValueError("mt5 requires task=text_generation and backend=trt")
+    if request.task != "conditional_text_generation" or request.backend != "trt":
+        raise ValueError("mt5 requires task=conditional_text_generation and backend=trt")
     if (
         request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
@@ -660,6 +660,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError("mt5 supports unquantized single-GPU text generation")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("mt5 does not support max_prefill_tokens")
     if request.precision != "fp32":
         raise NotImplementedError("mt5 supports precision=fp32")
     directory = Path(request.model_dir)

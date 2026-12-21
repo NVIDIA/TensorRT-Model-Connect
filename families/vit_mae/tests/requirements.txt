@@ -1,0 +1,2 @@
+# The native processor follows this reference's separable resize pass order.
+Pillow==13.0.0

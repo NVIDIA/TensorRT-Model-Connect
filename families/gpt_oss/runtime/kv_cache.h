@@ -35,6 +35,9 @@ struct GptOssKvCacheNames {
 
 class GptOssKvCache : public GptOssInferenceState {
   public:
+    static void validate_plan(const ITrtModule& module, int32_t layers, int32_t capacity,
+                              int32_t kv_width, DType dtype);
+
     // Allocate cache buffers for the given configuration.
     // kv_dim = num_kv_heads * head_dim (size of one K or V row per layer).
     // cache_dtype controls the element type for K/V cache buffers (default FP32).
@@ -47,6 +50,11 @@ class GptOssKvCache : public GptOssInferenceState {
     void bind_to(ITrtModule& module) override;
     void prepare_step(TensorMap& inputs, int32_t seq_len = 1) override;
     void advance(int32_t n_tokens = 1) override;
+    // Rejects a prompt longer than the cache with internal::ConfigError, the
+    // request-rejection type callers answer as a request error. The cache never
+    // drops rows: advance() throws once it is full, and the pipeline stops
+    // generating before that.
+    void set_prompt_length(int32_t prompt_length) override;
     int32_t position() const override { return position_; }
     int32_t max_length() const override { return max_length_; }
     int32_t num_layers() const override { return num_layers_; }
@@ -86,6 +94,7 @@ class GptOssKvCache : public GptOssInferenceState {
     // the prefill outputs directly from the module's own allocations and
     // copies them via write_prefill_kv().
     void bind_cache_inputs(ITrtModule& module);
+    void check_prefill_outputs(const ITrtModule& module, int32_t sequence_length) const;
 
   private:
     void write_position_input(TensorMap& inputs, int32_t seq_len);

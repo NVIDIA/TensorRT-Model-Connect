@@ -47,6 +47,11 @@ class MistralKvCache : public MistralInferenceState {
     void bind_to(ITrtModule& module) override;
     void prepare_step(TensorMap& inputs, int32_t seq_len = 1) override;
     void advance(int32_t n_tokens = 1) override;
+    // Rejects a prompt longer than the cache with internal::ConfigError, the
+    // request-rejection type callers answer as a request error. The cache never
+    // drops rows: advance() throws once it is full, and the pipeline stops
+    // generating before that.
+    void set_prompt_length(int32_t prompt_length) override;
     int32_t position() const override { return position_; }
     int32_t max_length() const override { return max_length_; }
     int32_t num_layers() const override { return num_layers_; }
@@ -64,6 +69,8 @@ class MistralKvCache : public MistralInferenceState {
     // Write per-layer KV produced by a batched prefill engine into the cache
     // at positions [0, seq_len). Device-to-device copy on this cache's stream;
     // advances position_ to seq_len. Requires seq_len <= max_length.
+    const void* prefill_output(const ITrtModule& module, const std::string& name,
+                               int32_t rows) const;
     void write_prefill_kv(const std::vector<const void*>& prefill_k,
                           const std::vector<const void*>& prefill_v, int32_t seq_len);
 

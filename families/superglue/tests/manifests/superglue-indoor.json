@@ -1,0 +1,11 @@
+{
+  "name": "superglue-indoor-office-pair",
+  "hf_id": "magic-leap-community/superglue_indoor",
+  "hf_revision": "413dc1d8a2b02aabea6ea6e24c62d9dcf1857705",
+  "family": "superglue",
+  "task": "images_to_keypoint_matches",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "bundle": "superglue-indoor-office-pair.bundle",
+  "testcases": [{"name": "superglue-indoor-office-pair", "premerge": true}]
+}

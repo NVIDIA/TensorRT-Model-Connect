@@ -15,6 +15,14 @@ namespace trtmc {
 constexpr int32_t kMagpieCodecInputLimit = 2016;
 constexpr int32_t kMagpieCodecSamplesPerFrame = 1024;
 
+// The non-causal codec needs four future frames. A final flush releases the held tail.
+inline std::size_t magpie_stream_ready_samples(int32_t decoded_frames, bool final) {
+    if (decoded_frames <= 0)
+        return 0;
+    const auto ready = final ? decoded_frames : std::max(decoded_frames - 4, 0);
+    return static_cast<std::size_t>(ready) * kMagpieCodecSamplesPerFrame;
+}
+
 struct MagpieCodecPlan {
     int32_t max_codec_frames{0};
     int32_t padded_frames{0};

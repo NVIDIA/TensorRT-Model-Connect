@@ -86,15 +86,16 @@ class Graph:
         layer.reshape_dims = shape
         return layer.get_output(0)
 
-    def linear(self, x, name, router=False):
-        # Router GEMM accumulates into FP32 from FP16-rounded operands.
+    def linear(self, x, name, router=False, *, fp32_accumulation=False):
+        # The FP32 path starts from the same FP16-rounded operands.
         weight = self.weights.read(name + ".weight")
-        dtype = np.float32 if router else np.float16
-        if router:
+        dtype = np.float32 if router or fp32_accumulation else np.float16
+        if dtype == np.float32:
             x = self.cast(x, trt.float32)
-        return self.net.add_matrix_multiply(
+        result = self.net.add_matrix_multiply(
             x, trt.MatrixOperation.NONE, self.const(weight, dtype), trt.MatrixOperation.TRANSPOSE
         ).get_output(0)
+        return self.cast(result, trt.float16) if fp32_accumulation else result
 
     def norm(self, x, name):
         axis = len(x.shape) - 1
@@ -187,7 +188,9 @@ class Graph:
             ),
             (1, kv, 1, dim),
         )
-        value = self.reshape(self.linear(normal, prefix + ".self_attn.v_proj"), (1, kv, 1, dim))
+        # Rounding in the first value projection can perturb later expert routing.
+        value = self.linear(normal, prefix + ".self_attn.v_proj", fp32_accumulation=index == 0)
+        value = self.reshape(value, (1, kv, 1, dim))
         if cfg["layer_types"][index] == "sliding_attention":
             import torch
             from transformers import Kolibri1Config
@@ -324,6 +327,8 @@ def build(request, writer):
         raise NotImplementedError(
             "Kolibri1 supports one FP16 sequence dequantized from its FP8 source"
         )
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("kolibri1 does not support max_prefill_tokens")
     directory = Path(request.model_dir)
     cfg = json.loads((directory / "config.json").read_text())
     quant = cfg.get("quantization_config", {})

@@ -9,6 +9,26 @@ does not register model families or import family implementation code.
 
 ## Single-model benchmark
 
+Pose refinement and crop tracking accept preprocessed rendered and observed
+crop batches. By default each batch includes `query_poses_path` and must match
+the model's actual candidate matrices exactly. When the input corpus defines
+fixed tensors that are independent of the pose, set `pose_independent: true`
+on that batch and omit the pose file. Both modes check the stage, iteration,
+hypothesis count and crop storage. Each observation records the actual callback
+poses.
+
+Use `--data` to supply a JSON or JSONL file of Task requests. Each record
+provides the inputs to one request. Place files expanded into that request,
+such as a prompt file, decision document, recorded observation or noise file,
+in the data file's directory or a subdirectory. Relative paths for these
+inputs start at the data file's directory. An external `prompt_repeat` can
+expand to at most 16 MiB of UTF-8 text. Supply one prompt for a single video
+and a positive integer for the number of repeated frames. To send an ordered
+clip, list the frames in `frame_paths`. A supplied count must match the list
+length. Media paths in a data file are relative to that file. Put public
+request fields directly in `request`. An external record takes precedence
+over a conflicting request override or sweep.
+
 Install TRTMC, then select an installed runtime root containing the core
 runtime, TensorRT backend, and required family DSOs:
 
@@ -25,12 +45,19 @@ trtmc-bench run \
 builder and cached; pass `--no-build` when every selected bundle must already
 exist.
 
-Every bundle is read with `trtmc inspect` before use. If its
-[build provenance](../architecture/bundle-format.md#build-provenance) records a
-checkpoint other than the manifest's pinned `hf_id` and `hf_revision`, the
-bundle is rejected, whether it was just built, reused from the cache, or passed
-with `--bundle`. Bundles that record no checkpoint, and builds from
-`--model-dir`, are not compared. Each bundle-preparation record in
+A family manifest may list alternate primary Task IDs in `compatible_bundle_tasks`.
+Each ID must be an allowed choice in that family's build Task selector. For a
+bundle passed with `--bundle`, the benchmark can reuse one of those older
+headers when the family, checkpoint ID and revision, and recorded build
+settings match, including precision, quantization and parallel layout. It
+checks the stored primary and calls the requested public Task at runtime.
+
+The benchmark checks bundle identity with `trtmc inspect`. An alternate
+primary requires the recorded checkpoint to match the manifest's pinned
+`hf_id` and `hf_revision`. For the expected primary, the benchmark compares
+[build provenance](../architecture/bundle-format.md#build-provenance) with the
+manifest pin when both identify a checkpoint. A build from an explicit
+`--model-dir` uses the caller's checkpoint and skips that pin comparison. Each bundle-preparation record in
 `result.json` keeps the recorded provenance, and the report shows it with the
 case's reproduction details. The cache receipt next to a managed bundle only
 decides whether the bundle is rebuilt.
@@ -50,6 +77,17 @@ Candidate timing measures the public family task call. Bundle construction,
 process startup, task loading, warmup, telemetry, and report generation are
 outside that measurement. Asset loading is also excluded unless a case
 explicitly includes it.
+
+Each observation also reports `engine_gpu_ms`: the GPU execution time of the
+TensorRT engine launches made by that call. The TensorRT backend records a CUDA
+event pair on the engine stream around each enqueue or CUDA graph launch, and
+the worker sums them per call (`engine_launches`, and per module timing label in
+`engine_gpu_ms_by_label`). Host work in the call, such as tokenization, input
+preparation, copies outside the launch, sampling, and synchronization, is not
+part of it, and neither is GPU work outside TensorRT engines. `result.json`
+summarizes it as `metrics.engine_gpu_ms` with the per-pass values in
+`engine_gpu_samples_ms`; it is absent when the call launches no TensorRT engine.
+The wall-clock `runtime_e2e_wall_ms` stays the primary metric.
 
 The native worker stops the clock before formatting an observation or
 destroying the previous iteration's result. New receipts explicitly include
@@ -102,9 +140,10 @@ environment, the Task defaults, and the reports.
 ## Adding coverage
 
 - Add a weight or profile to the owning family's test manifest catalog.
-- Qualification derives from the catalog entry and its Task; put a family's
-  exceptions and benchmark definitions in
-  `families/<family>/tests/aiperf/<profile>.yaml`.
+- Qualification derives from the catalog entry and its Task; put a profile's
+  AIPerf exceptions and benchmark definitions in
+  `apps/aiperf_qual/config/models/<profile>.yaml`, and a profile no run can
+  qualify in `apps/aiperf_qual/config/exclusions.yaml`.
 - Add benchmark code only when a genuinely new public task interface needs a
   task adapter.
 

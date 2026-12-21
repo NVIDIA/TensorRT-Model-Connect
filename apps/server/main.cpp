@@ -78,7 +78,12 @@ int worker_main(int argc, char** argv) {
             throw std::invalid_argument("unknown _serve-worker option: " + option);
     }
     const trtmc::LoadOptions options{runtime_root, kv_cache_size, runtime_cache, cuda_graphs};
-    return trtmc::server::run_bundle_worker(bundle, options, std::cin, std::cout);
+    // Reserve stdout for JSONL even if a loaded runtime logs through std::cout.
+    std::ostream protocol(std::cout.rdbuf());
+    std::cout.rdbuf(std::cerr.rdbuf());
+    const int status = trtmc::server::run_bundle_worker(bundle, options, std::cin, protocol);
+    protocol.flush();
+    return status;
 }
 
 std::filesystem::path executable_path() {

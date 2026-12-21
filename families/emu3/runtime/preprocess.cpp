@@ -1,0 +1,27 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "families/emu3/runtime/preprocess.h"
+
+#include <cmath>
+#include <stdexcept>
+namespace trtmc::emu3 {
+std::vector<float> preprocess(const float* pixels, int height, int width,
+                              const std::vector<float>& mean, const std::vector<float>& deviation) {
+    if (!pixels || height != 512 || width != 512 || mean.size() != 3 || deviation.size() != 3)
+        throw std::invalid_argument("emu3 requires one 512x512 RGB image");
+    constexpr int plane = 512 * 512;
+    std::vector<float> result(3 * plane);
+    for (int i = 0; i < plane; ++i)
+        for (int c = 0; c < 3; ++c) {
+            const auto value = pixels[3 * i + c];
+            if (!std::isfinite(value) || value < 0 || value > 1 || !std::isfinite(deviation[c]) ||
+                deviation[c] <= 0)
+                throw std::invalid_argument("emu3 requires finite RGB values in [0,1]");
+            const float normalized = (value - mean[c]) / deviation[c];
+            result[c * plane + i] = normalized;
+        }
+    return result;
+}
+} // namespace trtmc::emu3

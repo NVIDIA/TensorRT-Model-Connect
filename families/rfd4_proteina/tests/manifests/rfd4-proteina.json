@@ -1,0 +1,17 @@
+{
+  "name": "rfd4-proteina-atom37-decoder",
+  "hf_id": "nvidia/RFD4-Proteina-Diffusers",
+  "hf_revision": "92fc3ae50e336b2ec59c713c19cfd43e5d3e923b",
+  "family": "rfd4_proteina",
+  "task": "molecular_document_to_structure",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "rfd4-proteina-atom37-decoder.bundle",
+  "testcases": [
+    {
+      "name": "rfd4-proteina-atom37-decoder",
+      "premerge": true
+    }
+  ]
+}

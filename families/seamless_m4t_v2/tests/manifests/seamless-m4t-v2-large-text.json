@@ -5,7 +5,7 @@
   "family": "seamless_m4t_v2",
   "bundle": "seamless-m4t-v2-large-text.bundle",
   "task": "text_translation",
-  "precision": "fp32",
+  "precision": "fp16",
   "max_sequence_length": 128,
   "tensor_parallel_size": 1,
   "testcases": [

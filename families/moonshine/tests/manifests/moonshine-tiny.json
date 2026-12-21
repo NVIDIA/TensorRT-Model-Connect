@@ -1,0 +1,19 @@
+{
+  "name": "moonshine-tiny",
+  "hf_id": "moonshine-ai/moonshine-tiny",
+  "hf_revision": "390624ed33d594443aa4aa221f5b9f283b545b5a",
+  "bundle": "moonshine-tiny.bundle",
+  "family": "moonshine",
+  "task": "transcription",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "moonshine-tiny-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_output_tokens": 96
+    }
+  ]
+}

@@ -8,6 +8,7 @@ vision atol=5e-4/rtol=1e-4, decoder logits atol=1e-3/rtol=1e-4. The decoder
 is also checked with upstream image features to isolate it from the encoder.
 """
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -31,11 +32,13 @@ def input_image():
     if reference:
         reference = Path(reference)
     else:
-        asset_dir = os.environ.get("TRTMC_BLIP_MODEL_DIR")
+        asset_dir = os.environ.get("TRTMC_BLIP_EXTERNAL_FILES_DIR") or os.environ.get(
+            "TRTMC_BLIP_MODEL_DIR"
+        )
         if not asset_dir:
             raise FileNotFoundError(
                 "BLIP E2E requires the pinned image: set TRTMC_BLIP_REFERENCE_IMAGE "
-                "or stage the manifest external_files in TRTMC_BLIP_MODEL_DIR"
+                "or stage the manifest external_files in TRTMC_BLIP_EXTERNAL_FILES_DIR"
             )
         reference = Path(asset_dir) / MANIFEST["external_files"][0]["path"]
     if not reference.is_file():
@@ -51,8 +54,7 @@ def checkpoint_dir():
         directory = Path(explicit)
         if (directory / "config.json").is_file():
             return directory
-        # CI uses MODEL_DIR for external_files, while Hub snapshots stay in
-        # the separately staged cache. An image-only directory is not a model.
+        # A combined local directory may hold both the image and checkpoint.
         if not (directory / MANIFEST["external_files"][0]["path"]).is_file():
             raise FileNotFoundError(
                 f"BLIP directory contains neither config.json nor the staged image: {directory}"
@@ -461,7 +463,19 @@ def _record_array_comparison(tmp_path, label, native, reference, atol, rtol):
     )
 
 
+@contextmanager
+def _capture_stage(label, failures):
+    try:
+        with evidence_stage(label):
+            yield
+    except Exception as error:
+        # Run both checks so a caption failure does not conceal a tensor failure.
+        record_evidence(label + "_failure", {"type": type(error).__name__, "traceback": traceback.format_exc()})
+        failures.append((label, error))
+
+
 def test_official_checkpoint_e2e(case_name, artifacts, case_inputs, tmp_path):
+    record_evidence("inputs", {"manifest": MANIFEST, "case": CASES[case_name]})
     record_evidence(
         "checkpoint",
         {
@@ -474,18 +488,10 @@ def test_official_checkpoint_e2e(case_name, artifacts, case_inputs, tmp_path):
         },
     )
     failures = []
-    for label, check in (("caption", _check_caption), ("tensors", _check_engine_tensors)):
-        try:
-            with evidence_stage(label):
-                check(case_name, artifacts, case_inputs, tmp_path)
-        except Exception as error:
-            # Defer reporting until both independent gates have run. Their
-            # original assertions and numerical criteria remain authoritative.
-            record_evidence(
-                label + "_failure",
-                {"type": type(error).__name__, "traceback": traceback.format_exc()},
-            )
-            failures.append((label, error))
+    with _capture_stage("caption", failures):
+        _check_caption(case_name, artifacts, case_inputs, tmp_path)
+    with _capture_stage("tensors", failures):
+        _check_engine_tensors(case_name, artifacts, case_inputs, tmp_path)
     if failures:
         raise AssertionError(
             "\n\n".join(f"{label}: {error}" for label, error in failures)

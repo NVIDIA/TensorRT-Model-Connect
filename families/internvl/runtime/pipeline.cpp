@@ -19,6 +19,14 @@ namespace trtmc {
 
 namespace {
 
+// The next decode step would store one more K/V row. A full cache ends the
+// generation, as max_new_tokens does, instead of dropping the prompt's rows.
+// A state without a length limit (max_length() < 0) never fills.
+bool kv_cache_full(const InternvlInferenceState& state) {
+    const int32_t max_length = state.max_length();
+    return max_length >= 0 && state.position() >= max_length;
+}
+
 void validate_pipeline_components(const ITrtModule* text_decoder,
                                   const InternvlInferenceState* state, const ITrtModule* prefill) {
     if (text_decoder == nullptr || !text_decoder->ok())
@@ -52,11 +60,73 @@ InternVlPipeline::InternVlPipeline(std::unique_ptr<ITrtModule> text_decoder,
     sync_vision_config(config_, vl_preprocess_);
 }
 
+std::vector<internal::TaskInstance> InternVlPipeline::task_bindings() {
+    std::vector<internal::TaskInstance> out;
+    const auto& prep = vl_preprocess_;
+    const auto tiles = prep.preprocessor_type == "dynamic_tiles_chw" ? prep.min_image_tiles : 1;
+    const int64_t views = int64_t{tiles} + (tiles > 1 && prep.use_thumbnail ? 1 : 0);
+    const int64_t pads = views * prep.num_image_pad_tokens;
+    bool image_fits = false;
+    if (vision_encoder_ && tokenizer_ && tiles > 0 && pads > 0 &&
+        pads < config_.prefill_max_length) {
+        const auto ids =
+            tokenizer_->encode(internvl_format_prompt("", prep, static_cast<int32_t>(views)));
+        image_fits = ids.size() < static_cast<std::size_t>(config_.prefill_max_length) &&
+                     std::count(ids.begin(), ids.end(), config_.image_token_id) == pads;
+    }
+    if (image_fits)
+        out.push_back(internal::bind<internal::IImagesTextToText>(*this, task_fields_.entries));
+    else if (config_.primary_task == internal::IImagesTextToText::kTask)
+        throw std::invalid_argument("InternVL image prefix does not fit the primary profile");
+    out.push_back(internal::bind<internal::ITextContinuation>(*this, task_fields_.entries));
+    return out;
+}
+void InternVlPipeline::validate_text_size(std::size_t bytes) const {
+    if (bytes > 256 * 1024)
+        throw internal::ConfigError("InternVL input exceeds 256 KiB");
+    const auto width = tokenizer_ ? tokenizer_->max_input_bytes_per_token() : 0;
+    const auto capacity = state_->max_length();
+    if (width && bytes && capacity >= 0 &&
+        (bytes - 1) / width >= static_cast<std::size_t>(capacity))
+        throw internal::ConfigError("InternVL text exceeds the decoder cache profile");
+}
+void InternVlPipeline::validate_ids(const std::vector<int32_t>& ids) const {
+    const int32_t cap = state_->max_length();
+    if (ids.size() > INT32_MAX || (cap >= 0 && ids.size() > static_cast<size_t>(cap)))
+        throw internal::ConfigError("InternVL prompt exceeds the cache profile");
+    if (std::any_of(ids.begin(), ids.end(),
+                    [&](int32_t token) { return token < 0 || token >= config_.vocab_size; }))
+        throw std::invalid_argument("InternVL prefix contains an out-of-vocabulary token");
+}
+TextResult InternVlPipeline::run(const internal::TextContinuationRequest& input,
+                                 internal::ConfigView opts) {
+    const auto cfg = internvl::task_config(opts, task_fields_, config_.vocab_size, false);
+    if (const auto* text = std::get_if<std::string_view>(&input.prefix)) {
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("InternVL text prefix has no storage");
+        validate_text_size(text->size());
+        return generate(std::string(*text), cfg);
+    }
+    const auto cap = state_->max_length();
+    const auto ids = internvl::token_prefix(std::get<Span<const int32_t>>(input.prefix),
+                                            cap < 0 ? INT32_MAX : cap, config_.vocab_size);
+    std::lock_guard<std::mutex> lock(generation_mutex_);
+    return continue_text(ids, cfg);
+}
 TextResult InternVlPipeline::generate(const std::string& prompt, const TextGenerationConfig& cfg) {
     if (!tokenizer_)
-        throw std::runtime_error("InternVlPipeline: no tokenizer configured");
-
-    auto input_ids = tokenizer_->encode(prompt);
+        throw std::runtime_error("InternVL requires a tokenizer");
+    validate_text_size(prompt.size());
+    std::lock_guard<std::mutex> lock(generation_mutex_);
+    return continue_text(tokenizer_->encode(prompt), cfg);
+}
+TextResult InternVlPipeline::continue_text(const std::vector<int32_t>& input_ids,
+                                           const TextGenerationConfig& cfg) {
+    if (!tokenizer_)
+        throw std::runtime_error("InternVL requires a tokenizer");
+    validate_ids(input_ids);
+    if (input_ids.empty())
+        return {};
     auto [max_new, eos] = resolve_gen_limits(cfg);
     auto sp = internvl_sampling_params_from_config(cfg, eos);
     auto output_ids = generate_from_ids(input_ids, max_new, sp);
@@ -126,6 +196,8 @@ build_vl_sequence_embedding_inputs(const std::vector<int32_t>& input_ids, int32_
                                    const std::vector<std::vector<float>>& deepstack_features,
                                    int32_t num_features, int32_t feature_dim) {
     const auto sq = input_ids.size();
+    if (feature_dim <= 0 || sq > std::vector<float>().max_size() / static_cast<size_t>(feature_dim))
+        throw std::runtime_error("InternVL prompt embedding size exceeds its addressable storage");
     VlSequenceEmbeddingInputs result;
     result.input_embed.assign(sq * static_cast<std::size_t>(feature_dim), 0.0F);
     result.use_input_embed.assign(sq, 0.0F);
@@ -230,15 +302,30 @@ bool add_vl_prefill_deepstack_inputs(ITrtModule& prefill, TensorMap& inputs,
     return true;
 }
 
+std::size_t float_elements(const Tensor& tensor) {
+    if (tensor.dtype != DType::kFloat32 || !tensor.data ||
+        reinterpret_cast<std::uintptr_t>(tensor.data) % alignof(float) || tensor.shape.empty())
+        throw std::runtime_error("InternVL expected a nonempty F32 tensor");
+    std::size_t n = 1;
+    for (const auto dim : tensor.shape) {
+        if (dim <= 0 || static_cast<uint64_t>(dim) > PTRDIFF_MAX / sizeof(float) / n)
+            throw std::runtime_error("invalid InternVL F32 tensor shape");
+        n *= static_cast<std::size_t>(dim);
+    }
+    return n;
+}
+
 bool copy_last_prefill_logits(const TensorMap& outputs, int32_t vocab_size,
                               std::vector<float>& logits) {
     const auto logits_it = outputs.find("logits");
     if (logits_it == outputs.end())
         return false;
     const auto size = static_cast<std::size_t>(vocab_size);
-    if (logits_it->second.numel() < size)
-        return false;
-    const auto offset = logits_it->second.numel() - size;
+    const auto& tensor = logits_it->second;
+    const auto n = float_elements(tensor);
+    if (vocab_size <= 0 || tensor.shape.back() != vocab_size || n < size)
+        throw std::runtime_error("InternVL prefill logits do not match its vocabulary");
+    const auto offset = n - size;
     logits.resize(size);
     std::memcpy(logits.data(), static_cast<const float*>(logits_it->second.data) + offset,
                 size * sizeof(float));
@@ -313,6 +400,8 @@ Tensor make_pixel_values_tensor(const InternVlPreprocessedImage& preprocessed,
     if (pixel_t.shape.empty())
         pixel_t.shape = {static_cast<int64_t>(preprocessed.pixel_values.size())};
     pixel_t.dtype = DType::kFloat32;
+    if (float_elements(pixel_t) != preprocessed.pixel_values.size())
+        throw std::runtime_error("InternVL preprocessed pixel count disagrees with vision plan");
     return pixel_t;
 }
 
@@ -334,7 +423,7 @@ bool copy_float_output(const TensorMap& outputs, const std::string& name,
     if (it == outputs.end())
         return false;
 
-    auto n = it->second.numel();
+    const auto n = float_elements(it->second);
     values.resize(static_cast<std::size_t>(n));
     std::memcpy(values.data(), it->second.data, n * sizeof(float));
     return true;
@@ -351,7 +440,7 @@ void copy_deepstack_outputs(const TensorMap& outputs,
         auto ds_it = outputs.find(name);
         if (ds_it == outputs.end())
             break;
-        auto ds_n = ds_it->second.numel();
+        const auto ds_n = float_elements(ds_it->second);
         deepstack_features->emplace_back(static_cast<std::size_t>(ds_n));
         std::memcpy(deepstack_features->back().data(), ds_it->second.data, ds_n * sizeof(float));
     }
@@ -376,9 +465,58 @@ TextResult InternVlPipeline::generate(const std::string& prompt, const float* im
     if (!valid || !vision_encoder_)
         return generate(prompt, cfg);
 
-    // Preprocess and encode the image
+    std::lock_guard<std::mutex> lock(generation_mutex_);
+    validate_text_size(prompt.size());
     auto decoded = convert_float_to_decoded(image_pixels, image_height, image_width);
-    auto preprocessed = internvl_preprocess_decoded_image(decoded, vl_preprocess_);
+    auto prep = internvl_preprocess_decoded_image(decoded, vl_preprocess_);
+    return answer_image(image_ids(prompt, prep.num_tiles), prep, cfg);
+}
+
+std::vector<int32_t> InternVlPipeline::image_ids(const std::string& prompt, int32_t tiles) const {
+    if (!tokenizer_ || tiles < 1 || vl_preprocess_.num_image_pad_tokens <= 0 ||
+        std::int64_t{tiles} * vl_preprocess_.num_image_pad_tokens > INT32_MAX)
+        throw std::invalid_argument("InternVL invalid visual prompt geometry");
+    const auto visual_rows = std::int64_t{tiles} * vl_preprocess_.num_image_pad_tokens;
+    if (state_->max_length() >= 0 && visual_rows > state_->max_length())
+        throw internal::ConfigError("InternVL visual tokens exceed the decoder cache profile");
+    const auto ids = tokenizer_->encode(internvl_format_prompt(prompt, vl_preprocess_, tiles));
+    validate_ids(ids);
+    if (std::count(ids.begin(), ids.end(), config_.image_token_id) !=
+        std::int64_t{tiles} * vl_preprocess_.num_image_pad_tokens)
+        throw std::invalid_argument("InternVL instruction contains a reserved image token");
+    return ids;
+}
+
+TextResult InternVlPipeline::run(const internal::ImagesTextToTextRequest& request,
+                                 internal::ConfigView opts) {
+    const auto in = internvl::image_prompt(request);
+    validate_text_size(in.prompt.size());
+    const auto cfg = internvl::task_config(opts, task_fields_, config_.vocab_size, false);
+    if (!vision_encoder_ || !tokenizer_)
+        throw std::runtime_error("InternVL visual task requires its vision plan and tokenizer");
+    const auto h = static_cast<int32_t>(in.image.height), w = static_cast<int32_t>(in.image.width);
+    int32_t tiles = 1;
+    if (vl_preprocess_.preprocessor_type == "dynamic_tiles_chw") {
+        const auto grid =
+            internvl_tile_grid(h, w, vl_preprocess_.fixed_image_size,
+                               vl_preprocess_.min_image_tiles, vl_preprocess_.max_image_tiles);
+        tiles = grid.first * grid.second;
+        if (tiles > 1 && vl_preprocess_.use_thumbnail)
+            ++tiles;
+    }
+    std::lock_guard<std::mutex> lock(generation_mutex_);
+    const auto ids = image_ids(std::string(in.prompt), tiles);
+    std::vector<uint8_t> owned;
+    const auto pixels = internvl::rgb_bytes(in.image, owned);
+    const auto preprocessed = internvl_preprocess_rgb(pixels, h, w, vl_preprocess_);
+    if (preprocessed.num_tiles != tiles)
+        throw std::runtime_error("InternVL preprocessor tile count mismatch");
+    return answer_image(ids, preprocessed, cfg);
+}
+
+TextResult InternVlPipeline::answer_image(const std::vector<int32_t>& input_ids,
+                                          const InternVlPreprocessedImage& preprocessed,
+                                          const TextGenerationConfig& cfg) {
     if (!preprocessed.ok)
         throw std::runtime_error("InternVlPipeline: image preprocessing failed");
 
@@ -418,11 +556,11 @@ TextResult InternVlPipeline::generate(const std::string& prompt, const float* im
     int32_t dim = infer_feature_dim(*vision_encoder_, config_.vision_output_dim);
     if (dim <= 0)
         throw std::runtime_error("InternVlPipeline: cannot determine vision feature dim");
-    int32_t nf = static_cast<int32_t>(features.size() / static_cast<std::size_t>(dim));
-
-    // Format prompt, tokenize, generate with vision features
-    auto input_ids =
-        tokenizer_->encode(internvl_format_prompt(prompt, vl_preprocess_, preprocessed.num_tiles));
+    const auto nf = std::int64_t{preprocessed.num_tiles} * vl_preprocess_.num_image_pad_tokens;
+    if (nf <= 0 || nf > INT32_MAX ||
+        static_cast<uint64_t>(nf) > SIZE_MAX / static_cast<size_t>(dim) ||
+        features.size() != static_cast<size_t>(nf) * dim)
+        throw std::runtime_error("InternVL output rows disagree with the input image placeholders");
     auto [max_new, eos] = resolve_gen_limits(cfg);
     // Up to max_image_tiles tiles of placeholders make the prompt long; stop
     // generation at the dense cache instead of sliding it over image tokens.
@@ -442,6 +580,8 @@ TextResult InternVlPipeline::generate(const std::string& prompt, const float* im
 InternVlPipeline::GenerationResult
 InternVlPipeline::generate_ids(const std::vector<int32_t>& input_ids,
                                const TextGenerationConfig& cfg) {
+    std::lock_guard<std::mutex> lock(generation_mutex_);
+    validate_ids(input_ids);
     int32_t max_new = cfg.max_new_tokens;
     int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
     auto sp = internvl_sampling_params_from_config(cfg, eos);
@@ -486,6 +626,8 @@ std::vector<int32_t> InternVlPipeline::generate_from_ids(const std::vector<int32
         InternVlSampleResult result = active_sampler->sample(logits.data(), vocab_size, params);
         output.push_back(result.token_id);
         if (result.is_eos)
+            break;
+        if (kv_cache_full(*state_))
             break;
         run_text_step(result.token_id, logits);
     }
@@ -533,6 +675,7 @@ bool InternVlPipeline::run_vl_prefill_batched(
     if (!valid_vl_features(image_features, num_features, feature_dim))
         return false;
 
+    kv_cache->validate_prefill_outputs(*prefill_, sq);
     kv_cache->bind_cache_inputs(*prefill_);
     // Valid-prefix decoders write the prompt's K/V straight into the cache
     // (no device copies, and no host download of the present outputs).
@@ -591,6 +734,8 @@ void InternVlPipeline::run_vl_decode_loop(InternVlISampler* sampler,
         output.push_back(result.token_id);
         if (result.is_eos)
             break;
+        if (kv_cache_full(*state_))
+            break;
         run_text_step(result.token_id, logits);
     }
 }
@@ -625,7 +770,10 @@ void InternVlPipeline::run_text_step_with_embed(int32_t token_id, const float* i
     if (it == outputs.end())
         throw std::runtime_error("InternVlPipeline: no 'logits' output");
 
-    auto n = it->second.numel();
+    const auto n = float_elements(it->second);
+    if (it->second.shape.back() != config_.vocab_size ||
+        n != static_cast<size_t>(config_.vocab_size))
+        throw std::runtime_error("InternVL decode logits do not match its vocabulary");
     logits.resize(static_cast<std::size_t>(n));
     std::memcpy(logits.data(), it->second.data, n * sizeof(float));
 

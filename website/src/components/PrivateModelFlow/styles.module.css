@@ -1,0 +1,113 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+.flow {
+  container-type: inline-size;
+  margin: 1.3rem 0 1.6rem;
+  --accent: var(--ifm-color-primary-darkest);
+}
+
+:global([data-theme='dark']) .flow {
+  --accent: var(--ifm-color-primary-light);
+}
+
+.flow figcaption {
+  color: var(--trtmc-muted);
+  font-size: 0.9rem;
+  margin-bottom: 0.7rem;
+}
+
+.steps {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.step {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  align-self: stretch;
+  flex-direction: column;
+  gap: 0.7rem;
+  align-items: flex-start;
+  text-align: left;
+  font: inherit;
+  font-weight: 650;
+  line-height: 1.3;
+  padding: 0.85rem;
+  background: var(--trtmc-surface);
+  border: 1px solid var(--trtmc-border);
+  border-radius: 6px;
+  color: inherit;
+  cursor: pointer;
+}
+
+.step:hover,
+.step[aria-expanded='true'] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--ifm-color-primary) 10%, var(--trtmc-surface));
+}
+
+.step:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.icon {
+  color: var(--accent);
+}
+
+.toggle {
+  position: absolute;
+  right: 0.7rem;
+  top: 0.9rem;
+}
+
+.toggle, .arrow {
+  color: var(--trtmc-muted);
+}
+
+.panel {
+  border-left: 3px solid var(--ifm-color-primary);
+  padding: 0.85rem 1rem;
+  margin-top: 0.75rem;
+  background: var(--trtmc-surface);
+}
+
+.panel p, .example {
+  margin: 0.35rem 0 0.6rem;
+}
+
+.example {
+  font: 0.9rem/1.5 var(--ifm-font-family-monospace);
+  white-space: pre-wrap;
+}
+
+.panel a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+@container (max-width: 615px) {
+  .steps {
+    flex-direction: column;
+    gap: 0;
+  }
+
+  .step {
+    flex-direction: row;
+    align-items: center;
+    padding: 0.65rem 2rem 0.65rem 0.85rem;
+  }
+
+  .arrow {
+    transform: rotate(90deg);
+    height: 17px;
+  }
+}

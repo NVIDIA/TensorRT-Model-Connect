@@ -60,12 +60,15 @@ def _erfinv(value: float) -> float:
 
 
 class TextGraph:
-    def __init__(self, builder: Builder, config, capacity: int):
+    def __init__(self, builder: Builder, config, capacity: int, quantization=None):
         self.b = builder
         self.config = config
         self.t = config.text
         self.capacity = capacity
         self.owners = self.t.kv_owners()
+        # A ``quantization.DecoderQuantization`` routes the projections it lists
+        # through FP8 / NVFP4 matmuls; None builds the unquantized decoder.
+        self.quantization = quantization
 
     def name(self, suffix: str) -> str:
         return f"{_TEXT}.{suffix}"
@@ -88,6 +91,68 @@ class TextGraph:
         layer.set_input(1, shape)
         return layer.get_output(0)
 
+    def take(self, tensor, axis: int, start: int, width: int = 1):
+        """``width`` entries from ``start`` along ``axis`` (other axes whole), as a Slice.
+
+        A Gather with a constant index computes the same values, but TensorRT
+        11.4 fuses it into the neighboring norm kernels as a much slower
+        kernel (4x for the end-of-layer kernel of the decode step).
+        """
+        b, n = self.b, self.b.net
+        rank = len(tensor.shape)
+        axis %= rank
+        begin = [0] * rank
+        begin[axis] = start
+        layer = n.add_slice(tensor, begin, [1] * rank, [1] * rank)
+        if any(dim < 0 for dim in tensor.shape):
+            keep = np.ones(rank, np.int64)
+            keep[axis] = 0
+            size = np.zeros(rank, np.int64)
+            size[axis] = width
+            shape = n.add_shape(tensor).get_output(0)
+            layer.set_input(2, b.add(b.mul(shape, b.constant(keep, trt.int64)),
+                                     b.constant(size, trt.int64)))
+        else:
+            shape = list(tensor.shape)
+            shape[axis] = width
+            layer.shape = shape
+        return layer.get_output(0)
+
+    def sum_fp32(self, lhs, rhs, axis: int):
+        """``sum(lhs * rhs)`` over ``axis`` in FP32, rounded once to the build type.
+
+        Products of two BF16 values are exact in FP32, so this is a matmul with
+        FP32 accumulation written as elementwise work that TensorRT fuses into
+        the surrounding kernels; a GEMM this small runs as its own kernel.
+        """
+        b = self.b
+        product = b.mul(b.cast(lhs, trt.float32), b.cast(rhs, trt.float32))
+        axis %= len(product.shape)
+        total = b.net.add_reduce(product, trt.ReduceOperation.SUM, 1 << axis, False).get_output(0)
+        return b.cast(total, b.dtype)
+
+    def fused_projections(self, value, parts):
+        """One GEMM for the ``(weight prefix, rows)`` parts that read ``value``, split by column."""
+        b = self.b
+        weights = []
+        for prefix, rows in parts:
+            weights.append(np.asarray(b.checkpoint.get(self.name(f"{prefix}.weight"))))
+            if tuple(weights[-1].shape) != (rows, self.t.hidden_size):
+                raise ValueError(f"Gemma 3n tensor {prefix}.weight has shape {weights[-1].shape}, "
+                                 f"expected {(rows, self.t.hidden_size)}")
+        joined = b.constant(np.concatenate(weights, 0), value.dtype)
+        del weights
+        output = b.matmul(value, joined, transpose_rhs=True)
+        result, start = [], 0
+        for _, rows in parts:
+            result.append(self.take(output, -1, start, rows))
+            start += rows
+        return result
+
+    def quantized(self, projection: str) -> bool:
+        return (self.quantization is not None
+                and self.name(projection) in self.quantization.input_scales)
+
     def magnitude(self, value_f32, floor=None):
         """``sqrt(mean(x^2))`` over the last axis, optionally with a floor on the mean."""
         b = self.b
@@ -104,12 +169,20 @@ class TextGraph:
     def linear(self, value, weight: str, shape=None):
         return self.b.linear(value, self.name(weight), shape)
 
+    def project(self, value, projection: str, shape):
+        """A decoder projection, quantized when the quantization recipe lists it."""
+        if self.quantization is not None:
+            quantized = self.quantization.matmul(self.b, value, self.name(projection), shape)
+            if quantized is not None:
+                return quantized
+        return self.linear(value, f"{projection}.weight", shape)
+
     def rope(self, value, heads, cos, sin):
         """Rotate-half RoPE on ``[T, heads, head_dim]``."""
         b, dim = self.b, self.t.head_dim
         halves = b.reshape(value, (0, heads, 2, dim // 2))
-        first = b.gather(halves, self.int_constant([0]), 2)
-        second = b.gather(halves, self.int_constant([1]), 2)
+        first = self.take(halves, 2, 0)
+        second = self.take(halves, 2, 1)
         rotated = b.reshape(b.concat([b.unary(second, trt.UnaryOperation.NEG), first], 2),
                             (0, heads, dim))
         return b.add(b.mul(value, cos), b.mul(rotated, sin))
@@ -169,7 +242,7 @@ class TextGraph:
             # One table per layer keeps every Gather within a modest constant.
             rows = b.constant(np.ascontiguousarray(table[:, layer * width:(layer + 1) * width]))
             token_part = b.scale(b.gather(rows, ids, 0), math.sqrt(width))
-            own = b.reshape(b.gather(projected, self.int_constant([layer]), 1), (0, width))
+            own = b.reshape(self.take(projected, 1, layer), (0, width))
             result.append(b.scale(b.add(own, token_part), 2.0 ** -0.5))
         del table
         return result
@@ -191,25 +264,49 @@ class TextGraph:
     def router(self, value, prefix):
         b, t = self.b, self.t
         routed = b.scale(self.norm(value, f"{prefix}.router_norm"), 1.0 / t.hidden_size)
-        routed = self.linear(routed, f"{prefix}.modality_router.weight",
-                             (t.altup_num_inputs, t.hidden_size))
+        # The [N, H] router as FP32 multiply-and-sum: it fuses into the norm kernel.
+        weight = b.tensor(self.name(f"{prefix}.modality_router.weight"), trt.float32,
+                          (t.altup_num_inputs, t.hidden_size))
+        routed = self.sum_fp32(b.reshape(routed, (0, 1, t.hidden_size)),
+                               b.reshape(weight, (1, t.altup_num_inputs, t.hidden_size)), -1)
         return b.cast(b.activation(b.cast(routed, trt.float32), trt.ActivationType.TANH), b.dtype)
 
-    def attention(self, layer, normed, positions, rope, masks, kv):
+    def input_projections(self, layer, normed):
+        """q, k and v (cache owners only) and the LAuReL down projection of ``normed``.
+
+        All four read the same rows, so the unquantized ones run as one GEMM
+        over their stacked weights.
+        """
+        t = self.t
+        attn = f"layers.{layer}.self_attn"
+        parts = {"q_proj": (f"{attn}.q_proj", t.num_heads * t.head_dim)}
+        if self.owners[layer] == layer:
+            parts["k_proj"] = (f"{attn}.k_proj", t.num_kv_heads * t.head_dim)
+            parts["v_proj"] = (f"{attn}.v_proj", t.num_kv_heads * t.head_dim)
+        parts["laurel.linear_left"] = (f"layers.{layer}.laurel.linear_left", t.laurel_rank)
+        plain = [key for key, (prefix, _) in parts.items() if not self.quantized(prefix)]
+        result = {}
+        if plain:
+            result = dict(zip(plain, self.fused_projections(normed, [parts[key] for key in plain])))
+        for key, (prefix, rows) in parts.items():
+            if key not in result:
+                result[key] = self.project(normed, prefix, (rows, t.hidden_size))
+        return result
+
+    def attention(self, layer, projected, positions, rope, masks, kv):
+        """Self-attention of one layer from its q (and, for a cache owner, k and v) projections."""
         b, t = self.b, self.t
         prefix = f"layers.{layer}.self_attn"
         heads, kv_heads, dim = t.num_heads, t.num_kv_heads, t.head_dim
         kind = t.layer_types[layer]
         cos, sin = rope[kind]
-        query = self.linear(normed, f"{prefix}.q_proj.weight", (heads * dim, t.hidden_size))
-        query = self.norm(b.reshape(query, (0, heads, dim)), f"{prefix}.q_norm")
+        query = self.norm(b.reshape(projected["q_proj"], (0, heads, dim)), f"{prefix}.q_norm")
         query = self.rope(query, heads, cos, sin)
         owner = self.owners[layer]
         if owner == layer:
-            key = self.linear(normed, f"{prefix}.k_proj.weight", (kv_heads * dim, t.hidden_size))
-            key = self.norm(b.reshape(key, (0, kv_heads, dim)), f"{prefix}.k_norm")
+            key = self.norm(b.reshape(projected["k_proj"], (0, kv_heads, dim)), f"{prefix}.k_norm")
             key = b.reshape(self.rope(key, kv_heads, cos, sin), (0, kv_heads * dim))
-            value = self.linear(normed, f"{prefix}.v_proj.weight", (kv_heads * dim, t.hidden_size))
+            value = projected["v_proj"]
             value = b.reshape(self.norm(b.reshape(value, (0, kv_heads, dim)), None),
                               (0, kv_heads * dim))
             combined = []
@@ -233,13 +330,13 @@ class TextGraph:
         softmax.axes = 1 << 3
         context = b.matmul(b.cast(softmax.get_output(0), b.dtype), v)
         context = b.reshape(b.transpose(context, (2, 0, 1, 3)), (0, heads * dim))
-        return self.linear(context, f"{prefix}.o_proj.weight", (t.hidden_size, heads * dim))
+        return self.project(context, f"{prefix}.o_proj", (t.hidden_size, heads * dim))
 
     def mlp(self, layer, value):
         b, t = self.b, self.t
         prefix = f"layers.{layer}.mlp"
         width = t.intermediate_sizes[layer]
-        gate = self.linear(value, f"{prefix}.gate_proj.weight", (width, t.hidden_size))
+        gate = self.project(value, f"{prefix}.gate_proj", (width, t.hidden_size))
         sparsity = t.activation_sparsity[layer]
         if sparsity > 0.0:
             # Gaussian top-k: keep what exceeds mean + std * quantile(sparsity).
@@ -250,8 +347,8 @@ class TextGraph:
             multiplier = b.cast(b.scalar(sparsity_multiplier(sparsity), 2, b.dtype), trt.float32)
             cutoff = b.add(mean, b.mul(std, multiplier))
             gate = b.cast(b.activation(b.sub(x, cutoff), trt.ActivationType.RELU), b.dtype)
-        up = self.linear(value, f"{prefix}.up_proj.weight", (width, t.hidden_size))
-        return self.linear(b.mul(b.gelu_tanh(gate), up), f"{prefix}.down_proj.weight",
+        up = self.project(value, f"{prefix}.up_proj", (width, t.hidden_size))
+        return self.project(b.mul(b.gelu_tanh(gate), up), f"{prefix}.down_proj",
                            (t.hidden_size, width))
 
     def decoder_layer(self, layer, streams, per_layer, positions, rope, masks, kv):
@@ -259,18 +356,21 @@ class TextGraph:
         prefix = f"layers.{layer}"
         count, hidden = t.altup_num_inputs, t.hidden_size
         # AltUp predict: stream j += sum_k c[j, k] * stream k, c from the router.
-        active = b.reshape(b.gather(streams, self.int_constant([0]), 1), (0, hidden))
+        active = b.reshape(self.take(streams, 1, 0), (0, hidden))
         coefficients = self.linear(self.router(active, f"{prefix}.altup"),
                                    f"{prefix}.altup.prediction_coefs.weight", (count * count, count))
-        predictions = b.add(b.matmul(b.reshape(coefficients, (0, count, count)), streams), streams)
-        active = b.reshape(b.gather(predictions, self.int_constant([0]), 1), (0, hidden))
+        # sum_k c[j, k] * stream k: [T, N, N, 1] x [T, 1, N, H] summed over k.
+        mix = self.sum_fp32(b.reshape(coefficients, (0, count, count, 1)),
+                            b.reshape(streams, (0, 1, count, hidden)), 2)
+        predictions = b.add(mix, streams)
+        active = b.reshape(self.take(predictions, 1, 0), (0, hidden))
 
         normed = self.norm(active, f"{prefix}.input_layernorm")
-        laurel = self.linear(self.linear(normed, f"{prefix}.laurel.linear_left.weight",
-                                         (t.laurel_rank, hidden)),
+        projected = self.input_projections(layer, normed)
+        laurel = self.linear(projected["laurel.linear_left"],
                              f"{prefix}.laurel.linear_right.weight", (hidden, t.laurel_rank))
         laurel = b.add(normed, self.norm(laurel, f"{prefix}.laurel.post_laurel_norm"))
-        attention = self.norm(self.attention(layer, normed, positions, rope, masks, kv),
+        attention = self.norm(self.attention(layer, projected, positions, rope, masks, kv),
                               f"{prefix}.post_attention_layernorm")
         mixed = b.divide_fp32(b.add(b.add(active, attention), laurel), math.sqrt(2.0))
         feed_forward = self.norm(self.mlp(layer, self.norm(mixed, f"{prefix}.pre_feedforward_layernorm")),
@@ -284,7 +384,7 @@ class TextGraph:
         innovation = b.reshape(b.sub(activated, active), (0, 1, hidden))
         corrected = b.add(predictions, b.mul(innovation, b.reshape(correction, (0, count, 1))))
 
-        first = b.reshape(b.gather(corrected, self.int_constant([0]), 1), (0, hidden))
+        first = b.reshape(self.take(corrected, 1, 0), (0, hidden))
         if t.altup_correct_scale:
             scale = b.reshape(b.tensor(self.name(f"{prefix}.altup.correct_output_scale"),
                                        shape=(hidden,)), (1, hidden))
@@ -305,12 +405,12 @@ class TextGraph:
         hidden = t.hidden_size
         last = b.sub(b.cast(b.net.add_shape(tokens).get_output(0), trt.int32), self.int_constant([1]))
         streams = b.gather(streams, last, 0)  # [1, N, H]
-        first = b.reshape(b.gather(streams, self.int_constant([0]), 1), (1, hidden))
+        first = b.reshape(self.take(streams, 1, 0), (1, hidden))
         reference = b.cast(first, trt.float32)
         target = self.magnitude(reference)
         total = reference
         for index in range(1, t.altup_num_inputs):
-            stream = b.reshape(b.gather(streams, self.int_constant([index]), 1), (1, hidden))
+            stream = b.reshape(self.take(streams, 1, index), (1, hidden))
             projected = b.cast(self.linear(stream, f"altup_unembed_projections.{index - 1}.weight",
                                            (hidden, hidden)), trt.float32)
             scaled = b.cast(b.div(b.mul(projected, target), self.magnitude(projected, 1e-5)), b.dtype)

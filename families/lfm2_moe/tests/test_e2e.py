@@ -1,12 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pinned LFM2 MoE MoE parity through native incremental text continuation."""
+"""Pinned LFM2 MoE MoE parity through native incremental text continuation.
+
+An unquantized fp32 case must reproduce the FP32 ``transformers`` greedy tokens exactly. A bf16
+or quantized (``quantization`` in the manifest) case is teacher-forced instead: the bundle's
+engine is fed the FP32 ``transformers`` greedy tokens one step at a time, like the native
+runtime, for ``prompts`` and ``teacher_forced_prompts``. At every step the engine is scored
+against the FP32 logits of the same prefix (case fields):
+
+* ``teacher_forced_top1_min``: the share of steps where the engine, after the repetition
+  penalty the runtime applies, picks the FP32 token;
+* ``teacher_forced_kl_mean``: the mean KL(FP32 || engine) of the unpenalized distributions.
+
+The native runtime runs ``prompts`` greedily and must pick the engine's token at every step
+while its text still follows the FP32 tokens. A free-running bf16 or FP8 continuation may leave
+the FP32 text after one near tie, so its later tokens are not compared.
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 from functools import cache
 from pathlib import Path
@@ -28,6 +44,7 @@ def _case_index() -> dict[str, tuple[Path, dict, dict]]:
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == FAMILY
         assert manifest["task"] in TASKS
+        assert manifest.get("quantization") in (None, "fp8")
         for case in manifest["testcases"]:
             name = str(case["name"])
             assert name not in result
@@ -259,6 +276,11 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
     with evidence_stage("build"):
         _build(directory, bundle, manifest)
     record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
+    if manifest["precision"] != "fp32" or manifest.get("quantization"):
+        _check_teacher_forced(
+            directory, tokenizer, binary, runtime_root, bundle, manifest, case, request
+        )
+        return
     matmul_precision = torch.get_float32_matmul_precision()
     cudnn_tf32 = torch.backends.cudnn.allow_tf32
     request.addfinalizer(lambda: torch.set_float32_matmul_precision(matmul_precision))
@@ -358,3 +380,217 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
         assert expected_text.strip()
 
         print(f"LFM2 MoE generated {len(expected_ids)} exact tokens: {expected_text!r}")
+
+
+def _read_section(bundle: Path, name: str) -> bytes:
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _penalized(row, seen, penalty):
+    """``row`` after the repetition penalty the runtime applies to the ``seen`` token ids."""
+    import torch
+
+    row = row.clone()
+    index = torch.tensor(sorted(seen), device=row.device)
+    values = row[index]
+    row[index] = torch.where(values < 0, values * penalty, values / penalty)
+    return row
+
+
+def _reference_continuations(directory, tokenizer, prompts, max_new_tokens, request):
+    """FP32 ``transformers`` greedy tokens per prompt and the FP32 logits that chose them."""
+    import gc
+
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    matmul_precision = torch.get_float32_matmul_precision()
+    request.addfinalizer(lambda: torch.set_float32_matmul_precision(matmul_precision))
+    torch.set_float32_matmul_precision("highest")
+    reference = (
+        AutoModelForCausalLM.from_pretrained(
+            directory, dtype=torch.float32, attn_implementation="eager"
+        )
+        .eval()
+        .to("cuda")
+    )
+    result = []
+    for prompt in prompts:
+        inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
+        prompt_ids = inputs["input_ids"][0].tolist()
+        with torch.no_grad():
+            generated = reference.generate(**inputs, do_sample=False, max_new_tokens=max_new_tokens)
+            tokens = generated[0, len(prompt_ids) :].tolist()
+            ids = torch.tensor([prompt_ids + tokens[:-1]], device="cuda")
+            logits = reference(input_ids=ids).logits[0, len(prompt_ids) - 1 :].float().cpu()
+        result.append((prompt_ids, tokens, logits))
+    del reference, inputs, generated, ids
+    gc.collect()
+    torch.cuda.empty_cache()
+    return result
+
+
+def _engine_logits(bundle: Path, sequences: list[tuple[list[int], list[int]]]):
+    """The bundle's engine fed ``prompt + forced[:-1]`` one token at a time.
+
+    Driven like the native runtime: zeroed state per sequence, ``present`` copied into
+    ``cache`` on the device after each step. Returns the logits rows from the last prompt
+    token on, one per forced token.
+    """
+    import gc
+
+    import tensorrt as trt
+    import torch
+
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(
+        _read_section(bundle, "model.plan")
+    )
+    context = engine.create_execution_context()
+    types = {trt.float32: torch.float32, trt.int32: torch.int32}
+    tensors = {}
+    for index in range(engine.num_io_tensors):
+        name = engine.get_tensor_name(index)
+        shape = tuple(engine.get_tensor_shape(name))
+        dtype = types[engine.get_tensor_dtype(name)]
+        tensors[name] = torch.zeros(shape, dtype=dtype, device="cuda")
+        context.set_tensor_address(name, tensors[name].data_ptr())
+    pairs = [
+        (tensor, tensors["present_" + name.removeprefix("cache_")])
+        for name, tensor in tensors.items()
+        if name.startswith("cache_")
+    ]
+    assert pairs and tensors["logits"].numel() == tensors["logits"].shape[-1]
+    stream = torch.cuda.current_stream()
+    result = []
+    for prompt_ids, forced in sequences:
+        for state, _ in pairs:
+            state.zero_()
+        rows = []
+        for position, token in enumerate(prompt_ids + forced[:-1]):
+            tensors["input_ids"].fill_(token)
+            tensors["position"].fill_(position)
+            assert context.execute_async_v3(stream.cuda_stream)
+            for state, present in pairs:
+                state.copy_(present)
+            if position >= len(prompt_ids) - 1:
+                rows.append(tensors["logits"].reshape(-1).clone())
+        stream.synchronize()
+        result.append(torch.stack(rows).cpu())
+    del context, engine, tensors, pairs
+    gc.collect()
+    torch.cuda.empty_cache()
+    return result
+
+
+def _teacher_forced_scores(expected, actual, prompt_ids, forced, penalty):
+    """Per forced step: FP32 gap of the engine's pick, top-1 agreement and KL(FP32 || engine)."""
+    import torch
+
+    gaps, agree, picks = [], [], []
+    seen = set(prompt_ids)
+    for step, token in enumerate(forced):
+        reference = _penalized(expected[step], seen, penalty)
+        pick = int(_penalized(actual[step], seen, penalty).argmax())
+        gaps.append(float(reference.max() - reference[pick]))
+        agree.append(pick == int(reference.argmax()))
+        picks.append(pick)
+        seen.add(token)
+    target = torch.log_softmax(expected.double(), -1)
+    kl = (target.exp() * (target - torch.log_softmax(actual.double(), -1))).sum(-1)
+    return gaps, agree, picks, kl.tolist()
+
+
+def _check_teacher_forced(
+    directory, tokenizer, binary, runtime_root, bundle, manifest, case, request
+):
+    """Feed the FP32 greedy tokens through the bundle's engine and score every step."""
+    import torch
+
+    thresholds = {
+        key: float(case[key]) for key in ("teacher_forced_top1_min", "teacher_forced_kl_mean")
+    }
+    record_evidence("thresholds", thresholds)
+    generation = json.loads((directory / "generation_config.json").read_text())
+    penalty = float(generation.get("repetition_penalty") or 1.0)
+    label = manifest.get("quantization") or manifest["precision"]
+    prompts = [*case["prompts"], *case.get("teacher_forced_prompts", ())]
+    native = []
+    for prompt in case["prompts"]:
+        payload = _run_json(
+            binary,
+            runtime_root,
+            bundle,
+            case,
+            "run",
+            "--task",
+            manifest["task"],
+            "--prompt",
+            prompt,
+            "--max-new-tokens",
+            str(case["max_new_tokens"]),
+        )
+        record_evidence("native", {"prompt": prompt, **payload})
+        assert payload["token_ids"] and payload["text"].strip()
+        assert payload["text"] == tokenizer.decode(payload["token_ids"], skip_special_tokens=True)
+        native.append(payload["token_ids"])
+    references = _reference_continuations(
+        directory, tokenizer, prompts, case["max_new_tokens"], request
+    )
+    engine_rows = _engine_logits(bundle, [(ids, tokens) for ids, tokens, _ in references])
+    gaps, agree, kl = [], [], []
+    for index, (prompt, (prompt_ids, tokens, expected), actual) in enumerate(
+        zip(prompts, references, engine_rows)
+    ):
+        assert actual.shape == expected.shape and torch.isfinite(actual).all()
+        step_gaps, step_agree, picks, step_kl = _teacher_forced_scores(
+            expected, actual, prompt_ids, tokens, penalty
+        )
+        record_evidence(
+            "reference",
+            {
+                "mode": "hf_transformers_fp32_teacher_forced",
+                "prompt": prompt,
+                "token_ids": tokens,
+                "text": tokenizer.decode(tokens, skip_special_tokens=True),
+                "engine_picks": picks,
+                "fp32_gaps": step_gaps,
+                "kl": step_kl,
+            },
+        )
+        note = ""
+        if index < len(native):
+            # While the runtime follows the FP32 prefix it must pick what the forced engine picks.
+            native_ids = native[index]
+            shared = next(
+                (i for i, (a, b) in enumerate(zip(native_ids, tokens)) if a != b),
+                min(len(native_ids), len(tokens)),
+            )
+            compared = min(shared + 1, len(native_ids), len(picks))
+            assert native_ids[:compared] == picks[:compared], (prompt, native_ids, picks)
+            note = f"; native runtime follows FP32 for {shared} tokens"
+        print(
+            f"LFM2 MoE {label} {prompt!r}: {len(tokens)} steps, "
+            f"top-1 {sum(step_agree)}/{len(step_agree)}, KL mean "
+            f"{sum(step_kl) / len(step_kl):.4f} max {max(step_kl):.4f}; FP32 gap of the other "
+            f"picks {[(i, round(g, 3)) for i, (g, a) in enumerate(zip(step_gaps, step_agree)) if not a]}"
+            f"{note}"
+        )
+        gaps += step_gaps
+        agree += step_agree
+        kl += step_kl
+    top1, kl_mean = sum(agree) / len(agree), sum(kl) / len(kl)
+    print(
+        f"LFM2 MoE {label} teacher-forced over {len(kl)} steps: top-1 "
+        f"{top1:.4f}, KL mean {kl_mean:.4f}, largest FP32 gap of an engine pick {max(gaps):.3f}"
+    )
+    record_evidence(
+        "metrics", {"top1_agreement": top1, "kl_mean": kl_mean, "max_fp32_gap": max(gaps)}
+    )
+    assert top1 >= thresholds["teacher_forced_top1_min"], f"top-1 agreement {top1:.4f}"
+    assert kl_mean <= thresholds["teacher_forced_kl_mean"], f"KL mean {kl_mean:.4f}"

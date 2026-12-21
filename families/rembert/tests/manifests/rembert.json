@@ -1,0 +1,17 @@
+{
+  "name": "rembert",
+  "hf_id": "google/rembert",
+  "hf_revision": "65da5133da36e29dfca67d4f0dd9f7f9db21b563",
+  "family": "rembert",
+  "task": "text_to_token_features",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 64,
+  "bundle": "rembert.bundle",
+  "testcases": [
+    {
+      "name": "rembert",
+      "premerge": true
+    }
+  ]
+}

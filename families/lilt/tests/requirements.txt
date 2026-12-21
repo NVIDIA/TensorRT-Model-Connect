@@ -1,0 +1,6 @@
+huggingface-hub
+numpy
+Pillow
+tokenizers
+torch
+transformers==5.2.0

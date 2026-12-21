@@ -1,0 +1,6 @@
+# The independent reference uses the CI image's Transformers and PyTorch pins.
+transformers==5.2.0
+torch==2.12.0
+Pillow==12.0.0
+numpy==2.3.4
+huggingface-hub==1.21.0

@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The official DeepSeek-V4 reference (DeepseekV4ForCausalLM + MXFP4/block-FP8 support)
+# was added after the base image's transformers 5.2.0. Pin huggingface-hub within 1.x
+# and numpy<2.5 to stay compatible with the repository constraints.
+ml_dtypes>=0.4
+accelerate==1.14.0
+transformers==5.22.2
+tokenizers==0.23.3
+huggingface-hub==1.33.0
+numpy>=1.24,<2.5

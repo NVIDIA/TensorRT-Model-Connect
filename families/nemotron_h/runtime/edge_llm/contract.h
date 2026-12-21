@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "trtmc/internal/config.h"
 #include "trtmc/task.h"
 
 #include <cmath>
@@ -16,7 +17,11 @@ namespace trtmc::nemotron_h::edge_llm {
 /// Match the native Nemotron-H task default; insufficient capacity is an explicit error.
 inline constexpr int kDefaultMaxNewTokens = 128;
 
-#ifdef TRTMC_NEMOTRON_H_EDGE_012
+#if defined(TRTMC_NEMOTRON_H_EDGE_0121)
+inline constexpr const char* kRelease = "0.12.1";
+inline constexpr const char* kRevision = "23aa9e4da4a549f15cf0357e0ab1b1d26071132e";
+#elif defined(TRTMC_NEMOTRON_H_EDGE_012)
+inline constexpr const char* kRelease = "0.12.0";
 inline constexpr const char* kRevision = "513dcd18291e587c80928911a480761352f3c2d8";
 #else
 inline constexpr const char* kRevision = "95515c2f87fba8982db5a519f9022277667b3cc9";
@@ -63,7 +68,7 @@ inline void validate_capacity(int prompt_tokens, int input_limit, int capacity,
                               std::int64_t generated_tokens) {
     if (prompt_tokens <= 0 || prompt_tokens > input_limit || generated_tokens <= 0 ||
         generated_tokens > static_cast<std::int64_t>(capacity) - prompt_tokens)
-        throw std::invalid_argument("Nemotron-H Edge prompt and generation exceed bundle capacity");
+        throw internal::ConfigError("Nemotron-H Edge prompt and generation exceed bundle capacity");
 }
 
 } // namespace trtmc::nemotron_h::edge_llm

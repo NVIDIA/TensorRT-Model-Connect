@@ -1,0 +1,21 @@
+{
+  "name": "llava-onevision-qwen2-0.5b-ov-image-fp16",
+  "hf_id": "llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
+  "hf_revision": "74dd0bf867a4cda7950c17663794267c60cf4b40",
+  "bundle": "llava-onevision-image.bundle",
+  "family": "llava_onevision",
+  "task": "images_text_to_text",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 4096,
+  "testcases": [{
+    "name": "llava-onevision-qwen2-0.5b-ov-image-fp16",
+    "premerge": true,
+    "test_image": "data/test_img.jpeg",
+    "prompt": "What type of vehicle is shown? Answer with one word.",
+    "expected_answer": "car",
+    "reference_backend": "hf_transformers",
+    "reference_precision": "fp32",
+    "oracle": "token_exact"
+  }]
+}

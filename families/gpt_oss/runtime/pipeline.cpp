@@ -7,6 +7,7 @@
 
 #include "families/gpt_oss/runtime/chat_templates.h"
 #include "families/gpt_oss/runtime/kv_cache.h"
+#include "families/gpt_oss/runtime/task_config.h"
 #include "families/gpt_oss/runtime/tensor_names.h"
 
 #include <algorithm>
@@ -21,6 +22,15 @@
 namespace trtmc {
 
 namespace {
+constexpr std::size_t kMaxRawPrefixBytes = 256 * 1024;
+
+// The next decode step would store one more K/V row. A full cache ends the
+// generation, as max_new_tokens does, instead of dropping the prompt's rows.
+// A state without a length limit (max_length() < 0) never fills.
+bool kv_cache_full(const GptOssInferenceState& state) {
+    const int32_t max_length = state.max_length();
+    return max_length >= 0 && state.position() >= max_length;
+}
 
 bool contains_boxed_answer(const std::string& text) {
     const std::string marker = "\\boxed{";
@@ -93,10 +103,45 @@ static std::vector<int32_t> encode_prompt(const ITokenizer& tokenizer,
     return ids;
 }
 
+std::vector<internal::TaskInstance> GptOssTextGenerationPipeline::task_bindings() {
+    return {internal::bind<internal::ITextContinuation>(*this, gpt_oss::fields)};
+}
+
+TextResult GptOssTextGenerationPipeline::run(const internal::TextContinuationRequest& request,
+                                             internal::ConfigView config) {
+    auto controls = gpt_oss::generation_config(config, config_.vocab_size);
+    if (resolve_generation_mode(controls) != "ar")
+        throw internal::ConfigError("gpt_oss supports only autoregressive generation");
+    if (const auto* text = std::get_if<std::string_view>(&request.prefix)) {
+        if (text->size() > kMaxRawPrefixBytes)
+            throw std::invalid_argument("gpt_oss raw prefix exceeds 256 KiB");
+        if (!text->empty() && !text->data())
+            throw std::invalid_argument("gpt_oss text storage is missing");
+        return generate(std::string(*text), controls);
+    }
+    const auto ids = std::get<Span<const int32_t>>(request.prefix);
+    if (controls.use_chat_template)
+        throw internal::ConfigError("gpt_oss cannot apply a text template to preframed token IDs");
+    if (ids.size() > static_cast<std::size_t>(config_.prefill_max_length) ||
+        (!ids.empty() &&
+         (!ids.data() || reinterpret_cast<std::uintptr_t>(ids.data()) % alignof(int32_t))))
+        throw std::invalid_argument("gpt_oss invalid prefix token storage or length");
+    if (ids.empty())
+        return {};
+    return continue_ids({ids.begin(), ids.end()}, controls);
+}
+
 TextResult GptOssTextGenerationPipeline::generate(const std::string& prompt,
                                                   const TextGenerationConfig& cfg) {
+    return continue_ids(encode_prompt(*tokenizer_, config_, prompt, cfg), cfg);
+}
 
-    auto input_ids = encode_prompt(*tokenizer_, config_, prompt, cfg);
+TextResult GptOssTextGenerationPipeline::continue_ids(const std::vector<int32_t>& input_ids,
+                                                      const TextGenerationConfig& cfg) {
+    if (input_ids.size() > static_cast<std::size_t>(config_.prefill_max_length) ||
+        std::any_of(input_ids.begin(), input_ids.end(),
+                    [this](auto id) { return id < 0 || id >= config_.vocab_size; }))
+        throw std::invalid_argument("gpt_oss token prefix exceeds the profile or vocabulary");
     int32_t max_new = (cfg.max_new_tokens > 0) ? cfg.max_new_tokens : 128;
     int32_t eos = (cfg.eos_token_id >= 0) ? cfg.eos_token_id : config_.id_eos;
 
@@ -187,16 +232,18 @@ void GptOssTextGenerationPipeline::run_prefill_batched(const std::vector<int32_t
         throw std::runtime_error(
             "GptOssTextGenerationPipeline: prefill module has no logits output");
 
-    const auto vocab = static_cast<std::size_t>(config_.vocab_size);
-    const auto& lt = logits_it->second;
-    if (static_cast<std::size_t>(lt.numel()) < vocab)
-        throw std::runtime_error(
-            "GptOssTextGenerationPipeline: prefill logits are smaller than vocabulary");
-    logits.resize(vocab);
-    const auto offset = static_cast<std::size_t>(lt.numel()) - vocab;
-    std::memcpy(logits.data(), static_cast<const float*>(lt.data) + offset, vocab * sizeof(float));
+    const auto& result = logits_it->second;
+    if (!result.data || result.dtype != DType::kFloat32 ||
+        reinterpret_cast<std::uintptr_t>(result.data) % alignof(float) ||
+        result.shape.size() != 2 || result.shape[1] != config_.vocab_size ||
+        (result.shape[0] != 1 && result.shape[0] != sq))
+        throw std::runtime_error("gpt_oss invalid prefill logits shape, storage, or dtype");
+    const auto offset = static_cast<std::size_t>(result.shape[0] - 1) * config_.vocab_size;
+    const auto* last = static_cast<const float*>(result.data) + offset;
+    logits.assign(last, last + config_.vocab_size);
 
     std::vector<const void*> pk, pv;
+    kv->check_prefill_outputs(*prefill_, sq);
     require_prefill_kv_pointers(*prefill_, config_, pk, pv);
     kv->write_prefill_kv(pk, pv, sq);
 }
@@ -316,6 +363,8 @@ int32_t GptOssTextGenerationPipeline::run_decode_loop(
             break;
         if (result.is_eos)
             break;
+        if (kv_cache_full(*state_))
+            break;
         run_step(result.token_id, logits);
     }
     return steps;
@@ -349,10 +398,13 @@ void GptOssTextGenerationPipeline::run_step(int32_t token_id, std::vector<float>
                                  "' output");
     }
 
-    const auto& logits_tensor = it->second;
-    auto num_logits = logits_tensor.numel();
-    logits.resize(static_cast<std::size_t>(num_logits));
-    std::memcpy(logits.data(), logits_tensor.data, num_logits * sizeof(float));
+    const auto& result = it->second;
+    if (!result.data || result.dtype != DType::kFloat32 ||
+        reinterpret_cast<std::uintptr_t>(result.data) % alignof(float) ||
+        result.shape != std::vector<int64_t>({1, config_.vocab_size}))
+        throw std::runtime_error("gpt_oss invalid decode logits shape, storage, or dtype");
+    const auto* scores = static_cast<const float*>(result.data);
+    logits.assign(scores, scores + config_.vocab_size);
 
     state_->advance();
 }

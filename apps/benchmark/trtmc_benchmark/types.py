@@ -62,6 +62,7 @@ class ModelDescriptor:
     build_settings: Mapping[str, Any]
     # Manifest TP/CP requirements describe benchmark execution, not CLI options.
     parallelism: tuple[int | None, int | None] | None = None
+    compatible_bundle_tasks: tuple[str, ...] = ()
 
     def summary(self) -> dict[str, Any]:
         value = {
@@ -131,6 +132,10 @@ class ResolvedCase:
     sources: Mapping[str, str]
     bundle_is_explicit: bool = False
     selected_task: str | None = None
+    # Set when the testcase is not a request trtmc-bench can build (a family test that prepares its own inputs):
+    # the case still names the bundle to prepare, and it cannot execute.
+    request_error: str | None = None
+    bundle_primary_task: str | None = None
 
     @property
     def effective_task(self) -> str:
@@ -150,9 +155,13 @@ class ResolvedCase:
             "runtime_root": str(self.runtime_root) if self.runtime_root else "",
             "measurement": self.measurement.to_json(),
             "sources": dict(self.sources),
+            **({"request_error": self.request_error} if self.request_error else {}),
+            **({"bundle_primary_task": self.bundle_primary_task} if self.bundle_primary_task else {}),
         }
 
     def worker_request(self) -> dict[str, Any]:
+        if self.request_error:
+            raise BenchmarkError(f"testcase {self.testcase_name!r} has no request: {self.request_error}")
         if self.runtime_root is None:
             raise BenchmarkError("runtime_root must be explicit before execution")
         model_root = self.model.manifest_path.parent.parent
@@ -161,7 +170,7 @@ class ResolvedCase:
             "case_name": self.name,
             "bundle": str(self.bundle_path),
             "expected_family": self.model.family,
-            "expected_task": self.model.task,
+            "expected_task": self.bundle_primary_task or self.model.task,
             "runtime_root": str(self.runtime_root),
             "operation": self.operation,
             **({"selected_task": self.selected_task} if self.selected_task is not None else {}),

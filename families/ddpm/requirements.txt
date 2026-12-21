@@ -1,0 +1,2 @@
+diffusers==0.36.0
+torch>=2.6

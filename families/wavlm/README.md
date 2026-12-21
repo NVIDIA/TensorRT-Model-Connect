@@ -137,6 +137,24 @@ at most 7.4e-5 and a per-frame cosine of at least 0.9999997 in fp32. Its fp16
 output is far less exact: on the 23.3 s E2E waveform, two builds of the same
 fp16 graph gave relative errors of 5.4 % and 7.8 %.
 
+## Quantization
+
+FP8 and NVFP4 are not used, and the builder refuses quantization. Both
+checkpoints are small speech encoders (large: 24 layers, width 1024, about
+0.32B parameters; base-plus: 12 layers, width 768, about 0.09B) that run one
+clip at batch 1, and the existing fp16 build is already 3.2x to 3.9x faster
+than fp32 (table above). The closest measured precedent is wav2vec2, the same
+feature encoder and Transformer blocks without the position bias: FP8 on the
+fp16 graph of `facebook/wav2vec2-base-960h` was only 1.01x to 1.02x faster on
+B200 and 1.05x to 1.08x on B300, changed 13% of the transcripts against the
+reference model and failed the exact E2E transcript check, so it was not
+shipped (see `families/wav2vec2/README.md`). FP8 touches only the encoder
+GEMMs; the convolutions, normalisations, attention, position bias and gates
+stay as they are, and fp16 alone already changes 121 of 2,611 transcripts of
+the large checkpoint. NVFP4: TensorRT has no FP4 convolution, and the
+projections are not bound by weight reads at batch 1. Not measured on GPU for
+this family.
+
 ## Scope
 
 Input is true-length PCM at the checkpoint's sample rate (channels are averaged

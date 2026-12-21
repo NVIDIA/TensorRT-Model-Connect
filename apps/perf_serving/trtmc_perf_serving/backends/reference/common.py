@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +15,8 @@ from typing import Any, Callable, Mapping
 import numpy as np
 import torch
 
-from ..base import BackendError, Invocation
+from ..base import BackendError, BackendUnavailable, Invocation
+from .registry import supports_generic_reference
 
 DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}
 MODES = ("eager", "compile")
@@ -38,6 +40,8 @@ class ReferenceSpec:
     # A family's own native pipeline: a Python file defining ``Adapter(spec, host)`` with
     # ``invoke(request, artifact_base)`` (families/<family>/reference/adapter.py); see ``NativeHost``.
     adapter: str | None = None
+    # The resolved TRTMC Task name (e.g. ``text_continuation``, ``video_text_to_text``), when known.
+    task: str | None = None
 
     @property
     def dtype(self) -> torch.dtype:
@@ -114,10 +118,67 @@ def compile_counts() -> dict[str, int]:
             "graph_breaks": int(sum(counters["graph_break"].values()))}
 
 
+_MIN_INT64 = -(1 << 63)
+_MAX_INT64 = (1 << 63) - 1
+_MAX_UINT64 = (1 << 64) - 1
+
+
+def require_generic_support(spec: ReferenceSpec) -> None:
+    if not supports_generic_reference(spec.operation, spec.task):
+        raise BackendUnavailable(
+            f"task {spec.task!r} requires a family reference adapter (--reference-adapter); "
+            f"the generic {spec.operation!r} adapter cannot serve it"
+        )
+
+
 def required(request: Mapping[str, Any], name: str) -> Any:
     if name not in request:
         raise BackendError(f"{name} is required")
     return request[name]
+
+
+def parse_int(
+    name: str,
+    value: Any,
+    *,
+    minimum: int | None = _MIN_INT64,
+    maximum: int | None = _MAX_INT64,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise BackendError(f"{name} must be an integer")
+    if minimum is not None and value < minimum:
+        raise BackendError(f"{name} must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise BackendError(f"{name} must be <= {maximum}")
+    return value
+
+
+def parse_seed(name: str, value: Any) -> int:
+    return parse_int(name, value, minimum=_MIN_INT64, maximum=_MAX_UINT64)
+
+
+def parse_float(
+    name: str,
+    value: Any,
+    *,
+    minimum: float | None = None,
+    exclusive_min: bool = False,
+    maximum: float | None = None,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise BackendError(f"{name} must be a finite number")
+    try:
+        result = float(value)
+    except OverflowError:
+        raise BackendError(f"{name} must be a finite number") from None
+    if not math.isfinite(result):
+        raise BackendError(f"{name} must be a finite number")
+    if minimum is not None and (result <= minimum if exclusive_min else result < minimum):
+        op = ">" if exclusive_min else ">="
+        raise BackendError(f"{name} must be {op} {minimum}")
+    if maximum is not None and result > maximum:
+        raise BackendError(f"{name} must be <= {maximum}")
+    return result
 
 
 # Output evidence is written after the timed call (the TRTMC worker also stops timing before it
@@ -188,27 +249,55 @@ def _read_audio(path: str) -> tuple[np.ndarray, int]:
     return soundfile.read(path, dtype="float32", always_2d=False)
 
 
+def _iter_request_paths(node: Any) -> Any:
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            if isinstance(key, str) and (key.endswith("_path") or key.endswith("_paths")):
+                for path in value if isinstance(value, list) else [value]:
+                    if isinstance(path, str):
+                        yield path
+            else:
+                yield from _iter_request_paths(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_request_paths(item)
+
+
 def preload_inputs(request: Mapping[str, Any]) -> None:
     """Read and decode the request's image and audio files, and read its other input files, ahead of the
     timed call."""
     _DECODED.clear()
-    for key, value in request.items():
-        if not (key.endswith("_path") or key.endswith("_paths")):
+    for path in _iter_request_paths(request):
+        if not Path(path).is_file():
             continue
-        for path in value if isinstance(value, list) else [value]:
-            if not isinstance(path, str) or not Path(path).is_file():
-                continue
-            suffix = Path(path).suffix.lower()
-            if suffix in IMAGE_SUFFIXES:
-                _DECODED[("image", path)] = _read_image(path)
-            elif suffix in AUDIO_SUFFIXES:
-                _DECODED[("audio", path)] = _read_audio(path)
-            else:
-                _DECODED[("bytes", path)] = Path(path).read_bytes()
+        suffix = Path(path).suffix.lower()
+        if suffix in IMAGE_SUFFIXES:
+            _DECODED[("image", path)] = _read_image(path)
+        elif suffix in AUDIO_SUFFIXES:
+            _DECODED[("audio", path)] = _read_audio(path)
+        else:
+            _DECODED[("bytes", path)] = Path(path).read_bytes()
 
 
 def release_inputs() -> None:
+    """After a request (outside its timer): drop its decoded input files and release cached device memory."""
     _DECODED.clear()
+    release_cached_device_memory()
+
+
+def release_cached_device_memory() -> None:
+    """On a GPU that shares its memory with the CPU (DGX Spark, Jetson Thor), give the system back what PyTorch's
+    caching allocator keeps unused once that exceeds a quarter of the memory. The cache keeps every block it ever
+    reserved: after hundreds of requests of different sizes, Cosmos3-Edge FP32 held 79.5 GiB reserved on DGX Spark,
+    and its largest OCRBench image (50.8 GiB in a fresh process) then took the reservation to 111 GiB and the
+    system out of memory. Smaller caches are kept, so requests of similar sizes reuse them as before."""
+    if not torch.cuda.is_available():
+        return
+    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if not properties.is_integrated:
+        return
+    if torch.cuda.memory_reserved() - torch.cuda.memory_allocated() > properties.total_memory // 4:
+        torch.cuda.empty_cache()
 
 
 def load_image(path: str):

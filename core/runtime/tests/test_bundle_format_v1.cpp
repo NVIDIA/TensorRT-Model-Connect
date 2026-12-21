@@ -83,6 +83,29 @@ void test_copy_section(const std::filesystem::path& directory) {
     check(fails("data", output), "stream copy detects truncation after validation");
 }
 
+void test_replaced_bundle(const std::filesystem::path& directory) {
+    const auto path = directory / "published.bundle";
+    const auto replacement = directory / "replacement.bundle";
+    const std::string header =
+        R"({"format":1,"family":"fake","task":"text","backend":"fake","sections":{"data":{"offset":0,"length":4}}})";
+    write_bundle(path, header, "old!");
+    const auto open_reader = [&] {
+        const trtmc::BundleReader reader(path.string());
+        return trtmc::BundleReader(reader);
+    };
+    const auto existing = open_reader();
+    write_bundle(replacement, header, "new!");
+    std::filesystem::rename(replacement, path);
+
+    const auto range = existing.read_section_range("data", 0, 3);
+    check(std::string(range.begin(), range.end()) == "old", "open reader keeps original range");
+    std::ostringstream original;
+    existing.copy_section("data", original);
+    check(original.str() == "old!", "open reader streams original file");
+    const auto current = open_reader().read_section("data");
+    check(std::string(current.begin(), current.end()) == "new!", "new reader sees replacement");
+}
+
 } // namespace
 
 int main() {
@@ -101,6 +124,33 @@ int main() {
     check(valid_reader.info().sections.size() == 1, "one section descriptor");
     check(valid_reader.info().sections.front().length == 4, "section length parsed");
     check(valid_reader.read_section("engine.plan").size() == 4, "section payload read");
+    const auto range = valid_reader.read_section_range("engine.plan", 1, 2);
+    check(std::string(range.begin(), range.end()) == "LA", "bounded section range read");
+    check(valid_reader.read_section_range("engine.plan", 4, 0).empty(),
+          "empty range at section endpoint is valid");
+    const auto adjacent = directory / "adjacent.bundle";
+    write_bundle(
+        adjacent,
+        R"({"format":1,"family":"fake","task":"time_series_forecast","backend":"fake","sections":{"first":{"offset":0,"length":4},"next":{"offset":4,"length":4}}})",
+        "PLANnext");
+    const trtmc::BundleReader adjacent_reader(adjacent.string());
+    bool crossed = false;
+    try {
+        (void)adjacent_reader.read_section_range("first", 3, 2);
+    } catch (const std::runtime_error&) {
+        crossed = true;
+    }
+    check(crossed, "range cannot expose a valid neighboring section");
+    for (const auto& bounds : std::vector<std::pair<uint64_t, uint64_t>>{
+             {5, 0}, {3, 2}, {1, UINT64_MAX}, {UINT64_MAX, 1}}) {
+        bool rejected = false;
+        try {
+            (void)valid_reader.read_section_range("engine.plan", bounds.first, bounds.second);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected, "range cannot cross section boundary or wrap around");
+    }
 
     const auto original_directory = std::filesystem::current_path();
     std::filesystem::current_path(directory);
@@ -135,6 +185,7 @@ int main() {
     check(read_throws(out_of_bounds), "out of bounds section rejected");
 
     test_copy_section(directory);
+    test_replaced_bundle(directory);
     std::filesystem::remove_all(directory);
     std::cerr << (failures == 0 ? "ALL PASSED\n" : "SOME FAILED\n");
     return failures;

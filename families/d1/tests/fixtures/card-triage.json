@@ -1,0 +1,20 @@
+{
+  "state": "Order #48219 arrived with a cracked housing and will not power on. Please send a warranty replacement unit.",
+  "questions": {
+    "severity": {
+      "type": "score",
+      "instructions": "How severe is the reported issue?",
+      "criteria": ["Minor cosmetic blemish", "Degraded operation", "Device unusable on arrival"]
+    },
+    "queue": {
+      "type": "choice",
+      "instructions": "Which desk should take this case?",
+      "criteria": {
+        "warranty": "Dead-on-arrival units and hardware replacements",
+        "shipping": "Missing parcels and carrier address updates",
+        "accounts": "Login access and portal permissions"
+      }
+    },
+    "replacement": {"type": "noul", "instructions": "Is the sender requesting a replacement unit?"}
+  }
+}

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any, Callable
 
 
 _ID = re.compile(r"[a-z][a-z0-9_]*\Z")
+_TRUE = frozenset({"1", "ON", "YES", "TRUE"})
 
 
 @dataclass(frozen=True)
@@ -116,7 +118,7 @@ class AmbiguousFamilyError(FamilyResolutionError):
     def __init__(self, matches: tuple[tuple[str, FamilySupport], ...]) -> None:
         self.matches = matches
         names = ", ".join(family for family, _ in matches)
-        super().__init__(f"multiple families support this model: {names}")
+        super().__init__(f"[support_resolution] multiple families support this model: {names}")
 
 
 def _key(value: str) -> str:
@@ -220,13 +222,23 @@ def resolve_model(model: str, revision: str | None = None) -> Path:
         raise ValueError(f"model path is not a directory: {local}")
     from huggingface_hub import snapshot_download
 
+    # Offline, read the cache only: since huggingface_hub 1.33 a commit-hash revision skips the cache
+    # lookup and lists the Hub tree unless the call itself is local-only, which offline mode refuses.
+    local_only = {"local_files_only": True} if _hub_offline() else {}
     return Path(
         snapshot_download(
             repo_id=model,
             revision=revision,
             ignore_patterns=["*flax_model*", "*tf_model*"],
+            **local_only,
         )
     )
+
+
+def _hub_offline() -> bool:
+    """Whether Hugging Face Hub's offline switch is on, read as huggingface_hub reads it."""
+    value = os.environ.get("HF_HUB_OFFLINE") or os.environ.get("TRANSFORMERS_OFFLINE") or ""
+    return value.upper() in _TRUE
 
 
 def _family_directories() -> list[Path]:
@@ -273,20 +285,20 @@ def resolve_family(
     if requested_family is not None:
         if _ID.fullmatch(requested_family) is None:
             raise FamilyResolutionError(
-                "family must be a lowercase identifier containing only letters, digits, "
+                "[support_resolution] family must be a lowercase identifier containing only letters, digits, "
                 "and underscores"
             )
         selected = next((family for family in directories if family.name == requested_family), None)
         if selected is None:
             raise FamilyResolutionError(
-                f"unknown family {requested_family!r}; omit --family to discover compatible families"
+                f"[support_resolution] unknown family {requested_family!r}; omit --family to discover compatible families"
             )
         if metadata._supplemental_modular_index is not None:
             metadata = _with_modular_index(metadata, metadata._supplemental_modular_index)
         support = _describe_family(selected, metadata)
         if support is None:
             raise FamilyResolutionError(
-                f"family {requested_family!r} does not support this model; "
+                f"[support_resolution] family {requested_family!r} does not support this model; "
                 "omit --family to discover compatible families"
             )
         return requested_family, support
@@ -305,7 +317,7 @@ def resolve_family(
 
     if not matches:
         identity = metadata.model_type or metadata.pipeline_class or "unknown"
-        raise FamilyResolutionError(f"no family supports model {identity!r}")
+        raise FamilyResolutionError(f"[support_resolution] no family supports model {identity!r}")
     if len(matches) > 1:
         raise AmbiguousFamilyError(tuple(matches))
     return matches[0]

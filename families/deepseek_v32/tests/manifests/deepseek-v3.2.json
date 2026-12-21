@@ -1,0 +1,19 @@
+{
+  "name": "deepseek-v3.2",
+  "hf_id": "deepseek-ai/DeepSeek-V3.2",
+  "hf_revision": "a7e62ac04ecb2c0a54d736dc46601c5606cf10a6",
+  "bundle": "deepseek-v3.2.bundle",
+  "family": "deepseek_v32",
+  "task": "text_generation",
+  "precision": "bf16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 2304,
+  "testcases": [
+    {
+      "name": "deepseek-v3.2-greedy",
+      "premerge": true,
+      "prompt": "The capital of France is",
+      "max_new_tokens": 2
+    }
+  ]
+}

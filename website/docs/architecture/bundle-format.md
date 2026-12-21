@@ -40,7 +40,7 @@ unchanged.
   "version": 1,
   "producer": {
     "name": "tensorrt-model-connect",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "source_revision": "<40-character Git commit or null>",
     "source_dirty": false
   },

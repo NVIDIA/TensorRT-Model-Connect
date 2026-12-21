@@ -1,0 +1,22 @@
+{
+  "name": "yolov10x-fp8",
+  "hf_id": "jameslahm/yolov10x",
+  "hf_revision": "6d7c9b6871ffa50dfd2764fa896bc0e33294233c",
+  "bundle": "yolov10x-fp8.bundle",
+  "family": "yolov10",
+  "task": "image_to_boxes",
+  "precision": "fp16",
+  "testcases": [
+    {
+      "name": "yolov10x-fp8",
+      "premerge": true,
+      "test_image": "data/test_img.jpeg",
+      "fp8_near_tie_margin": 0.05,
+      "fp8_min_box_iou": 0.97,
+      "fp8_max_score_error": 0.012
+    }
+  ],
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1,
+  "quantization": "fp8"
+}

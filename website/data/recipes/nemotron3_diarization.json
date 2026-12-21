@@ -1,0 +1,10 @@
+{
+  "operations": [
+    {
+      "command": "diarize",
+      "title": "Label speakers",
+      "args": "--audio meeting.wav",
+      "note": "Use 16 kHz PCM16 or float32 WAV audio. Output segments describe who spoke when."
+    }
+  ]
+}

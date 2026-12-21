@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The catalog manifest builds a 64-token smoke profile, too short for MMLU prompts;
+# build at the family's maximum supported sequence length (512).
+candidate:
+  build:
+    max_sequence_length: 512
+
+reference:
+  requirements: families/t5gemma2/requirements.txt

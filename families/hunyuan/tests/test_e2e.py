@@ -29,7 +29,7 @@ def _load_cases() -> dict[str, tuple[dict, dict]]:
     for path in sorted((_TEST_DIR / "manifests").glob("*.json")):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         assert manifest["family"] == _FAMILY, path
-        assert manifest["task"] == "text_generation", path
+        assert manifest["task"] == "text_continuation", path
         assert isinstance(manifest["precision"], str), path
         assert isinstance(manifest["max_sequence_length"], int), path
         assert isinstance(manifest["tensor_parallel_size"], int), path
@@ -76,15 +76,24 @@ def _require_selected(case_name: str, manifest: dict, config) -> None:
 
 
 def _required_environment(tp_size: int):
-    binary_value = os.environ.get("TRTMC_BINARY")
     runtime_value = os.environ.get("TRTMC_RUNTIME_ROOT")
-    assert binary_value, "selected E2E requires TRTMC_BINARY"
     assert runtime_value, "selected E2E requires TRTMC_RUNTIME_ROOT"
-
-    binary = Path(binary_value)
-    runtime_root = Path(runtime_value)
-    assert binary.is_file() and os.access(binary, os.X_OK), binary
-    assert runtime_root.is_dir(), runtime_root
+    runtime_root = Path(runtime_value).resolve()
+    build_dir = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    sdk = build_dir / "test_hunyuan_sdk"
+    targets = [sdk.name]
+    if override := os.environ.get("TRTMC_BINARY"):
+        binary = Path(override).resolve()
+        assert binary.is_file() and os.access(binary, os.X_OK), binary
+    elif build_dir != runtime_root and os.access(runtime_root / "trtmc", os.X_OK):
+        binary = runtime_root / "trtmc"
+    else:
+        binary = build_dir / "trtmc"
+        targets.append("trtmc")
+    if (build_dir / "CMakeCache.txt").is_file() and os.access(build_dir, os.W_OK):
+        subprocess.run(["cmake", "--build", str(build_dir), "--target", *targets], check=True, timeout=1800)
+    for exe in (sdk, binary):
+        assert exe.is_file() and os.access(exe, os.X_OK), exe
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file(), runtime_root
     assert (runtime_root / f"libtrtmc_model_{_FAMILY}.so").is_file(), runtime_root
 
@@ -96,7 +105,7 @@ def _required_environment(tp_size: int):
     )
     if tp_size > 1:
         assert shutil.which("mpirun"), "selected TP E2E requires mpirun"
-    return binary, runtime_root, torch
+    return binary, runtime_root, torch, sdk
 
 
 def _checkpoint(manifest: dict) -> Path:
@@ -146,7 +155,7 @@ def _build_bundle(manifest: dict, model_dir: Path, bundle: Path) -> None:
             model_dir=model_dir,
             output_path=bundle,
             family=_FAMILY,
-            task="text_generation",
+            task=manifest["task"],
             precision=manifest["precision"],
             max_sequence_length=manifest["max_sequence_length"],
             tensor_parallel_size=manifest["tensor_parallel_size"],
@@ -169,7 +178,7 @@ def _assert_rank_sections(binary: Path, bundle: Path, tp_size: int) -> None:
     record_evidence("native", {"stdout": getattr(inspected, "stdout", None), "stderr": getattr(inspected, "stderr", None)})
     payload = json.loads(inspected.stdout)
     assert payload["family"] == _FAMILY
-    assert payload["task"] == "text_generation"
+    assert payload["task"] == "text_continuation"
     if tp_size > 1:
         rank_sections = {
             name
@@ -349,7 +358,7 @@ def _hf_reference(model_dir, manifest, case, prompt, actual_ids, torch):
         "transformers": result["transformers_version"], "torch": result["torch_version"],
         "source": result["transformers_source"],
     })
-    return result["reference_ids"], result["reference_text"], None, result["actual_decoded"]
+    return result["reference_ids"], result["reference_text"], None, result["actual_decoded"], result["source_ids"]
 
 
 def _normalized_edit_distance(left: str, right: str) -> float:
@@ -422,7 +431,7 @@ def test_e2e(case_name: str, request, tmp_path: Path, built_bundles) -> None:
     _require_selected(case_name, manifest, request.config)
     record_evidence("inputs", {"manifest": manifest, "case": _CASES[case_name][-1]})
     tp_size = manifest["tensor_parallel_size"]
-    binary, runtime_root, torch = _required_environment(tp_size)
+    binary, runtime_root, torch, sdk = _required_environment(tp_size)
     model_dir = _checkpoint(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
     prompt = _prompt(case)
@@ -477,4 +486,18 @@ def test_e2e(case_name: str, request, tmp_path: Path, built_bundles) -> None:
     if not _is_sampling(case):
         _record_text_diagnostics(payload["token_ids"], reference[0])
     with evidence_stage("compare"):
-        _assert_correctness(payload, case, record_evidence("thresholds", _thresholds(case_name)), *reference)
+        _assert_correctness(payload, case, record_evidence("thresholds", _thresholds(case_name)), *reference[:4])
+    with evidence_stage("sdk"):
+        fields = {key: case[key] for key in ("max_new_tokens", "temperature", "top_k", "top_p", "min_p",
+                                             "repetition_penalty", "seed", "use_chat_template", "enable_thinking")
+                  if key in case}
+        for key in ("temperature", "top_p", "min_p", "repetition_penalty"):
+            if key in fields:
+                fields[key] = float(fields[key])
+        fixture = tmp_path / "sdk.json"
+        fixture.write_text(json.dumps({"prompt": prompt, "source_ids": reference[4], "target_ids": payload["token_ids"],
+                                       "text": payload["text"], "config": fields}, ensure_ascii=False))
+        for language in ("c", "cpp"):
+            command = [str(sdk), str(bundle), str(runtime_root), str(fixture), language]
+            record_evidence("commands", {"argv": command})
+            subprocess.run(command, check=True, timeout=600)

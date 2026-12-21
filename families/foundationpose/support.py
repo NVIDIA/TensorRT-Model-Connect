@@ -8,6 +8,6 @@ from tensorrt_model_connect.model_support import family_support
 
 describe = family_support(
     required_files=("refine_model.onnx", "score_model.onnx"),
-    tasks=("pose_hypothesis_refinement",),
-    default_task="pose_hypothesis_refinement",
+    tasks=("pose_hypotheses_crops_to_refined_poses", "pose_hypothesis_refinement"),
+    default_task="pose_hypotheses_crops_to_refined_poses",
 )

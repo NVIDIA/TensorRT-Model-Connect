@@ -20,14 +20,16 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     """Build one Fast Foundation Stereo bundle."""
     if request.mtp_seq_len is not None:
         raise NotImplementedError("FastFoundationStereo does not support MTP speculative decoding")
+    if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
+        raise NotImplementedError("fast_foundation_stereo does not support max_prefill_tokens")
     if request.dynamic_kv_cache:
         raise NotImplementedError("fast_foundation_stereo does not support dynamic_kv_cache")
 
     if request.context_parallel_size != 1:
         raise ValueError("this family does not support context parallelism")
 
-    if request.task != "stereo_disparity":
-        raise ValueError("fast_foundation_stereo supports only task=stereo_disparity")
+    if request.task != "stereo_images_to_disparity":
+        raise ValueError("fast_foundation_stereo supports only task=stereo_images_to_disparity")
     if request.image_height is not None:
         raise NotImplementedError("fast_foundation_stereo does not support image_height")
     if request.image_width is not None:
@@ -38,14 +40,10 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         raise NotImplementedError("fast_foundation_stereo does not support max_sequence_length")
     if request.max_batch_size != 1:
         raise NotImplementedError("fast_foundation_stereo requires max_batch_size=1")
-    if (
-        request.tensor_parallel_size != 1
-        or request.quantization not in {None, "none"}
-        or request.fp32_layers
-    ):
-        raise NotImplementedError(
-            "Fast Foundation Stereo supports only single-device non-quantized builds"
-        )
+    if request.quantization not in {None, "none", "fp8"}:
+        raise NotImplementedError("fast_foundation_stereo supports quantization fp8 or none")
+    if request.tensor_parallel_size != 1 or request.fp32_layers:
+        raise NotImplementedError("Fast Foundation Stereo supports only single-device builds")
     model_dir = Path(request.model_dir).resolve()
     required = (
         model_dir / "core/foundation_stereo.py",
@@ -66,6 +64,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
         max_disparity=192,
         valid_iters=8,
         verbose=request.verbose,
+        # FP8 covers the feature engine only; the post engine stays fp16 (see quantization.py).
+        quantization=request.quantization,
     )
     post = build_post_engine(
         str(model_dir),

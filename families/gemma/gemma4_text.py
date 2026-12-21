@@ -161,6 +161,10 @@ class DenseTextGraph:
             from .gemma4_quant import dense_linear
 
             output = dense_linear(self, value, name)
+        elif _has_tensor(self.readers, f"{self.prefix}.{name}.input_scale"):
+            from .gemma4_fp8 import linear
+
+            output = linear(self, value, name)
         else:
             weight = self.weight(name + ".weight")
             weight = self.cast(weight, value.dtype)
@@ -529,6 +533,11 @@ def build(request, writer, config, *, companion=None, companion_variant="mtp"):
         tensor_parallel_mode="single", kv_cache_dimensions=graph.widths)
     if fp8_cache:
         runtime["kv_cache_dtype"] = "fp8"
+    if (raw.get("quantization_config") or {}).get("quant_algo") == "FP8":
+        runtime["backbone_quantization"] = "calibrated_fp8_per_tensor"
+    elif (raw.get("model_type") == "gemma4_unified_text"
+          and (raw.get("quantization_config") or {}).get("quant_algo") == "NVFP4"):
+        runtime["backbone_quantization"] = "calibrated_nvfp4_block16"
     if calibrated_experts:
         runtime["expert_activation_quantization"] = "calibrated_nvfp4_block16"
     writer.add_json("runtime.json", runtime)

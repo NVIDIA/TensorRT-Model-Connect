@@ -89,11 +89,12 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import tensorrt as trt
 
-from .config import ModelConfig
+from .config import ModelConfig, compressed_int4_fp8_kv
 from .checkpoint_mapper import (
     WeightDict,
     _open_safetensors,
@@ -125,8 +126,13 @@ def _prepare_runtime_inputs(
     ssm_state_inputs,
     cache_k_inputs,
     cache_v_inputs,
+    cast_caches=True,
 ):
-    """Cast storage tensors while preserving DeltaNet recurrence in FP32."""
+    """Cast storage tensors while preserving DeltaNet recurrence in FP32.
+
+    ``attention_mask=None`` (native KV cache) is passed through, and ``cast_caches=False`` leaves the
+    caches as the network inputs they are: the in-place cache update needs the input tensor itself.
+    """
     if work_trt_dtype == trt.float32:
         return (
             attention_mask,
@@ -144,24 +150,24 @@ def _prepare_runtime_inputs(
         ]
 
     return (
-        network.add_cast(attention_mask, work_trt_dtype).get_output(0),
+        None if attention_mask is None else network.add_cast(attention_mask, work_trt_dtype).get_output(0),
         cast_all(conv_state_inputs),
         # HF keeps the DeltaNet recurrent state in FP32. Never quantize this
         # persistent input before the per-token recurrence.
         ssm_state_inputs,
-        cast_all(cache_k_inputs),
-        cast_all(cache_v_inputs),
+        cast_all(cache_k_inputs) if cast_caches else cache_k_inputs,
+        cast_all(cache_v_inputs) if cast_caches else cache_v_inputs,
     )
 
 
-def _load_fp8_kv_scales(readers, layer_types: list[str]) -> dict:
+def _load_fp8_kv_scales(readers, layer_types: list[str], *, compressed=False, paired_fp8_kv=False) -> dict:
     """Match Edge detection from exported LLM scale tensors, not quant metadata."""
     prefixes = {
         f"layer.{i}": f"model.language_model.layers.{i}.self_attn"
         for i, kind in enumerate(layer_types) if kind == "attention"
     }
     prefixes["mtp_layer"] = "mtp.layers.0.self_attn"
-    if not any(_has_tensor(readers, f"{prefix}.k_proj.k_scale")
+    if not compressed and not paired_fp8_kv and not any(_has_tensor(readers, f"{prefix}.k_proj.k_scale")
                for prefix in prefixes.values()):
         return {"_fp8_kv_cache": False}
     result = {"_fp8_kv_cache": True}
@@ -171,12 +177,44 @@ def _load_fp8_kv_scales(readers, layer_types: list[str]) -> dict:
         # enabled globally. Preserve actual exported scalars without calibration.
         for projection in ("q", "k", "v"):
             key = f"{prefix}.{projection}_proj.{projection}_scale"
+            if compressed and projection in ("k", "v") and name != "mtp_layer":
+                key = f"{prefix}.{projection}_scale"
+                if not _has_tensor(readers, key):
+                    raise ValueError(f"Missing compressed FP8 attention scale: {key}")
             value = np.asarray(_load_tensor(readers, key)) if _has_tensor(readers, key) else np.array(1.0)
             if value.size != 1 or not np.isfinite(value).all() or (value <= 0).any():
                 raise ValueError(f"Invalid Qwen3.8 FP8 attention scale: {key}")
             scales.append(float(value.item()))
         result[f"{name}.kv_scales"] = tuple(scales)
     return result
+
+
+class _PlanWriter(trt.IStreamWriter):
+    """Forward the serialized plan to a binary stream as TensorRT produces it."""
+
+    def __init__(self, stream: BinaryIO) -> None:
+        trt.IStreamWriter.__init__(self)
+        self.stream = stream
+
+    def write(self, data) -> int:
+        return self.stream.write(data)
+
+
+def _serialize(builder, network, trt_config, what: str,
+               plan_stream: BinaryIO | None = None) -> memoryview | None:
+    """Build the engine. With ``plan_stream`` the plan is written into it and None is returned.
+
+    Streaming keeps a 27B FP16 plan (about 54 GB) out of host memory. On a GPU that shares its memory with
+    the CPU, that buffer and the builder's device copy of the weights do not fit together.
+    """
+    if plan_stream is not None:
+        if not builder.build_serialized_network_to_stream(network, trt_config, _PlanWriter(plan_stream)):
+            raise RuntimeError(f"TensorRT {what} build failed")
+        return None
+    plan = builder.build_serialized_network(network, trt_config)
+    if plan is None:
+        raise RuntimeError(f"TensorRT {what} build failed")
+    return memoryview(plan)
 
 
 def _owned(quant_ctx, name: str) -> bool:
@@ -189,7 +227,7 @@ def _owned(quant_ctx, name: str) -> bool:
 class Qwen38Model:
     def load_weights(
         self, model_dir: str, config: ModelConfig, *, precision: str = "fp32",
-        quant_ctx=None, readers=None,
+        quant_ctx=None, readers=None, paired_fp8_kv: bool = False,
     ) -> WeightDict:
         model_dir_path = Path(model_dir)
         if readers is None:
@@ -240,7 +278,8 @@ class Qwen38Model:
             text_cfg.get("rope_theta", config.rope_theta))
 
         weights = WeightDict()
-        weights.update(_load_fp8_kv_scales(readers, layer_types))
+        weights.update(_load_fp8_kv_scales(
+            readers, layer_types, compressed=compressed_int4_fp8_kv(config.raw), paired_fp8_kv=paired_fp8_kv))
 
         # Embedding
         embed_key = "model.language_model.embed_tokens.weight"
@@ -540,8 +579,20 @@ class Qwen38Model:
         debug_layer_outputs: bool = False,
         target_feature_layers: tuple[int, ...] = (),
         media_inputs: bool = False,
-    ) -> memoryview:
-        """Build hybrid TRT engine with DeltaNet + attention layers."""
+        plan_stream: BinaryIO | None = None,
+        native_kv: bool = False, cache_pad_rows: int = 0,
+    ) -> memoryview | None:
+        """Build hybrid TRT engine with DeltaNet + attention layers.
+
+        With ``plan_stream`` the plan is written into it (see ``_serialize``) and None is returned.
+
+        ``native_kv=True`` uses the native KV cache: `cache_k_{i}`/`cache_v_{i}` are
+        `(1, Hkv, max_cache_length + cache_pad_rows, head_dim)` network inputs that the engine writes in
+        place (`cache_k_out_{i}`/`cache_v_out_{i}` must be bound to the same memory), `cache_write_idx`
+        and `kv_len` (int32 `(1,)`: the position, and the position + 1) replace `attention_mask`, and
+        attention reads only the `kv_len` filled rows. `cache_pad_rows` is the extra rows the other
+        engines sharing the buffers need (the prefill chunk length).
+        """
         hidden = config.hidden_size
         vocab = config.vocab_size
         num_layers = config.num_hidden_layers
@@ -612,8 +663,13 @@ class Qwen38Model:
         # --- Inputs ---
         token_id = network.add_input("token_id", trt.int32, (1,))
         position_id = network.add_input("position_id", trt.int32, (1,))
-        attention_mask = network.add_input(
-            "attention_mask", trt.float32, (1, attention_window))
+        if native_kv:
+            attention_mask = None
+            cache_write_idx = network.add_input("cache_write_idx", trt.int32, (1,))
+            kv_len = network.add_input("kv_len", trt.int32, (1,))
+        else:
+            attention_mask = network.add_input(
+                "attention_mask", trt.float32, (1, attention_window))
 
         # DeltaNet state inputs (conv + ssm per DeltaNet layer)
         conv_state_inputs = []
@@ -629,18 +685,22 @@ class Qwen38Model:
             ssm_state_inputs.append(ss)
 
         # Attention KV cache inputs
+        cache_dims = (
+            (1, num_kv_heads, max_cache_length + cache_pad_rows, head_dim) if native_kv
+            else (max_cache_length, kv_attention_size))
         cache_k_inputs = []
         cache_v_inputs = []
         for ai in range(num_attn):
             ck = network.add_input(
                 graph_ops.layer_tensor_name("cache_k", ai),
-                cache_trt_dtype, (max_cache_length, kv_attention_size))
+                cache_trt_dtype, cache_dims)
             cv = network.add_input(
                 graph_ops.layer_tensor_name("cache_v", ai),
-                cache_trt_dtype, (max_cache_length, kv_attention_size))
+                cache_trt_dtype, cache_dims)
             cache_k_inputs.append(ck)
             cache_v_inputs.append(cv)
 
+        raw_caches = (cache_k_inputs, cache_v_inputs)
         (
             attention_mask,
             conv_state_inputs,
@@ -655,7 +715,10 @@ class Qwen38Model:
             ssm_state_inputs,
             cache_k_inputs,
             cache_v_inputs,
+            cast_caches=not native_kv,
         )
+        if native_kv:
+            cache_k_inputs, cache_v_inputs = raw_caches
 
         # --- Shared constants ---
         embedding_table = graph_ops.add_constant(
@@ -702,6 +765,8 @@ class Qwen38Model:
         # --- Embedding ---
         gather = network.add_gather(embedding_table, token_id, 0)
         hidden_state = gather.get_output(0)
+        if hidden_state.dtype != work_trt_dtype:
+            hidden_state = network.add_cast(hidden_state, work_trt_dtype).get_output(0)
         if media_inputs:
             visual = network.add_input("visual_embedding", work_trt_dtype, (1, hidden))
             # The MC buffer contract exposes INT32, not BOOL. Cast within
@@ -771,9 +836,10 @@ class Qwen38Model:
                     hidden=layer_cast(hidden_state),
                     cache_k=layer_cast(cache_k_inputs[attn_counter]),
                     cache_v=layer_cast(cache_v_inputs[attn_counter]),
-                    attention_mask=layer_cast(attention_mask),
+                    attention_mask=None if native_kv else layer_cast(attention_mask),
                     media_attention=media_inputs,
                     position_id=rotary_position,
+                    kv_update=(cache_write_idx, kv_len) if native_kv else None,
                     cos_half_tensor=layer_cast(cos_half_tensor),
                     sin_half_tensor=layer_cast(sin_half_tensor),
                     eps_tensor=layer_cast(eps_tensor),
@@ -871,8 +937,8 @@ class Qwen38Model:
                 pk = network.add_cast(pk, cache_trt_dtype).get_output(0)
             if pv.dtype != cache_trt_dtype:
                 pv = network.add_cast(pv, cache_trt_dtype).get_output(0)
-            pk.name = graph_ops.layer_tensor_name("present_k", ai)
-            pv.name = graph_ops.layer_tensor_name("present_v", ai)
+            pk.name = graph_ops.layer_tensor_name("cache_k_out" if native_kv else "present_k", ai)
+            pv.name = graph_ops.layer_tensor_name("cache_v_out" if native_kv else "present_v", ai)
             network.mark_output(pk)
             network.mark_output(pv)
 
@@ -887,11 +953,7 @@ class Qwen38Model:
                   f"cache={max_cache_length}) ...",
                   file=sys.stderr)
 
-        plan = builder.build_serialized_network(network, trt_config)
-        if plan is None:
-            raise RuntimeError("TensorRT engine build failed")
-
-        return memoryview(plan)
+        return _serialize(builder, network, trt_config, "engine", plan_stream)
 
     def build_mtp_engine(
         self, config: ModelConfig, weights: WeightDict,
@@ -1831,9 +1893,38 @@ class Qwen38Model:
     def build_engine_prefill(
         self, config: ModelConfig, weights: WeightDict,
         max_cache_length: int, chunk_len: int, *, precision: str = "fp32",
-        quant_ctx=None, verbose: bool = False,
-    ) -> memoryview:
+        quant_ctx=None, verbose: bool = False, dynamic: bool = False,
+        opt_len: int = 0, past_opt_len: int = 0, dynamic_cache: bool = False,
+        native_kv: bool = False, decode_profile: bool = False,
+        media_inputs: bool = False,
+        plan_stream: BinaryIO | None = None,
+    ) -> memoryview | None:
         """Build the multi-token prefill engine: `chunk_len` prompt tokens per call.
+
+        ``decode_profile=True`` (needs ``dynamic`` and ``native_kv``) adds a second optimization
+        profile with the token count fixed to 1. The engine then prefills with profile 0 and
+        decodes one token per call with profile 1, which TensorRT tunes for one row; both share
+        the weights, so one engine replaces the prefill and decode engines.
+
+        With ``plan_stream`` the plan is written into it (see ``_serialize``) and None is returned.
+
+        ``dynamic=True`` builds one engine whose token count T is a runtime dimension,
+        1 <= T <= `chunk_len` (optimization profile opt = `opt_len`, default `chunk_len` / 2);
+        it always uses the cuTile GDN prefill plugin (fp16 or bf16 only). Set
+        `valid_len` to T, the number of rows; every `(chunk_len, ...)` shape below is `(T, ...)`.
+
+        A dynamic engine (or `dynamic_cache=True`, for a fixed token count) takes the cache by its
+        filled length: `cache_k_{i}` and `cache_v_{i}`
+        are `(P, kv_attention_size)` with P (0 .. `max_cache_length`) the rows already filled,
+        bound on the first P rows of the cache buffers, and `attention_mask` is `(T, P + T)`. So
+        attention covers P + T keys, not the whole cache capacity. `past_opt_len` is the P the
+        optimization profile is tuned for.
+
+        ``native_kv=True`` uses the native KV cache (see `build_engine`): `cache_k_{i}`/`cache_v_{i}` are
+        `(1, Hkv, max_cache_length + chunk_len, head_dim)` inputs written in place, `cache_write_idx`
+        and `kv_len` (the filled rows, then that + the rows of this call) replace `attention_mask`, and
+        there are no `present_k`/`present_v` outputs. The extra `chunk_len` rows keep a padded last chunk
+        of a fixed-size engine inside the buffer.
 
         Unlike `build_engine_multi_token` (which chains `chunk_len` single-token
         sub-steps and so still streams every weight `chunk_len` times), every
@@ -1858,6 +1949,10 @@ class Qwen38Model:
         """
         if chunk_len < 2:
             raise ValueError(f"prefill chunk_len must be >= 2, got {chunk_len}")
+        if decode_profile and not (dynamic and native_kv):
+            raise ValueError("decode_profile needs a dynamic engine with a native KV cache")
+        if media_inputs and not dynamic:
+            raise ValueError("media_inputs in build_engine_prefill requires dynamic=True")
         block_len = min(chunk_len, 64)
         if block_len & (block_len - 1) or chunk_len % block_len:
             raise ValueError(
@@ -1924,11 +2019,44 @@ class Qwen38Model:
             trt_config.clear_flag(trt.BuilderFlag.TF32)
 
         # --- Inputs ---
-        token_ids = network.add_input("token_ids", trt.int32, (chunk_len,))
-        position_ids = network.add_input("position_id", trt.int32, (chunk_len,))
+        cache_dynamic = (dynamic or dynamic_cache) and not native_kv
+        row_dim = -1 if dynamic else chunk_len
+        token_ids = network.add_input("token_ids", trt.int32, (row_dim,))
+        position_ids = network.add_input("position_id", trt.int32, (row_dim,))
         valid_len = network.add_input("valid_len", trt.int32, (1,))
-        attention_mask = network.add_input(
-            "attention_mask", trt.float32, (chunk_len, max_cache_length + chunk_len))
+        visual_embedding = use_visual = rotary_offsets = None
+        if media_inputs:
+            visual_embedding = network.add_input("visual_embedding", work_trt_dtype, (row_dim, hidden))
+            use_visual = network.add_input("use_visual_embedding", trt.int32, (row_dim, 1))
+            rotary_offsets = network.add_input("rotary_position_offsets", trt.int32, (row_dim, 3))
+        if native_kv:
+            attention_mask = None
+            cache_write_idx = network.add_input("cache_write_idx", trt.int32, (1,))
+            kv_len = network.add_input("kv_len", trt.int32, (1,))
+        else:
+            attention_mask = network.add_input(
+                "attention_mask", trt.float32,
+                (-1, -1) if dynamic else (chunk_len, -1 if cache_dynamic else max_cache_length + chunk_len))
+        if dynamic or cache_dynamic:
+            profile = builder.create_optimization_profile()
+            # The cache inputs carry only the P rows already filled, so attention covers P + T
+            # keys, not the whole cache; the mask is [T, P + T].
+            past_opt = min(max(past_opt_len, 0), max_cache_length)
+        if dynamic:
+            opt = opt_len or max(1, chunk_len // 2)
+            profile.set_shape("token_ids", (1,), (opt,), (chunk_len,))
+            profile.set_shape("position_id", (1,), (opt,), (chunk_len,))
+            if media_inputs:
+                profile.set_shape("visual_embedding", (1, hidden), (opt, hidden), (chunk_len, hidden))
+                profile.set_shape("use_visual_embedding", (1, 1), (opt, 1), (chunk_len, 1))
+                profile.set_shape("rotary_position_offsets", (1, 3), (opt, 3), (chunk_len, 3))
+            if not native_kv:
+                profile.set_shape("attention_mask", (1, 1), (opt, past_opt + opt),
+                                  (chunk_len, max_cache_length + chunk_len))
+        elif cache_dynamic and not native_kv:
+            profile.set_shape("attention_mask", (chunk_len, chunk_len),
+                              (chunk_len, past_opt + chunk_len),
+                              (chunk_len, max_cache_length + chunk_len))
 
         conv_state_inputs = []
         ssm_state_inputs = []
@@ -1942,14 +2070,30 @@ class Qwen38Model:
 
         cache_k_inputs = []
         cache_v_inputs = []
+        past_dim = -1 if cache_dynamic else max_cache_length
+        cache_dims = ((1, num_kv_heads, max_cache_length + chunk_len, head_dim) if native_kv
+                      else (past_dim, kv_attention_size))
         for ai in range(num_attn):
-            cache_k_inputs.append(network.add_input(
-                graph_ops.layer_tensor_name("cache_k", ai),
-                work_trt_dtype, (max_cache_length, kv_attention_size)))
-            cache_v_inputs.append(network.add_input(
-                graph_ops.layer_tensor_name("cache_v", ai),
-                work_trt_dtype, (max_cache_length, kv_attention_size)))
+            for kind, inputs in (("cache_k", cache_k_inputs), ("cache_v", cache_v_inputs)):
+                name = graph_ops.layer_tensor_name(kind, ai)
+                inputs.append(network.add_input(name, work_trt_dtype, cache_dims))
+                if cache_dynamic:
+                    profile.set_shape(name, (0, kv_attention_size), (past_opt, kv_attention_size),
+                                      (max_cache_length, kv_attention_size))
+        if dynamic or cache_dynamic:
+            trt_config.add_optimization_profile(profile)
+        if decode_profile:
+            # Profile 1: one token per call (decode). The other inputs have fixed shapes.
+            decode = builder.create_optimization_profile()
+            decode.set_shape("token_ids", (1,), (1,), (1,))
+            decode.set_shape("position_id", (1,), (1,), (1,))
+            if media_inputs:
+                decode.set_shape("visual_embedding", (1, hidden), (1, hidden), (1, hidden))
+                decode.set_shape("use_visual_embedding", (1, 1), (1, 1), (1, 1))
+                decode.set_shape("rotary_position_offsets", (1, 3), (1, 3), (1, 3))
+            trt_config.add_optimization_profile(decode)
 
+        raw_caches = (cache_k_inputs, cache_v_inputs)
         (
             attention_mask,
             conv_state_inputs,
@@ -1959,8 +2103,10 @@ class Qwen38Model:
         ) = _prepare_runtime_inputs(
             network, work_trt_dtype, attention_mask,
             conv_state_inputs, ssm_state_inputs,
-            cache_k_inputs, cache_v_inputs,
+            cache_k_inputs, cache_v_inputs, cast_caches=not native_kv,
         )
+        if native_kv:
+            cache_k_inputs, cache_v_inputs = raw_caches
 
         # --- Shared constants ---
         embedding_table = graph_ops.add_constant(
@@ -1987,14 +2133,38 @@ class Qwen38Model:
             cos_half_tensor = network.add_cast(cos_half_tensor, work_trt_dtype).get_output(0)
             sin_half_tensor = network.add_cast(sin_half_tensor, work_trt_dtype).get_output(0)
 
-        valid_rows = prefill_graph.add_valid_row_mask(network, valid_len, chunk_len)
-        conv_gather_index = prefill_graph.add_conv_state_gather_index(
-            network, valid_len, d_conv)
+        rotary_position = position_ids
+        if media_inputs:
+            from .vision import add_mrope_prompt_rows
+
+            column = network.add_shuffle(position_ids)
+            column.reshape_dims = (-1, 1)
+            coordinates = network.add_elementwise(
+                column.get_output(0), rotary_offsets, trt.ElementWiseOperation.SUM).get_output(0)
+            text = config.raw.get("text_config", config.raw)
+            rope = text.get("rope_parameters") or text.get("rope_scaling") or {}
+            cos_half_tensor, sin_half_tensor = add_mrope_prompt_rows(
+                network, cos_half_tensor, sin_half_tensor, coordinates,
+                rope, rotary_embedding_dim // 2, work_np_dtype,
+            )
+            first = network.add_slice(position_ids, (0,), (1,), (1,)).get_output(0)
+            rotary_position = network.add_elementwise(
+                position_ids, first, trt.ElementWiseOperation.SUB).get_output(0)
+
+        if dynamic:
+            valid_rows = conv_gather_index = None
+        else:
+            valid_rows = prefill_graph.add_valid_row_mask(network, valid_len, chunk_len)
+            conv_gather_index = prefill_graph.add_conv_state_gather_index(
+                network, valid_len, d_conv)
 
         # --- Embedding ---
         hidden_state = network.add_gather(embedding_table, token_ids, 0).get_output(0)
         if work_trt_dtype != trt.float32:
             hidden_state = network.add_cast(hidden_state, work_trt_dtype).get_output(0)
+        if media_inputs:
+            selector = network.add_cast(use_visual, trt.bool).get_output(0)
+            hidden_state = network.add_select(selector, visual_embedding, hidden_state).get_output(0)
 
         # --- Layer stack ---
         present_conv_outputs = []
@@ -2025,6 +2195,8 @@ class Qwen38Model:
                     eps_tensor=layer_cast(eps_tensor),
                     valid_rows=valid_rows,
                     conv_gather_index=conv_gather_index,
+                    valid_len=valid_len,
+                    dynamic=dynamic,
                     weights=weights,
                     prefix=prefix,
                     chunk_len=chunk_len,
@@ -2050,14 +2222,16 @@ class Qwen38Model:
                     hidden=layer_cast(hidden_state),
                     cache_k=layer_cast(cache_k_inputs[attn_counter]),
                     cache_v=layer_cast(cache_v_inputs[attn_counter]),
-                    attention_mask=layer_cast(attention_mask),
-                    position_ids=position_ids,
+                    attention_mask=None if native_kv else layer_cast(attention_mask),
+                    position_ids=rotary_position,
+                    kv_update=(cache_write_idx, kv_len) if native_kv else None,
                     cos_half_tensor=layer_cast(cos_half_tensor),
                     sin_half_tensor=layer_cast(sin_half_tensor),
                     eps_tensor=layer_cast(eps_tensor),
                     weights=weights,
                     prefix=prefix,
-                    chunk_len=chunk_len,
+                    chunk_len=None if dynamic else chunk_len,
+                    dynamic_cache=cache_dynamic,
                     hidden_size=hidden,
                     attn_size=attn_size,
                     kv_attention_size=kv_attention_size,
@@ -2126,8 +2300,8 @@ class Qwen38Model:
                 pk = network.add_cast(pk, work_trt_dtype).get_output(0)
             if pv.dtype != work_trt_dtype:
                 pv = network.add_cast(pv, work_trt_dtype).get_output(0)
-            pk.name = graph_ops.layer_tensor_name("present_k", ai)
-            pv.name = graph_ops.layer_tensor_name("present_v", ai)
+            pk.name = graph_ops.layer_tensor_name("cache_k_out" if native_kv else "present_k", ai)
+            pv.name = graph_ops.layer_tensor_name("cache_v_out" if native_kv else "present_v", ai)
             network.mark_output(pk)
             network.mark_output(pv)
 
@@ -2135,10 +2309,7 @@ class Qwen38Model:
             print(f"[trtmc build] Building Qwen3.8 prefill ({chunk_len}-token) TRT engine "
                   f"(hidden={hidden}, cache={max_cache_length}) ...", file=sys.stderr)
 
-        plan = builder.build_serialized_network(network, trt_config)
-        if plan is None:
-            raise RuntimeError("TensorRT prefill engine build failed")
-        return memoryview(plan)
+        return _serialize(builder, network, trt_config, "prefill engine", plan_stream)
 
     def build_mtp_prefill_engine(
         self, config: ModelConfig, weights: WeightDict,
@@ -2773,6 +2944,7 @@ def _add_full_attention_layer(
     dtype: np.dtype = np.float32,
     quant_ctx=None,
     media_attention: bool = False,
+    kv_update=None,
 ) -> dict[str, trt.ITensor]:
     """Add one full self-attention layer with output gating.
 
@@ -2840,30 +3012,36 @@ def _add_full_attention_layer(
     else:
         present_k, present_v = k, v
 
-    # Reshape K, V for concatenation
-    k_reshape = network.add_shuffle(k)
-    k_reshape.reshape_dims = (1, kv_attention_size)
-    v_reshape = network.add_shuffle(v)
-    v_reshape.reshape_dims = (1, kv_attention_size)
-
-    # Concatenate with cache
-    all_k = network.add_concatenation(
-        [cache_k, k_reshape.get_output(0)])
-    all_k.axis = 0
-    all_v = network.add_concatenation(
-        [cache_v, v_reshape.get_output(0)])
-    all_v.axis = 0
-
-    mask_4d = graph_ops.add_2d_mask_to_4d(network, attention_mask)
-    if media_attention:
-        context_flat = _add_media_attention(network, q, all_k.get_output(0), all_v.get_output(0),
-                                            mask_4d, num_heads, num_kv_heads, head_dim, attention_window)
+    if kv_update is not None:
+        # Native KV cache: write the new row into the cache in place, attend over kv_len rows.
+        context_flat, present_k, present_v = graph_ops.add_native_kv_attention(
+            network, q, k, v, cache_k, cache_v, *kv_update, num_heads=num_heads,
+            num_kv_heads=num_kv_heads, head_dim=head_dim, q_seq=1, causal=False)
     else:
-        context_flat = graph_ops.add_attention_from_rows(
-            network, q, all_k.get_output(0), all_v.get_output(0),
-            num_heads=num_heads, head_dim=head_dim, num_kv_heads=num_kv_heads,
-            q_seq=1, kv_seq=attention_window,
-            mask=mask_4d)
+        # Reshape K, V for concatenation
+        k_reshape = network.add_shuffle(k)
+        k_reshape.reshape_dims = (1, kv_attention_size)
+        v_reshape = network.add_shuffle(v)
+        v_reshape.reshape_dims = (1, kv_attention_size)
+
+        # Concatenate with cache
+        all_k = network.add_concatenation(
+            [cache_k, k_reshape.get_output(0)])
+        all_k.axis = 0
+        all_v = network.add_concatenation(
+            [cache_v, v_reshape.get_output(0)])
+        all_v.axis = 0
+
+        mask_4d = graph_ops.add_2d_mask_to_4d(network, attention_mask)
+        if media_attention:
+            context_flat = _add_media_attention(network, q, all_k.get_output(0), all_v.get_output(0),
+                                                mask_4d, num_heads, num_kv_heads, head_dim, attention_window)
+        else:
+            context_flat = graph_ops.add_attention_from_rows(
+                network, q, all_k.get_output(0), all_v.get_output(0),
+                num_heads=num_heads, head_dim=head_dim, num_kv_heads=num_kv_heads,
+                q_seq=1, kv_seq=attention_window,
+                mask=mask_4d)
 
     # Gate: applied BEFORE o_proj (HF order). `weights` won't hold this
     # tensor when quant_ctx already owns it (load_weights() skips

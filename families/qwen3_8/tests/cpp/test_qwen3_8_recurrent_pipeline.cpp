@@ -29,6 +29,7 @@
 #include "families/qwen3_8/runtime/native_visual.h"
 #include "families/qwen3_8/runtime/pipeline.h"
 #include "families/qwen3_8/runtime/recurrent_state.h"
+#include "trtmc/internal/config.h"
 #include "trtmc/runtime/trt_module.h"
 // TextGenerationConfig is part of the public Task API.
 // (already included transitively via recurrent_pipeline.h)
@@ -50,6 +51,7 @@
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -449,7 +451,7 @@ static void test_mtp_sampling_lifecycle() {
         bool rejected = false;
         try {
             pipeline.generate_ids({0}, request);
-        } catch (const std::runtime_error&) {
+        } catch (const trtmc::internal::ConfigError&) {
             rejected = true;
         }
         check(rejected, "MTP rejects output beyond the admitted context capacity");
@@ -894,6 +896,22 @@ static void test_hybrid_pipeline() {
 
         check(result.token_ids.size() == 2, "hybrid: input + eos");
         check(result.token_ids[1] == 2, "hybrid: eos generated");
+
+        // With EOS out of reach the 4-row cache bounds the output: the prompt
+        // takes one row and each decoder step one more, so a one-token prompt
+        // yields L - P + 1 = 4 tokens instead of sliding the cache.
+        gen_cfg.max_new_tokens = 10;
+        gen_cfg.eos_token_id = 3;
+        result = pipeline.generate_ids({0}, gen_cfg);
+        check(result.token_ids.size() == 5, "hybrid: generation ends when the KV cache is full");
+
+        bool rejected = false;
+        try {
+            pipeline.generate_ids({0, 0, 0, 0, 0}, gen_cfg);
+        } catch (const trtmc::internal::ConfigError&) {
+            rejected = true;
+        }
+        check(rejected, "hybrid: a prompt longer than the KV cache is rejected as invalid");
     }
     cudaStreamDestroy(stream);
 }
@@ -1110,6 +1128,175 @@ void test_dflash2_selector_distribution() {
     check(q[7] == 1 && q[3] == 0, "DFlash2 near-zero temperature preserves source greedy boundary");
 }
 
+// Native KV cache: the engine writes the cache in place, so the runtime only supplies the write
+// index and the number of rows to read, and shifts the rows of every head when the cache is full.
+static void test_native_kv_cache() {
+    cudaStream_t stream;
+    cudaStreamCreate(&stream);
+    constexpr int kHeads = 2, kHeadDim = 2, kMaxLength = 4, kPadRows = 2;
+    constexpr int kRows = kMaxLength + kPadRows;
+    trtmc::Qwen38KvCacheLayout layout;
+    layout.native = true;
+    layout.num_kv_heads = kHeads;
+    layout.pad_rows = kPadRows;
+    trtmc::Qwen38KvCache kv(1, kMaxLength, kHeads * kHeadDim, stream, trtmc::DType::kFloat32,
+                            trtmc::Qwen38KvCacheNames{}, layout);
+    check(kv.ok() && kv.native(), "native kv cache allocates without present buffers");
+
+    // [1, heads, rows, head_dim]: value = 100 * head + 10 * row + column
+    std::vector<float> host(static_cast<std::size_t>(kHeads) * kRows * kHeadDim);
+    for (int h = 0; h < kHeads; ++h)
+        for (int r = 0; r < kRows; ++r)
+            for (int c = 0; c < kHeadDim; ++c)
+                host[static_cast<std::size_t>((h * kRows + r) * kHeadDim + c)] =
+                    static_cast<float>(100 * h + 10 * r + c);
+    cudaMemcpy(kv.cache_k(0).data(), host.data(), host.size() * sizeof(float),
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(kv.cache_v(0).data(), host.data(), host.size() * sizeof(float),
+               cudaMemcpyHostToDevice);
+
+    const auto index = [](trtmc::TensorMap& inputs, const char* name) {
+        return *static_cast<const int32_t*>(inputs.at(name).data);
+    };
+    for (int step = 0; step < kMaxLength; ++step) {
+        trtmc::TensorMap inputs;
+        kv.prepare_step(inputs);
+        check(index(inputs, "cache_write_idx") == step, "native kv: write index is the position");
+        check(index(inputs, "kv_len") == step + 1, "native kv: reads position + 1 rows");
+        check(inputs.count("attention_mask") == 0, "native kv: no attention mask");
+        kv.advance();
+    }
+    check(kv.position() == kMaxLength, "native kv: position reaches max_length");
+
+    // Full: main stops at a full cache, so a native step and advance() reject it.
+    bool full_rejected = false;
+    try {
+        trtmc::TensorMap inputs;
+        kv.prepare_step(inputs);
+    } catch (const std::runtime_error&) {
+        full_rejected = true;
+    }
+    check(full_rejected, "native kv: a full cache rejects another step");
+    check(kv.position() == kMaxLength, "native kv: position stays at max_length");
+
+    bool threw = false;
+    try {
+        kv.write_prefill_kv({kv.cache_k(0).data()}, {kv.cache_v(0).data()}, 1);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw, "native kv: the engine writes the cache, no copy-in");
+    cudaStreamDestroy(stream);
+}
+
+class MediaContractStubModule final : public trtmc::ITrtModule {
+  public:
+    MediaContractStubModule(cudaStream_t stream, int64_t row_dim, int64_t min_rows,
+                            int64_t max_rows, int32_t profile_index = 0)
+        : stream_(stream), row_dim_(row_dim), min_rows_(min_rows), max_rows_(max_rows),
+          profile_index_(profile_index) {}
+    trtmc::TensorMap forward(const trtmc::TensorMap&) override { return {}; }
+    trtmc::DeviceTensorMap forward_device(const trtmc::DeviceTensorMap&) override { return {}; }
+    void forward_async(const trtmc::TensorMap&) override {}
+    void forward_device_async(const trtmc::DeviceTensorMap&) override {}
+    void sync() override {}
+    cudaStream_t stream() const override { return stream_; }
+    void enable_cuda_graph() override {}
+    bool cuda_graph_active() const override { return false; }
+    bool cuda_graph_captured() const override { return false; }
+    int32_t profile_idx() const override { return profile_index_; }
+    std::vector<trtmc::TensorInfo> input_info() const override {
+        return {
+            {"visual_embedding", {row_dim_, 4}, trtmc::DType::kFloat16},
+            {"use_visual_embedding", {row_dim_, 1}, trtmc::DType::kInt32},
+            {"rotary_position_offsets", {row_dim_, 3}, trtmc::DType::kInt32},
+        };
+    }
+    std::vector<trtmc::TensorInfo> output_info() const override {
+        return {{"logits", {1, 4}, trtmc::DType::kFloat32}};
+    }
+    bool has_input(const std::string&) const override { return false; }
+    bool has_output(const std::string&) const override { return true; }
+    trtmc::DType tensor_dtype(const std::string&) const override { return trtmc::DType::kFloat32; }
+    std::vector<int64_t> tensor_shape(const std::string&) const override { return {1, 4}; }
+    std::vector<int64_t> input_profile_shape(const std::string& name, int32_t,
+                                             trtmc::ProfileShapeSelector sel) const override {
+        const int64_t cols =
+            name == "visual_embedding" ? 4 : (name == "use_visual_embedding" ? 1 : 3);
+        const int64_t rows = sel == trtmc::ProfileShapeSelector::kMin ? min_rows_ : max_rows_;
+        return {rows, cols};
+    }
+    int32_t optimization_profile_count() const override { return 2; }
+    void* device_ptr(const std::string&) const override { return nullptr; }
+    void bind_external(const std::string&, void*) override {}
+    void bind_external(const std::string&, void*, const std::vector<int64_t>&) override {}
+    int32_t input_rank(const std::string&) const override { return 2; }
+    bool input_is_dynamic(const std::string&) const override { return row_dim_ < 0; }
+    void reset_execution_context() override {}
+    void set_timing_label(std::string) override {}
+    bool ok() const override { return true; }
+    void keep_alive(std::shared_ptr<void>) override {}
+
+  private:
+    cudaStream_t stream_;
+    int64_t row_dim_;
+    int64_t min_rows_;
+    int64_t max_rows_;
+    int32_t profile_index_;
+};
+
+static void test_prefill_runner_media_contract_validation() {
+    cudaStream_t stream{};
+    cudaStreamCreate(&stream);
+    auto make_state = [&]() {
+        trtmc::Qwen38KvCacheLayout layout;
+        layout.native = true;
+        layout.num_kv_heads = 1;
+        layout.pad_rows = 8;
+        return std::make_unique<trtmc::Qwen38HybridState>(
+            std::make_unique<trtmc::Qwen38KvCache>(1, 16, 4, stream, trtmc::DType::kFloat16,
+                                                   trtmc::Qwen38KvCacheNames{}, layout),
+            std::make_unique<trtmc::Qwen38RecurrentState>(
+                1,
+                std::vector<trtmc::Qwen38RecurrentState::TensorSpec>{
+                    {"conv_state", {2}, "present_conv"}, {"ssm_state", {4}, "present_ssm"}},
+                stream));
+    };
+    auto state = make_state();
+    // Valid dynamic prefill [1, 8] + dynamic decode [1, 1] constructs cleanly.
+    {
+        trtmc::Qwen38PrefillRunner runner(
+            std::make_unique<MediaContractStubModule>(stream, -1, 1, 8, 0), *state, 8, 4, 4, stream,
+            true, std::make_unique<MediaContractStubModule>(stream, -1, 1, 1, 1));
+        check(runner.has_media_inputs(),
+              "prefill runner accepts dynamic media inputs covering [1, chunk_len] and decode [1]");
+    }
+    auto expect_reject = [&](std::unique_ptr<trtmc::ITrtModule> prefill,
+                             std::unique_ptr<trtmc::ITrtModule> decode, const char* msg) {
+        bool threw = false;
+        try {
+            trtmc::Qwen38PrefillRunner runner(std::move(prefill), *state, 8, 4, 4, stream, true,
+                                              std::move(decode));
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        check(threw, msg);
+    };
+    expect_reject(std::make_unique<MediaContractStubModule>(stream, 1, 1, 1, 0), nullptr,
+                  "prefill runner rejects static media row dimension on dynamic prefill engine");
+    expect_reject(std::make_unique<MediaContractStubModule>(stream, -1, 1, 4, 0), nullptr,
+                  "prefill runner rejects media profile max below chunk_len");
+    expect_reject(std::make_unique<MediaContractStubModule>(stream, -1, 2, 8, 0), nullptr,
+                  "prefill runner rejects media profile min above 1");
+    expect_reject(std::make_unique<MediaContractStubModule>(stream, -1, 1, 8, 0),
+                  std::make_unique<MediaContractStubModule>(stream, 2, 2, 2, 1),
+                  "prefill runner rejects decode module with static media rows != 1");
+    expect_reject(std::make_unique<MediaContractStubModule>(stream, -1, 1, 8, 0),
+                  std::make_unique<MediaContractStubModule>(stream, -1, 2, 4, 1),
+                  "prefill runner rejects decode profile that excludes 1 row");
+    cudaStreamDestroy(stream);
+}
+
 int main(int argc, char** argv) {
     if (argc != 1) {
         if (argc != 5) {
@@ -1126,16 +1313,31 @@ int main(int argc, char** argv) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0)
         return 77;
+    std::cerr << "RUN test_native_media_positions()\n";
     test_native_media_positions();
+    std::cerr << "RUN test_native_media_bindings()\n";
     test_native_media_bindings();
+    std::cerr << "RUN test_dflash2_selector_distribution()\n";
     test_dflash2_selector_distribution();
+    std::cerr << "RUN test_dspark_rejection_sampling()\n";
     test_dspark_rejection_sampling();
+    std::cerr << "RUN test_mtp_draft_cache_isolation()\n";
     test_mtp_draft_cache_isolation();
+    std::cerr << "RUN test_mtp_sampling_lifecycle()\n";
     test_mtp_sampling_lifecycle();
+    std::cerr << "RUN test_argmax_recurrent()\n";
     test_argmax_recurrent();
+    std::cerr << "RUN test_mamba_pipeline()\n";
     test_mamba_pipeline();
+    std::cerr << "RUN test_rwkv_pipeline()\n";
     test_rwkv_pipeline();
+    std::cerr << "RUN test_hybrid_pipeline()\n";
     test_hybrid_pipeline();
+    std::cerr << "RUN test_native_kv_cache()\n";
+    test_native_kv_cache();
+    std::cerr << "RUN test_prefill_runner_media_contract_validation()\n";
+    test_prefill_runner_media_contract_validation();
+    std::cerr << "RUN test_generate_applies_chat_template()\n";
     test_generate_applies_chat_template();
     if (failures > 0) {
         std::cerr << failures << " FAILED\n";

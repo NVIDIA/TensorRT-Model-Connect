@@ -1,0 +1,41 @@
+{
+  "name": "reformer-enwik8",
+  "hf_id": "google/reformer-enwik8",
+  "hf_revision": "852b2f5e8109e6b6714d978857c19fd87dc8be60",
+  "bundle": "reformer-enwik8.bundle",
+  "family": "reformer",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "max_sequence_length": 256,
+  "tensor_parallel_size": 1,
+  "testcases": [
+    {
+      "name": "reformer-enwik8-text",
+      "premerge": true,
+      "input": "text",
+      "oracle": "token_exact",
+      "prompt": "In 1965, Brooks left IBM to found the Department of",
+      "max_new_tokens": 48
+    },
+    {
+      "name": "reformer-enwik8-full-context",
+      "premerge": true,
+      "input": "token_ids",
+      "oracle": "token_exact",
+      "filler": "In 1965, Brooks left IBM to found the Department of Computer Science at the University of North Carolina at Chapel Hill. ",
+      "max_new_tokens": 32
+    },
+    {
+      "name": "reformer-enwik8-sampling",
+      "premerge": true,
+      "input": "text",
+      "oracle": "sampling_support",
+      "prompt": "The history of the Roman Empire began in the first century",
+      "max_new_tokens": 32,
+      "temperature": 0.8,
+      "top_k": 40,
+      "top_p": 0.9,
+      "seed": 1234
+    }
+  ]
+}

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.staged_hf_dependencies import staged_hf_dependency_path
 import json
 import os
 import re
@@ -333,6 +334,8 @@ def _asr_model_dir(manifest: dict) -> Path:
     from huggingface_hub import snapshot_download
 
     repo_id, revision = _asr_dependency(manifest)
+    if staged := staged_hf_dependency_path(repo_id, revision):
+        return staged
     try:
         return Path(snapshot_download(repo_id=repo_id, revision=revision, local_files_only=True))
     except Exception as error:
@@ -482,6 +485,10 @@ def _assert_contract(actual, expected, manifest: dict, case: dict, thresholds: d
     del expected
     _read_healthy_wav(Path(actual["audio"]), thresholds)
     transcript = _transcribe_wavs([Path(actual["audio"])], manifest)[0]
+    print(
+        f"bark ASR edit distance {_normalized_edit_distance(transcript, _case_text(case)):.4f}"
+        f" ({transcript!r})"
+    )
     assert _normalized_edit_distance(transcript, _case_text(case)) <= float(
         thresholds.get("contract_asr_ned_threshold", 0.15)
     )
@@ -517,6 +524,30 @@ def test_asr_checkpoint_lookup_is_offline_and_fail_closed(monkeypatch) -> None:
     with pytest.raises(AssertionError, match="requires the cached ASR checkpoint"):
         _asr_model_dir(manifest)
     assert call["local_files_only"] is True
+
+
+def test_asr_checkpoint_uses_the_staged_dependency_snapshot(monkeypatch, tmp_path: Path) -> None:
+    from tools.staged_hf_dependencies import ENVIRONMENT_KEY
+
+    manifest = next(iter(CASES.values()))[1]
+    repo_id, revision = _asr_dependency(manifest)
+    snapshot = tmp_path / ("a" * 40)
+    snapshot.mkdir()
+    monkeypatch.setenv(
+        ENVIRONMENT_KEY,
+        json.dumps(
+            [
+                {
+                    "repo_id": repo_id,
+                    "requested_revision": revision,
+                    "resolved_revision": "a" * 40,
+                    "path": str(snapshot),
+                }
+            ]
+        ),
+    )
+
+    assert _asr_model_dir(manifest) == snapshot
 
 
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:

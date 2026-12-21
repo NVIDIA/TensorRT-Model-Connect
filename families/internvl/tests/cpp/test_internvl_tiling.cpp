@@ -9,6 +9,8 @@
 
 #include "families/internvl/runtime/image_preprocessor.h"
 #include "families/internvl/runtime/internvl_generation_budget.h"
+#include "families/internvl/runtime/internvl_resample.h"
+#include "trtmc/internal/config.h"
 
 #include <cstdint>
 #include <iostream>
@@ -28,6 +30,20 @@ void check(bool condition, const std::string& name) {
     }
 }
 
+void test_tall_scanlines_match_the_original_two_pass_filter() {
+    constexpr int height = 4096;
+    std::vector<uint8_t> pixels(height * 3);
+    for (std::size_t i = 0; i < pixels.size(); ++i)
+        pixels[i] = static_cast<uint8_t>((i * 73 + i / 5) % 256);
+    const auto horizontal = trtmc::internvl::torch_aa_bicubic_plan(1, 96);
+    const auto vertical = trtmc::internvl::torch_aa_bicubic_plan(height, 2);
+    const auto middle = trtmc::internvl::resample_rgb_axis({pixels.data(), pixels.size()}, height,
+                                                           1, horizontal, true);
+    const auto expected = trtmc::internvl::resample_rgb_axis({middle.data(), middle.size()}, height,
+                                                             96, vertical, false);
+    check(trtmc::internvl::torch_aa_bicubic_resize_rgb(pixels, height, 1, 2, 96) == expected,
+          "narrow source scanlines retain every original bicubic output byte");
+}
 void test_tile_grid_matches_processor() {
     struct Case {
         int32_t height;
@@ -104,9 +120,17 @@ void test_generation_budget_respects_the_cache() {
         rejected = std::string(error.what()).find("KV cache") != std::string::npos;
     }
     check(rejected, "a prompt the KV cache cannot hold is rejected");
+    bool request_error = false;
+    try {
+        generation_budget(4096, 1, 4096);
+    } catch (const trtmc::internal::ConfigError&) {
+        request_error = true;
+    }
+    check(request_error, "the server answers the rejection as an invalid request");
 }
 
 int main() {
+    test_tall_scanlines_match_the_original_two_pass_filter();
     test_tile_grid_matches_processor();
     test_tiles_and_thumbnail();
     test_prompt_has_256_pads_per_tile();

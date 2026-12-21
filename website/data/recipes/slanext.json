@@ -1,0 +1,8 @@
+{
+  "illustration": "table-structure",
+  "run": [
+    "Extract a table layout",
+    "--image table.png --prompt \"\"",
+    "Use a ruled table image. The result describes the HTML table structure with empty cells."
+  ]
+}

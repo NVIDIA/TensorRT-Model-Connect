@@ -25,7 +25,89 @@ _BUNDLE_FILES = (
 )
 
 
+# KV cache length when --max-sequence-length is not given (capped by the checkpoint's context).
+_DEFAULT_MAX_SEQUENCE_LENGTH = 4096
 _DEFAULT_PREFILL_SEQ_LEN = 128
+# Dynamic prefill engine: largest call and the token count the engine is tuned for.
+_DEFAULT_DYNAMIC_PREFILL_MAX_LEN = 1024
+_DEFAULT_DYNAMIC_PREFILL_OPT_LEN = 512
+
+
+def _resolve_lengths(
+    max_position_embeddings: int,
+    max_sequence_length: int | None,
+    prefill_chunk_len: int | None,
+    prefill_dynamic: bool,
+    default_cache_len: int = _DEFAULT_MAX_SEQUENCE_LENGTH,
+) -> tuple[int, int]:
+    """KV cache length and prefill call size (tokens) for one build.
+
+    Without --max-sequence-length the cache is min(checkpoint context, 4096); a dynamic
+    prefill engine takes up to prefill_chunk_len tokens in one call, so then the default
+    cache is raised to at least that. With an explicit, smaller cache the default call size
+    shrinks to fit it (as _native_prefill_chunk_len does); an explicit
+    --prefill-chunk-len that the cache cannot hold is an error, not a silent clamp. An external draft keeps the smaller default of the paired
+    build (`default_cache_len`), which its own limits are checked against.
+    """
+    default_chunk = prefill_chunk_len is None
+    if default_chunk:
+        prefill_chunk_len = (
+            _DEFAULT_DYNAMIC_PREFILL_MAX_LEN if prefill_dynamic else _DEFAULT_PREFILL_SEQ_LEN)
+    if max_sequence_length:
+        cache_len = _positive_int(max_sequence_length, "max_sequence_length")
+        if prefill_dynamic and default_chunk and prefill_chunk_len > cache_len >= 2:
+            prefill_chunk_len = ((cache_len // 64) * 64 if cache_len >= 64
+                                 else 1 << (cache_len.bit_length() - 1))
+    else:
+        cache_len = _positive_int(min(
+            max_position_embeddings,
+            max(default_cache_len, prefill_chunk_len if prefill_dynamic else 0)),
+            "max_sequence_length")
+    if cache_len > max_position_embeddings:
+        raise ValueError("qwen3_8 max_sequence_length exceeds checkpoint context capacity")
+    if prefill_dynamic and prefill_chunk_len > cache_len:
+        raise ValueError(
+            f"the dynamic prefill engine takes up to --prefill-chunk-len = {prefill_chunk_len} tokens in "
+            f"one call, but the KV cache holds {cache_len} tokens; raise --max-sequence-length "
+            f"(at most {max_position_embeddings}) or lower --prefill-chunk-len")
+    return cache_len, prefill_chunk_len
+
+
+def _choose_prefill_engine(
+    engine: str,
+    *,
+    precision: str,
+    mtp: bool,
+    prefill_chunk_len: int | None,
+    plugin_unavailable,
+    fp32_layers: bool = False,
+    conv_width: int = 4,
+) -> tuple[bool, str | None]:
+    """(use the dynamic prefill engine, why the static one was chosen instead).
+
+    `auto` takes the dynamic engine when it can be built and falls back to the static one,
+    returning the reason; `dynamic` raises instead of falling back. `plugin_unavailable` is
+    called last and returns None or the reason the cuTile GDN prefill plugin cannot be used.
+    """
+    if engine == "static":
+        return False, None
+    if prefill_chunk_len == 0:  # no prefill engine at all (build_request rejects 'dynamic' here)
+        return False, None
+    if precision == "fp32":
+        reason = "the dynamic prefill engine needs fp16 or bf16 (TVM-FFI BYOK GDN kernel)"
+    elif mtp:
+        reason = "MTP engines are not supported with the dynamic prefill engine yet"
+    elif fp32_layers:
+        reason = "--fp32-layer needs the static prefill engine (the plugin runs in fp16 or bf16)"
+    elif conv_width != 4:
+        reason = f"the GDN plugin needs a conv width of 4, the checkpoint has {conv_width}"
+    else:
+        reason = plugin_unavailable()
+    if reason is None:
+        return True, None
+    if engine == "dynamic":
+        raise ValueError(f"--prefill-engine dynamic is not available: {reason}")
+    return False, reason
 
 
 def _positive_int(value: object, name: str) -> int:
@@ -118,6 +200,12 @@ def _runtime_config(model_dir: Path, config: ModelConfig, model: Qwen38Model, **
         fields.add("kv_cache_quantization")
     if "tensor_parallel_size" in runtime:
         fields.add("tensor_parallel_size")
+    if runtime.get("prefill_dynamic"):
+        fields.add("prefill_dynamic")
+    if runtime.get("kv_native"):
+        fields.add("kv_native")
+    if runtime.get("byok_gdn_kernels"):
+        fields.add("byok_gdn_kernels")
     missing = fields - runtime.keys()
     if missing:
         raise ValueError(f"Qwen3.8 runtime config is missing {sorted(missing)}")
@@ -159,7 +247,7 @@ def _publish_native_header(request, writer) -> None:
 
 
 def _native_prefill_chunk_len(request, capacity, *, visual=False, external_draft=False,
-                             fp8_cache=False, prepared_mtp=False):
+                             fp8_cache=False, prepared_mtp=False, dynamic=False):
     """Retain chunked prefill where its existing engine/state contract applies.
 
     Media, external features, TP2, and FP8/MTP source storage need per-token
@@ -167,7 +255,7 @@ def _native_prefill_chunk_len(request, capacity, *, visual=False, external_draft
     single-token path; an explicit incompatible chunk request is never ignored.
     """
     requested = request.prefill_chunk_len
-    single_token = (visual or external_draft or fp8_cache or prepared_mtp
+    single_token = ((visual and not dynamic) or external_draft or fp8_cache or prepared_mtp
                     or request.tensor_parallel_size != 1)
     if single_token:
         if requested not in (None, 0):
@@ -175,7 +263,8 @@ def _native_prefill_chunk_len(request, capacity, *, visual=False, external_draft
                 "prefill_chunk_len is not supported with native media, external drafts, "
                 "TP2, FP8 KV storage, or prepared MTP projections")
         return 0
-    chunk = int(requested) if requested is not None else _DEFAULT_PREFILL_SEQ_LEN
+    chunk = (int(requested) if requested is not None
+             else _DEFAULT_DYNAMIC_PREFILL_MAX_LEN if dynamic else _DEFAULT_PREFILL_SEQ_LEN)
     if chunk > capacity:
         chunk = ((capacity // 64) * 64 if capacity >= 64
                  else 1 << (capacity.bit_length() - 1))
@@ -186,22 +275,28 @@ def _native_prefill_chunk_len(request, capacity, *, visual=False, external_draft
 _TWO_ENGINE_MEMORY_FRACTION = 0.8
 
 
-def _fit_prefill_engine(request, chunk: int, weight_bytes: int, gpu_bytes: int | None) -> int:
-    """Drop the default prefill engine when a second copy of the weights does not fit on the GPU.
+def _decoder_engine_layout(chunk: int, weight_bytes: int, gpu_bytes: int | None, *, has_mtp: bool) -> str:
+    """Which decoder engines a single-GPU bundle ships.
 
-    The prefill engine carries its own copy of every weight. A 27B FP16 checkpoint needs about 108 GB
-    for both engines, more than a 128 GB unified-memory GPU leaves after the runtime; prompts then run
-    through the decode engine one token at a time. An explicit prefill_chunk_len is always kept.
+    ``"single"``: ``engine.plan`` decodes and, when ``chunk`` >= 2, ``prefill_engine.plan`` takes the prompt
+    ``chunk`` rows per call. Each engine carries its own copy of the weights: a 27B FP16 checkpoint needs about
+    108 GB for both, more than a 128 GB unified-memory GPU leaves after the runtime. Such a bundle is
+    ``"chunked"``: it ships only ``prefill_engine.plan``, which also decodes, one row per call, so a prompt
+    still reads the weights once per chunk instead of once per token. MTP verification reads the decode
+    engine's hidden states, so an MTP bundle keeps both engines.
+
+    A dynamic prefill engine with the native KV cache does not come through here: it is built with a second
+    optimization profile for one token (``"dual_profile"``), which decodes with the same weights.
     """
-    if chunk == 0 or request.prefill_chunk_len is not None or gpu_bytes is None:
-        return chunk
+    if chunk < 2 or has_mtp or gpu_bytes is None:
+        return "single"
     needed = 2 * weight_bytes
     if needed <= gpu_bytes * _TWO_ENGINE_MEMORY_FRACTION:
-        return chunk
-    print(f"Skipping the prefill engine: the decode and prefill engines need about {needed / 1024**3:.0f} GiB "
-          f"of weights and the GPU has {gpu_bytes / 1024**3:.0f} GiB; prompts run through the decode engine",
-          file=sys.stderr)
-    return 0
+        return "single"
+    print(f"Building the prefill engine only: the decode and prefill engines need about "
+          f"{needed / 1024**3:.0f} GiB of weights and the GPU has {gpu_bytes / 1024**3:.0f} GiB; "
+          "the prefill engine also decodes", file=sys.stderr)
+    return "chunked"
 
 
 def _gpu_memory_bytes() -> int | None:
@@ -216,7 +311,7 @@ def _gpu_memory_bytes() -> int | None:
 
 
 def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path | None = None,
-                  draft_variant: str = "dspark") -> None:
+                  draft_variant: str = "dspark", paired_fp8_kv: bool = False) -> None:
     """Build the requested family-native topology without precision or task downgrade."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("qwen3_8 does not support dynamic_kv_cache")
@@ -236,14 +331,14 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
         raise NotImplementedError("qwen3_8 requires max_batch_size=1")
     if request.tensor_parallel_size not in (1, 2) or request.context_parallel_size != 1:
         raise NotImplementedError("qwen3_8 native supports TP1/TP2 and CP1")
-    if request.quantization not in {None, "none", "nvfp4", "fp8", "int4_awq"}:
+    if request.quantization not in {None, "none", "nvfp4", "fp8", "int4_awq", "int4_gptq"}:
         raise NotImplementedError(
             f"qwen3_8 does not support quantization={request.quantization!r}")
 
     model_dir = Path(request.model_dir)
     config = ModelConfig.from_dir(model_dir)
     quantization = _native_quantization(request.quantization, model_dir, config.raw)
-    quantized = quantization in {"nvfp4", "fp8", "int4_awq"}
+    quantized = quantization in {"nvfp4", "fp8", "int4_awq", "int4_gptq"}
     text_config = config.raw.get("text_config", config.raw)
     if (
         not isinstance(text_config, dict)
@@ -254,12 +349,21 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
     precision = str(request.precision).lower()
     if precision not in {"fp16", "fp32", "bf16"}:
         raise ValueError("qwen3_8 precision must be fp16, bf16, or fp32")
-    max_sequence_length = _positive_int(
-        request.max_sequence_length or min(config.max_position_embeddings, 4096 if visual else 256),
-        "max_sequence_length",
-    )
-    if max_sequence_length > config.max_position_embeddings:
-        raise ValueError("qwen3_8 max_sequence_length exceeds checkpoint context capacity")
+    from .native_plugins.gdn_plugin_builder import prefill_plugin_unavailable_reason
+
+    prefill_dynamic, static_reason = _choose_prefill_engine(
+        request.prefill_engine, precision=precision, mtp=request.mtp_seq_len is not None,
+        prefill_chunk_len=request.prefill_chunk_len,
+        plugin_unavailable=prefill_plugin_unavailable_reason,
+        fp32_layers=bool(request.fp32_layers),
+        conv_width=int(text_config.get("linear_conv_kernel_dim", 4)))
+    if static_reason is not None:
+        print(f"[trtmc build] qwen3_8: building the static prefill engine: {static_reason}",
+              file=sys.stderr)
+    max_sequence_length, _ = _resolve_lengths(
+        config.max_position_embeddings, request.max_sequence_length,
+        request.prefill_chunk_len, prefill_dynamic,
+        default_cache_len=_DEFAULT_MAX_SEQUENCE_LENGTH if draft_dir is None else 256)
 
     if request.tensor_parallel_size == 2 and (
         precision != "fp16" or quantized or require_mtp or request.mtp_seq_len is not None
@@ -283,10 +387,18 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
             from . import draft as draft_implementation
             draft_config = draft_implementation.DraftConfig.from_dict(draft_raw, text_config)
             maximum = 1024
-        elif draft_variant == "dflash":
+        elif draft_variant in {"dflash", "dflash_tree"}:
             from . import dflash2 as draft_implementation
             draft_config = draft_implementation.DFlash2Config.from_dict(draft_raw, text_config)
             maximum = 4096
+        elif draft_variant in {"domino", "domino_tree"}:
+            from . import domino as draft_implementation
+            if quantized:
+                raise ValueError("Qwen3.6 Domino requires the original target checkpoint")
+            draft_config = draft_implementation.DominoConfig.from_dict(draft_raw, text_config)
+            maximum = 2048
+            if max_sequence_length < draft_config.query_rows:
+                raise ValueError("Qwen3.6 Domino requires its complete block of 16")
         else:
             raise ValueError("Unknown Qwen3.8 native external draft variant")
         if not 8 < max_sequence_length <= min(maximum, draft_raw.get("max_position_embeddings", maximum)):
@@ -310,16 +422,20 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
         if quantization == "nvfp4":
             from .quantization import calibrate_qwen3_8_nvfp4
             quant_ctx = calibrate_qwen3_8_nvfp4(model_dir, config, graph_ops, readers=readers)
-        elif quantization == "int4_awq":
-            from .quantization import load_qwen3_8_awq
-            quant_ctx = load_qwen3_8_awq(model_dir, config, graph_ops, readers=readers)
+        elif quantization in {"int4_awq", "int4_gptq"}:
+            from .config import compressed_int4_fp8_kv
+            from .quantization import load_qwen3_8_group_int4
+            compressed = quantization == "int4_gptq"
+            if compressed and (draft_dir is None or draft_variant not in {"dflash", "dflash_tree"} or not compressed_int4_fp8_kv(config.raw)):
+                raise ValueError("Qwen3.8 compressed INT4 requires its prepared group-128 DFlash2 target")
+            quant_ctx = load_qwen3_8_group_int4(model_dir, config, graph_ops, readers=readers, compressed=compressed)
         else:
             from .quantization import calibrate_qwen3_8_fp8
             quant_ctx = calibrate_qwen3_8_fp8(model_dir, config, graph_ops, readers=readers)
 
     weights = model.load_weights(
         str(model_dir), config, precision=precision,
-        quant_ctx=quant_ctx, readers=readers)
+        quant_ctx=quant_ctx, readers=readers, paired_fp8_kv=paired_fp8_kv)
     # A 27B checkpoint's host weights plus TensorRT's device copy exceed a 128 GB unified-memory GPU.
     spill_if_large(weights, request.output_path)
     # Embedded draft weights alone do not request speculative execution.
@@ -328,35 +444,71 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
     prefill_chunk_len = _native_prefill_chunk_len(
         request, max_sequence_length, visual=visual, external_draft=draft_dir is not None,
         fp8_cache=bool(weights.get("_fp8_kv_cache", False)),
-        prepared_mtp=has_mtp and _owned(quant_ctx, "mtp_layer.fc"),
+        prepared_mtp=has_mtp and _owned(quant_ctx, "mtp_layer.fc"), dynamic=prefill_dynamic,
     )
-    if request.tensor_parallel_size == 1 and quant_ctx is None:  # host bytes size an unquantized engine only
-        prefill_chunk_len = _fit_prefill_engine(
-            request, prefill_chunk_len, host_weight_bytes(weights), _gpu_memory_bytes())
+    prefill_dynamic = prefill_dynamic and prefill_chunk_len >= 2
+    # Native KV cache: the engines write the cache in place and attention reads only the filled
+    # rows. The MTP engines share the cache buffers with the old layout, and drafts, FP8 KV
+    # storage, static media, and TP2 keep the old one.
+    native_ok = (not has_mtp and (not visual or prefill_dynamic) and draft_dir is None
+                 and not weights.get("_fp8_kv_cache", False) and request.tensor_parallel_size == 1
+                 and not request.fp32_layers)
+    layout = "single"
+    if prefill_dynamic and native_ok:
+        # One engine, two optimization profiles (prefill with a dynamic token count, decode with
+        # one token) that share the weights: no second copy of them next to the prefill engine.
+        layout = "dual_profile"
+    elif request.tensor_parallel_size == 1 and quant_ctx is None:  # host bytes size an unquantized engine only
+        layout = _decoder_engine_layout(
+            prefill_chunk_len, host_weight_bytes(weights), _gpu_memory_bytes(), has_mtp=has_mtp)
+    native_kv = native_ok and layout in ("single", "dual_profile")
+    if layout == "chunked":
+        prefill_dynamic = False
+    if request.prefill_engine == "dynamic" and not prefill_dynamic:
+        raise ValueError(
+            "--prefill-engine dynamic is not available: this build (an external draft, "
+            "an FP8 KV cache, TP2, or the chunked layout) cannot use a dynamic prefill engine")
     if request.tensor_parallel_size == 2:
         _build_tensor_parallel(request, writer, model_dir, config, model, weights,
                                max_sequence_length, visual_config, visual_metadata, readers)
         return
-    # Every plan embeds the full weight set: write each one to the bundle as soon as it is built, so a
-    # 27B build never holds two serialized plans (plus the host weights) in memory at once.
+    # Every plan embeds the full weight set: TensorRT streams the target and prefill plans straight into the
+    # bundle, so a 27B build never holds a serialized plan in host memory next to the builder's own copies.
     _publish_native_header(request, writer)
-    writer.add_bytes("engine.plan", model.build_engine(
-        config,
-        weights,
-        max_sequence_length,
-        precision=precision,
-        quant_ctx=quant_ctx,
-        verbose=bool(request.verbose),
-        debug_layer_outputs=False,
-        **({"target_feature_layers": draft_config.feature_layers} if draft_config else {}),
-        **({"media_inputs": True} if visual else {}),
-    ))
+    if layout == "single":
+        with writer.open_section("engine.plan") as section:
+            model.build_engine(
+                config,
+                weights,
+                max_sequence_length,
+                precision=precision,
+                quant_ctx=quant_ctx,
+                verbose=bool(request.verbose),
+                debug_layer_outputs=False,
+                plan_stream=section,
+                native_kv=native_kv,
+                cache_pad_rows=prefill_chunk_len,
+                **({"target_feature_layers": draft_config.feature_layers} if draft_config else {}),
+                **({"media_inputs": True} if visual else {}),
+            )
 
     if prefill_chunk_len >= 2:
-        writer.add_bytes("prefill_engine.plan", model.build_engine_prefill(
-            config, weights, max_sequence_length, prefill_chunk_len,
-            precision=precision, quant_ctx=quant_ctx, verbose=bool(request.verbose),
-        ))
+        prefill_opt_len = 0
+        if prefill_dynamic:
+            if request.prefill_opt_len and int(request.prefill_opt_len) > prefill_chunk_len:
+                raise ValueError(
+                    f"--prefill-opt-len {request.prefill_opt_len} is above the prefill call size "
+                    f"{prefill_chunk_len}")
+            prefill_opt_len = min(
+                int(request.prefill_opt_len or _DEFAULT_DYNAMIC_PREFILL_OPT_LEN), prefill_chunk_len)
+        with writer.open_section("prefill_engine.plan") as section:
+            model.build_engine_prefill(
+                config, weights, max_sequence_length, prefill_chunk_len,
+                precision=precision, quant_ctx=quant_ctx, verbose=bool(request.verbose),
+                dynamic=prefill_dynamic, opt_len=prefill_opt_len, dynamic_cache=True,
+                native_kv=native_kv, decode_profile=layout == "dual_profile", plan_stream=section,
+                **({"media_inputs": True} if visual else {}),
+            )
     else:
         prefill_chunk_len = 0
 
@@ -402,29 +554,41 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
             model,
             precision=precision,
             max_cache_length=max_sequence_length,
-            decoder_engine_layout="single",
+            decoder_engine_layout=layout,
             has_mtp=has_mtp,
             mtp_num_draft_tokens=(mtp_seq_len - 1) if has_mtp else 0,
             prefill_chunk_len=prefill_chunk_len,
             **({"kv_cache_quantization": "fp8"} if weights.get("_fp8_kv_cache", False) else {}),
+            prefill_dynamic=prefill_dynamic,
+            kv_native=native_kv,
+            byok_gdn_kernels=prefill_dynamic,
         ),
     )
     if draft_config is not None:
         import numpy as np
 
         draft_weights = draft_implementation.load_draft_weights(Path(draft_dir), draft_config)
-        prefix = "native_dspark" if draft_variant == "dspark" else "native_dflash2"
+        prefix = {"dspark": "native_dspark", "dflash": "native_dflash2", "dflash_tree": "native_dflash2",
+                  "domino": "native_domino", "domino_tree": "native_domino"}[draft_variant]
+        metadata = {
+            "schema_version": 1, "hidden_size": draft_config.hidden,
+            "vocab_size": draft_config.vocab, "max_cache_length": max_sequence_length,
+            "feature_layers": list(draft_config.feature_layers),
+        }
         writer.add_bytes(f"{prefix}.plan", draft_implementation.build_draft_engine(
             draft_config, draft_weights, weights.get("w_lm_head"), max_sequence_length,
             quant_ctx=quant_ctx, verbose=bool(request.verbose),
         ))
-        metadata = {
-            "schema_version": 1, "hidden_size": draft_config.hidden,
-            "vocab_size": draft_config.vocab, "max_cache_length": max_sequence_length,
-            "feature_layers": list(draft_config.feature_layers), "rows": draft_config.query_rows,
-            "mask_token_id": draft_config.mask_token,
-        }
-        if draft_variant == "dspark":
+        metadata.update(rows=draft_config.query_rows, mask_token_id=draft_config.mask_token)
+        if draft_variant in {"domino", "domino_tree"}:
+            h = draft_config.hidden
+            writer.add_bytes(f"{prefix}_correction.plan", draft_implementation.build_correction_engine(
+                draft_weights["prefix_gru.weight_ih_l0"], draft_weights["prefix_gru.weight_hh_l0"],
+                draft_weights["embed_proj.0.weight"][:, h:], draft_config.pool_size,
+                verbose=bool(request.verbose)))
+            metadata.update(pool=draft_config.pool_size, rank=draft_config.rank, state=draft_config.state,
+                            top_k=4 if draft_variant == "domino_tree" else 1)
+        elif draft_variant == "dspark":
             writer.add_bytes(f"{prefix}_heads.plan", draft_implementation.build_markov_engine(
                 draft_config, draft_weights, verbose=bool(request.verbose)))
             metadata.update(sample_from_anchor=draft_config.sample_from_anchor,
@@ -434,6 +598,8 @@ def _build_native(request, writer, *, require_mtp: bool = False, draft_dir: Path
                 draft_config, draft_weights, verbose=bool(request.verbose)))
             metadata.update(window=draft_config.window, rank=draft_config.selector_rank,
                             top_k=draft_config.selector_top_k)
+            if draft_variant == "dflash_tree":
+                metadata.update(schema_version=2, tree_top_k=4, verify_tokens=32)
         # Host-resident lookup avoids another vocabulary-sized GPU table/engine.
         writer.add_bytes(f"{prefix}_embeddings.bin",
                          np.asarray(weights["embedding"], dtype=np.float16).tobytes())

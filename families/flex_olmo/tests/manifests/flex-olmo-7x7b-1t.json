@@ -1,0 +1,24 @@
+{
+  "name": "flex-olmo-7x7b-1t",
+  "hf_id": "allenai/FlexOlmo-7x7B-1T",
+  "hf_revision": "0dabfa2e5fd7d8c4bec7e3d3b1a05608255fb096",
+  "bundle": "flex-olmo-7x7b-1t.bundle",
+  "family": "flex_olmo",
+  "task": "text_continuation",
+  "precision": "fp32",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 128,
+  "testcases": [
+    {
+      "name": "flex-olmo-7x7b-1t-greedy",
+      "premerge": true,
+      "reference_precision": "fp32",
+      "max_new_tokens": 8,
+      "prompts": [
+        "The capital city of France is",
+        "The largest planet in the Solar System is",
+        "Madrid es la capital de"
+      ]
+    }
+  ]
+}

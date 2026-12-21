@@ -6,18 +6,21 @@
 from __future__ import annotations
 
 from tools.e2e_evidence import evidence_stage, record_evidence
+from tools.staged_hf_dependencies import staged_hf_dependency_path
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 import pytest
 import numpy as np
 from tensorrt_model_connect import BuildRequest, build
 
 FAMILY = "magpie_tts"
-TASKS = frozenset({"audio_generation"})
+TASKS = frozenset({"text_to_speech"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
 THRESHOLD_ROOT = TEST_ROOT / "thresholds"
@@ -113,9 +116,22 @@ def _model_dir(manifest: dict) -> Path:
     return Path(snapshot)
 
 
-def _runtime(manifest: dict) -> tuple[Path, Path]:
-    binary = _required_path(os.environ.get("TRTMC_BINARY"), "TRTMC_BINARY")
-    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT")
+def _runtime(manifest: dict) -> tuple[Path, Path, Path]:
+    runtime_root = _required_path(os.environ.get("TRTMC_RUNTIME_ROOT"), "TRTMC_RUNTIME_ROOT").resolve()
+    native_build = Path(os.environ.get("TRTMC_NATIVE_BUILD_DIR") or runtime_root).resolve()
+    helper = native_build / "magpie_speech_sdk"
+    targets = [helper.name]
+    if explicit := os.environ.get("TRTMC_BINARY"):
+        binary = Path(explicit).resolve()
+    elif native_build != runtime_root and (runtime_root / "trtmc").is_file():
+        binary = runtime_root / "trtmc"
+    else:
+        binary = native_build / "trtmc"
+        targets.append("trtmc")
+    if (native_build / "CMakeCache.txt").is_file() and os.access(native_build, os.W_OK):
+        subprocess.run(["cmake", "--build", str(native_build), "--target", *targets], check=True, timeout=1800)
+    for executable in (binary, helper):
+        assert executable.is_file() and os.access(executable, os.X_OK), f"missing native executable: {executable}"
     assert (runtime_root / "libtrtmc_backend_trt.so").is_file()
     assert (runtime_root / f"libtrtmc_model_{FAMILY}.so").is_file()
     import torch
@@ -125,7 +141,7 @@ def _runtime(manifest: dict) -> tuple[Path, Path]:
     assert torch.cuda.device_count() >= required_gpus, (
         f"selected {FAMILY} E2E requires {required_gpus} GPUs, found {torch.cuda.device_count()}"
     )
-    return (binary, runtime_root)
+    return binary, runtime_root, helper
 
 
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
@@ -157,6 +173,7 @@ def _run_json(
     command: str,
     *arguments: str,
     rank_output_root: Path | None = None,
+    process_evidence: str = "native",
 ) -> dict:
     tp_size = int(manifest["tensor_parallel_size"])
     invocation = [
@@ -193,20 +210,21 @@ def _run_json(
             *invocation,
         ]
     env = os.environ.copy()
-    env["TRTMC_NCCL_RENDEZVOUS"] = str(bundle.with_suffix(".nccl-rendezvous"))
     env["LD_LIBRARY_PATH"] = ":".join(
         (value for value in (str(runtime_root), env.get("LD_LIBRARY_PATH", "")) if value)
     )
-    completed = subprocess.run(
-        invocation,
-        check=True,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=int(case.get("runtime_timeout_s", 3600)),
-    )
+    with tempfile.TemporaryDirectory(dir=bundle.parent) as exchange:
+        env["TRTMC_NCCL_RENDEZVOUS"] = str(Path(exchange) / "group")
+        completed = subprocess.run(
+            invocation,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=int(case.get("runtime_timeout_s", 3600)),
+        )
     record_evidence("commands", {"argv": getattr(completed, "args", None)})
-    record_evidence("native", {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
+    record_evidence(process_evidence, {"stdout": getattr(completed, "stdout", None), "stderr": getattr(completed, "stderr", None)})
     payloads = []
     for line in completed.stdout.splitlines():
         if tp_size > 1:
@@ -229,6 +247,8 @@ def test_tp_audio_launcher_uses_rank_local_output_and_rank_zero_json(
     monkeypatch, tmp_path: Path
 ) -> None:
     captured = {}
+    evidence = {"native": {"num_samples": 1024}}
+    monkeypatch.setattr(sys.modules[__name__], "record_evidence", evidence.__setitem__)
 
     def fake_run(command, **kwargs):
         captured["command"] = command
@@ -249,7 +269,10 @@ def test_tp_audio_launcher_uses_rank_local_output_and_rank_zero_json(
         "--prompt",
         "hello",
         rank_output_root=output_root,
+        process_evidence="stream_native_process",
     ) == {"rank": 0}
+    assert evidence["native"] == {"num_samples": 1024}
+    assert "stdout" in evidence["stream_native_process"]
     command = captured["command"]
     wrapper = command[command.index("bash") + 2]
     assert str(output_root) in command
@@ -333,6 +356,8 @@ def _asr_model_dir(manifest: dict) -> Path:
     from huggingface_hub import snapshot_download
 
     repo_id, revision = _asr_dependency(manifest)
+    if staged := staged_hf_dependency_path(repo_id, revision):
+        return staged
     try:
         return Path(snapshot_download(repo_id=repo_id, revision=revision, local_files_only=True))
     except Exception as error:
@@ -458,6 +483,56 @@ def _native(
     return payload
 
 
+def _public_speech(helper, binary, runtime, bundle, manifest, case, tmp_path, native):
+    import soundfile as sf
+
+    prompt, budget, seed = _case_text(case), int(case["max_new_tokens"]), int(case["seed"])
+    samples, rate = sf.read(native["audio"], dtype="float32")
+    assert samples.ndim == 1 and samples.size and rate == 22050
+    pcm = tmp_path / "sdk-full.f32"
+    samples.tofile(pcm)
+    scenarios = [{"pcm": str(pcm)}]
+    if case["name"] == "magpie-tts-357m":
+        # The first frame cannot be EOS. A one-frame chunk must still emit all 1,024 samples.
+        single = tmp_path / "stream-one-frame.f32"
+        _run_json(binary, runtime, bundle, manifest, case, "generate-audio",
+                  "--prompt", prompt, "--max-new-tokens", "1", "--seed", str(seed),
+                  "--stream", "true", "--chunk-frames", "1", "--output", str(single),
+                  process_evidence="stream_native_process")
+        assert single.stat().st_size == 1024 * np.dtype(np.float32).itemsize
+        scenarios.append({"pcm": str(single), "chunk_frames": 1, "max_new_tokens": 1})
+    # Keep the original workload in every precision; exercise chunk delivery on one short utterance.
+    if case["name"] == "magpie-tts-357m-tts-probe01" or manifest["tensor_parallel_size"] > 1:
+        streaming_budget = min(budget, 32) if manifest["tensor_parallel_size"] > 1 else budget
+        streamed = tmp_path / "stream.f32"
+        rank_output = tmp_path / "stream-ranks" if manifest["tensor_parallel_size"] > 1 else None
+        output = [] if rank_output else ["--output", str(streamed)]
+        _run_json(binary, runtime, bundle, manifest, case, "generate-audio",
+                  "--prompt", prompt, "--max-new-tokens", str(streaming_budget), "--seed", str(seed),
+                  "--stream", "true", "--chunk-frames", "16", *output, rank_output_root=rank_output,
+                  process_evidence="stream_native_process")
+        if rank_output:
+            streamed = rank_output / "rank_0/native.wav"
+        assert streamed.is_file() and streamed.stat().st_size > 0 and streamed.stat().st_size % 4 == 0
+        scenarios.append({"pcm": str(streamed), "chunk_frames": 16, "max_new_tokens": streaming_budget})
+    for number, scenario in enumerate(scenarios):
+        fixture = tmp_path / f"sdk-{number}.json"
+        fixture.write_text(json.dumps({"prompt": prompt, "max_new_tokens": budget, "seed": seed, **scenario}), encoding="utf-8")
+        for language in ("c11", "cpp17"):
+            cmd = [str(helper), language, str(bundle), str(runtime), str(fixture)]
+            with tempfile.TemporaryDirectory(dir=tmp_path) as exchange:
+                env = os.environ.copy()
+                env["TRTMC_NCCL_RENDEZVOUS"] = str(Path(exchange) / "group")
+                env["LD_LIBRARY_PATH"] = str(runtime) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+                if manifest["tensor_parallel_size"] > 1:
+                    cmd = ["mpirun", "-np", str(manifest["tensor_parallel_size"]),
+                           "-x", "LD_LIBRARY_PATH", "-x", "TRTMC_NCCL_RENDEZVOUS", *cmd]
+                subprocess.run(cmd, env=env, check=True, timeout=1800)
+            record_evidence("sdk", {"client": language, "streaming": "chunk_frames" in scenario,
+                                    "samples": Path(scenario["pcm"]).stat().st_size // 4,
+                                    "sample_rate": rate})
+
+
 def _official_reference(model_dir: Path, manifest: dict, case: dict, tmp_path: Path):
     manifest["task"]
     import fsspec
@@ -506,6 +581,11 @@ def _assert_contract(actual, expected, manifest: dict, case: dict, thresholds: d
     )
     prompt = _case_text(case)
     limit = float(thresholds.get("contract_asr_ned_threshold", 0.15))
+    print(
+        f"magpie_tts ASR edit distance native {_normalized_edit_distance(native_transcript, prompt):.4f}"
+        f" ({native_transcript!r}), reference "
+        f"{_normalized_edit_distance(reference_transcript, prompt):.4f}, limit {limit}"
+    )
     assert _normalized_edit_distance(native_transcript, prompt) <= limit
     assert _normalized_edit_distance(reference_transcript, prompt) <= float(limit)
 
@@ -531,11 +611,16 @@ def test_audio_contract_helpers_are_strict() -> None:
         "nvidia/nemo-nano-codec-22khz-1.89kbps-21.5fps",
         "openai/whisper-large-v3-turbo",
     }
+    intelligibility = json.loads(
+        (Path(__file__).parents[1] / "reference" / "intelligibility.json").read_text(encoding="utf-8")
+    )
+    assert intelligibility["suite"] == "seedtts-en-200"
+    assert intelligibility["gate"] == {"margin": 2.0, "relative_margin": 0.10}
     for _, manifest, _ in CASES.values():
         assert {
             dependency["repo_id"] for dependency in manifest["hf_dependencies"]
         } == expected_dependencies
-        assert _asr_dependency(manifest)[0] == "openai/whisper-large-v3-turbo"
+        assert _asr_dependency(manifest)[0] == intelligibility["asr_model"]
 
 
 def test_asr_checkpoint_lookup_is_offline_and_fail_closed(monkeypatch) -> None:
@@ -552,18 +637,197 @@ def test_asr_checkpoint_lookup_is_offline_and_fail_closed(monkeypatch) -> None:
     assert call["local_files_only"] is True
 
 
+def test_asr_checkpoint_uses_the_staged_dependency_snapshot(monkeypatch, tmp_path: Path) -> None:
+    from tools.staged_hf_dependencies import ENVIRONMENT_KEY
+
+    manifest = next(iter(CASES.values()))[1]
+    repo_id, revision = _asr_dependency(manifest)
+    snapshot = tmp_path / ("a" * 40)
+    snapshot.mkdir()
+    monkeypatch.setenv(
+        ENVIRONMENT_KEY,
+        json.dumps(
+            [
+                {
+                    "repo_id": repo_id,
+                    "requested_revision": revision,
+                    "resolved_revision": "a" * 40,
+                    "path": str(snapshot),
+                }
+            ]
+        ),
+    )
+
+    assert _asr_model_dir(manifest) == snapshot
+
+
+def _bundle_sections(bundle: Path, names: tuple[str, ...]) -> dict[str, bytes]:
+    """Raw bytes of the named sections of a bundle (magic, header size, JSON header, data)."""
+    import struct
+
+    from tensorrt_model_connect.bundle_writer import BUNDLE_MAGIC
+
+    data = bundle.read_bytes()
+    assert data[: len(BUNDLE_MAGIC)] == BUNDLE_MAGIC
+    (header_size,) = struct.unpack("<Q", data[len(BUNDLE_MAGIC) : len(BUNDLE_MAGIC) + 8])
+    start = len(BUNDLE_MAGIC) + 8
+    header = json.loads(data[start : start + header_size])
+    base = start + header_size
+    out = {}
+    for name in names:
+        entry = header["sections"][name]
+        out[name] = data[base + entry["offset"] : base + entry["offset"] + entry["length"]]
+    return out
+
+
+class _PlanSet:
+    """Encoder, cross K/V and decoder plans driven step by step from Python."""
+
+    def __init__(self, encoder: bytes, cross_kv: bytes, decoder: bytes) -> None:
+        from families.magpie_tts.calibrate_fp8_scales import _Engine
+
+        self.encoder = _Engine(encoder)
+        self.cross_kv = _Engine(cross_kv)
+        self.decoder = _Engine(decoder)
+
+    def start(self, text_ids: list[int], max_src: int, layers: int, hidden: int) -> None:
+        import torch
+
+        padded = torch.zeros(max_src, dtype=torch.int32)
+        padded[: len(text_ids)] = torch.tensor(text_ids, dtype=torch.int32)
+        memory = self.encoder.run({"input_ids": padded.cuda()})["encoder_output"].float().clone()
+        memory[len(text_ids) :] = 0
+        assert torch.isfinite(memory).all(), "non-finite encoder output"
+        projected = self.cross_kv.run({"encoder_output": memory})
+        cache_len = int(self.decoder.engine.get_tensor_shape("cache_k_0")[0])
+        cache_dtype = self.decoder.dtype("cache_k_0")
+        self.cache_len, self.layers, self.hidden, self.max_src = cache_len, layers, hidden, max_src
+        self.feeds = {}
+        for i in range(layers):
+            for kind in ("k", "v"):
+                self.feeds[f"cache_{kind}_{i}"] = torch.zeros(
+                    cache_len, hidden, dtype=cache_dtype, device="cuda"
+                )
+                self.feeds[f"cross_{kind}_{i}"] = projected[f"cross_{kind}_{i}"].clone()
+        self.pos = 0
+
+    def step(self, embed):
+        """One decode step on ``embed``; returns the fp32 logits row."""
+        import torch
+
+        mask = torch.full((1, 1, self.cache_len + 1), -1.0e4)
+        mask[..., : self.pos] = 0
+        mask[..., self.cache_len] = 0
+        feeds = dict(self.feeds)
+        feeds["input_embed"] = embed.reshape(1, self.hidden).float().contiguous()
+        feeds["position_id"] = torch.tensor([self.pos], dtype=torch.int32, device="cuda")
+        feeds["attention_mask"] = mask.cuda()
+        feeds["cross_attn_prior"] = torch.ones(1, 1, self.max_src, device="cuda")
+        out = self.decoder.run(feeds)
+        for i in range(self.layers):
+            self.feeds[f"cache_k_{i}"][self.pos] = out[f"present_k_{i}"].reshape(-1)
+            self.feeds[f"cache_v_{i}"][self.pos] = out[f"present_v_{i}"].reshape(-1)
+        self.pos += 1
+        return out["logits"].reshape(-1).float().clone()
+
+
+def _teacher_forced_agreement(model_dir: Path, bundle: Path, manifest: dict, case: dict) -> dict:
+    """Decoder agreement of the bundle with the original-precision (fp32) engines.
+
+    The fp32 encoder, cross K/V and decoder are built from the checkpoint here. Both plan
+    sets read the case prompt and speaker 0's context; the fp32 decoder picks the greedy
+    codes of every frame and both decoders are fed those same codes (teacher forcing). The
+    result is the per-codebook top-1 agreement and the mean KL divergence (fp32 || bundle)
+    over the audio codes of ``teacher_forced_frames`` frames.
+    """
+    import torch
+
+    from families.magpie_tts import magpie_tokenizer
+    from families.magpie_tts.config import ModelConfig
+    from families.magpie_tts.model import _MagpieTTSModel, build_cross_kv_engine
+
+    archive = model_dir if model_dir.is_file() else sorted(model_dir.glob("*.nemo"))[0]
+    config = ModelConfig(model_type="magpie_tts")
+    config.raw["_model_dir"] = str(model_dir)
+    config.raw["_fp32_layers"] = ()
+    model = _MagpieTTSModel()
+    weights = model.load_weights(str(model_dir), config)
+    max_length = int(manifest.get("max_sequence_length") or 512)
+    reference = _PlanSet(
+        model.build_vision_engine(str(model_dir), config, weights, precision="fp32"),
+        build_cross_kv_engine(config, weights, precision="fp32"),
+        model.build_engine(config, weights, max_length, precision="fp32", cross_kv_projected=True),
+    )
+    sections = _bundle_sections(bundle, ("encoder.plan", "cross_kv.plan", "decoder.cross_kv.plan"))
+    candidate = _PlanSet(
+        sections["encoder.plan"], sections["cross_kv.plan"], sections["decoder.cross_kv.plan"]
+    )
+
+    tokenizer, vocab_size = magpie_tokenizer.load_tokenizer(archive)
+    text_ids = list(tokenizer.encode(_case_text(case))) + [vocab_size + 1]
+    hidden, layers = int(weights["_hidden_size"]), int(weights["_dec_layers"])
+    num_cb, cb_size = int(weights["_num_codebooks"]), int(weights["_codebook_size"])
+    max_src = int(weights["_max_source_positions"])
+    for plans in (reference, candidate):
+        plans.start(text_ids, max_src, layers, hidden)
+
+    audio_embed = torch.tensor(
+        np.stack([weights[f"audio_embedding_{i}"] for i in range(num_cb)]), device="cuda"
+    )
+    context_frames = int(np.asarray(weights["baked_context_lengths"])[0])
+    context = torch.tensor(weights["baked_context_embedding"][0], device="cuda").reshape(-1, hidden)
+    for frame in range(context_frames):
+        for plans in (reference, candidate):
+            plans.step(context[frame])
+
+    audio_codes = 2016  # codes 2016 and up are BOS, EOS and other special tokens
+    previous = torch.full((num_cb,), 2016, dtype=torch.long, device="cuda")  # BOS
+    agree, kl, steps, finite = 0, 0.0, 0, True
+    for _ in range(int(case["teacher_forced_frames"])):
+        embed = audio_embed[torch.arange(num_cb), previous].mean(0)
+        ref = reference.step(embed).reshape(num_cb, cb_size)[:, :audio_codes]
+        got = candidate.step(embed).reshape(num_cb, cb_size)[:, :audio_codes]
+        finite = finite and bool(torch.isfinite(got).all())
+        ref_log = torch.log_softmax(ref.double(), dim=-1)
+        got_log = torch.log_softmax(got.double(), dim=-1)
+        kl += float((ref_log.exp() * (ref_log - got_log)).sum(-1).mean())
+        agree += int((ref.argmax(-1) == got.argmax(-1)).sum())
+        steps += 1
+        previous = ref.argmax(-1)
+    return {
+        "frames": steps,
+        "top1_agreement": agree / (steps * num_cb),
+        "mean_kl": kl / steps,
+        "finite": finite,
+    }
+
+
+def _assert_teacher_forced(model_dir: Path, bundle: Path, manifest: dict, case: dict) -> None:
+    result = _teacher_forced_agreement(model_dir, bundle, manifest, case)
+    print(
+        f"magpie_tts teacher-forced vs fp32 over {result['frames']} frames: codebook top-1 "
+        f"{result['top1_agreement']:.4f} (min {case['teacher_forced_min_top1']}), mean KL "
+        f"{result['mean_kl']:.4f} (max {case['teacher_forced_max_kl']})"
+    )
+    assert result["finite"], "the bundle's decoder produced non-finite logits"
+    assert result["top1_agreement"] >= float(case["teacher_forced_min_top1"])
+    assert result["mean_kl"] <= float(case["teacher_forced_max_kl"])
+
+
 def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     _, manifest, case = CASES[case_name]
     record_evidence("inputs", {"manifest": manifest, "case": CASES[case_name][-1]})
     model_dir = _model_dir(manifest)
     record_evidence("checkpoint", {"model_dir": str(model_dir), "hf_id": manifest.get("hf_id"), "hf_revision": manifest.get("hf_revision")})
-    binary, runtime_root = _runtime(manifest)
+    binary, runtime_root, helper = _runtime(manifest)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         _build(model_dir, bundle, manifest)
     with evidence_stage("native"):
         actual = _native(binary, runtime_root, bundle, model_dir, manifest, case, tmp_path)
     record_evidence("native", actual)
+    with evidence_stage("sdk"):
+        _public_speech(helper, binary, runtime_root, bundle, manifest, case, tmp_path, actual)
     with evidence_stage("reference"):
         expected = _official_reference(model_dir, manifest, case, tmp_path)
     from families.magpie_tts.tests.reporting import record_audio_views
@@ -572,3 +836,6 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("reference", expected)
     with evidence_stage("compare"):
         _assert_contract(actual, expected, manifest, case, record_evidence("thresholds", _thresholds(case_name)))
+    if "teacher_forced_frames" in case:
+        with evidence_stage("teacher_forced"):
+            _assert_teacher_forced(model_dir, bundle, manifest, case)

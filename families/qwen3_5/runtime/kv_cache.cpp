@@ -15,10 +15,17 @@
 namespace trtmc {
 
 Qwen35KvCache::Qwen35KvCache(int32_t num_layers, int32_t max_length, int32_t kv_dim,
-                             cudaStream_t stream, DType cache_dtype, Qwen35KvCacheNames names)
+                             cudaStream_t stream, DType cache_dtype, Qwen35KvCacheNames names,
+                             Qwen35KvCacheLayout layout)
     : num_layers_(num_layers), max_length_(max_length), kv_dim_(kv_dim), stream_(stream),
-      cache_dtype_(cache_dtype), cache_element_size_(dtype_size(cache_dtype)),
-      names_(std::move(names)) {
+      native_(layout.native), cache_dtype_(cache_dtype),
+      cache_element_size_(dtype_size(cache_dtype)), names_(std::move(names)) {
+    if (native_) {
+        if (layout.num_kv_heads <= 0 || kv_dim % layout.num_kv_heads != 0)
+            throw std::runtime_error("Qwen35KvCache: invalid native KV cache layout");
+        num_kv_heads_ = layout.num_kv_heads;
+        head_dim_ = kv_dim / layout.num_kv_heads;
+    }
 
     // If names were not supplied, generate standard defaults.
     if (names_.cache_k.empty()) {
@@ -30,8 +37,8 @@ Qwen35KvCache::Qwen35KvCache(int32_t num_layers, int32_t max_length, int32_t kv_
             std::string suffix = "_" + std::to_string(i);
             names_.cache_k.push_back("cache_k" + suffix);
             names_.cache_v.push_back("cache_v" + suffix);
-            names_.present_k.push_back("present_k" + suffix);
-            names_.present_v.push_back("present_v" + suffix);
+            names_.present_k.push_back((native_ ? "cache_k_out" : "present_k") + suffix);
+            names_.present_v.push_back((native_ ? "cache_v_out" : "present_v") + suffix);
         }
     }
 
@@ -41,14 +48,20 @@ Qwen35KvCache::Qwen35KvCache(int32_t num_layers, int32_t max_length, int32_t kv_
     present_v_.reserve(static_cast<std::size_t>(num_layers));
 
     for (int32_t i = 0; i < num_layers; ++i) {
-        cache_k_.push_back(DeviceTensor::zeros({max_length, kv_dim}, cache_dtype_, stream));
-        cache_v_.push_back(DeviceTensor::zeros({max_length, kv_dim}, cache_dtype_, stream));
-        present_k_.emplace_back(std::vector<int64_t>{1, kv_dim}, cache_dtype_, stream);
-        present_v_.emplace_back(std::vector<int64_t>{1, kv_dim}, cache_dtype_, stream);
+        const std::vector<int64_t> cache_shape =
+            native_ ? std::vector<int64_t>{1, num_kv_heads_, max_length, head_dim_}
+                    : std::vector<int64_t>{max_length, kv_dim};
+        cache_k_.push_back(DeviceTensor::zeros(cache_shape, cache_dtype_, stream));
+        cache_v_.push_back(DeviceTensor::zeros(cache_shape, cache_dtype_, stream));
+        if (!native_) {
+            present_k_.emplace_back(std::vector<int64_t>{1, kv_dim}, cache_dtype_, stream);
+            present_v_.emplace_back(std::vector<int64_t>{1, kv_dim}, cache_dtype_, stream);
+        }
     }
 
     // Pre-allocate mask buffer: [max_length + 1] for dense causal mask.
-    mask_buf_.resize(static_cast<std::size_t>(max_length) + 1);
+    if (!native_)
+        mask_buf_.resize(static_cast<std::size_t>(max_length) + 1);
 
     reset();
 }
@@ -139,10 +152,28 @@ void Qwen35KvCache::write_decode_mask(TensorMap& inputs) {
     inputs[names_.attention_mask] = mask_t;
 }
 
+void Qwen35KvCache::write_native_inputs(TensorMap& inputs, int32_t seq_len) {
+    if (position_ + seq_len > max_length_)
+        throw std::runtime_error("Qwen35KvCache: step exceeds native KV cache capacity");
+    write_idx_buf_ = position_;
+    kv_len_buf_ = position_ + seq_len;
+    Tensor t;
+    t.shape = {1};
+    t.dtype = DType::kInt32;
+    t.data = &write_idx_buf_;
+    inputs[names_.cache_write_idx] = t;
+    t.data = &kv_len_buf_;
+    inputs[names_.kv_len] = t;
+}
+
 void Qwen35KvCache::prepare_step(TensorMap& inputs, int32_t seq_len) {
     if (seq_len <= 0)
         seq_len = 1;
     write_position_input(inputs, seq_len);
+    if (native_) {
+        write_native_inputs(inputs, seq_len);
+        return;
+    }
     if (seq_len > 1)
         write_batched_mask(inputs, seq_len);
     else
@@ -159,26 +190,62 @@ void Qwen35KvCache::prepare_bidirectional_step(TensorMap& inputs, int32_t seq_le
 void Qwen35KvCache::bind_to(ITrtModule& module) {
     if (names_.cache_k.empty())
         throw std::runtime_error("qwen3_5 KV cache has no cache tensor names");
-    const auto cache_shape = module.tensor_shape(names_.cache_k.front());
-    const std::vector<int64_t> expected_cache_shape{max_length_, kv_dim_};
-    if (module.input_rank(names_.cache_k.front()) != 2 ||
-        module.input_is_dynamic(names_.cache_k.front()) || cache_shape != expected_cache_shape) {
-        throw std::runtime_error("qwen3_5 decoder does not match its fixed KV-cache contract");
+    bound_module_ = &module;
+    has_position_input_ = module.has_input(names_.position_id);
+    if (native_) {
+        const std::vector<int64_t> expected_cache_shape{1, num_kv_heads_, max_length_, head_dim_};
+        if (!module.has_input(names_.cache_write_idx) || !module.has_input(names_.kv_len)) {
+            throw std::runtime_error("qwen3_5 native KV decoder is missing cache_write_idx/kv_len");
+        }
+        for (int32_t i = 0; i < num_layers_; ++i) {
+            const auto layer = static_cast<std::size_t>(i);
+            for (const auto* name : {&names_.cache_k[layer], &names_.cache_v[layer]}) {
+                if (!module.has_input(*name) || module.input_rank(*name) != 4 ||
+                    module.input_is_dynamic(*name) ||
+                    module.tensor_shape(*name) != expected_cache_shape) {
+                    throw std::runtime_error(
+                        "qwen3_5 decoder does not match its native KV-cache contract");
+                }
+                if (module.tensor_dtype(*name) != cache_dtype_)
+                    throw std::runtime_error(
+                        "qwen3_5 decoder KV storage dtype disagrees with runtime.json");
+            }
+        }
+        for (int32_t i = 0; i < num_layers_; ++i) {
+            const auto layer = static_cast<std::size_t>(i);
+            // Updated cache outputs alias the inputs through IKVCacheUpdateLayer.
+            module.bind_external(names_.cache_k[layer], cache_k_[layer].data());
+            module.bind_external(names_.cache_v[layer], cache_v_[layer].data());
+        }
+        return;
     }
+
+    const std::vector<int64_t> expected_cache_shape{max_length_, kv_dim_};
     const int32_t mask_rank = module.input_rank(names_.attention_mask);
     if (mask_rank != 2)
         throw std::runtime_error("qwen3_5 decoder has an invalid attention-mask rank");
 
-    bound_module_ = &module;
-    has_position_input_ = module.has_input(names_.position_id);
     for (int32_t i = 0; i < num_layers_; ++i) {
         const auto layer = static_cast<std::size_t>(i);
-        for (const auto* name : {&names_.cache_k[layer], &names_.cache_v[layer],
-                                 &names_.present_k[layer], &names_.present_v[layer]}) {
+        for (const auto* name : {&names_.cache_k[layer], &names_.cache_v[layer]}) {
+            if (!module.has_input(*name) || module.input_rank(*name) != 2 ||
+                module.input_is_dynamic(*name) ||
+                module.tensor_shape(*name) != expected_cache_shape) {
+                throw std::runtime_error(
+                    "qwen3_5 decoder does not match its fixed KV-cache contract");
+            }
             if (module.tensor_dtype(*name) != cache_dtype_)
                 throw std::runtime_error(
                     "qwen3_5 decoder KV storage dtype disagrees with runtime.json");
         }
+        for (const auto* name : {&names_.present_k[layer], &names_.present_v[layer]}) {
+            if (!module.has_output(*name) || module.tensor_dtype(*name) != cache_dtype_)
+                throw std::runtime_error(
+                    "qwen3_5 decoder KV storage dtype disagrees with runtime.json");
+        }
+    }
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        const auto layer = static_cast<std::size_t>(i);
         module.bind_external(names_.cache_k[layer], cache_k_[layer].data());
         module.bind_external(names_.cache_v[layer], cache_v_[layer].data());
         module.bind_external(names_.present_k[layer], present_k_[layer].data());
@@ -189,12 +256,24 @@ void Qwen35KvCache::bind_to(ITrtModule& module) {
 void Qwen35KvCache::bind_cache_inputs(ITrtModule& module) {
     // A verifier borrows cache data, not the target decoder's input schema.
     // Keep has_position_input_ from bind_to(); verification uses position_ids.
+    const std::vector<int64_t> expected_cache_shape =
+        native_ ? std::vector<int64_t>{1, num_kv_heads_, max_length_, head_dim_}
+                : std::vector<int64_t>{max_length_, kv_dim_};
+    const int32_t expected_rank = native_ ? 4 : 2;
     for (int32_t i = 0; i < num_layers_; ++i) {
         auto li = static_cast<std::size_t>(i);
-        if (module.tensor_dtype(names_.cache_k[li]) != cache_dtype_ ||
-            module.tensor_dtype(names_.cache_v[li]) != cache_dtype_)
-            throw std::runtime_error(
-                "qwen3_5 consumer KV storage dtype disagrees with runtime.json");
+        for (const auto* name : {&names_.cache_k[li], &names_.cache_v[li]}) {
+            if (!module.has_input(*name) || module.input_rank(*name) != expected_rank ||
+                module.input_is_dynamic(*name) ||
+                module.tensor_shape(*name) != expected_cache_shape)
+                throw std::runtime_error("qwen3_5 consumer does not match its KV-cache contract");
+            if (module.tensor_dtype(*name) != cache_dtype_)
+                throw std::runtime_error(
+                    "qwen3_5 consumer KV storage dtype disagrees with runtime.json");
+        }
+    }
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        auto li = static_cast<std::size_t>(i);
         module.bind_external(names_.cache_k[li], cache_k_[li].data());
         module.bind_external(names_.cache_v[li], cache_v_[li].data());
     }
@@ -265,43 +344,37 @@ void Qwen35KvCache::set_position(int32_t position) {
 }
 
 void Qwen35KvCache::advance(int32_t n_tokens) {
+    if (native_) {
+        if (n_tokens <= 0 || position_ + n_tokens > max_length_)
+            throw std::runtime_error(
+                "Qwen35KvCache::advance: native KV cache advance out of bounds");
+        position_ += n_tokens;
+        return;
+    }
+
     // For now, only single-token advance is supported.
     // n_tokens > 1 reserved for future batched prefill (TASK-10).
     assert(n_tokens == 1 && "Qwen35KvCache::advance: only n_tokens==1 supported");
     (void)n_tokens;
 
+    // Generation stops when the cache is full (the pipeline checks before each
+    // step), so a row that does not fit is a caller error. Dropping the oldest
+    // rows instead would silently discard the prompt.
+    if (position_ >= max_length_)
+        throw std::runtime_error("Qwen35KvCache::advance: the KV cache is full");
+
     // Copy present K/V (single row) into cache at current position.
     // present_k_[layer] is [1, kv_dim] → copy to cache_k_[layer][position_, :]
-    auto row_bytes = static_cast<std::size_t>(kv_dim_) * cache_element_size_;
-
-    if (position_ < max_length_) {
-        // Normal append: write to position_ slot
-        auto offset = static_cast<std::size_t>(position_) * row_bytes;
-        for (int32_t i = 0; i < num_layers_; ++i) {
-            auto li = static_cast<std::size_t>(i);
-            cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset,
-                            present_k_[li].data(), row_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset,
-                            present_v_[li].data(), row_bytes, cudaMemcpyDeviceToDevice, stream_);
-        }
-        ++position_;
-    } else {
-        // Cache full: shift [1..max) → [0..max-1), then write at tail
-        auto shift_bytes = static_cast<std::size_t>(max_length_ - 1) * row_bytes;
-        auto tail_offset = shift_bytes;
-        for (int32_t i = 0; i < num_layers_; ++i) {
-            auto li = static_cast<std::size_t>(i);
-            auto* ck = static_cast<uint8_t*>(cache_k_[li].data());
-            auto* cv = static_cast<uint8_t*>(cache_v_[li].data());
-            cudaMemcpyAsync(ck, ck + row_bytes, shift_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(cv, cv + row_bytes, shift_bytes, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(ck + tail_offset, present_k_[li].data(), row_bytes,
-                            cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpyAsync(cv + tail_offset, present_v_[li].data(), row_bytes,
-                            cudaMemcpyDeviceToDevice, stream_);
-        }
-        // position_ stays at max_length_ (cache is full, all slots visible)
+    const auto row_bytes = static_cast<std::size_t>(kv_dim_) * cache_element_size_;
+    const auto offset = static_cast<std::size_t>(position_) * row_bytes;
+    for (int32_t i = 0; i < num_layers_; ++i) {
+        auto li = static_cast<std::size_t>(i);
+        cudaMemcpyAsync(static_cast<uint8_t*>(cache_k_[li].data()) + offset, present_k_[li].data(),
+                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
+        cudaMemcpyAsync(static_cast<uint8_t*>(cache_v_[li].data()) + offset, present_v_[li].data(),
+                        row_bytes, cudaMemcpyDeviceToDevice, stream_);
     }
+    ++position_;
 }
 
 void Qwen35KvCache::reset() {

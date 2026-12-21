@@ -8,7 +8,7 @@
 // =============================================================================
 //
 // Intent:
-//   Validates TvmFfiKernelPlugin (IPluginV2DynamicExt) end-to-end: register
+//   Validates TvmFfiKernelPlugin (IPluginV3) end-to-end: register
 //   an external identity kernel DSO via the public BYOK API, build a TRT engine, run
 //   inference, verify output, and test serialize/deserialize round-trip.
 //
@@ -60,7 +60,7 @@ class TestLogger : public nvinfer1::ILogger {
 // Build engine with TvmFfiKernel plugin
 // ---------------------------------------------------------------------------
 
-static nvinfer1::ICudaEngine* build_engine(TestLogger& logger) {
+static nvinfer1::ICudaEngine* build_engine(TestLogger& logger, nvinfer1::IRuntime& runtime) {
     auto* builder = nvinfer1::createInferBuilder(logger);
     auto* network = builder->createNetworkV2(0);
     auto* config = builder->createBuilderConfig();
@@ -81,11 +81,8 @@ static nvinfer1::ICudaEngine* build_engine(TestLogger& logger) {
     nvinfer1::PluginFieldCollection fc{2, fields};
 
     auto* registry = getPluginRegistry();
-    // TRT 11 removed IPluginRegistry::getPluginCreator and replaced it with
-    // getCreator returning IPluginCreatorInterface*; downcast to the still-
-    // supported (deprecated) IPluginCreator so createPlugin() is callable.
     auto* creator =
-        static_cast<nvinfer1::IPluginCreator*>(registry->getCreator("TvmFfiKernel", "1", ""));
+        dynamic_cast<nvinfer1::IPluginCreatorV3One*>(registry->getCreator("TvmFfiKernel", "2", ""));
     check(creator != nullptr, "creator found");
     if (!creator) {
         delete config;
@@ -94,8 +91,9 @@ static nvinfer1::ICudaEngine* build_engine(TestLogger& logger) {
         return nullptr;
     }
 
-    auto* plugin = creator->createPlugin("identity_copy", &fc);
-    auto* layer = network->addPluginV2(&input, 1, *plugin);
+    auto* plugin = creator->createPlugin("identity_copy", &fc, nvinfer1::TensorRTPhase::kBUILD);
+    auto* layer = network->addPluginV3(&input, 1, nullptr, 0, *plugin);
+    delete plugin;
     auto* output = layer->getOutput(0);
     output->setName("output");
     network->markOutput(*output);
@@ -109,14 +107,12 @@ static nvinfer1::ICudaEngine* build_engine(TestLogger& logger) {
         return nullptr;
     }
 
-    auto* runtime = nvinfer1::createInferRuntime(logger);
-    auto* engine = runtime->deserializeCudaEngine(plan->data(), plan->size());
+    auto* engine = runtime.deserializeCudaEngine(plan->data(), plan->size());
 
     delete plan;
     delete config;
     delete network;
     delete builder;
-    delete runtime;
     return engine;
 }
 
@@ -137,15 +133,14 @@ static void test_declared_input_count_mismatch_is_rejected() {
          static_cast<int32_t>(shape_spec.size())},
     };
     nvinfer1::PluginFieldCollection collection{2, fields};
-    auto* creator = static_cast<nvinfer1::IPluginCreator*>(
-        getPluginRegistry()->getCreator("TvmFfiKernel", "1", ""));
-    auto* plugin = creator->createPlugin("invalid_count", &collection);
-    auto* layer = network->addPluginV2(&input, 1, *plugin);
-    network->markOutput(*layer->getOutput(0));
-    auto* plan = builder->buildSerializedNetwork(*network, *config);
-    check(plan == nullptr, "declared input count mismatch rejected");
+    auto* creator = dynamic_cast<nvinfer1::IPluginCreatorV3One*>(
+        getPluginRegistry()->getCreator("TvmFfiKernel", "2", ""));
+    auto* plugin =
+        creator->createPlugin("invalid_count", &collection, nvinfer1::TensorRTPhase::kBUILD);
+    auto* layer = network->addPluginV3(&input, 1, nullptr, 0, *plugin);
+    delete plugin;
+    check(layer == nullptr, "declared input count mismatch rejected");
 
-    delete plan;
     delete config;
     delete network;
     delete builder;
@@ -192,35 +187,43 @@ static void run_and_verify(nvinfer1::ICudaEngine* engine, const char* name) {
 
 static void test_roundtrip() {
     TestLogger logger;
-    auto* engine = build_engine(logger);
+    auto* runtime = nvinfer1::createInferRuntime(logger);
+    auto* engine = build_engine(logger, *runtime);
     if (engine) {
         run_and_verify(engine, "roundtrip");
         delete engine;
     }
+    delete runtime;
 }
 
 static void test_serialize_deserialize() {
     TestLogger logger;
-    auto* engine = build_engine(logger);
-    if (!engine)
+    auto* runtime = nvinfer1::createInferRuntime(logger);
+    auto* engine = build_engine(logger, *runtime);
+    if (!engine) {
+        delete runtime;
         return;
+    }
 
     auto* plan = engine->serialize();
     check(plan != nullptr, "serialize");
     delete engine;
+    delete runtime;
     if (!plan)
         return;
 
-    auto* runtime = nvinfer1::createInferRuntime(logger);
-    auto* engine2 = runtime->deserializeCudaEngine(plan->data(), plan->size());
+    auto* runtime2 = nvinfer1::createInferRuntime(logger);
+    auto* engine2 = runtime2->deserializeCudaEngine(plan->data(), plan->size());
     check(engine2 != nullptr, "deserialize");
     delete plan;
-    delete runtime;
-    if (!engine2)
+    if (!engine2) {
+        delete runtime2;
         return;
+    }
 
     run_and_verify(engine2, "serde");
     delete engine2;
+    delete runtime2;
 }
 
 #endif

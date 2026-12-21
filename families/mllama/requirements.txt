@@ -1,0 +1,12 @@
+# Build: exact BF16-to-FP32 weight reads and the llama3 RoPE frequencies.
+safetensors>=0.4.0
+torch==2.12.0
+# Unit tests compare the configuration and RoPE frequencies with transformers.
+# The E2E reference runs in the isolated environment of tests/requirements.txt.
+transformers==5.2.0
+# Build: renders the checkpoint's chat template to check it.
+jinja2>=3.1
+# Upper bounds follow the repository's own constraints (pyproject, CI image).
+# The runtime reproduces Pillow 13's resize; Pillow 12 orders the two passes differently.
+Pillow>=13,<14
+numpy==2.4.6

@@ -27,6 +27,15 @@
 namespace trtmc {
 
 namespace {
+// Every decoded frame stores one K/V row before its codes are sampled. The
+// cache never drops rows, so decoding stops once it is full.
+int32_t frames_left_in_cache(const MagpieInferenceState& state, int32_t max_frames) {
+    const int32_t capacity = state.max_length();
+    if (capacity < 0)
+        return max_frames;
+    return std::min(max_frames, std::max(0, capacity - state.position()));
+}
+
 using SteadyClock = std::chrono::steady_clock;
 using TimePoint = SteadyClock::time_point;
 inline double elapsed_ms(TimePoint start, TimePoint end) {
@@ -91,8 +100,11 @@ MagpiePipeline::MagpiePipeline(
     MagpieCudaBuffer encoder_output, MagpieCudaBuffer encoder_output_uncond,
     std::vector<float> audio_embed, std::vector<float> text_embed, std::vector<float> context_embed,
     std::vector<int32_t> context_lengths, MagpieTTSConfig config, cudaStream_t stream,
-    std::shared_ptr<ITokenizer> tokenizer, std::string model_id_str)
-    : encoder_(std::move(encoder)), decoder_(std::move(decoder)),
+    std::shared_ptr<ITokenizer> tokenizer, std::string model_id_str, std::string primary,
+    std::optional<uint32_t> distributed_seed)
+    : primary_(std::move(primary)), speech_(*this, *this, static_cast<uint32_t>(config.sample_rate),
+                                            distributed_seed.has_value()),
+      encoder_(std::move(encoder)), decoder_(std::move(decoder)),
       decoder_state_(std::move(decoder_state)), codec_(std::move(codec)),
       decoder_state_uncond_(std::move(decoder_state_uncond)), cross_k_(std::move(cross_k)),
       cross_v_(std::move(cross_v)), cross_k_uncond_(std::move(cross_k_uncond)),
@@ -105,15 +117,28 @@ MagpiePipeline::MagpiePipeline(
       device_codes_(static_cast<std::size_t>(config.num_codebooks) * sizeof(int32_t)),
       device_full_argmax_(static_cast<std::size_t>(config.num_codebooks) * sizeof(int32_t)),
       device_prev_codes_(static_cast<std::size_t>(config.num_codebooks) * sizeof(int32_t)),
-      device_all_codes_(static_cast<std::size_t>(512) * config.num_codebooks * sizeof(int32_t)),
+      device_all_codes_(static_cast<std::size_t>(decoder_state_ && decoder_state_->max_length() > 0
+                                                     ? decoder_state_->max_length()
+                                                     : 512) *
+                        config.num_codebooks * sizeof(int32_t)),
       device_logits_cond_(0), device_logits_uncond_(0),
       device_rand_vals_(static_cast<std::size_t>(config.num_codebooks) * sizeof(float)),
       stream_(stream), config_(config), tokenizer_(std::move(tokenizer)),
-      model_id_(std::move(model_id_str)), rng_(std::random_device{}()) {
+      model_id_(std::move(model_id_str)),
+      rng_(distributed_seed ? *distributed_seed : std::random_device{}()) {
     if (!decoder_ || !decoder_->ok())
         throw std::runtime_error("MagpiePipeline: invalid decoder module");
     if (!decoder_state_ || !decoder_state_->ok())
         throw std::runtime_error("MagpiePipeline: invalid decoder state");
+    // The decoder cache never drops rows, so the bundle's speaker context must
+    // fit and leave room for at least one decoded frame.
+    if (const int32_t capacity = decoder_state_->max_length();
+        capacity >= 0 && !context_lengths_.empty() && context_lengths_[0] >= capacity) {
+        throw std::runtime_error(
+            "MagpiePipeline: the speaker context has " + std::to_string(context_lengths_[0]) +
+            " frames but the decoder KV cache holds " + std::to_string(capacity) +
+            "; rebuild the bundle with a larger --max-sequence-length");
+    }
     if (!encoder_ || !encoder_->ok())
         throw std::runtime_error("MagpiePipeline: invalid encoder module");
     upload_embeddings_to_gpu();
@@ -553,6 +578,7 @@ bool MagpiePipeline::prefill_context_batched(DecoderLoopState& state, int32_t ct
         mask.shape.insert(mask.shape.begin(), 1);
         prefill_decoder_->forward_async(inputs);
         std::vector<const void*> present_k, present_v;
+        cache.validate_present(*prefill_decoder_, ctx_frames);
         for (int32_t i = 0; i < cache.num_layers(); ++i) {
             present_k.push_back(
                 prefill_decoder_->device_ptr(magpie_layer_tensor_name("present_k", i)));
@@ -986,6 +1012,8 @@ std::vector<int32_t> MagpiePipeline::run_decoder(int32_t max_frames) {
     if (ctx_frames < 0)
         return {};
 
+    max_frames = frames_left_in_cache(*decoder_state_, max_frames);
+
     // Phase 2: Autoregressive decode — upload BOS codes and dispatch to loop
     std::vector<int32_t> bos(static_cast<std::size_t>(state.num_cb), kMagpieBosToken);
     upload_magpie_prev_codes_to_device(device_prev_codes_, bos.data(), state.num_cb,
@@ -1363,36 +1391,22 @@ void MagpiePipeline::streaming_flush_codec(StreamingCodecState& codec_state,
                                            const std::vector<int32_t>& all_codes,
                                            const AudioChunkCallback& audio_callback,
                                            bool is_final) {
-    constexpr int32_t kSamplesPerFrame = 1024;
-    constexpr int32_t kMarginFrames = 4; // hold-back for future conv context
-    const int32_t num_cb = codec_state.num_cb;
-
-    const int32_t decoded_frames = static_cast<int32_t>(all_codes.size()) / num_cb;
-    if (decoded_frames <= codec_state.frames_at_last_flush)
-        return;
-
-    // Re-decode the FULL accumulated sequence for seamless audio
-    auto wav = run_codec(all_codes, decoded_frames);
-    if (wav.empty())
-        return;
-
-    // Only output samples up to (decoded_frames - margin) to ensure
-    // all output samples have proper future context from the codec's
-    // non-causal convolutions. On final flush, output everything.
-    const int32_t safe_frames =
-        is_final ? decoded_frames
-                 : std::max(decoded_frames - kMarginFrames, codec_state.frames_at_last_flush);
-    const int32_t safe_samples = safe_frames * kSamplesPerFrame;
-    const int32_t out_end = std::min(safe_samples, static_cast<int32_t>(wav.size()));
-
-    if (out_end > codec_state.total_samples_output) {
-        const int32_t new_start = codec_state.total_samples_output;
-        const int32_t new_len = out_end - new_start;
-        audio_callback(wav.data() + new_start, new_len, config_.sample_rate);
-        codec_state.total_samples_output = out_end;
-    }
-
+    const auto decoded_frames = codec_state.total_frames;
+    const auto ready = magpie_stream_ready_samples(decoded_frames, is_final);
     codec_state.frames_at_last_flush = decoded_frames;
+    const auto start = static_cast<std::size_t>(codec_state.total_samples_output);
+    if (ready <= start)
+        return;
+
+    // A chunk can end at the final frame while its last samples still await delivery.
+    const auto wav = run_codec(all_codes, decoded_frames);
+    if (wav.empty() || wav.size() > INT32_MAX)
+        throw std::runtime_error("Magpie codec returned an invalid streaming waveform");
+    const auto end = std::min(ready, wav.size());
+    if (end > start) {
+        audio_callback(wav.data() + start, static_cast<int32_t>(end - start), config_.sample_rate);
+        codec_state.total_samples_output = static_cast<int32_t>(end);
+    }
 }
 
 int32_t MagpiePipeline::generate_audio_streaming(const std::vector<int32_t>& text_ids,
@@ -1435,6 +1449,7 @@ int32_t MagpiePipeline::generate_audio_streaming(const std::vector<int32_t>& tex
     const int32_t ctx_frames = prefill_context(state);
     if (ctx_frames < 0)
         return 0;
+    max_frames = frames_left_in_cache(*decoder_state_, max_frames);
 
     std::cerr << "[magpie-tts] Prefill: " << elapsed_ms(t_start, SteadyClock::now()) << " ms"
               << std::endl;
@@ -1529,7 +1544,11 @@ std::vector<float> MagpiePipeline::run_codec(const std::vector<int32_t>& codes,
     }
 
     const auto& wt = it->second;
-    const auto total_out = wt.numel();
+    if (!wt.data || reinterpret_cast<uintptr_t>(wt.data) % alignof(float) ||
+        wt.dtype != DType::kFloat32 || wt.shape.size() != 2 || wt.shape[0] != 1 ||
+        wt.shape[1] != static_cast<int64_t>(plan.output_elems))
+        throw std::runtime_error("Magpie codec waveform storage or shape is invalid");
+    const auto total_out = plan.output_elems;
     const auto trimmed = plan.valid_samples;
     const auto copy_n = std::min(static_cast<std::size_t>(total_out), trimmed);
 
@@ -1646,13 +1665,40 @@ void MagpiePipeline::run_cfg_encoder(const std::vector<int32_t>& text_ids) {
 // generate_audio() -- full pipeline orchestration
 // ---------------------------------------------------------------------------
 
+namespace {
+class GenerationGuard {
+  public:
+    GenerationGuard(std::recursive_mutex& mutex, bool& active) : lock_(mutex), active_(active) {
+        if (active_)
+            throw std::invalid_argument(
+                "cannot start a nested Magpie request from a streaming callback");
+        active_ = true;
+    }
+    ~GenerationGuard() { active_ = false; }
+
+  private:
+    std::lock_guard<std::recursive_mutex> lock_;
+    bool& active_;
+};
+} // namespace
+
+void MagpiePipeline::validate_text_ids(const std::vector<int32_t>& ids) const {
+    if (ids.size() > static_cast<std::size_t>(config_.max_source_positions))
+        throw internal::ConfigError("Magpie transcript exceeds the encoder text profile");
+    if (std::any_of(ids.begin(), ids.end(),
+                    [&](auto id) { return id < 0 || id >= config_.text_vocab_size; }))
+        throw std::invalid_argument("Magpie text token is outside the bundled vocabulary");
+}
+
 AudioResult MagpiePipeline::generate_audio(const std::string& prompt,
                                            const AudioGenerationConfig& cfg) {
+    GenerationGuard guard(generation_mutex_, generating_);
     if (cfg.talker_max_new_tokens != 0)
         throw std::invalid_argument("Magpie TTS does not accept a talker token limit");
     std::vector<int32_t> input_ids;
     if (tokenizer_)
         input_ids = tokenizer_->encode(prompt);
+    validate_text_ids(input_ids);
 
     int32_t max_frames = cfg.max_new_tokens > 0 ? cfg.max_new_tokens : 512;
 
@@ -1725,11 +1771,13 @@ int32_t MagpiePipeline::generate_audio_streaming(const std::string& prompt,
                                                  const AudioGenerationConfig& cfg,
                                                  AudioChunkCallback audio_callback,
                                                  int32_t chunk_frames) {
+    GenerationGuard guard(generation_mutex_, generating_);
     if (cfg.talker_max_new_tokens != 0)
         throw std::invalid_argument("Magpie TTS does not accept a talker token limit");
     std::vector<int32_t> input_ids;
     if (tokenizer_)
         input_ids = tokenizer_->encode(prompt);
+    validate_text_ids(input_ids);
     const int32_t max_frames = cfg.max_new_tokens > 0 ? cfg.max_new_tokens : 512;
     return generate_audio_streaming(input_ids, max_frames, std::move(audio_callback), chunk_frames,
                                     cfg.seed);

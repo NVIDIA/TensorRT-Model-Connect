@@ -21,7 +21,10 @@ _RELEASES = {
     "0.11.0": (1, "revision", EDGE_REVISION, "experimental.builder.cli", "tensorrt_edgellm.scripts.export"),
     "0.12.0": (2, "release_revision", "513dcd18291e587c80928911a480761352f3c2d8",
                "tensorrt_edgellm.builder.cli", "tensorrt_edgellm.onnx.cli"),
+    "0.12.1": (2, "release_revision", "23aa9e4da4a549f15cf0357e0ab1b1d26071132e",
+               "tensorrt_edgellm.builder.cli", "tensorrt_edgellm.onnx.cli"),
 }
+MODERN_RELEASES = frozenset(("0.12.0", "0.12.1"))
 _QUANTIZED_EXTERNAL_WEIGHTS = (
     "int4_ffn", "int4_moe", "nvfp4_moe", "nvfp4_tp", "lm_head", "embedding",
 )
@@ -91,12 +94,12 @@ def installed_package(target: dict, *, dense_fp16: bool = False) -> dict:
         if release is None or package.get("schema_version") != release[0]:
             raise ValueError(f"Unsupported Edge package release or schema: {manifest}")
         key, pinned = release[1:3]
-        allowed = (pinned, None) if package["version"] == "0.12.0" else (pinned,)
+        allowed = (pinned, None) if package["version"] in MODERN_RELEASES else (pinned,)
         if key not in package or package[key] not in allowed:
             raise ValueError(f"Unsupported Edge package revision: {manifest}")
         # Dense FP16 on 0.12 can use the Mamba plugin's scalar prefill.
         # Its builder checks the required plugins; failure retries unchanged native.
-        if not (dense_fp16 and package["version"] == "0.12.0") and package.get("all_native_kernels") is not True:
+        if not (dense_fp16 and package["version"] in MODERN_RELEASES) and package.get("all_native_kernels") is not True:
             raise ValueError("Nemotron-H requires an Edge package with all native operator groups")
         if package.get("arch") != target["arch"]:
             raise ValueError("Edge package version/architecture differs from executing worker")
@@ -128,9 +131,16 @@ def builder_python(package: dict, target: dict, requested: Path | None = None, *
     version = package["version"]
     interpreter = sys.executable if requested is None else str(requested)
     module = _RELEASES[version][4 if onnx else 3]
-    imports = f"from {module} import main; "
-    if version == "0.12.0":
-        imports += "import transformers; assert transformers.__version__ == '5.17.0'; "
+    if version in MODERN_RELEASES:
+        # Do not import the checkpoint loader or Transformers twice. The real
+        # builder/exporter imports its entry point when it processes the request.
+        imports = (
+            "from importlib.metadata import version; from importlib.util import find_spec; "
+            f"assert find_spec({module!r}) is not None; "
+            "assert version('transformers') == '5.17.0'; "
+        )
+    else:
+        imports = f"from {module} import main; "
     try:
         if not Path(interpreter).is_absolute() or not Path(interpreter).is_file():
             raise ValueError("Edge builder Python must be an existing absolute interpreter path")
@@ -153,7 +163,7 @@ def builder_python(package: dict, target: dict, requested: Path | None = None, *
                 f"Edge builder Python must match Edge {version} and the native TensorRT SDK"
             )
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        if requested is not None or version == "0.12.0":
+        if requested is not None or version in MODERN_RELEASES:
             raise ValueError(f"Edge {version} requires a matching --edge-builder-python interpreter") from error
         return package["python"]
     return interpreter
@@ -208,7 +218,7 @@ def prepare(request, raw: dict, target: dict, staging: Path, log_path: Path) -> 
         if source.is_file() and (source.suffix in {".json", ".safetensors", ".model", ".jinja"}
                                  or source.name in {"merges.txt", "vocab.txt"}):
             dest = checkpoint / source.name
-            if (package["version"] == "0.12.0" and source.suffix == ".safetensors"
+            if (package["version"] in MODERN_RELEASES and source.suffix == ".safetensors"
                     and os.statvfs(source).f_flag & os.ST_RDONLY):
                 weight_path = source.resolve(strict=True)
                 stat = weight_path.stat()
@@ -336,7 +346,7 @@ def prepare_paired(request, raw: dict, target: dict, staging: Path, log_path: Pa
     source = Path(request.model_dir).resolve()
     draft = draft.resolve()
     draft_config = json.loads((draft / "config.json").read_text(encoding="utf-8"))
-    if package["version"] == "0.12.0":
+    if package["version"] in MODERN_RELEASES:
         # Both routes must implement the same anchor, feature, and attention contract.
         from ..draft import DraftConfig
 
@@ -378,7 +388,7 @@ def prepare_paired(request, raw: dict, target: dict, staging: Path, log_path: Pa
          "EDGELLM_NVFP4_MOE_TARGET": "sm12x" if target["sm"] in {120, 121} else f"sm{target['sm']}"},
         prepend_paths={"LD_LIBRARY_PATH": str(Path(package["plugin"]).parent)},
     )
-    modern = package["version"] == "0.12.0"
+    modern = package["version"] in MODERN_RELEASES
     exporter = builder_python(package, target, getattr(request, "edge_builder_python", None), onnx=True)
     for role, subdirectory in (("draft", f"{spec_type}_draft"), ("base", "llm")):
         export_flag = f"--{spec_type}-{role}"
