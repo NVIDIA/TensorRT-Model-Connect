@@ -110,13 +110,13 @@ def test_wan_config_rejects_overflowing_reciprocal_latent_std(tmp_path):
         load_config(tmp_path)
 
 
-def _run(graph_fn, values):
+def _run(graph_fn, values, workspace_bytes=64 << 20):
     import tensorrt as trt
     import torch
 
     from families.joyimage import trt_ops as ops
 
-    graph = ops.create_graph(verbose=False, workspace_bytes=64 << 20, optimization_level=3)
+    graph = ops.create_graph(verbose=False, workspace_bytes=workspace_bytes, optimization_level=3)
     tensor = graph.network.add_input("x", ops.FP32, values.shape)
     tensor = ops.cast(graph, tensor, ops.BF16)
     result = ops.cast(graph, graph_fn(ops, graph, tensor), ops.FP32)
@@ -219,7 +219,8 @@ def test_wan_attention_keeps_both_matmuls_and_softmax_wide():
     values = np.ones((1, 1, 16384, 384), dtype=np.float32)
     values[:, :, :8192, :] *= -1
     values[:, :, 8191, :] = 63
-    actual = _run(graph_fn, values)
+    # 16384 FP32 keys: the attention needs about 96 MiB of workspace on some builders.
+    actual = _run(graph_fn, values, workspace_bytes=256 << 20)
     np.testing.assert_array_equal(actual, np.full((1, 1, 1, 384), 64 / 16384))
 
 
