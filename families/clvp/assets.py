@@ -87,7 +87,11 @@ def read_tokenizer(path):
     return raw
 
 
-def checkpoint_path(name):
+def checkpoint_path(name, model_dir=None):
+    if model_dir is not None:
+        local = Path(model_dir) / name
+        if local.is_file():
+            return local
     from huggingface_hub import hf_hub_download
 
     return Path(hf_hub_download(TORTOISE_ID, f".models/{name}", revision=TORTOISE_REVISION))
@@ -123,11 +127,11 @@ def voice_latent(weights, width, generator):
     return value
 
 
-def default_voice():
+def default_voice(model_dir=None):
     import torch
 
     # A fixed synthetic voice needs no recording or runtime voice model.
     generator = torch.Generator(device="cpu").manual_seed(0)
-    auto = voice_latent(load_weights(checkpoint_path("rlg_auto.pth")), 1024, generator)
-    diffusion = voice_latent(load_weights(checkpoint_path("rlg_diffuser.pth")), 2048, generator)
+    auto = voice_latent(load_weights(checkpoint_path("rlg_auto.pth", model_dir)), 1024, generator)
+    diffusion = voice_latent(load_weights(checkpoint_path("rlg_diffuser.pth", model_dir)), 2048, generator)
     return auto, diffusion

@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/doge/reference/adapter.py
+  requirements: families/doge/requirements.txt
+  trust_remote_code: true
+
+# Doge token-feature runtime requires pretokenized IDs; run deterministic valid sequences for both Acc and Perf.
+absolute: [doge_token_feature_parity]
+benchmarks:
+  doge_token_feature_parity:
+    suite: doge-token-feature-parity
+    metric: vector_parity
+    gate: {field: values, min_cosine: 0.999, max_relative_l2: 0.02}
+    suite_definition:
+      suite: doge-token-ids-20
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/doge/reference/inputs.py
+      selection: {method: first, count: 20}
+performance:
+  suite: {from_benchmark: doge-token-feature-parity}

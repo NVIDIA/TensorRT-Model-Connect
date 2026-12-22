@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/kandinsky_s2v/reference/adapter.py
+  requirements: families/kandinsky_s2v/requirements.txt
+
+# Validate Kandinsky S2V CLIP text_encoder_2 token features on 20 deterministic valid token_ids sequences.
+absolute: [kandinsky_s2v_token_feature_parity]
+benchmarks:
+  kandinsky_s2v_token_feature_parity:
+    suite: kandinsky-s2v-token-feature-parity
+    metric: vector_parity
+    gate: {field: values, min_cosine: 0.999, max_relative_l2: 0.02}
+    suite_definition:
+      suite: kandinsky-s2v-token-ids-20
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/kandinsky_s2v/reference/inputs.py
+      selection: {method: first, count: 20}
+performance:
+  suite: {from_benchmark: kandinsky-s2v-token-feature-parity}
