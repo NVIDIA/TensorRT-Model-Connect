@@ -23,6 +23,7 @@ benchmarks:
         cluster_column: speaker_id
         one_per_cluster: true
         audio_sample_rate: 44100
+        clip_audio_samples: 65536
       selection: {method: seeded, count: 20}
       fields: {audio: audio_path}
 performance:

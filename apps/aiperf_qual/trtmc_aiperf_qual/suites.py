@@ -316,6 +316,11 @@ def _hf_rows(name: str, meta: Any, revision: str, source: Mapping[str, Any],
     pad_samples = source.get("pad_audio_samples")
     if pad_samples is not None and (type(pad_samples) is not int or pad_samples <= 0):
         raise ConfigError(f"pad_audio_samples must be a positive integer, not {pad_samples!r}")
+    clip_samples = source.get("clip_audio_samples")
+    if clip_samples is not None and (type(clip_samples) is not int or clip_samples <= 0):
+        raise ConfigError(f"clip_audio_samples must be a positive integer, not {clip_samples!r}")
+    if clip_samples is not None and pad_samples is not None and clip_samples > pad_samples:
+        raise ConfigError(f"clip_audio_samples ({clip_samples}) cannot exceed pad_audio_samples ({pad_samples})")
     max_audio_seconds = source.get("max_audio_seconds")
     if max_audio_seconds is not None and (
         type(max_audio_seconds) not in (float, int) or not math.isfinite(max_audio_seconds) or max_audio_seconds <= 0
@@ -363,7 +368,7 @@ def _hf_rows(name: str, meta: Any, revision: str, source: Mapping[str, Any],
             if max_audio_seconds is not None and info.duration > max_audio_seconds:
                 continue
             # The resampler rounds up to a whole output sample. Compare lengths before that rounding.
-            if pad_samples is not None and info.frames * (sample_rate or info.samplerate) > pad_samples * info.samplerate:
+            if pad_samples is not None and clip_samples is None and info.frames * (sample_rate or info.samplerate) > pad_samples * info.samplerate:
                 continue
             allowed.append(index)
         candidates = allowed
@@ -392,7 +397,7 @@ def _hf_rows(name: str, meta: Any, revision: str, source: Mapping[str, Any],
         if "image" in roles:
             record["image"] = _encoded_media(row[roles["image"]], ".png", bool(source.get("lossless_images")))
         if "audio" in roles:
-            record["audio"] = _wav_media(row[roles["audio"]]["bytes"], sample_rate, pad_samples)
+            record["audio"] = _wav_media(row[roles["audio"]]["bytes"], sample_rate, pad_samples, clip_samples)
         if label_column:
             record["label"] = row[label_column]
         if source.get("label_fields"):
@@ -436,7 +441,8 @@ def _encoded_media(value: Mapping[str, Any], default_suffix: str, lossless: bool
     return {"$file": {"suffix": suffix, "b64": base64.b64encode(data).decode()}}
 
 
-def _wav_media(data: bytes, sample_rate: int | None, pad_samples: int | None = None) -> dict[str, Any]:
+def _wav_media(data: bytes, sample_rate: int | None, pad_samples: int | None = None,
+               clip_samples: int | None = None) -> dict[str, Any]:
     """Encoded audio as a PCM16 WAV file, polyphase-resampled once to ``sample_rate`` when given: both the
     native and the TRTMC side then read the same samples instead of resampling them differently."""
     import numpy as np
@@ -449,6 +455,8 @@ def _wav_media(data: bytes, sample_rate: int | None, pad_samples: int | None = N
         divisor = math.gcd(rate, sample_rate)
         audio = np.clip(resample_poly(audio, sample_rate // divisor, rate // divisor, axis=0), -1.0, 1.0)
         rate = sample_rate
+    if clip_samples is not None and len(audio) > clip_samples:
+        audio = audio[:clip_samples]
     if pad_samples is not None:
         # Pad with trailing silence in the output sample rate. An overlong clip has no aligned label here.
         if len(audio) > pad_samples:
@@ -535,6 +543,16 @@ def _json_manifest_records(source: Mapping[str, Any], environment: Environment) 
         records = [{**record, "label": _field(record, source["label_field"])} for record in records]
     if source.get("label_fields"):  # a gold label made of several fields (e.g. a program's tests)
         records = [{**record, "label": {name: record[name] for name in source["label_fields"]}} for record in records]
+    ascii_field = source.get("ascii_field")
+    if ascii_field:
+        forbidden = set(str(source.get("exclude_chars") or ""))
+
+        def _is_clean_ascii(value: Any) -> bool:
+            if not isinstance(value, str) or not value.strip():
+                return False
+            return all((32 <= ord(ch) < 128 or ch in "\t\n\r\f\v") and ch not in forbidden for ch in value)
+
+        records = [record for record in records if _is_clean_ascii(record.get(ascii_field))]
     return records
 
 
@@ -636,9 +654,11 @@ def _etth1_window_records(source: Mapping[str, Any], environment: Environment) -
     records, block = [], math.ceil((context + prediction) / stride)
     for index, first in enumerate(starts):
         values = [float(row[column]) for row in rows[first:first + context] for column in columns]
+        req: dict[str, Any] = {"past_values": values, "observed_mask": [1.0] * len(values)}
+        if not ("frequency" in window and window["frequency"] is None):
+            req["frequency"] = int(window.get("frequency", 0))
         record = {"id": f"etth1-{index:04d}", "series": {"position": (first - (start - context)) // stride,
-                                                         "block": block}, "request": {
-            "past_values": values, "observed_mask": [1.0] * len(values), "frequency": int(window.get("frequency", 0))}}
+                                                         "block": block}, "request": req}
         if source.get("gold"):  # the observed future the forecast is scored against (row-major [time, column])
             future = rows[first + context:first + context + prediction]
             record["label"] = {"values": [float(row[column]) for row in future for column in columns],

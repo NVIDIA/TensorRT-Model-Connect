@@ -4,7 +4,7 @@
 reference:
   adapter: families/encodec/reference/adapter.py
   requirements: families/encodec/tests/requirements.txt
-  options: {sample_rate: 24000, bandwidth: 6.0}
+  options: {sample_rate: 24000, bandwidth: 1.5}
 
 absolute: [encodec_audio_parity]
 benchmarks:
@@ -23,6 +23,8 @@ benchmarks:
         cluster_column: speaker_id
         one_per_cluster: true
         audio_sample_rate: 24000
+        clip_audio_samples: 6400
+        pad_audio_samples: 6400
       selection: {method: seeded, count: 20}
       fields: {audio: audio_path}
 performance:
