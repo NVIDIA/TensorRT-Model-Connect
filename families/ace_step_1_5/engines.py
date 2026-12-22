@@ -113,7 +113,9 @@ def _modulate(g: Graph, h, scale, shift):
     return g.add(g.mul(h, g.add(g.scalar(scale, 1), scale)), shift)
 
 
-def build_flow(root, section, lyric_length: int, verbose: bool) -> None:
+def build_flow(
+    root, section, lyric_length: int, verbose: bool, fp8_scales: dict[str, float] | None = None
+) -> None:
     weights = read_weights(root / "acestep-v15-turbo/model.safetensors", flow_shapes())
     silence = read_silence_latent(
         root / "acestep-v15-turbo/silence_latent.pt", LATENT_FRAMES, ACOUSTIC_CHANNELS
@@ -124,7 +126,7 @@ def build_flow(root, section, lyric_length: int, verbose: bool) -> None:
     unpatch_bias = weights["decoder.proj_out.1.bias"]
     out_table = weights["decoder.scale_shift_table"]
 
-    g = Graph(weights, verbose)
+    g = Graph(weights, verbose, fp8_scales)
     latent = g.net.add_input("latents", FP32, (1, LATENT_FRAMES, ACOUSTIC_CHANNELS))
     sigma = g.net.add_input("sigma", FP32, (1, 1))
     delta = g.net.add_input("delta", FP32, (1, 1, 1))
