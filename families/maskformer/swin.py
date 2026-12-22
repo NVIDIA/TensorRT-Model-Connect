@@ -86,12 +86,14 @@ def _window_attention(network, hidden, weights, prefix, *, heads, window, mask):
         heads,
     )
     scores = g.matmul(network, query, key, transpose_right=True)
-    scores = g.div(network, scores, g.scalar_like(network, math.sqrt(head_dim), 4))
+    scores = g.div(network, scores, g.scalar_like(network, math.sqrt(head_dim), scores))
     scores = g.add(
-        network, scores, g.constant(network, _relative_bias(weights, prefix, window, heads))
+        network,
+        scores,
+        g.constant_like(network, _relative_bias(weights, prefix, window, heads), scores),
     )
     if mask is not None:
-        scores = g.add(network, scores, g.constant(network, mask[:, None]))
+        scores = g.add(network, scores, g.constant_like(network, mask[:, None], scores))
     context = g.matmul(network, g.softmax(network, scores, 3), value)
     return g.merge_heads(network, context)
 
