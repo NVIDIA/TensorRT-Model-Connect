@@ -105,22 +105,26 @@ class _Graph:
             sigmoid = self.network.add_unary(scaled, trt.UnaryOperation.ERF).get_output(0)
         return self.mul(self.mul(x, self.scalar(0.5, 2)), self.add(sigmoid, self.scalar(1, 2)))
 
-    def attention(self, query, key, value, head_dim, mask=None):
-        scores = self.network.add_matrix_multiply(
-            self.cast(query, trt.float32),
-            trt.MatrixOperation.NONE,
-            self.cast(key, trt.float32),
-            trt.MatrixOperation.TRANSPOSE,
-        ).get_output(0)
-        scores = self.mul(scores, self.scalar(head_dim**-0.5, 3, trt.float32))
-        if mask is not None:
-            scores = self.add(scores, mask)
-        softmax = self.network.add_softmax(scores)
-        softmax.axes = 4
-        probabilities = self.cast(softmax.get_output(0), self.dtype)
-        return self.network.add_matrix_multiply(
-            probabilities, trt.MatrixOperation.NONE, value, trt.MatrixOperation.NONE
-        ).get_output(0)
+    def attention(self, query, key, value, head_dim):
+        """Fused softmax attention over [heads, tokens, head_dim] inputs.
+
+        IAttention never materializes the [heads, tokens, tokens] score matrix,
+        so device memory stays linear in the token count (13k+ RADIO tokens).
+        """
+        heads = query.shape[0]
+        scale = self.scalar(head_dim**-0.5, 3, trt.float32)
+        query = self.mul(self.cast(query, trt.float32), scale)
+        query, key, value = (
+            self.reshape(self.cast(x, self.dtype), (1, heads, -1, head_dim))
+            for x in (query, key, value)
+        )
+        layer = self.network.add_attention(
+            query, key, value, trt.AttentionNormalizationOp.SOFTMAX, False
+        )
+        if layer is None:
+            raise RuntimeError("TensorRT refused add_attention for the Bolt vision tower")
+        layer.decomposable = True
+        return self.reshape(layer.get_output(0), (heads, -1, head_dim))
 
     def output(self, value, name, dtype=None):
         result = self.cast(value, dtype) if dtype is not None else value
