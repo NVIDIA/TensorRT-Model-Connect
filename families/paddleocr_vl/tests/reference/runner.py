@@ -147,6 +147,16 @@ def main():
                     **inputs, do_sample=False, max_new_tokens=job["max_new_tokens"]
                 )
             token_ids = generated[0, inputs["input_ids"].shape[1] :].tolist()
+            with torch.no_grad():
+                features = reference.model.get_image_features(
+                    pixel_values=inputs["pixel_values"], image_grid_thw=inputs["image_grid_thw"]
+                )
+            features = getattr(features, "pooler_output", features)
+            if isinstance(features, (list, tuple)):
+                features = torch.cat(list(features), 0)
+            arrays["image_features"] = (
+                features.reshape(-1, features.shape[-1]).float().cpu().numpy()
+            )
             values = {
                 "token_ids": token_ids,
                 "text": processor.batch_decode([token_ids], skip_special_tokens=True)[0],

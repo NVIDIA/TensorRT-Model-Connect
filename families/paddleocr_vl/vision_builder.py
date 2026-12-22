@@ -9,11 +9,20 @@ from . import graph as g
 
 
 def build_vision(
-    weights, cfg, height, width, verbose=False, *, rotary_theta=10000.0, precision="fp32"
+    weights,
+    cfg,
+    height,
+    width,
+    verbose=False,
+    *,
+    rotary_theta=10000.0,
+    precision="fp32",
+    quant=None,
 ):
     """Vision encoder and merger in ``precision``; layer-norm statistics stay float32.
 
     The engine reads float32 pixels and writes float32 image features for every precision.
+    ``quant`` (a ``quantization.QuantContext``) makes the encoder projections it lists FP8.
     """
     from .vision_positions import position_tables
 
@@ -23,6 +32,8 @@ def build_vision(
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    if quant is not None:
+        quant.configure(options)
     dtype = g.PRECISIONS[precision]
     hidden_size = cfg.hidden_size
     heads = cfg.num_attention_heads
@@ -45,7 +56,14 @@ def build_vision(
         return g.add_constant(net, value.shape, value, dtype=dtype)
 
     def linear(x, name):
-        return g.add_linear(net, x, weights[name + ".weight"], weights[name + ".bias"], dtype=dtype)
+        weight = weights[name + ".weight"]
+        matmul = None
+        if quant is not None and quant.quantized(name):
+            # The FP16 weight is only read to quantize it; the plan holds FP8 bytes.
+            def matmul(network, value):
+                return quant.project(network, value, weight, name)
+
+        return g.add_linear(net, x, weight, weights[name + ".bias"], dtype=dtype, matmul=matmul)
 
     def norm(x, name, eps):
         return g.add_layer_norm(net, x, weights[name + ".weight"], weights[name + ".bias"], eps)

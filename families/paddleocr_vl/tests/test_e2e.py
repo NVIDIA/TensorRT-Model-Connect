@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 from functools import cache
 from pathlib import Path
@@ -23,6 +24,10 @@ MANIFEST_ROOT = TEST_ROOT / "manifests"
 # Builds that do not promise the exact FP32 greedy output bound the generated text's
 # character error rate against the FP32 reference instead.
 BOUNDED_GENERATION = "maximum_character_error_rate"
+# Quantized builds also bound the relative L2 error of the vision engine's image features
+# against Transformers FP32: the short generated text alone does not reveal mis-scaled FP8
+# activations (scales x0.3 still read the invoices correctly).
+FEATURE_BOUND = "maximum_image_features_relative_l2"
 
 
 def character_error_rate(text: str, reference: str) -> float:
@@ -57,6 +62,8 @@ def _case_index() -> dict[str, tuple[Path, dict, dict]]:
             )
             # FP32 keeps the exact greedy output; other builds declare a text bound.
             assert (BOUNDED_GENERATION in case) is not exact, name
+            quantized = manifest.get("quantization") not in (None, "none")
+            assert (FEATURE_BOUND in case) is quantized, name
             result[name] = (path, manifest, case)
     return result
 
@@ -178,6 +185,36 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
             fp32_layers=tuple((int(layer) for layer in manifest.get("fp32_layers", ()))),
         )
     )
+
+
+def _read_section(bundle: Path, name: str) -> bytes:
+    with bundle.open("rb") as stream:
+        assert stream.read(8) == b"BUNDLE\x01\x00"
+        length = struct.unpack("<Q", stream.read(8))[0]
+        info = json.loads(stream.read(length))["sections"][name]
+        stream.seek(16 + length + info["offset"])
+        return stream.read(info["length"])
+
+
+def _image_features(bundle: Path, pixels):
+    """Run the bundle's vision engine on reference-verified pixels."""
+    import tensorrt as trt
+    import torch
+
+    engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(
+        _read_section(bundle, "vision.plan")
+    )
+    assert engine is not None
+    context = engine.create_execution_context()
+    source = torch.from_numpy(pixels[None].astype("float32")).cuda().contiguous()
+    result = torch.empty(
+        tuple(engine.get_tensor_shape("image_features")), dtype=torch.float32, device="cuda"
+    )
+    assert context.set_tensor_address("pixel_values", source.data_ptr())
+    assert context.set_tensor_address("image_features", result.data_ptr())
+    assert context.execute_async_v3(torch.cuda.current_stream().cuda_stream)
+    torch.cuda.synchronize()
+    return result.cpu().numpy()
 
 
 def _run_json(
@@ -366,6 +403,9 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
     torch.set_float32_matmul_precision("highest")
     torch.backends.cudnn.allow_tf32 = False
     bound = case.get(BOUNDED_GENERATION)
+    feature_bound = case.get(FEATURE_BOUND)
+    if feature_bound is not None:
+        record_evidence("thresholds", {FEATURE_BOUND: feature_bound})
     if bound is None:
         record_evidence(
             "thresholds",
@@ -390,6 +430,35 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
             max_new_tokens=case["max_new_tokens"],
         )
         np.testing.assert_array_equal(generation_inputs["input_ids"], inputs["input_ids"])
+        if feature_bound is not None:
+            expected_features = generation_inputs["image_features"]
+            actual_features = _image_features(bundle, inputs["pixels"])
+            assert actual_features.shape == expected_features.shape
+            assert np.isfinite(actual_features).all()
+            feature_error = float(
+                np.linalg.norm(actual_features - expected_features)
+                / np.linalg.norm(expected_features)
+            )
+            record_evidence(
+                "reference_comparison",
+                {
+                    "label": f"Image features for sample {sample_index}",
+                    "scope": "independent_reference",
+                    "enforced": True,
+                    "checks": [
+                        {
+                            "name": FEATURE_BOUND,
+                            "scope": "independent_reference",
+                            "actual": feature_error,
+                            "operator": "<=",
+                            "expected": feature_bound,
+                            "passed": feature_error <= feature_bound,
+                        }
+                    ],
+                },
+            )
+            print(f"PaddleOCR image features relative L2={feature_error:.4f}")
+            assert feature_error <= feature_bound, (feature_error, feature_bound)
         expected_ids = generation["token_ids"]
         expected_text = generation["text"]
         payload = _run_json(
