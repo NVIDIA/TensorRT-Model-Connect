@@ -87,7 +87,7 @@ def test_build_rejects_dynamic_kv_cache(tmp_path: Path) -> None:
     [
         {"task": "text_continuation"},
         {"backend": "trt_rtx"},
-        {"precision": "fp16"},
+        {"precision": "bf16"},
         {"max_batch_size": 2},
         {"tensor_parallel_size": 2},
         {"context_parallel_size": 2},
