@@ -12,7 +12,9 @@ Every canvas contains 256 tokens. As in the official
 implementation, the generation budget rounds up to a complete canvas and output
 ends at the first configured EOS token.
 
-The public builder accepts FP32 only; BF16 builds are not supported.
+The public builder accepts FP32 only; BF16 builds are not supported. The
+optional `--quantization fp8` build is described in
+[FP8 quantization](#fp8-quantization); the default stays `none`.
 
 ## Build
 
@@ -58,6 +60,66 @@ Returned text contains the answer outside the checkpoint's thought-channel
 blocks. The raw generated token IDs retain those blocks, including the empty
 thought channel that can appear when thinking is disabled, as described in the
 [checkpoint's thinking-mode documentation](https://huggingface.co/google/diffusiongemma-26B-A4B-it/blob/f7f5b7f5fa82ffc52addd066915886d497f5517b/README.md#2-thinking-mode-configuration).
+
+## FP8 quantization
+
+`--quantization fp8` quantizes the original BF16 checkpoint while each layer
+engine is built. The recipe follows NVIDIA's published NVFP4 export of this
+checkpoint (`nvidia/diffusiongemma-26B-A4B-it-NVFP4`), which quantizes only the
+routed experts:
+
+| Part | FP8 build |
+| --- | --- |
+| Packed expert gate/up and down weights (96% of the weights) | FP8 E4M3, one scale `amax / 448` per packed weight |
+| Expert inputs | FP8 E4M3, one static scale per packed product |
+| Attention, shared MLP, router, embeddings, norms, self-conditioning | build precision (FP32) |
+
+The static input scales are in
+[fp8_activation_scales.json](fp8_activation_scales.json). They are taken from
+the `input_scale` tensors of the published NVFP4 checkpoint (`6 x` the NVFP4
+scale, the largest over the experts of a layer); see
+[calibrate_scales.py](calibrate_scales.py). The builder refuses another model
+config, another checkpoint, and an already quantized checkpoint.
+
+One scale per packed `[experts, out, in]` weight is required: with one scale
+per expert, TensorRT 11.5 does not fuse the per-axis Dequantize into the FP8
+GEMM and dequantizes the weights on every call, which is slower than FP32.
+
+```bash
+PYTHONPATH=core/builder:. python3 -m tensorrt_model_connect build \
+  google/diffusiongemma-26B-A4B-it \
+  --revision f7f5b7f5fa82ffc52addd066915886d497f5517b \
+  --precision fp32 --quantization fp8 --max-sequence-length 512 \
+  --output /tmp/diffusiongemma-26b-a4b-fp8-512.bundle
+```
+
+Measured with TensorRT 11.5.0.63. "Request" is the median wall time of three
+interleaved runs of the Paris instruction request (one 256-token canvas) through
+the native C++ Task API. Quality compares the two fixed decoder canvases of the
+E2E case with the official FP32 model (KL is the mean of
+KL(reference || engine) over the canvas tokens, worst step).
+
+| GPU | Build | Bundle | Request | Speedup | Encoder cache rel. RMS | Logits rel. RMS | Mean KL | Argmax |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| B200 | none | 99.7 GiB | 230 s | 1.0x | < 1e-5 | 0.134 | 4.4e-5 | 100% |
+| B200 | fp8 | 35.9 GiB | 86 s | 2.7x | 0.080 | 0.285 | 1.7e-4 | 100% |
+| B300 | none | 99.7 GiB | 280 s | 1.0x | < 1e-5 | < 1e-5 | < 1e-12 | 100% |
+| B300 | fp8 | 35.9 GiB | 104 s | 2.7x | 0.080 | 0.277 | 1.7e-4 | 100% |
+
+The reference outputs of this table were computed once, on B300. The B200 FP32
+bundle differs from them in the logits only (same token choices).
+
+The runtime loads every stage engine for every denoising step, so a request is
+bound by engine loading; FP8 is faster mainly because its layer plans are
+3.6x smaller. On one layer, the FP32 expert GEMM takes 7.2 ms and the FP8 one
+0.7 ms. The `diffusiongemma-26b-a4b-fp8-512` E2E case checks the FP8 bundle
+with the thresholds in
+[tests/thresholds/diffusiongemma-26b-a4b-fp8-512.json](tests/thresholds/diffusiongemma-26b-a4b-fp8-512.json).
+
+NVFP4 experts (one global scale per packed weight, same experts) were measured
+and are not provided: the bundle is 26.6 GiB and the request is 1.3x faster
+than FP8 on B200, but the encoder cache error is 2.4x the FP8 error and one
+B200 canvas changes a token, which raises the mean KL to 1.0e-2 (60x FP8).
 
 ## Validate the exact checkpoint
 

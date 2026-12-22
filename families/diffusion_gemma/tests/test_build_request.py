@@ -11,7 +11,7 @@ from tensorrt_model_connect.build import BuildRequest
 
 @pytest.mark.parametrize("overrides", [
     {"precision": "bf16"}, {"precision": "fp8"}, {"backend": "trt_rtx"},
-    {"task": "images_text_to_text"}, {"quantization": "fp8"},
+    {"task": "images_text_to_text"}, {"quantization": "nvfp4"},
     {"tensor_parallel_size": 2}, {"context_parallel_size": 2}, {"max_batch_size": 2},
     {"fp32_layers": (0,)}, {"dynamic_kv_cache": True}, {"mtp_seq_len": 2},
     {"image_height": 224}, {"video_num_frames": 2},
