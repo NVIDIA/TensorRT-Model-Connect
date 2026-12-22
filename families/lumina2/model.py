@@ -10,7 +10,7 @@ from .tokenizer_asset import validate_tokenizer
 PRECISIONS = ("bf16", "fp32")
 
 
-def _write_plan(writer, name, verbose, precision, define):
+def _write_plan(writer, name, verbose, precision, define, quant=None):
     import tensorrt as trt
 
     from .graph import Graph
@@ -24,6 +24,8 @@ def _write_plan(writer, name, verbose, precision, define):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 32 << 30)
+    if quant is not None:
+        quant.configure(config)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError(f"TensorRT failed to build the Lumina 2 {name} engine")
@@ -39,10 +41,15 @@ def build(request, writer):
         raise ValueError("Lumina 2 supports one image per request and one GPU")
     if (
         request.fp32_layers or request.video_num_frames is not None
-        or request.mtp_seq_len is not None or request.quantization not in (None, "none")
+        or request.mtp_seq_len is not None
     ):
         raise ValueError("unsupported Lumina 2 build options")
 
+    quantization = None if request.quantization in (None, "none") else request.quantization
+    if quantization not in (None, "fp8"):
+        raise ValueError(f"Lumina 2 quantization must be none or fp8, not {quantization!r}")
+    if quantization is not None and precision != "bf16":
+        raise ValueError("Lumina 2 fp8 quantization requires precision=bf16")
     if request.dynamic_kv_cache:
         raise NotImplementedError("lumina2 does not support dynamic_kv_cache")
     height, width, length = build_dimensions(
@@ -63,6 +70,11 @@ def build(request, writer):
     encoder.validate(encoder_shapes())
     denoiser.validate(denoiser_shapes())
     decoder.validate(decoder_shapes())
+    quant = None
+    if quantization is not None:
+        from .quantization import denoiser_quantization
+
+        quant = denoiser_quantization(denoiser, quantization)
 
     writer.set_header(family="lumina2", task=request.task, backend=request.backend)
     writer.add_bytes("tokenizer.json", tokenizer)
@@ -70,7 +82,7 @@ def build(request, writer):
     _write_plan(writer, "text_encoder", request.verbose, precision, lambda g: build_encoder(g, encoder, length))
     _write_plan(
         writer, "transformer", request.verbose, precision,
-        lambda g: build_denoiser(g, denoiser, height // 8, width // 8, length),
+        lambda g: build_denoiser(g, denoiser, height // 8, width // 8, length, quant), quant,
     )
     _write_plan(
         writer, "vae_decoder", request.verbose, precision,

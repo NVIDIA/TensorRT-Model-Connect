@@ -53,11 +53,18 @@ def _affine(g, weights, x, name):
     return g.linear(x, weights[f"{name}.weight"], weights[f"{name}.bias"])
 
 
-def _attention(g, weights, x, phases, mask, name):
+def _linear(g, weights, x, name, quant):
+    """A bias-free projection, FP8 when ``quant`` lists it."""
+    if quant is not None and quant.quantized(name):
+        return quant.linear(g, x, weights[f"{name}.weight"], name)
+    return g.linear(x, weights[f"{name}.weight"])
+
+
+def _attention(g, weights, x, phases, mask, name, quant):
     length = x.shape[1]
     qkv = []
     for proj, heads in (("q", _HEADS), ("k", _KV_HEADS), ("v", _KV_HEADS)):
-        vector = g.reshape(g.linear(x, weights[f"{name}.to_{proj}.weight"]), (1, length, heads, _HEAD))
+        vector = g.reshape(_linear(g, weights, x, f"{name}.to_{proj}", quant), (1, length, heads, _HEAD))
         if proj != "v":
             vector = g.rms(vector, weights[f"{name}.norm_{proj}.weight"], 1e-5)
             vector = g.rope(vector, *phases, interleaved=True)
@@ -78,7 +85,7 @@ def _gated(g, x, gate):
     return x if gate is None else g.mul(x, g.act(gate, trt.ActivationType.TANH))
 
 
-def _block(g, weights, x, phases, mask, time_condition, name):
+def _block(g, weights, x, phases, mask, time_condition, name, quant=None):
     norm = "norm1" if time_condition is None else "norm1.norm"
     h = g.rms(x, weights[f"{name}.{norm}.weight"], 1e-5)
     attn_gate = ff_scale = ff_gate = None
@@ -86,15 +93,15 @@ def _block(g, weights, x, phases, mask, time_condition, name):
         condition = _affine(g, weights, time_condition, f"{name}.norm1.linear")
         attn_scale, attn_gate, ff_scale, ff_gate = (g.slice(condition, 2, i * _WIDTH, _WIDTH) for i in range(4))
         h = _modulate(g, h, attn_scale)
-    h = _attention(g, weights, h, phases, mask, f"{name}.attn")
+    h = _attention(g, weights, h, phases, mask, f"{name}.attn", quant)
     x = g.add(x, _gated(g, g.rms(h, weights[f"{name}.norm2.weight"], 1e-5), attn_gate))
     h = g.rms(x, weights[f"{name}.ffn_norm1.weight"], 1e-5)
     if ff_scale is not None:
         h = _modulate(g, h, ff_scale)
     ff = f"{name}.feed_forward"
-    h = g.mul(g.silu(g.linear(h, weights[f"{ff}.linear_1.weight"])),
-              g.linear(h, weights[f"{ff}.linear_3.weight"]))
-    h = g.linear(h, weights[f"{ff}.linear_2.weight"])
+    h = g.mul(g.silu(_linear(g, weights, h, f"{ff}.linear_1", quant)),
+              _linear(g, weights, h, f"{ff}.linear_3", quant))
+    h = _linear(g, weights, h, f"{ff}.linear_2", quant)
     return g.add(x, _gated(g, g.rms(h, weights[f"{name}.ffn_norm2.weight"], 1e-5), ff_gate))
 
 
@@ -133,7 +140,8 @@ def _position_inputs(g, rows, cols, text_length, caption_length):
     return text_phases, image_phases, joint_phases, text_mask, joint_mask
 
 
-def build_denoiser(g, weights, height, width, text_length):
+def build_denoiser(g, weights, height, width, text_length, quant=None):
+    """Define the denoiser; ``quant`` (a ``quantization.QuantContext``) makes its projections FP8."""
     import tensorrt as trt
 
     rows, cols = height // 2, width // 2
@@ -152,11 +160,11 @@ def build_denoiser(g, weights, height, width, text_length):
     caption = g.rms(text, weights["time_caption_embed.caption_embedder.0.weight"], 1e-5)
     caption = _affine(g, weights, caption, "time_caption_embed.caption_embedder.1")
     for index in range(2):
-        caption = _block(g, weights, caption, text_phases, text_mask, None, f"context_refiner.{index}")
-        image = _block(g, weights, image, image_phases, None, temb, f"noise_refiner.{index}")
+        caption = _block(g, weights, caption, text_phases, text_mask, None, f"context_refiner.{index}", quant)
+        image = _block(g, weights, image, image_phases, None, temb, f"noise_refiner.{index}", quant)
     hidden = g.concat([caption, image], 1)
     for index in range(26):
-        hidden = _block(g, weights, hidden, joint_phases, joint_mask, temb, f"layers.{index}")
+        hidden = _block(g, weights, hidden, joint_phases, joint_mask, temb, f"layers.{index}", quant)
     hidden = g.slice(hidden, 1, text_length, tokens)
     hidden = g.cast(g.normalize(hidden, 1e-6, center=True), hidden.dtype)
     hidden = _modulate(g, hidden, _affine(g, weights, temb, "norm_out.linear_1"))
