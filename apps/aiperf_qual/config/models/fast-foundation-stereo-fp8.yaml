@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The family's build reads the upstream checkout (and its serialized checkpoint), not the Hugging Face
+# repository alone: the build takes the directory reference/prepare.py prepares.
+candidate:
+  model_directory: trtmc-reference/Fast-FoundationStereo
+
+reference:
+  mode: eager  # torch.compile: the official model fails in Dynamo (TypeError)
+  adapter: families/fast_foundation_stereo/reference/adapter.py  # the pinned official source (no generic adapter)
+  prepare: families/fast_foundation_stereo/reference/prepare.py
+  requirements: families/fast_foundation_stereo/requirements.txt  # the family's dependencies, layered on the serving interpreter
+
+absolute: [disparity_parity]
+benchmarks:
+  disparity_parity:
+    # Matches families/fast_foundation_stereo/tests/thresholds/fast-foundation-stereo-fp8.json (mean_abs_error: 2.0).
+    gate: {max_mean_epe: 2.0}
