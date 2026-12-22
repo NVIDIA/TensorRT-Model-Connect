@@ -326,25 +326,28 @@ class TextGeneration:
                     raise BackendError(str(error)) from error
             image_token = getattr(self.processor, "image_token", None)
             try:
-                inputs = self.processor(text=prompt, images=image, return_tensors="pt")
-            except ValueError:
-                if isinstance(image_token, str) and image_token and image_token not in prompt:
-                    inputs = self.processor(text=f"{image_token}{prompt}", images=image, return_tensors="pt")
-                else:
-                    raise
-            cfg = getattr(self, "config", None)
-            image_token_id = getattr(cfg, "image_token_index", None)
-            if image_token_id is None:
-                image_token_id = getattr(cfg, "image_token_id", None)
-            # Only inject image_token when the processor itself emitted zero image tokens (avoids changing PaliGemma's prefix).
-            if (
-                isinstance(image_token, str) and image_token and image_token not in prompt
-                and isinstance(image_token_id, int)
-                and "input_ids" in inputs
-                and not bool((inputs["input_ids"] == image_token_id).any().item())
-            ):
-                processor_text = f"{image_token}\n{prompt}" if prompt else image_token
-                inputs = self.processor(text=processor_text, images=image, return_tensors="pt")
+                try:
+                    inputs = self.processor(text=prompt, images=image, return_tensors="pt")
+                except ValueError:
+                    if isinstance(image_token, str) and image_token and image_token not in prompt:
+                        inputs = self.processor(text=f"{image_token}{prompt}", images=image, return_tensors="pt")
+                    else:
+                        raise
+                cfg = getattr(self, "config", None)
+                image_token_id = getattr(cfg, "image_token_index", None)
+                if image_token_id is None:
+                    image_token_id = getattr(cfg, "image_token_id", None)
+                # Only inject image_token when the processor itself emitted zero image tokens (avoids changing PaliGemma's prefix).
+                if (
+                    isinstance(image_token, str) and image_token and image_token not in prompt
+                    and isinstance(image_token_id, int) and not isinstance(image_token_id, bool)
+                    and "input_ids" in inputs
+                    and not bool((inputs["input_ids"] == image_token_id).any().item())
+                ):
+                    processor_text = f"{image_token}\n{prompt}" if prompt else image_token
+                    inputs = self.processor(text=processor_text, images=image, return_tensors="pt")
+            except ValueError as error:
+                raise BackendError(str(error)) from error
             return inputs
         if image_path:
             raise BackendError("image_path requires an image-text-to-text model")

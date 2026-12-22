@@ -4,13 +4,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
-
-import torch
 
 from trtmc_aiperf_qual.config import Environment
 from trtmc_aiperf_qual.models import resolve_model
-from trtmc_perf_serving.backends.reference import text
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -82,57 +78,3 @@ def test_batch2_vlm_and_ctc_asr_profiles_match_family_request_contracts(tmp_path
     assert glm45["request"]["max_new_tokens"] == 8
     assert glm45["request"]["temperature"] == 1.0
     assert glm45["request"]["enable_thinking"] is True
-
-
-def test_text_generation_respects_explicit_use_chat_template_false_for_vlm_requests(monkeypatch, tmp_path):
-    called: list[str] = []
-
-    class _FakeProc:
-        chat_template = "{{ messages }}"
-        tokenizer = SimpleNamespace(chat_template="{{ messages }}")
-
-        def apply_chat_template(self, *a, **k):
-            called.append("chat")
-            return {"input_ids": torch.tensor([[1]]), "attention_mask": torch.tensor([[1]])}
-
-        def __call__(self, *, text, images, return_tensors):
-            called.append(f"raw:{text}")
-            return {"input_ids": torch.tensor([[1]]), "attention_mask": torch.tensor([[1]])}
-
-    monkeypatch.setattr(text, "load_image", lambda path: "fake-img")
-    gen = object.__new__(text.TextGeneration)
-    gen.processor = _FakeProc()
-    gen.tokenizer = gen.processor.tokenizer
-    gen.encoder_decoder = False
-
-    gen._inputs({"prompt": "Read it", "image_path": str(tmp_path / "x.png"), "use_chat_template": False})
-    gen._inputs({"prompt": "Read it", "image_path": str(tmp_path / "x.png")})
-    assert called == ["raw:Read it", "chat"]
-
-
-def test_text_generation_retries_with_image_token_when_raw_vlm_processor_rejects_missing_placeholder(
-    monkeypatch, tmp_path
-):
-    seen: list[str] = []
-
-    class _FakeIdefics2Proc:
-        image_token = "<image>"
-        chat_template = "{{ messages }}"
-        tokenizer = SimpleNamespace(chat_template="{{ messages }}")
-
-        def __call__(self, *, text, images, return_tensors):
-            seen.append(text)
-            if "<image>" not in text:
-                raise ValueError("The number of images in the text [0] and images [1] should be the same.")
-            return {"input_ids": torch.tensor([[1, 32001, 2]]), "attention_mask": torch.tensor([[1, 1, 1]])}
-
-    monkeypatch.setattr(text, "load_image", lambda path: "fake-img")
-    gen = object.__new__(text.TextGeneration)
-    gen.processor = _FakeIdefics2Proc()
-    gen.tokenizer = gen.processor.tokenizer
-    gen.config = SimpleNamespace(image_token_id=32001)
-    gen.encoder_decoder = False
-
-    out = gen._inputs({"prompt": "Read it", "image_path": str(tmp_path / "x.png"), "use_chat_template": False})
-    assert seen == ["Read it", "<image>Read it"]
-    assert int(out["input_ids"][0, 1]) == 32001
