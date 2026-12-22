@@ -46,7 +46,23 @@ if(TARGET trtmc_byok_tvm_ffi)
       ${TRTMC_JOY_ECHO_TORCH_HEADERS} ${TRTMC_JOY_ECHO_CUTLASS_HEADERS})
     target_compile_options(trtmc_model_joy_echo PRIVATE
       "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
-    target_link_libraries(trtmc_model_joy_echo PRIVATE CUDA::cublas)
+    # Resolve cuBLAS and cuBLASLt from the same directory. A transitive
+    # cuBLASLt lookup can use the toolkit even when cuBLAS uses the wheel.
+    target_link_libraries(trtmc_model_joy_echo PRIVATE
+      "-Wl,--no-as-needed" CUDA::cublas CUDA::cublasLt "-Wl,--as-needed")
+    # Use the FP32 cuBLAS implementation used by the publisher's PyTorch
+    # environment. Toolkit cuBLAS can choose different accumulation algorithms.
+    execute_process(
+      COMMAND "${Python3_EXECUTABLE}" -c
+        "from importlib.metadata import distribution; print(distribution('nvidia-cublas').locate_file('nvidia/cu13/lib'))"
+      OUTPUT_VARIABLE _joy_cublas_root OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET
+    )
+    if(EXISTS "${_joy_cublas_root}/libcublas.so.13")
+      set_property(TARGET trtmc_model_joy_echo APPEND PROPERTY BUILD_RPATH "${_joy_cublas_root}")
+    endif()
+    set_property(TARGET trtmc_model_joy_echo APPEND PROPERTY
+      INSTALL_RPATH "\$ORIGIN/../../nvidia/cu13/lib")
+    target_link_options(trtmc_model_joy_echo PRIVATE "LINKER:--disable-new-dtags")
   elseif(TRTMC_REQUIRE_NATIVE_PLUGINS)
     message(FATAL_ERROR "Joy Echo requires the PyTorch CUDA headers and nvidia-cutlass==4.2.0.0")
   endif()

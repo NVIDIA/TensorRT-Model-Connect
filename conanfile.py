@@ -16,10 +16,13 @@ from conan.tools.cmake import CMake, CMakeToolchain, cmake_layout
 from conan.tools.files import copy
 
 
-def _set_runpath(path: Path, runpath: str) -> None:
+def _set_runpath(path: Path, runpath: str, *, prefer_packaged: bool = False) -> None:
+    tool = ["patchelf"]
+    if prefer_packaged:
+        tool.append("--force-rpath")
     try:
         subprocess.run(
-            ["patchelf", "--set-rpath", runpath, str(path)],
+            [*tool, "--set-rpath", runpath, str(path)],
             check=True,
             capture_output=True,
             text=True,
@@ -243,6 +246,11 @@ class TensorRTModelConnectConan(ConanFile):
         ):
             runpaths = ["$ORIGIN", "$ORIGIN/../../tensorrt_libs", "/usr/local/cuda/lib64"]
             dependencies = _needed_libraries(library)
+            uses_cublas = "libcublas.so.13" in dependencies
+            if uses_cublas:
+                # Match the Python CUDA dependency even when CUDA's toolkit
+                # directory is on LD_LIBRARY_PATH.
+                runpaths.insert(1, "$ORIGIN/../../nvidia/cu13/lib")
             if any(dependency.startswith(("libtorch", "libc10")) for dependency in dependencies):
                 runpaths.append("$ORIGIN/../../torch/lib")
             if any(dependency.startswith("libtvm_ffi.so") for dependency in dependencies):
@@ -250,4 +258,5 @@ class TensorRTModelConnectConan(ConanFile):
             _set_runpath(
                 library,
                 ":".join(runpaths),
+                prefer_packaged=uses_cublas,
             )

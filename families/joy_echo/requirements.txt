@@ -2,3 +2,4 @@ accelerate>=1.10,<2
 diffusers==0.39.0
 safetensors>=0.6
 transformers==5.2.0
+nvidia-cublas==13.1.1.3

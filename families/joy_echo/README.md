@@ -61,6 +61,10 @@ separate Python environment with CUDA-enabled PyTorch. Set
 `TRTMC_JOY_ECHO_REFERENCE_PYTHON` to that environment's Python executable.
 The publisher environment uses Transformers 4.57.6. The SDK uses Transformers 5.2.0.
 Run `python -m pytest families/joy_echo/tests/test_e2e.py --e2e-model joy_echo`.
+Install the family requirements in the wheel environment to supply the cuBLAS
+version used by the published FP32 reference. The native library prefers that
+cuBLAS build over the CUDA toolkit copy because their GEMM accumulation orders
+can differ.
 The reference changes only the random-number
 provider to replay the documented stream, checking every draw's shape and
 dtype. Video gates require maximum error 0.002, mean absolute error 0.001 and
