@@ -28,8 +28,9 @@ shifted independently by 12 for video and 3 for audio.
 
 The family loads engines in phases. Text blocks are consumed once and released;
 each sampling step loads and releases one denoiser block at a time to bound
-live weights and execution workspace. Video and audio decoders load afterward.
-It returns one completed synchronized clip per request.
+live weights and execution workspace. The video decoder keeps one engine live
+at a time and reuses it across the spatial tiles of a temporal chunk. The audio
+decoder runs afterward. Each request returns one synchronized clip.
 Keyframes, references, batching, quantization and larger profiles are outside
 this bring-up.
 
