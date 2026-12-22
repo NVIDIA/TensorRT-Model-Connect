@@ -630,8 +630,6 @@ def _stage_hf_dependencies(manifest_path: Path) -> list[dict[str, Any]]:
                     if key not in seen:
                         seen.add(key)
                         staged.append(dict(entry))
-    from huggingface_hub import snapshot_download
-
     offline = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes")
     for item in deps:
         if not isinstance(item, Mapping) or not isinstance(item.get("repo_id"), str) or not item["repo_id"].strip():
@@ -656,7 +654,7 @@ def _stage_hf_dependencies(manifest_path: Path) -> list[dict[str, Any]]:
             continue
         seen.add(key)
         try:
-            snapshot = Path(snapshot_download(repo_id=repo_id, revision=requested_rev, local_files_only=offline))
+            snapshot = Path(_resolve_model(repo_id, requested_rev)).resolve()
         except Exception as error:
             if offline:
                 continue

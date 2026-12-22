@@ -945,8 +945,6 @@ def test_build_stages_the_manifest_external_files_beside_the_checkpoint(tmp_path
 
 
 def test_build_stages_manifest_hf_dependencies_into_env_records(tmp_path, monkeypatch):
-    import sys
-    from types import SimpleNamespace
     from trtmc_benchmark import builder
     from trtmc_benchmark.types import BenchmarkError
 
@@ -957,13 +955,13 @@ def test_build_stages_manifest_hf_dependencies_into_env_records(tmp_path, monkey
     snap_a.mkdir(parents=True)
     snap_b.mkdir(parents=True)
 
-    calls: list[tuple[str, str | None, bool]] = []
+    calls: list[tuple[str, str | None]] = []
 
-    def fake_snapshot_download(*, repo_id: str, revision: str | None = None, local_files_only: bool = False):
-        calls.append((repo_id, revision, local_files_only))
-        return str(snap_a if repo_id == "org/dep-a" else snap_b)
+    def fake_resolve(repo_id: str, revision: str | None = None):
+        calls.append((repo_id, revision))
+        return snap_a if repo_id == "org/dep-a" else snap_b
 
-    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=fake_snapshot_download))
+    monkeypatch.setattr(builder, "_resolve_model", fake_resolve)
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
 
     manifest = tmp_path / "model.json"
@@ -975,10 +973,10 @@ def test_build_stages_manifest_hf_dependencies_into_env_records(tmp_path, monkey
         ]
     }))
     records = builder._stage_hf_dependencies(manifest)
-    assert calls == [("org/dep-a", rev_a, False), ("org/dep-b", None, False)]
+    assert calls == [("org/dep-a", rev_a), ("org/dep-b", None)]
     assert records == [
-        {"repo_id": "org/dep-a", "requested_revision": rev_a, "resolved_revision": rev_a, "path": str(snap_a)},
-        {"repo_id": "org/dep-b", "requested_revision": None, "resolved_revision": rev_b, "path": str(snap_b)},
+        {"repo_id": "org/dep-a", "requested_revision": rev_a, "resolved_revision": rev_a, "path": str(snap_a.resolve())},
+        {"repo_id": "org/dep-b", "requested_revision": None, "resolved_revision": rev_b, "path": str(snap_b.resolve())},
     ]
 
     plain = tmp_path / "plain.json"
@@ -992,10 +990,10 @@ def test_build_stages_manifest_hf_dependencies_into_env_records(tmp_path, monkey
     assert exc.value.stage == "build" and exc.value.code == "invalid_manifest"
 
     # Offline mode skips uncached optional deps rather than aborting pre-build.
-    def fail_download(*, repo_id: str, revision: str | None = None, local_files_only: bool = False):
+    def fail_resolve(repo_id: str, revision: str | None = None):
         raise FileNotFoundError(f"missing {repo_id}")
 
-    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=fail_download))
+    monkeypatch.setattr(builder, "_resolve_model", fail_resolve)
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     assert builder._stage_hf_dependencies(manifest) == []
 
