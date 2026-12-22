@@ -307,7 +307,7 @@ class TextGeneration:
             proc_template = getattr(self.processor, "chat_template", None)
             tok_template = getattr(self.tokenizer, "chat_template", None)
             has_template = proc_template is not None or tok_template is not None
-            if has_template and hasattr(self.processor, "apply_chat_template"):
+            if request.get("use_chat_template") is not False and has_template and hasattr(self.processor, "apply_chat_template"):
                 template_kwargs: dict[str, Any] = {
                     "add_generation_prompt": True,
                     "tokenize": True,

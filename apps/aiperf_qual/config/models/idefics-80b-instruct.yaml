@@ -4,6 +4,7 @@
 absolute:
   - name: ocrbench
     request:
+      max_new_tokens: 16
       do_sample: false
       temperature: null
       top_k: null

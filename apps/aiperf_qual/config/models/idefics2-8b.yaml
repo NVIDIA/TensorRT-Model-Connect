@@ -3,6 +3,8 @@
 
 absolute:
   - name: ocrbench
+    letterbox: {image: [378, 378]}
     request:
+      temperature: 1.0
       use_chat_template: false
       enable_thinking: null

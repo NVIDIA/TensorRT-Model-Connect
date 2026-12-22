@@ -4,5 +4,6 @@
 absolute:
   - name: ocrbench
     request:
+      temperature: 1.0
       use_chat_template: false
       enable_thinking: null

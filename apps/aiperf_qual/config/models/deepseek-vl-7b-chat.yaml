@@ -4,6 +4,7 @@
 absolute:
   - name: ocrbench
     request:
+      max_new_tokens: 32
       top_k: null
       top_p: null
       use_chat_template: null

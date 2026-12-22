@@ -3,6 +3,8 @@
 
 absolute:
   - name: ocrbench
+    letterbox: {image: [224, 224]}
     request:
+      max_new_tokens: 8
       temperature: 1.0
       enable_thinking: true
