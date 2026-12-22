@@ -20,6 +20,8 @@ namespace trtmc::pika_h3_flex {
 cudaStream_t execution_stream() {
     throw std::runtime_error("Pika H3 Flex transformer math requires the TVM-FFI bridge");
 }
+
+void release_transformer_cache() {}
 #endif
 
 void initialize_math() {

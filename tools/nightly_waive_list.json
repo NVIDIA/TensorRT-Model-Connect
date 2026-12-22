@@ -1,11 +1,4 @@
 {
   "schema_version": 1,
-  "waives": [
-    {
-      "family": "pika_h3_flex",
-      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/4040",
-      "reason": "pika-h3-flex-text-to-audio-video hits TRT execution context OOM (929 MB) during video decoder loading in nightly CI (#4040).",
-      "testcase": "pika-h3-flex-text-to-audio-video"
-    }
-  ]
+  "waives": []
 }

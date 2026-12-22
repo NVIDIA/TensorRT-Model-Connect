@@ -8,13 +8,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from functools import cache
 from pathlib import Path
 
 import pytest
 
-from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import evidence_enabled, evidence_stage, record_evidence
 
 FAMILY = "pika_h3_flex"
@@ -135,24 +135,84 @@ def _runtime() -> tuple[Path, Path]:
     return (binary, runtime_root)
 
 
-def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
-    build(
-        BuildRequest(
-            model_dir=model_dir,
-            output_path=bundle,
-            family=FAMILY,
-            task=manifest["task"],
-            precision=manifest["precision"],
-            max_sequence_length=manifest.get("max_sequence_length"),
-            image_height=manifest.get("image_height"),
-            image_width=manifest.get("image_width"),
-            video_num_frames=manifest.get("video_num_frames"),
-            max_batch_size=int(manifest.get("max_batch_size", 1)),
-            tensor_parallel_size=int(manifest["tensor_parallel_size"]),
-            quantization=manifest.get("quantization"),
-            fp32_layers=tuple((int(layer) for layer in manifest.get("fp32_layers", ()))),
-        )
+def _build(model_dir: Path, bundle: Path, manifest: dict, timeout: int) -> None:
+    command = [
+        sys.executable,
+        "-m",
+        "tensorrt_model_connect",
+        "build",
+        str(model_dir),
+        "--family",
+        FAMILY,
+        "--task",
+        manifest["task"],
+        "--precision",
+        manifest["precision"],
+        "--tensor-parallel-size",
+        str(manifest["tensor_parallel_size"]),
+    ]
+    for option in (
+        "max_sequence_length",
+        "image_height",
+        "image_width",
+        "video_num_frames",
+        "max_batch_size",
+        "quantization",
+    ):
+        if (value := manifest.get(option)) is not None:
+            command.extend(("--" + option.replace("_", "-"), str(value)))
+    for layer in manifest.get("fp32_layers", ()):
+        command.extend(("--fp32-layer", str(layer)))
+    # The child releases its CUDA allocations on exit. The parent can clean up
+    # the bundle writer's sibling files even when a timeout kills the child.
+    with tempfile.TemporaryDirectory(prefix=".pika-build-", dir=bundle.parent) as scratch:
+        staged_bundle = Path(scratch) / bundle.name
+        command.extend(("--output", str(staged_bundle)))
+        record_evidence("build_process", {"argv": command})
+        subprocess.run(command, check=True, timeout=timeout)
+        staged_bundle.replace(bundle)
+
+
+@pytest.mark.parametrize(
+    ("mode", "error"),
+    [
+        ("success", None),
+        ("failure", subprocess.CalledProcessError),
+        ("timeout", subprocess.TimeoutExpired),
+    ],
+)
+def test_build_scratch_cleanup(mode, error, tmp_path, monkeypatch, capfd):
+    fake_cli = tmp_path / "builder" / "tensorrt_model_connect"
+    fake_cli.mkdir(parents=True)
+    (fake_cli / "__init__.py").touch()
+    (fake_cli / "__main__.py").write_text(
+        "import os, pathlib, sys, time\n"
+        "bundle = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])\n"
+        "scratch = bundle.parent / 'writer-scratch'\n"
+        "scratch.mkdir()\n"
+        "(scratch / 'engine.plan').write_text('temporary engine')\n"
+        "bundle.write_text('new bundle')\n"
+        "print('build diagnostic', file=sys.stderr, flush=True)\n"
+        "mode = os.environ['PIKA_TEST_BUILD_MODE']\n"
+        "if mode == 'timeout': time.sleep(60)\n"
+        "sys.exit(2 if mode == 'failure' else 0)\n",
+        encoding="utf-8",
     )
+    monkeypatch.setenv("PYTHONPATH", str(fake_cli.parent))
+    monkeypatch.setenv("PIKA_TEST_BUILD_MODE", mode)
+    _, manifest, _ = CASES["pika-h3-flex-text-to-audio-video"]
+    bundle = tmp_path / manifest["bundle"]
+    bundle.write_text("existing bundle", encoding="utf-8")
+    if error is None:
+        _build(tmp_path, bundle, manifest, timeout=10)
+    else:
+        with pytest.raises(error):
+            _build(tmp_path, bundle, manifest, timeout=2 if mode == "timeout" else 10)
+    assert bundle.read_text(encoding="utf-8") == (
+        "new bundle" if error is None else "existing bundle"
+    )
+    assert set(tmp_path.iterdir()) == {fake_cli.parent, bundle}
+    assert "build diagnostic" in capfd.readouterr().err
 
 
 def test_native_tokenizer(case_name):
@@ -264,8 +324,6 @@ def _run_reference(python, directory, input_path, output_dir, timeout, environme
 
 @pytest.mark.parametrize("mode", ["success", "failure", "timeout"])
 def test_reference_offload_cleanup(mode, tmp_path, monkeypatch):
-    import sys
-
     script_dir = tmp_path / "script"
     script_dir.mkdir()
     monkeypatch.setattr(sys.modules[__name__], "TEST_ROOT", script_dir)
@@ -323,11 +381,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
             if any(word in key for word in ("error", "cosine", "atol", "rtol", "snr", "rmse"))
         },
     )
-    import gc
     import numpy as np
-    import torch
 
-    _, manifest, case = CASES[case_name]
     with evidence_stage("checkpoint"):
         directory, checkpoint_revision = _model_dir(manifest)
     record_evidence(
@@ -367,10 +422,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
         print(oracle.stdout, end="", flush=True)
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
-        _build(directory, bundle, manifest)
+        _build(directory, bundle, manifest, case["runtime_timeout_s"])
     record_evidence("bundle", {"path": str(bundle), "manifest": manifest})
-    gc.collect()
-    torch.cuda.empty_cache()
     requests = [
         dict(
             prompt=prompt,
