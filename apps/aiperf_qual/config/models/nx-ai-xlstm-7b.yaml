@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Override xLSTM's strict kernel dataclass fields to native PyTorch kernels (matching families/xlstm/tests/test_e2e.py).
+reference:
+  adapter: families/xlstm/reference/adapter.py
+  mode: eager

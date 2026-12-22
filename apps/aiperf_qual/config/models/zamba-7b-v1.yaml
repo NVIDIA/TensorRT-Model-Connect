@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Run Zamba with use_mamba_kernels=False (no external mamba-ssm wheel required), matching families/zamba/tests/test_e2e.py.
+reference:
+  adapter: families/zamba/reference/adapter.py
+  requirements: families/zamba/requirements.txt
