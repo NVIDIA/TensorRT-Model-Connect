@@ -1,13 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build strongly typed FP32 Lumina 2 component engines."""
+"""Build strongly typed BF16 or FP32 Lumina 2 component engines."""
 
 from .checkpoint import ComponentWeights, build_dimensions, validate_configuration
 from .tokenizer_asset import validate_tokenizer
 
 
-def _write_plan(writer, name, verbose, define):
+PRECISIONS = ("bf16", "fp32")
+
+
+def _write_plan(writer, name, verbose, precision, define):
     import tensorrt as trt
 
     from .graph import Graph
@@ -15,7 +18,7 @@ def _write_plan(writer, name, verbose, define):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
-    graph = Graph(network)
+    graph = Graph(network, precision)
     define(graph)
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
@@ -29,8 +32,9 @@ def _write_plan(writer, name, verbose, define):
 
 
 def build(request, writer):
-    if (request.task, request.backend, request.precision) != ("text_to_image", "trt", "fp32"):
-        raise ValueError("Lumina 2 requires task=text_to_image, backend=trt, precision=fp32")
+    precision = request.precision.lower()
+    if (request.task, request.backend) != ("text_to_image", "trt") or precision not in PRECISIONS:
+        raise ValueError("Lumina 2 requires task=text_to_image, backend=trt, precision=bf16 or fp32")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("Lumina 2 supports one image per request and one GPU")
     if (
@@ -63,12 +67,12 @@ def build(request, writer):
     writer.set_header(family="lumina2", task=request.task, backend=request.backend)
     writer.add_bytes("tokenizer.json", tokenizer)
     writer.add_json("runtime.json", {"height": height, "width": width, "text_length": length})
-    _write_plan(writer, "text_encoder", request.verbose, lambda g: build_encoder(g, encoder, length))
+    _write_plan(writer, "text_encoder", request.verbose, precision, lambda g: build_encoder(g, encoder, length))
     _write_plan(
-        writer, "transformer", request.verbose,
+        writer, "transformer", request.verbose, precision,
         lambda g: build_denoiser(g, denoiser, height // 8, width // 8, length),
     )
     _write_plan(
-        writer, "vae_decoder", request.verbose,
+        writer, "vae_decoder", request.verbose, precision,
         lambda g: build_decoder(g, decoder, height // 8, width // 8),
     )

@@ -57,7 +57,7 @@ def _attention(g, weights, x, cos, sin, mask, name):
     q = g.mul(q, g.scalar(_HEAD ** -0.5 / 50.0, q))
     logits = g.net.add_matrix_multiply(q, trt.MatrixOperation.NONE, k, trt.MatrixOperation.TRANSPOSE).get_output(0)
     logits = g.mul(g.scalar(50.0, logits), g.act(logits, trt.ActivationType.TANH))
-    softmax = g.net.add_softmax(g.add(logits, mask))
+    softmax = g.net.add_softmax(g.add(logits, g.cast(mask, logits.dtype)))
     softmax.axes = 1 << 3
     out = g.net.add_matrix_multiply(softmax.get_output(0), trt.MatrixOperation.NONE,
                                     v, trt.MatrixOperation.NONE).get_output(0)
@@ -69,7 +69,7 @@ def build_encoder(g, weights, length):
     import tensorrt as trt
 
     ids = g.net.add_input("input_ids", trt.int32, (1, length))
-    embedding = g.constant(weights["embed_tokens.weight"])
+    embedding = g.constant(weights["embed_tokens.weight"], g.dtype)
     x = g.net.add_gather(embedding, ids, 0).get_output(0)
     x = g.mul(x, g.scalar(np.sqrt(_WIDTH), x))
     cos, sin = (g.constant(value) for value in gemma_rope(length))
