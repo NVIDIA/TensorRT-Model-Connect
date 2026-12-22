@@ -18,7 +18,11 @@ def test_paddleocr_checkpoint_has_one_owner():
     assert support.tasks == ("images_text_to_text",)
     assert support.default_task == "images_text_to_text"
     assert support.default_precision == "fp16"
-    assert [variant.precision for variant in support.variants] == ["fp16", "fp32"]
+    assert [(variant.precision, variant.quantization) for variant in support.variants] == [
+        ("fp16", None),
+        ("fp32", None),
+        ("fp16", "fp8"),
+    ]
 
 
 def test_standalone_vision_checkpoint_is_not_claimed():
