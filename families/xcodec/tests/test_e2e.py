@@ -19,15 +19,21 @@ from tools.e2e_evidence import evidence_stage, record_evidence
 from families.xcodec.profile import CODEBOOKS, HOP, MAX_SAMPLES, SAMPLE_RATE
 
 ROOT = Path(__file__).parent
-MANIFEST = json.loads((ROOT / "manifests/xcodec-hubert-general.json").read_text(encoding="utf-8"))
+# One manifest per precision; they share the checkpoint and its pinned revision.
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((ROOT / "manifests").glob("*.json"))
+]
+MANIFEST = next(item for item in MANIFESTS if item["precision"] == "fp32")
 CASE = MANIFEST["testcases"][0]
+CASES = {case["name"]: (item, case) for item in MANIFESTS for case in item["testcases"]}
 
 
 def _tokens(values):
     return {x.strip() for raw in values for x in raw.split(",") if x.strip()}
 
 
-def _selected(request):
+def _selected(request, manifest, case_name):
     model = _tokens(request.config.getoption("--e2e-model"))
     model_file = request.config.getoption("--e2e-models-file")
     if model_file:
@@ -37,9 +43,9 @@ def _selected(request):
             if line.strip() and not line.lstrip().startswith("#")
         )
     case = _tokens(request.config.getoption("--e2e-testcase"))
-    owns_model = bool(model & {MANIFEST["family"], MANIFEST["name"], CASE["name"]})
-    owns_case = CASE["name"] in case
-    if owns_model and case and not owns_case:
+    owns_model = bool(model & {manifest["family"], manifest["name"], case_name})
+    owns_case = case_name in case
+    if owns_model and case and not owns_case and not case & set(CASES):
         pytest.fail(f"No X-Codec E2E testcase matches {sorted(case)}")
     if owns_case and model and not owns_model:
         pytest.fail(f"No X-Codec E2E model matches {sorted(model)}")
@@ -133,11 +139,10 @@ def read_native(path):
     return waveform
 
 
-def reference(root, inputs, device):
+def reference_model(root, device):
     import torch
-    from transformers import AutoFeatureExtractor, HubertConfig, XcodecConfig, XcodecModel
+    from transformers import HubertConfig, XcodecConfig, XcodecModel
 
-    assert CASE["reference_precision"] == "fp32"
     config_values = json.loads((root / "config.json").read_text(encoding="utf-8"))
     # Transformers 5.2 follows _name_or_path before reading the embedded
     # HuBERT fields. Instantiate the embedded config explicitly for offline CI.
@@ -153,7 +158,15 @@ def reference(root, inputs, device):
         output_loading_info=True,
     )
     assert not info["missing_keys"] and not info["mismatched_keys"] and not info["error_msgs"]
-    model = model.to(device).eval()
+    return model.to(device).eval()
+
+
+def reference(root, inputs, device):
+    import torch
+    from transformers import AutoFeatureExtractor
+
+    assert CASE["reference_precision"] == "fp32"
+    model = reference_model(root, device)
     processor = AutoFeatureExtractor.from_pretrained(root, local_files_only=True)
     results = []
     with torch.inference_mode():
@@ -172,6 +185,19 @@ def reference(root, inputs, device):
             assert waveform.shape == values.shape and np.isfinite(waveform).all()
             results.append((codes, waveform))
     return results
+
+
+def reference_decode(root, items, device):
+    """Transformers FP32 waveforms of the native codes."""
+    import torch
+
+    model = reference_model(root, device)
+    waveforms = []
+    with torch.inference_mode():
+        for codes, samples in items:
+            tokens = torch.as_tensor(codes, dtype=torch.long, device=device)[None]
+            waveforms.append(model.decode(tokens).audio_values[0, 0, :samples].cpu().numpy())
+    return waveforms
 
 
 def run_cli(binary, runtime, operation, bundle, source, destination, *, check=True):
@@ -202,12 +228,22 @@ def _check(name, label, actual, operator, expected):
     }
 
 
-@pytest.mark.parametrize("case_name", [CASE["name"]])
+@pytest.mark.parametrize("case_name", sorted(CASES))
 def test_checkpoint_e2e(request, tmp_path, case_name, monkeypatch):
-    if not _selected(request):
+    manifest, case = CASES[case_name]
+    if not _selected(request, manifest, case_name):
         pytest.skip("select X-Codec explicitly")
-    assert case_name == CASE["name"]
-    assert (CASE["codebooks"], CASE["hop_length"], CASE["sample_rate"]) == (
+    assert (manifest["hf_id"], manifest["hf_revision"]) == (
+        MANIFEST["hf_id"],
+        MANIFEST["hf_revision"],
+    )
+    # fp16 plans round differently from the FP32 reference, so near ties in the quantizer can
+    # pick other codes; such a case bounds the code agreement and checks the decoder against
+    # the reference decoding of the native codes. Measured on B200 and B300 with TensorRT 11.5:
+    # speech code match 0.88 (first codebook 0.97), synthetic chirp 0.69 (first codebook 0.94),
+    # waveform error against the reference decoding of the native codes at most 0.001.
+    tolerant = "min_code_match" in case
+    assert (case["codebooks"], case["hop_length"], case["sample_rate"]) == (
         CODEBOOKS,
         HOP,
         SAMPLE_RATE,
@@ -239,38 +275,58 @@ def test_checkpoint_e2e(request, tmp_path, case_name, monkeypatch):
     record_evidence(
         "thresholds",
         {
-            "code_mismatches": 0,
-            "waveform_atol": CASE["waveform_atol"],
-            "waveform_rtol": CASE["waveform_rtol"],
+            **(
+                {key: case[key] for key in ("min_code_match", "min_first_codebook_match")}
+                if tolerant
+                else {"code_mismatches": 0}
+            ),
+            "waveform_atol": case["waveform_atol"],
+            "waveform_rtol": case["waveform_rtol"],
         },
     )
 
     with evidence_stage("reference"):
         expected = reference(root, sources.values(), "cpu")
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(
             BuildRequest(
                 root,
                 bundle,
-                MANIFEST["family"],
-                MANIFEST["task"],
-                MANIFEST["precision"],
-                tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+                manifest["family"],
+                manifest["task"],
+                manifest["precision"],
+                tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
 
-    views, native, references = [], {}, {}
-    for index, ((label, source), (expected_codes, expected_pcm)) in enumerate(
-        zip(sources.items(), expected, strict=True)
-    ):
+    runs = []
+    for index, source in enumerate(sources.values()):
         encoded = tmp_path / f"codes-{index}.json"
         decoded = tmp_path / f"native-{index}.wav"
-        reference_wav = tmp_path / f"reference-{index}.wav"
         with evidence_stage("native"):
             run_cli(binary, runtime, "encode-audio", bundle, source, encoded)
             run_cli(binary, runtime, "decode-audio", bundle, encoded, decoded)
-        payload = json.loads(encoded.read_text(encoding="utf-8"))
+        runs.append((encoded, decoded, json.loads(encoded.read_text(encoding="utf-8"))))
+    if tolerant:
+        with evidence_stage("reference"):
+            decodings = reference_decode(
+                root,
+                [
+                    (np.asarray(payload["codes"]).reshape(codes.shape), pcm.size)
+                    for (_, _, payload), (codes, pcm) in zip(runs, expected, strict=True)
+                ],
+                "cpu",
+            )
+    else:
+        decodings = [pcm for _, pcm in expected]
+
+    views, native, references = [], {}, {}
+    for index, ((label, source), (expected_codes, expected_pcm), run, wanted_pcm) in enumerate(
+        zip(sources.items(), expected, runs, decodings, strict=True)
+    ):
+        encoded, decoded, payload = run
+        reference_wav = tmp_path / f"reference-{index}.wav"
         assert payload["codebooks"] == CODEBOOKS and payload["sample_rate"] == SAMPLE_RATE
         assert payload["channels"] == 1 and payload["audio_frames"] == expected_pcm.size
         assert payload["frames"] == expected_codes.shape[-1]
@@ -286,20 +342,47 @@ def test_checkpoint_e2e(request, tmp_path, case_name, monkeypatch):
         ):
             views.append({"title": f"{label} — {role}", "audio": path})
 
-        # Across these three inputs on B300A / TensorRT 11.4, all 2,848 codes
+        # FP32: across these three inputs on B300A / TensorRT 11.4, all 2,848 codes
         # matched and the maximum waveform error was below 0.003 of its bound.
         # Applying an extra tanh or a one-sample delay to reference PCM
         # exceeded the same bound by at least 3.7x or 50x, respectively.
-        errors = np.abs(native_pcm - expected_pcm)
-        limit = CASE["waveform_atol"] + CASE["waveform_rtol"] * np.abs(expected_pcm)
+        errors = np.abs(native_pcm - wanted_pcm)
+        limit = case["waveform_atol"] + case["waveform_rtol"] * np.abs(wanted_pcm)
+        if tolerant:
+            match = float(np.mean(native_codes == expected_codes))
+            first = float(np.mean(native_codes[0] == expected_codes[0]))
+            print(
+                f"{case_name} {label}: code match {match:.4f}, first codebook {first:.4f}, "
+                f"waveform max abs error {np.max(errors):.3g}"
+            )
+            code_checks = [
+                _check(
+                    "code_mismatch_share",
+                    "Share of differing codes",
+                    1 - match,
+                    "<=",
+                    1 - case["min_code_match"],
+                ),
+                _check(
+                    "first_codebook_mismatch_share",
+                    "Share of differing first-codebook codes",
+                    1 - first,
+                    "<=",
+                    1 - case["min_first_codebook_match"],
+                ),
+            ]
+        else:
+            code_checks = [
+                _check(
+                    "code_mismatches",
+                    "Codebook index mismatches",
+                    int(np.count_nonzero(native_codes != expected_codes)),
+                    "==",
+                    0,
+                )
+            ]
         checks = [
-            _check(
-                "code_mismatches",
-                "Codebook index mismatches",
-                int(np.count_nonzero(native_codes != expected_codes)),
-                "==",
-                0,
-            ),
+            *code_checks,
             _check(
                 "waveform_error_ratio",
                 "Maximum error / allowed error",

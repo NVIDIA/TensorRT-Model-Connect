@@ -62,7 +62,7 @@ def test_decoder_weight_errors_precede_both_serializations(monkeypatch):
         def build_serialized_network(self, network, config):
             pytest.fail("serialization started before both networks were validated")
 
-    def prepare(builder, weights, mode):
+    def prepare(builder, weights, mode, precision="fp32"):
         validated.append(mode)
         if mode == "decode":
             raise ValueError("checkpoint is missing fc2.weight")

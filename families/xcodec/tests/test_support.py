@@ -18,4 +18,4 @@ def test_xcodec_checkpoint_resolves_audio_codec_defaults(config):
     assert family == "xcodec"
     assert support.tasks == ("audio_codec",)
     assert support.default_task == "audio_codec"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"

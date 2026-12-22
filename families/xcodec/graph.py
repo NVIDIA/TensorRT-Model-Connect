@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Strongly typed FP32 TensorRT graphs for X-Codec HuBERT General."""
+"""Strongly typed FP32 or FP16 TensorRT graphs for X-Codec HuBERT General."""
 
 import numpy as np
 import tensorrt as trt
@@ -27,22 +27,46 @@ _JOINT = ACOUSTIC_SIZE + HIDDEN_SIZE
 
 
 class Graph:
-    def __init__(self, network, weights):
+    """X-Codec encode or decode network.
+
+    ``precision`` sets the type of the acoustic and semantic convolutions, the HuBERT
+    feature extractor and transformer and the activations between them (``fp32`` or
+    ``fp16``). Normalization statistics, the HuBERT hidden-state average, the ``fc`` and
+    ``fc2`` projections, the residual vector quantizer and the engine input and output
+    stay float32 in both precisions.
+    """
+
+    def __init__(self, network, weights, precision="fp32"):
         self.network = network
         self.weights = weights
         self.storage = []
+        self.work = trt.float16 if precision == "fp16" else trt.float32
+
+    def cast(self, x, dtype):
+        if x.dtype == dtype:
+            return x
+        return self.network.add_cast(x, dtype).get_output(0)
+
+    def typed(self, values, like):
+        """``values`` as a NumPy array in the type of the tensor ``like``."""
+        dtype = np.float16 if like.dtype == trt.float16 else np.float32
+        array = np.asarray(values, dtype=dtype)
+        if not np.isfinite(array).all():
+            raise ValueError(f"X-Codec constant overflows {np.dtype(dtype).name}")
+        return array
 
     def weight(self, name, shape):
         return read_tensor(self.weights, name, shape)
 
-    def constant(self, values, dtype=np.float32):
+    def constant(self, values, dtype=None):
+        """A constant of ``values`` in ``dtype`` (default: the type of ``values``)."""
         array = np.ascontiguousarray(values, dtype=dtype)
         self.storage.append(array)
         return self.network.add_constant(array.shape, array).get_output(0)
 
     def binary(self, left, right, op):
         if isinstance(right, (int, float)):
-            right = self.constant(np.full((1,) * len(left.shape), right, dtype=np.float32))
+            right = self.constant(self.typed(np.full((1,) * len(left.shape), right), left))
         return self.network.add_elementwise(left, right, op).get_output(0)
 
     def unary(self, x, op):
@@ -116,6 +140,9 @@ class Graph:
                 self.weight(g_name, scale_shape), self.weight(v_name, shape), norm_axis
             )
         bias_values = self.weight(name + ".bias", (out_channels,)) if bias else None
+        weight = self.typed(weight, x)
+        if bias_values is not None:
+            bias_values = self.typed(bias_values, x)
         self.storage.append(weight)
         if bias_values is not None:
             self.storage.append(bias_values)
@@ -136,13 +163,16 @@ class Graph:
         return layer.get_output(0)
 
     def linear(self, x, name, width):
-        weight = self.constant(self.weight(name + ".weight", (width, x.shape[1])))
-        bias = self.constant(self.weight(name + ".bias", (width,))[None])
+        weight = self.constant(self.typed(self.weight(name + ".weight", (width, x.shape[1])), x))
+        bias = self.constant(self.typed(self.weight(name + ".bias", (width,))[None], x))
         return self.binary(self.matmul(x, weight, transpose=True), bias, _OP.SUM)
 
     def norm(self, x, name, *, group=False):
         # GroupNorm normalizes across the whole clip per channel. The other
-        # norms normalize one frame at a time. Both keep FP32 centered moments.
+        # norms normalize one frame at a time. Both keep FP32 centered moments;
+        # the result is in the type of x.
+        work = x.dtype
+        x = self.cast(x, trt.float32)
         axis = 2 if group else 1
         scale_shape = (1, x.shape[1], 1, 1) if group else (1, x.shape[1])
         mean = self.reduce(x, trt.ReduceOperation.AVG, axis)
@@ -154,10 +184,12 @@ class Graph:
         y = self.binary(centered, std, _OP.DIV)
         weight = self.constant(self.weight(name + ".weight", (x.shape[1],)).reshape(scale_shape))
         bias = self.constant(self.weight(name + ".bias", (x.shape[1],)).reshape(scale_shape))
-        return self.binary(self.binary(y, weight, _OP.PROD), bias, _OP.SUM)
+        return self.cast(self.binary(self.binary(y, weight, _OP.PROD), bias, _OP.SUM), work)
 
     def snake(self, x, name):
-        alpha = self.constant(self.weight(name + ".alpha", (1, x.shape[1], 1))[..., None])
+        alpha = self.constant(
+            self.typed(self.weight(name + ".alpha", (1, x.shape[1], 1))[..., None], x)
+        )
         sine = self.unary(self.binary(x, alpha, _OP.PROD), trt.UnaryOperation.SIN)
         reciprocal = self.unary(self.binary(alpha, 1e-9, _OP.SUM), trt.UnaryOperation.RECIP)
         return self.binary(
@@ -240,7 +272,7 @@ class Graph:
 
     def hubert(self, x):
         prefix = "semantic_model"
-        padding = self.constant(np.zeros((1, 1, HOP // 2, 1), np.float32))
+        padding = self.constant(self.typed(np.zeros((1, 1, HOP // 2, 1)), x))
         x = self.cat([padding, x, padding], 2)
         for index, (kernel, stride) in enumerate(
             zip(FEATURE_KERNELS, FEATURE_STRIDES, strict=True)
@@ -279,7 +311,10 @@ class Graph:
             hidden_states.append(x)
         # The extractor averages the input to the transformer and all 12
         # transformer outputs, including its final layer.
-        stacked = self.cat([self.reshape(h, (1, -1, HIDDEN_SIZE)) for h in hidden_states], 0)
+        stacked = self.cat(
+            [self.reshape(self.cast(h, trt.float32), (1, -1, HIDDEN_SIZE)) for h in hidden_states],
+            0,
+        )
         return self.frames(
             self.reshape(self.reduce(stacked, trt.ReduceOperation.AVG, 0), (-1, HIDDEN_SIZE))
         )
@@ -315,7 +350,9 @@ class Graph:
         return self.constant(self.weight(name, (CODEBOOK_SIZE, _JOINT)))
 
     def encode(self, x):
-        x = self.cat([self.acoustic(x, decode=False), self.semantic(self.hubert(x))], 1)
+        source = self.cast(x, self.work)
+        semantic = self.cast(self.semantic(self.cast(self.hubert(source), self.work)), trt.float32)
+        x = self.cat([self.cast(self.acoustic(source, decode=False), trt.float32), semantic], 1)
         residual = self.linear(self.rows(x), "fc", _JOINT)
         codes = []
         for index in range(CODEBOOKS):
@@ -353,11 +390,11 @@ class Graph:
         quantized = vectors[0]
         for vector in vectors[1:]:
             quantized = self.binary(quantized, vector, _OP.SUM)
-        x = self.frames(self.linear(quantized, "fc2", ACOUSTIC_SIZE))
-        return self.reshape(self.acoustic(x, decode=True), (1, -1))
+        x = self.cast(self.frames(self.linear(quantized, "fc2", ACOUSTIC_SIZE)), self.work)
+        return self.reshape(self.cast(self.acoustic(x, decode=True), trt.float32), (1, -1))
 
 
-def _prepare_network(builder, weights, mode):
+def _prepare_network(builder, weights, mode, precision="fp32"):
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
@@ -365,7 +402,7 @@ def _prepare_network(builder, weights, mode):
     profile = builder.create_optimization_profile()
     max_frames = (MAX_SAMPLES + HOP - 1) // HOP
 
-    graph = Graph(network, weights)
+    graph = Graph(network, weights, precision)
     if mode == "encode":
         name = "input_values"
         source = network.add_input(name, trt.float32, (1, 1, -1, 1))
@@ -390,11 +427,13 @@ def _prepare_network(builder, weights, mode):
     return graph, config
 
 
-def compile_engines(weights, verbose):
+def compile_engines(weights, verbose, precision="fp32"):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     # Validate every required tensor in both networks before the first tactic build.
-    prepared = {mode: _prepare_network(builder, weights, mode) for mode in ("encode", "decode")}
+    prepared = {
+        mode: _prepare_network(builder, weights, mode, precision) for mode in ("encode", "decode")
+    }
     for mode, (graph, config) in prepared.items():
         plan = builder.build_serialized_network(graph.network, config)
         if plan is None:
