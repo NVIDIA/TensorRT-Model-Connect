@@ -75,3 +75,81 @@ calibration). It needs
 reference at the revision in `tests/reference-source.json` in
 `TRTMC_REFERENCE_SOURCE_DIR`, and the checkpoint (cached, or
 `TRTMC_STABLE_AUDIO_3_MODEL_DIR`). The checkpoint is gated on the Hub.
+
+## FP8 quantization study (not shipped)
+
+FP8 builds of the DiT were built and measured against the FP16 default with
+TensorRT 11.5.0.63 on B200 and B300. FP8 is not shipped: it is faster, but the
+audio moves much further from the official pipeline than the default build
+does. Builds accept only `quantization=none`.
+
+Recipe (no FP8 or NVFP4 checkpoint of Stable Audio 3 is published, so the DiT
+was self-quantized from the FP32 checkpoint):
+
+- Per-tensor FP8 e4m3 weights (`amax / 448`) and static per-tensor input
+  scales. The scales came from forward pre-hooks (`max(abs(input)) / 448`, the
+  ModelOpt `max` statistic) on the official FP16 pipeline over 32 calibration
+  prompts (music and sound effects, 10 to 120 s, all 8 sampler steps). Graph:
+  input -> Quantize -> Dequantize (FP16) -> MatMul, FP8 weight -> Dequantize
+  (FP16) -> MatMul, bias in FP16.
+- Candidates, per DiT block: `self_attn.to_qkv`, `self_attn.to_out`,
+  `cross_attn.to_q`, `cross_attn.to_kv`, `cross_attn.to_out`, `ff.ff.0.proj`
+  (gate and value) and `ff.ff.2` (down). The input of `ff.ff.2` is heavy-tailed
+  (calibrated amax 86 to 1092, median 243; the other inputs 6 to 41). The
+  conditioner, the decoder, the DiT embedders and `project_in` / `project_out`
+  stay as in the default build. All subsets built on TensorRT 11.5, including
+  the attention output projections (the differential attention puts a
+  subtraction between the attention and the Quantize).
+- In the study, the DiT linear layers that stay unquantized ran as FP16 GEMMs
+  instead of the default FP32 products of FP16 values; that alone moves the
+  audio as much as the "FP16 GEMMs" row below.
+
+Measurement: 14 held-out prompts (the two E2E prompts plus 12 others; 10 to
+120 s, mostly 30 s), 8 steps, the family noise for the seed, native CLI. Quality
+is waveform SNR and the smallest log-spectrogram correlation of
+`tests/test_e2e.py`, against the official FP16 pipeline on the same prompt,
+duration, steps and noise (mean / worst prompt). Time: DiT step and request at
+a 30 s render (388 latents), request = conditioner + 8 DiT steps + decoder
+(GPU time of each engine, median of 20 runs), all builds in one job per GPU.
+
+| GPU | Build | DiT plan MiB | DiT step ms (x default) | 30 s request ms (x default) | SNR dB mean / worst | Spectral corr. mean / worst |
+|---|---|---|---|---|---|---|
+| B200 | FP16 (default) | 3988 | 5.19 | 55.5 | 14.7 / 5.8 | 0.949 / 0.906 |
+| B200 | FP8, all 7 | 1364 | 4.07 (1.27x) | 46.6 (1.19x) | 7.4 / 0.5 | 0.913 / 0.848 |
+| B200 | FP8, all but `to_out` | 1470 | 4.13 (1.26x) | 47.0 (1.18x) | 7.4 / 0.8 | 0.917 / 0.857 |
+| B200 | FP8, all but `ff.ff.2` | 1581 | 4.24 (1.23x) | 47.9 (1.16x) | 7.0 / 0.9 | 0.914 / 0.831 |
+| B200 | FP8, `ff.ff.0.proj` only | 2224 | 4.45 (1.17x) | 49.6 (1.12x) | 9.3 / 2.4 | 0.931 / 0.878 |
+| B200 | FP16 weights rounded to FP8 (no FP8 kernel) | 2654 | 4.57 | | 6.5 / -0.2 | 0.896 / 0.802 |
+| B300 | FP16 (default) | 3988 | 5.03 | 53.7 | 14.0 / 4.3 | 0.948 / 0.899 |
+| B300 | FP8, all 7 | 1365 | 3.80 (1.33x) | 43.8 (1.23x) | 6.7 / -1.0 | 0.893 / 0.761 |
+| B300 | FP8, all but `to_out` | 1471 | 3.83 (1.31x) | 44.1 (1.22x) | 7.2 / 2.4 | 0.906 / 0.821 |
+| B300 | FP8, all but `ff.ff.2` | 1579 | 3.92 (1.29x) | 44.7 (1.20x) | 7.3 / 0.5 | 0.909 / 0.820 |
+| B300 | FP8, `ff.ff.0.proj` only | 2224 | 4.17 (1.21x) | 46.8 (1.15x) | 8.7 / 2.6 | 0.912 / 0.822 |
+| B300 | FP16 weights rounded to FP8 (no FP8 kernel) | 2655 | 4.30 | | 6.4 / -0.5 | 0.887 / 0.798 |
+
+No build gave a non-finite value. For scale: on the same prompts, the default
+build itself is 4.3 to 34.7 dB from the official audio; the E2E calibration in
+`tests/test_e2e.py` measured at most 1.3 dB and a correlation of 0.89 between
+runs with another seed or prompt. Every FP8 subset loses about 5 to 7 dB of
+mean SNR, and its worst prompt falls to or below the other-seed correlation.
+Rounding only the weights to FP8 inside FP16 GEMMs gives the same loss, so the
+loss comes from 8-bit weights in the eight-step sampler, not from the FP8
+kernels or the activation scales. Excluding the heavy-tailed `ff.ff.2` input or
+the attention output projections does not help.
+
+Where the time goes (B200, default DiT step at 30 s, TensorRT layer profile):
+GEMMs 35%, attention 18%, and 43% in the FP32 islands and elementwise layers
+(RMSNorm, rotary, modulation), so FP8 GEMMs can save at most about a third of a
+DiT step.
+
+FP16 GEMMs: running every linear layer of the three engines as a 16-bit GEMM
+(instead of an FP32 product of FP16 values with TF32) gives a 1.15x (B200) and
+1.16x (B300) request, an SNR of 13.6 / 13.5 dB and a spectral correlation of
+0.942 / 0.930 (mean, B200 / B300). It is not done: TensorRT's FP16 GEMM misses
+`test_fp16_linear_accumulates_in_fp32` (largest error 0.0059 against one FP16
+ulp), so it would drop the FP32 accumulation that the family matches to the
+reference's cuBLAS GEMMs.
+
+| Format | Ship rule | Result |
+|---|---|---|
+| FP8 | >= 0.8x of the default speed on B200 and B300, small loss, no NaN | 1.12x to 1.23x request, no NaN, but SNR to the official audio halves (14 -> 7 dB mean) and the worst prompts reach other-seed distance. Not shipped. |
