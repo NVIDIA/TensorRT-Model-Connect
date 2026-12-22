@@ -234,6 +234,10 @@ class BundleBuilder:
         os.close(descriptor)
         temporary = Path(raw_temporary)
         temporary.unlink()
+        staged_deps = _stage_hf_dependencies(plan.model.manifest_path)
+        build_env = None
+        if staged_deps:
+            build_env = {**os.environ, _STAGED_DEPENDENCIES_ENV: json.dumps(staged_deps)}
         model_dir = _buildable_model_dir(plan.model.family, plan.model_dir,
                                          plan.bundle.parent / "checkpoint")
         model_dir = _with_external_files(plan.model.manifest_path, model_dir,
@@ -247,6 +251,7 @@ class BundleBuilder:
                 text=True,
                 timeout=plan.timeout_s,
                 check=False,
+                env=build_env,
             )
         except subprocess.TimeoutExpired as error:
             _write(stdout_log, _text(error.stdout))
@@ -577,6 +582,100 @@ def _with_external_files(manifest_path: Path, model_dir: Path, destination: Path
             raise
         partial.rename(target)
     return destination
+
+
+_STAGED_DEPENDENCIES_ENV = "TRTMC_GPU_STAGED_DEPENDENCIES"
+
+
+def _stage_hf_dependencies(manifest_path: Path) -> list[dict[str, Any]]:
+    """Download every auxiliary repository declared in ``manifest["hf_dependencies"]`` into the
+    Hugging Face cache and return ``TRTMC_GPU_STAGED_DEPENDENCIES`` records for the build subprocess.
+
+    Pre-existing records in ``TRTMC_GPU_STAGED_DEPENDENCIES`` are preserved and reused. When
+    ``HF_HUB_OFFLINE`` is enabled, an uncached optional dependency is skipped so offline builds that
+    already have their required assets are not blocked by E2E-only reference repositories.
+    """
+    try:
+        deps = json.loads(Path(manifest_path).read_text(encoding="utf-8")).get("hf_dependencies") or []
+    except (OSError, ValueError) as error:
+        raise BenchmarkError(
+            f"cannot read {manifest_path}: {error}", stage="build", domain="benchmark", code="invalid_manifest"
+        ) from error
+    if not isinstance(deps, list):
+        raise BenchmarkError(
+            f"{manifest_path}: hf_dependencies must be a list",
+            stage="build",
+            domain="benchmark",
+            code="invalid_manifest",
+        )
+    if not deps:
+        return []
+    existing_raw = os.environ.get(_STAGED_DEPENDENCIES_ENV)
+    staged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str | None]] = set()
+    if existing_raw:
+        try:
+            existing = json.loads(existing_raw)
+        except ValueError:
+            existing = []
+        if isinstance(existing, list):
+            for entry in existing:
+                if (
+                    isinstance(entry, Mapping)
+                    and isinstance(entry.get("repo_id"), str)
+                    and isinstance(entry.get("path"), str)
+                    and Path(entry["path"]).is_dir()
+                ):
+                    key = (entry["repo_id"], entry.get("requested_revision"))
+                    if key not in seen:
+                        seen.add(key)
+                        staged.append(dict(entry))
+    offline = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+    for item in deps:
+        if not isinstance(item, Mapping) or not isinstance(item.get("repo_id"), str) or not item["repo_id"].strip():
+            raise BenchmarkError(
+                f"{manifest_path}: hf_dependency {item!r} requires a non-empty repo_id",
+                stage="build",
+                domain="benchmark",
+                code="invalid_manifest",
+            )
+        repo_id = item["repo_id"].strip()
+        raw_rev = item.get("revision")
+        if raw_rev is not None and (not isinstance(raw_rev, str) or not raw_rev.strip()):
+            raise BenchmarkError(
+                f"{manifest_path}: hf_dependency {repo_id!r} has invalid revision {raw_rev!r}",
+                stage="build",
+                domain="benchmark",
+                code="invalid_manifest",
+            )
+        requested_rev = raw_rev.strip() if isinstance(raw_rev, str) else None
+        key = (repo_id, requested_rev)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            snapshot = Path(_resolve_model(repo_id, requested_rev)).resolve()
+        except Exception as error:
+            if offline:
+                continue
+            raise BenchmarkError(
+                f"[asset_fetch] cannot download hf_dependency {repo_id}"
+                + (f"@{requested_rev}" if requested_rev else "")
+                + f": {error}",
+                stage="build",
+                domain="benchmark",
+                code="asset_fetch_failed",
+            ) from error
+        resolved_rev = snapshot.name
+        if len(resolved_rev) != 40 or any(ch not in "0123456789abcdef" for ch in resolved_rev):
+            resolved_rev = requested_rev if (requested_rev and len(requested_rev) == 40) else resolved_rev
+        staged.append({
+            "repo_id": repo_id,
+            "requested_revision": requested_rev,
+            "resolved_revision": resolved_rev,
+            "path": str(snapshot),
+        })
+    return staged
 
 
 def _build_command(

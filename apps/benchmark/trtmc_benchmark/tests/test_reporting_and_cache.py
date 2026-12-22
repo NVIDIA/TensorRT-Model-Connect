@@ -942,3 +942,65 @@ def test_build_stages_the_manifest_external_files_beside_the_checkpoint(tmp_path
     manifest.write_text(json.dumps({"external_files": [{"path": "../escape", "url": public.as_uri()}]}))
     with pytest.raises(BenchmarkError, match="relative path"):
         builder._with_external_files(manifest, checkpoint, tmp_path / "other")
+
+
+def test_build_stages_manifest_hf_dependencies_into_env_records(tmp_path, monkeypatch):
+    from trtmc_benchmark import builder
+    from trtmc_benchmark.types import BenchmarkError
+
+    rev_a = "a" * 40
+    rev_b = "b" * 40
+    snap_a = tmp_path / "snapshots" / rev_a
+    snap_b = tmp_path / "snapshots" / rev_b
+    snap_a.mkdir(parents=True)
+    snap_b.mkdir(parents=True)
+
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_resolve(repo_id: str, revision: str | None = None):
+        calls.append((repo_id, revision))
+        return snap_a if repo_id == "org/dep-a" else snap_b
+
+    monkeypatch.setattr(builder, "_resolve_model", fake_resolve)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+
+    manifest = tmp_path / "model.json"
+    manifest.write_text(json.dumps({
+        "hf_dependencies": [
+            {"repo_id": "org/dep-a", "revision": rev_a},
+            {"repo_id": "org/dep-a", "revision": rev_a},  # deduplicated
+            {"repo_id": "org/dep-b"},
+        ]
+    }))
+    records = builder._stage_hf_dependencies(manifest)
+    assert calls == [("org/dep-a", rev_a), ("org/dep-b", None)]
+    assert records == [
+        {"repo_id": "org/dep-a", "requested_revision": rev_a, "resolved_revision": rev_a, "path": str(snap_a.resolve())},
+        {"repo_id": "org/dep-b", "requested_revision": None, "resolved_revision": rev_b, "path": str(snap_b.resolve())},
+    ]
+
+    plain = tmp_path / "plain.json"
+    plain.write_text("{}")
+    assert builder._stage_hf_dependencies(plain) == []
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"hf_dependencies": [{"repo_id": ""}]}))
+    with pytest.raises(BenchmarkError, match="repo_id") as exc:
+        builder._stage_hf_dependencies(bad)
+    assert exc.value.stage == "build" and exc.value.code == "invalid_manifest"
+
+    # Offline mode skips uncached optional deps rather than aborting pre-build.
+    def fail_resolve(repo_id: str, revision: str | None = None):
+        raise FileNotFoundError(f"missing {repo_id}")
+
+    monkeypatch.setattr(builder, "_resolve_model", fail_resolve)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    assert builder._stage_hf_dependencies(manifest) == []
+
+    # Online fetch errors carry structured stage/domain/code fields.
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    with pytest.raises(BenchmarkError, match="cannot download hf_dependency") as online_exc:
+        builder._stage_hf_dependencies(manifest)
+    assert online_exc.value.stage == "build"
+    assert online_exc.value.domain == "benchmark"
+    assert online_exc.value.code == "asset_fetch_failed"
