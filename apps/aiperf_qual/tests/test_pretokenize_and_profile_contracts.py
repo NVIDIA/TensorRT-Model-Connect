@@ -61,7 +61,7 @@ def test_pretokenized_replaces_prompt_with_clamped_token_ids_and_updates_sha(mon
         absolute._pretokenized(model, samples, limit=4)
 
 
-def test_batch3_profiles_resolve_pretokenize_trust_remote_code_and_task_contracts(tmp_path):
+def test_pretokenized_and_remote_code_profiles_resolve_contracts(tmp_path):
     env = _env(tmp_path)
 
     for prof in _PRETOKENIZED_PROFILES:
@@ -102,7 +102,7 @@ def test_batch3_profiles_resolve_pretokenize_trust_remote_code_and_task_contract
     }
 
 
-def test_batch3_folded_adapter_and_granite_swa_profiles_resolve_cleanly(tmp_path):
+def test_family_adapter_and_granite_swa_profiles_resolve_contracts(tmp_path):
     env = _env(tmp_path)
 
     for prof in ("mgp-str-base", "mgp-str-base-bf16", "mgp-str-base-fp16"):
