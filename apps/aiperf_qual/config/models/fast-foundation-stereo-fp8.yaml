@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The family's build reads the upstream checkout (and its serialized checkpoint), not the Hugging Face
+# repository alone: the build takes the directory reference/prepare.py prepares.
+# Reference, benchmarks, and gates are inherited from its highest-precision sibling (fast-foundation-stereo).
+candidate:
+  model_directory: trtmc-reference/Fast-FoundationStereo

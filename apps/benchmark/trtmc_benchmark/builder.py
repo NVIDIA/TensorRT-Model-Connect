@@ -126,7 +126,9 @@ class BundleBuilder:
 
         updated = []
         for case in resolved:
-            path, primary = replacements[(case.model.manifest_path, case.bundle_path.expanduser().resolve())]
+            path, primary = replacements[
+                (case.model.manifest_path, case.bundle_path.expanduser().resolve())
+            ]
             case = case.with_values(bundle_path=path)
             if primary:
                 # Keep the worker's physical identity check and select the requested bound Task.
@@ -150,12 +152,18 @@ class BundleBuilder:
             provenance, compatible_primary = None, None
             if not dry_run:
                 provenance, compatible_primary = _inspect_bundle(
-                    requested, model, cases[0].runtime_root, _manifest_checkpoint(model),
+                    requested,
+                    model,
+                    cases[0].runtime_root,
+                    _manifest_checkpoint(model),
                     explicit=all(case.bundle_is_explicit for case in cases),
                 )
             return requested, BundlePreparation(
-                model.name, "would_reuse" if dry_run else "reused", requested,
-                provenance=provenance, compatible_primary=compatible_primary,
+                model.name,
+                "would_reuse" if dry_run else "reused",
+                requested,
+                provenance=provenance,
+                compatible_primary=compatible_primary,
             )
         if requested.is_file() and not managed:
             raise BenchmarkError(
@@ -175,8 +183,11 @@ class BundleBuilder:
                     plan.bundle, model, plan.runtime_root, plan.checkpoint
                 )
             return plan.bundle, BundlePreparation(
-                model.name, "would_reuse" if dry_run else "reused", plan.bundle,
-                build_identity=plan.identity, provenance=provenance,
+                model.name,
+                "would_reuse" if dry_run else "reused",
+                plan.bundle,
+                build_identity=plan.identity,
+                provenance=provenance,
             )
         if not allow_build:
             raise BenchmarkError(
@@ -220,8 +231,15 @@ class BundleBuilder:
         identity = _build_identity(model, model_dir, command) if explicit is None else None
         checkpoint = _manifest_checkpoint(model) if explicit is None else None
         return _BuildPlan(
-            model, model_dir, bundle, command, timeout, identity, cases[0].runtime_root,
-            tuple(cases), checkpoint,
+            model,
+            model_dir,
+            bundle,
+            command,
+            timeout,
+            identity,
+            cases[0].runtime_root,
+            tuple(cases),
+            checkpoint,
         )
 
     def _build(self, plan: _BuildPlan) -> BundlePreparation:
@@ -238,10 +256,12 @@ class BundleBuilder:
         build_env = None
         if staged_deps:
             build_env = {**os.environ, _STAGED_DEPENDENCIES_ENV: json.dumps(staged_deps)}
-        model_dir = _buildable_model_dir(plan.model.family, plan.model_dir,
-                                         plan.bundle.parent / "checkpoint")
-        model_dir = _with_external_files(plan.model.manifest_path, model_dir,
-                                         plan.bundle.parent / "staged")
+        model_dir = _buildable_model_dir(
+            plan.model.family, plan.model_dir, plan.bundle.parent / "checkpoint"
+        )
+        model_dir = _with_external_files(
+            plan.model.manifest_path, model_dir, plan.bundle.parent / "staged"
+        )
         command = _build_command(plan.model, model_dir, temporary, plan.cases)
         started = time.monotonic()
         try:
@@ -298,34 +318,51 @@ class BundleBuilder:
         )
 
 
-def _validate_alternate_profile(model: ModelDescriptor, info: Mapping[str, Any], recorded: Mapping[str, Any]) -> None:
+def _validate_alternate_profile(
+    model: ModelDescriptor, info: Mapping[str, Any], recorded: Mapping[str, Any]
+) -> None:
     # Compare against the same public request defaults and serialization used by the bundle writer.
-    defaults = BuildRequest(model_dir=model.manifest_path.parent, output_path=Path(model.bundle_name),
-                            family=model.family, task=model.task, precision=model.precision)
+    defaults = BuildRequest(
+        model_dir=model.manifest_path.parent,
+        output_path=Path(model.bundle_name),
+        family=model.family,
+        task=model.task,
+        precision=model.precision,
+    )
     expected = core_provenance.build_inputs(defaults)
     spec = family_build_spec(model.family) or {}
-    family_defaults = {arg["name"]: arg["default"] for arg in spec.get("arguments", ()) if "default" in arg}
+    family_defaults = {
+        arg["name"]: arg["default"] for arg in spec.get("arguments", ()) if "default" in arg
+    }
     # The family CLI omits null options, leaving the declared defaults in effect.
     settings = {key: value for key, value in model.build_settings.items() if value is not None}
     backend = settings.pop("backend", family_defaults.get("backend", defaults.backend))
     if info.get("backend") != backend or settings.keys() - expected.keys():
-        raise BenchmarkError(f"bundle build settings mismatch for {model.name}: cannot verify alternate profile")
+        raise BenchmarkError(
+            f"bundle build settings mismatch for {model.name}: cannot verify alternate profile"
+        )
     expected.update((key, value) for key, value in family_defaults.items() if key in expected)
     expected.update(settings)
     expected["precision"] = model.precision
     if model.parallelism:
-        for name, value in zip(("tensor_parallel_size", "context_parallel_size"), model.parallelism):
+        for name, value in zip(
+            ("tensor_parallel_size", "context_parallel_size"), model.parallelism
+        ):
             if value is not None:
                 expected[name] = value
     build = recorded.get("build")
     if not isinstance(build, Mapping):
-        raise BenchmarkError(f"bundle build settings mismatch for {model.name}: missing build record")
+        raise BenchmarkError(
+            f"bundle build settings mismatch for {model.name}: missing build record"
+        )
     actual = dict(build)
     for profile in (expected, actual):
         if profile.get("quantization") == "none":
             profile["quantization"] = None
     if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
-        raise BenchmarkError(f"bundle build settings mismatch for {model.name}: alternate primary requires the same profile")
+        raise BenchmarkError(
+            f"bundle build settings mismatch for {model.name}: alternate primary requires the same profile"
+        )
 
 
 def _inspect_bundle(
@@ -333,13 +370,15 @@ def _inspect_bundle(
     model: ModelDescriptor,
     runtime_root: Path | None,
     checkpoint: Mapping[str, str] | None,
-    *, explicit: bool = False,
+    *,
+    explicit: bool = False,
 ) -> tuple[Mapping[str, Any] | None, str | None]:
     """Return the build provenance and any explicitly accepted alternate primary Task."""
     # Reuse the public native Bundle reader; do not duplicate its file parser in Python.
     native = runtime_root / "trtmc" if runtime_root is not None else None
     command = (
-        [str(native)] if native is not None and native.is_file()
+        [str(native)]
+        if native is not None and native.is_file()
         else [sys.executable, "-m", "tensorrt_model_connect"]
     )
     command.extend(("inspect", str(bundle)))
@@ -368,7 +407,9 @@ def _inspect_bundle(
         )
     recorded = (provenance or {}).get("checkpoint")
     if compatible and (checkpoint is None or recorded is None):
-        raise BenchmarkError(f"bundle checkpoint identity is required to reuse an alternate Task: {bundle}")
+        raise BenchmarkError(
+            f"bundle checkpoint identity is required to reuse an alternate Task: {bundle}"
+        )
     if checkpoint is not None and recorded is not None and recorded != checkpoint:
         raise BenchmarkError(
             f"bundle checkpoint mismatch for {bundle}: {model.name} pins "
@@ -381,8 +422,12 @@ def _inspect_bundle(
     return provenance, actual[1] if compatible else None
 
 
-def _validate_bundle(bundle: Path, model: ModelDescriptor, runtime_root: Path | None,
-                     checkpoint: Mapping[str, str] | None) -> Mapping[str, Any] | None:
+def _validate_bundle(
+    bundle: Path,
+    model: ModelDescriptor,
+    runtime_root: Path | None,
+    checkpoint: Mapping[str, str] | None,
+) -> Mapping[str, Any] | None:
     """Fresh and cache-managed bundles must match the manifest primary exactly."""
     provenance, _ = _inspect_bundle(bundle, model, runtime_root, checkpoint)
     return provenance
@@ -522,7 +567,45 @@ def _buildable_model_dir(family: str, model_dir: Path, destination: Path) -> Pat
     try:
         return Path(prepare(model_dir, destination))
     except Exception as error:
-        raise BenchmarkError(f"cannot prepare the {family} checkpoint {model_dir}: {error}") from error
+        raise BenchmarkError(
+            f"cannot prepare the {family} checkpoint {model_dir}: {error}"
+        ) from error
+
+
+def _mirror_checkpoint_tree(
+    source: Path,
+    destination: Path,
+    *,
+    _ancestors: frozenset[tuple[int, int]] | None = None,
+    _dest_key: tuple[int, int] | None = None,
+) -> None:
+    """Mirror ``source`` into ``destination`` with real directories and file symlinks so ``Path.rglob`` sees nested files."""
+    src_stat = source.stat()
+    src_key = (src_stat.st_dev, src_stat.st_ino)
+    ancestors = frozenset({src_key}) if _ancestors is None else (_ancestors | {src_key})
+    destination.mkdir(parents=True, exist_ok=True)
+    if _dest_key is None:
+        dst_stat = destination.stat()
+        _dest_key = (dst_stat.st_dev, dst_stat.st_ino)
+    for entry in source.iterdir():
+        target = destination / entry.name
+        if entry.is_symlink():
+            if entry.is_dir():
+                raise BenchmarkError(
+                    f"refusing to traverse directory symlink in checkpoint: {entry}"
+                )
+            if not target.exists() and not target.is_symlink():
+                target.symlink_to(entry.resolve())
+        elif entry.is_dir():
+            info = entry.stat()
+            entry_key = (info.st_dev, info.st_ino)
+            if entry_key in ancestors or entry_key == _dest_key:
+                continue
+            if target.is_symlink():
+                target.unlink()
+            _mirror_checkpoint_tree(entry, target, _ancestors=ancestors, _dest_key=_dest_key)
+        elif not target.exists() and not target.is_symlink():
+            target.symlink_to(entry.resolve())
 
 
 def _with_external_files(manifest_path: Path, model_dir: Path, destination: Path) -> Path:
@@ -533,23 +616,28 @@ def _with_external_files(manifest_path: Path, model_dir: Path, destination: Path
     import urllib.request
 
     try:
-        files = json.loads(Path(manifest_path).read_text(encoding="utf-8")).get("external_files") or []
+        files = (
+            json.loads(Path(manifest_path).read_text(encoding="utf-8")).get("external_files") or []
+        )
     except (OSError, ValueError) as error:
         raise BenchmarkError(f"cannot read {manifest_path}: {error}") from error
     missing = []
     for item in files:
         relative = Path(str(item.get("path") or ""))
-        if not item.get("url") or not relative.parts or relative.is_absolute() or ".." in relative.parts:
-            raise BenchmarkError(f"{manifest_path}: external file {item!r} needs a relative path and a url")
+        if (
+            not item.get("url")
+            or not relative.parts
+            or relative.is_absolute()
+            or ".." in relative.parts
+        ):
+            raise BenchmarkError(
+                f"{manifest_path}: external file {item!r} needs a relative path and a url"
+            )
         if not (model_dir / relative).exists():
             missing.append((relative, str(item["url"])))
     if not missing:
         return model_dir
-    destination.mkdir(parents=True, exist_ok=True)
-    for entry in model_dir.iterdir():
-        link = destination / entry.name
-        if not link.exists() and not link.is_symlink():
-            link.symlink_to(entry.resolve())
+    _mirror_checkpoint_tree(model_dir, destination)
     for relative, url in missing:
         target = destination / relative
         if target.is_file():
@@ -557,8 +645,15 @@ def _with_external_files(manifest_path: Path, model_dir: Path, destination: Path
         target.parent.mkdir(parents=True, exist_ok=True)
         partial = target.with_name(target.name + ".partial")
         try:
-            with urllib.request.urlopen(url, timeout=600) as response, open(partial, "wb") as handle:
-                content_length_hdr = response.headers.get("Content-Length") if getattr(response, "headers", None) else None
+            with (
+                urllib.request.urlopen(url, timeout=600) as response,
+                open(partial, "wb") as handle,
+            ):
+                content_length_hdr = (
+                    response.headers.get("Content-Length")
+                    if getattr(response, "headers", None)
+                    else None
+                )
                 expected_length: int | None = None
                 if isinstance(content_length_hdr, str) and content_length_hdr.strip().isdigit():
                     expected_length = int(content_length_hdr.strip())
@@ -576,7 +671,9 @@ def _with_external_files(manifest_path: Path, model_dir: Path, destination: Path
                     raise http.client.IncompleteRead(b"", remaining)
         except (OSError, http.client.HTTPException) as error:
             partial.unlink(missing_ok=True)
-            raise BenchmarkError(f"[asset_fetch] cannot download external file {relative} from {url}: {error}") from error
+            raise BenchmarkError(
+                f"[asset_fetch] cannot download external file {relative} from {url}: {error}"
+            ) from error
         except BaseException:
             partial.unlink(missing_ok=True)
             raise
@@ -596,10 +693,15 @@ def _stage_hf_dependencies(manifest_path: Path) -> list[dict[str, Any]]:
     already have their required assets are not blocked by E2E-only reference repositories.
     """
     try:
-        deps = json.loads(Path(manifest_path).read_text(encoding="utf-8")).get("hf_dependencies") or []
+        deps = (
+            json.loads(Path(manifest_path).read_text(encoding="utf-8")).get("hf_dependencies") or []
+        )
     except (OSError, ValueError) as error:
         raise BenchmarkError(
-            f"cannot read {manifest_path}: {error}", stage="build", domain="benchmark", code="invalid_manifest"
+            f"cannot read {manifest_path}: {error}",
+            stage="build",
+            domain="benchmark",
+            code="invalid_manifest",
         ) from error
     if not isinstance(deps, list):
         raise BenchmarkError(
@@ -632,7 +734,11 @@ def _stage_hf_dependencies(manifest_path: Path) -> list[dict[str, Any]]:
                         staged.append(dict(entry))
     offline = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes")
     for item in deps:
-        if not isinstance(item, Mapping) or not isinstance(item.get("repo_id"), str) or not item["repo_id"].strip():
+        if (
+            not isinstance(item, Mapping)
+            or not isinstance(item.get("repo_id"), str)
+            or not item["repo_id"].strip()
+        ):
             raise BenchmarkError(
                 f"{manifest_path}: hf_dependency {item!r} requires a non-empty repo_id",
                 stage="build",
@@ -668,13 +774,17 @@ def _stage_hf_dependencies(manifest_path: Path) -> list[dict[str, Any]]:
             ) from error
         resolved_rev = snapshot.name
         if len(resolved_rev) != 40 or any(ch not in "0123456789abcdef" for ch in resolved_rev):
-            resolved_rev = requested_rev if (requested_rev and len(requested_rev) == 40) else resolved_rev
-        staged.append({
-            "repo_id": repo_id,
-            "requested_revision": requested_rev,
-            "resolved_revision": resolved_rev,
-            "path": str(snapshot),
-        })
+            resolved_rev = (
+                requested_rev if (requested_rev and len(requested_rev) == 40) else resolved_rev
+            )
+        staged.append(
+            {
+                "repo_id": repo_id,
+                "requested_revision": requested_rev,
+                "resolved_revision": resolved_rev,
+                "path": str(snapshot),
+            }
+        )
     return staged
 
 
@@ -689,13 +799,17 @@ def _build_command(
         names = {argument["name"] for argument in spec["arguments"]}
         values = dict(model.build_settings)
         for name, value in (
-            ("model", str(model_dir)), ("output", str(bundle)),
-            ("task", model.task), ("precision", model.precision),
+            ("model", str(model_dir)),
+            ("output", str(bundle)),
+            ("task", model.task),
+            ("precision", model.precision),
         ):
             if name in names:
                 values[name] = value
         if not {"model", "output"} <= names:
-            raise BenchmarkError(f"{model.family} build command requires model and output arguments")
+            raise BenchmarkError(
+                f"{model.family} build command requires model and output arguments"
+            )
         try:
             arguments = family_cli.serialize_arguments(spec, values)
         except (TypeError, ValueError) as error:

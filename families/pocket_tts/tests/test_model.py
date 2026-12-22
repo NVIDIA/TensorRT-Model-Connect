@@ -147,6 +147,25 @@ def test_malformed_local_tokenizer_rejects_before_cache_miss(tmp_path, monkeypat
     assert calls == []
 
 
+def test_validated_staged_local_tokenizer_is_accepted_when_offline_cache_misses(
+    tmp_path, monkeypatch
+):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    payload = b"validated staged pocket-tts tokenizer"
+    (tmp_path / "tokenizer.model").write_bytes(payload)
+    monkeypatch.setattr(
+        "sentencepiece.SentencePieceProcessor",
+        lambda **kwargs: SimpleNamespace(vocab_size=lambda: 4000),
+    )
+
+    def download(*args, **kwargs):
+        raise LocalEntryNotFoundError("offline cache miss")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    assert _tokenizer_bytes(tmp_path) == payload
+
+
 def test_reference_runs_with_current_environment_offline(tmp_path, monkeypatch):
     from .test_e2e import _run_reference
 
