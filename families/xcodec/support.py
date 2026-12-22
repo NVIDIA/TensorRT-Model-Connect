@@ -7,5 +7,5 @@ describe = family_support(
     architectures=("XcodecModel",),
     tasks=("audio_codec",),
     default_task="audio_codec",
-    default_precision="fp32",
+    default_precision="fp16",
 )
