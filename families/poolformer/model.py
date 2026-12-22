@@ -11,13 +11,13 @@ from . import config
 
 
 def build(request, writer):
-    """Write one fixed-shape FP32 PoolFormer engine and its task metadata."""
+    """Write one fixed-shape fp16 or FP32 PoolFormer engine and its task metadata."""
     if request.dynamic_kv_cache:
         raise NotImplementedError("poolformer does not support dynamic_kv_cache")
     options = (
         ("task", request.task, ("image_to_class_scores",)),
         ("backend", request.backend, ("trt",)),
-        ("precision", request.precision, ("fp32",)),
+        ("precision", request.precision, ("fp16", "fp32")),
         ("max_batch_size", request.max_batch_size, (1,)),
         ("tensor_parallel_size", request.tensor_parallel_size, (1,)),
         ("context_parallel_size", request.context_parallel_size, (1,)),
@@ -47,7 +47,7 @@ def build(request, writer):
     if not weights_path.is_file():
         raise FileNotFoundError(f"PoolFormer checkpoint is missing {weights_path.name}")
     weights = load_file(weights_path)
-    plan = graph.serialize(weights, cfg, verbose=bool(request.verbose))
+    plan = graph.serialize(weights, cfg, verbose=bool(request.verbose), precision=request.precision)
 
     writer.set_header(family="poolformer", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
