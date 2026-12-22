@@ -19,6 +19,8 @@ TEST_ROOT = Path(__file__).resolve().parent
 FAMILY = "swin2sr"
 # CLI PNG rounding can move otherwise equivalent FP32 pixels by one 8-bit count.
 # Bound isolated rounding and reject drift across the image with a separate MSE limit.
+# A case may set its own bounds ("max_sample_error", "sample_mse"); these are the FP32
+# defaults.
 MAX_SAMPLE_ERROR = 2
 MAX_SAMPLE_MSE = 0.1
 
@@ -104,7 +106,9 @@ def _rgb_samples(path: Path, height: int, width: int) -> np.ndarray:
         return np.asarray(image, dtype=np.float64)
 
 
-def _record_parity(native: Path, reference: Path, height: int, width: int) -> None:
+def _record_parity(
+    native: Path, reference: Path, height: int, width: int, max_error: float, max_mse: float
+) -> None:
     record_evidence("native", {"image": native})
     record_evidence("reference", {"image": reference})
     delta = _rgb_samples(native, height, width) - _rgb_samples(reference, height, width)
@@ -125,13 +129,13 @@ def _record_parity(native: Path, reference: Path, height: int, width: int) -> No
                 "max_sample_error",
                 "Max RGB sample error",
                 float(np.max(np.abs(delta))),
-                MAX_SAMPLE_ERROR,
+                max_error,
             ),
             (
                 "sample_mse",
                 "Mean squared RGB sample error",
                 float(np.mean(delta * delta)),
-                MAX_SAMPLE_MSE,
+                max_mse,
             ),
         )
     ]
@@ -145,6 +149,10 @@ def _record_parity(native: Path, reference: Path, height: int, width: int) -> No
             "reference": reference,
             "checks": checks,
         },
+    )
+    print(
+        "Swin2SR RGB parity: "
+        + ", ".join(f"{check['name']} {check['actual']:.4g}" for check in checks)
     )
     assert all(check["passed"] for check in checks), checks
 
@@ -201,4 +209,11 @@ def test_e2e(case_name, tmp_path):
 
     reference = tmp_path / "reference.png"
     _reference(snapshot, image, reference, height * 2, width * 2)
-    _record_parity(native, reference, height * 2, width * 2)
+    _record_parity(
+        native,
+        reference,
+        height * 2,
+        width * 2,
+        case.get("max_sample_error", MAX_SAMPLE_ERROR),
+        case.get("sample_mse", MAX_SAMPLE_MSE),
+    )
