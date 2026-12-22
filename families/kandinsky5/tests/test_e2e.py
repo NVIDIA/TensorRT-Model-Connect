@@ -99,6 +99,30 @@ def reference(checkpoint):
     return pipeline
 
 
+def _native_environment():
+    env = os.environ.copy()
+    maps = Path("/proc/self/maps")
+    if not maps.is_file():
+        return env
+
+    # PyTorch can load its wheel's cuBLAS ahead of the system toolkit. Keep the
+    # same math libraries in the native process for the FP32 replay comparison.
+    directories = {}
+    for line in maps.read_text(encoding="utf-8").splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) != 6:
+            continue
+        library = Path(fields[5])
+        if library.is_absolute() and library.name.startswith(("libcublas.so.", "libcublasLt.so.")):
+            directories[str(library.parent)] = None
+    if directories:
+        search_path = list(directories)
+        if previous := env.get("LD_LIBRARY_PATH"):
+            search_path.append(previous)
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(search_path)
+    return env
+
+
 @pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
 def test_official_checkpoint_e2e(case_name, request, tmp_path):
     case = next(case for case in MANIFEST["testcases"] if case["name"] == case_name)
@@ -139,6 +163,7 @@ def test_official_checkpoint_e2e(case_name, request, tmp_path):
             capture_output=True,
             text=True,
             timeout=300,
+            env=_native_environment(),
         )
         actual = np.fromfile(str(destination) + ".f32", dtype=np.float32).reshape(1024, 1024, 3)
         metadata = json.loads(destination.read_text())

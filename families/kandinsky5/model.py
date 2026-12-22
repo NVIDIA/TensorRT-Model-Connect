@@ -44,9 +44,9 @@ def build(request, writer):
         directory, local_files_only=True, torch_dtype=torch.float32
     )
     pipeline.text_encoder.eval()
-    pipeline.text_encoder.set_attn_implementation("eager")
+    pipeline.text_encoder.set_attn_implementation("sdpa")
     pipeline.text_encoder_2.eval()
-    pipeline.text_encoder_2.set_attn_implementation("eager")
+    pipeline.text_encoder_2.set_attn_implementation("sdpa")
     pipeline.transformer.eval()
     pipeline.vae.eval()
     for module in pipeline.vae.modules():
@@ -108,8 +108,9 @@ def build(request, writer):
                     torch.zeros((1, 32, 3584), dtype=torch.float32),
                     torch.zeros((1, 768), dtype=torch.float32),
                     torch.ones((1,), dtype=torch.float32),
+                    torch.arange(graph.DenoisingGraph.visual_grid[1], dtype=torch.int32),
                 ),
-                ("sample", "conditioning", "pooled", "timestep"),
+                ("sample", "conditioning", "pooled", "timestep", "visual_positions"),
                 "prediction",
                 root / "denoiser",
                 mode="denoiser",
@@ -144,6 +145,7 @@ def build(request, writer):
             "text_tokens": 512,
             "text_width": 3584,
             "requires_rotary_kernel": True,
+            "requires_precision_kernels": True,
             "pad_token_id": pipeline.tokenizer.tokenizer.pad_token_id,
             "clip_eos_token_id": pipeline.tokenizer_2.eos_token_id,
             "clip_pad_token_id": pipeline.tokenizer_2.pad_token_id,

@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 namespace trtmc::kandinsky5 {
 namespace {
@@ -123,18 +124,26 @@ internal::ImageResult Pipeline::run(const internal::TextToImageRequest& request,
         request.initial_latents.empty()
             ? initial_noise(static_cast<uint64_t>(seed), kLatentValues)
             : std::vector<float>(request.initial_latents.begin(), request.initial_latents.end());
+    const bool has_visual_positions = denoiser_->has_input("visual_positions");
+    std::array<int32_t, 64> visual_positions{};
+    std::iota(visual_positions.begin(), visual_positions.end(), 0);
     for (const auto& step : config_.schedules[steps]) {
         float time = step.time;
         auto predict = [&](std::vector<float>& embedding, std::vector<float>& clip_embedding) {
-            return output(denoiser_->forward(
-                              {{"sample", {latents.data(), {1, 16, 128, 128}, DType::kFloat32}},
-                               {"conditioning",
-                                {embedding.data(),
-                                 {1, static_cast<int64_t>(embedding.size() / 3584), 3584},
-                                 DType::kFloat32}},
-                               {"pooled", {clip_embedding.data(), {1, 768}, DType::kFloat32}},
-                               {"timestep", {&time, {1}, DType::kFloat32}}}),
-                          "prediction", latents.size());
+            TensorMap inputs{{"sample", {latents.data(), {1, 16, 128, 128}, DType::kFloat32}},
+                             {"conditioning",
+                              {embedding.data(),
+                               {1, static_cast<int64_t>(embedding.size() / 3584), 3584},
+                               DType::kFloat32}},
+                             {"pooled", {clip_embedding.data(), {1, 768}, DType::kFloat32}},
+                             {"timestep", {&time, {1}, DType::kFloat32}}};
+            if (has_visual_positions) {
+                inputs.emplace("visual_positions",
+                               Tensor{visual_positions.data(),
+                                      {static_cast<int64_t>(visual_positions.size())},
+                                      DType::kInt32});
+            }
+            return output(denoiser_->forward(inputs), "prediction", latents.size());
         };
         auto prediction = predict(condition, pooled);
         if (guidance > 1) {
