@@ -28,6 +28,12 @@ def build(request, writer):
         raise ValueError("DAB-DETR requires task=image_to_boxes and backend=trt")
     if request.precision not in ("fp16", "fp32"):
         raise ValueError("DAB-DETR requires fp16 or fp32 precision")
+    if request.quantization not in (None, "none", "fp8"):
+        raise NotImplementedError(
+            f"dab_detr supports quantization fp8 or none; got {request.quantization!r}"
+        )
+    if request.quantization == "fp8" and request.precision != "fp16":
+        raise ValueError("DAB-DETR FP8 needs precision fp16")
     if request.dynamic_kv_cache:
         raise NotImplementedError("dab_detr does not support dynamic_kv_cache")
     if (
@@ -36,7 +42,6 @@ def build(request, writer):
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.video_num_frames is not None
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.mtp_seq_len is not None
     ):
@@ -54,6 +59,11 @@ def build(request, writer):
     from .graph import Graph
 
     weights = load_weights(model_dir, config)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import quant_context
+
+        quant_ctx = quant_context(config, weights, "fp8", precision=request.precision)
     severity = trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING
     logger = trt.Logger(severity)
     builder = trt.Builder(logger)
@@ -62,6 +72,10 @@ def build(request, writer):
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    if quant_ctx is not None:
+        from .quantization import configure_fp8_build
+
+        configure_fp8_build(options, quant_ctx)
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, -1, -1))
     profile = builder.create_optimization_profile()
     profile.set_shape(
@@ -73,7 +87,7 @@ def build(request, writer):
     if options.add_optimization_profile(profile) < 0:
         raise ValueError("Could not add the DAB-DETR image profile")
     work_dtype = np.float16 if request.precision == "fp16" else np.float32
-    logits, boxes = Graph(network, weights, work_dtype).outputs(pixels, config)
+    logits, boxes = Graph(network, weights, work_dtype, quant_ctx).outputs(pixels, config)
     if (
         logits.dtype != trt.float32
         or tuple(logits.shape) != (1, config.num_queries, config.num_classes)
