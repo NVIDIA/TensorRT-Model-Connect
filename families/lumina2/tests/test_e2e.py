@@ -143,6 +143,7 @@ def test_checkpoint_e2e(case_name, tmp_path, request):
         model_dir=model, output_path=bundle, family=FAMILY, task=manifest["task"],
         precision=manifest["precision"], image_height=height, image_width=width,
         tensor_parallel_size=manifest["tensor_parallel_size"],
+        quantization=manifest.get("quantization"),
     ))
 
     shape = (1, 16, height // 8, width // 8)

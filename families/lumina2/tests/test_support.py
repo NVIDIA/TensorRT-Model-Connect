@@ -14,6 +14,7 @@ def test_lumina2_pipeline_resolves_to_bf16_text_to_image():
     assert support.default_precision == "bf16"
     assert [(variant.precision, variant.quantization) for variant in support.variants] == [
         ("bf16", None),
+        ("bf16", "fp8"),
         ("fp32", None),
     ]
 
