@@ -207,11 +207,12 @@ def _record_comparison(tmp_path, native, reference):
 
 
 def _assert_bounded(tmp_path, bundle, checkpoint, audio, case, native, reference):
-    """Bounds for builds that do not promise the exact fp32 transcript (fp16).
+    """Bounds for builds that do not promise the exact fp32 transcript (fp16, FP8).
 
     The word error rate against the Transformers transcript and the mean per-frame KL of
     the engine's CTC distributions against the Transformers logits stay under the case's
-    bounds.
+    bounds. The KL catches FP8 builds with too small activation scales whose transcript
+    of this clip changes by one word or none.
     """
     reference_text, reference_logits = reference
     words = reference_text.split()

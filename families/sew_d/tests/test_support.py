@@ -19,6 +19,7 @@ def test_ctc_checkpoint_has_fp16_speech_transcription():
     assert {(item.precision, item.quantization) for item in support.variants} == {
         ("fp16", None),
         ("fp32", None),
+        ("fp16", "fp8"),
     }
 
 
