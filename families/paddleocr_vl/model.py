@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from .decoder_builder import build_decoder
+from .graph import PRECISIONS
 from .vision_builder import build_vision
 
 
@@ -15,7 +16,7 @@ def build(request, writer):
     if request.task != "images_text_to_text" or request.backend != "trt":
         raise ValueError("PaddleOCR requires images_text_to_text with backend=trt")
     if (
-        request.precision != "fp32"
+        request.precision not in PRECISIONS
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
         or request.max_batch_size != 1
@@ -25,7 +26,7 @@ def build(request, writer):
         or request.mtp_seq_len is not None
     ):
         raise NotImplementedError(
-            "PaddleOCR supports one fp32 image/question with a fixed image profile"
+            "PaddleOCR supports one fp16 or fp32 image/question with a fixed image profile"
         )
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("paddleocr_vl does not support max_prefill_tokens")
@@ -127,9 +128,13 @@ def build(request, writer):
             width,
             request.verbose,
             rotary_theta=vision_theta,
+            precision=request.precision,
         ),
     )
-    writer.add_bytes("decoder.plan", build_decoder(weights, cfg, length, request.verbose))
+    writer.add_bytes(
+        "decoder.plan",
+        build_decoder(weights, cfg, length, request.verbose, precision=request.precision),
+    )
     writer.add_bytes("tokenizer.json", processor.tokenizer.backend_tokenizer.to_str().encode())
     writer.add_json(
         "runtime.json",

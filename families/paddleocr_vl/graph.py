@@ -8,10 +8,24 @@ from __future__ import annotations
 import numpy as np
 import tensorrt as trt
 
+# Compute types of the engines. Engine inputs and outputs stay float32 for both.
+PRECISIONS = {"fp16": trt.float16, "fp32": trt.float32}
+
+
+def _numpy_type(dtype):
+    """NumPy type of ``dtype``, a NumPy type or a TensorRT type."""
+    return trt.nptype(dtype) if isinstance(dtype, trt.DataType) else dtype
+
 
 def add_constant(network, shape, values, dtype=np.float32):
-    data = np.ascontiguousarray(np.asarray(values, dtype=dtype).reshape(shape))
+    data = np.ascontiguousarray(np.asarray(values, dtype=_numpy_type(dtype)).reshape(shape))
     return network.add_constant(shape, data).get_output(0)
+
+
+def cast(network, tensor, dtype):
+    if tensor.dtype == dtype:
+        return tensor
+    return network.add_cast(tensor, dtype).get_output(0)
 
 
 def add_sum(network, left, right):
@@ -54,12 +68,13 @@ def add_layer_norm(network, inp, gamma, beta, eps):
 
 
 def add_linear(network, inp, weight, bias=None, dtype=np.float32, *, matmul=None):
-    """y = x @ W^T + b, matching torch.nn.Linear's weight layout.
+    """y = x @ W^T + b, matching torch.nn.Linear's weight layout, in ``dtype``.
 
     ``matmul`` (``(network, input) -> output``) replaces the matrix product, which is how
     a quantized projection takes its place; the bias is added the same way either way.
     """
     rank = len(inp.shape)
+    dtype = _numpy_type(dtype)
     if matmul is not None:
         out = matmul(network, inp)
     else:
@@ -79,6 +94,7 @@ def add_linear(network, inp, weight, bias=None, dtype=np.float32, *, matmul=None
 
 
 def add_conv2d(network, inp, weight, bias=None, stride=(1, 1), dtype=np.float32):
+    dtype = _numpy_type(dtype)
     weight = np.ascontiguousarray(np.asarray(weight, dtype=dtype))
     out_channels, _, kernel_h, kernel_w = weight.shape
     layer = network.add_convolution_nd(
