@@ -25,7 +25,8 @@ CHECKPOINT_FILES = ("config.json", "preprocessor_config.json", "model.safetensor
 
 # Non-square 480x360 RGB image, 1,000 ImageNet logits. True FP32 native runs
 # match Transformers within ~1e-5; 2e-3 guards against preprocessing or graph bugs.
-# A case may set its own bound ("max_logit_error"), as the fp16 case does.
+# A case may set its own bound ("max_logit_error"), as the fp16 case does, and a lower
+# bound on the cosine similarity of the logits ("min_cosine"), as the FP8 case does.
 MAX_LOGIT_ERROR = 2e-3
 
 
@@ -344,6 +345,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                 family=FAMILY,
                 task=manifest["task"],
                 precision=manifest["precision"],
+                quantization=manifest.get("quantization"),
                 tensor_parallel_size=manifest["tensor_parallel_size"],
             )
         )
@@ -421,8 +423,17 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         )
         limit = case.get("max_logit_error", MAX_LOGIT_ERROR)
         _record_reference_checks(tmp_path, native, reference, max_abs_error, limit)
-        print(f"PoolFormer {case_name}: max absolute logit error {max_abs_error:.6g}")
+        cosine = float(
+            np.dot(cli_logits, reference_logits)
+            / (np.linalg.norm(cli_logits) * np.linalg.norm(reference_logits))
+        )
+        print(
+            f"PoolFormer {case_name}: max absolute logit error {max_abs_error:.6g}, "
+            f"cosine {cosine:.6f}"
+        )
         assert max_abs_error <= limit, f"max_abs_error={max_abs_error}"
+        if "min_cosine" in case:
+            assert cosine >= case["min_cosine"], f"cosine={cosine}"
         native_top, ref_top = native["top_class"], reference["top_class"]
         assert native_top == ref_top
         assert int(c_payload["top_class"]) == ref_top

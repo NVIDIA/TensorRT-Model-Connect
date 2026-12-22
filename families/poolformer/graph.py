@@ -34,8 +34,10 @@ class _Graph:
         network: trt.INetworkDefinition,
         weights: dict[str, np.ndarray],
         precision: str = "fp32",
+        quant_ctx=None,
     ) -> None:
         self.network = network
+        self.quant_ctx = quant_ctx
         self.weights = weights
         self.trt_type, self.dtype = _TYPES[precision]
         self._keep_alive: list[np.ndarray] = []
@@ -96,13 +98,23 @@ class _Graph:
     ) -> trt.ITensor:
         kernel_weights = self.weight(f"{name}.weight", (out_channels, in_channels, kernel, kernel))
         bias_weights = self.weight(f"{name}.bias", (out_channels,))
-        layer = self.network.add_convolution_nd(
-            inp,
-            out_channels,
-            (kernel, kernel),
-            trt.Weights(kernel_weights),
-            trt.Weights(bias_weights),
-        )
+        if self.quant_ctx is not None and self.quant_ctx.should_quantize(name):
+            layer = self.network.add_convolution_nd(
+                self.quant_ctx.quantize_input(self.network, inp, name),
+                out_channels,
+                (kernel, kernel),
+                trt.Weights(self.trt_type),
+                trt.Weights(bias_weights),
+            )
+            layer.set_input(1, self.quant_ctx.kernel(self.network, name))
+        else:
+            layer = self.network.add_convolution_nd(
+                inp,
+                out_channels,
+                (kernel, kernel),
+                trt.Weights(kernel_weights),
+                trt.Weights(bias_weights),
+            )
         layer.stride_nd = (stride, stride)
         layer.padding_nd = (padding, padding)
         return layer.get_output(0)
@@ -180,7 +192,12 @@ def _block(
 
 
 def serialize(
-    weights: dict[str, np.ndarray], cfg: Config, *, verbose: bool, precision: str = "fp16"
+    weights: dict[str, np.ndarray],
+    cfg: Config,
+    *,
+    verbose: bool,
+    precision: str = "fp16",
+    quant_ctx=None,
 ) -> bytes:
     """Build and serialize one strongly typed TensorRT engine for PoolFormer."""
     if precision not in _TYPES:
@@ -191,8 +208,12 @@ def serialize(
     builder_config = builder.create_builder_config()
     builder_config.builder_optimization_level = 3
     builder_config.clear_flag(trt.BuilderFlag.TF32)
+    if quant_ctx is not None:
+        from .quantization import configure_fp8_build
 
-    graph = _Graph(network, weights, precision)
+        configure_fp8_build(builder_config, quant_ctx)
+
+    graph = _Graph(network, weights, precision, quant_ctx)
     pixels = network.add_input(
         "pixel_values", trt.float32, (1, cfg.num_channels, cfg.image_size, cfg.image_size)
     )

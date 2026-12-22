@@ -93,7 +93,7 @@ def test_build_rejects_dynamic_kv_cache(tmp_path: Path) -> None:
         {"context_parallel_size": 2},
         {"max_sequence_length": 4},
         {"video_num_frames": 2},
-        {"quantization": "fp8"},
+        {"quantization": "int8"},
         {"fp32_layers": (0,)},
         {"mtp_seq_len": 2},
         {"graph_transform": lambda _net, _idx: None},
