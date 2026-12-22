@@ -11,7 +11,7 @@ def test_backbone_resolves_to_spatial_features():
     )
     assert family == "textnet"
     assert support.default_task == "image_to_spatial_features"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
     assert (
         describe(
             ModelMetadata(
