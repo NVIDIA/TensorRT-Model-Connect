@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  not_covered: "qwen4_moe is not yet published in upstream Hugging Face Transformers and has no standalone reference adapter"

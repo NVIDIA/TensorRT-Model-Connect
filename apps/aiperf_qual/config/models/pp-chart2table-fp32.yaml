@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  not_covered: "pinned PaddlePaddle/PP-Chart2Table_safetensors revision returns HTTP 404 for its remote configuration module"

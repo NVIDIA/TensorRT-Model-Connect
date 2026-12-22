@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/reformer/reference/adapter.py
+  requirements: families/reformer/requirements.txt
+
+# Reformer Enwik8 is a byte-level character LM without an <unk> token; validate exact byte continuation parity.
+absolute: [reformer_continuation_parity]
+benchmarks:
+  reformer_continuation_parity:
+    suite: reformer-continuation-parity
+    metric: family_parity
+    gate:
+      checker: families.reformer.reference.validation:check_continuation_parity
+    suite_definition:
+      suite: reformer-enwik8-6
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/reformer/reference/inputs.py
+      selection: {method: first, count: 6}
+performance:
+  suite: {from_benchmark: reformer-continuation-parity}

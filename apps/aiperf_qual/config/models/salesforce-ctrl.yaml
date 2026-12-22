@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The catalog manifest builds a 32-token smoke profile, too short for MMLU prompts;
+# build at CTRL's full 256-token sequence length.
+candidate:
+  build:
+    max_sequence_length: 256
+
+reference:
+  requirements: families/ctrl/requirements.txt

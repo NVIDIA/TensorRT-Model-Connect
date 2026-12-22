@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/xcodec2/reference/adapter.py
+  requirements: families/xcodec2/requirements.txt
+  mode: eager
+
+absolute: [xcodec2_audio_parity]
+benchmarks:
+  xcodec2_audio_parity:
+    suite: xcodec2-audio-parity
+    metric: audio_parity
+    gate:
+      min_duration_ratio: 0.99
+      max_duration_ratio: 1.01
+      min_rms_ratio: 0.9
+      max_rms_ratio: 1.1
+      max_log_spectral_distance: 1.0
+    suite_definition:
+      suite: xcodec2-codes-6
+      version: 1
+      source:
+        kind: family_inputs
+        module: families/xcodec2/reference/inputs.py
+      selection: {method: first, count: 6}
+performance:
+  suite: {from_benchmark: xcodec2-audio-parity}

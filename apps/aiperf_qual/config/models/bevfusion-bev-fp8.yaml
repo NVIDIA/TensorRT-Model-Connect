@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 candidate:
-  model_directory: trtmc-reference/bevfusion-bev
+  model_directory: trtmc-reference/bevfusion-bev-fp8
 
 reference:
   requirements: families/bevfusion/requirements.txt
-  prepare: families/bevfusion/reference/prepare.py
+  prepare: families/bevfusion/reference/prepare_fp8.py
+  model_directory: trtmc-reference/bevfusion-bev
   adapter: families/bevfusion/reference/adapter.py
   precision: fp32
   mode: eager
