@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Kyutai STT requires 24 kHz mono English audio and a 384-frame window (12.5 Hz -> <= 25 s audio safely fits).
+absolute:
+  - name: librispeech
+    suite_definition: librispeech-test-clean-24k-500

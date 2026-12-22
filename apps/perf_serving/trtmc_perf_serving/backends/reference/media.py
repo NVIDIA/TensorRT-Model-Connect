@@ -161,8 +161,25 @@ class SpeechRecognition:
         audio = load_audio(str(required(request, "audio_path")), self.sample_rate)
         if self.kind != "seq2seq":
             return self._invoke_transducer(audio, request)
-        features = self.processor(audio, sampling_rate=self.sample_rate, return_tensors="pt").input_features
-        features = features.to(self.spec.device, self.spec.dtype)
+        import inspect
+
+        try:
+            proc_params = inspect.signature(self.processor.__call__).parameters
+        except (TypeError, ValueError):
+            proc_params = {}
+        if "audio" in proc_params:
+            encoded = self.processor(audio=audio, sampling_rate=self.sample_rate, return_tensors="pt")
+        else:
+            encoded = self.processor(audio, sampling_rate=self.sample_rate, return_tensors="pt")
+        if hasattr(encoded, "items"):
+            inputs = {
+                key: (value.to(self.spec.device, self.spec.dtype)
+                      if value.is_floating_point() else value.to(self.spec.device))
+                for key, value in encoded.items()
+                if hasattr(value, "to")
+            }
+        else:
+            inputs = {"input_features": encoded.input_features.to(self.spec.device, self.spec.dtype)}
         kwargs: dict[str, Any] = {
             "max_new_tokens": parse_int("max_new_tokens", request.get("max_new_tokens", 128), minimum=1),
         }
@@ -181,7 +198,10 @@ class SpeechRecognition:
 
         steps = DecodeSteps()
         kwargs["logits_processor"] = transformers.LogitsProcessorList([steps])
-        ids, model_ms = timed(lambda: self.model.generate(features, **kwargs))
+        if list(inputs.keys()) == ["input_features"]:
+            ids, model_ms = timed(lambda: self.model.generate(inputs["input_features"], **kwargs))
+        else:
+            ids, model_ms = timed(lambda: self.model.generate(**inputs, **kwargs))
         text = self.processor.batch_decode(ids, skip_special_tokens=True)[0]
         seconds = len(audio) / self.sample_rate
         return invocation({"text": text, "output_tokens": steps.count, "input_audio_seconds": seconds}, model_ms,
@@ -229,14 +249,28 @@ class DecodeSteps:
 
 
 class SpeechSynthesis:
-    """``generate_audio`` from ``prompt`` (Bark-style text-to-speech). ``BarkModel.generate`` runs its three
-    token models in turn, never ``BarkModel.forward``: compile mode compiles those three."""
+    """``generate_audio`` from ``prompt`` (Bark-style or VITS text-to-speech). ``BarkModel.generate`` runs its
+    three token models in turn, never ``BarkModel.forward``: compile mode compiles those three."""
+
+    kind = "bark"
 
     def __init__(self, spec: ReferenceSpec) -> None:
         require_generic_support(spec)
         import transformers
 
         self.spec = spec
+        config = transformers.AutoConfig.from_pretrained(spec.model, **spec.pretrained_kwargs())
+        if getattr(config, "model_type", None) == "vits":
+            self.kind = "vits"
+            self.processor = transformers.AutoTokenizer.from_pretrained(spec.model, **spec.pretrained_kwargs())
+            self.model = maybe_compile(
+                transformers.VitsModel.from_pretrained(
+                    spec.model, **spec.model_kwargs(), device_map=spec.device_map
+                ).eval(),
+                spec,
+            )
+            return
+        self.kind = "bark"
         self.processor = transformers.AutoProcessor.from_pretrained(spec.model, **spec.pretrained_kwargs())
         self.model = transformers.BarkModel.from_pretrained(
             spec.model, **spec.model_kwargs(), device_map=spec.device_map).eval()
@@ -245,17 +279,28 @@ class SpeechSynthesis:
                 maybe_compile(stage, spec)
 
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Invocation:
-        # Same generation as the accepted Bark reference: Bark's own (sampled) generation configs, a
-        # fixed seed (42 by default), and a semantic token budget only when the request sets one.
-        inputs = self.processor(str(required(request, "prompt"))).to(self.spec.device)
-        seed = parse_seed("seed", request.get("seed", 42))
-        torch.manual_seed(seed if seed >= 0 else 42)
-        kwargs = {}
-        max_new = parse_int("max_new_tokens", request.get("max_new_tokens", 0), minimum=0)
-        if max_new > 0:
-            kwargs["semantic_max_new_tokens"] = max_new
-        audio, model_ms = timed(lambda: self.model.generate(**inputs, **kwargs))
-        rate = int(self.model.generation_config.sample_rate)
+        if self.kind == "vits":
+            raw_seed = request.get("seed", 0)
+            seed = parse_seed("seed", raw_seed)
+            if seed < 0:
+                raise BackendError("vits seed must be nonnegative")
+            torch.manual_seed(seed)
+            encoded = self.processor(str(required(request, "prompt")), return_tensors="pt")
+            inputs = {k: v.to(self.spec.device) for k, v in encoded.items() if hasattr(v, "to")}
+            audio, model_ms = timed(lambda: self.model(**inputs).waveform)
+            rate = int(self.model.config.sampling_rate)
+        else:
+            # Same generation as the accepted Bark reference: Bark's own (sampled) generation configs, a
+            # fixed seed (42 by default), and a semantic token budget only when the request sets one.
+            seed = parse_seed("seed", request.get("seed", 42))
+            torch.manual_seed(seed if seed >= 0 else 42)
+            inputs = self.processor(str(required(request, "prompt"))).to(self.spec.device)
+            kwargs = {}
+            max_new = parse_int("max_new_tokens", request.get("max_new_tokens", 0), minimum=0)
+            if max_new > 0:
+                kwargs["semantic_max_new_tokens"] = max_new
+            audio, model_ms = timed(lambda: self.model.generate(**inputs, **kwargs))
+            rate = int(self.model.generation_config.sample_rate)
         observation = tensor_observation(audio, artifact_base)
         seconds = audio.shape[-1] / rate
         return invocation({**observation, "sample_rate": rate, "audio_seconds": seconds}, model_ms,

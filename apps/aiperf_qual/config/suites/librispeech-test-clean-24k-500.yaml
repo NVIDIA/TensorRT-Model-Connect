@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# LibriSpeech test-clean resampled once to 24 kHz mono (<= 25 s) for 24 kHz English ASR models (e.g. Kyutai STT).
+suite: librispeech-test-clean-24k-500
+version: 1
+source:
+  kind: aiperf_public
+  dataset: librispeech
+  label_column: text
+  cluster_column: speaker_id
+  audio_sample_rate: 24000
+  max_audio_seconds: 25.0
+selection: {method: seeded, field: speaker_id, count: 500}
+fields: {audio: audio_path}
+request:
+  max_new_tokens: 384
+  language: en

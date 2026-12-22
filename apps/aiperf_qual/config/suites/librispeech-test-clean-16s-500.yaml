@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# LibriSpeech test-clean <= 16 s resampled to 16 kHz and zero-padded to 256,000 samples on both sides,
+# matching fixed-window 16 s English ASR bundles (e.g. Moonshine Tiny) and preserving GroupNorm/mask parity.
+suite: librispeech-test-clean-16s-500
+version: 1
+source:
+  kind: aiperf_public
+  dataset: librispeech
+  label_column: text
+  cluster_column: speaker_id
+  audio_sample_rate: 16000
+  max_audio_seconds: 16.0
+  pad_audio_samples: 256000
+selection: {method: seeded, field: speaker_id, count: 500}
+fields: {audio: audio_path}
+request:
+  max_new_tokens: 96
+  language: en

@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Moonshine Tiny builds with a fixed 16 s (256,000-sample @ 16 kHz) audio window and max_sequence_length=128.
+absolute:
+  - name: librispeech
+    suite_definition: librispeech-test-clean-16s-500
