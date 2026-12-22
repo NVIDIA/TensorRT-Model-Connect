@@ -57,53 +57,59 @@ def adaptive_average(network, source, count):
     return g.concat(network, rows, axis=2)
 
 
-def conv_module(network, source, weights, prefix, padding=0):
-    hidden = g.add_conv2d(network, source, weights[prefix + ".conv.weight"], padding=(padding, padding))
+def conv_module(network, source, weights, prefix, padding=0, dtype=np.float32):
+    hidden = g.add_conv2d(network, source, weights[prefix + ".conv.weight"], padding=(padding, padding),
+                          dtype=dtype)
     # Keep the checkpoint BatchNorm inference equation explicit. TensorRT
     # owns any fusion with the preceding convolution and following ReLU.
     width = int(hidden.shape[1])
     shape = (1, width, 1, 1)
     hidden = network.add_elementwise(hidden,
-        g.add_constant(network, shape, weights[prefix + ".batch_norm.running_mean"]),
+        g.add_constant(network, shape, weights[prefix + ".batch_norm.running_mean"], dtype=dtype),
         trt.ElementWiseOperation.SUB).get_output(0)
     denominator = np.sqrt(weights[prefix + ".batch_norm.running_var"] + np.float32(1e-5))
-    hidden = network.add_elementwise(hidden, g.add_constant(network, shape, denominator),
+    hidden = network.add_elementwise(hidden, g.add_constant(network, shape, denominator, dtype=dtype),
         trt.ElementWiseOperation.DIV).get_output(0)
     hidden = network.add_elementwise(hidden,
-        g.add_constant(network, shape, weights[prefix + ".batch_norm.weight"]),
+        g.add_constant(network, shape, weights[prefix + ".batch_norm.weight"], dtype=dtype),
         trt.ElementWiseOperation.PROD).get_output(0)
     return g.add_relu(network, g.add_sum(network, hidden,
-        g.add_constant(network, shape, weights[prefix + ".batch_norm.bias"])))
+        g.add_constant(network, shape, weights[prefix + ".batch_norm.bias"], dtype=dtype)))
 
 
-def decode(network, features, weights, config):
-    laterals = [conv_module(network, feature, weights, f"decode_head.lateral_convs.{index}")
+def decode(network, features, weights, config, dtype=np.float32):
+    laterals = [conv_module(network, feature, weights, f"decode_head.lateral_convs.{index}", dtype=dtype)
                 for index, feature in enumerate(features[:-1])]
     top = features[-1]
     size = tuple(map(int, top.shape[2:]))
     pooled = [top]
     for index, count in enumerate(config["pool_scales"]):
         hidden = adaptive_average(network, top, count)
-        hidden = conv_module(network, hidden, weights, f"decode_head.psp_modules.{index}.1")
+        hidden = conv_module(network, hidden, weights, f"decode_head.psp_modules.{index}.1", dtype=dtype)
         pooled.append(g.add_resize_bilinear(network, hidden, size))
     laterals.append(conv_module(network, g.concat(network, pooled, axis=1), weights,
-                                "decode_head.bottleneck", padding=1))
+                                "decode_head.bottleneck", padding=1, dtype=dtype))
     for index in range(len(laterals) - 1, 0, -1):
         size = tuple(map(int, laterals[index - 1].shape[2:]))
         laterals[index - 1] = g.add_sum(network, laterals[index - 1],
                                       g.add_resize_bilinear(network, laterals[index], size))
-    outputs = [conv_module(network, feature, weights, f"decode_head.fpn_convs.{index}", padding=1)
+    outputs = [conv_module(network, feature, weights, f"decode_head.fpn_convs.{index}", padding=1,
+                           dtype=dtype)
                for index, feature in enumerate(laterals[:-1])]
     outputs.append(laterals[-1])
     size = tuple(map(int, outputs[0].shape[2:]))
     outputs = [outputs[0]] + [g.add_resize_bilinear(network, feature, size) for feature in outputs[1:]]
     hidden = conv_module(network, g.concat(network, outputs, axis=1), weights,
-                         "decode_head.fpn_bottleneck", padding=1)
+                         "decode_head.fpn_bottleneck", padding=1, dtype=dtype)
     return g.add_conv2d(network, hidden, weights["decode_head.classifier.weight"],
-                        weights["decode_head.classifier.bias"])
+                        weights["decode_head.classifier.bias"], dtype=dtype)
 
 
-def compile_engine(config, weights, height, width, verbose=False, debug=False):
+# Work type per precision: (TensorRT type, numpy type of the weights).
+WORK_TYPES = {"fp16": (trt.float16, np.float16), "fp32": (trt.float32, np.float32)}
+
+
+def compile_engine(config, weights, height, width, verbose=False, debug=False, precision="fp32"):
     backbone = dict(validate_config(config))
     backbone["out_indices"] = [1, 2, 3, 4]
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -112,10 +118,16 @@ def compile_engine(config, weights, height, width, verbose=False, debug=False):
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
+    work, dtype = WORK_TYPES[precision]
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, height, width))
-    features = build_swin(network, pixels, weights, backbone)
-    raw_logits = decode(network, features, weights, config)
+    # The engine I/O stays float32; the graph runs in the work type.
+    if work != trt.float32:
+        pixels = network.add_cast(pixels, work).get_output(0)
+    features = build_swin(network, pixels, weights, backbone, dtype=dtype)
+    raw_logits = decode(network, features, weights, config, dtype=dtype)
     logits = g.add_resize_bilinear(network, raw_logits, (height, width))
+    if work != trt.float32:
+        logits = network.add_cast(logits, trt.float32).get_output(0)
     logits.name = "logits"
     network.mark_output(logits)
     if debug:
@@ -151,8 +163,8 @@ def build(request, writer):
         raise NotImplementedError("upernet does not support dynamic_kv_cache")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("upernet does not support max_prefill_tokens")
-    if request.precision != "fp32" or request.task != "segmentation" or request.backend != "trt":
-        raise NotImplementedError("upernet requires static FP32 and tensor parallel size one")
+    if request.precision not in WORK_TYPES or request.task != "segmentation" or request.backend != "trt":
+        raise NotImplementedError("upernet requires FP16 or FP32 and the segmentation Task")
     for field, value, default in (("tensor_parallel_size", request.tensor_parallel_size, 1),
                            ("context_parallel_size", request.context_parallel_size, 1),
                            ("max_batch_size", request.max_batch_size, 1),
@@ -177,7 +189,8 @@ def build(request, writer):
         weights = {name: source.get_tensor(name) for name in source.keys()
                    if name.startswith(("backbone.", "decode_head."))}
     writer.set_header(family="upernet", task=request.task, backend=request.backend)
-    writer.add_bytes("engine.plan", compile_engine(config, weights, height, width, request.verbose))
+    writer.add_bytes("engine.plan", compile_engine(config, weights, height, width, request.verbose,
+                                                   precision=request.precision))
     runtime = {"height": height, "width": width, "num_classes": len(config["id2label"]),
                "image_mean": processor["image_mean"], "image_std": processor["image_std"]}
     writer.add_json("runtime.json", runtime)
