@@ -16,14 +16,21 @@ def _load(name: str) -> dict:
     return yaml.safe_load((MODELS_DIR / f"{name}.yaml").read_text(encoding="utf-8"))
 
 
-def test_fast_foundation_stereo_fp8_profile_wires_prepared_candidate_and_fp8_gate() -> None:
+def test_fast_foundation_stereo_fp8_profile_wires_prepared_candidate_and_inherits_sibling() -> None:
     cfg = _load("fast-foundation-stereo-fp8")
     assert cfg["candidate"]["model_directory"] == "trtmc-reference/Fast-FoundationStereo"
-    assert cfg["reference"]["adapter"] == "families/fast_foundation_stereo/reference/adapter.py"
-    assert cfg["reference"]["prepare"] == "families/fast_foundation_stereo/reference/prepare.py"
-    assert cfg["reference"]["requirements"] == "families/fast_foundation_stereo/requirements.txt"
-    assert cfg["absolute"] == ["disparity_parity"]
-    assert cfg["benchmarks"]["disparity_parity"]["gate"]["max_mean_epe"] == 2.0
+    from trtmc_aiperf_qual.config import Environment
+    from trtmc_aiperf_qual.models import resolve_model
+
+    resolved = resolve_model("fast-foundation-stereo-fp8", Environment({"repo": str(REPO_ROOT)}))
+    assert resolved["candidate"]["model_directory"] == "trtmc-reference/Fast-FoundationStereo"
+    assert (
+        resolved["reference"]["adapter"] == "families/fast_foundation_stereo/reference/adapter.py"
+    )
+    assert (
+        resolved["reference"]["prepare"] == "families/fast_foundation_stereo/reference/prepare.py"
+    )
+    assert resolved["absolute"][0]["gate"]["max_mean_epe"] == 0.1
 
 
 def test_pocket_tts_profile_wires_mlx_reference_adapter() -> None:
