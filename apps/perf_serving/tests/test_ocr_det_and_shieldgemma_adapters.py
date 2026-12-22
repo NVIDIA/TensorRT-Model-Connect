@@ -11,21 +11,22 @@ import sys
 import pytest
 import torch
 
-from families.pp_doclayout_v2.reference.validation import check_box_parity
-from families.shieldgemma2.reference.validation import check_policy_probabilities
-from families.slanext.reference.validation import check_table_structure_parity
 from trtmc_perf_serving.backends.base import BackendError
 from trtmc_perf_serving.backends.reference.common import ReferenceSpec
 
 REPO = Path(__file__).resolve().parents[3]
 
 
-def _load_adapter(rel_path: str):
+def _load_module(rel_path: str):
     spec_obj = importlib.util.spec_from_file_location(rel_path.replace("/", "_"), REPO / rel_path)
     assert spec_obj and spec_obj.loader
     module = importlib.util.module_from_spec(spec_obj)
     spec_obj.loader.exec_module(module)
-    return module.Adapter
+    return module
+
+
+def _load_adapter(rel_path: str):
+    return _load_module(rel_path).Adapter
 
 
 def _host():
@@ -116,6 +117,9 @@ def test_paddle_detection_adapters_format_xyxy_boxes_and_postprocess_thresholds(
 
 
 def test_slanext_and_shieldgemma2_adapters_and_validators(monkeypatch, tmp_path):
+    check_box_parity = _load_module("families/pp_doclayout_v2/reference/validation.py").check_box_parity
+    check_table_structure_parity = _load_module("families/slanext/reference/validation.py").check_table_structure_parity
+    check_policy_probabilities = _load_module("families/shieldgemma2/reference/validation.py").check_policy_probabilities
     class _FakeSlaProc:
         def __call__(self, *, images, return_tensors):
             return {"pixel_values": torch.zeros((1, 3, 512, 512))}
