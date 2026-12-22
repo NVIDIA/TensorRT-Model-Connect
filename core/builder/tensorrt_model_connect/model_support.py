@@ -181,39 +181,6 @@ def _read_object(path: Path) -> dict[str, Any]:
     return value
 
 
-def _snapshot_files(root: Path) -> tuple[str, ...]:
-    """List relative POSIX file paths under ``root``, descending into directory symlinks safely."""
-
-    try:
-        root_stat = os.stat(root)
-    except OSError:
-        return ()
-    files: list[str] = []
-    stack: list[tuple[Path, frozenset[tuple[int, int]]]] = [
-        (root, frozenset({(root_stat.st_dev, root_stat.st_ino)}))
-    ]
-    while stack:
-        current, ancestors = stack.pop()
-        try:
-            with os.scandir(current) as scanner:
-                entries = list(scanner)
-        except OSError:
-            continue
-        for entry in entries:
-            path = Path(entry.path)
-            try:
-                if entry.is_dir(follow_symlinks=True):
-                    info = entry.stat(follow_symlinks=True)
-                    key = (info.st_dev, info.st_ino)
-                    if key not in ancestors:
-                        stack.append((path, ancestors | {key}))
-                elif entry.is_file(follow_symlinks=True):
-                    files.append(path.relative_to(root).as_posix())
-            except OSError:
-                continue
-    return tuple(sorted(files))
-
-
 def load_model_metadata(model_dir: str | Path) -> ModelMetadata:
     """Read the standard Hugging Face identity files from a local snapshot."""
 
@@ -223,7 +190,9 @@ def load_model_metadata(model_dir: str | Path) -> ModelMetadata:
     if not index_path.exists():
         index_path = root / "modular_model_index.json"
     model_index = _read_object(index_path)
-    files = _snapshot_files(root)
+    files = tuple(
+        sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+    )
     if not files:
         raise ValueError(f"model snapshot is empty: {root}")
     return ModelMetadata(config=config, model_index=model_index, files=files)
@@ -290,7 +259,9 @@ def resolve_family(
                 "[support_resolution] family must be a lowercase identifier containing only letters, digits, "
                 "and underscores"
             )
-        selected = next((family for family in directories if family.name == requested_family), None)
+        selected = next(
+            (family for family in directories if family.name == requested_family), None
+        )
         if selected is None:
             raise FamilyResolutionError(
                 f"[support_resolution] unknown family {requested_family!r}; omit --family to discover compatible families"

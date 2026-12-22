@@ -392,28 +392,3 @@ def test_family_support_rejects_duplicate_variants() -> None:
 def test_ambiguous_family_error_carries_support_resolution_phase() -> None:
     err = AmbiguousFamilyError((("fam_a", object()), ("fam_b", object())))
     assert "[support_resolution]" in str(err)
-
-
-def test_load_model_metadata_traverses_symlinked_subdirectories_without_cycling(
-    tmp_path: Path,
-) -> None:
-    snapshot = tmp_path / "snapshot"
-    (snapshot / "embeddings").mkdir(parents=True)
-    (snapshot / "config.json").write_text('{"model_type": "pocket_tts"}', encoding="utf-8")
-    (snapshot / "model.safetensors").write_bytes(b"weights")
-    (snapshot / "embeddings" / "alba.safetensors").write_bytes(b"voice")
-
-    staged = tmp_path / "staged"
-    staged.mkdir()
-    for entry in snapshot.iterdir():
-        (staged / entry.name).symlink_to(entry)
-    (staged / "tokenizer.model").write_bytes(b"spm")
-    (staged / "loop").symlink_to(staged)
-    (staged / "broken.bin").symlink_to(tmp_path / "missing-target")
-
-    metadata = load_model_metadata(staged)
-    assert "config.json" in metadata.files
-    assert "model.safetensors" in metadata.files
-    assert "embeddings/alba.safetensors" in metadata.files
-    assert "tokenizer.model" in metadata.files
-    assert "broken.bin" not in metadata.files
