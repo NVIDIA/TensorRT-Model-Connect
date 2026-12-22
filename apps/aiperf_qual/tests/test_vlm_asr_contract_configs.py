@@ -27,7 +27,7 @@ def _env(tmp_path: Path) -> Environment:
     return Environment({"repo": str(REPO), "serve_python": "python3", "hf_datasets_cache": str(tmp_path)})
 
 
-def test_batch2_family_requirements_profiles_bind_existing_requirements_files(tmp_path):
+def test_family_requirements_profiles_bind_existing_requirements_files(tmp_path):
     env = _env(tmp_path)
     for profile, expected_req in _REQUIREMENTS_PROFILES.items():
         resolved = resolve_model(profile, env)
@@ -35,7 +35,7 @@ def test_batch2_family_requirements_profiles_bind_existing_requirements_files(tm
         assert (REPO / expected_req).is_file()
 
 
-def test_batch2_vlm_and_ctc_asr_profiles_match_family_request_contracts(tmp_path):
+def test_vlm_and_ctc_asr_profiles_match_family_request_contracts(tmp_path):
     env = _env(tmp_path)
 
     data2vec = resolve_model("data2vec-audio-base-960h", env)
