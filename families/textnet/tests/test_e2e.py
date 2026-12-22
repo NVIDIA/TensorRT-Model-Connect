@@ -16,36 +16,41 @@ from tools.e2e_evidence import record_evidence
 
 FAMILY = "textnet"
 TASKS = frozenset({"image_to_spatial_features"})
-MANIFEST = json.loads((Path(__file__).parent / "manifests/textnet-base.json").read_text())
+MANIFESTS = [
+    json.loads(path.read_text())
+    for path in sorted((Path(__file__).parent / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 
 
-@pytest.mark.parametrize("case_name", [case["name"] for case in MANIFEST["testcases"]])
+@pytest.mark.parametrize("case_name", list(CASES))
 def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
+    manifest, case = CASES[case_name]
     if not _selected(pytestconfig, case_name):
         pytest.skip("select textnet with an explicit E2E selector")
     import torch
     from PIL import Image
     from transformers import TextNetBackbone, TextNetImageProcessor
 
-    record_evidence("inputs", {"manifest": MANIFEST, "case_name": case_name})
+    record_evidence("inputs", {"manifest": manifest, "case_name": case_name})
     model_dir = os.environ.get("TRTMC_TEXTNET_MODEL_DIR")
     if not model_dir:
         from huggingface_hub import snapshot_download
 
         model_dir = snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     binary, runtime = Path(os.environ["TRTMC_BINARY"]), Path(os.environ["TRTMC_RUNTIME_ROOT"])
     assert (runtime / "libtrtmc_model_textnet.so").is_file()
-    bundle = tmp_path / MANIFEST["bundle"]
+    bundle = tmp_path / manifest["bundle"]
     build(
         BuildRequest(
             model_dir=Path(model_dir),
             output_path=bundle,
             family=FAMILY,
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
     torch.set_num_threads(4)
@@ -67,7 +72,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
                 "--runtime-root",
                 str(runtime),
                 "--task",
-                MANIFEST["task"],
+                manifest["task"],
                 "--image",
                 str(path),
             ],
@@ -94,7 +99,16 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             assert np.isfinite(values).all()
             record_evidence("native", values)
             record_evidence("reference", features)
-            np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
+            if "max_relative_l2" in case:
+                # 16-bit engines: bound the error of the whole map against its norm.
+                error = np.linalg.norm(values - features) / np.linalg.norm(features)
+                cosine = float(values.ravel() @ features.ravel()) / (
+                    np.linalg.norm(values) * np.linalg.norm(features)
+                )
+                assert error <= case["max_relative_l2"], (stage, error)
+                assert cosine >= case["min_cosine"], (stage, cosine)
+            else:
+                np.testing.assert_allclose(values, features, atol=0.001, rtol=0.0001)
         transform = actual["source_to_processed"]
         assert transform["scale_y"] == pytest.approx(height / source.shape[0])
         assert transform["scale_x"] == pytest.approx(width / source.shape[1])
@@ -112,7 +126,7 @@ def test_official_checkpoint_e2e(pytestconfig, tmp_path, case_name):
             "--runtime-root",
             str(runtime),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             "--image",
             str(path),
         ],

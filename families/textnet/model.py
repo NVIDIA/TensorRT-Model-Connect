@@ -96,26 +96,63 @@ def folded_batch_norm(weights, prefix, epsilon):
     return np.ascontiguousarray(scale), np.ascontiguousarray(bias)
 
 
-def build_engine(weights, cfg, runtime, *, verbose=False):
+def fused_block(weights, prefix, kernel, stride, in_channels, epsilon):
+    """Return one convolution weight and bias equal to the sum of a RepConv block's branches.
+
+    The main, vertical and horizontal convolutions (each with its batch norm folded) are
+    centered in the main kernel, and the identity batch norm becomes the center tap of the
+    matching input channel. Every branch uses the same stride and "same" padding, so the
+    fused convolution computes the block's pre-activation sum in one pass.
+    """
+
+    def branch(convolution, normalization):
+        scale, bias = folded_batch_norm(weights, prefix + normalization, epsilon)
+        weight = weights[prefix + convolution + ".weight"].astype(np.float32)
+        return weight * scale[:, None, None, None], bias.astype(np.float32)
+
+    parts = [branch(".main_conv", ".main_batch_norm")]
+    if kernel[1] != 1:
+        parts.append(branch(".vertical_conv", ".vertical_batch_norm"))
+    if kernel[0] != 1:
+        parts.append(branch(".horizontal_conv", ".horizontal_batch_norm"))
+    out_channels, _, height, width = parts[0][0].shape
+    weight = np.zeros_like(parts[0][0])
+    bias = np.zeros(out_channels, np.float32)
+    for part, part_bias in parts:
+        top, left = (height - part.shape[2]) // 2, (width - part.shape[3]) // 2
+        weight[:, :, top : top + part.shape[2], left : left + part.shape[3]] += part
+        bias += part_bias
+    if stride == 1 and in_channels == out_channels:
+        scale, identity_bias = folded_batch_norm(weights, prefix + ".rbr_identity", epsilon)
+        channels = np.arange(out_channels)
+        weight[channels, channels, height // 2, width // 2] += scale
+        bias += identity_bias
+    return weight, bias
+
+
+def build_engine(weights, cfg, runtime, *, precision="fp16", verbose=False):
+    if precision not in ("fp16", "fp32"):
+        raise NotImplementedError("textnet builds fp16 or fp32")
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 3
     settings.clear_flag(trt.BuilderFlag.TF32)
+    dtype = np.float16 if precision == "fp16" else np.float32
+    # trt.Weights borrows the numpy buffers, so they must outlive the build.
+    buffers = []
 
-    def conv(source, convolution, normalization, stride):
-        scale, bias = folded_batch_norm(weights, normalization, cfg["batch_norm_eps"])
-        weight = np.ascontiguousarray(weights[convolution + ".weight"] * scale[:, None, None, None])
+    def conv(source, weight, bias, stride):
+        weight = np.ascontiguousarray(weight, dtype=dtype)
+        bias = np.ascontiguousarray(bias, dtype=dtype)
+        buffers.extend((weight, bias))
         layer = network.add_convolution_nd(
             source, weight.shape[0], weight.shape[2:], trt.Weights(weight), trt.Weights(bias)
         )
         layer.stride_nd = (stride, stride)
         layer.padding_nd = tuple((v - 1) // 2 for v in weight.shape[2:])
         return layer.get_output(0)
-
-    def add(a, b):
-        return network.add_elementwise(a, b, trt.ElementWiseOperation.SUM).get_output(0)
 
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, -1, -1))
     edge, maximum = runtime["shortest_edge"], runtime["max_image_side"]
@@ -124,48 +161,31 @@ def build_engine(weights, cfg, runtime, *, verbose=False):
         "pixel_values", (1, 3, edge, edge), (1, 3, edge, edge), (1, 3, maximum, maximum)
     )
     settings.add_optimization_profile(profile)
-    hidden = conv(pixels, "textnet.stem.conv", "textnet.stem.batch_norm", 2)
+    hidden = pixels
+    if precision == "fp16":
+        hidden = network.add_cast(hidden, trt.float16).get_output(0)
+    scale, bias = folded_batch_norm(weights, "textnet.stem.batch_norm", cfg["batch_norm_eps"])
+    stem = weights["textnet.stem.conv.weight"] * scale[:, None, None, None]
+    hidden = conv(hidden, stem, bias, 2)
     hidden = network.add_activation(hidden, trt.ActivationType.RELU).get_output(0)
     outputs = [hidden]
-    for stage, (depth, kernels, strides) in enumerate(
-        zip(cfg["depths"], cfg["conv_layer_kernel_sizes"], cfg["conv_layer_strides"])
+    channels = cfg["hidden_sizes"][0]
+    for stage, (kernels, strides) in enumerate(
+        zip(cfg["conv_layer_kernel_sizes"], cfg["conv_layer_strides"])
     ):
         for index, (kernel, stride) in enumerate(zip(kernels, strides)):
             prefix = f"textnet.encoder.stages.{stage}.stage.{index}"
-            result = conv(hidden, prefix + ".main_conv", prefix + ".main_batch_norm", stride)
-            if kernel[1] != 1:
-                result = add(
-                    result,
-                    conv(
-                        hidden, prefix + ".vertical_conv", prefix + ".vertical_batch_norm", stride
-                    ),
-                )
-            if kernel[0] != 1:
-                result = add(
-                    result,
-                    conv(
-                        hidden,
-                        prefix + ".horizontal_conv",
-                        prefix + ".horizontal_batch_norm",
-                        stride,
-                    ),
-                )
-            if stride == 1 and int(hidden.shape[1]) == cfg["hidden_sizes"][stage + 1]:
-                scale, bias = folded_batch_norm(
-                    weights, prefix + ".rbr_identity", cfg["batch_norm_eps"]
-                )
-                identity = network.add_scale(
-                    hidden,
-                    trt.ScaleMode.CHANNEL,
-                    trt.Weights(bias),
-                    trt.Weights(scale),
-                    trt.Weights(np.ones_like(scale)),
-                ).get_output(0)
-                result = add(result, identity)
-            hidden = network.add_activation(result, trt.ActivationType.RELU).get_output(0)
+            weight, bias = fused_block(
+                weights, prefix, kernel, stride, channels, cfg["batch_norm_eps"]
+            )
+            hidden = conv(hidden, weight, bias, stride)
+            hidden = network.add_activation(hidden, trt.ActivationType.RELU).get_output(0)
+            channels = weight.shape[0]
         outputs.append(hidden)
     for index, output in zip(cfg["out_indices"], runtime["outputs"]):
         tensor = outputs[index]
+        if precision == "fp16":
+            tensor = network.add_cast(tensor, trt.float32).get_output(0)
         tensor.name = output["name"]
         network.mark_output(tensor)
     plan = builder.build_serialized_network(network, settings)
@@ -177,8 +197,8 @@ def build_engine(weights, cfg, runtime, *, verbose=False):
 def build(request, writer):
     if request.task != "image_to_spatial_features" or request.backend != "trt":
         raise ValueError("textnet supports image_to_spatial_features on TensorRT")
-    if request.precision != "fp32" or request.quantization not in (None, "none"):
-        raise NotImplementedError("textnet supports unquantized fp32")
+    if request.precision not in ("fp16", "fp32") or request.quantization not in (None, "none"):
+        raise NotImplementedError("textnet supports unquantized fp16 or fp32")
     if (
         request.max_batch_size != 1
         or request.tensor_parallel_size != 1
@@ -205,5 +225,8 @@ def build(request, writer):
 
     weights = load_file(str(Path(request.model_dir) / "model.safetensors"))
     writer.set_header(family="textnet", task=request.task, backend=request.backend)
-    writer.add_bytes("model.plan", build_engine(weights, cfg, runtime, verbose=request.verbose))
+    writer.add_bytes(
+        "model.plan",
+        build_engine(weights, cfg, runtime, precision=request.precision, verbose=request.verbose),
+    )
     writer.add_json("runtime.json", runtime)
