@@ -1,0 +1,16 @@
+{
+  "conditional_detr-d256-e6-d6-fe2048-fd2048-h8x8-q300-c7-w2.3100e+04-2.2565e+04": {
+    "model.encoder.layers.0.fc1": 0.02596497322831835,
+    "model.encoder.layers.0.fc2": 0.01499350368976593,
+    "model.encoder.layers.1.fc1": 0.03252605881009783,
+    "model.encoder.layers.1.fc2": 0.013558267482689448,
+    "model.encoder.layers.2.fc1": 0.03037132109914507,
+    "model.encoder.layers.2.fc2": 0.013341378952775682,
+    "model.encoder.layers.3.fc1": 0.0338949944291796,
+    "model.encoder.layers.3.fc2": 0.010489192392144884,
+    "model.encoder.layers.4.fc1": 0.03481870889663696,
+    "model.encoder.layers.4.fc2": 0.011027037033012934,
+    "model.encoder.layers.5.fc1": 0.04087957739830017,
+    "model.encoder.layers.5.fc2": 0.01024019398859569
+  }
+}
