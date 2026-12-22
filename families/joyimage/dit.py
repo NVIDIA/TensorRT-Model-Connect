@@ -194,14 +194,12 @@ def _block(graph, config, weights, name, image, text, emb, spatial_rotary, mask)
 
 
 def _text_mask(graph, text_length, image_tokens, text_tokens):
+    """Boolean key mask: every image token and the first ``text_length`` text tokens."""
     offsets = ops.constant(graph, np.arange(text_tokens, dtype=np.int32))
-    keep = graph.network.add_elementwise(
+    text_mask = graph.network.add_elementwise(
         offsets, text_length, trt.ElementWiseOperation.LESS
     ).get_output(0)
-    zeros = ops.constant(graph, np.zeros(text_tokens, dtype=np.float32))
-    blocked = ops.constant(graph, np.full(text_tokens, ops.MASKED_SCORE, dtype=np.float32))
-    text_mask = graph.network.add_select(keep, zeros, blocked).get_output(0)
-    image_mask = ops.constant(graph, np.zeros(image_tokens, dtype=np.float32))
+    image_mask = ops.constant(graph, np.ones(image_tokens, dtype=np.bool_))
     return ops.reshape(
         graph,
         ops.concat(graph, [image_mask, text_mask], 0),
@@ -249,8 +247,10 @@ def build_plan(
         ops.constant(graph, func(angles).reshape(1, image_tokens, 1, -1))
         for func in (np.cos, np.sin)
     )
-    mask = _text_mask(graph, text_length, image_tokens, text_tokens)
     for index in range(config.layers):
+        # One mask per block: TensorRT 11.5 failed to compile the denoiser when all 40
+        # attention layers shared one boolean mask tensor.
+        mask = _text_mask(graph, text_length, image_tokens, text_tokens)
         image, text = _block(
             graph,
             config,
