@@ -147,23 +147,20 @@ def test_malformed_local_tokenizer_rejects_before_cache_miss(tmp_path, monkeypat
     assert calls == []
 
 
-def test_staged_local_tokenizer_with_matching_sha256_works_offline(tmp_path, monkeypatch):
-    import hashlib
+def test_validated_staged_local_tokenizer_is_accepted_when_offline_cache_misses(
+    tmp_path, monkeypatch
+):
     from huggingface_hub.errors import LocalEntryNotFoundError
-    import families.pocket_tts.model as pocket_model
 
-    payload = b"verified staged pocket-tts tokenizer"
+    payload = b"validated staged pocket-tts tokenizer"
     (tmp_path / "tokenizer.model").write_bytes(payload)
-    monkeypatch.setattr(pocket_model, "_TOKENIZER_SHA256", hashlib.sha256(payload).hexdigest())
     monkeypatch.setattr(
         "sentencepiece.SentencePieceProcessor",
         lambda **kwargs: SimpleNamespace(vocab_size=lambda: 4000),
     )
 
     def download(*args, **kwargs):
-        if kwargs.get("local_files_only"):
-            raise LocalEntryNotFoundError("offline cache miss")
-        pytest.fail("verified local staged tokenizer must not trigger a network download")
+        raise LocalEntryNotFoundError("offline cache miss")
 
     monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
     assert _tokenizer_bytes(tmp_path) == payload

@@ -3,7 +3,6 @@
 
 """Build a batch-one Pocket TTS bundle from the MLX checkpoint."""
 
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -14,8 +13,6 @@ from .support import TOKENIZER_ID, TOKENIZER_REVISION, validate_config
 _MIN_SEQUENCE = 164
 _MAX_SEQUENCE = 1024
 _MAX_AUDIO_FRAMES = 256
-# Exact SHA-256 of kyutai/pocket-tts-without-voice-cloning@d4fdd22ae8c8e1cb3634e150ebeff1dab2d16df3/tokenizer.model.
-_TOKENIZER_SHA256 = "d461765ae179566678c93091c5fa6f2984c31bbe990bf1aa62d92c64d91bc3f6"
 
 
 def _unique_object(pairs):
@@ -51,9 +48,12 @@ def _tokenizer_bytes(model_dir):
     try:
         path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION, local_files_only=True)
     except LocalEntryNotFoundError:
-        if local_bytes is not None and hashlib.sha256(local_bytes).hexdigest() == _TOKENIZER_SHA256:
-            return local_bytes
-        path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION)
+        try:
+            path = hf_hub_download(*arguments, revision=TOKENIZER_REVISION)
+        except LocalEntryNotFoundError:
+            if local_bytes is not None:
+                return local_bytes
+            raise
     tokenizer = Path(path).read_bytes()
     if local_bytes is None:
         _validate_tokenizer(tokenizer)

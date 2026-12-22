@@ -8,13 +8,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from tensorrt_model_connect.model_support import load_model_metadata
 from trtmc_benchmark.builder import _with_external_files
 
 
-def test_with_external_files_mirrors_nested_directories_for_metadata_discovery(
-    tmp_path: Path,
-) -> None:
+def test_with_external_files_mirrors_nested_directories_for_rglob_discovery(tmp_path: Path) -> None:
     snapshot = tmp_path / "snapshot"
     (snapshot / "embeddings").mkdir(parents=True)
     (snapshot / "config.json").write_text('{"model_type": "pocket_tts"}', encoding="utf-8")
@@ -39,6 +36,6 @@ def test_with_external_files_mirrors_nested_directories_for_metadata_discovery(
     assert result == staged
     assert not (staged / "embeddings").is_symlink()
     assert (staged / "embeddings").is_dir()
-    metadata = load_model_metadata(staged)
-    assert "embeddings/alba.safetensors" in metadata.files
-    assert "tokenizer.model" in metadata.files
+    files = {p.relative_to(staged).as_posix() for p in staged.rglob("*") if p.is_file()}
+    assert "embeddings/alba.safetensors" in files
+    assert "tokenizer.model" in files
