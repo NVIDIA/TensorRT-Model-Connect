@@ -51,3 +51,25 @@ Set `TRTMC_TEXTNET_MODEL_DIR`, `TRTMC_BINARY`, and `TRTMC_RUNTIME_ROOT` to the
 pinned checkpoint, native CLI, and directory containing the family DSO.
 The E2E compares every map value with the independent Transformers reference,
 checks resize metadata in both orientations, and rejects out-of-profile input.
+
+## FP8 quantization study (not shipped)
+
+FP8 was measured on top of the fp16 build and is not used. Recipe (no official
+FP8 config exists; same as `timm_repvgg`): the fused 3x3, 3x1 and 1x3
+convolution of all 33 RepConv blocks with one weight scale per output channel
+and a static input scale (max over 306 document pages); the stem (3 input
+channels) stays fp16. The plan runs e4m3 implicit-GEMM convolution kernels.
+TensorRT 11.5, batch 1, 136 held-out document pages against PyTorch fp32:
+
+| Build | Engine 640x640 ms B200 / B300 | Plan MiB | Relative L2 error, worst page, stage1 to stage4 | Lowest cosine stage4 |
+|---|---|---|---|---|
+| fp16 (default) | 0.22 / 0.26 | 17.3 | 0.004 / 0.008 / 0.012 / 0.024 | 0.9997 |
+| FP8, all blocks | 0.21 / 0.28 | 9.0 | 0.12 / 0.21 / 0.39 / 0.59 | 0.83 |
+| FP8, stage1 only | 0.27 (B300) | 17.1 | 0.12 / 0.16 / 0.20 / 0.28 | 0.96 |
+
+Why not shipped: the feature maps change by 10% to 60% (relative L2), and even
+FP8 in the first stage alone gives 10% error, while fp16 stays below 2.5%.
+Speed does not pay for it: the engine is 1.07x faster on B200 and 0.95x on B300,
+and the engine is only 1% to 2% of a request (12.7 ms for a 648x432 page on
+B200, mostly CPU resize and output copy). NVFP4 does not apply: TensorRT has no
+FP4 convolution.
