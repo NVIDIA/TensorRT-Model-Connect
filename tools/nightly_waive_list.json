@@ -6,6 +6,12 @@
       "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/3995",
       "reason": "kandinsky5-lake-replay exceeds atol=0.01 pixel tolerance (max_abs 0.0102-0.0201) in nightly CI (#3995).",
       "testcase": "kandinsky5-lake-replay"
+    },
+    {
+      "family": "pika_h3_flex",
+      "issue": "https://github.com/NVIDIA/TensorRT-Model-Connect/issues/4040",
+      "reason": "pika-h3-flex-text-to-audio-video hits TRT execution context OOM (929 MB) during video decoder loading in nightly CI (#4040).",
+      "testcase": "pika-h3-flex-text-to-audio-video"
     }
   ]
 }
