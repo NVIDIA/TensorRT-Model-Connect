@@ -48,3 +48,33 @@ trtmc decode-audio xcodec.bundle --input codes.json --output decoded.wav
 
 The checkpoint E2E compares token indices and waveforms to Transformers. It
 uses a speech recording (see `ASSET_LICENSES.md`), a chirp and a short tone.
+
+## FP8 quantization study (not shipped)
+
+FP8 was measured and is not offered: it is no faster than the fp16 default on B200 or
+B300, quantizing HuBERT or the acoustic encoder changes 20% to 50% of the codes, and
+quantizing the acoustic decoder raises its error against Transformers about 40x. The
+only gain is a smaller plan.
+
+Recipe: the linears of every HuBERT encoder layer (attention and feed-forward) and
+the dense convolutions with at least 16 input and output channels of the acoustic
+encoder and decoder (the transposed up-sampling convolutions, the HuBERT feature
+extractor, the fusion layers and the quantizer stayed fp16), 126 layers, as
+`Quantize -> Dequantize(fp16) -> MatMul / Convolution` with an FP8 weight
+(per-output-channel scale `amax / 448`, computed at build time) and a static
+per-tensor input scale (max of `|input| / 448` over 16 LibriSpeech clean validation
+clips). The plans run FP8 GEMM kernels (about 65% of the profiled time is in layers
+that read FP8 tensors).
+
+TensorRT 11.5, 65,536 samples, 16 held-out LibriSpeech test-clean clips against
+Transformers FP32:
+
+| Item | fp16 (default) | FP8 all | FP8 HuBERT only | FP8 acoustic decoder only |
+|---|---|---|---|---|
+| Round trip with copies, B200 | 3.18 ms | 2.97 ms (1.07x) | 3.21 ms (0.99x) | 3.00 ms (1.06x) |
+| Round trip with copies, B300 | 2.93 ms | 2.96 ms (0.99x) | 2.96 ms (0.99x) | 3.04 ms (0.96x) |
+| Encode, B200 / B300 | 2.20 / 2.10 ms | 2.13 / 2.09 ms | 2.21 / 2.08 ms | 2.15 / 2.14 ms |
+| Plans (encoder + decoder) | 333 + 74 MiB | 243 + 67 MiB | 252 + 74 MiB | 333 + 67 MiB |
+| Codes equal to Transformers | 96.5% | 47.6% | 80.2% | 96.3% |
+| Decoder relative L2 on the reference codes, mean | 0.15% | 6.3% | 0.15% | 6.3% |
+| Non-finite values | 0 | 0 | 0 | 0 |
