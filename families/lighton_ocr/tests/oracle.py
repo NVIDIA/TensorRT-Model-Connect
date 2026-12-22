@@ -89,13 +89,32 @@ def validate_generation(observed, limits, *, max_new_tokens, expected_fragments,
             assert math.isfinite(observed[name]) and observed[name] >= 0
 
 
+def character_error_rate(actual, reference):
+    """Levenshtein distance between the two texts over the reference length."""
+    previous = list(range(len(actual) + 1))
+    for row, expected in enumerate(reference, 1):
+        current = [row]
+        for column, observed in enumerate(actual, 1):
+            current.append(min(previous[column] + 1, current[column - 1] + 1,
+                               previous[column - 1] + (observed != expected)))
+        previous = current
+    return previous[-1] / max(len(reference), 1)
+
+
 def compare_generation(actual, reference, limits, *, max_new_tokens, expected_fragments, vocab_size):
-    assert limits["generation_exact_token_ids"] is True
-    assert limits["generation_exact_text"] is True
+    exact_ids, exact_text = limits["generation_exact_token_ids"], limits["generation_exact_text"]
+    assert exact_ids in (True, False) and exact_text in (True, False)
     options = dict(max_new_tokens=max_new_tokens, expected_fragments=expected_fragments,
                    eos_token_ids=reference["eos_token_ids"], vocab_size=vocab_size)
     assert "prefill_ms" in actual and "decode_ms" in actual, "Native timing fields must be present"
     validate_generation(reference, limits, **options)
     validate_generation(actual, limits, **options)
-    assert actual["token_ids"] == reference["token_ids"], "Native/reference generated IDs differ"
-    assert actual["text"] == reference["text"], "Native/reference OCR text differs"
+    if exact_ids:
+        assert actual["token_ids"] == reference["token_ids"], "Native/reference generated IDs differ"
+    if exact_text:
+        assert actual["text"] == reference["text"], "Native/reference OCR text differs"
+    if not (exact_ids and exact_text):
+        bound = limits["generation_maximum_character_error_rate"]
+        assert 0 <= bound < 1, "The character error rate bound must be in [0, 1)"
+        error = character_error_rate(actual["text"], reference["text"])
+        assert error <= bound, f"Native/reference OCR character error rate {error:.4f} exceeds {bound}"

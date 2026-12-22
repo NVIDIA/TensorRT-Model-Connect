@@ -60,7 +60,7 @@ def _processor_config(directory, config):
             "image_mean": mean, "image_std": std}
 
 
-def runtime_config(directory, config, capacity):
+def runtime_config(directory, config, capacity, precision="fp32"):
     """Derive native request framing and image policy from original assets."""
     prefix, suffix = _prompt_tokens(directory, config)
     generation = json.loads((directory / "generation_config.json").read_text())
@@ -71,7 +71,7 @@ def runtime_config(directory, config, capacity):
     if capacity <= len(prefix) + len(suffix) + 1:
         raise ValueError("lighton_ocr sequence capacity must fit the image, prompt framing, and output")
     text = config.text_config
-    return {"format_version": 1, "precision": "fp32", "max_sequence_length": capacity,
+    return {"format_version": 1, "precision": precision, "max_sequence_length": capacity,
             "max_new_tokens": min(1024, capacity), "vocab_size": text["vocab_size"], "hidden_size": text["hidden_size"],
             "num_hidden_layers": text["num_hidden_layers"], "num_key_value_heads": text["num_key_value_heads"],
             "head_dim": text["head_dim"], "image_token_id": config.image_token_id,
@@ -85,8 +85,8 @@ def build(request, writer):
         raise ValueError("lighton_ocr builds only its own model family")
     if request.task != "images_text_to_text":
         raise ValueError("lighton_ocr builds the images_text_to_text task")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise ValueError("lighton_ocr requires the TensorRT backend and FP32 compute precision")
+    if request.backend != "trt" or request.precision not in {"bf16", "fp32"}:
+        raise ValueError("lighton_ocr requires the TensorRT backend and BF16 or FP32 compute precision")
     parallelism = (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size)
     if parallelism != (1, 1, 1) or any(type(value) is not int for value in parallelism):
         raise ValueError("lighton_ocr supports batch 1, TP1, and CP1")
@@ -97,7 +97,7 @@ def build(request, writer):
     if request.quantization not in {None, "none"}:
         raise ValueError("lighton_ocr requires unquantized weights and its compact request-owned K/V cache")
     if request.fp32_layers:
-        raise ValueError("lighton_ocr uses FP32 for the complete graph and does not accept layer overrides")
+        raise ValueError("lighton_ocr keeps its normalizations in FP32 and does not accept layer overrides")
     profile_overrides = (request.image_height, request.image_width, request.video_num_frames, request.mtp_seq_len)
     if any(value is not None for value in profile_overrides):
         raise ValueError("lighton_ocr uses its checkpoint image profile and does not support video or MTP options")
@@ -110,7 +110,7 @@ def build(request, writer):
         raise ValueError("lighton_ocr sequence capacity is outside the decoder's position range")
     if not (directory / "tokenizer.json").is_file():
         raise ValueError("lighton_ocr requires tokenizer.json in the checkpoint")
-    runtime = runtime_config(directory, config, capacity)
+    runtime = runtime_config(directory, config, capacity, request.precision)
     checkpoint = Checkpoint(directory, config)
     checkpoint.validate()
     from .graph import build_decoder_engine
@@ -127,9 +127,11 @@ def build(request, writer):
     writer.add_bytes("embedding.bin", embedding.tobytes())
     print("lighton_ocr: building the full Pixtral vision encoder and projector", flush=True)
     weights = checkpoint.vision()
-    writer.add_bytes("vision.plan", build_vision_engine(config, weights, verbose=request.verbose))
+    writer.add_bytes("vision.plan", build_vision_engine(config, weights, precision=request.precision,
+                                                         verbose=request.verbose))
     del weights
     gc.collect()
     print("lighton_ocr: building the full Qwen3 decoder and tied output head", flush=True)
     weights = checkpoint.decoder(embedding)
-    writer.add_bytes("decoder.plan", build_decoder_engine(config, weights, capacity, verbose=request.verbose))
+    writer.add_bytes("decoder.plan", build_decoder_engine(config, weights, capacity, precision=request.precision,
+                                                           verbose=request.verbose))

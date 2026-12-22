@@ -3,7 +3,7 @@
 
 """Recognize LightOnOCR independently of its legacy Mistral metadata."""
 
-from tensorrt_model_connect.model_support import family_support
+from tensorrt_model_connect.model_support import Variant, family_support
 
 
 describe = family_support(
@@ -11,5 +11,9 @@ describe = family_support(
     architectures=("LightOnOCRForConditionalGeneration", "LightOnOcrForConditionalGeneration"),
     tasks=("images_text_to_text",),
     default_task="images_text_to_text",
-    default_precision="fp32",
+    default_precision="bf16",
+    variants=(
+        Variant(precision="bf16"),
+        Variant(precision="fp32"),
+    ),
 )
