@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+absolute:
+  - name: ocrbench
+    request:
+      do_sample: false
+      temperature: null
+      top_k: null
+      top_p: null
+      use_chat_template: null
+      enable_thinking: null
