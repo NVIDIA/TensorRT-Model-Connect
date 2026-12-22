@@ -33,6 +33,48 @@ class ServingProfile:
         return self.worker_request["request"]
 
 
+_BASE_CONTROL_KEY_MAP = {
+    "height": "height",
+    "width": "width",
+    "image_height": "height",
+    "image_width": "width",
+    "num_steps": "num_steps",
+    "num_inference_steps": "num_steps",
+    "cfg_scale": "cfg_scale",
+    "guidance_scale": "guidance_scale",
+    "seed": "seed",
+    "temperature": "temperature",
+    "top_k": "top_k",
+    "top_p": "top_p",
+    "min_p": "min_p",
+    "repetition_penalty": "repetition_penalty",
+    "max_new_tokens": "max_new_tokens",
+    "use_chat_template": "use_chat_template",
+    "enable_thinking": "enable_thinking",
+    "language": "language",
+    "task": "task",
+    "source_language": "source_language",
+    "target_language": "target_language",
+    "num_frames": "num_frames",
+    "fps": "fps",
+    "duration_s": "duration_s",
+}
+
+
+def _testcase_control_defaults(model: ModelDescriptor, case_name: str | None) -> dict[str, Any]:
+    """Extract non-media request controls from a manifest testcase when a dataset suite supplies the inputs."""
+    from trtmc_benchmark.catalog import _select_testcase
+
+    testcase = _select_testcase(model, case_name)
+    raw: dict[str, Any] = {}
+    for source in (model.build_settings if isinstance(getattr(model, "build_settings", None), Mapping) else {}, testcase):
+        for key, value in source.items():
+            mapped = _BASE_CONTROL_KEY_MAP.get(key)
+            if mapped and value is not None:
+                raw[mapped] = value
+    return raw
+
+
 def resolve_profile(
     selector: str,
     *,
@@ -45,13 +87,14 @@ def resolve_profile(
     overrides: Mapping[str, Any] | None = None,
     request_optional: bool = False,
 ) -> ServingProfile:
-    """``request_optional`` (a server whose clients send whole requests): a testcase that is not a request
-    trtmc-bench can build (a family test that prepares its own inputs) gives an empty base request."""
+    """``request_optional`` (a server whose clients send whole requests, or a dataset suite using ``base_profile``):
+    a testcase whose media/prompt asset is absent still resolves, keeping declared scalar control defaults."""
     model = ManifestCatalog(manifest_root).resolve(selector)
     case = resolve_case(model, bundle or _UNUSED_BUNDLE, case_name=testcase, operation=operation,
                         selected_task=selected_task, overrides=overrides, bundle_only=request_optional)
     if case.request_error:
-        case = replace(case, request_error=None)
+        controls = _testcase_control_defaults(model, testcase) if request_optional else {}
+        case = replace(case, request_error=None, request={**controls, **dict(case.request or {})})
     request = case.with_values(runtime_root=runtime_root or Path("/")).worker_request()
     if runtime_root is None:
         request.pop("runtime_root")

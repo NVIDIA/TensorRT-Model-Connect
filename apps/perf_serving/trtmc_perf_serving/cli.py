@@ -105,6 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
     payload = commands.add_parser("payload", help="write aiperf mooncake_trace payloads for /v1/tasks")
     _profile_arguments(payload)
     payload.add_argument("--output", type=Path, required=True)
+    payload.add_argument("--request-optional", action="store_true",
+                         help="return declared scalar control defaults when the manifest testcase lacks input assets")
     return parser
 
 
@@ -219,7 +221,8 @@ def write_payload(arguments: argparse.Namespace) -> int:
 
     profile = resolve_profile(
         arguments.profile, manifest_root=arguments.manifest_root, testcase=arguments.testcase,
-        operation=arguments.operation, selected_task=arguments.selected_task, overrides=_overrides(arguments.sets))
+        operation=arguments.operation, selected_task=arguments.selected_task, overrides=_overrides(arguments.sets),
+        request_optional=bool(getattr(arguments, "request_optional", False)))
     record = {"payload": {"request": inline_files(dict(profile.base_request))}}
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     arguments.output.write_text(json.dumps(record) + "\n")
