@@ -212,8 +212,10 @@ class Graph:
         gate = self.cast(self.linear(x, name + ".gate_proj"), FP32)
         sigmoid = self.net.add_activation(gate, trt.ActivationType.SIGMOID).get_output(0)
         up = self.cast(self.linear(x, name + ".up_proj"), FP32)
-        gated = self.mul(self.mul(gate, sigmoid), up)
-        return self.cast(self.linear(gated, name + ".down_proj"), x.dtype)
+        # SiLU and the product stay FP32 and are rounded once to the work type, as the BF16
+        # reference feeds down_proj; an FP32 down_proj GEMM was half of the DiT step time.
+        gated = self.cast(self.mul(self.mul(gate, sigmoid), up), x.dtype)
+        return self.linear(gated, name + ".down_proj")
 
     def gather_embedding(self, ids, table):
         return self.net.add_gather(table, ids, 0).get_output(0)
