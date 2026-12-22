@@ -324,9 +324,15 @@ class TextGeneration:
                     return self.processor.apply_chat_template(messages, **template_kwargs)
                 except ValueError as error:
                     raise BackendError(str(error)) from error
-            inputs = self.processor(text=prompt, images=image, return_tensors="pt")
-            cfg = getattr(self, "config", None)
             image_token = getattr(self.processor, "image_token", None)
+            try:
+                inputs = self.processor(text=prompt, images=image, return_tensors="pt")
+            except ValueError:
+                if isinstance(image_token, str) and image_token and image_token not in prompt:
+                    inputs = self.processor(text=f"{image_token}{prompt}", images=image, return_tensors="pt")
+                else:
+                    raise
+            cfg = getattr(self, "config", None)
             image_token_id = getattr(cfg, "image_token_index", None)
             if image_token_id is None:
                 image_token_id = getattr(cfg, "image_token_id", None)

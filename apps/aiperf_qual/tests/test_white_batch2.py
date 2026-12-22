@@ -108,3 +108,31 @@ def test_text_generation_respects_explicit_use_chat_template_false_for_vlm_reque
     gen._inputs({"prompt": "Read it", "image_path": str(tmp_path / "x.png"), "use_chat_template": False})
     gen._inputs({"prompt": "Read it", "image_path": str(tmp_path / "x.png")})
     assert called == ["raw:Read it", "chat"]
+
+
+def test_text_generation_retries_with_image_token_when_raw_vlm_processor_rejects_missing_placeholder(
+    monkeypatch, tmp_path
+):
+    seen: list[str] = []
+
+    class _FakeIdefics2Proc:
+        image_token = "<image>"
+        chat_template = "{{ messages }}"
+        tokenizer = SimpleNamespace(chat_template="{{ messages }}")
+
+        def __call__(self, *, text, images, return_tensors):
+            seen.append(text)
+            if "<image>" not in text:
+                raise ValueError("The number of images in the text [0] and images [1] should be the same.")
+            return {"input_ids": torch.tensor([[1, 32001, 2]]), "attention_mask": torch.tensor([[1, 1, 1]])}
+
+    monkeypatch.setattr(text, "load_image", lambda path: "fake-img")
+    gen = object.__new__(text.TextGeneration)
+    gen.processor = _FakeIdefics2Proc()
+    gen.tokenizer = gen.processor.tokenizer
+    gen.config = SimpleNamespace(image_token_id=32001)
+    gen.encoder_decoder = False
+
+    out = gen._inputs({"prompt": "Read it", "image_path": str(tmp_path / "x.png"), "use_chat_template": False})
+    assert seen == ["Read it", "<image>Read it"]
+    assert int(out["input_ids"][0, 1]) == 32001
