@@ -142,8 +142,6 @@ def _build(model_dir: Path, bundle: Path, manifest: dict, timeout: int) -> None:
         "tensorrt_model_connect",
         "build",
         str(model_dir),
-        "--output",
-        str(bundle),
         "--family",
         FAMILY,
         "--task",
@@ -165,9 +163,56 @@ def _build(model_dir: Path, bundle: Path, manifest: dict, timeout: int) -> None:
             command.extend(("--" + option.replace("_", "-"), str(value)))
     for layer in manifest.get("fp32_layers", ()):
         command.extend(("--fp32-layer", str(layer)))
-    record_evidence("build_process", {"argv": command})
-    # The child owns the builder and its CUDA allocations until it exits.
-    subprocess.run(command, check=True, timeout=timeout)
+    # The child releases its CUDA allocations on exit. The parent can clean up
+    # the bundle writer's sibling files even when a timeout kills the child.
+    with tempfile.TemporaryDirectory(prefix=".pika-build-", dir=bundle.parent) as scratch:
+        staged_bundle = Path(scratch) / bundle.name
+        command.extend(("--output", str(staged_bundle)))
+        record_evidence("build_process", {"argv": command})
+        subprocess.run(command, check=True, timeout=timeout)
+        staged_bundle.replace(bundle)
+
+
+@pytest.mark.parametrize(
+    ("mode", "error"),
+    [
+        ("success", None),
+        ("failure", subprocess.CalledProcessError),
+        ("timeout", subprocess.TimeoutExpired),
+    ],
+)
+def test_build_scratch_cleanup(mode, error, tmp_path, monkeypatch, capfd):
+    fake_cli = tmp_path / "builder" / "tensorrt_model_connect"
+    fake_cli.mkdir(parents=True)
+    (fake_cli / "__init__.py").touch()
+    (fake_cli / "__main__.py").write_text(
+        "import os, pathlib, sys, time\n"
+        "bundle = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])\n"
+        "scratch = bundle.parent / 'writer-scratch'\n"
+        "scratch.mkdir()\n"
+        "(scratch / 'engine.plan').write_text('temporary engine')\n"
+        "bundle.write_text('new bundle')\n"
+        "print('build diagnostic', file=sys.stderr, flush=True)\n"
+        "mode = os.environ['PIKA_TEST_BUILD_MODE']\n"
+        "if mode == 'timeout': time.sleep(60)\n"
+        "sys.exit(2 if mode == 'failure' else 0)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(fake_cli.parent))
+    monkeypatch.setenv("PIKA_TEST_BUILD_MODE", mode)
+    _, manifest, _ = CASES["pika-h3-flex-text-to-audio-video"]
+    bundle = tmp_path / manifest["bundle"]
+    bundle.write_text("existing bundle", encoding="utf-8")
+    if error is None:
+        _build(tmp_path, bundle, manifest, timeout=10)
+    else:
+        with pytest.raises(error):
+            _build(tmp_path, bundle, manifest, timeout=2 if mode == "timeout" else 10)
+    assert bundle.read_text(encoding="utf-8") == (
+        "new bundle" if error is None else "existing bundle"
+    )
+    assert set(tmp_path.iterdir()) == {fake_cli.parent, bundle}
+    assert "build diagnostic" in capfd.readouterr().err
 
 
 def test_native_tokenizer(case_name):
