@@ -12,7 +12,9 @@ REPO = Path(__file__).resolve().parents[3]
 
 
 def _env(tmp_path: Path) -> Environment:
-    return Environment({"repo": str(REPO), "serve_python": "python3", "hf_datasets_cache": str(tmp_path)})
+    return Environment(
+        {"repo": str(REPO), "serve_python": "python3", "hf_datasets_cache": str(tmp_path)}
+    )
 
 
 def test_final_tail_profiles_resolve_cleanly(tmp_path):
@@ -31,13 +33,22 @@ def test_final_tail_profiles_resolve_cleanly(tmp_path):
 
     ref = resolve_model("reformer-enwik8", env)
     assert ref["reference"]["adapter"] == "families/reformer/reference/adapter.py"
-    assert ref["absolute"][0]["gate"]["checker"] == "families.reformer.reference.validation:check_continuation_parity"
+    assert (
+        ref["absolute"][0]["gate"]["checker"]
+        == "families.reformer.reference.validation:check_continuation_parity"
+    )
 
     xc = resolve_model("xcodec2", env)
     assert xc["reference"]["adapter"] == "families/xcodec2/reference/adapter.py"
     assert xc["absolute"][0]["metric"] == "audio_parity"
 
-    for nc in ("qwen4-35b-a3b-fp8", "pp-chart2table-fp32"):
-        m = resolve_model(nc, env)
-        assert m["reference"]["backend"] == "unsupported"
-        assert m["reference"].get("not_covered")
+    qwen4 = resolve_model("qwen4-35b-a3b-fp8", env)
+    assert qwen4["reference"]["adapter"] == "families/qwen4_moe_fp8/reference/adapter.py"
+    assert qwen4["reference"]["requirements"] == "families/qwen4_moe_fp8/tests/requirements.txt"
+    assert qwen4["reference"]["trust_remote_code"] is True
+    assert qwen4["absolute"][0]["suite_definition"]["letterbox"] == [320, 320]
+
+    chart = resolve_model("pp-chart2table-fp32", env)
+    assert chart["reference"]["adapter"] == "families/got_ocr2/reference/chart2table_adapter.py"
+    assert chart["reference"]["requirements"] == "families/got_ocr2/requirements.txt"
+    assert chart["absolute"][0]["suite"] == "ocrbench-text"
