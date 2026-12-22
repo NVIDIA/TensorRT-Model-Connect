@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# PP-LCNet was added to Transformers after the base serving image's 5.2.0 release.
+transformers==5.20.0
+numpy>=2,<2.5
+Pillow==13.0.0
