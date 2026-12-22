@@ -130,3 +130,70 @@ def test_legacy_text_controls_keep_coercions_and_top_level_precedence(tmp_path):
         "top_p": 0.8, "min_p": 0.1, "seed": 17, "repetition_penalty": 1.5,
         "use_chat_template": False, "enable_thinking": False,
     }
+
+
+# E2E manifests name their test inputs in other ways; the benchmark times the first entry.
+@pytest.mark.parametrize("task", ["text_continuation", "text_generation", "text_to_token_features"])
+@pytest.mark.parametrize("field", ["prompts", "texts", "queries", "questions"])
+def test_e2e_manifest_text_lists_use_the_first_entry(tmp_path, task, field):
+    resolved = resolve_task_case(task, {"name": "c", field: ["first", "second"]}, tmp_path)
+    assert resolved.request["prompt"] == "first"
+
+
+@pytest.mark.parametrize("case", [
+    {"query": "a photo"}, {"requests": [{"prompt": "a photo", "seed": 1}]},
+    {"inputs": ["a photo", "a dog"]}, {"inputs": [{"text": "a photo", "role": "query"}]},
+])
+def test_e2e_manifest_single_text_requests_and_text_batches(tmp_path, case):
+    assert resolve_task_case("text_generation", case, tmp_path).request["prompt"] == "a photo"
+
+
+def test_e2e_manifest_inputs_text_is_a_prompt(tmp_path):
+    assert resolve_task_case("text_to_speech", {"inputs": {"text": "hello"}}, tmp_path).request["prompt"] == "hello"
+
+
+@pytest.mark.parametrize("field", ["input_fixture", "input_text_file"])
+@pytest.mark.parametrize(("name", "content"), [("p.json", '{"prompt": "from json"}'), ("p.txt", "from json\n")])
+def test_e2e_manifest_text_files_are_read_from_tests_data(tmp_path, field, name, content):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / name).write_text(content, encoding="utf-8")
+    for task in ("text_continuation", "text_generation"):
+        assert resolve_task_case(task, {field: name}, tmp_path).request["prompt"] == "from json"
+
+
+def test_explicit_prompt_still_wins_over_e2e_manifest_text(tmp_path):
+    case = {"prompt": "explicit", "prompts": ["batch"]}
+    assert resolve_task_case("text_continuation", case, tmp_path).request["prompt"] == "explicit"
+    assert resolve_task_case("text_generation", case, tmp_path).request["prompt"] == "explicit"
+    with pytest.raises(BenchmarkError, match="requires a prompt"):
+        resolve_task_case("text_continuation", {"prompts": []}, tmp_path)
+
+
+def test_relative_assets_fall_back_to_tests_data(tmp_path):
+    (tmp_path / "data").mkdir()
+    image = tmp_path / "data" / "cat.png"
+    image.write_bytes(b"png")
+    case = {"prompt": "What is this?", "image": "cat.png"}
+    assert resolve_task_case("images_text_to_text", case, tmp_path).request["image_path"] == str(image)
+    (tmp_path / "cat.png").write_bytes(b"root")
+    assert resolve_task_case("images_text_to_text", case, tmp_path).request["image_path"] == str(tmp_path / "cat.png")
+    with pytest.raises(BenchmarkError, match="does not exist"):
+        resolve_task_case("images_text_to_text", {"prompt": "x", "image": "dog.png"}, tmp_path)
+
+
+def test_e2e_manifest_image_batch_uses_the_first_image(tmp_path):
+    (tmp_path / "data").mkdir()
+    for name in ("a.jpg", "b.jpg"):
+        (tmp_path / "data" / name).write_bytes(b"jpg")
+    case = {"questions": ["What is this?"], "test_images": ["data/a.jpg", "data/b.jpg"]}
+    request = resolve_task_case("images_text_to_text", case, tmp_path).request
+    assert request["image_path"] == str(tmp_path / "data" / "a.jpg")
+    assert request["prompt"] == "What is this?"
+
+
+def test_e2e_manifest_top_level_audio(tmp_path):
+    (tmp_path / "data").mkdir()
+    audio = tmp_path / "data" / "speech.wav"
+    audio.write_bytes(b"wav")
+    request = resolve_task_case("speech_transcription", {"audio": "speech.wav"}, tmp_path).request
+    assert request["audio_path"] == str(audio)

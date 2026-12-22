@@ -965,15 +965,56 @@ def _semantic_prompt(case: Mapping[str, Any], root: Path, target: str = "prompt"
     if file is not _MISSING:
         if not isinstance(file, str) or not file:
             raise BenchmarkError("prompt_file must be a path string")
-        path = _asset(file, root)
-        value = path.read_text(encoding="utf-8").strip()
-        if path.suffix == ".json":
-            parsed = json.loads(value)
-            value = parsed.get("prompt") if isinstance(parsed, Mapping) else None
+        value = _prompt_file_text(file, root)
         if not isinstance(value, str):
             raise BenchmarkError("prompt file must contain a string prompt")
         return value
+    value = _e2e_manifest_text(case, root)
+    if value is not None:
+        return value
     raise BenchmarkError("testcase requires a prompt")
+
+
+def _prompt_file_text(file: str, root: Path) -> Any:
+    path = _asset(file, root)
+    value = path.read_text(encoding="utf-8").strip()
+    if path.suffix == ".json":
+        parsed = json.loads(value)
+        value = parsed.get("prompt") if isinstance(parsed, Mapping) else None
+    return value
+
+
+# E2E manifests also name their test text in these fields (a list holds the E2E
+# batch; the benchmark times its first entry).
+_E2E_TEXT_FIELDS = ("prompts", "texts", "queries", "query", "questions", "question", "requests")
+_E2E_TEXT_FILES = ("input_fixture", "input_text_file")
+
+
+def _first_text(value: Any) -> str | None:
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if isinstance(value, Mapping):
+        value = value.get("prompt", value.get("text"))
+    return value if isinstance(value, str) and value else None
+
+
+def _e2e_manifest_text(case: Mapping[str, Any], root: Path) -> str | None:
+    """The first test text of an E2E manifest testcase that has no ``prompt`` field."""
+    for name in _E2E_TEXT_FIELDS:
+        value = _first_text(case.get(name))
+        if value is not None:
+            return value
+    inputs = case.get("inputs")
+    value = _first_text(inputs if isinstance(inputs, list) else (inputs or {}).get("text"))
+    if value is not None:
+        return value
+    for name in _E2E_TEXT_FILES:
+        file = case.get(name)
+        if isinstance(file, str) and file:
+            value = _prompt_file_text(file, root)
+            if isinstance(value, str) and value:
+                return value
+    return None
 
 
 def _text_source_request(case: Mapping[str, Any], root: Path) -> dict[str, Any]:
@@ -1589,6 +1630,9 @@ def _transcription_request(
 
 def _inputs(case: Mapping[str, Any]) -> Mapping[str, Any]:
     value = case.get("inputs", {})
+    if isinstance(value, list):
+        # An E2E batch of texts, read by _e2e_manifest_text; no named inputs.
+        return {}
     if not isinstance(value, Mapping):
         raise BenchmarkError("testcase inputs must be an object")
     return value
@@ -1603,7 +1647,7 @@ def _prompt(case: Mapping[str, Any], root: Path) -> str:
         if isinstance(value, str) and value:
             return value
     inputs = _inputs(case)
-    for key in ("prompt", "source_text"):
+    for key in ("prompt", "source_text", "text"):
         value = inputs.get(key)
         if isinstance(value, str) and value:
             return value
@@ -1617,13 +1661,13 @@ def _prompt(case: Mapping[str, Any], root: Path) -> str:
         ) + str(repeated.get("suffix", ""))
     prompt_file = case.get("prompt_file")
     if isinstance(prompt_file, str) and prompt_file:
-        path = _asset(prompt_file, root)
-        value = path.read_text(encoding="utf-8").strip()
-        if path.suffix == ".json":
-            parsed = json.loads(value)
-            value = str(parsed.get("prompt", ""))
+        value = _prompt_file_text(prompt_file, root)
+        value = "" if value is None else str(value)
         if value:
             return value
+    value = _e2e_manifest_text(case, root)
+    if value:
+        return value
     raise BenchmarkError("testcase requires a non-empty prompt")
 
 
@@ -1634,6 +1678,11 @@ def _image_path(case: Mapping[str, Any], root: Path) -> str:
         return _semantic_asset(record, root, *keys)
     # Keep the existing outer spelling and precedence for older manifests.
     source = case if any(isinstance(case.get(k), str) and case[k] for k in keys) else _inputs(case)
+    images = case.get("test_images")
+    if source is not case and not any(isinstance(source.get(k), str) and source[k] for k in keys) \
+            and isinstance(images, list) and images and isinstance(images[0], str) and images[0]:
+        # An E2E batch of images; the benchmark times the first.
+        return str(_asset(images[0], root))
     return _required_asset(source, keys, root, "image")
 
 
@@ -1644,7 +1693,7 @@ def _audio_path(case: Mapping[str, Any], root: Path) -> str:
         return _semantic_asset(record, root, *keys)
     inputs = _inputs(case)
     for mapping, keys in (
-        (case, ("test_input_audio", "audio_path")),
+        (case, ("test_input_audio", "audio_path", "audio")),
         (inputs, ("audio", "speech_source_relative_path", "audio_path", "test_input_audio")),
     ):
         try:
@@ -1674,6 +1723,11 @@ def _required_asset(
 def _asset(value: str, root: Path) -> Path:
     path = Path(value).expanduser()
     resolved = path if path.is_absolute() else (root / path).resolve()
+    if not resolved.is_file() and not path.is_absolute():
+        # Most family E2E tests read manifest assets from tests/data.
+        in_data = (root / "data" / path).resolve()
+        if in_data.is_file():
+            return in_data
     if not resolved.is_file():
         raise BenchmarkError(f"benchmark asset does not exist: {resolved}")
     return resolved
