@@ -9,7 +9,7 @@ _SUPPORT = FamilySupport(
     tasks=("image_to_boxes",),
     default_task="image_to_boxes",
     default_precision="fp16",
-    variants=(Variant("fp16"), Variant("fp32")),
+    variants=(Variant("fp16"), Variant("fp32"), Variant("fp16", quantization="fp8")),
 )
 
 

@@ -1,0 +1,21 @@
+{
+  "name": "fashion-object-detection-fp8",
+  "family": "conditional_detr",
+  "task": "image_to_boxes",
+  "hf_id": "yainage90/fashion-object-detection",
+  "hf_revision": "fb0a4ff27adfe56500ab4d36e2586436eb1d2979",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "max_sequence_length": 1,
+  "bundle": "fashion-object-detection-fp8.bundle",
+  "testcases": [
+    {
+      "name": "fashion-object-detection-fp8",
+      "premerge": true,
+      "test_image": "data/person.png",
+      "min_iou": 0.99,
+      "max_score_diff": 0.02
+    }
+  ],
+  "quantization": "fp8"
+}
