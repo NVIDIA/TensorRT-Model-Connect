@@ -49,7 +49,7 @@ def main() -> int:
                     "token_ids": padded,
                     "attention_mask": mask,
                     "segment_ids": [0] * 64,
-                    "blocked_attention": [],
+                    "blocked_attention": [0] * (64 * 64),
                     "prediction_positions": [mask_pos],
                 },
             })
