@@ -572,15 +572,38 @@ def _buildable_model_dir(family: str, model_dir: Path, destination: Path) -> Pat
         ) from error
 
 
-def _mirror_checkpoint_tree(source: Path, destination: Path) -> None:
+def _mirror_checkpoint_tree(
+    source: Path,
+    destination: Path,
+    *,
+    _ancestors: frozenset[tuple[int, int]] | None = None,
+    _dest_key: tuple[int, int] | None = None,
+) -> None:
     """Mirror ``source`` into ``destination`` with real directories and file symlinks so ``Path.rglob`` sees nested files."""
+    src_stat = source.stat()
+    src_key = (src_stat.st_dev, src_stat.st_ino)
+    ancestors = frozenset({src_key}) if _ancestors is None else (_ancestors | {src_key})
     destination.mkdir(parents=True, exist_ok=True)
+    if _dest_key is None:
+        dst_stat = destination.stat()
+        _dest_key = (dst_stat.st_dev, dst_stat.st_ino)
     for entry in source.iterdir():
         target = destination / entry.name
-        if entry.is_dir():
+        if entry.is_symlink():
+            if entry.is_dir():
+                raise BenchmarkError(
+                    f"refusing to traverse directory symlink in checkpoint: {entry}"
+                )
+            if not target.exists() and not target.is_symlink():
+                target.symlink_to(entry.resolve())
+        elif entry.is_dir():
+            info = entry.stat()
+            entry_key = (info.st_dev, info.st_ino)
+            if entry_key in ancestors or entry_key == _dest_key:
+                continue
             if target.is_symlink():
                 target.unlink()
-            _mirror_checkpoint_tree(entry, target)
+            _mirror_checkpoint_tree(entry, target, _ancestors=ancestors, _dest_key=_dest_key)
         elif not target.exists() and not target.is_symlink():
             target.symlink_to(entry.resolve())
 
