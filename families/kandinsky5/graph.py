@@ -13,13 +13,9 @@ class TextGraph(torch.nn.Module):
         self.model = model
 
     def forward(self, input_ids):
-        positions = torch.arange(input_ids.shape[1], device=input_ids.device)
-        mask = torch.where(
-            positions[None, :] <= positions[:, None], 0.0, torch.finfo(torch.float32).min
-        )[None, None]
+        # Use the publisher's causal attention on the complete prompt prefix.
         return self.model(
             input_ids=input_ids.to(torch.int64),
-            attention_mask=mask,
             use_cache=False,
             return_dict=True,
         ).last_hidden_state[:, 41:]
@@ -63,15 +59,18 @@ class DenoisingGraph(torch.nn.Module):
         self.model = model
         lower_rms_norms(model)
 
-    def forward(self, sample, conditioning, pooled, timestep):
-        # Diffusers owns the rotary coefficients and the FP32-to-BF16 rounding.
-        positions = [torch.arange(size, device=sample.device) for size in self.visual_grid]
+    def forward(self, sample, conditioning, pooled, timestep, visual_positions):
+        # Keep the spatial sine and cosine in the engine. Constant folding on
+        # the CPU can change FP32 coefficients enough to flip the later BF16 cast.
+        frames = torch.arange(
+            self.visual_grid[0], device=visual_positions.device, dtype=visual_positions.dtype
+        )
         result = self.model(
             hidden_states=sample.permute(0, 2, 3, 1).unsqueeze(1),
             encoder_hidden_states=conditioning,
             pooled_projections=pooled,
             timestep=timestep,
-            visual_rope_pos=positions,
+            visual_rope_pos=(frames, visual_positions, visual_positions),
             text_rope_pos=torch.arange(conditioning.shape[1], device=sample.device),
             scale_factor=[1.0, 1.0, 1.0],
             sparse_params=None,
@@ -134,8 +133,14 @@ def export_plan(module, inputs, names, output, directory: Path, *, mode, verbose
         )
     if [network.get_input(i).name for i in range(network.num_inputs)] != list(names):
         raise ValueError("kandinsky5 graph inputs disagree with its native contract")
+    precision_weights = None
+    if mode in ("text", "clip", "denoiser"):
+        from .precision import bind_precision
+
+        precision_weights = bind_precision(network, path, mode)
     config = builder.create_builder_config()
     config.builder_optimization_level = 3
+    config.max_aux_streams = 0
     config.clear_flag(trt.BuilderFlag.TF32)
     if mode in ("text", "denoiser"):
         profile = builder.create_optimization_profile()
@@ -145,6 +150,7 @@ def export_plan(module, inputs, names, output, directory: Path, *, mode, verbose
             profile.set_shape("conditioning", (1, 1, 3584), (1, 32, 3584), (1, 512, 3584))
         config.add_optimization_profile(profile)
     plan = builder.build_serialized_network(network, config)
+    del precision_weights
     if plan is None:
         raise RuntimeError("kandinsky5 TensorRT component build failed")
     return bytes(plan)

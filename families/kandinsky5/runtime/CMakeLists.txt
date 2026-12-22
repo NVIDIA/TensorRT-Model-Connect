@@ -22,6 +22,29 @@ set_target_properties(trtmc_model_kandinsky5 PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
 if(TARGET trtmc_byok_tvm_ffi)
   target_sources(trtmc_model_kandinsky5 PRIVATE rotary.cu)
+  execute_process(
+    COMMAND "${Python3_EXECUTABLE}" -c "import torch; print(torch.utils.cmake_prefix_path, end='')"
+    OUTPUT_VARIABLE _kandinsky5_torch_prefix
+    COMMAND_ERROR_IS_FATAL ANY
+  )
+  list(PREPEND CMAKE_PREFIX_PATH "${_kandinsky5_torch_prefix}")
+  find_package(Torch REQUIRED)
+  separate_arguments(_kandinsky5_torch_flags NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
+  add_library(trtmc_kandinsky5_precision_native_plugin SHARED precision_kernels.cpp)
+  target_include_directories(trtmc_kandinsky5_precision_native_plugin SYSTEM PRIVATE
+    ${TORCH_INCLUDE_DIRS} ${TRTMC_CUDA_INCLUDE_DIR} ${TRTMC_TVM_FFI_INCLUDE_DIR})
+  target_compile_options(trtmc_kandinsky5_precision_native_plugin PRIVATE
+    ${_kandinsky5_torch_flags} -Wall -Wextra -Wpedantic)
+  target_link_libraries(trtmc_kandinsky5_precision_native_plugin PRIVATE
+    torch_cpu torch_cuda c10 c10_cuda ${TRTMC_CUDART_LIBRARY} ${TRTMC_TVM_FFI_LIBRARY})
+  # Keep the CUDA dispatcher registrations in standalone SDK processes.
+  target_link_options(trtmc_kandinsky5_precision_native_plugin PRIVATE "LINKER:--no-as-needed")
+  set_target_properties(trtmc_kandinsky5_precision_native_plugin PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    BUILD_RPATH "\$ORIGIN;${TORCH_INSTALL_PREFIX}/lib;${TRTMC_TVM_FFI_LIBRARY_DIR}"
+    INSTALL_RPATH "\$ORIGIN;\$ORIGIN/../../torch/lib;\$ORIGIN/../../tvm_ffi/lib")
+  add_dependencies(trtmc_model_kandinsky5 trtmc_kandinsky5_precision_native_plugin)
+  install(TARGETS trtmc_kandinsky5_precision_native_plugin LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
   target_compile_definitions(trtmc_model_kandinsky5 PRIVATE TRTMC_KANDINSKY5_HAS_BYOK=1)
   target_include_directories(trtmc_model_kandinsky5 SYSTEM PRIVATE ${TRTMC_TVM_FFI_INCLUDE_DIR})
   target_link_libraries(trtmc_model_kandinsky5 PRIVATE

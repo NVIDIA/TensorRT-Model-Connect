@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <string_view>
 
 #ifdef TRTMC_KANDINSKY5_HAS_BYOK
 #include "trtmc/byok.h"
@@ -48,6 +49,45 @@ extern "C" const char* trtmc_kandinsky5_register_rotary() noexcept {
 #endif
 }
 
+extern "C" const char* trtmc_kandinsky5_register_precision() noexcept {
+#ifdef TRTMC_KANDINSKY5_HAS_BYOK
+    try {
+        static const bool registered = [] {
+            Dl_info info{};
+            if (!dladdr(reinterpret_cast<const void*>(&trtmc_kandinsky5_register_precision),
+                        &info) ||
+                !info.dli_fname) {
+                throw std::runtime_error("Kandinsky 5 could not locate its native model library");
+            }
+            const auto library = std::filesystem::canonical(info.dli_fname).parent_path() /
+                                 "libtrtmc_kandinsky5_precision_native_plugin.so";
+            for (const std::string_view operation :
+                 {"attention", "masked_attention", "rms_norm", "layer_norm", "linear",
+                  "unbiased_linear", "separate_mul_add", "activation", "causal_attention",
+                  "quick_gelu", "qwen_rms", "qwen_attention"}) {
+                trtmc::load_byok_kernel(library.string(), "kandinsky5_" + std::string(operation),
+                                        "kandinsky5." + std::string(operation) + "_fp32_v1");
+            }
+            return true;
+        }();
+        static_cast<void>(registered);
+        return nullptr;
+    } catch (const std::exception& exception) {
+        try {
+            static thread_local std::string error;
+            error = exception.what();
+            return error.c_str();
+        } catch (...) {
+            return "Kandinsky 5 precision registration failed";
+        }
+    } catch (...) {
+        return "Kandinsky 5 precision registration failed";
+    }
+#else
+    return "Kandinsky 5 FP32 precision kernels requires TVM-FFI BYOK";
+#endif
+}
+
 extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context) {
     if (context.kv_cache_size_bytes != 0)
         throw std::invalid_argument("kandinsky5 does not support --kv-cache-size");
@@ -57,6 +97,11 @@ extern "C" trtmc::ITask* trtmc_create_family(const trtmc::FamilyContext& context
     const auto j = nlohmann::json::parse(raw.begin(), raw.end());
     if (j.value("requires_rotary_kernel", false)) {
         if (const auto* error = trtmc_kandinsky5_register_rotary()) {
+            throw std::runtime_error(error);
+        }
+    }
+    if (j.value("requires_precision_kernels", false)) {
+        if (const auto* error = trtmc_kandinsky5_register_precision()) {
             throw std::runtime_error(error);
         }
     }
