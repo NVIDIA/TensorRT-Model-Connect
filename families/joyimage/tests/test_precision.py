@@ -221,3 +221,30 @@ def test_wan_attention_keeps_both_matmuls_and_softmax_wide():
     values[:, :, 8191, :] = 63
     actual = _run(graph_fn, values)
     np.testing.assert_array_equal(actual, np.full((1, 1, 1, 384), 64 / 16384))
+
+
+def test_denoiser_mask_drops_padded_text_keys():
+    import tensorrt as trt
+
+    from families.joyimage.dit import _text_mask
+
+    def graph_fn(ops, graph, value):
+        # Four image keys and two text keys, of which only the first is a real token.
+        mask = _text_mask(graph, ops.constant(graph, np.array([1], dtype=np.int32)), 4, 2)
+        assert mask.dtype == trt.bool
+        query = ops.mul_scalar(graph, ops.slice_axis(graph, value, 2, 0, 1), 0.0)
+        return ops.attention(graph, query, ops.mul_scalar(graph, value, 0.0), value, mask=mask)
+
+    values = np.ones((1, 1, 6, 8), dtype=np.float32)
+    values[:, :, 5] = 1000
+    np.testing.assert_array_equal(_run(graph_fn, values), np.ones((1, 1, 1, 8)))
+
+
+def test_attention_rejects_additive_masks():
+    from families.joyimage import trt_ops as ops
+
+    graph = ops.create_graph(verbose=False, workspace_bytes=64 << 20, optimization_level=3)
+    tensor = graph.network.add_input("x", ops.BF16, (1, 1, 2, 8))
+    mask = ops.constant(graph, np.zeros((1, 1, 1, 2), dtype=np.float32))
+    with pytest.raises(TypeError, match="boolean"):
+        ops.attention(graph, tensor, tensor, tensor, mask=mask)
