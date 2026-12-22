@@ -11,7 +11,11 @@ from . import config
 
 
 def build(request, writer):
-    """Write one fixed-shape fp16 or FP32 PoolFormer engine and its task metadata."""
+    """Write one fixed-shape fp16 or FP32 PoolFormer engine and its task metadata.
+
+    ``quantization="fp8"`` (fp16 only) quantizes the MLP convolutions at build time; see
+    ``quantization.py``.
+    """
     if request.dynamic_kv_cache:
         raise NotImplementedError("poolformer does not support dynamic_kv_cache")
     options = (
@@ -23,7 +27,7 @@ def build(request, writer):
         ("context_parallel_size", request.context_parallel_size, (1,)),
         ("max_sequence_length", request.max_sequence_length, (None, 1)),
         ("video_num_frames", request.video_num_frames, (None,)),
-        ("quantization", request.quantization, (None, "none")),
+        ("quantization", request.quantization, (None, "none", "fp8")),
         ("fp32_layers", request.fp32_layers, ((),)),
         ("mtp_seq_len", request.mtp_seq_len, (None,)),
         ("graph_transform", request.graph_transform, (None,)),
@@ -47,7 +51,20 @@ def build(request, writer):
     if not weights_path.is_file():
         raise FileNotFoundError(f"PoolFormer checkpoint is missing {weights_path.name}")
     weights = load_file(weights_path)
-    plan = graph.serialize(weights, cfg, verbose=bool(request.verbose), precision=request.precision)
+    quant_ctx = None
+    if request.quantization == "fp8":
+        from .quantization import calibrate_poolformer
+
+        quant_ctx = calibrate_poolformer(
+            weights, cfg, request.quantization, precision=request.precision
+        )
+    plan = graph.serialize(
+        weights,
+        cfg,
+        verbose=bool(request.verbose),
+        precision=request.precision,
+        quant_ctx=quant_ctx,
+    )
 
     writer.set_header(family="poolformer", task=request.task, backend=request.backend)
     writer.add_bytes("model.plan", plan)
