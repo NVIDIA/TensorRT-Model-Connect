@@ -67,6 +67,7 @@ class Pipeline final : public internal::IModel, public internal::ITextToAudioVid
         initial.clear();
         initial.shrink_to_fit();
         denoise(context, static_cast<int>(ids.size()), video, audio, random);
+        release_transformer_cache();
         const auto means = cfg_.at("vae").at("latents_mean").get<F32>();
         const auto scales = cfg_.at("vae").at("latents_std").get<F32>();
         F32 latents(video.size());
@@ -121,8 +122,6 @@ class Pipeline final : public internal::IModel, public internal::ITextToAudioVid
     void denoise(BF& context, int text_rows, F32& video, F32& audio, Random& random) const {
         constexpr int video_rows = 14430, audio_rows = 414, width = 5376;
         const int total = text_rows + audio_rows + video_rows;
-        auto prepare = loader_.load("denoise.prepare"), time_engine = loader_.load("denoise.time"),
-             head = loader_.load("denoise.head");
         BF cos(total * 96), sin(total * 96);
         const double root = std::sqrt(30.0 * 52), hy = (1 - 30.0 / root) / 2,
                      wx = (1 - 52.0 / root) / 2;
@@ -178,15 +177,16 @@ class Pipeline final : public internal::IModel, public internal::ITextToAudioVid
                                                               : is_audio      ? 2
                                                                               : 0);
             }
-            auto time = copy_bf(
-                time_engine->forward(
-                    {{"timestep", tensor(timesteps.data(), {time_rows, 1}, DType::kFloat32)}}),
-                "result", time_rows * 2688);
+            auto time = copy_bf(loader_.load("denoise.time")
+                                    ->forward({{"timestep", tensor(timesteps.data(), {time_rows, 1},
+                                                                   DType::kFloat32)}}),
+                                "result", time_rows * 2688);
             auto hidden = copy_bf(
-                prepare->forward(
-                    {{"context", tensor(context.data(), {text_rows, 5120}, DType::kBFloat16)},
-                     {"video", tensor(video.data(), {video_rows, 96}, DType::kFloat32)},
-                     {"audio", tensor(audio.data(), {audio_rows, 32}, DType::kFloat32)}}),
+                loader_.load("denoise.prepare")
+                    ->forward(
+                        {{"context", tensor(context.data(), {text_rows, 5120}, DType::kBFloat16)},
+                         {"video", tensor(video.data(), {video_rows, 96}, DType::kFloat32)},
+                         {"audio", tensor(audio.data(), {audio_rows, 32}, DType::kFloat32)}}),
                 "result", total * width);
             // Each execution context owns activation workspace. Consume and
             // release one block at a time to bound live weights and workspace.
@@ -201,6 +201,7 @@ class Pipeline final : public internal::IModel, public internal::ITextToAudioVid
                          {"sin", tensor(sin.data(), {1, total, 1, 96}, DType::kBFloat16)}}),
                     "result", total * width);
             }
+            auto head = loader_.load("denoise.head");
             const auto predicted = head->forward(
                 {{"hidden", tensor(hidden.data(), {total, width}, DType::kBFloat16)},
                  {"time", tensor(time.data(), {time_rows, 2688}, DType::kBFloat16)},
