@@ -37,3 +37,28 @@ def reference_ids(model, source_ids, count):
             use_cache=False,
         )
     return result[0, 1:].tolist()
+
+
+def greedy_gaps(model, source_ids, generated):
+    """Per generated token: the largest logit minus that token's logit, given the same prefix."""
+    import torch
+
+    source = torch.tensor([source_ids], dtype=torch.long, device=model.device)
+    generation = model.generation_config
+    start = generation.decoder_start_token_id
+    start = [generation.bos_token_id if start is None else start]
+    # The last generated token is never fed back.
+    decoder = torch.tensor([start + generated[:-1]], dtype=torch.long, device=model.device)
+    with torch.inference_mode():
+        logits = (
+            model(
+                input_ids=source,
+                attention_mask=torch.ones_like(source),
+                decoder_input_ids=decoder,
+                use_cache=False,
+            )
+            .logits[0]
+            .float()
+        )
+    chosen = logits.gather(1, torch.tensor(generated, device=model.device)[:, None])[:, 0]
+    return (logits.max(dim=1).values - chosen).tolist()

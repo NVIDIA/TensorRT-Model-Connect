@@ -10,10 +10,12 @@ def _conv(g, weights, x, name):
 
     kernel = weights[f"{name}.weight"]
     channels, _, height, width = kernel.shape
+    x = g.cast(x, g.dtype)
     layer = g.net.add_convolution_nd(x, channels, (height, width), trt.Weights(), trt.Weights())
-    layer.set_input(1, g.constant(kernel))
+    layer.set_input(1, g.constant(kernel, g.dtype))
     layer.padding_nd = (height // 2, width // 2)
-    return g.add(layer.get_output(0), g.constant(weights[f"{name}.bias"].reshape(1, channels, 1, 1)))
+    bias = g.constant(weights[f"{name}.bias"].reshape(1, channels, 1, 1), g.dtype)
+    return g.add(layer.get_output(0), bias)
 
 
 def _norm(g, weights, x, groups, name):
@@ -22,7 +24,7 @@ def _norm(g, weights, x, groups, name):
     normed = g.reshape(g.normalize(grouped, 1e-6, center=True), (n, c, h, w))
     scale = g.constant(weights[f"{name}.weight"].reshape(1, c, 1, 1))
     bias = g.constant(weights[f"{name}.bias"].reshape(1, c, 1, 1))
-    return g.add(g.mul(normed, scale), bias)
+    return g.cast(g.add(g.mul(normed, scale), bias), x.dtype)
 
 
 def _resnet(g, weights, x, channels, groups, name):

@@ -9,13 +9,14 @@ import io
 import json
 from types import SimpleNamespace
 
+import ml_dtypes
 import numpy as np
 import pytest
 
 from families.qwen4_moe.checkpoint import SafetensorsCheckpoint
 from families.qwen4_moe.config import load_config
 from families.qwen4_moe.model import _validate_tokenizer_and_specials, build
-from families.qwen4_moe.moe import EXPERT_MAGIC, write_layer_experts
+from families.qwen4_moe.moe import expert_section, write_layer_expert_stacks
 from families.qwen4_moe.ple import write_ngram_table
 from families.qwen4_moe.tests.synthetic_checkpoint import create_tiny_qwen4_moe_checkpoint
 
@@ -162,16 +163,26 @@ def test_ple_and_expert_serialization(tmp_path):
     writer = _MemoryWriter()
     with SafetensorsCheckpoint(ckpt) as reader:
         meta = write_ngram_table(reader, cfg.text, writer)
-        write_layer_experts(reader, writer, 0, cfg.text)
+        write_layer_expert_stacks(reader, writer, 0, cfg.text)
+        prefix = "model.language_model.layers.0.mlp.experts"
+        gate_up = reader.tensor(
+            f"{prefix}.gate_up_proj",
+            ml_dtypes.bfloat16,
+            (cfg.text.num_experts, 2 * cfg.text.moe_intermediate_size, cfg.text.hidden_size),
+        )
+        down = reader.tensor(
+            f"{prefix}.down_proj",
+            ml_dtypes.bfloat16,
+            (cfg.text.num_experts, cfg.text.hidden_size, cfg.text.moe_intermediate_size),
+        )
+        expected = np.ascontiguousarray(gate_up).tobytes() + np.ascontiguousarray(down).tobytes()
 
     assert meta["table_rows"] == 160
     assert meta["head_dim"] == cfg.text.ple_head_dim
     assert len(writer.sections["ngram_bf16.bin"]) == 160 * cfg.text.ple_head_dim * 2
-    expected_expert_bytes = 4 + (2 * cfg.text.moe_intermediate_size * cfg.text.hidden_size + cfg.text.hidden_size * cfg.text.moe_intermediate_size) * 2
-    for eid in range(cfg.text.num_experts):
-        blob = writer.sections[f"expert.0.{eid}.bin"]
-        assert blob[:4] == EXPERT_MAGIC
-        assert len(blob) == expected_expert_bytes
+    # One section per layer: the BF16 gate_up_proj stack, then the down_proj stack.
+    assert expert_section(0) == "experts.0.bin"
+    assert bytes(writer.sections["experts.0.bin"]) == expected
 
 
 def test_pytorch_reference_cpu_forward(tmp_path):

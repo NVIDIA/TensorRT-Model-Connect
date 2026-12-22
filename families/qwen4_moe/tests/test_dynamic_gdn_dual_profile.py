@@ -596,8 +596,6 @@ def test_qwen4_moe_bundle_uses_dynamic_chunk_and_dual_profile(tmp_path):
     runtime = trt.Runtime(_trt_logger())
     for stage, dyn_input in (
         ("embed.plan", "ids"),
-        ("expert.plan", "tokens"),
-        ("combine.plan", "skip"),
         ("layer.0.plan", "hyper"),
     ):
         engine = runtime.deserialize_cuda_engine(writer.sections[stage])
@@ -615,6 +613,21 @@ def test_qwen4_moe_bundle_uses_dynamic_chunk_and_dual_profile(tmp_path):
     assert full_engine.num_optimization_profiles == 1
     f_min, f_opt, f_max = full_engine.get_tensor_profile_shape("hyper", 0)
     assert f_min[0] == 1 and f_opt[0] == 1 and f_max[0] == 16
+
+    # Routed experts: a one-row engine that gathers the selected experts and a prompt-chunk
+    # engine (2 to max_chunk rows) that runs every expert as batched GEMMs. Both read the expert
+    # stacks as static inputs, so the bundle holds one copy of them.
+    for stage, rows in (("moe.decode.plan", (1, 1, 1)), ("moe.prefill.plan", (2, 64, 127))):
+        engine = runtime.deserialize_cuda_engine(writer.sections[stage])
+        assert engine is not None
+        assert engine.num_optimization_profiles == 1
+        shape_min, shape_opt, shape_max = engine.get_tensor_profile_shape("tokens", 0)
+        assert (shape_min[0], shape_opt[0], shape_max[0]) == rows
+        assert tuple(engine.get_tensor_shape("gate_up_proj"))[0] == 4
+        assert tuple(engine.get_tensor_shape("down_proj"))[0] == 4
+    assert "expert.plan" not in writer.sections and "combine.plan" not in writer.sections
+    assert not any(name.startswith("expert.") for name in writer.sections)
+    assert all(f"experts.{layer}.bin" in writer.sections for layer in range(4))
 
     head_engine = runtime.deserialize_cuda_engine(writer.sections["head.plan"])
     assert head_engine is not None

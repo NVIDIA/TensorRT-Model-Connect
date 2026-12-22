@@ -15,11 +15,15 @@ from tensorrt_model_connect import BuildRequest, build
 from tools.e2e_evidence import record_evidence
 
 TEST_ROOT = Path(__file__).resolve().parent
-MANIFEST = json.loads((TEST_ROOT / "manifests" / "focalnet-tiny.json").read_text(encoding="utf-8"))
-CASE = MANIFEST["testcases"][0]
+MANIFESTS = [
+    json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted((TEST_ROOT / "manifests").glob("*.json"))
+]
+CASES = {case["name"]: (manifest, case) for manifest in MANIFESTS for case in manifest["testcases"]}
 # On one pinned checkpoint and the case image, independent FP32 reference controls
 # give max logit errors of 0.042 (global gate removed) and 7.30 (local gates swapped).
-# Their cosine similarities are 0.999950 and 0.263170, respectively.
+# Their cosine similarities are 0.999950 and 0.263170, respectively. A case may set its
+# own bounds ("max_abs_error", "min_cosine"); the defaults are the FP32 bounds.
 MAX_ABSOLUTE_ERROR = 1e-3
 MIN_COSINE = 0.99999
 
@@ -34,14 +38,18 @@ def _values(config, option):
 
 
 def _selected_case_names(selected_models, selected_cases):
-    name = CASE["name"]
-    if selected_models and not {MANIFEST["family"], MANIFEST["name"]} & selected_models:
-        return []
-    if selected_cases and name not in selected_cases:
-        if selected_models:
+    names = [
+        case["name"]
+        for manifest in MANIFESTS
+        if not selected_models or {manifest["family"], manifest["name"]} & selected_models
+        for case in manifest["testcases"]
+    ]
+    if selected_cases:
+        chosen = [name for name in names if name in selected_cases]
+        if names and not chosen and selected_models:
             raise pytest.UsageError("FocalNet Tiny selection matches none of its testcases")
-        return []
-    return [name]
+        return chosen
+    return names
 
 
 def pytest_generate_tests(metafunc):
@@ -149,28 +157,29 @@ def test_e2e(case_name, request, tmp_path):
             pytest.fail(f"--e2e-testcase names no E2E case of this session: {', '.join(missing)}")
     if case_name is None:
         pytest.skip("the E2E selection matches a different family")
-    assert case_name == CASE["name"]
+    manifest, case = CASES[case_name]
     binary = Path(os.environ["TRTMC_BINARY"])
     runtime_root = Path(os.environ["TRTMC_RUNTIME_ROOT"])
     from huggingface_hub import snapshot_download
 
     model_dir = Path(
         snapshot_download(
-            MANIFEST["hf_id"], revision=MANIFEST["hf_revision"], local_files_only=True
+            manifest["hf_id"], revision=manifest["hf_revision"], local_files_only=True
         )
     )
-    bundle = tmp_path / MANIFEST["bundle"]
-    path = TEST_ROOT / CASE["test_image"]
+    bundle = tmp_path / manifest["bundle"]
+    path = TEST_ROOT / case["test_image"]
     record_evidence("inputs", {"image": path})
     expected, labels = _reference(model_dir, path)
     build(
         BuildRequest(
             model_dir=model_dir,
             output_path=bundle,
-            family=MANIFEST["family"],
-            task=MANIFEST["task"],
-            precision=MANIFEST["precision"],
-            tensor_parallel_size=MANIFEST["tensor_parallel_size"],
+            family=manifest["family"],
+            task=manifest["task"],
+            precision=manifest["precision"],
+            quantization=manifest.get("quantization"),
+            tensor_parallel_size=manifest["tensor_parallel_size"],
         )
     )
     result = subprocess.run(
@@ -181,7 +190,7 @@ def test_e2e(case_name, request, tmp_path):
             "--runtime-root",
             str(runtime_root),
             "--task",
-            MANIFEST["task"],
+            manifest["task"],
             "--image",
             str(path),
         ],
@@ -201,10 +210,12 @@ def test_e2e(case_name, request, tmp_path):
     payload = json.loads(result.stdout)
     assert payload["score_kind"] == "logit"
     assert payload["labels"] == labels
-    assert payload["vocabulary_id"] == MANIFEST["hf_id"]
+    assert payload["vocabulary_id"] == manifest["hf_id"]
     scores = np.asarray(payload["scores"], dtype=np.float32)
     assert scores.shape == expected.shape == (1000,)
     assert np.isfinite(scores).all() and np.isfinite(expected).all()
+    max_error = case.get("max_abs_error", MAX_ABSOLUTE_ERROR)
+    min_cosine = case.get("min_cosine", MIN_COSINE)
     error = float(np.max(np.abs(scores - expected)))
     cosine = _logit_cosine(scores, expected)
     top, ref_top = int(scores.argmax()), int(expected.argmax())
@@ -213,15 +224,15 @@ def test_e2e(case_name, request, tmp_path):
             "max_absolute_logit_error",
             error,
             "<=",
-            MAX_ABSOLUTE_ERROR,
-            error <= MAX_ABSOLUTE_ERROR,
+            max_error,
+            error <= max_error,
         ),
-        ("logit_cosine", cosine, ">=", MIN_COSINE, cosine >= MIN_COSINE),
+        ("logit_cosine", cosine, ">=", min_cosine, cosine >= min_cosine),
         ("top_class", top, "==", ref_top, top == ref_top),
     ]
     _record_comparison(tmp_path, scores, expected, labels, top, checks)
     assert all(check[-1] for check in checks), checks
     print(
-        f"FocalNet Tiny FP32: max absolute logit error {error:.6g}, cosine {cosine:.8f}, "
+        f"FocalNet Tiny {case_name}: max absolute logit error {error:.6g}, cosine {cosine:.8f}, "
         f"top class {top} ({labels[top]})"
     )

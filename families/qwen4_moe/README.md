@@ -26,11 +26,51 @@ Self-contained TensorRT-Model-Connect family for `Qwen4MoeForConditionalGenerati
   Gated DeltaNet (`linear_attention`) layers, Qwen Sparse Attention (`full_attention`
   / `indexed_attention`) layers with compressed block indexers and interleaved
   M-RoPE, a Per-Layer Embedding (PLE) lexical n-gram lookup stage (`ngram_bf16.bin`
-  streamed from host storage), and sparse top-k Mixture-of-Experts (`expert.plan`
-  with per-expert BF16 binary sections).
+  streamed from host storage), and sparse top-k Mixture-of-Experts with the routed
+  experts resident on the GPU (see Routed experts below).
 - Native C++ runtime: segment-based anti-injection Qwen4 chat encoder and BPE
   tokenizer, Qwen2VL/Qwen3VL bicubic image/video preprocessing, M-RoPE position
   indexing, and seeded SplitMix64 sampling through the public C/C++ Task SDK.
+
+## Routed experts
+
+The bundle stores the BF16 `gate_up_proj` and `down_proj` stacks of each layer
+once (`experts.<layer>.bin`, 1.5 GiB per layer for Qwen4-35B-A3B). The runtime
+uploads them to the GPU when it loads the bundle and binds them as inputs of two
+engines shared by all layers, which also apply the routing weights, the shared
+expert and the stream injection:
+
+| Engine | Rows | Layout |
+|---|---|---|
+| `moe.decode.plan` | 1 | Gathers the 8 selected experts' matrices, then GEMMs |
+| `moe.prefill.plan` | 2 to the prompt chunk | Runs all experts on all rows as one batched GEMM per projection (reads each expert once), then takes each row's 8 outputs |
+
+Both keep the FP32 expert GEMMs and the BF16 rounding points of the previous
+per-expert engine. Sparse full-attention layers run attention in 16-row
+sub-chunks and the experts once per prompt chunk. The expert stacks take 60 GiB
+of GPU memory (peak 79.7 GB during the requests below), so one 180 GB B200 or
+288 GB B300 holds the whole model; loading a bundle takes about twice as long as
+before (70 s on B200, 100 s on B300) because the stacks are uploaded at load.
+
+Same setup as the study below (TensorRT 11.5.0.63, sequence capacity 4096,
+greedy, five requests, 64 new tokens, `trtmc_benchmark_worker`). Before: the
+per-expert `expert.plan` with weights copied per call; after: resident experts.
+
+| GPU | Decode ms per token (wall), before / after | Decode ms per token (engine GPU time) | First token, image | First token, text | 64-token text request |
+|---|---|---|---|---|---|
+| B200 | 462 / 43 (10.7x) | 15.2 / 12.6 | 25.8 / 0.95 s (27x) | 4.39 / 0.19 s (23x) | 33.4 / 2.9 s (11.5x) |
+| B300 | 648 / 55 (11.8x) | 20.6 / 12.8 | 36.3 / 1.0 s (36x) | 6.26 / 0.21 s (30x) | 47.0 / 3.7 s (12.7x) |
+
+Teacher-forced against the BF16 Transformers 5.26.0 model (same method as the
+study's Quality table), the greedy tokens are the model's top token 93.1 %
+(B200) and 93.9 % (B300) of the time, mean logit gap 0.022 and 0.026, no
+non-finite logit (before: 91.4 %, 0.040). Both short answers are unchanged;
+the longer answers leave the previous build's tokens at near-ties (logit gap
+at most 1.4), as the previous build itself does between B200 and B300.
+
+Decode is still host bound (43 to 55 ms wall against 13 ms of engine time): the
+attention caches and Gated DeltaNet states of every layer still pass through
+host memory on each call.
 
 ## FP8 and NVFP4 quantization study
 
@@ -57,14 +97,15 @@ in-process timing with `trtmc_benchmark_worker`, median of three runs.
 - B300 FP8: decode from a text-only run; the image first-token times come from a
   second run with all five requests on a busier shared node (decode 18.7 ms per
   token there, so NVFP4 is 0.60x to 0.68x of FP8 on B300).
-- The default BF16 build is host bound: the routed experts run in a separate
-  `expert.plan` whose weights are copied from the bundle for every selected
-  expert, so the wall time per token is 30x the engine GPU time. Keeping the
-  routed experts resident on the GPU is the larger win for this family; it is
-  not done here.
+- The BF16 rows were measured before the routed experts were made resident
+  on the GPU (see [Routed experts](#routed-experts)): each selected expert's
+  weights were then copied from the bundle for every call, so the wall time
+  per token was 30x the engine GPU time.
 - The FP8 family keeps all experts in the engine as packed constants and
-  gathers the selected ones per token, so it is 27x to 39x faster than the
-  default build on both GPUs.
+  gathers the selected ones per token, so it was 27x to 39x faster than the
+  default build at the time. Its decode wall time is close to its engine time,
+  so it is still 2.5x (B200) to 3.3x (B300) faster than the default build with
+  resident BF16 experts.
 
 ### NVFP4 recipe (study code, not committed)
 
@@ -107,7 +148,7 @@ image prompts (`" White"` instead of `" white"`).
 
 | Format | Ship rule | Result |
 |---|---|---|
-| FP8 | >= 0.8x of the default speed on B200 and B300, small loss, no NaN | Shipped as `qwen4_moe_fp8`; 26.7x (B200) and 38.8x (B300) of the default decode speed |
+| FP8 | >= 0.8x of the default speed on B200 and B300, small loss, no NaN | Shipped as `qwen4_moe_fp8`; 26.7x (B200) and 38.8x (B300) of the default decode speed before the routed experts were resident, 2.5x and 3.3x after |
 | NVFP4 | >= 0.8x of the FP8 speed, loss <= about 2x FP8 | 0.62x (B200) and 0.60x to 0.68x (B300) of FP8 decode speed; mean logit gap 7.8x the FP8 gap (B200). Not shipped. |
 
 NVFP4 makes the bundle 23% smaller than FP8, but the decode of 4-bit codes

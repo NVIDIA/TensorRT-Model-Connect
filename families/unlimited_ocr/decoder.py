@@ -6,11 +6,26 @@
 import numpy as np
 import tensorrt as trt
 
+FP8_MAX = 448.0
+
+
+def fp8_experts(values):
+    """Return the E4M3 bytes and the per-tensor scale of one stacked expert projection."""
+    import torch
+
+    scale = float(np.abs(values).max()) / FP8_MAX
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Unlimited-OCR FP8 expert weights need a finite, positive scale")
+    tensor = torch.from_numpy(np.ascontiguousarray(values, dtype=np.float32)) / scale
+    data = tensor.clamp_(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).view(torch.uint8).numpy()
+    return np.ascontiguousarray(data), scale
+
 
 class _Graph:
-    def __init__(self, network, weights):
+    def __init__(self, network, weights, fp8=False):
         self.network = network
         self.weights = weights
+        self.fp8 = fp8
         self.storage = []
 
     def array(self, name):
@@ -84,21 +99,43 @@ class _Graph:
         top = self.network.add_topk(scores, trt.TopKOperation.MAX, count, 2)
         ids = self.reshape(top.get_output(1), (count,))
 
-        def weights(projection):
+        def weights(projection, after):
             values = np.stack([
                 self.array(f"{prefix}.experts.{expert}.{projection}_proj.weight")
                 for expert in range(config.num_experts)
             ])
-            return self.gather(self.const(values), ids)
+            if not self.fp8:
+                return self.gather(self.const(values), ids)
+            # TensorRT cannot gather FP8 constants, so the whole FP8 stack is dequantized in
+            # front of the gather (weight-only FP8). The scale is multiplied by a run-time
+            # one so that TensorRT keeps the FP8 constant instead of folding it to FP32.
+            data, scale = fp8_experts(values)
+            self.storage.append(data)
+            stack = self.network.add_constant(
+                values.shape, trt.Weights(trt.DataType.FP8, data.ctypes.data, data.size)
+            ).get_output(0)
+            scale = self.mul(self.const(np.array([scale], dtype=np.float32)), self.one(after))
+            dequantized = self.network.add_dequantize(stack, scale, trt.float32).get_output(0)
+            return self.gather(dequantized, ids)
 
         row = self.reshape(x, (1, 1, config.hidden_size))
-        gate = self.silu(self.matmul(row, weights("gate")))
-        hidden = self.mul(gate, self.matmul(row, weights("up")))
-        routed = self.matmul(hidden, weights("down"))
+        gate = self.matmul(row, weights("gate", ids))
+        up = self.matmul(row, weights("up", gate))
+        hidden = self.mul(self.silu(gate), up)
+        routed = self.matmul(hidden, weights("down", up))
         scale = self.mul(self.reshape(top.get_output(0), (count, 1, 1)),
                          self.scalar(config.routed_scaling_factor, 3))
         summed = self.network.add_reduce(self.mul(routed, scale), trt.ReduceOperation.SUM, 1, False)
         return self.add(summed.get_output(0), self.mlp(x, prefix + ".shared_experts"))
+
+    def one(self, after):
+        """Return a run-time [1] tensor equal to one that depends on the first value of `after`."""
+        rank = len(after.shape)
+        first = self.network.add_slice(after, (0,) * rank, (1,) * rank, (1,) * rank).get_output(0)
+        if first.dtype != trt.float32:
+            first = self.network.add_cast(first, trt.float32).get_output(0)
+        zero = self.mul(first, self.const(np.zeros((1,) * rank, dtype=np.float32)))
+        return self.reshape(self.add(zero, self.scalar(1.0, rank)), (1,))
 
     def mark(self, x, name):
         x.name = name
@@ -170,14 +207,17 @@ class _Writer(trt.IStreamWriter):
         return self.output.write(data)
 
 
-def write_plan(output, weights, config, capacity, verbose):
+def write_plan(output, weights, config, capacity, verbose, fp8=False):
     logger = trt.Logger(trt.Logger.INFO if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     settings = builder.create_builder_config()
     settings.builder_optimization_level = 1
     settings.clear_flag(trt.BuilderFlag.TF32)
-    graph = _Graph(network, weights)
+    if fp8 and "peep:match_dual_gemm" in getattr(settings, "all_build_routes", ""):
+        # Same route as the measured FP8 build: no dual-GEMM match on the gate and up products.
+        settings.build_route = "-peep:match_dual_gemm=off"
+    graph = _Graph(network, weights, fp8)
     _decoder(graph, config, capacity)
     stream = _Writer(output)
     if not builder.build_serialized_network_to_stream(network, settings, stream):

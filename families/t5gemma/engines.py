@@ -23,9 +23,11 @@ def _normalized(graph, hidden, module, prefix, action, operation):
 
 
 def _self_attention(graph, hidden, module, stem, positions, visible, cache=None):
-    query = graph.rotate(graph.linear(hidden, f"{stem}.q_proj"), module.head_dim, positions)
-    key = graph.rotate(graph.linear(hidden, f"{stem}.k_proj"), module.head_dim, positions)
-    value = graph.linear(hidden, f"{stem}.v_proj")
+    query, key, value = graph.linear_group(
+        hidden, [f"{stem}.{role}_proj" for role in ("q", "k", "v")]
+    )
+    query = graph.rotate(query, module.head_dim, positions)
+    key = graph.rotate(key, module.head_dim, positions)
     if cache is not None:
         key = cache("k", key)
         value = cache("v", value)
@@ -53,10 +55,10 @@ def _encoder(graph, config):
             graph, hidden, module, index, positions, local if layer == "sliding_attention" else full
         )
     hidden = graph.rms_norm(hidden, "model.encoder.norm", module.epsilon)
-    for index in range(len(config.decoder.layers)):
-        for role in ("k", "v"):
-            stem = f"model.decoder.layers.{index}.cross_attn.{role}_proj"
-            graph.output(graph.linear(hidden, stem), f"cross_{role}_{index}")
+    names = [(index, role) for index in range(len(config.decoder.layers)) for role in ("k", "v")]
+    stems = [f"model.decoder.layers.{index}.cross_attn.{role}_proj" for index, role in names]
+    for (index, role), value in zip(names, graph.linear_group(hidden, stems)):
+        graph.output(value, f"cross_{role}_{index}")
 
 
 def _encoder_layer(graph, hidden, module, index, positions, visible):
@@ -84,6 +86,7 @@ def _encoder_layer(graph, hidden, module, index, positions, visible):
 def _splice_cache(graph, module, capacity, position, index, role, current):
     graph.output(current, f"present_{role}_{index}")
     old = graph.network.add_input(f"cache_{role}_{index}", trt.float32, (capacity, module.kv_width))
+    old = graph.cast(old, graph.work)
     slots = graph.constant(np.arange(capacity, dtype=np.int32)[:, None], np.int32)
     same = graph.binary(slots, graph.reshape(position, (1, 1)), EW.EQUAL)
     return graph.network.add_select(same, current, old).get_output(0)
@@ -92,6 +95,7 @@ def _splice_cache(graph, module, capacity, position, index, role, current):
 def _cross_attention(graph, module, prefix, index, slots, hidden, visible):
     key = graph.network.add_input(f"cross_k_{index}", trt.float32, (slots, module.kv_width))
     value = graph.network.add_input(f"cross_v_{index}", trt.float32, (slots, module.kv_width))
+    key, value = graph.cast(key, graph.work), graph.cast(value, graph.work)
     query = graph.linear(hidden, f"{prefix}.q_proj")
     context = graph.attention(module, query, key, value, visible)
     return graph.linear(context, f"{prefix}.o_proj")
@@ -159,13 +163,15 @@ def _decoder(graph, config):
             source,
         )
     hidden = graph.rms_norm(hidden, "model.decoder.norm", module.epsilon)
-    logits = graph.matmul(hidden, table, transpose=True)
+    logits = graph.cast(graph.matmul(hidden, table, transpose=True), trt.float32)
     graph.output(graph.softcap(logits, config.logit_cap), "logits")
 
 
-def write_engine(writer, section, config, weights, *, verbose, encoder):
-    logger, builder, network, options = network_builder(verbose)
-    graph = Graph(network, weights)
+def write_engine(
+    writer, section, config, weights, *, verbose, encoder, precision="fp32", fp8_scales=None
+):
+    logger, builder, network, options = network_builder(verbose, quantized=bool(fp8_scales))
+    graph = Graph(network, weights, precision, fp8_scales)
     make_graph = _encoder if encoder else _decoder
     make_graph(graph, config)
     plan = builder.build_serialized_network(network, options)

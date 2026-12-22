@@ -193,7 +193,8 @@ def _environment(runtime_root: Path) -> dict:
 def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
     build(BuildRequest(
         model_dir=model_dir, output_path=bundle, family=FAMILY, task=manifest["task"],
-        precision=manifest["precision"], image_height=manifest["image_height"],
+        precision=manifest["precision"], quantization=manifest.get("quantization"),
+        image_height=manifest["image_height"],
         image_width=manifest["image_width"], video_num_frames=manifest["video_num_frames"],
         tensor_parallel_size=manifest["tensor_parallel_size"]))
 

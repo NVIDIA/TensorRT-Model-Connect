@@ -54,24 +54,21 @@ def add_linear(network, inp, weight, bias, dtype=np.float32, *, matmul=None):
 
 
 def add_layer_norm(network, inp, gamma, beta, eps, dtype=np.float32):
-    """Normalize over the last axis, then scale and shift."""
+    """Normalize over the last axis, then scale and shift.
+
+    The statistics are taken in float32 at every precision; an fp16 input is cast to float32
+    and the result back to fp16. ``dtype`` is kept for the callers and not used.
+    """
+    del dtype
     rank = len(tuple(inp.shape))
     axes = 1 << (rank - 1)
     width = int(np.asarray(gamma).size)
     shape = (1,) * (rank - 1) + (width,)
-    scale = _retype(
-        network,
-        add_constant(network, shape, np.asarray(gamma).reshape(shape), dtype=dtype),
-        inp.dtype,
-    )
-    shift = _retype(
-        network,
-        add_constant(network, shape, np.asarray(beta).reshape(shape), dtype=dtype),
-        inp.dtype,
-    )
-    layer = network.add_normalization_v2(inp, scale, shift, axes)
+    scale = add_constant(network, shape, np.asarray(gamma).reshape(shape), dtype=np.float32)
+    shift = add_constant(network, shape, np.asarray(beta).reshape(shape), dtype=np.float32)
+    layer = network.add_normalization_v2(_retype(network, inp, trt.float32), scale, shift, axes)
     layer.epsilon = float(eps)
-    return layer.get_output(0)
+    return _retype(network, layer.get_output(0), inp.dtype)
 
 
 def add_gelu(network, inp):

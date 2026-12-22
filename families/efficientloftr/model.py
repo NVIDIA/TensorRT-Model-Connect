@@ -6,7 +6,7 @@
 import json
 from pathlib import Path
 
-from .onnx_export import HEIGHT, WIDTH, export_graph
+from .onnx_export import HEIGHT, PRECISIONS, WIDTH, export_graph
 from .support import TASK
 
 
@@ -26,8 +26,9 @@ def load_checkpoint(root):
 
 
 def build(request, writer):
-    if request.task != TASK or request.backend != "trt" or request.precision != "fp32":
-        raise ValueError("EfficientLoFTR requires FP32 TensorRT keypoint matching")
+    precision = str(request.precision).lower()
+    if request.task != TASK or request.backend != "trt" or precision not in PRECISIONS:
+        raise ValueError("EfficientLoFTR requires fp16 or fp32 TensorRT keypoint matching")
     if request.dynamic_kv_cache:
         raise NotImplementedError("efficientloftr does not support dynamic_kv_cache")
     if (
@@ -53,7 +54,7 @@ def build(request, writer):
 
     import tensorrt as trt
 
-    graph = export_graph(load_checkpoint(root))
+    graph = export_graph(load_checkpoint(root), precision)
     logger = trt.Logger(trt.Logger.VERBOSE if request.verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))

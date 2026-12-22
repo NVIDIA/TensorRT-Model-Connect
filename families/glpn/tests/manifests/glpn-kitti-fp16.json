@@ -1,0 +1,18 @@
+{
+  "name": "glpn-kitti-fp16",
+  "hf_id": "vinvino02/glpn-kitti",
+  "hf_revision": "e9e84852cb27aa6347db0f98bf86e296505ac014",
+  "family": "glpn",
+  "task": "image_to_spatial_features",
+  "precision": "fp16",
+  "tensor_parallel_size": 1,
+  "bundle": "glpn-kitti-fp16.bundle",
+  "testcases": [
+    {
+      "name": "glpn-kitti-fp16-vehicle",
+      "premerge": true,
+      "max_abs_error": 0.1,
+      "max_relative_l2": 0.01
+    }
+  ]
+}

@@ -235,7 +235,7 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
     )
     assert res_prefill.returncode == 0, res_prefill.stderr
     prefill_launches = _parse_timing_launches(res_prefill.stderr)
-    for stage in ("embed", "layer.0", "combine"):
+    for stage in ("embed", "layer.0", "moe"):
         assert prefill_launches.get(f"{stage}.decode", 0) == 0, res_prefill.stderr
 
     req_path.write_text(
@@ -253,12 +253,9 @@ def test_tiny_qwen4_moe_end_to_end_and_qsa_budget_negative_control(tmp_path):
     assert timing_launches.get("embed.decode") == decode_steps, res.stderr
     assert timing_launches.get("layer.0.prefill") == 1, res.stderr
     assert timing_launches.get("layer.0.decode") == decode_steps, res.stderr
-    assert timing_launches.get("combine.prefill") == 4, res.stderr
-    assert timing_launches.get("combine.decode") == decode_steps * 4, res.stderr
-    assert (
-        timing_launches.get("expert.decode", 0) - prefill_launches.get("expert.decode", 0)
-        == decode_steps * 4 * 2
-    ), res.stderr
+    # One MoE call per layer: batched experts for the prompt chunk, gathered experts per decode row.
+    assert timing_launches.get("moe.prefill") == 4, res.stderr
+    assert timing_launches.get("moe.decode") == decode_steps * 4, res.stderr
     assert timing_launches.get("layer.3") == 1 + decode_steps, res.stderr
     assert "layer.3.decode" not in timing_launches, res.stderr
 

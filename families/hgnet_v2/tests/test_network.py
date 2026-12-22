@@ -4,7 +4,7 @@
 import numpy as np
 import pytest
 
-from families.hgnet_v2.network import fold_batch_norm
+from families.hgnet_v2.network import _Graph, build_plan, fold_batch_norm
 
 
 def test_zero_variance_uses_pytorch_epsilon_and_fp32_constants():
@@ -26,3 +26,27 @@ def test_rejects_negative_running_variance():
     gamma, beta, mean, variance = (np.array([value], np.float32) for value in (1, 0, 0, -1e-6))
     with pytest.raises(ValueError, match="nonnegative variance"):
         fold_batch_norm(kernel, gamma, beta, mean, variance)
+
+
+def test_fp16_build_rejects_folded_weights_beyond_fp16():
+    name = "embedder.stem4"
+    weights = {
+        f"{name}.convolution.weight": np.full((1, 1, 1, 1), 0.5, dtype=np.float32),
+        f"{name}.normalization.weight": np.array([640], dtype=np.float32),
+        f"{name}.normalization.bias": np.array([0], dtype=np.float32),
+        f"{name}.normalization.running_mean": np.array([0], dtype=np.float32),
+        f"{name}.normalization.running_var": np.array([0], dtype=np.float32),
+    }
+
+    class Input:
+        shape = (1, 1, 4, 4)
+
+    # The folded weight is 0.5 * 640 / sqrt(1e-5), about 1.0e5: finite in FP32, not in FP16.
+    graph = _Graph(None, None, weights, np.float16)
+    with pytest.raises(ValueError, match="overflow FP16"):
+        graph.conv(Input(), name, 1, 1)
+
+
+def test_build_plan_rejects_other_precisions():
+    with pytest.raises(ValueError, match="fp16 or fp32"):
+        build_plan("model.safetensors", precision="bf16")

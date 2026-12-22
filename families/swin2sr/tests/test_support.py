@@ -14,7 +14,11 @@ def test_declares_images_text_to_image_edit_for_super_resolution():
     assert support is not None
     assert support.tasks == ("images_text_to_image_edit",)
     assert support.default_task == "images_text_to_image_edit"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert [(variant.precision, variant.quantization) for variant in support.variants] == [
+        ("fp16", None),
+        ("fp32", None),
+    ]
 
 
 def test_does_not_claim_swin_classifiers_or_headless_backbones():

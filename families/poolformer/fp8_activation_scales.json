@@ -1,0 +1,28 @@
+{
+  "poolformer-c64x128x320x512-d2x2x6x2-s224-w2.8458e+02-1.3236e+03": {
+    "poolformer.encoder.block.0.0.output.conv1": 0.13478574582508632,
+    "poolformer.encoder.block.0.0.output.conv2": 0.17340523856026785,
+    "poolformer.encoder.block.0.1.output.conv1": 0.17106551783425467,
+    "poolformer.encoder.block.0.1.output.conv2": 0.04138461606843131,
+    "poolformer.encoder.block.1.0.output.conv1": 0.01976630517414638,
+    "poolformer.encoder.block.1.0.output.conv2": 0.028874848570142473,
+    "poolformer.encoder.block.1.1.output.conv1": 0.02644074388912746,
+    "poolformer.encoder.block.1.1.output.conv2": 0.024113699793815613,
+    "poolformer.encoder.block.2.0.output.conv1": 0.014696888625621796,
+    "poolformer.encoder.block.2.0.output.conv2": 0.027510366269520352,
+    "poolformer.encoder.block.2.1.output.conv1": 0.013656336281980788,
+    "poolformer.encoder.block.2.1.output.conv2": 0.02166919835976192,
+    "poolformer.encoder.block.2.2.output.conv1": 0.016114264726638794,
+    "poolformer.encoder.block.2.2.output.conv2": 0.025331422686576843,
+    "poolformer.encoder.block.2.3.output.conv1": 0.025190100073814392,
+    "poolformer.encoder.block.2.3.output.conv2": 0.025466891271727427,
+    "poolformer.encoder.block.2.4.output.conv1": 0.036193170717784336,
+    "poolformer.encoder.block.2.4.output.conv2": 0.031651754464421956,
+    "poolformer.encoder.block.2.5.output.conv1": 0.03840575473649161,
+    "poolformer.encoder.block.2.5.output.conv2": 0.040309246097292216,
+    "poolformer.encoder.block.3.0.output.conv1": 0.24379820483071463,
+    "poolformer.encoder.block.3.0.output.conv2": 0.3655142102922712,
+    "poolformer.encoder.block.3.1.output.conv1": 0.4717485564095633,
+    "poolformer.encoder.block.3.1.output.conv2": 0.5445470128740583
+  }
+}

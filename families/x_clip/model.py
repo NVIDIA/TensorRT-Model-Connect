@@ -4,6 +4,7 @@
 """Build an X-CLIP video relevance bundle from the safetensors checkpoint."""
 
 from . import config as c
+from .quantization import calibrate_x_clip
 from .weights import load_weights
 
 TASK = "text_video_to_relevance"
@@ -28,10 +29,11 @@ def build(request, writer):
             raise ValueError(f"X-CLIP supports only {name}={expected}")
     if request.dynamic_kv_cache:
         raise NotImplementedError("x_clip does not support dynamic_kv_cache")
-    if (request.quantization not in (None, "none") or request.fp32_layers
+    if (request.quantization not in (None, "none", "fp8") or request.fp32_layers
             or request.mtp_seq_len is not None
             or request.graph_transform is not None):
-        raise ValueError("X-CLIP does not support precision overrides, quantization or decoder options")
+        raise ValueError("X-CLIP supports quantization fp8 or none and no precision overrides "
+                         "or decoder options")
     if hasattr(request, "max_prefill_tokens") and request.max_prefill_tokens is not None:
         raise NotImplementedError("x_clip does not support max_prefill_tokens")
 
@@ -43,9 +45,15 @@ def build(request, writer):
     weights = load_weights(root / "model.safetensors")
     from .graph import build_plan
 
+    # fp8: the projections are quantized from the original checkpoint, so the weights
+    # above stay as shipped and only the Q/DQ constants of quantized projections are new.
+    quant = None
+    if request.quantization == "fp8":
+        quant = calibrate_x_clip(weights, c.read_json(root / "config.json"), "fp8",
+                                 precision=precision)
     writer.set_header(family="x_clip", task=request.task, backend=request.backend)
     writer.add_bytes("video.plan", build_plan(weights, video=True, verbose=request.verbose,
-                                              precision=precision))
+                                              precision=precision, quant=quant))
     writer.add_bytes("scoring.plan", build_plan(weights, video=False, verbose=request.verbose,
-                                                precision=precision))
+                                                precision=precision, quant=quant))
     writer.add_bytes("tokenizer.json", tokenizer)

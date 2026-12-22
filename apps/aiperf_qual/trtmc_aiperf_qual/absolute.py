@@ -208,6 +208,7 @@ def pinned_revision(name: str, revision: str | None) -> str | None:
 
 def selection_environment(environment: Environment, model: Mapping[str, Any], item: Mapping[str, Any]) -> dict[str, str]:
     """TRTMC_ACCURACY_* settings of the plugin's problem selection (identical for both sides)."""
+    tokenizer, revision = tokenizer_source(model)
     environ = {"HF_DATASETS_CACHE": str(environment["hf_datasets_cache"]),
                # One selection per settings: the plan's, read back by both sides' AIPerf runs.
                "TRTMC_ACCURACY_CACHE": str(Path(environment["hf_datasets_cache"]) / "trtmc-accuracy-selections"),
@@ -216,8 +217,8 @@ def selection_environment(environment: Environment, model: Mapping[str, Any], it
                # no template); plain completions add at most a BOS token.
                "TRTMC_ACCURACY_TEMPLATE_MARGIN": "128" if item.get("endpoint") == "chat" else "8",
                "TRTMC_ACCURACY_SEED": str(SELECTION_SEED),
-               "TRTMC_ACCURACY_TOKENIZER": tokenizer_source(model)[0]}
-    revision = pinned_revision(*tokenizer_source(model))
+               "TRTMC_ACCURACY_TOKENIZER": tokenizer}
+    revision = pinned_revision(tokenizer, revision)
     if revision:
         environ["TRTMC_ACCURACY_TOKENIZER_REVISION"] = str(revision)
     if model["reference"].get("trust_remote_code"):
@@ -262,10 +263,12 @@ def plan(environment: Environment, model: Mapping[str, Any], item: Mapping[str, 
     from trtmc_aiperf_plugins.benchmarks import problems
     from . import retention
 
-    tok_name, tok_rev = tokenizer_source(model)
-    retention.note_checkpoint_repo_touched(tok_name, revision=tok_rev)
-    chosen = problems(item["plugin"], item.get("tasks"), int(item.get("n_shots", 0)),
-                      selection_environment(environment, model, item))
+    selection = selection_environment(environment, model, item)
+    retention.note_checkpoint_repo_touched(
+        selection.get("TRTMC_ACCURACY_TOKENIZER"), revision=selection.get("TRTMC_ACCURACY_TOKENIZER_REVISION")
+    )
+    chosen = problems(item["plugin"], item.get("tasks"), int(item.get("n_shots", 0)), selection)
+
     def _problem_generation_size(problem: Any) -> int | None:
         raw = getattr(problem, "generation_size", None)
         if raw is None:

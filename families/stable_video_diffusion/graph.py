@@ -112,11 +112,15 @@ def _accumulating(values, work: trt.DataType) -> np.ndarray:
     return values
 
 
-def linear(network, tensor, weight, bias, work: trt.DataType, output_scale: float | None = None):
+def linear(network, tensor, weight, bias, work: trt.DataType, output_scale: float | None = None,
+           *, quant=None, name: str | None = None):
     """``(tensor @ weight.T + bias) * output_scale`` over the last axis; ``weight`` is [out, in].
 
-    The scale multiplies the FP32 result before it is rounded to the working dtype.
+    The scale multiplies the FP32 result before it is rounded to the working dtype. A
+    ``quant`` context that quantizes the module ``name`` builds the layer in FP8 instead.
     """
+    if quant is not None and quant.should_quantize(name):
+        return quant.linear(network, tensor, weight, bias, name, work, output_scale)
     weight = _accumulating(weight, work)
     out_features, in_features = (int(value) for value in weight.shape)
     rank = len(shape_of(tensor))
@@ -136,11 +140,15 @@ def linear(network, tensor, weight, bias, work: trt.DataType, output_scale: floa
 
 
 def conv(network, tensor, weight, bias, work: trt.DataType, stride=None, padding=None,
-         post_padding=None):
+         post_padding=None, *, quant=None, name: str | None = None):
     """Convolution over the trailing 2 or 3 axes; ``weight`` is [out, in, *kernel].
 
-    ``padding`` pads both sides; with ``post_padding`` it is the leading padding only.
+    ``padding`` pads both sides; with ``post_padding`` it is the leading padding only. A
+    ``quant`` context that quantizes the module ``name`` builds the layer in FP8 instead.
     """
+    if quant is not None and quant.should_quantize(name):
+        return quant.conv(network, tensor, weight, bias, name, work, stride, padding,
+                          post_padding)
     weight = _accumulating(weight, work)
     kernel = tuple(int(value) for value in weight.shape[2:])
     layer = network.add_convolution_nd(
@@ -276,7 +284,7 @@ def fp32_attention(network, query, key, value):
 
 
 def self_attention(network, tensor, weights, prefix: str, heads: int, work: trt.DataType,
-                   *, bias: bool, attend=attention):
+                   *, bias: bool, attend=attention, quant=None):
     """Multi-head self-attention with diffusers' to_q/to_k/to_v/to_out.0 projections.
 
     The softmax scale 1/sqrt(head_dim) multiplies the query projection's FP32 result.
@@ -285,18 +293,21 @@ def self_attention(network, tensor, weights, prefix: str, heads: int, work: trt.
     width = int(np.asarray(weights[f"{prefix}.to_q.weight"]).shape[0])
     query = linear(network, tensor, weights[f"{prefix}.to_q.weight"],
                    weights[f"{prefix}.to_q.bias"] if bias else None, work,
-                   output_scale=1.0 / math.sqrt(width // heads))
+                   output_scale=1.0 / math.sqrt(width // heads), quant=quant,
+                   name=f"{prefix}.to_q")
     key = linear(network, tensor, weights[f"{prefix}.to_k.weight"],
-                 weights[f"{prefix}.to_k.bias"] if bias else None, work)
+                 weights[f"{prefix}.to_k.bias"] if bias else None, work, quant=quant,
+                 name=f"{prefix}.to_k")
     value = linear(network, tensor, weights[f"{prefix}.to_v.weight"],
-                   weights[f"{prefix}.to_v.bias"] if bias else None, work)
+                   weights[f"{prefix}.to_v.bias"] if bias else None, work, quant=quant,
+                   name=f"{prefix}.to_v")
     attended = attend(network, split_heads(network, query, heads),
                       split_heads(network, key, heads), split_heads(network, value, heads))
     return linear(network, merge_heads(network, attended), weights[f"{prefix}.to_out.0.weight"],
-                  weights[f"{prefix}.to_out.0.bias"], work)
+                  weights[f"{prefix}.to_out.0.bias"], work, quant=quant, name=f"{prefix}.to_out.0")
 
 
-def geglu_feed_forward(network, tensor, weights, prefix: str, work: trt.DataType):
+def geglu_feed_forward(network, tensor, weights, prefix: str, work: trt.DataType, *, quant=None):
     """diffusers FeedForward(activation_fn="geglu"): proj to 2x, value * gelu(gate), project.
 
     GELU, the product and the input of the down projection stay in FP32: a product of
@@ -305,13 +316,15 @@ def geglu_feed_forward(network, tensor, weights, prefix: str, work: trt.DataType
     precision of FP16, without its range limit.
     """
     projected = linear(network, tensor, weights[f"{prefix}.net.0.proj.weight"],
-                       weights[f"{prefix}.net.0.proj.bias"], work)
+                       weights[f"{prefix}.net.0.proj.bias"], work, quant=quant,
+                       name=f"{prefix}.net.0.proj")
     width = shape_of(projected)[-1] // 2
     axis = len(shape_of(projected)) - 1
     hidden = cast(network, slice_axis(network, projected, axis, 0, width), trt.float32)
     gate = cast(network, slice_axis(network, projected, axis, width, width), trt.float32)
     return linear(network, mul(network, hidden, gelu(network, gate)),
-                  weights[f"{prefix}.net.2.weight"], weights[f"{prefix}.net.2.bias"], work)
+                  weights[f"{prefix}.net.2.weight"], weights[f"{prefix}.net.2.bias"], work,
+                  quant=quant, name=f"{prefix}.net.2")
 
 
 def sinusoid_frequencies(channels: int, max_period: float = 10000.0) -> np.ndarray:

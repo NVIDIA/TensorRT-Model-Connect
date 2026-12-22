@@ -158,7 +158,7 @@ def build_denoiser(g, weights, height, width, text_length):
     for index in range(26):
         hidden = _block(g, weights, hidden, joint_phases, joint_mask, temb, f"layers.{index}")
     hidden = g.slice(hidden, 1, text_length, tokens)
-    hidden = g.normalize(hidden, 1e-6, center=True)
+    hidden = g.cast(g.normalize(hidden, 1e-6, center=True), hidden.dtype)
     hidden = _modulate(g, hidden, _affine(g, weights, temb, "norm_out.linear_1"))
     hidden = _affine(g, weights, hidden, "norm_out.linear_2")
     patch = g.reshape(hidden, (1, rows, cols, 2, 2, 16))

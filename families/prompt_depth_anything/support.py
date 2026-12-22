@@ -8,5 +8,5 @@ def describe(metadata):
     if metadata.model_type == "prompt_depth_anything" and metadata.architectures == (
         "PromptDepthAnythingForDepthEstimation",
     ):
-        return FamilySupport(("monocular_depth",), "monocular_depth", "fp32")
+        return FamilySupport(("monocular_depth",), "monocular_depth", "fp16")
     return None

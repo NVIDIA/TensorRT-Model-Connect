@@ -31,12 +31,13 @@ def _valid_config():
     }
 
 
-def test_describes_lw_detr_image_to_boxes_fp32():
+def test_describes_lw_detr_image_to_boxes_fp16_default():
     support = describe(SimpleNamespace(config=_valid_config()))
     assert support is not None
     assert support.tasks == ("image_to_boxes",)
     assert support.default_task == "image_to_boxes"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "fp16"
+    assert [variant.precision for variant in support.variants] == ["fp16", "fp32"]
 
 
 def test_omitted_optional_fields_follow_defaults_and_require_scale_factors():

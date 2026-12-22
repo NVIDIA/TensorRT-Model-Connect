@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Family-owned strongly typed FP32 TensorRT graph operations."""
+"""Family-owned strongly typed TensorRT graph operations.
+
+Constants take the type of the tensor they combine with, so one set of operations
+builds the fp16 (default) and the FP32 graph.
+"""
 
 from __future__ import annotations
 
@@ -15,14 +19,41 @@ def _checked(layer, what: str):
     return layer
 
 
-def constant(network, values):
-    """Store a constant as FP32."""
-    data = np.ascontiguousarray(np.asarray(values, dtype=np.float32))
+_NUMPY_TYPES = {trt.float32: np.float32, trt.float16: np.float16}
+# trt.Weights keeps a raw pointer, so cast arrays must outlive the engine build.
+_keep_alive: list[np.ndarray] = []
+
+
+def numpy_type(tensor):
+    """The NumPy type of a constant that combines with ``tensor``."""
+    return _NUMPY_TYPES[tensor.dtype]
+
+
+def release_constants() -> None:
+    """Drop the constant buffers once the engine is built."""
+    _keep_alive.clear()
+
+
+def _array(values, dtype):
+    data = np.ascontiguousarray(np.asarray(values, dtype=dtype))
+    _keep_alive.append(data)
+    return data
+
+
+def constant(network, values, dtype=np.float32):
+    """Store a constant in ``dtype`` (FP32 unless given)."""
+    data = _array(values, dtype)
     return _checked(network.add_constant(data.shape, trt.Weights(data)), "constant").get_output(0)
 
 
-def scalar(network, value: float, rank: int):
-    return constant(network, np.full((1,) * rank, value))
+def scalar(network, value: float, rank: int, dtype=np.float32):
+    return constant(network, np.full((1,) * rank, value), dtype)
+
+
+def cast(network, tensor, dtype):
+    if tensor.dtype == dtype:
+        return tensor
+    return _checked(network.add_cast(tensor, dtype), "cast").get_output(0)
 
 
 def elementwise(network, left, right, operation):
@@ -87,7 +118,8 @@ def linear(network, tensor, weight, bias):
     """``tensor @ weight.T + bias``, matching ``torch.nn.Linear``'s weight layout."""
     rank = len(tensor.shape)
     matrix = np.asarray(weight).T
-    values = constant(network, matrix.reshape((1,) * (rank - 2) + matrix.shape))
+    dtype = numpy_type(tensor)
+    values = constant(network, matrix.reshape((1,) * (rank - 2) + matrix.shape), dtype)
     product = network.add_matrix_multiply(
         tensor, trt.MatrixOperation.NONE, values, trt.MatrixOperation.NONE
     )
@@ -95,15 +127,16 @@ def linear(network, tensor, weight, bias):
     if bias is None:
         return output
     bias = np.asarray(bias).reshape((1,) * (rank - 1) + (-1,))
-    return add(network, output, constant(network, bias))
+    return add(network, output, constant(network, bias, dtype))
 
 
 def layer_norm(network, tensor, gamma, beta, *, epsilon: float):
     """LayerNorm over the last axis."""
     rank = len(tensor.shape)
     shape = (1,) * (rank - 1) + (int(np.asarray(gamma).shape[0]),)
-    scale = constant(network, np.asarray(gamma).reshape(shape))
-    shift = constant(network, np.asarray(beta).reshape(shape))
+    dtype = numpy_type(tensor)
+    scale = constant(network, np.asarray(gamma).reshape(shape), dtype)
+    shift = constant(network, np.asarray(beta).reshape(shape), dtype)
     layer = _checked(
         network.add_normalization_v2(tensor, scale, shift, 1 << (rank - 1)), "layer norm"
     )
@@ -122,7 +155,7 @@ def l2_normalize(network, tensor, *, epsilon: float):
     length = elementwise(
         network,
         length,
-        scalar(network, epsilon, rank),
+        scalar(network, epsilon, rank, numpy_type(tensor)),
         trt.ElementWiseOperation.MAX,
     )
     return elementwise(network, tensor, length, trt.ElementWiseOperation.DIV)
@@ -134,16 +167,17 @@ def gelu(network, tensor):
     ``hidden_act: gelu`` names this form in the reference. It is spelled out
     rather than left to a GELU implementation with the tanh approximation.
     """
-    rank = len(tensor.shape)
-    scaled = multiply(network, tensor, scalar(network, 1.0 / np.sqrt(2.0), rank))
+    rank, dtype = len(tensor.shape), numpy_type(tensor)
+    scaled = multiply(network, tensor, scalar(network, 1.0 / np.sqrt(2.0), rank, dtype))
     error = _checked(network.add_unary(scaled, trt.UnaryOperation.ERF), "erf").get_output(0)
-    gate = add(network, error, scalar(network, 1.0, rank))
-    half = multiply(network, tensor, scalar(network, 0.5, rank))
+    gate = add(network, error, scalar(network, 1.0, rank, dtype))
+    half = multiply(network, tensor, scalar(network, 0.5, rank, dtype))
     return multiply(network, half, gate)
 
 
 def convolution(network, tensor, weights, prefix: str):
-    kernel, bias = (weights[f"{prefix}.{name}"] for name in ("weight", "bias"))
+    dtype = numpy_type(tensor)
+    kernel, bias = (_array(weights[f"{prefix}.{name}"], dtype) for name in ("weight", "bias"))
     layer = _checked(
         network.add_convolution_nd(
             tensor, kernel.shape[0], kernel.shape[2:], trt.Weights(kernel), trt.Weights(bias)
