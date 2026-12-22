@@ -20,6 +20,26 @@ FAMILY = "paddleocr_vl"
 TASKS = frozenset({"images_text_to_text"})
 TEST_ROOT = Path(__file__).resolve().parent
 MANIFEST_ROOT = TEST_ROOT / "manifests"
+# Builds that do not promise the exact FP32 greedy output bound the generated text's
+# character error rate against the FP32 reference instead.
+BOUNDED_GENERATION = "maximum_character_error_rate"
+
+
+def character_error_rate(text: str, reference: str) -> float:
+    """Levenshtein distance between the strings over the reference length."""
+    previous = list(range(len(text) + 1))
+    for row, expected in enumerate(reference, 1):
+        current = [row]
+        for column, actual in enumerate(text, 1):
+            current.append(
+                min(
+                    previous[column] + 1,
+                    current[column - 1] + 1,
+                    previous[column - 1] + (actual != expected),
+                )
+            )
+        previous = current
+    return previous[-1] / max(len(reference), 1)
 
 
 def _case_index() -> dict[str, tuple[Path, dict, dict]]:
@@ -31,6 +51,12 @@ def _case_index() -> dict[str, tuple[Path, dict, dict]]:
         for case in manifest["testcases"]:
             name = str(case["name"])
             assert name not in result
+            exact = manifest["precision"] == "fp32" and manifest.get("quantization") in (
+                None,
+                "none",
+            )
+            # FP32 keeps the exact greedy output; other builds declare a text bound.
+            assert (BOUNDED_GENERATION in case) is not exact, name
             result[name] = (path, manifest, case)
     return result
 
@@ -339,9 +365,14 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
     request.addfinalizer(lambda: setattr(torch.backends.cudnn, "allow_tf32", cudnn_tf32))
     torch.set_float32_matmul_precision("highest")
     torch.backends.cudnn.allow_tf32 = False
-    record_evidence(
-        "thresholds", {"token_ids": "exact equality", "text": "exact equality", "pixel_atol": 2e-7}
-    )
+    bound = case.get(BOUNDED_GENERATION)
+    if bound is None:
+        record_evidence(
+            "thresholds",
+            {"token_ids": "exact equality", "text": "exact equality", "pixel_atol": 2e-7},
+        )
+    else:
+        record_evidence("thresholds", {BOUNDED_GENERATION: bound, "pixel_atol": 2e-7})
     for sample_index, (inputs, path, expected_value) in enumerate(
         zip(batches, pages, case["expected_values"])
     ):
@@ -402,6 +433,7 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
                     left != right for left, right in zip(payload["token_ids"], expected_ids)
                 )
                 text_mismatch = int(payload["text"] != expected_text)
+                text_error = character_error_rate(payload["text"], expected_text)
                 record_evidence(
                     "reference_comparison",
                     {
@@ -414,20 +446,31 @@ def test_official_checkpoint_e2e(case_name, tmp_path, request):
                                 "name": name,
                                 "scope": "independent_reference",
                                 "actual": value,
-                                "operator": "==",
-                                "expected": 0,
-                                "passed": value == 0,
+                                "operator": "==" if bound is None else "<=",
+                                "expected": 0 if bound is None else bound,
+                                "passed": value == 0 if bound is None else value <= bound,
                             }
                             for name, value in (
-                                ("token_mismatches", mismatches),
-                                ("text_mismatch", text_mismatch),
+                                (("token_mismatches", mismatches), ("text_mismatch", text_mismatch))
+                                if bound is None
+                                else ((BOUNDED_GENERATION, text_error),)
                             )
                         ],
                     },
                 )
         finally:
-            assert payload["token_ids"] == expected_ids
-            assert payload["text"] == expected_text
+            if bound is None:
+                assert payload["token_ids"] == expected_ids
+                assert payload["text"] == expected_text
+            else:
+                assert character_error_rate(payload["text"], expected_text) <= bound, (
+                    payload["text"],
+                    expected_text,
+                )
             assert expected_value in payload["text"]
 
-        print(f"PaddleOCR exact tokens={len(expected_ids)}, text={expected_text!r}")
+        print(
+            f"PaddleOCR tokens={len(payload['token_ids'])}/{len(expected_ids)}, "
+            f"CER={character_error_rate(payload['text'], expected_text):.4f}, "
+            f"text={payload['text']!r}"
+        )
