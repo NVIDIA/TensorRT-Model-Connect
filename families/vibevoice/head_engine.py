@@ -18,6 +18,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+from .quantization import head_name
 
 
 def timestep_frequencies(cfg) -> np.ndarray:
@@ -27,8 +28,18 @@ def timestep_frequencies(cfg) -> np.ndarray:
     return np.exp(exponent / np.float32(half)).astype(np.float32)
 
 
-def build_head_engine(weights, cfg, *, dtype, verbose: bool = False) -> bytes:
+def _projection(net, quant, x, weight, name):
+    """``Net.linear``, or an FP8 GEMM when ``quant`` lists ``name``."""
+    if quant is not None and quant.quantized(name):
+        return quant.linear(net, x, weight, None, name)
+    return net.linear(x, weight)
+
+
+def build_head_engine(weights, cfg, *, dtype, verbose: bool = False, quant=None) -> bytes:
+    """``quant`` (a ``quantization.QuantContext``) makes the FFN projections it lists FP8 GEMMs."""
     builder, network, config = g.builder_and_network(verbose)
+    if quant is not None:
+        quant.configure(config)
     net = g.Net(network, dtype)
     hidden = cfg.hidden_size
     prefix = "model.prediction_head."
@@ -63,12 +74,31 @@ def build_head_engine(weights, cfg, *, dtype, verbose: bool = False) -> bytes:
         normed = net.rms_norm(state, weights.f32(base + "norm.weight"), cfg.head_eps, -1)
         modulated = net.add(net.mul(normed, net.add(one, scale)), shift)
         inner = net.mul(
-            net.silu(net.linear(modulated, weights.f32(base + "ffn.gate_proj.weight"))),
-            net.linear(modulated, weights.f32(base + "ffn.up_proj.weight")),
+            net.silu(
+                _projection(
+                    net,
+                    quant,
+                    modulated,
+                    weights.f32(base + "ffn.gate_proj.weight"),
+                    head_name(layer, "w_gate"),
+                )
+            ),
+            _projection(
+                net,
+                quant,
+                modulated,
+                weights.f32(base + "ffn.up_proj.weight"),
+                head_name(layer, "w_up"),
+            ),
         )
-        state = net.add(
-            state, net.mul(gate, net.linear(inner, weights.f32(base + "ffn.down_proj.weight")))
+        down = _projection(
+            net,
+            quant,
+            inner,
+            weights.f32(base + "ffn.down_proj.weight"),
+            head_name(layer, "w_down"),
         )
+        state = net.add(state, net.mul(gate, down))
 
     modulation = net.linear(
         activated, weights.f32(prefix + "final_layer.adaLN_modulation.1.weight")

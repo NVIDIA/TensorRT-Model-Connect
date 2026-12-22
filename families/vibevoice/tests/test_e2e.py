@@ -20,6 +20,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import struct
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
@@ -235,6 +236,7 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
             family=FAMILY,
             task=manifest["task"],
             precision=manifest["precision"],
+            quantization=manifest.get("quantization"),
             max_sequence_length=manifest.get("max_sequence_length"),
             tensor_parallel_size=int(manifest["tensor_parallel_size"]),
         )
@@ -370,7 +372,10 @@ def _reference(
     seed: int,
     max_new_tokens: int,
     voice_prompts: list[Path],
+    capture: dict | None = None,
 ) -> np.ndarray:
+    """The official synthesis; ``capture`` (a dict) also receives the engine inputs and
+    outputs of the generation (``_capture_engine_calls``)."""
     import torch
 
     from families.vibevoice.tests import reference
@@ -379,6 +384,7 @@ def _reference(
     with reference.tf32_off():
         dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[precision]
         model = reference.load_reference(model_dir, dtype, "cuda")
+        hooks = [] if capture is None else _capture_engine_calls(model, capture)
         # The model is released from here on, whatever fails: the processor, the voices, the
         # inputs or the generation.
         try:
@@ -411,10 +417,166 @@ def _reference(
             ):
                 audio = model.generate(**inputs, max_new_tokens=max_new_tokens)
         finally:
+            for hook in hooks:
+                hook.remove()
             del model
             torch.cuda.empty_cache()
     assert audio[0] is not None, "reference generated no speech"
     return audio[0].float().cpu().numpy().reshape(-1)
+
+
+def _capture_engine_calls(model, capture: dict) -> list:
+    """Record what the language model and the diffusion head see in one generation.
+
+    ``capture["lm"]`` gets the calls of the conditional sequence (the one that holds
+    the prompt; its cache object identifies it) as (input rows, final hidden row);
+    ``capture["head"]`` gets every diffusion-head call as (noisy latent, timesteps,
+    condition, prediction).
+    """
+    capture.update(lm=[], head=[])
+    sequences: list[int] = []
+
+    def language_model(module, args, kwargs, output):
+        cache = id(kwargs.get("past_key_values"))
+        if not sequences:
+            sequences.append(cache)
+        if cache == sequences[0]:
+            capture["lm"].append(
+                (
+                    kwargs["inputs_embeds"].detach().clone(),
+                    output.last_hidden_state[:, -1].detach().float().clone(),
+                )
+            )
+
+    def diffusion_head(module, args, kwargs, output):
+        names = ("noisy_images", "timesteps", "condition")
+        inputs = list(args) + [kwargs[name] for name in names[len(args) :]]
+        capture["head"].append(
+            tuple(value.detach().clone() for value in inputs) + (output.detach().float().clone(),)
+        )
+
+    return [
+        model.model.language_model.register_forward_hook(language_model, with_kwargs=True),
+        model.model.diffusion_head.register_forward_hook(diffusion_head, with_kwargs=True),
+    ]
+
+
+def _read_section(bundle: Path, name: str) -> bytes:
+    with bundle.open("rb") as built:
+        assert built.read(8) == b"BUNDLE\x01\x00"
+        header_size = struct.unpack("<Q", built.read(8))[0]
+        header = json.loads(built.read(header_size))
+        section = header["sections"][name]
+        built.seek(16 + header_size + section["offset"])
+        return built.read(section["length"])
+
+
+def _quantized_fidelity(bundle: Path, model_dir: Path, capture: dict) -> dict:
+    """Teacher-forced error of the bundle's language model and diffusion head.
+
+    The engines take exactly the inputs the official BF16 generation gave its
+    modules (``_capture_engine_calls``): the language model runs the conditional
+    sequence as the runtime does (prompt chunks on the prefill profile, one row per
+    step on the decode profile, the rows of every step appended to the cache), the
+    head runs every denoising call. Returns the mean relative error of the final
+    hidden row and the mean SNR of the predictions against the official outputs.
+    """
+    import tensorrt as trt
+    import torch
+
+    from families.vibevoice import config as config_module
+    from families.vibevoice.lm_engine import DECODE_PROFILE, PREFILL_PROFILE
+    from families.vibevoice.model import rope_inverse_frequencies
+
+    cfg = config_module.load(model_dir)
+    contract = json.loads(_read_section(bundle, "runtime.json"))
+    runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+    stream = torch.cuda.Stream()
+    placeholder = torch.zeros(16, device="cuda")
+    types = {trt.float32: torch.float32, trt.bfloat16: torch.bfloat16}
+
+    def contexts(name: str, profiles: tuple[int, ...]):
+        engine = runtime.deserialize_cuda_engine(_read_section(bundle, name))
+        result = []
+        for profile in profiles:
+            context = engine.create_execution_context()
+            context.set_optimization_profile_async(profile, stream.cuda_stream)
+            result.append(context)
+        return engine, result
+
+    def run(engine, context, inputs: dict) -> dict:
+        for name, tensor in inputs.items():
+            context.set_input_shape(name, tuple(tensor.shape))
+            address = tensor.data_ptr() if tensor.numel() else placeholder.data_ptr()
+            context.set_tensor_address(name, address)
+        outputs = {}
+        for index in range(engine.num_io_tensors):
+            name = engine.get_tensor_name(index)
+            if engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
+                outputs[name] = torch.empty(
+                    tuple(context.get_tensor_shape(name)),
+                    dtype=types[engine.get_tensor_dtype(name)],
+                    device="cuda",
+                )
+                context.set_tensor_address(name, outputs[name].data_ptr())
+        stream.wait_stream(torch.cuda.current_stream())
+        assert context.execute_async_v3(stream.cuda_stream)
+        stream.synchronize()
+        return outputs
+
+    inverse = torch.from_numpy(rope_inverse_frequencies(cfg))
+
+    def rope(start: int, count: int):
+        angles = torch.arange(start, start + count, dtype=torch.float32)[:, None] * inverse
+        angles = torch.cat([angles, angles], dim=-1).double()
+        return angles.cos().float().cuda(), angles.sin().float().cuda()
+
+    lm, (prefill, decode) = contexts("lm.plan", (PREFILL_PROFILE, DECODE_PROFILE))
+    chunk = int(contract["prefill_chunk"])
+    empty = torch.empty(1, 0, cfg.num_kv_heads, cfg.head_dim, dtype=torch.bfloat16, device="cuda")
+    cache = {
+        f"past_{kind}_{layer}": empty
+        for layer in range(cfg.num_layers)
+        for kind in ("key", "value")
+    }
+    position, errors = 0, []
+    for rows, expected in capture["lm"]:
+        rows = rows.to(torch.bfloat16)
+        for start in range(0, rows.shape[1], chunk):
+            part = rows[:, start : start + chunk].contiguous()
+            count = part.shape[1]
+            cos, sin = rope(position, count)
+            context = prefill if count > 1 else decode
+            out = run(
+                lm, context, {"inputs_embeds": part, "rope_cos": cos, "rope_sin": sin, **cache}
+            )
+            for name in cache:
+                present = out[name.replace("past_", "present_")]
+                cache[name] = torch.cat([cache[name], present], 1).contiguous()
+            position += count
+        hidden = out["hidden"].float().reshape(-1)
+        expected = expected.reshape(-1).to(hidden.device)
+        errors.append(float((hidden - expected).norm() / expected.norm()))
+    head, (context,) = contexts("diffusion_head.plan", (0,))
+    snrs = []
+    for noisy, steps, condition, expected in capture["head"]:
+        velocity = run(
+            head,
+            context,
+            {
+                "noisy_latent": noisy.float().contiguous(),
+                "timestep": steps.float().reshape(-1).contiguous(),
+                "condition": condition.to(torch.bfloat16).contiguous(),
+            },
+        )["velocity"]
+        snrs.append(_snr_db(velocity.cpu().numpy(), expected.cpu().numpy()))
+    assert errors and snrs, "the official generation made no language-model or head call"
+    return {
+        "lm_steps": len(errors),
+        "head_calls": len(snrs),
+        "lm_hidden_rel_error": float(np.mean(errors)),
+        "head_velocity_snr_db": float(np.mean(snrs)),
+    }
 
 
 def _normalized(text: str) -> str:
@@ -815,23 +977,28 @@ def _assert_contract(
                 ">=",
                 required,
             ),
-            _check(
-                "prefix_snr_db",
-                f"SNR of the first {prefix // 3200} frames against Transformers bf16, dB",
-                "independent_reference",
-                _recorded_db(report["prefix_snr_db"]),
-                ">=",
-                thresholds["bf16_min_prefix_snr_db"],
-            ),
-            _check(
-                "drift_excess_db",
-                "Drift from Transformers fp32 beyond that of Transformers bf16, dB",
-                "independent_reference",
-                excess,
-                "<=",
-                thresholds["bf16_max_drift_excess_db"],
-            ),
         ]
+        if not _quantized(manifest):
+            # A quantized bundle leaves the official trajectory within the first frames; its
+            # engines are checked teacher-forced instead (_assert_quantized_fidelity).
+            checks += [
+                _check(
+                    "prefix_snr_db",
+                    f"SNR of the first {prefix // 3200} frames against Transformers bf16, dB",
+                    "independent_reference",
+                    _recorded_db(report["prefix_snr_db"]),
+                    ">=",
+                    thresholds["bf16_min_prefix_snr_db"],
+                ),
+                _check(
+                    "drift_excess_db",
+                    "Drift from Transformers fp32 beyond that of Transformers bf16, dB",
+                    "independent_reference",
+                    excess,
+                    "<=",
+                    thresholds["bf16_max_drift_excess_db"],
+                ),
+            ]
     turns = _turns(text)
     spoken = " ".join(body for _, body in turns)
     if truncated:
@@ -906,14 +1073,50 @@ def _assert_contract(
         assert prefix // 3200 >= required, (
             f"{prefix // 3200} prefix frames compared, {required} required: {_report_json(report)}"
         )
-        assert report["prefix_snr_db"] >= thresholds["bf16_min_prefix_snr_db"], _report_json(report)
-        assert excess <= thresholds["bf16_max_drift_excess_db"], _report_json(report)
+        if not _quantized(manifest):
+            assert report["prefix_snr_db"] >= thresholds["bf16_min_prefix_snr_db"], _report_json(
+                report
+            )
+            assert excess <= thresholds["bf16_max_drift_excess_db"], _report_json(report)
     if truncated:
         assert report["native_frames"] == report["reference_frames"], _report_json(report)
     assert report["asr_edit_distance"] <= thresholds["max_asr_edit_distance"], _report_json(report)
     failures = [check["label"] for check in dialogue_checks if not check["passed"]]
     assert not failures, f"{', '.join(failures)}: {_report_json(report)}"
     return report
+
+
+def _quantized(manifest: dict) -> bool:
+    return manifest.get("quantization") not in (None, "none")
+
+
+def _assert_quantized_fidelity(bundle: Path, model_dir: Path, capture: dict, thresholds: dict):
+    """The quantized engines stay within the case's bounds of the official bfloat16 modules,
+    teacher-forced on the inputs of the official generation."""
+    fidelity = _quantized_fidelity(bundle, model_dir, capture)
+    checks = [
+        _check(
+            "lm_hidden_rel_error",
+            "Language model: mean relative error of the final hidden row, teacher-forced",
+            "independent_reference",
+            fidelity["lm_hidden_rel_error"],
+            "<=",
+            thresholds["quantized_max_lm_rel_error"],
+        ),
+        _check(
+            "head_velocity_snr_db",
+            "Diffusion head: mean SNR of the prediction, teacher-forced, dB",
+            "independent_reference",
+            fidelity["head_velocity_snr_db"],
+            ">=",
+            thresholds["quantized_min_head_snr_db"],
+        ),
+    ]
+    record_evidence("quantized_fidelity", {**fidelity, "checks": checks})
+    print(f"quantized fidelity: {fidelity}")
+    failures = [check["label"] for check in checks if not check["passed"]]
+    assert not failures, f"{', '.join(failures)}: {json.dumps(fidelity)}"
+    return fidelity
 
 
 def _assert_sdk_consumers(runtime_root: Path, bundle: Path) -> None:
@@ -1513,6 +1716,9 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         # A bfloat16 case also runs the float32 reference: it bounds how far the
         # native output may drift compared with the official bfloat16 synthesis.
         precisions = ["fp32"] if manifest["precision"] == "fp32" else ["bf16", "fp32"]
+        # A quantized bundle's engines are also replayed on the inputs of the official
+        # bfloat16 generation (_quantized_fidelity).
+        capture = {} if _quantized(manifest) else None
         references = {
             precision: _reference(
                 model_dir,
@@ -1522,6 +1728,7 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
                 seed=int(case["seed"]),
                 max_new_tokens=int(case["max_new_tokens"]),
                 voice_prompts=voice_prompts,
+                **({"capture": capture} if capture is not None and precision == "bf16" else {}),
             )
             for precision in precisions
         }
@@ -1560,6 +1767,9 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
     record_evidence("reference", reference_record)
     with evidence_stage("compare"):
         thresholds = record_evidence("thresholds", _thresholds(case_name))
+        if capture is not None:
+            # First: the replay is deterministic, the sampled audio checks are not.
+            _assert_quantized_fidelity(bundle, model_dir, capture, thresholds)
         _assert_contract(
             native,
             references,
