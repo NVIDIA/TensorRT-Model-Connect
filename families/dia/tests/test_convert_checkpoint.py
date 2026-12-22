@@ -31,7 +31,7 @@ def test_dia_convert_checkpoint_links_audio_tokenizer_directory(tmp_path, monkey
     assert (staged / "config.json").is_symlink()
     assert (staged / "audio_tokenizer").is_dir()
     assert (staged / "audio_tokenizer" / "model.safetensors").is_file()
-    assert seen == [("descript/dac_44khz", DAC_REVISION, False)]
+    assert seen == [("descript/dac_44khz", DAC_REVISION, True)]
 
     # If audio_tokenizer already exists beside primary, return primary unchanged.
     (src / "audio_tokenizer").mkdir()

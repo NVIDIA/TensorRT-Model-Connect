@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 DAC_REPO_ID = "descript/dac_44khz"
@@ -18,8 +17,7 @@ def prepare(model_dir: Path, destination: Path) -> Path:
         return model_dir
     from huggingface_hub import snapshot_download
 
-    offline = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes")
-    codec = Path(snapshot_download(repo_id=DAC_REPO_ID, revision=DAC_REVISION, local_files_only=offline))
+    codec = Path(snapshot_download(repo_id=DAC_REPO_ID, revision=DAC_REVISION, local_files_only=True))
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     for entry in model_dir.iterdir():
