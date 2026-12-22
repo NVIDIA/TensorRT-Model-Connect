@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  requirements: families/vits/requirements.txt
+
+# VITS intersperses blank tokens between characters (2 tokens/char); use <= 58-char SeedTTS utterances
+# so every request fits within the bundle's 128-token capacity on both sides.
+supplementary:
+  - check: tts_intelligibility
+    suite: seedtts-en-100-short
+    asr_model: openai/whisper-large-v3-turbo
+    asr_revision: 41f01f3fe87f28c78e2fbf8b568835947dd65ed9
+    gate: {margin: 2.0, relative_margin: 0.10}
+performance:
+  suite: seedtts-en-100-short
