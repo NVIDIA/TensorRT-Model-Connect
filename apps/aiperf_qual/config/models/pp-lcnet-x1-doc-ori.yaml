@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/pp_lcnet/reference/adapter.py
+  requirements: families/pp_lcnet/reference/requirements.txt
+
+# PP-LCNet predicts 4 document orientation classes (0/90/180/270 deg), not ImageNet-1000:
+# validate 4-class logit parity on 20 seeded COCO images against Transformers PPLCNetForImageClassification.
+absolute: [doc_orientation_parity]
+benchmarks:
+  doc_orientation_parity:
+    suite: doc-orientation-parity
+    metric: vector_parity
+    gate: {field: scores, min_cosine: 0.999, max_relative_l2: 0.02}
+    suite_definition:
+      suite: pp-lcnet-coco-20
+      version: 1
+      source:
+        kind: hf_dataset
+        dataset: detection-datasets/coco
+        split: val
+        revision: cf0b22332314a937e9dc8a1957b21725430bb41d
+        data_files: {val: data/val-*.parquet}
+        image_column: image
+      selection: {method: seeded, count: 20}
+      fields: {image: image_path}
+performance:
+  suite: {from_benchmark: doc-orientation-parity}
