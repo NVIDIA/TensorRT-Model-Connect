@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Patch Transformers 5.2 DBRX ffn hidden_size, rope_theta, and expert transpose (matching families/dbrx/tests/test_e2e.py).
+reference:
+  adapter: families/dbrx/reference/adapter.py
