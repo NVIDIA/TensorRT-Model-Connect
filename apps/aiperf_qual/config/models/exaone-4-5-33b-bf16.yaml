@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/exaone4_5/reference/adapter.py
+  requirements: families/exaone4_5/tests/requirements.txt
+  options: {shortest_edge: 3136, longest_edge: 802816}
+
+absolute:
+  - name: ocrbench
+    request:
+      use_chat_template: null
+      enable_thinking: null

@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/funnel/reference/adapter.py
+  options: {max_sequence_length: 64}
+
+absolute:
+  - name: encoder_parity
+    pretokenize: true
