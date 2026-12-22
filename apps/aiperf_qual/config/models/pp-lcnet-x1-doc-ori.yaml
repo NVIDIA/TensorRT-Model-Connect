@@ -3,7 +3,7 @@
 
 reference:
   adapter: families/pp_lcnet/reference/adapter.py
-  requirements: families/pp_lcnet/reference/requirements.txt
+  requirements: families/pp_lcnet/tests/requirements.txt
 
 # PP-LCNet predicts 4 document orientation classes (0/90/180/270 deg), not ImageNet-1000:
 # validate 4-class logit parity on 20 seeded COCO images against Transformers PPLCNetForImageClassification.

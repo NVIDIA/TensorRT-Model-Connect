@@ -27,8 +27,8 @@ def test_nougat_and_pplcnet_configs_resolve_cleanly(tmp_path):
     pplcnet = resolve_model("pp-lcnet-x1-doc-ori", env)
     assert pplcnet["reference"]["adapter"] == "families/pp_lcnet/reference/adapter.py"
     assert (REPO / "families/pp_lcnet/reference/adapter.py").is_file()
-    assert pplcnet["reference"]["requirements"] == "families/pp_lcnet/reference/requirements.txt"
-    assert (REPO / "families/pp_lcnet/reference/requirements.txt").is_file()
+    assert pplcnet["reference"]["requirements"] == "families/pp_lcnet/tests/requirements.txt"
+    assert (REPO / "families/pp_lcnet/tests/requirements.txt").is_file()
     assert pplcnet["absolute"][0]["suite"] == "doc-orientation-parity"
     assert pplcnet["absolute"][0]["metric"] == "vector_parity"
     assert pplcnet["absolute"][0]["gate"]["field"] == "scores"
