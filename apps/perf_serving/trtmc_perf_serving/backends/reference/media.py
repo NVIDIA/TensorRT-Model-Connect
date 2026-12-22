@@ -167,13 +167,17 @@ class SpeechRecognition:
             "max_new_tokens": parse_int("max_new_tokens", request.get("max_new_tokens", 128), minimum=1),
         }
         # A stated language, else the decoder contract the model declares (``options``: the candidate's fixed
-        # prompt): without one, generation detects the language in an extra pass the candidate does not make.
-        language = request.get("language") or self.spec.options.get("language")
-        if language:
-            kwargs["language"] = language
-        if self.spec.options.get("task"):
-            kwargs["task"] = self.spec.options["task"]
+        # prompt): skip Whisper-only language/task kwargs on real HF GenerationConfigs that lack lang_to_id/task_to_id
+        # (e.g. Speech2TextForConditionalGeneration), while preserving kwargs for Whisper and lightweight mocks.
         import transformers
+
+        gen_cfg = getattr(self.model, "generation_config", None)
+        is_hf_gen_cfg = isinstance(gen_cfg, getattr(transformers, "GenerationConfig", ()))
+        language = request.get("language") or self.spec.options.get("language")
+        if language and (not is_hf_gen_cfg or hasattr(gen_cfg, "lang_to_id")):
+            kwargs["language"] = language
+        if self.spec.options.get("task") and (not is_hf_gen_cfg or hasattr(gen_cfg, "task_to_id")):
+            kwargs["task"] = self.spec.options["task"]
 
         steps = DecodeSteps()
         kwargs["logits_processor"] = transformers.LogitsProcessorList([steps])

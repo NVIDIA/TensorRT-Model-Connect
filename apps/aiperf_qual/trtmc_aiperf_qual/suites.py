@@ -697,6 +697,8 @@ def _catalog_testcase_records(source: Mapping[str, Any], environment: Environmen
                    str(repo / "families"), "--profile", require(source, "profile", "source"), "--output", str(output)]
         if source.get("testcase"):
             command += ["--testcase", source["testcase"]]
+        if source.get("request_optional"):
+            command += ["--request-optional"]
         subprocess.run(command, check=True, cwd=repo, env=env, capture_output=True, text=True)
         request = json.loads(output.read_text())["payload"]["request"]
     return [{"id": source.get("testcase") or source["profile"], "request": request}]
@@ -867,7 +869,8 @@ def build_suite(definition: Mapping[str, Any], environment: Environment) -> Suit
         raise ConfigError(f"unknown suite source kind {kind!r}")
     # base_profile: the profile's catalog testcase request is the base every sample overrides
     # (for example a generation's size, steps, and seed around a dataset prompt).
-    base = (_catalog_testcase_records({"profile": definition["base_profile"]}, environment)[0]["request"]
+    base = (_catalog_testcase_records({"profile": definition["base_profile"], "request_optional": True},
+                                      environment)[0]["request"]
             if definition.get("base_profile") else {})
     # min_image_side ({record field: pixels}, a profile's own): images shorter on a side than its processor can
     # encode are dropped for both sides before the selection.
