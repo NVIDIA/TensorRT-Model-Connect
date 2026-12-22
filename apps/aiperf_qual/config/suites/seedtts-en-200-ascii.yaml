@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# SeedTTS-eval English filtered to clean ASCII prose (no non-ASCII bytes or disallowed punctuation),
+# for English-only ASCII TTS runtimes such as Phonon.
+suite: seedtts-en-200-ascii
+version: 1
+source:
+  kind: json_manifest
+  path: SeedTTS_en_meta/seedtts_en_meta.json
+  sha256: 0a18775d14389109cd91df379daa2c90e431fd90566d002af875a541e60e4ba3
+  records: requests
+  ascii_field: reference
+  exclude_chars: ";()[]{}*<>|\\"
+selection: {method: stride, count: 200}
+fields: {reference: prompt}

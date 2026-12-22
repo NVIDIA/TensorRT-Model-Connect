@@ -410,13 +410,41 @@ def _head_truncated(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any
     if limit <= 0:  # a negative slice would keep most of the text, an empty one all of it away
         raise ValueError(f"no room for document tokens: limit {limit} (max_sequence_length {length or 'unset'}, "
                          f"{PAIR_MARGIN_TOKENS} tokens of margin)")
+
+    def _fit_decoded(original: str, token_ids: list[int], count: int) -> str:
+        decoded = tokenizer.decode(token_ids[:count], skip_special_tokens=True)
+        if not length:
+            return decoded
+        if len(tokenizer(decoded, add_special_tokens=True)["input_ids"]) <= length:
+            return decoded
+        # Character/protein tokenizers (e.g. ESMC) insert inter-token spaces on decode(), doubling token count.
+        if " " not in original:
+            compact = "".join(decoded.split())
+            if compact and len(tokenizer(compact, add_special_tokens=True)["input_ids"]) <= length:
+                return compact
+        lo, hi, best = 1, count, ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = tokenizer.decode(token_ids[:mid], skip_special_tokens=True)
+            if " " not in original:
+                candidate = "".join(candidate.split())
+            if candidate and len(tokenizer(candidate, add_special_tokens=True)["input_ids"]) <= length:
+                best = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if not best:
+            raise ValueError(f"truncated prompt cannot fit max_sequence_length={length}")
+        return best
+
     result = []
     for sample in samples:
         request = dict(sample["request"])
         if isinstance(request.get("prompt"), str):
-            ids = tokenizer(request["prompt"], add_special_tokens=False)["input_ids"]
+            original = request["prompt"]
+            ids = tokenizer(original, add_special_tokens=False)["input_ids"]
             if len(ids) > limit:
-                request["prompt"] = tokenizer.decode(ids[:limit], skip_special_tokens=True)
+                request["prompt"] = _fit_decoded(original, list(ids), limit)
         result.append({**sample, "request": request, "request_sha": request_sha(request)})
     return result
 
