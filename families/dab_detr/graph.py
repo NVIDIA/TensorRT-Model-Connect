@@ -20,9 +20,11 @@ FP32 = np.dtype(np.float32)
 
 
 class Graph:
-    def __init__(self, network, weights, work_dtype=np.float32):
+    def __init__(self, network, weights, work_dtype=np.float32, quant_ctx=None):
         self.network = network
         self.weights = weights
+        # FP8 Q/DQ routing of the recipe projections (quantization.QuantContext), or None.
+        self.quant_ctx = quant_ctx
         self.work_dtype = np.dtype(work_dtype)
         if self.work_dtype not in (np.dtype(np.float16), FP32):
             raise ValueError(f"DAB-DETR work dtype must be float16 or float32, got {work_dtype}")
@@ -67,10 +69,17 @@ class Graph:
         return value
 
     def linear(self, tensor, name, width):
-        weight = self.constant(self.weight(f"{name}.weight", (width, tensor.shape[-1])))
-        product = self.network.add_matrix_multiply(
-            tensor, trt.MatrixOperation.NONE, weight, trt.MatrixOperation.TRANSPOSE
-        ).get_output(0)
+        weight = self.weight(f"{name}.weight", (width, tensor.shape[-1]))
+        if self.quant_ctx is not None and self.quant_ctx.should_quantize(name):
+            activation = self.quant_ctx.quantize_input(self.network, tensor, name)
+            product = self.quant_ctx.matmul(self.network, activation, name)
+        else:
+            product = self.network.add_matrix_multiply(
+                tensor,
+                trt.MatrixOperation.NONE,
+                self.constant(weight),
+                trt.MatrixOperation.TRANSPOSE,
+            ).get_output(0)
         return self.elt(product, self.constant(self.weight(f"{name}.bias", (width,))[None]), E.SUM)
 
     def norm(self, tensor, name):
