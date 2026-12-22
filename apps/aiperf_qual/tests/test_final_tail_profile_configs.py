@@ -20,7 +20,7 @@ def test_final_tail_profiles_resolve_cleanly(tmp_path):
 
     kimi = resolve_model("kimi-linear-48b-fp16", env)
     assert kimi["reference"]["adapter"] == "families/kimi_linear/reference/adapter.py"
-    assert kimi["reference"]["requirements"] == "families/kimi_linear/tests/requirements.txt"
+    assert kimi["reference"]["requirements"] == "families/kimi_linear/requirements.txt"
 
     bev = resolve_model("bevfusion-bev-fp8", env)
     assert bev["candidate"]["model_directory"] == "trtmc-reference/bevfusion-bev-fp8"
