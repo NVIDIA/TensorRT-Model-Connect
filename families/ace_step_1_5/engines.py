@@ -237,6 +237,9 @@ def _snake(g: Graph, x, name: str):
 def build_decoder(root, section, verbose: bool) -> None:
     weights = read_weights(root / "vae/diffusion_pytorch_model.safetensors", decoder_shapes())
     g = Graph(weights, verbose)
+    # TF32 convolutions: 5x faster than strict FP32 and the waveform stays within cosine
+    # 0.9999998 of it (an FP16 decoder was faster still but only within 0.99997).
+    g.config.set_flag(trt.BuilderFlag.TF32)
     latents = g.net.add_input("latents", FP32, (1, LATENT_FRAMES, ACOUSTIC_CHANNELS))
     x = g.reshape(g.transpose(latents, (0, 2, 1)), (1, ACOUSTIC_CHANNELS, 1, LATENT_FRAMES))
     x = _convolve(g, x, "decoder.conv1", pad=3)
