@@ -552,6 +552,11 @@ def run_one(environment: Environment, model: dict[str, Any], out: Path) -> dict[
             reason=build.get("reason", ""),
         )
     else:
+        # Clear any stale failed-bundle ledger entry before qualify() runs so a concurrent GPU worker
+        # executing prune_failed_bundles() cannot evict this profile's active bundle mid-flight.
+        active_bdir = _bundle_dir_rel(model)
+        if active_bdir and environment.values.get("bundle_root"):
+            retention.clear_failed_bundle(Path(environment["bundle_root"]), active_bdir)
         ref_cfg = model.get("reference") or {}
         if not ref_cfg.get("model_directory"):
             ref_repo = ref_cfg.get("model")

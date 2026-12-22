@@ -11,7 +11,7 @@ import tempfile
 import urllib.request
 
 FAMILY = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(FAMILY.parents[2]))
+sys.path.insert(0, str(FAMILY.parents[1]))
 
 
 def main() -> None:
