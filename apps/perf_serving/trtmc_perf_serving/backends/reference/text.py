@@ -246,7 +246,8 @@ class TextGeneration:
         self.spec = spec
         config = transformers.AutoConfig.from_pretrained(spec.model, **spec.pretrained_kwargs())
         kwargs = spec.model_kwargs()
-        if hasattr(config, "vision_config"):
+        image_text_mapping = getattr(getattr(transformers, "AutoModelForImageTextToText", None), "_model_mapping", ())
+        if hasattr(config, "vision_config") or type(config) in image_text_mapping:
             # processor_kwargs (for example max_pixels) must match the candidate's declared image budget.
             self.processor = transformers.AutoProcessor.from_pretrained(
                 spec.model, **spec.pretrained_kwargs(), **dict(spec.options.get("processor_kwargs", {})))
@@ -323,7 +324,22 @@ class TextGeneration:
                     return self.processor.apply_chat_template(messages, **template_kwargs)
                 except ValueError as error:
                     raise BackendError(str(error)) from error
-            return self.processor(text=prompt, images=image, return_tensors="pt")
+            inputs = self.processor(text=prompt, images=image, return_tensors="pt")
+            cfg = getattr(self, "config", None)
+            image_token = getattr(self.processor, "image_token", None)
+            image_token_id = getattr(cfg, "image_token_index", None)
+            if image_token_id is None:
+                image_token_id = getattr(cfg, "image_token_id", None)
+            # Only inject image_token when the processor itself emitted zero image tokens (avoids changing PaliGemma's prefix).
+            if (
+                isinstance(image_token, str) and image_token and image_token not in prompt
+                and isinstance(image_token_id, int)
+                and "input_ids" in inputs
+                and not bool((inputs["input_ids"] == image_token_id).any().item())
+            ):
+                processor_text = f"{image_token}\n{prompt}" if prompt else image_token
+                inputs = self.processor(text=processor_text, images=image, return_tensors="pt")
+            return inputs
         if image_path:
             raise BackendError("image_path requires an image-text-to-text model")
         if request.get("use_chat_template"):
@@ -673,6 +689,20 @@ class TextEncoder:
             # AutoModel maps every DPR checkpoint to the question encoder; use the declared encoder.
             model_cls = getattr(transformers, config.architectures[0])
         model = model_cls.from_pretrained(spec.model, **spec.model_kwargs(), device_map=spec.device_map)
+        if getattr(config, "is_encoder_decoder", False) and hasattr(model, "get_encoder"):
+            # Encoder-decoder checkpoints expect decoder_input_ids on full forward; text encoding benchmarks the encoder.
+            model = model.get_encoder()
+        elif hasattr(model, "text_model"):
+            # Dual-tower vision-text checkpoints (e.g. GroupViT) require pixel_values on full forward; run text_model.
+            model = model.text_model
+        if hasattr(model, "set_default_language"):
+            languages = getattr(config, "languages", None) or ()
+            default_lang = (
+                getattr(config, "default_language", None)
+                or ("en_XX" if "en_XX" in languages else (languages[0] if languages else None))
+            )
+            if default_lang:
+                model.set_default_language(default_lang)
         self.max_length = encoder_input_limit(self.tokenizer, config, model=model)
         self.vocab_size = _embedding_vocab_size(model, getattr(config, "vocab_size", None))
         self.model = maybe_compile(model.eval(), spec)
