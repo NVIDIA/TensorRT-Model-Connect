@@ -64,3 +64,20 @@ def test_reference_oracle_rejects_incorrect_model_outputs(tmp_path, broken):
     reference = _observations(tmp_path / "reference")
     with pytest.raises(AssertionError):
         compare_observations(native, reference)
+
+
+def test_reference_oracle_mean_kl_gate(tmp_path):
+    from families.diffusion_gemma.tests.test_e2e import DEFAULT_THRESHOLDS
+
+    native = _observations(tmp_path / "native")
+    reference = _observations(tmp_path / "reference")
+    logits = np.fromfile(native / "step_1_raw_logits.bin", dtype="<f4")
+    (logits + np.asarray([0.0, 0.5, 0.0, 0.0, 0.0, 0.5], dtype="<f4")).tofile(
+        native / "step_1_raw_logits.bin"
+    )
+    loose = {**DEFAULT_THRESHOLDS, "logits_relative_rms": 1.0}
+    result = compare_observations(native, reference, {**loose, "logits_mean_kl": 0.1})
+    assert 0.0 < result["step_1_raw_logits"]["mean_kl"] < 0.1
+    assert result["step_0_raw_logits"]["mean_kl"] == pytest.approx(0.0, abs=1e-12)
+    with pytest.raises(AssertionError, match="step_1_raw_logits"):
+        compare_observations(native, reference, {**loose, "logits_mean_kl": 1e-4})
