@@ -553,6 +553,16 @@ def _json_manifest_records(source: Mapping[str, Any], environment: Environment) 
             return all((32 <= ord(ch) < 128 or ch in "\t\n\r\f\v") and ch not in forbidden for ch in value)
 
         records = [record for record in records if _is_clean_ascii(record.get(ascii_field))]
+    max_chars_field = source.get("max_chars_field")
+    if max_chars_field:
+        max_chars = int(require(source, "max_chars", "source"))
+        if max_chars <= 0:
+            raise ConfigError(f"max_chars must be a positive integer, not {max_chars!r}")
+        records = [
+            record for record in records
+            if isinstance(record.get(max_chars_field), str)
+            and 0 < len(record[max_chars_field].strip()) <= max_chars
+        ]
     return records
 
 

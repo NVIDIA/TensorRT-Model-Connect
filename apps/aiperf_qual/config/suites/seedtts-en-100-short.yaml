@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# SeedTTS-eval English filtered to short utterances (<= 58 chars) for fixed-window 128-token VITS models.
+suite: seedtts-en-100-short
+version: 1
+source:
+  kind: json_manifest
+  path: SeedTTS_en_meta/seedtts_en_meta.json
+  sha256: 0a18775d14389109cd91df379daa2c90e431fd90566d002af875a541e60e4ba3
+  records: requests
+  max_chars_field: reference
+  max_chars: 58
+selection: {method: stride, count: 100}
+fields: {reference: prompt}
