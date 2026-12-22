@@ -4,3 +4,10 @@
 reference:
   adapter: families/qwen2_audio/reference/adapter.py
   precision: bf16
+
+absolute:
+  - name: librispeech
+    request:
+      prompt: "Transcribe the spoken English in this audio. Output only the transcription."
+      language: null
+      max_new_tokens: 128
