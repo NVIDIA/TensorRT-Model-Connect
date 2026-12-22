@@ -48,3 +48,32 @@ validation crops (bicubic 2x downscale as input), against the Transformers FP32 
 The fp16 E2E case (`swin2sr-classical-sr-x2-64-square-fp16`) bounds the largest sample
 error at 4 and the mean squared sample error at 0.25 (measured 1 and 0.042 on B200 and
 B300); the FP32 cases keep their bounds.
+
+## FP8 study (not shipped)
+
+`--quantization fp8` is not offered: FP8 gives no reliable speedup, no smaller plan and
+visible local pixel errors. No FP8 or NVFP4 Swin2SR checkpoint exists on the Hub and no
+official quantization config, so the study quantized the original checkpoint on top of
+the fp16 engine: per-tensor weight scale `amax / 448` at build time, static per-tensor
+input scales (max over 100 ImageNet crops at 64x64 and 256x256, divided by 448),
+fp16 Dequantize. Projections that read the FP32 residual stream got the scale of the
+stream divided by 8, as the fp16 engine feeds them.
+
+TensorRT 11.5, batch 1, eager latency (medians of interleaved runs, each FP8 engine
+against the fp16 engine of the same job); quality on 100 to 200 held-out ImageNet crops
+against the Transformers FP32 model (8-bit RGB samples):
+
+| Quantized | 64x64 B200 / B300 | 256x256 B200 / B300 | Plan 64x64 / 256x256 | Largest sample error 64x64 / 256x256 | Mean squared sample error 64x64 | PSNR vs crop 64x64 |
+|---|---|---|---|---|---|---|
+| none (fp16 default) | 2.87 / 2.91 ms | 16.1 / 15.5 ms | 28.1 / 38.9 MiB | 2 to 3 / 2 | 0.05 to 0.07 | 31.22 dB |
+| attention output and `output.dense` (72 GEMMs) | 1.09x / 1.10x | 0.97x / 0.97x | 29.4 to 30.0 / 42.9 MiB | 22 to 24 / 38 to 46 | 0.14 to 0.15 | 31.30 dB (fp16 31.30) |
+| all linears (144 GEMMs) | 1.18x / 1.22x | 0.94x / 0.95x | 26.9 to 27.6 / 41.0 MiB | 57 to 58 / 53 | 0.25 | 31.21 dB |
+| all linears and the dense 3x3 / 1x1 convolutions | 1.23x / 1.28x | 1.02x / 1.02x | 24.6 / 38.0 to 39.0 MiB | 62 to 63 / 47 | 3.67 | 30.84 dB |
+
+(The attention-output row comes from a second run with 100 images, whose fp16 PSNR is
+31.30 dB.) The plan inspector shows the FP8 layers (180, 360 and 386), but the plans
+do not shrink. The speedup at the default 64x64 size turns into a slowdown at
+256x256, and the largest pixel error grows 10x to 30x over fp16 (single pixels off by
+up to 65 of 255), which the E2E parity gate (2 counts for FP32) cannot accept. No
+non-finite pixel in any FP8 build. NVFP4 was not tried: it does not apply to the
+convolutions, and FP8 already loses at the larger size.
