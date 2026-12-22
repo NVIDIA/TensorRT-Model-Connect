@@ -1,0 +1,6 @@
+{
+  "threshold_overrides": {
+    "quantized_max_lm_rel_error": 0.12,
+    "quantized_min_head_snr_db": 26.0
+  }
+}

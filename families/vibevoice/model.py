@@ -527,8 +527,11 @@ def build(request, writer) -> None:
         raise NotImplementedError("vibevoice takes text, not an image size")
     if request.video_num_frames is not None:
         raise NotImplementedError("vibevoice takes text, not video")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("vibevoice does not support quantization")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise NotImplementedError(
+            f"vibevoice quantization must be none or fp8, not {quantization!r}"
+        )
     if request.fp32_layers:
         raise NotImplementedError("vibevoice does not support per-layer precision overrides")
     if request.mtp_seq_len is not None:
@@ -542,6 +545,8 @@ def build(request, writer) -> None:
         raise NotImplementedError(
             f"vibevoice builds bf16 (the checkpoint's type) or fp32, not {precision}"
         )
+    if quantization != "none" and precision != "bf16":
+        raise NotImplementedError("vibevoice builds fp8 on top of bf16 (precision=bf16) only")
     dtype = _PRECISIONS[precision]
     model_dir = Path(request.model_dir)
     cfg = config_module.load(model_dir)
@@ -563,6 +568,13 @@ def build(request, writer) -> None:
         prefill_chunk=prefill_chunk,
         special=special,
     )
+    quant = None
+    if quantization != "none":
+        from .quantization import model_quantization
+
+        quant = model_quantization(
+            cfg, weights.f32("model.language_model.norm.weight"), quantization
+        )
     control = runtime["control_token_ids"]
     max_voice_samples = runtime["max_voice_samples"]
     verbose = bool(request.verbose)
@@ -578,6 +590,7 @@ def build(request, writer) -> None:
             prefill_chunk=prefill_chunk,
             control_token_ids=control,
             verbose=verbose,
+            quant=quant,
         ),
     )
     writer.add_bytes(
@@ -585,7 +598,8 @@ def build(request, writer) -> None:
         build_embed_engine(weights, cfg, dtype=dtype, max_tokens=PREFILL_CHUNK, verbose=verbose),
     )
     writer.add_bytes(
-        "diffusion_head.plan", build_head_engine(weights, cfg, dtype=dtype, verbose=verbose)
+        "diffusion_head.plan",
+        build_head_engine(weights, cfg, dtype=dtype, verbose=verbose, quant=quant),
     )
     writer.add_bytes(
         "feedback.plan", build_feedback_engine(weights, cfg, dtype=dtype, verbose=verbose)

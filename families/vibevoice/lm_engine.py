@@ -21,6 +21,7 @@ import numpy as np
 import tensorrt as trt
 
 from . import graph as g
+from .quantization import lm_name, weight_amax
 
 PREFILL_PROFILE = 0
 DECODE_PROFILE = 1
@@ -95,6 +96,13 @@ def _rope(net, tensor, cos, sin, rotate):
     return net.add(net.mul(tensor, cos), net.mul(rotated, sin))
 
 
+def _projection(net, quant, x, weight, bias, name, amax=None):
+    """``Net.linear``, or an FP8 GEMM when ``quant`` lists ``name``."""
+    if quant is not None and quant.quantized(name):
+        return quant.linear(net, x, weight, bias, name, amax)
+    return net.linear(x, weight, bias)
+
+
 def build_lm_engine(
     weights,
     cfg,
@@ -104,9 +112,16 @@ def build_lm_engine(
     prefill_chunk: int,
     control_token_ids: list[int],
     verbose: bool = False,
+    quant=None,
 ) -> bytes:
-    """Build the two-profile (prefill, decode) Qwen2 decoder engine."""
+    """Build the two-profile (prefill, decode) Qwen2 decoder engine.
+
+    ``quant`` (a ``quantization.QuantContext``) makes the projections it lists FP8
+    GEMMs; without it the network is the BF16 or float32 one.
+    """
     builder, network, config = g.builder_and_network(verbose)
+    if quant is not None:
+        quant.configure(config)
     net = g.Net(network, dtype)
     hidden, heads, kv_heads, head_dim = (
         cfg.hidden_size,
@@ -138,20 +153,21 @@ def build_lm_engine(
         base = f"{prefix}layers.{layer}."
         residual = state
         x = net.rms_norm(state, weights.f32(base + "input_layernorm.weight"), cfg.rms_norm_eps, -1)
-        q = net.linear(
-            x,
-            weights.f32(base + "self_attn.q_proj.weight"),
-            weights.f32(base + "self_attn.q_proj.bias"),
-        )
-        k = net.linear(
-            x,
-            weights.f32(base + "self_attn.k_proj.weight"),
-            weights.f32(base + "self_attn.k_proj.bias"),
-        )
-        v = net.linear(
-            x,
-            weights.f32(base + "self_attn.v_proj.weight"),
-            weights.f32(base + "self_attn.v_proj.bias"),
+        qkv = {
+            stem: (
+                weights.f32(f"{base}self_attn.{stem}_proj.weight"),
+                weights.f32(f"{base}self_attn.{stem}_proj.bias"),
+            )
+            for stem in ("q", "k", "v")
+        }
+        # One weight scale for q, k and v (the largest of the three), as in the
+        # vibevoice_asr decoder: separate scales gave a wrong decoder there.
+        amax = None
+        if quant is not None:
+            amax = max(weight_amax(weight) for weight, _ in qkv.values())
+        q, k, v = (
+            _projection(net, quant, x, *qkv[stem], lm_name(layer, f"w_{stem}"), amax)
+            for stem in ("q", "k", "v")
         )
         q = _rope(net, net.reshape(q, (1, -1, heads, head_dim)), cos4, sin4, rotate)
         k = _rope(net, net.reshape(k, (1, -1, kv_heads, head_dim)), cos4, sin4, rotate)
@@ -164,17 +180,41 @@ def build_lm_engine(
         attended = _attention(
             net, q, keys, values, blocked, heads=heads, kv_heads=kv_heads, head_dim=head_dim
         )
-        attended = net.linear(attended, weights.f32(base + "self_attn.o_proj.weight"))
+        attended = _projection(
+            net,
+            quant,
+            attended,
+            weights.f32(base + "self_attn.o_proj.weight"),
+            None,
+            lm_name(layer, "w_o"),
+        )
         state = net.add(residual, attended)
         residual = state
         x = net.rms_norm(
             state, weights.f32(base + "post_attention_layernorm.weight"), cfg.rms_norm_eps, -1
         )
-        gate = net.silu(net.linear(x, weights.f32(base + "mlp.gate_proj.weight")))
-        up = net.linear(x, weights.f32(base + "mlp.up_proj.weight"))
-        state = net.add(
-            residual, net.linear(net.mul(gate, up), weights.f32(base + "mlp.down_proj.weight"))
+        gate = net.silu(
+            _projection(
+                net,
+                quant,
+                x,
+                weights.f32(base + "mlp.gate_proj.weight"),
+                None,
+                lm_name(layer, "w_gate"),
+            )
         )
+        up = _projection(
+            net, quant, x, weights.f32(base + "mlp.up_proj.weight"), None, lm_name(layer, "w_up")
+        )
+        down = _projection(
+            net,
+            quant,
+            net.mul(gate, up),
+            weights.f32(base + "mlp.down_proj.weight"),
+            None,
+            lm_name(layer, "w_down"),
+        )
+        state = net.add(residual, down)
 
     # Only the last position feeds the diffusion head and the token choice.
     last_index = net.network.add_elementwise(
