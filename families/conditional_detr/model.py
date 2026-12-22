@@ -26,8 +26,8 @@ def _image_profile(config, image_height, image_width):
 def build(request, writer):
     if request.task != "image_to_boxes" or request.backend != "trt":
         raise ValueError("Conditional DETR requires task=image_to_boxes and backend=trt")
-    if request.precision != "fp32":
-        raise ValueError("Conditional DETR requires fp32 precision")
+    if request.precision not in ("fp16", "fp32"):
+        raise ValueError("Conditional DETR requires fp16 or fp32 precision")
     if request.dynamic_kv_cache:
         raise NotImplementedError("conditional_detr does not support dynamic_kv_cache")
     if (
@@ -49,6 +49,7 @@ def build(request, writer):
     height, width = _image_profile(config, request.image_height, request.image_width)
     shortest = config.preprocessing["shortest_edge"]
 
+    import numpy as np
     import tensorrt as trt
     from .weights import load_weights
 
@@ -60,7 +61,7 @@ def build(request, writer):
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
-    options.builder_optimization_level = 1
+    options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
     options.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
     pixels = network.add_input("pixel_values", trt.float32, (1, 3, -1, -1))
@@ -73,7 +74,8 @@ def build(request, writer):
     )
     if options.add_optimization_profile(profile) < 0:
         raise ValueError("Could not add the Conditional DETR image profile")
-    logits, boxes = Graph(network, weights).outputs(pixels, config)
+    work_dtype = np.float16 if request.precision == "fp16" else np.float32
+    logits, boxes = Graph(network, weights, work_dtype).outputs(pixels, config)
     if (
         logits.dtype != trt.float32
         or tuple(logits.shape) != (1, config.num_queries, config.num_classes)
