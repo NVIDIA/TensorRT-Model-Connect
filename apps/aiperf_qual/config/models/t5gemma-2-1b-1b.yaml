@@ -8,4 +8,6 @@ candidate:
     max_sequence_length: 512
 
 reference:
+  adapter: families/t5gemma2/reference/adapter.py
   requirements: families/t5gemma2/requirements.txt
+  mode: eager  # inductor rejects T5Gemma2's mixed-dtype weights; eager FP32 matches family E2E
