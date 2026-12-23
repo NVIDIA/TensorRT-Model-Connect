@@ -10,6 +10,7 @@ import tempfile
 
 _CAPTION_TEXT = "What does the image describe?"
 _TASK = "images_text_to_text"
+_PRECISIONS = ("fp16", "fp32")
 
 
 def _checkpoint_vocabulary(tokenizer):
@@ -47,8 +48,8 @@ def _checkpoint_vocabulary(tokenizer):
 
 
 def build(request, writer):
-    if request.task != _TASK or request.precision != "fp32" or request.backend != "trt":
-        raise ValueError("Florence-2 builds images_text_to_text with TensorRT FP32")
+    if request.task != _TASK or request.precision not in _PRECISIONS or request.backend != "trt":
+        raise ValueError("Florence-2 builds images_text_to_text with TensorRT FP16 or FP32")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (
         1,
         1,
@@ -58,7 +59,7 @@ def build(request, writer):
     if request.dynamic_kv_cache:
         raise NotImplementedError("florence2 does not support dynamic_kv_cache")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("Florence-2 uses unquantized FP32 and a fixed decode capacity")
+        raise ValueError("Florence-2 is unquantized and uses a fixed decode capacity")
     if any(
         value is not None
         for value in (
@@ -101,8 +102,16 @@ def build(request, writer):
     if sorted(vocab.values()) != list(range(vocab_size)):
         raise ValueError("Florence-2 tokenizer must cover the entire decoder vocabulary")
     ids = tokenizer(_CAPTION_TEXT, return_tensors="pt").input_ids
-    pixels = torch.zeros((1, 3, 768, 768), dtype=torch.float32)
-    encoder = Encoder(model, ids).eval()
+    if request.precision == "fp16":
+        # Exporting the FP16 modules needs CUDA kernels; the engine I/O stays FP32.
+        if not torch.cuda.is_available():
+            raise RuntimeError("Florence-2 FP16 builds need a CUDA device to export the modules")
+        dtype, device = torch.float16, torch.device("cuda")
+    else:
+        dtype, device = torch.float32, torch.device("cpu")
+    pixels = torch.zeros((1, 3, 768, 768), dtype=torch.float32, device=device)
+    encoder = Encoder(model, ids).eval().to(device=device, dtype=dtype)
+    decoder = Decoder(model, capacity).eval().to(device=device, dtype=dtype)
     with torch.inference_mode():
         states = tuple(encoder(pixels).shape)
     if states != (1, preprocess["image_seq_length"] + ids.shape[1], text.d_model):
@@ -124,11 +133,11 @@ def build(request, writer):
         writer.add_bytes(
             "decoder.plan",
             build_plan(
-                Decoder(model, capacity),
+                decoder,
                 (
-                    torch.full((1, capacity), text.pad_token_id, dtype=torch.int32),
-                    torch.zeros(1, dtype=torch.int32),
-                    torch.zeros(states, dtype=torch.float32),
+                    torch.full((1, capacity), text.pad_token_id, dtype=torch.int32, device=device),
+                    torch.zeros(1, dtype=torch.int32, device=device),
+                    torch.zeros(states, dtype=torch.float32, device=device),
                 ),
                 ["ids", "step", "encoder_states"],
                 "logits",
