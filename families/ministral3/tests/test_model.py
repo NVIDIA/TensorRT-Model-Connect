@@ -135,6 +135,7 @@ def test_bundle_sections_and_runtime_contract(checkpoint, engines):
         "max_sequence_length": 64,
         "opt_sequence_length": 64,
         "verbose": False,
+        "fp8_scales": None,
     }
     assert set(weights) == set(tensors)
     np.testing.assert_array_equal(
@@ -159,7 +160,7 @@ def test_default_and_maximum_sequence_lengths(checkpoint, engines):
         ("task", "text_continuation", ValueError),
         ("backend", "trt_rtx", ValueError),
         ("precision", "fp16", ValueError),
-        ("quantization", "fp8", NotImplementedError),
+        ("quantization", "nvfp4", NotImplementedError),
         ("fp32_layers", (1,), NotImplementedError),
         ("max_batch_size", 2, NotImplementedError),
         ("tensor_parallel_size", 2, NotImplementedError),

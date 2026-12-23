@@ -30,8 +30,75 @@ bundle's `max_sequence_length`; longer inputs are rejected, never truncated.
   `max_seq_length` (32768 for Nemotron-3-Embed); default 8192. Positions at and
   beyond `original_max_position_embeddings` (16384) use the Llama-4 query scale
   `1 + beta * log(1 + floor(position / 16384))` of the reference.
+- Quantization `none` (default) or `fp8` with `bf16`; see
+  [FP8 quantization](#fp8-quantization).
 - One sequence per engine call: `max_batch_size`, tensor or context
-  parallelism, quantization, KV-cache and image/video options are rejected.
+  parallelism, other quantization values, KV-cache and image/video options are
+  rejected.
+
+## FP8 quantization
+
+`--precision bf16 --quantization fp8` builds an FP8 (W8A8) engine from the
+original BF16 checkpoint; FP8 weights are never stored. The default stays
+`none`; other quantization values and FP8 with `--precision fp32` are refused,
+and so is a checkpoint that is already quantized.
+
+```
+trtmc build nvidia/Nemotron-3-Embed-1B-BF16 -o nemotron-3-embed-fp8.bundle \
+    --revision c0c9fea93ea424587517f2c59e20db9f1d6bf615 \
+    --task text_to_embedding --precision bf16 --quantization fp8
+```
+
+| Part | Format |
+|---|---|
+| Fused q/k/v, fused gate/up and down GEMMs (41 of 48) | FP8 weight (`amax / 448` per output channel, computed at build time) and static per-tensor FP8 input scale (`fp8_activation_scales.json`) |
+| Down projection of layer 2 | BF16: its input scale (4.5) is more than 20 times the median of the other layers (massive activation) |
+| q/k/v of layers 1, 2, 3, 13 and 15, gate/up of layer 15 | BF16: the 6 GEMMs whose FP8 error moves the embeddings most |
+| Attention output projections | BF16: an FP8 Quantize right after the fused attention can fail to build on TensorRT 11.5 |
+| Embedding, norms, attention, SiLU, pooling, L2 normalization | as in the bf16 engine |
+
+The input scales were calibrated once with `calibrate_fp8_scales.py`
+(ModelOpt `FP8_DEFAULT_CFG`, max calibration) on `cnn_dailymail` 3.0.0 train
+text: 256 articles with the document prompt and their highlights with the
+query prompt, up to 512 tokens, and 8 sequences of 4096 and 2 of 16384 tokens.
+The same tool ranks the FP8 GEMMs on 64 other articles and their highlights by
+how much the embeddings move against the float32 model, and keeps the top 6 in
+BF16. Only Nemotron 3 Embed 1B
+(`ministral3-h2048-l16-i6144-kv8-v131072`) is calibrated; another model config
+raises and names the tool.
+
+Engine only, batch 1, TensorRT 11.5, median of 25 runs (ms):
+
+| Profile | B200 bf16 | B200 FP8 | B300 bf16 | B300 FP8 |
+|---|---|---|---|---|
+| 256 tokens | 1.35 | 1.10 (1.22x) | 1.22 | 1.03 (1.19x) |
+| 8192 tokens | 24.8 | 21.8 (1.14x) | 26.4 | 21.8 (1.21x) |
+
+The plan shrinks from 2182 MiB to 1534 MiB. Quality against the float32
+Transformers model on 96 WikiText-2 test paragraphs and their first sentences
+as queries, and 192 short inputs with the query prompt (the first 6 and the
+first 4 words of each paragraph); B200 and B300 give the same values:
+
+| Measure | bf16 | FP8 |
+|---|---|---|
+| Embedding cosine mean / min | 0.99998 / 0.99989 | 0.99943 / 0.99907 |
+| Short-input embedding cosine min | 0.99988 | 0.99822 |
+| Top-1 retrieval equal to float32 | 100% | 100% |
+| Largest query-document score difference | 0.0023 | 0.0096 |
+
+With every GEMM but the massive activation in FP8 the engine is 2 to 5%
+faster at 256 tokens, but the cosine min drops to 0.99852 (short inputs: 0.99649).
+Token features lose more than the pooled embedding: on the FP8 E2E case the
+token-feature cosine min is 0.966 to 0.976 and the relative L2 error up to
+0.26 (bf16: 0.11), so `text_to_token_features` from an FP8 bundle is less exact
+than from a bf16 bundle. No output is non-finite.
+
+The FP8 E2E case (`nemotron-3-embed-1b-fp8`) uses the BF16 checks against the
+official BF16 run's drift with wider ratios
+(`tests/thresholds/nemotron-3-embed-1b-fp8.json`): means at most 40x and maxima
+at most 80x. The measured FP8 ratios are at most 26x (means) and 52x (maxima,
+the pooled feature). Builds with every activation scale multiplied by 0.1 or
+0.3 fail the case.
 
 ## Graph
 

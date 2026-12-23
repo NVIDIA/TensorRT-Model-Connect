@@ -168,6 +168,7 @@ def _build(model_dir: Path, bundle: Path, manifest: dict) -> None:
             precision=manifest["precision"],
             max_sequence_length=manifest.get("max_sequence_length"),
             tensor_parallel_size=int(manifest["tensor_parallel_size"]),
+            quantization=manifest.get("quantization"),
         )
     )
 
@@ -898,8 +899,10 @@ def test_official_checkpoint_e2e(case_name: str, tmp_path: Path) -> None:
         reference_file = tmp_path / "reference_embeddings.npy"
         np.save(native_file, native["embeddings"])
         np.save(reference_file, truth["embeddings"])
-        label = f"{manifest['precision'].upper()} bundle against the FP32 Transformers recipe" + (
-            " and the official BF16 run" if official is not None else ""
+        quantized = f" {manifest['quantization'].upper()}" if manifest.get("quantization") else ""
+        label = (
+            f"{manifest['precision'].upper()}{quantized} bundle against the FP32 Transformers recipe"
+            + (" and the official BF16 run" if official is not None else "")
         )
 
         def record(checks: list) -> None:

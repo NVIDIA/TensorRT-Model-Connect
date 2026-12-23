@@ -24,6 +24,7 @@ import tensorrt as trt
 
 from . import rope as rope_tables
 from .config import ModelConfig
+from .quantization import quantize_fp8_weight
 
 _PRECISIONS = {"fp32": trt.float32, "bf16": trt.bfloat16}
 
@@ -35,6 +36,10 @@ class _Constants:
         self.network = network
         self.dtype = dtype
         self._keep: list[np.ndarray] = []
+
+    def keep(self, array: np.ndarray) -> None:
+        """Keep a host buffer that a TensorRT constant points at alive until the build ends."""
+        self._keep.append(array)
 
     def add(
         self, values: np.ndarray, shape: tuple[int, ...] | None = None, *, dtype=None
@@ -52,7 +57,7 @@ class _Constants:
             weights = trt.Weights(array)
         else:
             raise ValueError(f"unsupported constant type {dtype}")
-        self._keep.append(array)
+        self.keep(array)
         layer = self.network.add_constant(tuple(array.shape) if shape is None else shape, weights)
         return layer.get_output(0)
 
@@ -67,9 +72,33 @@ def _elementwise(network, left, right, op) -> trt.ITensor:
     return network.add_elementwise(left, right, op).get_output(0)
 
 
-def _linear(network, constants: _Constants, rows: trt.ITensor, weight: np.ndarray) -> trt.ITensor:
-    """``rows [S, in] @ weight.T`` for a checkpoint weight stored as ``[out, in]``."""
-    matrix = constants.add(weight)
+def _linear(
+    network,
+    constants: _Constants,
+    rows: trt.ITensor,
+    weight: np.ndarray,
+    input_scale: float | None = None,
+) -> trt.ITensor:
+    """``rows [S, in] @ weight.T`` for a checkpoint weight stored as ``[out, in]``.
+
+    With ``input_scale`` the GEMM runs in FP8: the rows go through a static per-tensor
+    Quantize/Dequantize and the weight is stored as FP8 with one scale per output channel.
+    """
+    if input_scale is None:
+        matrix = constants.add(weight)
+    else:
+        work = rows.dtype
+        factor = constants.add(np.array([input_scale], dtype=np.float32), dtype=trt.float32)
+        quantized = network.add_quantize(rows, factor, trt.DataType.FP8).get_output(0)
+        rows = network.add_dequantize(quantized, factor, work).get_output(0)
+        packed, scale = quantize_fp8_weight(weight)
+        constants.keep(packed)
+        stored = network.add_constant(
+            packed.shape, trt.Weights(trt.DataType.FP8, packed.ctypes.data, packed.size)
+        ).get_output(0)
+        dequantize = network.add_dequantize(stored, constants.add(scale, dtype=trt.float32), work)
+        dequantize.axis = 0
+        matrix = dequantize.get_output(0)
     return network.add_matrix_multiply(
         rows, trt.MatrixOperation.NONE, matrix, trt.MatrixOperation.TRANSPOSE
     ).get_output(0)
@@ -129,10 +158,19 @@ def build_engine(
     max_sequence_length: int,
     opt_sequence_length: int,
     verbose: bool = False,
+    fp8_scales: dict[str, float] | None = None,
 ) -> bytes:
-    """Serialize the encoder plan for sequences of 1 to ``max_sequence_length`` tokens."""
+    """Serialize the encoder plan for sequences of 1 to ``max_sequence_length`` tokens.
+
+    ``fp8_scales`` (bf16 only) maps the first projection name of a GEMM
+    (``layers.N.self_attn.q_proj``) to its static FP8 input scale; those GEMMs
+    run as FP8 W8A8 (see ``quantization.py``), the others stay bf16.
+    """
     if precision not in _PRECISIONS:
         raise ValueError(f"ministral3 builds fp32 or bf16 engines, got {precision!r}")
+    if fp8_scales and precision != "bf16":
+        raise ValueError("ministral3 FP8 quantization requires precision bf16")
+    fp8_scales = fp8_scales or {}
     if not 1 <= opt_sequence_length <= max_sequence_length:
         raise ValueError("opt_sequence_length must lie in [1, max_sequence_length]")
     work = _PRECISIONS[precision]
@@ -144,6 +182,9 @@ def build_engine(
         raise RuntimeError("TensorRT could not create a builder config")
     builder_config.builder_optimization_level = 3
     builder_config.clear_flag(trt.BuilderFlag.TF32)
+    if fp8_scales:
+        # Quantized plans keep per-layer details, so the FP8 lowering can be inspected.
+        builder_config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     constants = _Constants(network, work)
 
     hidden = config.hidden_size
@@ -204,7 +245,9 @@ def build_engine(
         qkv_weight = np.concatenate(
             [weights[f"{prefix}.self_attn.{name}_proj.weight"] for name in ("q", "k", "v")], axis=0
         )
-        qkv = _linear(network, constants, normed, qkv_weight)
+        qkv = _linear(
+            network, constants, normed, qkv_weight, fp8_scales.get(f"{prefix}.self_attn.q_proj")
+        )
         q_rows = _slice_columns(network, constants, qkv, sequence, 0, q_width)
         k_rows = _slice_columns(network, constants, qkv, sequence, q_width, kv_width)
         v_rows = _slice_columns(network, constants, qkv, sequence, q_width + kv_width, kv_width)
@@ -252,12 +295,20 @@ def build_engine(
         gate_up_weight = np.concatenate(
             [weights[f"{prefix}.mlp.{name}_proj.weight"] for name in ("gate", "up")], axis=0
         )
-        gate_up = _linear(network, constants, normed, gate_up_weight)
+        gate_up = _linear(
+            network, constants, normed, gate_up_weight, fp8_scales.get(f"{prefix}.mlp.gate_proj")
+        )
         width = config.intermediate_size
         gate = _slice_columns(network, constants, gate_up, sequence, 0, width)
         up = _slice_columns(network, constants, gate_up, sequence, width, width)
         product = _elementwise(network, _silu(network, gate), up, trt.ElementWiseOperation.PROD)
-        down = _linear(network, constants, product, weights[f"{prefix}.mlp.down_proj.weight"])
+        down = _linear(
+            network,
+            constants,
+            product,
+            weights[f"{prefix}.mlp.down_proj.weight"],
+            fp8_scales.get(f"{prefix}.mlp.down_proj"),
+        )
         state = _elementwise(network, state, down, trt.ElementWiseOperation.SUM)
 
     final = _rms_norm(network, constants, state, weights["norm.weight"], config.rms_norm_eps)
@@ -268,7 +319,8 @@ def build_engine(
     if verbose:
         print(
             f"[trtmc build] ministral3 encoder: {config.num_hidden_layers} layers, hidden={hidden}, "
-            f"sequence 1..{max_sequence_length} (opt {opt_sequence_length}), precision={precision}",
+            f"sequence 1..{max_sequence_length} (opt {opt_sequence_length}), precision={precision}, "
+            f"FP8 GEMMs={len(fp8_scales)}",
             file=sys.stderr,
         )
     plan = builder.build_serialized_network(network, builder_config)
