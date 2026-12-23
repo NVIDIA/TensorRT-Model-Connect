@@ -121,7 +121,8 @@ def test_official_checkpoint_e2e(case_name, tmp_path):
     bundle = tmp_path / manifest["bundle"]
     with evidence_stage("build"):
         build(BuildRequest(root, bundle, manifest["family"], manifest["task"], manifest["precision"],
-                           tensor_parallel_size=manifest["tensor_parallel_size"]))
+                           tensor_parallel_size=manifest["tensor_parallel_size"],
+                           quantization=manifest.get("quantization")))
     binary = Path(os.environ["TRTMC_BINARY"])
     inspected = subprocess.run([str(binary), "inspect", str(bundle)], check=True, text=True, capture_output=True)
     info = json.loads(inspected.stdout.strip().splitlines()[-1])

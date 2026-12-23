@@ -32,3 +32,32 @@ pipeline with the same noise on 16 held-out seeds at 20 steps and 2 at 1000 step
 The fp16 E2E case (`ddpm-cifar10-fp16-fixed-large`) bounds the denoiser error at 0.05, the image
 RMSE at 0.004 and the largest pixel error at 0.03; measured 0.003 / 3e-4 / 0.001 on B200 and a
 denoiser error of 0.021 on B300. The FP32 case keeps its bounds.
+
+## Quantization
+
+`--quantization fp8` (with the default fp16 precision) builds a static FP8 (e4m3) engine from
+the FP32 checkpoint; the default stays `--quantization none`. 28 of the 65 convolutions run in
+FP8: the first 3x3 convolution of every resnet block and the down- and upsampling convolutions.
+`conv_in`, `conv_out`, the skip `conv_shortcut` and the resnet `conv2` stay fp16 (with `conv2`
+in FP8 the image error doubled for no speed gain); linear layers, GroupNorm and attention also
+stay fp16. Weights use one scale per tensor (`max(abs(w)) / 448`). Activation scales are static,
+calibrated once offline over 64 seeds x 100 sampling steps with `calibrate_fp8_scales.py`, and
+read from `fp8_activation_scales.json`. Users do not run calibration.
+
+Same setup as above, FP8 against the fp16 default:
+
+| Item | fp16 (default) | FP8 |
+|---|---|---|
+| Request, 20 steps, B200 / B300 | 19.6 / 26.7 ms | 18.2 / 26.7 ms |
+| Request, 1000 steps, B200 / B300 | 0.97 / 1.34 s | 0.91 / 1.34 s (1.07x / 1.00x) |
+| Plan size | 71 MiB | 54 MiB |
+| Image RMSE, 20 steps, mean / worst seed (B200) | 4.0e-4 / 6.8e-4 | 0.0046 / 0.0077 |
+| Largest pixel error, 20 / 1000 steps (B200) | 0.005 / 0.010 | 0.045 / 0.081 |
+| Lowest PSNR, 20 / 1000 steps (B200) | 63 / 62 dB | 42 / 37 dB |
+| Non-finite values | 0 | 0 |
+
+B300 quality is the same (FP8 20-step RMSE 0.0042, largest pixel error 0.040). The FP8 E2E case
+(`ddpm-cifar10-fp8-fixed-large`) bounds the denoiser error at 0.1, the image RMSE at 0.015 and
+the largest pixel error at 0.08; measured 0.038 / 0.0066 / 0.030 on B200 and 0.038 / 0.0051 /
+0.023 on B300. Builds with all activation scales multiplied by 0.1 or 0.3 fail the case
+(denoiser error 0.46 and 0.21).

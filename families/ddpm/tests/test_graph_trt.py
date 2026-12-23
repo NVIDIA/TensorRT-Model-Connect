@@ -6,7 +6,7 @@
 import numpy as np
 import pytest
 
-from families.ddpm import model
+from families.ddpm import calibrate_fp8_scales, model, quantization
 from tools.variant_coverage import covers_variant
 
 pytestmark = [pytest.mark.gpu, pytest.mark.trt]
@@ -51,7 +51,7 @@ def _tiny_unet(offset):
     return unet, {"_class_name": "UNet2DModel", **dict(unet.config)}, weights
 
 
-def _max_error(precision, offset=0.0):
+def _max_error(precision, offset=0.0, quantized=False):
     import tensorrt as trt
     import torch
 
@@ -59,9 +59,27 @@ def _max_error(precision, offset=0.0):
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
     try:
         unet, config, weights = _tiny_unet(offset)
+        quant = None
+        if quantized:
+            from diffusers import DDPMScheduler
+
+            names = quantization.quantized_names(weights)
+            scales = calibrate_fp8_scales.calibrate(
+                unet.cuda(), DDPMScheduler, names, seeds=2, steps=10
+            )
+            unet.cpu()
+            quant = quantization.QuantContext(scales)
         plan = model.compile_engine(
-            model.validate_config(config), weights, 1000, precision=precision
+            model.validate_config(config), weights, 1000, precision=precision, quant=quant
         )
+        if quantized:
+            inspector = (
+                trt.Runtime(trt.Logger(trt.Logger.ERROR))
+                .deserialize_cuda_engine(plan)
+                .create_engine_inspector()
+            )
+            layers = inspector.get_engine_information(trt.LayerInformationFormat.JSON)
+            assert "FP8" in layers
         engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(plan)
         context = engine.create_execution_context()
         sample = torch.from_numpy(
@@ -97,3 +115,8 @@ def test_tiny_unet_matches_diffusers_fp32():
 @pytest.mark.parametrize("offset", [0.0, 400.0], ids=["plain", "large_norm_input"])
 def test_tiny_unet_matches_diffusers_fp16(offset):
     assert _max_error("fp16", offset) < 2e-2
+
+
+@covers_variant(precision="fp16", quantization="fp8")
+def test_tiny_unet_fp8_stays_close_to_diffusers():
+    assert _max_error("fp16", quantized=True) < 0.25

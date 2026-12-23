@@ -12,6 +12,8 @@ import numpy as np
 from safetensors.numpy import load_file
 import tensorrt as trt
 
+from .quantization import SUPPORTED_QUANTIZATIONS, quant_context
+
 
 def scheduler_alphas(config):
     """Resolve the checkpoint's linear beta schedule at FP32 storage precision."""
@@ -74,8 +76,8 @@ PRECISIONS = {"fp16": (np.float16, trt.float16), "fp32": (np.float32, trt.float3
 class Graph:
     """UNet layers in the work type of ``precision``; engine I/O and GroupNorm statistics in FP32."""
 
-    def __init__(self, network, weights, config, precision="fp32"):
-        self.n, self.w, self.c = network, weights, config
+    def __init__(self, network, weights, config, precision="fp32", quant=None):
+        self.n, self.w, self.c, self.quant = network, weights, config, quant
         self.dtype, self.trt_dtype = PRECISIONS[precision]
         self.constants = []
 
@@ -110,11 +112,14 @@ class Graph:
         return self.binary(product, self.constant(self.w[name + ".bias"].reshape((1,) * (rank - 1) + (-1,))))
 
     def conv(self, x, name, stride=1, padding=0, asymmetric=False):
-        weight = np.ascontiguousarray(self.w[name + ".weight"], dtype=self.dtype)
-        bias = np.ascontiguousarray(self.w[name + ".bias"], dtype=self.dtype)
-        self.constants += [weight, bias]
-        layer = self.n.add_convolution_nd(x, weight.shape[0], tuple(weight.shape[-2:]),
-                    trt.Weights(weight), trt.Weights(bias))
+        if self.quant is not None and self.quant.should_quantize(name):
+            layer = self.quant.conv(self.n, x, self.w[name + ".weight"], self.w[name + ".bias"], name)
+        else:
+            weight = np.ascontiguousarray(self.w[name + ".weight"], dtype=self.dtype)
+            bias = np.ascontiguousarray(self.w[name + ".bias"], dtype=self.dtype)
+            self.constants += [weight, bias]
+            layer = self.n.add_convolution_nd(x, weight.shape[0], tuple(weight.shape[-2:]),
+                        trt.Weights(weight), trt.Weights(bias))
         layer.stride_nd = (stride, stride)
         if asymmetric:
             layer.pre_padding = (0, 0)
@@ -224,14 +229,17 @@ class Graph:
         self.n.mark_output(out)
 
 
-def compile_engine(config, weights, training_steps, verbose=False, precision="fp32"):
+def compile_engine(config, weights, training_steps, verbose=False, precision="fp32", quant=None):
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
     builder = trt.Builder(logger)
     network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED))
     options = builder.create_builder_config()
     options.builder_optimization_level = 3
     options.clear_flag(trt.BuilderFlag.TF32)
-    graph = Graph(network, weights, config, precision)
+    if quant is not None:
+        # Keep layer names in the plan so the FP8 kernels can be inspected.
+        options.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    graph = Graph(network, weights, config, precision, quant)
     graph.build(training_steps)
     plan = builder.build_serialized_network(network, options)
     if plan is None:
@@ -256,8 +264,11 @@ def build(request, writer):
     ):
         if value != default:
             raise NotImplementedError(f"ddpm does not support {field}")
-    if request.quantization not in (None, "none"):
-        raise NotImplementedError("ddpm does not support quantization")
+    quantization_mode = request.quantization or "none"
+    if quantization_mode not in ("none", *SUPPORTED_QUANTIZATIONS):
+        raise NotImplementedError(f"ddpm supports quantization none or fp8, not {quantization_mode}")
+    if quantization_mode == "fp8" and request.precision != "fp16":
+        raise NotImplementedError("ddpm FP8 quantization builds with precision fp16")
     root = Path(request.model_dir)
     config = validate_config(json.loads((root / "config.json").read_text()))
     if request.image_height not in (None, config["sample_size"]) or request.image_width not in (None, config["sample_size"]):
@@ -266,7 +277,8 @@ def build(request, writer):
     alphas = scheduler_alphas(scheduler)
     weights = load_file(str(root / "diffusion_pytorch_model.safetensors"))
     writer.set_header(family="ddpm", task=request.task, backend=request.backend)
+    quant = quant_context(weights, config) if quantization_mode == "fp8" else None
     writer.add_bytes("unet.plan", compile_engine(config, weights, len(alphas), request.verbose,
-                                                 request.precision))
+                                                 request.precision, quant))
     writer.add_json("runtime.json", {"schema_version": 1, "image_size": config["sample_size"],
         "num_train_timesteps": len(alphas), "alphas_cumprod": alphas.tolist()})
