@@ -220,12 +220,14 @@ def build(request, writer) -> None:
         raise ValueError("Nanbeige requires the TensorRT backend and text_continuation task")
     if request.dynamic_kv_cache:
         raise NotImplementedError("nanbeige does not support dynamic_kv_cache")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8"):
+        raise ValueError(f"Nanbeige quantization must be none or fp8, not {quantization!r}")
     if (
         request.precision != "bf16"
         or request.max_batch_size != 1
         or request.tensor_parallel_size != 1
         or request.context_parallel_size != 1
-        or request.quantization not in (None, "none")
         or request.fp32_layers
         or request.graph_transform is not None
         or request.mtp_seq_len is not None
@@ -275,7 +277,12 @@ def build(request, writer) -> None:
     from .graph import build_engine
 
     weights = load_weights(directory, tensor_shapes(config))
-    plan = build_engine(config, weights, request.verbose)
+    quant = None
+    if quantization != "none":
+        from .quantization import decoder_quantization
+
+        quant = decoder_quantization(config, weights["model.norm.weight"], quantization)
+    plan = build_engine(config, weights, request.verbose, quant)
     if len(plan) == 0 or len(plan) > (64 << 30):
         raise ValueError("Nanbeige engine.plan exceeds the 64 GiB bundle section limit")
 
