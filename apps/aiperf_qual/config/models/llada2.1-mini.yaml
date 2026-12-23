@@ -2,5 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 reference:
-  trust_remote_code: true
+  adapter: families/llada2_moe/reference/adapter.py
   requirements: families/llada2_moe/requirements.txt
+  precision: fp32
+  mode: eager
