@@ -283,46 +283,51 @@ def add_relu(network, inp):
 
 def add_attention(network, query, key, value, *, num_heads, head_dim, additive_mask=None,
                   dtype=np.float32):
-    """Multi-head attention over rows ``[seq, width]``, **entirely in FP32**.
+    """Multi-head attention over rows ``[seq, width]``, in the engine's dtype.
 
     The query is scaled before the product, which is where both towers' references put it
     (``qkv[0] * self.scale`` in the vision block, ``q / sqrt(E)`` inside
     ``nn.MultiheadAttention``).
 
-    All three stages - the score product, the softmax and the context product - are FP32 even in
-    an FP16 engine. The score of one head is a sum over ``head_dim`` products of two projected
-    rows, with nothing bounding it: an attention without a fused kernel accumulates such a sum in
-    half precision, which both overflows on large rows and drops the small terms of the softmax's
-    1,026 exponentials. The projections on either side stay in the engine's dtype, so the weights
-    and the activations are still half-width; only this expression is widened.
+    In an FP16 engine the score product, the softmax and the context product run in FP16, and
+    TensorRT fuses them into one attention kernel. The largest score measured on the checkpoint
+    is about 1e2, far inside the FP16 range, and an FP32 attention gave the same error against
+    the reference (image embedding relative L2 0.21% and 0.22% on 128 COCO images) at 3.3x the
+    vision engine time, so it is not kept.
 
     ``additive_mask`` is ``[1, 1, 1, kv_seq]``: 0 for a key that may be attended and a large
     finite negative number for one that may not. It is added to the scores before the softmax,
-    which is where the reference's ``attn_mask`` of 0 and ``-inf`` goes.
+    which is where the reference's ``attn_mask`` of 0 and ``-inf`` goes. In an FP16 engine it is
+    raised to the FP16 mask value first, so that it stays finite in FP16.
     """
     q_seq = int(query.shape[0])
     kv_seq = int(key.shape[0])
     width = num_heads * head_dim
 
     def to_heads(tensor, seq):
-        # Widen first, then clamp: the projections run in the engine's dtype, and an FP16 one
-        # that overflowed arrives here as an infinity that the cast preserves. From there the
-        # score product, the softmax and the value product all end in NaNs.
-        wide, _ = as_float32(network, tensor)
-        layer = network.add_shuffle(clamp_to_finite(network, wide, dtype))
+        # Clamp first: the projections run in the engine's dtype, and an FP16 one that
+        # overflowed arrives here as an infinity. From there the score product, the softmax and
+        # the value product all end in NaNs.
+        layer = network.add_shuffle(clamp_to_finite(network, tensor, dtype))
         layer.reshape_dims = (1, seq, num_heads, head_dim)
         layer.second_transpose = (0, 2, 1, 3)
         return layer.get_output(0)
 
-    original = query.dtype
+    work = trt.nptype(query.dtype)
     scaled_query = add_prod(network, to_heads(query, q_seq),
                             add_constant(network, (1, 1, 1, 1),
-                                         np.full((1,), 1.0 / np.sqrt(head_dim))))
+                                         np.full((1,), 1.0 / np.sqrt(head_dim)), dtype=work))
     scores = network.add_matrix_multiply(scaled_query, trt.MatrixOperation.NONE,
                                          to_heads(key, kv_seq),
                                          trt.MatrixOperation.TRANSPOSE).get_output(0)
     if additive_mask is not None:
         mask, _ = as_float32(network, additive_mask)
+        if query.dtype != trt.float32:
+            floor = add_constant(network, (1, 1, 1, 1),
+                                 np.full((1,), mask_additive_value(work)))
+            mask = network.add_elementwise(mask, floor,
+                                           trt.ElementWiseOperation.MAX).get_output(0)
+            mask = network.add_cast(mask, query.dtype).get_output(0)
         scores = add_sum(network, scores, mask)
     softmax = network.add_softmax(scores)
     softmax.axes = 1 << 3
@@ -332,9 +337,7 @@ def add_attention(network, query, key, value, *, num_heads, head_dim, additive_m
     back = network.add_shuffle(context)
     back.first_transpose = (0, 2, 1, 3)
     back.reshape_dims = (q_seq, width)
-    if back.get_output(0).dtype == original:
-        return back.get_output(0)
-    return network.add_cast(back.get_output(0), original).get_output(0)
+    return back.get_output(0)
 
 
 def sinusoidal_position_signal(seq_length: int, width: int) -> np.ndarray:
