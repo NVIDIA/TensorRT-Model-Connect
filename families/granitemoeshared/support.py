@@ -11,5 +11,5 @@ describe = family_support(
     architectures=("GraniteMoeSharedForCausalLM",),
     tasks=("text_continuation",),
     default_task="text_continuation",
-    default_precision="fp32",
+    default_precision="bf16",
 )

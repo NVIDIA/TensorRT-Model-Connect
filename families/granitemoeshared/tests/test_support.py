@@ -16,7 +16,7 @@ def test_exact_checkpoint_identity():
     assert support is not None
     assert support.tasks == ("text_continuation",)
     assert support.default_task == "text_continuation"
-    assert support.default_precision == "fp32"
+    assert support.default_precision == "bf16"
     assert (
         describe(
             ModelMetadata(

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 import tensorrt as trt
 
-from .checkpoint import GraniteMoeSharedWeights
+from .checkpoint import STORAGE, GraniteMoeSharedWeights
 from .config import GraniteMoeSharedConfig, load_config, read_object
 from .graph import add_profiles, define_network
 from .tokenizer_contract import validate_tokenizer
@@ -94,8 +94,8 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     if request.mtp_seq_len is not None:
         raise NotImplementedError("granitemoeshared does not support MTP speculative decoding")
     precision = str(request.precision).lower()
-    if precision != "fp32":
-        raise ValueError("granitemoeshared requires fp32 precision")
+    if precision not in STORAGE:
+        raise ValueError("granitemoeshared precision must be bf16 (default) or fp32")
     if request.graph_transform is not None:
         raise ValueError("granitemoeshared does not support graph transforms")
 
@@ -112,9 +112,9 @@ def build(request: "BuildRequest", writer: "BundleWriter") -> None:
     eos_token_ids = _eos_token_ids(model_dir, cfg)
 
     started = time.monotonic()
-    weights = GraniteMoeSharedWeights(model_dir, cfg)
+    weights = GraniteMoeSharedWeights(model_dir, cfg, STORAGE[precision])
     _log(
-        f"loaded {weights.nbytes() / 2**30:.2f} GiB of FP32 weights "
+        f"loaded {weights.nbytes() / 2**30:.2f} GiB of {precision} weights "
         f"in {time.monotonic() - started:.0f} s"
     )
     started = time.monotonic()
