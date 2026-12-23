@@ -3,11 +3,12 @@
 
 """Model ownership for the Latte text-to-video pipeline."""
 
-from tensorrt_model_connect.model_support import family_support
+from tensorrt_model_connect.model_support import Variant, family_support
 
 describe = family_support(
     pipeline_classes=("LattePipeline",),
     tasks=("text_to_video",),
     default_task="text_to_video",
-    default_precision="fp32",
+    default_precision="fp16",
+    variants=(Variant(precision="fp16"), Variant(precision="fp32")),
 )
