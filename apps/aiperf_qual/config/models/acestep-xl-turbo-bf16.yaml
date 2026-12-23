@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+reference:
+  adapter: families/ace_step/reference/adapter.py
+  requirements: families/ace_step/requirements.txt
+  precision: bf16
+  mode: eager
+
+# Instrumental music generation: clear default speech ASR intelligibility and check stereo waveform parity.
+supplementary: []
+absolute: [acestep_audio_parity]
+benchmarks:
+  acestep_audio_parity:
+    suite: acestep-xl-turbo-audio-parity
+    metric: family_parity
+    gate:
+      checker: families.ace_step.reference.validation:check_acestep_stereo_parity
+      keep_artifacts: true
+      waveform_cosine_min: 0.93
+      waveform_relative_l2_max: 0.38
+      waveform_rms_min: 0.001
+    suite_definition:
+      suite: acestep-xl-turbo-prompts
+      version: 1
+      source:
+        kind: inline
+        records:
+          - id: jazz
+            request:
+              prompt: "Instrumental bebop trio with a walking upright bass, brushed drums, and a bright acoustic piano solo."
+              seed: 42
+          - id: synthwave
+            request:
+              prompt: "Instrumental 1980s synthwave with pulsing electronic bass, a gated drum machine, and an arpeggiated synthesizer lead."
+              seed: 42
+      selection: {method: first, count: 2}
+performance:
+  suite: {from_benchmark: acestep-xl-turbo-audio-parity}

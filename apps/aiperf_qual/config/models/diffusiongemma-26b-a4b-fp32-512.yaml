@@ -2,4 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 reference:
+  adapter: families/diffusion_gemma/reference/adapter.py
   requirements: families/diffusion_gemma/requirements.txt
+  precision: fp32
+  mode: eager
