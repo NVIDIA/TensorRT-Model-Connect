@@ -607,8 +607,8 @@ def identity(path: Path) -> dict[str, Any]:
 
 
 def cached(environment: Environment, model: Mapping[str, Any]) -> bool:
-    """Every checkpoint the model's run reads is in the hub cache (at its pinned revision)."""
-    targets = _download_targets(model)
+    """Every primary checkpoint the model's run reads is in the hub cache (at its pinned revision)."""
+    targets = _primary_targets(model)
     if not environment.values.get("serve_python") or not targets:
         return False
     command = [
@@ -711,38 +711,33 @@ def prefetch(environment: Environment, model: Mapping[str, Any]) -> None:
                 _ACTIVE_PREFETCH_PROCS.discard(proc)
 
 
-def _manifest_hf_dependencies(model: Mapping[str, Any]) -> list[tuple[str, str | None]]:
-    manifest_path = (model.get("candidate") or {}).get("manifest")
-    if not manifest_path:
-        return []
-    try:
-        raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    dependencies: list[tuple[str, str | None]] = []
-    for entry in raw.get("hf_dependencies") or ():
-        if not isinstance(entry, Mapping):
-            continue
-        repo_id = entry.get("repo_id")
-        if isinstance(repo_id, str) and repo_id.strip():
-            revision = entry.get("revision")
-            dependencies.append((repo_id.strip(), str(revision).strip() if revision else None))
-    return dependencies
+def _primary_targets(model: Mapping[str, Any]) -> list[tuple[str, str | None]]:
+    targets: list[tuple[str, str | None]] = []
+    seen: set[tuple[str, str | None]] = set()
+    candidate = model.get("candidate") or {}
+    if not candidate.get("model_directory"):
+        repo = candidate.get("checkpoint")
+        if repo and not str(repo).startswith("/"):
+            pair = (str(repo), candidate.get("revision") or None)
+            seen.add(pair)
+            targets.append(pair)
+    reference = model.get("reference") or {}
+    if not reference.get("model_directory"):
+        ref_repo = reference.get("model")
+        if ref_repo and not str(ref_repo).startswith("/"):
+            pair = (str(ref_repo), reference.get("revision") or None)
+            if pair not in seen:
+                seen.add(pair)
+                targets.append(pair)
+    return targets
 
 
 def _download_targets(model: Mapping[str, Any]) -> list[tuple[str, str | None]]:
-    if model["candidate"].get("model_directory"):
-        return []
-    from .models import checkpoints
+    from .models import manifest_hf_dependencies
 
-    seen: set[tuple[str, str | None]] = set()
-    targets: list[tuple[str, str | None]] = []
-    for repo in sorted(checkpoints(model)):
-        pair = (repo, _revision(model, repo))
-        if pair not in seen:
-            seen.add(pair)
-            targets.append(pair)
-    for pair in _manifest_hf_dependencies(model):
+    targets = list(_primary_targets(model))
+    seen = set(targets)
+    for pair in manifest_hf_dependencies(model):
         if pair not in seen:
             seen.add(pair)
             targets.append(pair)
@@ -754,12 +749,14 @@ def _downloads(model: Mapping[str, Any]) -> list[str]:
 
 
 def _revision(model: Mapping[str, Any], repo: str) -> str | None:
+    from .models import manifest_hf_dependencies
+
     if repo == model["candidate"].get("checkpoint"):
         return model["candidate"].get("revision")
     reference = model.get("reference") or {}
     if repo == reference.get("model"):
         return reference.get("revision")
-    for dep_repo, dep_rev in _manifest_hf_dependencies(model):
+    for dep_repo, dep_rev in manifest_hf_dependencies(model):
         if dep_repo == repo:
             return dep_rev
     return None

@@ -30,7 +30,6 @@ environment because AIPerf does not forward benchmark options:
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import os
 import random
 import zlib
@@ -62,9 +61,6 @@ MMLU_GENERATION_SIZE = 8
 TEMPLATE_MARGIN = 128
 # Tokens a rendered chat prompt may still differ by on the server (for example a thinking switch).
 RENDERED_MARGIN = 8
-_DEGRADED_SELECTION: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "_DEGRADED_SELECTION", default=False
-)
 
 
 def _int(environ: Mapping[str, str], name: str) -> int | None:
@@ -91,14 +87,14 @@ def _token_counter(environ: Mapping[str, str]) -> Callable[[BenchmarkProblem], i
             revision=revision,
             trust_remote_code=environ.get("TRTMC_ACCURACY_TRUST_REMOTE_CODE") == "1",
         )
-    except Exception:
+    except (ValueError, TypeError, ImportError, ModuleNotFoundError, RuntimeError):
         # Orchestrator environments may lack family-specific slow/remote tokenizer packages
         # (sentencepiece, xlstm, custom modules). On non-chat plain completion routes, fall back
-        # to a cached raw tokenizer.json or a strict 1-token-per-byte upper bound and mark the
-        # counter degraded so the exact-tokenizer selection cache is never poisoned.
+        # deterministically to cached raw tokenizer.json or a strict 1-token-per-byte upper bound
+        # so planner and both AIPerf clients always freeze and replay the exact same problem set.
+        # Transient cache/network OSErrors are intentionally not caught so pre-prefetch planning fails cleanly.
         if environ.get("TRTMC_ACCURACY_CHAT") == "1":
             raise
-        _DEGRADED_SELECTION.set(True)
         try:
             from pathlib import Path
             from huggingface_hub import hf_hub_download
@@ -116,19 +112,9 @@ def _token_counter(environ: Mapping[str, str]) -> Callable[[BenchmarkProblem], i
                 )
             )
             raw_tok = Tokenizer.from_file(tok_path)
-
-            def _raw_count(problem: BenchmarkProblem) -> int:
-                return len(raw_tok.encode(_prompt_text(problem)).ids) + margin
-
-            _raw_count._degraded = True  # type: ignore[attr-defined]
-            return _raw_count
-        except Exception:
-
-            def _byte_upper_bound(problem: BenchmarkProblem) -> int:
-                return len(_prompt_text(problem).encode("utf-8")) + 1 + margin
-
-            _byte_upper_bound._degraded = True  # type: ignore[attr-defined]
-            return _byte_upper_bound
+            return lambda problem: len(raw_tok.encode(_prompt_text(problem)).ids) + margin
+        except (OSError, ValueError, TypeError, ImportError, ModuleNotFoundError, RuntimeError):
+            return lambda problem: len(_prompt_text(problem).encode("utf-8")) + 1 + margin
     if environ.get("TRTMC_ACCURACY_CHAT") == "1" and getattr(tokenizer, "chat_template", None):
 
         def rendered(problem: BenchmarkProblem) -> int:
@@ -612,14 +598,7 @@ def _cached(load: Callable) -> Callable:
                 BenchmarkProblem.model_validate(item)
                 for item in json.loads((directory / f"{key}.json").read_text())
             ]
-        token = _DEGRADED_SELECTION.set(False)
-        try:
-            chosen = await load(self, tasks, n_shots, enable_cot)
-            degraded = _DEGRADED_SELECTION.get()
-        finally:
-            _DEGRADED_SELECTION.reset(token)
-        if degraded:
-            return chosen
+        chosen = await load(self, tasks, n_shots, enable_cot)
         key = _selection_key(
             self, tasks, n_shots, enable_cot, environ
         )  # the tokenizer the load resolved

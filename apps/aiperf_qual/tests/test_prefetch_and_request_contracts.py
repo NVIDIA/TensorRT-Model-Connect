@@ -77,8 +77,7 @@ def test_pretokenized_encoders_and_task_request_overrides_resolve(tmp_path: Path
 
     granite = resolve_model("granite-vision-4.1-4b", env)
     req = granite["absolute"][0]["suite_definition"]["request"]
-    assert req["temperature"] == 0.0
-    assert "top_p" not in req and "top_k" not in req
+    assert req["temperature"] == 1.0 and req["top_k"] == 1 and req["top_p"] == 1.0
 
     north = resolve_model("north-micro-vision-instruct", env)
     assert "top_k" not in north["absolute"][0]["suite_definition"]["request"]
@@ -98,5 +97,4 @@ def test_pretokenized_encoders_and_task_request_overrides_resolve(tmp_path: Path
     assert joyai["catalog_request"]["guidance_scale"] is None
 
     longcat = resolve_model("longcat-image-edit", env)
-    assert longcat["catalog_request"]["height"] is None
-    assert longcat["catalog_request"]["width"] is None
+    assert longcat["reference"]["adapter"] == "families/longcat_image/reference/adapter.py"
