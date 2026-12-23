@@ -179,7 +179,7 @@ def _empty_conditioning(model_dir):
     return embedding
 
 
-def _compile(populate, inputs, outputs, verbose):
+def _compile(populate, inputs, outputs, verbose, configure=None):
     import tensorrt as trt
 
     logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
@@ -197,6 +197,8 @@ def _compile(populate, inputs, outputs, verbose):
     config.builder_optimization_level = 3
     config.clear_flag(trt.BuilderFlag.TF32)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)
+    if configure is not None:
+        configure(config)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("Marigold TensorRT build failed")
@@ -234,8 +236,11 @@ def build(request, writer):
         raise ValueError("Marigold supports only images_text_to_image_edit")
     if request.precision not in _WORK_TYPES or request.backend != "trt":
         raise ValueError("Marigold requires fp16 or fp32 and the TensorRT backend")
-    if request.quantization not in (None, "none") or request.fp32_layers:
-        raise ValueError("Marigold supports only unquantized engines")
+    quantization = request.quantization or "none"
+    if quantization not in ("none", "fp8") or request.fp32_layers:
+        raise ValueError("Marigold supports quantization none or fp8 and no FP32 layer overrides")
+    if quantization == "fp8" and request.precision != "fp16":
+        raise ValueError("Marigold FP8 quantization requires precision fp16")
     if (request.max_batch_size, request.tensor_parallel_size, request.context_parallel_size) != (1, 1, 1):
         raise ValueError("Marigold requires a batch of one on one GPU")
     if request.dynamic_kv_cache:
@@ -255,6 +260,11 @@ def build(request, writer):
     metadata = load_model_metadata(model_dir)
     if describe(metadata) is None:
         raise ValueError("Expected a Marigold Intrinsics appearance checkpoint")
+    if quantization == "fp8":
+        from . import quantization as quantization_module
+
+        # Fail before any engine is built when the scale table is missing.
+        quantization_module.load_activation_scales()
     unet_config = _check_config(model_dir / "unet" / "config.json", _UNET_CONFIG)
     # Diffusers defaults the middle block to unit residual scale.
     mid_block_scale = unet_config.get("mid_block_scale_factor", 1)
@@ -285,12 +295,17 @@ def build(request, writer):
     context = _empty_conditioning(model_dir)
     unet_shapes = _weight_shapes(UNet2DConditionModel, unet_config)
     unet_weights = _weights(model_dir / "unet" / "diffusion_pytorch_model.safetensors", unet_shapes)
+    quant = configure = None
+    if quantization == "fp8":
+        quant = quantization_module.unet_quant_context(unet_weights, quantization=quantization)
+        configure = quantization_module.configure_build
     writer.add_bytes(
         "unet.plan",
         _compile(
-            lambda n: unet.populate(n, unet_weights, latent_h, latent_w, context, work_type),
+            lambda n: unet.populate(n, unet_weights, latent_h, latent_w, context, work_type, quant),
             {"sample": (1, 12, latent_h, latent_w), "timestep": (1, 1)},
             {"velocity": (1, 8, latent_h, latent_w)},
             request.verbose,
+            configure,
         ),
     )

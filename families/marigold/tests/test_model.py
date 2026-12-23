@@ -15,7 +15,8 @@ from tensorrt_model_connect import BuildRequest, build
     ("precision", "bf16", "requires fp16 or fp32"),
     ("precision", "int8", "requires fp16 or fp32"),
     ("max_batch_size", 2, "batch of one"),
-    ("quantization", "fp8", "unquantized"),
+    ("quantization", "fp8", "requires precision fp16"),
+    ("quantization", "nvfp4", "quantization none or fp8"),
     ("video_num_frames", 2, "sequence, video"),
 ])
 def test_unsupported_build_options_fail_before_checkpoint_loading(field, value, message):
