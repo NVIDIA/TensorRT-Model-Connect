@@ -25,6 +25,8 @@ class Adapter:
         from transformers import AutoTokenizer
         from families.llada2_moe.tests.reference import upstream
 
+        if not getattr(spec, "trust_remote_code", False):
+            raise host.Error("LLaDA2 reference adapter requires trust_remote_code=True")
         self.spec, self.host, self.torch = spec, host, torch
         root = _checkpoint_dir(spec)
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -51,7 +53,16 @@ class Adapter:
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
         torch = self.torch
         prompt = str(self.host.required(request, "prompt"))
-        max_new_tokens = int(request.get("max_new_tokens") or 32)
+        raw_tokens = request.get("max_new_tokens", 32)
+        if (
+            isinstance(raw_tokens, bool)
+            or not isinstance(raw_tokens, int)
+            or not (1 <= raw_tokens <= 2048)
+        ):
+            raise self.host.Error(
+                f"max_new_tokens must be an integer in [1, 2048], got {raw_tokens!r}"
+            )
+        max_new_tokens = raw_tokens
         ids = self.tokenizer(prompt, return_tensors="pt").input_ids.to(self.spec.device)
         prompt_tokens = int(ids.shape[1])
 

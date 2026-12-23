@@ -40,7 +40,16 @@ class Adapter:
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
         torch = self.torch
         prompt = str(self.host.required(request, "prompt"))
-        max_new_tokens = int(request.get("max_new_tokens") or 32)
+        raw_tokens = request.get("max_new_tokens", 32)
+        if (
+            isinstance(raw_tokens, bool)
+            or not isinstance(raw_tokens, int)
+            or not (1 <= raw_tokens <= 4096)
+        ):
+            raise self.host.Error(
+                f"max_new_tokens must be an integer in [1, 4096], got {raw_tokens!r}"
+            )
+        max_new_tokens = raw_tokens
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.spec.device)
         prompt_tokens = int(inputs["input_ids"].shape[1])
 

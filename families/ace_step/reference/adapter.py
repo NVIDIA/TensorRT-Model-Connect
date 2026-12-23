@@ -6,6 +6,7 @@ matching families/ace_step/tests/test_e2e.py."""
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -38,10 +39,42 @@ class Adapter:
     def invoke(self, request: Mapping[str, Any], artifact_base: Path) -> Any:
         torch = self.torch
         prompt = str(self.host.required(request, "prompt"))
-        seed = max(int(request.get("seed", 42)), 0)
-        duration = float(request.get("duration_s") or 30.0)
-        steps = int(request.get("num_steps") or 8)
-        guidance = float(request.get("guidance_scale", 1.0))
+        raw_seed = request.get("seed", 42)
+        if (
+            isinstance(raw_seed, bool)
+            or not isinstance(raw_seed, int)
+            or not (0 <= raw_seed <= (1 << 64) - 1)
+        ):
+            raise self.host.Error(f"seed must be an integer in [0, 2^64-1], got {raw_seed!r}")
+        seed = raw_seed
+        raw_duration = request.get("duration_s", 30.0)
+        if isinstance(raw_duration, bool) or not isinstance(raw_duration, (int, float)):
+            raise self.host.Error(
+                f"duration_s must be a finite number in (0, 240], got {raw_duration!r}"
+            )
+        duration = float(raw_duration)
+        if not math.isfinite(duration) or not (0.0 < duration <= 240.0):
+            raise self.host.Error(
+                f"duration_s must be a finite number in (0, 240], got {raw_duration!r}"
+            )
+        raw_steps = request.get("num_steps", 8)
+        if (
+            isinstance(raw_steps, bool)
+            or not isinstance(raw_steps, int)
+            or not (1 <= raw_steps <= 200)
+        ):
+            raise self.host.Error(f"num_steps must be an integer in [1, 200], got {raw_steps!r}")
+        steps = raw_steps
+        raw_guidance = request.get("guidance_scale", 1.0)
+        if isinstance(raw_guidance, bool) or not isinstance(raw_guidance, (int, float)):
+            raise self.host.Error(
+                f"guidance_scale must be a finite number in [0, 50], got {raw_guidance!r}"
+            )
+        guidance = float(raw_guidance)
+        if not math.isfinite(guidance) or not (0.0 <= guidance <= 50.0):
+            raise self.host.Error(
+                f"guidance_scale must be a finite number in [0, 50], got {raw_guidance!r}"
+            )
 
         def run() -> np.ndarray:
             generator = torch.Generator(self.spec.device).manual_seed(seed)

@@ -4,5 +4,6 @@
 reference:
   adapter: families/llada2_moe/reference/adapter.py
   requirements: families/llada2_moe/requirements.txt
+  trust_remote_code: true
   precision: fp32
   mode: eager
