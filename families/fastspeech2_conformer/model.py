@@ -78,8 +78,8 @@ def build(request, writer):
     # external_files staged <model_dir>/nltk_data, unpack into a runner-owned temp dir so read-only
     # checkpoints are never modified and scope nltk.data.path strictly to tokenizer initialization.
     required_resources = (
-        "corpora/cmudict.zip",
-        "taggers/averaged_perceptron_tagger.zip",
+        "corpora/cmudict",
+        "taggers/averaged_perceptron_tagger",
         "taggers/averaged_perceptron_tagger_eng",
     )
 

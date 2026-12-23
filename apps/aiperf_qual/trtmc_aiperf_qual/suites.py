@@ -926,10 +926,19 @@ def build_suite(definition: Mapping[str, Any], environment: Environment) -> Suit
                 request[field] = value
         for source_field, request_field in (definition.get("fields") or {}).items():
             request[request_field] = record[source_field] if source_field in record else _field(record, source_field)
-        for field in definition.get("fit_to_request", []):  # an image at the request's (or catalog base's) width x height
-            fit_w = int(request["width"]) if request.get("width") is not None else int(base["width"])
-            fit_h = int(request["height"]) if request.get("height") is not None else int(base["height"])
-            request[field] = str(_cover_crop(request[field], Path(environment["hf_datasets_cache"]), fit_w, fit_h))
+        for field in definition.get("fit_to_request", []):  # an image at the request's (or catalog build's) width x height
+            fit_w = request.get("width") if request.get("width") is not None else base.get("width")
+            fit_h = request.get("height") if request.get("height") is not None else base.get("height")
+            if (fit_w is None or fit_h is None) and definition.get("base_profile"):
+                from trtmc_benchmark.catalog import ManifestCatalog
+
+                build_settings = ManifestCatalog(environment.path("repo") / "families").resolve(
+                    definition["base_profile"]
+                ).build_settings or {}
+                fit_w = fit_w if fit_w is not None else build_settings.get("image_width")
+                fit_h = fit_h if fit_h is not None else build_settings.get("image_height")
+            request[field] = str(_cover_crop(request[field], Path(environment["hf_datasets_cache"]),
+                                             int(fit_w), int(fit_h)))
         if isinstance(request.get("prompt"), str) and (definition.get("prompt_prefix") or definition.get("prompt_suffix")):
             request["prompt"] = f"{definition.get('prompt_prefix', '')}{request['prompt']}{definition.get('prompt_suffix', '')}"
         try:  # the media go to the shared store once; the request keeps their digests

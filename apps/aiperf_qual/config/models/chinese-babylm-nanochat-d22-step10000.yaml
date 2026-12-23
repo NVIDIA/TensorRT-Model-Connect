@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Use NanoChat's own tiktoken + PyTorch reference adapter matching families/nanochat/tests/test_e2e.py.
 reference:
+  adapter: families/nanochat/reference/adapter.py
   trust_remote_code: true
+  mode: eager
 
 # Chinese BabyLM NanoChat uses a custom pickle tokenizer incompatible with the AIPerf client venv;
 # qualify deterministic Chinese continuation parity over trtmc_task using both sides' native tokenizers.

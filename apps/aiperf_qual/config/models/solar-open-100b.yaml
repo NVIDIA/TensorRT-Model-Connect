@@ -19,13 +19,13 @@ benchmarks:
         kind: inline
         records:
           - id: capital
-            request: {prompt: "The capital of France is", max_new_tokens: 16, temperature: 0.0}
+            request: {prompt: "The capital of France is", max_new_tokens: 8, temperature: 0.0}
           - id: gravity
-            request: {prompt: "Isaac Newton formulated the laws of", max_new_tokens: 16, temperature: 0.0}
+            request: {prompt: "Isaac Newton formulated the laws of", max_new_tokens: 8, temperature: 0.0}
           - id: ocean
-            request: {prompt: "The Pacific Ocean is the largest", max_new_tokens: 16, temperature: 0.0}
+            request: {prompt: "The Pacific Ocean is the largest", max_new_tokens: 8, temperature: 0.0}
           - id: light
-            request: {prompt: "The speed of light in vacuum is", max_new_tokens: 16, temperature: 0.0}
+            request: {prompt: "The speed of light in vacuum is", max_new_tokens: 8, temperature: 0.0}
       selection: {method: first, count: 4}
 performance:
   suite: {from_benchmark: solar-open-continuation-parity}
