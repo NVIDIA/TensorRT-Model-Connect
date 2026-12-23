@@ -90,7 +90,13 @@ def test_pretokenized_encoders_and_task_request_overrides_resolve(tmp_path: Path
     assert "max_new_tokens" not in diar["absolute"][0]["suite_definition"]["request"]
 
     pika = resolve_model("pika-h3-flex", env)
-    assert pika["request"].get("height") is None and pika["request"].get("width") is None
+    assert pika["catalog_request"].get("height") is None
+    assert pika["catalog_request"].get("width") is None
 
     joyai = resolve_model("joyai-image-edit", env)
-    assert joyai["request"]["guidance_scale"] == 4.0
+    assert joyai["catalog_request"]["cfg_scale"] == 4.0
+    assert joyai["catalog_request"]["guidance_scale"] is None
+
+    longcat = resolve_model("longcat-image-edit", env)
+    assert longcat["catalog_request"]["height"] is None
+    assert longcat["catalog_request"]["width"] is None

@@ -10,9 +10,8 @@ from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image
-import pytest
 
-from trtmc_perf_serving.backends.reference.media import ImageGeneration
+from trtmc_perf_serving.backends.reference.media import Diffusion
 from trtmc_perf_serving.profiles import _testcase_control_defaults
 
 
@@ -29,17 +28,15 @@ def test_testcase_control_defaults_limits_build_geometry_to_generate_image() -> 
     assert gen["height"] == 512 and gen["width"] == 512 and gen["seed"] == 7
 
 
-def test_image_generation_gates_unsupported_geometry_and_routes_input_images(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_diffusion_routes_input_images_and_maps_cfg_scale(tmp_path: Path) -> None:
     img_path = tmp_path / "src.png"
     Image.new("RGB", (16, 16), color=(128, 64, 32)).save(img_path)
 
     captured: list[dict] = []
 
-    def _run_case(parameters: set[str]) -> dict:
+    def _run_case(parameters: set[str], request: dict) -> dict:
         captured.clear()
-        backend = object.__new__(ImageGeneration)
+        backend = object.__new__(Diffusion)
         backend.spec = SimpleNamespace(device="cpu", dtype=None)
         backend.parameters = parameters
 
@@ -48,26 +45,33 @@ def test_image_generation_gates_unsupported_geometry_and_routes_input_images(
             return SimpleNamespace(images=np.zeros((1, 16, 16, 3), dtype=np.float32))
 
         backend.pipe = _fake_pipe
-        backend.invoke(
-            {
-                "prompt": "make the ball blue",
-                "height": 512,
-                "width": 512,
-                "num_steps": 4,
-                "guidance_scale": 3.5,
-                "image_path": str(img_path),
-                "seed": 1,
-            },
-            tmp_path / "out",
-        )
+        backend.invoke(request, tmp_path / "out")
         return captured[0]
 
-    # LongCatImageEditPipeline-style signature: accepts image but not height/width.
-    longcat_kwargs = _run_case(
-        {"prompt", "image", "num_inference_steps", "guidance_scale", "generator", "output_type"}
+    # JoyAI-style pipeline: accepts guidance_scale and translates cfg_scale when guidance_scale is absent.
+    joyai_kwargs = _run_case(
+        {
+            "prompt",
+            "image",
+            "height",
+            "width",
+            "num_inference_steps",
+            "guidance_scale",
+            "generator",
+            "output_type",
+        },
+        {
+            "prompt": "make the ball blue",
+            "height": 512,
+            "width": 512,
+            "num_steps": 4,
+            "cfg_scale": 4.0,
+            "image_path": str(img_path),
+            "seed": 1,
+        },
     )
-    assert "height" not in longcat_kwargs and "width" not in longcat_kwargs
-    assert isinstance(longcat_kwargs["image"], Image.Image)
+    assert joyai_kwargs["guidance_scale"] == 4.0
+    assert isinstance(joyai_kwargs["image"], Image.Image)
 
     # OmniGenPipeline-style signature: accepts input_images list instead of image.
     omnigen_kwargs = _run_case(
@@ -80,7 +84,16 @@ def test_image_generation_gates_unsupported_geometry_and_routes_input_images(
             "guidance_scale",
             "generator",
             "output_type",
-        }
+        },
+        {
+            "prompt": "make the ball blue",
+            "height": 512,
+            "width": 512,
+            "num_steps": 4,
+            "guidance_scale": 3.5,
+            "image_path": str(img_path),
+            "seed": 1,
+        },
     )
     assert "image" not in omnigen_kwargs
     assert (

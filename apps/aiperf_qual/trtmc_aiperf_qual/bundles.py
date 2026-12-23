@@ -608,7 +608,8 @@ def identity(path: Path) -> dict[str, Any]:
 
 def cached(environment: Environment, model: Mapping[str, Any]) -> bool:
     """Every checkpoint the model's run reads is in the hub cache (at its pinned revision)."""
-    if not environment.values.get("serve_python") or not _downloads(model):
+    targets = _download_targets(model)
+    if not environment.values.get("serve_python") or not targets:
         return False
     command = [
         str(environment["serve_python"]),
@@ -616,8 +617,8 @@ def cached(environment: Environment, model: Mapping[str, Any]) -> bool:
         "import sys; from huggingface_hub import snapshot_download; "
         "[snapshot_download(r, revision=v or None, local_files_only=True) for r, v in zip(sys.argv[1::2], sys.argv[2::2])]",
     ]
-    for repo in _downloads(model):
-        command += [repo, str(_revision(model, repo) or "")]
+    for repo, revision in targets:
+        command += [repo, str(revision or "")]
     env = {**build_env(environment), "HF_HUB_OFFLINE": "1"}
     return subprocess.run(command, env=env, capture_output=True, timeout=600).returncode == 0
 

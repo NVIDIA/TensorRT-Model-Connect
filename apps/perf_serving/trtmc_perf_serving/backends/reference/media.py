@@ -476,24 +476,25 @@ class Diffusion:
             value = request.get(source)
             if isinstance(value, bool):
                 raise BackendError(f"{source} must be an integer")
-            if value not in (None, "", 0, -1) and target in self.parameters:
+            if value not in (None, "", 0, -1):
                 kwargs[target] = parse_int(source, value, minimum=1)
         neg_prompt = request.get("negative_prompt")
-        if neg_prompt not in (None, "", 0, -1) and "negative_prompt" in self.parameters:
+        if neg_prompt not in (None, "", 0, -1):
             kwargs["negative_prompt"] = neg_prompt
         guidance = request.get("guidance_scale")
         if guidance not in (None, ""):
             parsed_guidance = parse_float("guidance_scale", guidance)
-            if (
-                parsed_guidance != -1.0 and "guidance_scale" in self.parameters
-            ):  # -1 leaves the default; 0 turns guidance off
+            if parsed_guidance != -1.0:  # -1 leaves the default; 0 turns guidance off
                 kwargs["guidance_scale"] = parsed_guidance
-        # Qwen-Image pipelines take the classifier-free guidance scale as true_cfg_scale.
+        # Qwen-Image pipelines take cfg_scale as true_cfg_scale; edit pipelines like JoyAI take guidance_scale.
         raw_cfg = request.get("cfg_scale")
-        if "true_cfg_scale" in self.parameters and raw_cfg not in (None, ""):
+        if raw_cfg not in (None, ""):
             parsed_cfg = parse_float("cfg_scale", raw_cfg)
             if parsed_cfg > 0:
-                kwargs["true_cfg_scale"] = parsed_cfg
+                if "true_cfg_scale" in self.parameters:
+                    kwargs["true_cfg_scale"] = parsed_cfg
+                elif "guidance_scale" not in kwargs and "guidance_scale" in self.parameters:
+                    kwargs["guidance_scale"] = parsed_cfg
         paths = request.get("image_paths") or (
             [request["image_path"]] if request.get("image_path") else []
         )

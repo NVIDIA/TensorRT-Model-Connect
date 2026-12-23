@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# LongCatImageEditPipeline derives output dimensions from the input image and rejects explicit height/width kwargs.
+request:
+  height: null
+  width: null
