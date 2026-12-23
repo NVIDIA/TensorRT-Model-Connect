@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """FastSpeech2 Conformer + HiFi-GAN official Transformers reference adapter,
-provisioning SHA-256-verified NLTK resources at startup and matching families/fastspeech2_conformer/tests/test_e2e.py."""
+provisioning SHA-256-verified NLTK resources into private directories at startup."""
 
 from __future__ import annotations
 
@@ -30,18 +30,21 @@ _NLTK_ARCHIVES = (
     (
         "corpora",
         "cmudict",
+        True,
         "https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/corpora/cmudict.zip",
         "d07cca47fd72ad32ea9d8ad1219f85301eeaf4568f8b6b73747506a71fb5afd6",
     ),
     (
         "taggers",
         "averaged_perceptron_tagger",
+        True,
         "https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/taggers/averaged_perceptron_tagger.zip",
         "e1f13cf2532daadfd6f3bc481a49859f0b8ea6432ccdcd83e6a49a5f19008de9",
     ),
     (
         "taggers",
         "averaged_perceptron_tagger_eng",
+        False,
         "https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/taggers/averaged_perceptron_tagger_eng.zip",
         "6025f530624335c67d6547d44757b357b4e79bae030a0383e9887a92c1718f0b",
     ),
@@ -53,6 +56,11 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         if urllib.parse.urlparse(newurl).scheme != "https":
             raise ValueError(f"refusing non-HTTPS redirect: {newurl}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _mkdir_private(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
 
 
 def _read_bounded_bytes(stream: Any, limit: int, label: str) -> bytes:
@@ -69,8 +77,9 @@ def _read_bounded_bytes(stream: Any, limit: int, label: str) -> bytes:
 
 def _read_staged_archive(path: Path, root: Path) -> bytes | None:
     resolved_root = root.resolve()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, flags)
     except OSError:
         return None
     try:
@@ -91,12 +100,18 @@ def _read_staged_archive(path: Path, root: Path) -> bytes | None:
             os.close(fd)
 
 
-def _extract_verified_zip(raw: bytes, expected_sha256: str, parent: Path, name: str) -> None:
+def _extract_verified_zip(
+    raw: bytes, expected_sha256: str, parent: Path, name: str, *, keep_zip: bool
+) -> None:
     digest = hashlib.sha256(raw).hexdigest()
     if digest != expected_sha256:
         raise ValueError(
             f"NLTK archive {name} SHA-256 mismatch: got {digest}, expected {expected_sha256}"
         )
+    if keep_zip:
+        zip_path = parent / f"{name}.zip"
+        zip_path.write_bytes(raw)
+        os.chmod(zip_path, 0o600)
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
         members = zf.infolist()
         if len(members) > _MAX_ARCHIVE_ENTRIES:
@@ -104,7 +119,7 @@ def _extract_verified_zip(raw: bytes, expected_sha256: str, parent: Path, name: 
         names = [m.filename for m in members if m.filename]
         has_prefix = all(fn == name or fn.startswith(f"{name}/") for fn in names)
         extract_root = (parent if has_prefix else (parent / name)).resolve()
-        extract_root.mkdir(parents=True, exist_ok=True)
+        _mkdir_private(extract_root)
         total_written = 0
         for member in members:
             if not member.filename:
@@ -116,9 +131,9 @@ def _extract_verified_zip(raw: bytes, expected_sha256: str, parent: Path, name: 
             if not target.is_relative_to(extract_root):
                 raise ValueError(f"unsafe NLTK archive entry: {member.filename}")
             if member.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
+                _mkdir_private(target)
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
+            _mkdir_private(target.parent)
             with zf.open(member, "r") as src, open(target, "wb") as dst:
                 while True:
                     chunk = src.read(65536)
@@ -130,6 +145,7 @@ def _extract_verified_zip(raw: bytes, expected_sha256: str, parent: Path, name: 
                             f"NLTK archive {name} exceeds {_MAX_EXTRACTED_BYTES} decompressed bytes"
                         )
                     dst.write(chunk)
+            os.chmod(target, 0o600)
 
 
 def _cleanup_nltk_path(path_str: str, tmp: tempfile.TemporaryDirectory[str]) -> None:
@@ -145,8 +161,9 @@ def _cleanup_nltk_path(path_str: str, tmp: tempfile.TemporaryDirectory[str]) -> 
 def _ensure_nltk_data(root: Path, owner: Any) -> None:
     import nltk
 
-    def _present(subdir: str, name: str) -> bool:
-        for cand in (f"{subdir}/{name}", f"{subdir}/{name}.zip"):
+    def _present(subdir: str, name: str, need_zip: bool) -> bool:
+        candidates = (f"{subdir}/{name}.zip",) if need_zip else (f"{subdir}/{name}",)
+        for cand in candidates:
             try:
                 nltk.data.find(cand)
                 return True
@@ -154,23 +171,24 @@ def _ensure_nltk_data(root: Path, owner: Any) -> None:
                 continue
         return False
 
-    missing = [(s, n, u, h) for s, n, u, h in _NLTK_ARCHIVES if not _present(s, n)]
+    missing = [(s, n, z, u, h) for s, n, z, u, h in _NLTK_ARCHIVES if not _present(s, n, z)]
     if not missing:
         return
     tmp = tempfile.TemporaryDirectory(prefix="trtmc-fs2-ref-nltk-")
     tmp_root = Path(tmp.name).resolve()
+    os.chmod(tmp_root, 0o700)
     staged_root = root / "nltk_data"
     opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
     try:
-        for subdir, name, url, expected_sha256 in missing:
+        for subdir, name, keep_zip, url, expected_sha256 in missing:
             parent = (tmp_root / subdir).resolve()
-            parent.mkdir(parents=True, exist_ok=True)
+            _mkdir_private(parent)
             raw = _read_staged_archive(staged_root / subdir / f"{name}.zip", root)
             if raw is None:
                 req = urllib.request.Request(url, headers={"User-Agent": "trtmc-fastspeech2/1.0"})
                 with opener.open(req, timeout=120) as resp:
                     raw = _read_bounded_bytes(resp, _MAX_ARCHIVE_BYTES, url)
-            _extract_verified_zip(raw, expected_sha256, parent, name)
+            _extract_verified_zip(raw, expected_sha256, parent, name, keep_zip=keep_zip)
     except Exception:
         tmp.cleanup()
         raise
@@ -224,6 +242,8 @@ class Adapter:
                 return np.asarray(waveform.float().cpu().numpy(), dtype=np.float32).reshape(-1)
 
         samples, model_ms = self.host.timed(run)
+        if samples.size == 0 or not np.isfinite(samples).all():
+            raise self.host.Error("FastSpeech2 Conformer reference returned invalid audio samples")
         observation = self.host.tensor_observation(samples, artifact_base)
         seconds = int(samples.shape[-1]) / float(SAMPLE_RATE)
         return self.host.invocation(

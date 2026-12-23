@@ -14,20 +14,8 @@ supplementary:
       suite: fastspeech2-in-dict-prompts
       version: 1
       source:
-        kind: inline
-        records:
-          - id: hello
-            request: {prompt: "Hello world, this is a simple test of speech synthesis."}
-            label: "Hello world, this is a simple test of speech synthesis."
-          - id: weather
-            request: {prompt: "The weather is clear and bright this morning."}
-            label: "The weather is clear and bright this morning."
-          - id: train
-            request: {prompt: "The express train arrives at platform seven in five minutes."}
-            label: "The express train arrives at platform seven in five minutes."
-          - id: music
-            request: {prompt: "She played a short melody on the acoustic piano."}
-            label: "She played a short melody on the acoustic piano."
+        kind: family_inputs
+        module: families/fastspeech2_conformer/reference/inputs.py
       selection: {method: first, count: 4}
     asr_model: openai/whisper-large-v3-turbo
     asr_revision: 41f01f3fe87f28c78e2fbf8b568835947dd65ed9
@@ -37,9 +25,6 @@ performance:
     suite: fastspeech2-in-dict-prompts-1
     version: 1
     source:
-      kind: inline
-      records:
-        - id: hello
-          request: {prompt: "Hello world, this is a simple test of speech synthesis."}
-          label: "Hello world, this is a simple test of speech synthesis."
+      kind: family_inputs
+      module: families/fastspeech2_conformer/reference/inputs.py
     selection: {method: first, count: 1}

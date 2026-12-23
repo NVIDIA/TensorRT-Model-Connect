@@ -16,6 +16,16 @@ _SHARD_RE = re.compile(r"pytorch_model-\d{5}-of-\d{5}\.bin")
 _MAX_POSITION_CAPACITY = 2048
 
 
+def _allowed_shard_roots(snapshot_root: Path) -> tuple[Path, ...]:
+    resolved = snapshot_root.resolve()
+    roots = [resolved]
+    if resolved.parent.name == "snapshots":
+        blobs = (resolved.parent.parent / "blobs").resolve()
+        if blobs.is_dir():
+            roots.append(blobs)
+    return tuple(roots)
+
+
 class Adapter:
     def __init__(self, spec: Any, host: Any) -> None:
         import torch
@@ -39,9 +49,14 @@ class Adapter:
         shard = index["weight_map"]["input_embedding.weight"]
         if not isinstance(shard, str) or not _SHARD_RE.fullmatch(shard):
             raise ValueError(f"unexpected CPM-Ant shard name: {shard!r}")
-        shard_path = (root / shard).resolve()
-        if not shard_path.is_relative_to(root) or not shard_path.is_file():
-            raise ValueError(f"CPM-Ant shard escapes checkpoint directory: {shard!r}")
+        shard_entry = root / shard
+        shard_path = shard_entry.resolve()
+        allowed_roots = _allowed_shard_roots(root)
+        if (
+            not any(shard_path.is_relative_to(allowed) for allowed in allowed_roots)
+            or not shard_path.is_file()
+        ):
+            raise ValueError(f"CPM-Ant shard escapes checkpoint cache: {shard!r}")
         state = torch.load(
             shard_path,
             map_location="cpu",
@@ -129,7 +144,8 @@ class Adapter:
             return generated
 
         ids, model_ms = self.host.timed(run)
-        text = self.tokenizer.decode(ids, skip_special_tokens=True)
+        # Preserve <unk> tokens identically to the native runtime and families/cpmant/tests/test_e2e.py.
+        text = self.tokenizer.decode(ids)
         return self.host.invocation(
             {"text": text, "token_ids": ids, "output_tokens": len(ids)},
             model_ms,

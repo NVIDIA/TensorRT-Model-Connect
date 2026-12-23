@@ -539,7 +539,7 @@ def _pretokenized(model: Mapping[str, Any], samples: Sequence[Mapping[str, Any]]
     ]
     encoded_list: list[list[int]] | None = None
     tokenizer: Any = None
-    if tokenizer_class and environment is not None and model.get("reference", {}).get("requirements"):
+    if tokenizer_class and environment is not None:
         encoded_list = _pretokenize_via_reference_python(
             model, prompts, effective, environment, tokenizer_class=tokenizer_class
         )
