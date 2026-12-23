@@ -3,3 +3,4 @@ torch>=2.12
 torchvision>=0.27
 Pillow>=13
 pytest>=8
+ml_dtypes>=0.5
