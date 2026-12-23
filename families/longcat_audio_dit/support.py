@@ -4,4 +4,4 @@
 from tensorrt_model_connect.model_support import family_support
 
 describe = family_support(pipeline_classes=("LongCatAudioDiTPipeline",),
-    tasks=("text_to_audio",), default_task="text_to_audio")
+    tasks=("text_to_audio",), default_task="text_to_audio", default_precision="fp16")

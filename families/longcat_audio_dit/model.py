@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build UMT5 conditioning, flow generation and waveform decoding."""
+"""Build UMT5 conditioning, flow generation and waveform decoding.
+
+fp16 (the default) runs the flow transformer and the waveform decoder in float16;
+fp32 runs every engine in float32. UMT5 conditioning stays float32 in both, and
+every engine input and output is float32, so the native runtime is the same.
+"""
 import json
 from pathlib import Path
 import tempfile
@@ -10,14 +15,15 @@ import tempfile
 def build(request, writer):
     if request.task != "text_to_audio":
         raise ValueError("longcat_audio_dit supports text_to_audio")
-    if request.backend != "trt" or request.precision != "fp32":
-        raise NotImplementedError("longcat_audio_dit builds backend=trt with precision=fp32")
+    precision = str(request.precision).lower()
+    if request.backend != "trt" or precision not in ("fp16", "fp32"):
+        raise NotImplementedError("longcat_audio_dit builds backend=trt with precision fp16 or fp32")
     if request.dynamic_kv_cache:
         raise NotImplementedError("longcat_audio_dit does not support dynamic_kv_cache")
     if request.tensor_parallel_size != 1 or request.context_parallel_size != 1 or request.max_batch_size != 1:
         raise NotImplementedError("longcat_audio_dit builds one audio clip on one GPU")
     if request.quantization not in (None, "none") or request.fp32_layers:
-        raise NotImplementedError("longcat_audio_dit builds unquantized FP32")
+        raise NotImplementedError("longcat_audio_dit builds unquantized fp16 or FP32")
     if (request.video_num_frames is not None or request.mtp_seq_len is not None
             or request.image_height is not None or request.image_width is not None):
         raise NotImplementedError("longcat_audio_dit accepts audio generation requests")
@@ -29,6 +35,7 @@ def build(request, writer):
     import torch
     from diffusers import LongCatAudioDiTPipeline, FlowMatchEulerDiscreteScheduler
     from . import graph
+    dtype = graph.PRECISIONS[precision]
     # The published checkpoint omits scheduler assets. This is the pipeline
     # constructor's own documented default, with no learned scheduler weights.
     scheduler = FlowMatchEulerDiscreteScheduler(shift=1.0, invert_sigmas=True)
@@ -49,11 +56,11 @@ def build(request, writer):
         writer.add_bytes("text.plan", graph.export_plan(graph.TextGraph(pipeline.text_encoder),
             (torch.ones((1, 32), dtype=torch.int32),), ("input_ids",), "conditioning", root / "text",
             dynamic_text="input_ids", verbose=bool(request.verbose)))
-        writer.add_bytes("denoiser.plan", graph.export_plan(graph.DenoisingGraph(pipeline.transformer),
+        writer.add_bytes("denoiser.plan", graph.export_plan(graph.DenoisingGraph(pipeline.transformer, dtype),
             (torch.zeros((1, frames, 64)), torch.zeros((1,)), torch.zeros((1, 32, 768))),
             ("sample", "timestep", "conditioning"), "flow", root / "denoiser",
             dynamic_text="conditioning", verbose=bool(request.verbose)))
-        writer.add_bytes("decoder.plan", graph.export_plan(graph.DecodeGraph(pipeline.vae),
+        writer.add_bytes("decoder.plan", graph.export_plan(graph.DecodeGraph(pipeline.vae, dtype),
             (torch.zeros((1, frames, 64)),), ("latents",), "waveform", root / "decoder",
             verbose=bool(request.verbose)))
     # Compile the scheduler's time grid and Euler coefficients for each supported

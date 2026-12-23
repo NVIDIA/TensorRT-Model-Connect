@@ -2,8 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Mathematical components for prompt-conditioned audio flow generation."""
+import copy
 from pathlib import Path
 import torch
+
+# Engine inputs and outputs stay float32 in every precision; the denoiser and the
+# decoder run their layers in the build precision.
+PRECISIONS = {"fp16": torch.float16, "fp32": torch.float32}
 
 
 class TextGraph(torch.nn.Module):
@@ -20,7 +25,12 @@ class TextGraph(torch.nn.Module):
 
 
 class AudioBlockGraph(torch.nn.Module):
-    """Fixed feature-axis normalization for the published global-AdaLN block."""
+    """Fixed feature-axis normalization for the published global-AdaLN block.
+
+    The residual stream and the adaptive modulation stay float32; the projections run in
+    the dtype of ``cond`` (float32 or float16). On real prompts the stream reaches about
+    4e4, too close to the fp16 limit to store it in fp16.
+    """
     def __init__(self, source):
         super().__init__()
         if source.adaln_type != "global" or not source.use_cross_attn:
@@ -30,42 +40,85 @@ class AudioBlockGraph(torch.nn.Module):
     def forward(self, hidden_states, timestep_embed, cond, mask, cond_mask, rope, cond_rope,
                 adaln_global_out):
         block = self.source
-        adaptive = adaln_global_out + block.adaln_scale_shift.unsqueeze(0)
+        dtype = cond.dtype
+        hidden_states = hidden_states.float()
+        adaptive = (adaln_global_out + block.adaln_scale_shift.unsqueeze(0)).float()
         gate_sa, scale_sa, shift_sa, gate_ffn, scale_ffn, shift_ffn = adaptive.chunk(6, dim=-1)
-        normalized = torch.nn.functional.layer_norm(hidden_states.float(), (1536,), eps=1e-6)
-        normalized = normalized * (1 + scale_sa[:, None]) + shift_sa[:, None]
+        normalized = torch.nn.functional.layer_norm(hidden_states, (1536,), eps=1e-6)
+        normalized = (normalized * (1 + scale_sa[:, None]) + shift_sa[:, None]).to(dtype)
         attended = block.self_attn(normalized, attention_mask=mask, audio_rotary_emb=rope)
-        hidden_states = hidden_states + gate_sa.unsqueeze(1) * attended
+        hidden_states = hidden_states + gate_sa.unsqueeze(1) * attended.float()
         cross = block.cross_attn(hidden_states=block.cross_attn_norm(hidden_states),
             encoder_hidden_states=block.cross_attn_norm_c(cond), post_attention_mask=mask,
             attention_mask=cond_mask, audio_rotary_emb=rope, prompt_rotary_emb=cond_rope)
-        hidden_states = hidden_states + cross
-        normalized = torch.nn.functional.layer_norm(hidden_states.float(), (1536,), eps=1e-6)
-        normalized = normalized * (1 + scale_ffn[:, None]) + shift_ffn[:, None]
-        return hidden_states + gate_ffn.unsqueeze(1) * block.ffn(normalized)
+        hidden_states = hidden_states + cross.float()
+        normalized = torch.nn.functional.layer_norm(hidden_states, (1536,), eps=1e-6)
+        normalized = (normalized * (1 + scale_ffn[:, None]) + shift_ffn[:, None]).to(dtype)
+        return hidden_states + gate_ffn.unsqueeze(1) * block.ffn(normalized).float()
+
+
+class CastLinear(torch.nn.Module):
+    """A linear layer that casts its input to the weight dtype and its output to ``dtype``."""
+    def __init__(self, linear, dtype):
+        super().__init__()
+        self.linear = linear
+        self.dtype = dtype
+
+    def forward(self, hidden_states):
+        return self.linear(hidden_states.to(self.linear.weight.dtype)).to(self.dtype)
+
+
+class Float32Timestep(torch.nn.Module):
+    """Timestep embedding whose sinusoid reads the float32 time.
+
+    The transformer casts the time to its own dtype first; in fp16 that moves
+    ``1000 * t`` by up to 0.25 and the fastest sinusoid by as many radians.
+    """
+    def __init__(self, source):
+        super().__init__()
+        self.source = source
+        self.time = None
+
+    def forward(self, rounded_time):
+        embedding = self.source.time_embed(self.time)
+        return self.source.time_mlp(embedding.to(rounded_time.dtype))
 
 
 class DenoisingGraph(torch.nn.Module):
-    def __init__(self, model):
+    def __init__(self, model, dtype=torch.float32):
         super().__init__()
+        self.dtype = dtype
         self.model = model
         self.model.blocks = torch.nn.ModuleList(AudioBlockGraph(block) for block in self.model.blocks)
+        self.timestep = None
+        if dtype != torch.float32:
+            # The cross-attention query reads the float32 residual stream: keep it float32.
+            queries = [copy.deepcopy(block.source.cross_attn.to_q) for block in self.model.blocks]
+            self.timestep = self.model.time_embed = Float32Timestep(self.model.time_embed)
+            self.model.to(dtype)
+            for block, query in zip(self.model.blocks, queries):
+                block.source.cross_attn.to_q = CastLinear(query, dtype)
+            self.model.proj_out = CastLinear(self.model.proj_out, dtype)
 
     def forward(self, sample, timestep, conditioning):
+        if self.timestep is not None:
+            self.timestep.time = timestep.float()
+        sample = sample.to(self.dtype)
         text_mask = torch.ones(conditioning.shape[:2], dtype=torch.bool, device=conditioning.device)
         audio_mask = torch.ones(sample.shape[:2], dtype=torch.bool, device=sample.device)
-        return self.model(hidden_states=sample, encoder_hidden_states=conditioning,
-            encoder_attention_mask=text_mask, timestep=timestep, attention_mask=audio_mask,
-            latent_cond=torch.zeros_like(sample), return_dict=False)[0]
+        return self.model(hidden_states=sample, encoder_hidden_states=conditioning.to(self.dtype),
+            encoder_attention_mask=text_mask, timestep=timestep.to(self.dtype), attention_mask=audio_mask,
+            latent_cond=torch.zeros_like(sample), return_dict=False)[0].float()
 
 
 class DecodeGraph(torch.nn.Module):
-    def __init__(self, model):
+    def __init__(self, model, dtype=torch.float32):
         super().__init__()
-        self.model = model
+        self.dtype = dtype
+        self.model = model.to(dtype)
 
     def forward(self, latents):
-        return self.model.decode(latents.permute(0, 2, 1)).sample
+        return self.model.decode(latents.to(self.dtype).permute(0, 2, 1)).sample.float()
 
 
 def export_plan(module, inputs, names, output, directory: Path, *, dynamic_text=None, verbose=False):
